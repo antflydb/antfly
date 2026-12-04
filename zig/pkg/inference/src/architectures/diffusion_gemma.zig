@@ -74,6 +74,10 @@ pub const SelfConditioning = struct {
     }
 };
 
+fn roundBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
+    return (try cb.tryRoundBf16F32(input)) orelse error.UnsupportedBackendOp;
+}
+
 fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
     const pair = try cb.linearNoBiasPair(normalized, gate, up, rows, width, intermediate);
     defer cb.free(pair.first);
@@ -200,22 +204,36 @@ pub const LayerFeedForward = struct {
     pub fn attentionResidual(self: LayerFeedForward, cb: *const ops.ComputeBackend, input: CT, attention: CT) !CT {
         const normalized = try cb.rmsNorm(attention, self.attention_norm, self.width, self.epsilon);
         defer cb.free(normalized);
-        return cb.residualAdd(input, normalized);
+        const rounded = try roundBf16(cb, normalized);
+        defer cb.free(rounded);
+        const sum = try cb.residualAdd(input, rounded);
+        defer cb.free(sum);
+        return roundBf16(cb, sum);
     }
 
     pub fn routerLogits(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
         const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
-        const normalized = try cb.rmsNorm(residual, self.router_scale, self.width, self.epsilon);
+        const normalized = (try cb.rmsNormBare(residual, self.width, self.epsilon)) orelse return error.UnsupportedBackendOp;
         defer cb.free(normalized);
+        const norm_bf16 = try roundBf16(cb, normalized);
+        defer cb.free(norm_bf16);
+        const product = try cb.multiply(norm_bf16, self.router_scale);
+        defer cb.free(product);
+        const product_bf16 = try roundBf16(cb, product);
+        defer cb.free(product_bf16);
         const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(self.width)));
-        const scaled = (try cb.multiplyScalar(normalized, factor)) orelse blk: {
+        const scaled = (try cb.multiplyScalar(product_bf16, factor)) orelse blk: {
             const scalar = try cb.fromFloat32Shape(&.{factor}, &.{1});
             defer cb.free(scalar);
-            break :blk try cb.multiply(normalized, scalar);
+            break :blk try cb.multiply(product_bf16, scalar);
         };
         defer cb.free(scaled);
-        return cb.linearNoBias(scaled, self.router_weight, @intCast(dims[0]), self.width, self.experts);
+        const scaled_bf16 = try roundBf16(cb, scaled);
+        defer cb.free(scaled_bf16);
+        const logits = try cb.linearNoBias(scaled_bf16, self.router_weight, @intCast(dims[0]), self.width, self.experts);
+        defer cb.free(logits);
+        return roundBf16(cb, logits);
     }
 
     pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
@@ -546,7 +564,7 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
     defer cb.free(cv);
     const result = try decoderAttention(cb, q, .{ .key = pk, .value = pv }, .{ .key = ck, .value = cv });
     defer cb.free(result);
-    try compareAttentionOutput(cb, result, &reader, "expected");
+    try compareAttentionOutput(cb, result, &reader, "expected", 0.02);
     const env = @import("antfly_platform").env;
     if (env.getenv("ANTFLY_DIFFUSIONGEMMA_PROJECTION_FIXTURE")) |projection_path| {
         const gguf_path = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
@@ -565,7 +583,7 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
         defer cb.free(projected);
         var projection_reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, projection_path);
         defer projection_reader.deinit();
-        try compareAttentionOutput(cb, projected, &projection_reader, "projected");
+        try compareAttentionOutput(cb, projected, &projection_reader, "projected", 0.02);
         if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CHECK_QKV") != null) {
             const config = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, gguf.tensorStore());
             try std.testing.expectEqual(@as(u32, 128), config.num_local_experts);
@@ -578,7 +596,7 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
             const from_hidden = try weights.forward(cb, hidden, .{ .key = pk, .value = pv }, @intCast(prefix_rows));
             defer cb.free(from_hidden);
             std.debug.print("native QKV from hidden: ", .{});
-            try compareAttentionOutput(cb, from_hidden, &projection_reader, "projected");
+            try compareAttentionOutput(cb, from_hidden, &projection_reader, "projected", 0.02);
             if (projection_reader.header.tensors.contains("encoder_hidden")) {
                 const encoder_hidden = try fixtureTensor(&projection_reader, cb, "encoder_hidden");
                 defer cb.free(encoder_hidden);
@@ -596,7 +614,7 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
                 inline for (.{ prefix.key, prefix.value }, .{ pk, pv }, .{ "prefix key", "prefix value" }) |actual, reference, label| {
                     const reference_values = try cb.toFloat32(reference, allocator);
                     defer allocator.free(reference_values);
-                    try compareAttentionValues(cb, actual, reference_values, label);
+                    try compareAttentionValues(cb, actual, reference_values, label, 0.02);
                 }
                 if (weights.sliding_window != 0) {
                     // Force eviction on both appends with this 11-row reference.
@@ -622,19 +640,19 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
                 const native = try weights.forward(cb, hidden, prefix, cache.positions);
                 defer cb.free(native);
                 std.debug.print("native prefix and canvas: ", .{});
-                try compareAttentionOutput(cb, native, &projection_reader, "projected");
+                try compareAttentionOutput(cb, native, &projection_reader, "projected", 0.02);
             }
         }
     }
 }
 
-fn compareAttentionOutput(cb: *const ops.ComputeBackend, result: CT, reader: anytype, name: []const u8) !void {
+fn compareAttentionOutput(cb: *const ops.ComputeBackend, result: CT, reader: anytype, name: []const u8, max_relative_l2: f64) !void {
     var expected = try reader.readTensor(name);
     defer expected.deinit();
-    return compareAttentionValues(cb, result, expected.asFloat32(), name);
+    return compareAttentionValues(cb, result, expected.asFloat32(), name, max_relative_l2);
 }
 
-fn compareAttentionValues(cb: *const ops.ComputeBackend, result: CT, reference: []const f32, name: []const u8) !void {
+fn compareAttentionValues(cb: *const ops.ComputeBackend, result: CT, reference: []const f32, name: []const u8, max_relative_l2: f64) !void {
     const allocator = std.testing.allocator;
     const data = try cb.toFloat32(result, allocator);
     defer allocator.free(data);
@@ -648,7 +666,7 @@ fn compareAttentionValues(cb: *const ops.ComputeBackend, result: CT, reference: 
     }
     const relative = @sqrt(delta / norm);
     std.debug.print("DiffusionGemma {s} {s} relative_l2={d:.6}\n", .{ @tagName(cb.kind()), name, relative });
-    try std.testing.expect(relative < 0.02);
+    try std.testing.expect(relative < max_relative_l2);
 }
 
 test "DiffusionGemma bidirectional grouped decoder attention matches real checkpoint" {
@@ -687,6 +705,7 @@ fn compareTopExpertSets(cb: *const ops.ComputeBackend, logits: CT, reader: anyty
     if (ids.len != rows * top_k or rows == 0) return error.InvalidFixture;
     var matched: usize = 0;
     var exact_rows: usize = 0;
+    var below_cutoff: usize = 0;
     for (0..rows) |row| {
         const row_scores = scores[row * experts ..][0..experts];
         const before = matched;
@@ -694,15 +713,18 @@ fn compareTopExpertSets(cb: *const ops.ComputeBackend, logits: CT, reader: anyty
             const expert = std.math.cast(usize, id) orelse return error.InvalidFixture;
             if (expert >= experts) return error.InvalidFixture;
             var ahead: usize = 0;
+            var strictly_higher: usize = 0;
             for (row_scores, 0..) |other, j| {
+                if (other > row_scores[expert]) strictly_higher += 1;
                 if (other > row_scores[expert] or (other == row_scores[expert] and j < expert)) ahead += 1;
             }
             if (ahead < top_k) matched += 1;
+            if (strictly_higher >= top_k) below_cutoff += 1;
         }
         if (matched == before + top_k) exact_rows += 1;
     }
-    std.debug.print("DiffusionGemma {s} expert membership {d}/{d}, exact rows {d}/{d}\n", .{ @tagName(cb.kind()), matched, ids.len, exact_rows, rows });
-    try std.testing.expect(matched * 100 >= ids.len * 97);
+    std.debug.print("DiffusionGemma {s} expert membership {d}/{d}, exact rows {d}/{d}, strictly below cutoff {d}\n", .{ @tagName(cb.kind()), matched, ids.len, exact_rows, rows, below_cutoff });
+    try std.testing.expectEqual(@as(usize, 0), below_cutoff);
 }
 
 fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !void {
@@ -731,16 +753,16 @@ fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !v
             defer cb.free(residual);
             const logits = try weights.routerLogits(cb, residual);
             defer cb.free(logits);
-            try compareAttentionOutput(cb, logits, &reader, "router_logits");
+            try compareAttentionOutput(cb, logits, &reader, "router_logits", 0.0005);
             try compareTopExpertSets(cb, logits, &reader, config.num_local_experts, config.num_experts_per_tok);
             const shared = try weights.sharedBranch(cb, residual);
             defer cb.free(shared);
             const output = try weights.finish(cb, residual, shared, routed, @field(LayerFeedForward.Side, side));
             defer cb.free(output);
             std.debug.print("layer {d} {s} {s}: ", .{ layer, side, kind });
-            try compareAttentionOutput(cb, residual, &reader, "residual");
-            try compareAttentionOutput(cb, shared, &reader, "shared_output");
-            try compareAttentionOutput(cb, output, &reader, "output");
+            try compareAttentionOutput(cb, residual, &reader, "residual", 0.0005);
+            try compareAttentionOutput(cb, shared, &reader, "shared_output", 0.02);
+            try compareAttentionOutput(cb, output, &reader, "output", 0.02);
         }
     }
 }

@@ -86,3 +86,14 @@ The native layer projects its post-attention residual to all 128 expert logits u
 | Decoder 5, full | 0.002129 | 0.002130 | 2,007 / 2,048 | 215 / 256 |
 
 A CPU replay isolated the arithmetic using the captured BF16 residual as input. F32 normalization, scaling and projection matched 2,004 of 2,048 selected IDs on decoder layer 5. Rounding the normalized activation, learned-channel product, hidden-width scaling and projection at their reference BF16 boundaries reproduced every captured logit and all eight selected IDs on every row of all four fixtures. This identifies a precision difference before expert execution. Metal loaded a byte-verified subset with SHA-256 `080835b8d848e112463385fb3049b0a110aa865c2651d94975905d16735d1e5f`. CUDA loaded the full expert-Q4 GGUF.
+
+The native router now applies those BF16 boundaries on both devices, including the preceding post-attention normalization and residual sum. CUDA uses its existing BF16 rounding operation. Metal uses a device unary operation with F32 output storage. A separate Metal device test covers signed zero, subnormals, both tie directions, overflow, infinity, NaN, shape and preservation of the input. The new native hardware gate requires relative L2 below 0.0005 for both the residual and router logits and checks that every selected reference expert reaches the native eighth-place score.
+
+| Side and layer | Rounded CUDA logit relative L2 | Rounded Metal logit relative L2 | Rows with identical selection using index tie-break |
+|---|---:|---:|---:|
+| Encoder 0, sliding | 0.000000 | 0.000198 | 10 / 11 |
+| Encoder 5, full | 0.000000 | 0.000000 | 11 / 11 |
+| Decoder 0, sliding | 0.000066 | 0.000172 | 237 / 256 |
+| Decoder 5, full | 0.000060 | 0.000111 | 223 / 256 |
+
+Both GPUs passed the cutoff check on all 534 rows and all 4,272 reference expert memberships. Each difference in this fixed-index selection involved a tie at the eighth score. Equal logits can lead to different routed expert outputs depending on which tied expert is evaluated. These measurements cover the checkpoint router projection and scores. The routed expert matrices and complete refinement output still need native qualification.

@@ -11684,6 +11684,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    fn roundBf16F32Op(ctx: *anyopaque, tensor: CT) anyerror!?CT {
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        const buf = toBuf(tensor);
+        if (buf.integer_storage or buf.quantized_storage != null or buf.runtime_quantized_storage != null) return error.UnsupportedTensorType;
+        var input = try self.ownedDeviceMetalTensorFromCt(tensor);
+        defer self.retireTemporaryWorkspaceValue(&input);
+        const rounded = (try metal_runtime.decoderRuntimeApplyPrimitiveUnary(self.provider_impl, input, 19)) orelse return null;
+        return self.takeTensor(rounded);
+    }
+
     fn convertDTypeOp(ctx: *anyopaque, tensor: CT, target: ops.GraphDType) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const buf = toBuf(tensor);
@@ -43639,6 +43649,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.fromInt32Shape = fromInt32ShapeOp;
         vt.fromConstantBytes = fromConstantBytesOp;
         vt.embeddingLookupTensor = embeddingLookupTensorOp;
+        vt.roundBf16F32 = roundBf16F32Op;
         vt.convertDType = convertDTypeOp;
         vt.cumulativeSum = cumulativeSumOp;
         vt.regions.relative_boundary.device = glinerBoundaryDeviceOp;
@@ -57344,6 +57355,31 @@ test "metal_compute: K V cache append preserves history across geometry declines
     try std.testing.expect(try compute.updateBackendKvLayerCache(key, &.{ 9, 10, 11 }, &.{ 12, 13, 14 }, 3, 3, 0, 1, 1));
     try std.testing.expectEqualSlices(f32, &.{ 9, 10, 11 }, try entry.k.toHostSlice());
     try std.testing.expectEqualSlices(f32, &.{ 12, 13, 14 }, try entry.v.toHostSlice());
+}
+
+test "Metal source BF16 rounding preserves shape and rounds ties to even" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    const bits = [_]u32{ 0x80000000, 0x00018000, 0x3f808000, 0x3f818000, 0xbf808000, 0x7f7fffff, 0xff800000, 0x7f800001 };
+    const expected = [_]u32{ 0x80000000, 0x00020000, 0x3f800000, 0x3f820000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000 };
+    const values: [bits.len]f32 = @bitCast(bits);
+    const source = try cb.fromFloat32Shape(&values, &.{ 2, 4 });
+    defer cb.free(source);
+    const result = (try cb.tryRoundBf16F32(source)) orelse return error.MissingMetalBf16StorageRounding;
+    defer cb.free(result);
+    try std.testing.expectEqual([2]i64{ 2, 4 }, (try cb.tensorShapeFixed(2, result)).?);
+    const actual = try cb.toFloat32(result, a);
+    defer a.free(actual);
+    const original = try cb.toFloat32(source, a);
+    defer a.free(original);
+    for (actual, original, bits, expected) |value, input, raw, rounded| {
+        try std.testing.expectEqual(rounded, @as(u32, @bitCast(value)));
+        try std.testing.expectEqual(raw, @as(u32, @bitCast(input)));
+    }
 }
 
 test "Metal device row slices preserve typed offsets after parent retirement" {
