@@ -208,8 +208,12 @@ pub const Session = struct {
     cancel_key: i32 = 0,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     executing: std.atomic.Value(bool) = .init(false),
-    // Listener watchdog uses the same owner clock as backend requests.
+    // A shorter client hint bounds SQL and its queue wait. Only the hard
+    // deadline interrupts the underlying transport and joins execution.
+    statement_deadline_ns: ?i64 = null,
     deadline_ns: std.atomic.Value(i64) = .init(0),
+    connection_budget: ?*Budget = null,
+    retained_allocator: ?std.mem.Allocator = null,
     timer: ?*@import("deadlines.zig").Timer = null,
     diagnostic: backend.Diagnostic = .{},
     mutation_ack_pending: bool = false,
@@ -266,23 +270,52 @@ pub const Session = struct {
             self.completion = .{};
         }
         self.completion.deinit(self.alloc);
-        self.portals.deinit(self.alloc);
-        self.sql_cursors.deinit(self.alloc);
+        self.portals.deinit(self.retainedAllocator());
+        self.sql_cursors.deinit(self.retainedAllocator());
         self.clearPrepared();
-        self.prepared.deinit(self.alloc);
+        self.prepared.deinit(self.retainedAllocator());
         if (self.database) |value| self.alloc.free(value);
         if (self.namespace) |value| self.alloc.free(value);
         if (self.session_id) |value| self.alloc.free(value);
     }
 
+    fn retainedAllocator(self: *Session) std.mem.Allocator {
+        return self.retained_allocator orelse self.alloc;
+    }
+
+    fn cleanupCredit(self: *Session, enabled: bool) void {
+        if (self.connection_budget) |budget| budget.control.store(enabled, .release);
+    }
+
     pub fn setDeadline(self: *Session, ms: u32) void {
+        self.armDeadline(ms, .execution);
+    }
+
+    pub fn armDeadline(self: *Session, ms: u32, phase: @import("deadlines.zig").Phase) void {
         const now: i64 = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
-        self.setAbsoluteDeadline(now +| @as(i64, ms) * std.time.ns_per_ms);
+        const ns = now +| @as(i64, ms) * std.time.ns_per_ms;
+        self.statement_deadline_ns = null;
+        self.deadline_ns.store(ns, .release);
+        if (self.timer) |timer| timer.arm(self.io, ns, phase);
     }
 
     fn setAbsoluteDeadline(self: *Session, ns: i64) void {
+        self.statement_deadline_ns = null;
         self.deadline_ns.store(ns, .release);
         if (self.timer) |timer| timer.update(self.io, ns);
+    }
+
+    fn startStatementDeadline(self: *Session) void {
+        const cap = self.limits.statement_timeout_ms;
+        self.setDeadline(cap);
+        if (self.statement_timeout) |hint| {
+            if (hint != 0 and hint < cap)
+                self.statement_deadline_ns = self.deadline_ns.load(.acquire) - @as(i64, cap - hint) * std.time.ns_per_ms;
+        }
+    }
+
+    fn executionDeadline(self: *Session) i64 {
+        return self.statement_deadline_ns orelse self.deadline_ns.load(.acquire);
     }
 
     fn checkConnection(self: *Session) error{Canceled}!void {
@@ -290,7 +323,7 @@ pub const Session = struct {
     }
 
     pub fn run(self: *Session) !void {
-        self.setDeadline(self.limits.startup_timeout_ms);
+        self.armDeadline(self.limits.startup_timeout_ms, .startup);
         const started = self.startup() catch |err| {
             if (err == error.Canceled) return err;
             if (self.diagnostic.code != null) try self.sendDiagnostic('E', self.diagnostic, null) else try self.sendError(sqlstate(err), sqlMessage(err));
@@ -298,14 +331,19 @@ pub const Session = struct {
             return err;
         };
         if (!started) return;
-        self.setDeadline(self.limits.idle_timeout_ms);
+        self.armDeadline(self.limits.idle_timeout_ms, .idle);
         while (true) {
             const tag = self.readTag() catch |err| switch (err) {
                 error.EndOfStream => return,
                 else => return err,
             };
-            const payload = try self.readPayload(4);
-            defer self.alloc.free(payload);
+            self.cleanupCredit(tag == 'C' or tag == 'S');
+            defer self.cleanupCredit(false);
+            var local: [512]u8 = undefined;
+            const payload = try self.readSmallPayload(4, &local);
+            defer if (payload.len > local.len) self.alloc.free(payload);
+            const rollback = tag == 'Q' and payload.len <= local.len and payload.len > 1 and payload[payload.len - 1] == 0 and commands.isRollback(payload[0 .. payload.len - 1]);
+            if (rollback) self.cleanupCredit(true);
             try self.checkConnection();
             if (tag == 'X') {
                 if (payload.len != 0) return error.ProtocolViolation;
@@ -333,14 +371,14 @@ pub const Session = struct {
                 return error.ProtocolViolation;
             }
             if (self.skip_until_sync and tag != 'S') continue;
-            const timeout = self.statement_timeout orelse self.limits.statement_timeout_ms;
-            self.setDeadline(if (timeout == 0) self.limits.statement_timeout_ms else @min(timeout, self.limits.statement_timeout_ms));
+            self.startStatementDeadline();
             self.diagnostic.clearNotices();
             self.diagnostic = .{ .notice_allocator = self.alloc };
             self.mutation_ack_pending = false;
             self.replication_administration = false;
             const status_before_frame = self.status;
             self.dispatch(tag, payload) catch |err| {
+                self.cleanupCredit(true);
                 if (self.replication_failed) return err;
                 if (self.replication_copy_active) {
                     // Cancelled reads may have consumed a partial frontend
@@ -407,15 +445,17 @@ pub const Session = struct {
             try self.writer.flush();
             // An extended cycle can hold its transaction slot until Sync even
             // while the explicit SQL transaction status is idle.
-            self.setDeadline(self.limits.idleTimeout(self.status != .idle or self.slot.held));
+            const holds_slot = self.status != .idle or self.slot.held;
+            self.armDeadline(self.limits.idleTimeout(holds_slot), if (holds_slot) .idle_transaction else .idle);
         }
     }
 
     fn startup(self: *Session) !bool {
         var negotiation_count: u8 = 0;
         while (true) {
-            const payload = try self.readPayload(8);
-            defer self.alloc.free(payload);
+            var local: [16]u8 = undefined;
+            const payload = try self.readSmallPayload(8, &local);
+            defer if (payload.len > local.len) self.alloc.free(payload);
             var cursor = Cursor{ .bytes = payload };
             const version = try cursor.int(u32);
             switch (version) {
@@ -564,8 +604,17 @@ pub const Session = struct {
     }
 
     fn readPayload(self: *Session, minimum: u32) ![]u8 {
+        return self.readSmallPayload(minimum, &.{});
+    }
+
+    fn readSmallPayload(self: *Session, minimum: u32, local: []u8) ![]u8 {
         const len = try self.reader.takeInt(u32, .big);
         if (len < minimum or len > self.limits.frame_bytes) return error.ProtocolViolation;
+        if (len - 4 <= local.len) {
+            const payload = local[0 .. len - 4];
+            try self.reader.readSliceAll(payload);
+            return payload;
+        }
         return self.reader.readAlloc(self.alloc, len - 4);
     }
 
@@ -669,7 +718,7 @@ pub const Session = struct {
             .setting_baseline = if (self.login_defaults) |baseline| baseline.entries else null,
             .limit = self.limits.result_rows,
             .io = self.io,
-            .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = self.deadline_ns.load(.acquire) } },
+            .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = self.executionDeadline() } },
             .cancel_requested = &self.cancel_requested,
             .diagnostics = &self.diagnostic,
         };
@@ -766,7 +815,7 @@ pub const Session = struct {
 
         // Replace the entire generation only after validation succeeds. Portals
         // own their copies, including when the originating statement is closed.
-        var fresh = std.heap.ArenaAllocator.init(self.alloc);
+        var fresh = std.heap.ArenaAllocator.init(self.retainedAllocator());
         errdefer fresh.deinit();
         const current = try self.rebindCached(fresh.allocator(), prepared.statement, prepared.description);
         const owned_namespace = try fresh.allocator().dupe(u8, namespace);
@@ -787,7 +836,7 @@ pub const Session = struct {
         req.binding_guard = portal.description.binding_guard;
         req.setting_epoch = portal.description.setting_epoch;
         req.expected_stream_columns = expected_columns;
-        portal.stream = try open(self.source.context, self.alloc, self.identity orelse return error.AuthenticationFailed, req);
+        portal.stream = try open(self.source.context, self.retainedAllocator(), self.identity orelse return error.AuthenticationFailed, req);
         if (portal.stream) |stream| {
             if (stream.validate == null or stream.detach == null) return error.UnsupportedSqlExecution;
             self.snapshot_import_allowed = false;
@@ -1579,17 +1628,18 @@ pub const Session = struct {
         const pool = self.pool orelse return;
         if (self.slot.held) return;
         if (try pool.tryAcquire(self.io, &self.slot)) return;
-        const deadline = self.deadline_ns.load(.acquire);
+        const hard = self.deadline_ns.load(.acquire);
+        const deadline = self.executionDeadline();
         const queue_deadline = @min(deadline, std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, pool.wait_timeout_ms) * std.time.ns_per_ms);
         // Bound the watchdog by the effective wait and one output deadline.
         // A large configured queue timeout must not pin a failed response.
-        self.setAbsoluteDeadline(@as(i64, @intCast(queue_deadline)) +| @as(i64, self.limits.statement_timeout_ms) * std.time.ns_per_ms);
+        if (self.timer) |timer| timer.update(self.io, @as(i64, @intCast(queue_deadline)) +| @as(i64, self.limits.statement_timeout_ms) * std.time.ns_per_ms);
         try pool.wait(self.io, &self.slot, &self.cancel_requested, .{ .clock = .awake, .raw = .{ .nanoseconds = queue_deadline } });
         if (std.Io.Clock.awake.now(self.io).nanoseconds >= deadline) {
             pool.release(self.io, &self.slot);
             return error.QueryCanceled;
         }
-        self.setAbsoluteDeadline(deadline);
+        if (self.timer) |timer| timer.update(self.io, hard);
     }
 
     fn dispatch(self: *Session, tag: u8, payload: []const u8) !void {
@@ -1702,7 +1752,7 @@ pub const Session = struct {
                 if (count > self.limits.parameters) return error.ProgramLimitExceeded;
                 if (name.len != 0 and self.prepared.contains(name)) return error.DuplicatePreparedStatement;
                 if (!self.prepared.contains(name) and self.prepared.count() >= self.limits.prepared_statements) return error.ProgramLimitExceeded;
-                var arena = std.heap.ArenaAllocator.init(self.alloc);
+                var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
                 var transferred = false;
                 errdefer if (!transferred) arena.deinit();
                 const a = arena.allocator();
@@ -1730,12 +1780,12 @@ pub const Session = struct {
                     }
                     oid.* = if (index < declared.len and declared[index] != 0) declared[index] else if (description.parameter_descriptors.len == oids.len) try values.parameterOid(description.parameter_descriptors[index]) else try values.oid(kind);
                 }
-                const owned_name = try self.alloc.dupe(u8, name);
-                errdefer if (!transferred) self.alloc.free(owned_name);
+                const owned_name = try self.retainedAllocator().dupe(u8, name);
+                errdefer if (!transferred) self.retainedAllocator().free(owned_name);
                 self.removePrepared(name);
                 if (name.len == 0) self.removePortal("");
                 const namespace = try a.dupe(u8, self.request_namespace orelse self.effectiveNamespace());
-                try self.prepared.put(self.alloc, owned_name, .{ .arena = arena, .statement = owned_statement, .parameter_oids = oids, .description = description, .namespace = namespace, .search_path = self.effectiveSearchPath() });
+                try self.prepared.put(self.retainedAllocator(), owned_name, .{ .arena = arena, .statement = owned_statement, .parameter_oids = oids, .description = description, .namespace = namespace, .search_path = self.effectiveSearchPath() });
                 transferred = true;
                 try self.message('1', "");
             },
@@ -1747,10 +1797,10 @@ pub const Session = struct {
                 if (!self.portals.contains(name) and self.portals.count() >= self.limits.portals) return error.ProgramLimitExceeded;
                 // Decoded JSON arrays retain their allocator. Initialize the
                 // portal's arena at its final address before any decoding.
-                const portal = try self.alloc.create(Portal);
+                const portal = try self.retainedAllocator().create(Portal);
                 var transferred = false;
-                errdefer if (!transferred) self.alloc.destroy(portal);
-                portal.* = .{ .arena = .init(self.alloc), .statement = "", .parameters = &.{}, .types = &.{}, .formats = &.{}, .description = .{ .columns = &.{} } };
+                errdefer if (!transferred) self.retainedAllocator().destroy(portal);
+                portal.* = .{ .arena = .init(self.retainedAllocator()), .statement = "", .parameters = &.{}, .types = &.{}, .formats = &.{}, .description = .{ .columns = &.{} } };
                 errdefer if (!transferred) portal.arena.deinit();
                 const a = portal.arena.allocator();
                 const current = description: {
@@ -1795,7 +1845,7 @@ pub const Session = struct {
                 } else false;
                 // Ordinary scalars need no extra region/refcount. Compact
                 // arrays and managed JSON containers require a stable owner.
-                const parameter_owner = if (needs_owner) try frames.Ingress.create(self.alloc, (frames.Limits{}).bytes) else null;
+                const parameter_owner = if (needs_owner) try frames.Ingress.create(self.retainedAllocator(), (frames.Limits{}).bytes) else null;
                 errdefer if (!transferred) if (parameter_owner) |owner| owner.release();
                 const parameter_alloc = if (parameter_owner) |owner| owner.allocator() else a;
                 const native_cells = if (self.source.vtable.native_parameters) try parameter_alloc.alloc(@import("antfly_local_sources").sql_scalar.Datum, count) else null;
@@ -1839,8 +1889,8 @@ pub const Session = struct {
                     .binding_guard = if (current.binding_guard) |guard| try a.dupe(u8, guard) else null,
                     .setting_epoch = current.setting_epoch,
                 };
-                const owned_name = try self.alloc.dupe(u8, name);
-                errdefer if (!transferred) self.alloc.free(owned_name);
+                const owned_name = try self.retainedAllocator().dupe(u8, name);
+                errdefer if (!transferred) self.retainedAllocator().free(owned_name);
                 const namespace = try a.dupe(u8, statement.namespace);
                 self.cursor_epoch = try self.nextCursorEpoch();
                 portal.creation_epoch = self.cursor_epoch;
@@ -1859,7 +1909,7 @@ pub const Session = struct {
                 };
                 // Complete every fallible preparation before retiring an
                 // existing unnamed portal. Publication itself cannot allocate.
-                try self.portals.ensureUnusedCapacity(self.alloc, 1);
+                try self.portals.ensureUnusedCapacity(self.retainedAllocator(), 1);
                 self.removePortal(name);
                 self.portals.putAssumeCapacityNoClobber(owned_name, portal);
                 transferred = true;
@@ -2028,7 +2078,7 @@ pub const Session = struct {
             .prepare => |prepare| {
                 if (self.prepared.contains(prepare.name)) return error.DuplicatePreparedStatement;
                 if (self.prepared.count() >= self.limits.prepared_statements) return error.ProgramLimitExceeded;
-                var arena = std.heap.ArenaAllocator.init(self.alloc);
+                var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
                 errdefer arena.deinit();
                 const a = arena.allocator();
                 const sql = try a.dupe(u8, prepare.statement);
@@ -2039,10 +2089,10 @@ pub const Session = struct {
                 if (prepare.types.len > description.parameter_types.len) return error.InvalidParameter;
                 const oids = try a.alloc(u32, description.parameter_types.len);
                 for (oids, description.parameter_types, 0..) |*oid, kind, index| oid.* = if (description.parameter_descriptors.len == oids.len) try values.parameterOid(description.parameter_descriptors[index]) else try values.oid(kind);
-                const name = try self.alloc.dupe(u8, prepare.name);
-                errdefer self.alloc.free(name);
+                const name = try self.retainedAllocator().dupe(u8, prepare.name);
+                errdefer self.retainedAllocator().free(name);
                 const namespace = try a.dupe(u8, self.request_namespace orelse self.effectiveNamespace());
-                try self.prepared.put(self.alloc, name, .{ .arena = arena, .statement = sql, .parameter_oids = oids, .description = description, .namespace = namespace, .search_path = self.effectiveSearchPath() });
+                try self.prepared.put(self.retainedAllocator(), name, .{ .arena = arena, .statement = sql, .parameter_oids = oids, .description = description, .namespace = namespace, .search_path = self.effectiveSearchPath() });
                 // Map ownership has transferred before writing an acknowledgement.
                 // A failed socket is handled by connection cleanup, never replay.
             },
@@ -2111,7 +2161,7 @@ pub const Session = struct {
         if (!hold and (self.status != .in_transaction or self.session_id == null)) return error.CursorMustBeInTransaction;
         if (self.sql_cursors.contains(name)) return error.DuplicateCursorName;
         if (self.sql_cursors.count() >= self.limits.portals) return error.ProgramLimitExceeded;
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        var arena = std.heap.ArenaAllocator.init(self.retainedAllocator());
         var arena_moved = false;
         defer if (!arena_moved) arena.deinit();
         const description = try self.describe(arena.allocator(), statement, &.{});
@@ -2123,7 +2173,7 @@ pub const Session = struct {
         try req.check();
         const identity = self.identity orelse return error.AuthenticationFailed;
         self.snapshot_import_allowed = false;
-        const stream = if (self.source.vtable.open_stream) |open| try open(self.source.context, self.alloc, identity, req) else null;
+        const stream = if (self.source.vtable.open_stream) |open| try open(self.source.context, self.retainedAllocator(), identity, req) else null;
         var stream_moved = false;
         defer if (!stream_moved) if (stream) |opened| opened.close(opened.context);
         var spool: ?*SharedSpool = null;
@@ -2156,13 +2206,13 @@ pub const Session = struct {
         }
         const owned_statement = try arena.allocator().dupe(u8, statement);
         const session_id = try arena.allocator().dupe(u8, self.session_id orelse "");
-        const key = try self.alloc.dupe(u8, name);
+        const key = try self.retainedAllocator().dupe(u8, name);
         var key_moved = false;
-        defer if (!key_moved) self.alloc.free(key);
+        defer if (!key_moved) self.retainedAllocator().free(key);
         const database = if (self.database) |value| try arena.allocator().dupe(u8, value) else null;
         const namespace = try arena.allocator().dupe(u8, self.request_namespace orelse self.effectiveNamespace());
         self.cursor_epoch = try self.nextCursorEpoch();
-        try self.sql_cursors.put(self.alloc, key, .{ .arena = arena, .statement = owned_statement, .description = description, .authority = buffered_authority, .stream = stream, .session_id = session_id, .scroll = scroll, .hold = hold, .binary = binary, .committed = hold and self.status == .idle, .spool = spool, .exhausted = stream == null, .database = database, .namespace = namespace, .search_path = self.effectiveSearchPath(), .creation_epoch = self.cursor_epoch });
+        try self.sql_cursors.put(self.retainedAllocator(), key, .{ .arena = arena, .statement = owned_statement, .description = description, .authority = buffered_authority, .stream = stream, .session_id = session_id, .scroll = scroll, .hold = hold, .binary = binary, .committed = hold and self.status == .idle, .spool = spool, .exhausted = stream == null, .database = database, .namespace = namespace, .search_path = self.effectiveSearchPath(), .creation_epoch = self.cursor_epoch });
         key_moved = true;
         arena_moved = true;
         stream_moved = true;
@@ -2184,7 +2234,7 @@ pub const Session = struct {
     fn newCursorSpool(self: *Session) !*SharedSpool {
         if (self.cursor_budget == null) {
             const budget = try self.alloc.create(Budget);
-            budget.* = .{ .child = self.alloc, .limit = @min(self.limits.cursor_bytes, self.limits.connection_bytes) };
+            budget.* = .{ .child = self.retainedAllocator(), .limit = @min(self.limits.cursor_bytes, self.limits.connection_bytes) };
             self.cursor_budget = budget;
         }
         return SharedSpool.create(self.cursor_budget.?) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
@@ -2464,7 +2514,7 @@ pub const Session = struct {
 
     fn removeSqlCursor(self: *Session, name: []const u8) void {
         if (self.sql_cursors.fetchRemove(name)) |entry| {
-            self.alloc.free(entry.key);
+            self.retainedAllocator().free(entry.key);
             var cursor = entry.value;
             if (cursor.stream) |stream| stream.close(stream.context);
             if (cursor.spool) |spool| spool.release();
@@ -2475,7 +2525,7 @@ pub const Session = struct {
     fn clearSqlCursors(self: *Session) void {
         var iterator = self.sql_cursors.iterator();
         while (iterator.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
+            self.retainedAllocator().free(entry.key_ptr.*);
             if (entry.value_ptr.stream) |stream| stream.close(stream.context);
             if (entry.value_ptr.spool) |spool| spool.release();
             entry.value_ptr.arena.deinit();
@@ -2485,7 +2535,7 @@ pub const Session = struct {
 
     fn removePrepared(self: *Session, name: []const u8) void {
         if (self.prepared.fetchRemove(name)) |entry| {
-            self.alloc.free(entry.key);
+            self.retainedAllocator().free(entry.key);
             var value = entry.value;
             value.deinit();
         }
@@ -2494,7 +2544,7 @@ pub const Session = struct {
     fn clearPrepared(self: *Session) void {
         var it = self.prepared.iterator();
         while (it.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
+            self.retainedAllocator().free(entry.key_ptr.*);
             entry.value_ptr.deinit();
         }
         self.prepared.clearRetainingCapacity();
@@ -2508,13 +2558,13 @@ pub const Session = struct {
         const name = self.portals.keys()[i];
         const portal = self.portals.values()[i];
         self.portals.swapRemoveAt(i);
-        self.alloc.free(name);
+        self.retainedAllocator().free(name);
         if (portal.stream) |stream| stream.close(stream.context);
         if (portal.result) |*result| result.deinit();
         if (portal.parameter_owner) |owner| owner.release();
         if (portal.cursor_capture) |*capture| capture.deinit();
         portal.arena.deinit();
-        self.alloc.destroy(portal);
+        self.retainedAllocator().destroy(portal);
     }
 
     fn clearPortals(self: *Session) void {

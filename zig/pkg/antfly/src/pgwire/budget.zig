@@ -19,10 +19,35 @@
 //! The budget must keep its address until all workers and response leases close.
 const std = @import("std");
 
+/// The ordinary part of a listener budget is shared across connections. Each
+/// admitted connection also has a private allowance for protocol cleanup.
+pub const Shared = struct {
+    limit: usize,
+    used: std.atomic.Value(usize) = .init(0),
+    control_used: std.atomic.Value(usize) = .init(0),
+
+    pub fn reserve(self: *Shared, bytes: usize) bool {
+        var current = self.used.load(.monotonic);
+        while (bytes <= self.limit - current) {
+            current = self.used.cmpxchgWeak(current, current + bytes, .monotonic, .monotonic) orelse return true;
+        }
+        return false;
+    }
+
+    pub fn release(self: *Shared, bytes: usize) void {
+        const previous = self.used.fetchSub(bytes, .monotonic);
+        std.debug.assert(previous >= bytes);
+    }
+};
+
 pub const Budget = struct {
     child: std.mem.Allocator,
     limit: usize,
     used: usize = 0,
+    shared: ?*Shared = null,
+    control_limit: usize = 0,
+    control_used: usize = 0,
+    control: std.atomic.Value(bool) = .init(false),
     mutex: std.atomic.Mutex = .unlocked,
 
     fn lock(self: *Budget) void {
@@ -33,23 +58,57 @@ pub const Budget = struct {
         return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
+    // Called under the connection lock. Cleanup credit is fungible within
+    // this connection and is returned first when any backing memory retires.
+    fn charge(self: *Budget, bytes: usize) bool {
+        const control = self.control.load(.acquire);
+        const limit = if (control) self.limit else self.limit - self.control_limit;
+        if (bytes > limit -| self.used) return false;
+        if (self.shared) |shared| {
+            if (!shared.reserve(bytes)) {
+                if (!control or bytes > self.control_limit - self.control_used) return false;
+                self.control_used += bytes;
+                _ = shared.control_used.fetchAdd(bytes, .monotonic);
+            }
+        }
+        self.used += bytes;
+        return true;
+    }
+
+    fn refund(self: *Budget, bytes: usize) void {
+        if (self.shared) |shared| {
+            const protected = @min(bytes, self.control_used);
+            if (protected != 0) {
+                self.control_used -= protected;
+                _ = shared.control_used.fetchSub(protected, .monotonic);
+            }
+            shared.release(bytes - protected);
+        }
+        self.used -= bytes;
+    }
+
     fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *Budget = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
-        if (len > self.limit - self.used) return null;
-        const result = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
-        self.used += len;
-        return result;
+        if (!self.charge(len)) return null;
+        return self.child.rawAlloc(len, alignment, ret_addr) orelse {
+            self.refund(len);
+            return null;
+        };
     }
 
     fn resize(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *Budget = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
-        if (new_len > memory.len and new_len - memory.len > self.limit - self.used) return false;
-        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        self.used = self.used - memory.len + new_len;
+        const growth = new_len -| memory.len;
+        if (growth != 0 and !self.charge(growth)) return false;
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) {
+            self.refund(growth);
+            return false;
+        }
+        if (new_len < memory.len) self.refund(memory.len - new_len);
         return true;
     }
 
@@ -57,9 +116,13 @@ pub const Budget = struct {
         const self: *Budget = @ptrCast(@alignCast(raw));
         self.lock();
         defer self.mutex.unlock();
-        if (new_len > memory.len and new_len - memory.len > self.limit - self.used) return null;
-        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        self.used = self.used - memory.len + new_len;
+        const growth = new_len -| memory.len;
+        if (growth != 0 and !self.charge(growth)) return null;
+        const result = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse {
+            self.refund(growth);
+            return null;
+        };
+        if (new_len < memory.len) self.refund(memory.len - new_len);
         return result;
     }
 
@@ -68,7 +131,7 @@ pub const Budget = struct {
         self.lock();
         defer self.mutex.unlock();
         self.child.rawFree(memory, alignment, ret_addr);
-        self.used -= memory.len;
+        self.refund(memory.len);
     }
 };
 
@@ -132,4 +195,22 @@ test "pgwire nested connection budgets serialize concurrent allocation and recla
     try std.testing.expect(!worker.failure.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), budget.used);
     try std.testing.expectEqual(@as(usize, 0), parent.used);
+}
+
+test "pgwire cleanup can borrow private credit at the shared session limit" {
+    var shared = Shared{ .limit = 16 };
+    var a = Budget{ .child = std.testing.allocator, .limit = 24, .control_limit = 8, .shared = &shared };
+    var b = Budget{ .child = std.testing.allocator, .limit = 24, .control_limit = 8, .shared = &shared };
+    const held = try a.allocator().alloc(u8, 16);
+    try std.testing.expectError(error.OutOfMemory, b.allocator().alloc(u8, 1));
+    a.control.store(true, .release);
+    const cleanup = try a.allocator().alloc(u8, 8);
+    try std.testing.expectEqual(@as(usize, 8), shared.control_used.load(.monotonic));
+    try std.testing.expectError(error.OutOfMemory, a.allocator().alloc(u8, 1));
+    a.allocator().free(held);
+    a.allocator().free(cleanup);
+    const reused = try b.allocator().alloc(u8, 16);
+    b.allocator().free(reused);
+    try std.testing.expectEqual(@as(usize, 0), shared.used.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), shared.control_used.load(.monotonic));
 }

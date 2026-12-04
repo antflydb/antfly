@@ -3288,6 +3288,113 @@ test "pgwire shared deadlines expire incomplete startups while an authenticated 
     try expectPoolReady(&reader.interface, 'T', null);
 }
 
+test "pgwire statement timeout returns 57014 and the same connection remains usable" {
+    const io = std.testing.io;
+    var mock: Mock = .{ .blocked = true };
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .limits = .{ .statement_timeout_ms = 2000 },
+    });
+    defer listener.deinit();
+    const client = try listener.address().connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = client.reader(io, &buf);
+    _ = try clientStartup(client, &reader.interface);
+    var writer = client.writer(io, &.{});
+    try frame(&writer.interface, 'Q', "SET statement_timeout = 40\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+    try sendQuery(client);
+    try expectPoolReady(&reader.interface, 'I', "57014");
+    try std.testing.expect(mock.canceled.load(.acquire));
+    try frame(&writer.interface, 'Q', "SHOW statement_timeout\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'I', null);
+    try std.testing.expectEqual(@as(u64, 0), listener.stats().expired_execution_total);
+}
+
+test "pgwire retained saturation permits Close Sync and rollback and credits the peer" {
+    const io = std.testing.io;
+    var mock: Mock = .{};
+    var listener = try @import("server.zig").start(std.testing.allocator, .{
+        .io = io,
+        .backend = mock.source(),
+        .bind_port = 0,
+        .max_retained_bytes = 48 << 10,
+    });
+    defer listener.deinit();
+    const owner = try listener.address().connect(io, .{ .mode = .stream });
+    defer owner.close(io);
+    const peer = try listener.address().connect(io, .{ .mode = .stream });
+    defer peer.close(io);
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    var reader = owner.reader(io, &a);
+    var peer_reader = peer.reader(io, &b);
+    _ = try clientStartup(owner, &reader.interface);
+    _ = try clientStartup(peer, &peer_reader.interface);
+    var writer = owner.writer(io, &.{});
+    var peer_writer = peer.writer(io, &.{});
+    // Give both sessions the same map capacity before exercising contention.
+    try parse(&peer_writer.interface, "warm", "SELECT n FROM t", false);
+    try frame(&peer_writer.interface, 'C', "Swarm\x00");
+    try frame(&peer_writer.interface, 'S', "");
+    try peer_writer.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'I', null);
+    var sql: [8192]u8 = @splat(' ');
+    @memcpy(sql[0.."SELECT n FROM t".len], "SELECT n FROM t");
+    for (0..16) |i| {
+        const name = [1]u8{@intCast('a' + i)};
+        try parse(&writer.interface, &name, &sql, false);
+        try frame(&writer.interface, 'S', "");
+        try writer.interface.flush();
+        var reply = try replicationRead(&reader.interface);
+        defer reply.deinit();
+        if (reply.tag == 'E') {
+            try std.testing.expect(i > 0);
+            try std.testing.expect(std.mem.indexOf(u8, reply.bytes, "53200") != null);
+            try expectPoolReady(&reader.interface, 'I', null);
+            break;
+        }
+        try std.testing.expectEqual(@as(u8, '1'), reply.tag);
+        try expectPoolReady(&reader.interface, 'I', null);
+    } else return error.ExpectedRetainedLimit;
+
+    try parse(&peer_writer.interface, "p", &sql, false);
+    try frame(&peer_writer.interface, 'S', "");
+    try peer_writer.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'I', "53200");
+    const before = listener.stats();
+    try std.testing.expect(before.retained_bytes <= before.retained_limit_bytes);
+    try std.testing.expect(before.session_bytes >= before.retained_bytes);
+    try frame(&writer.interface, 'Q', "BEGIN\x00");
+    try writer.interface.flush();
+    try expectPoolReady(&reader.interface, 'T', null);
+    // Hold all remaining ordinary heap credit across the cleanup frames.
+    // This models another connection with an in-flight response arena.
+    {
+        const memory = &listener.state.?.memory;
+        const occupied = memory.limit - memory.used.load(.monotonic);
+        try std.testing.expect(memory.reserve(occupied));
+        defer memory.release(occupied);
+        try frame(&writer.interface, 'Q', "ROLLBACK\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+        try frame(&writer.interface, 'C', "Sa\x00");
+        try frame(&writer.interface, 'S', "");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+    }
+    try std.testing.expect(listener.stats().retained_bytes < before.retained_bytes);
+    try parse(&peer_writer.interface, "p", &sql, false);
+    try frame(&peer_writer.interface, 'S', "");
+    try peer_writer.interface.flush();
+    try expectPoolReady(&peer_reader.interface, 'I', null);
+}
+
 test "pgwire expiry joins a backend that translates task cancellation to a query error" {
     const io = std.testing.io;
     var entered: std.Io.Event = .unset;
