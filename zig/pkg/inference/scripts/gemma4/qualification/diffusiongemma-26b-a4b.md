@@ -125,6 +125,22 @@ The two-layer Q6_K fixture uses Q8_0 for the down projection because its reducti
 
 The full expert-only Q8_0 text GGUF on Glowworm is 29,130,224,896 bytes with SHA-256 `e966d83b48e23c7daeb52905f9eed5710a939ec6baf7db5070a2234d3d270b20`. Verification against the BF16 source found all 692 tensor names and dimensions intact, all 60 expert tensors in Q8_0, and the remaining 632 payloads byte-identical.
 
+To reproduce the Q8_0 artifact, use the BF16 text GGUF above and the quantizer and Python GGUF reader from fork revision `1093adc1d29917ea740f5bd21cde3e0d6bda3909`. The 209 preservation rules generated from the BF16 metadata matched the conversion run’s rules exactly.
+
+```sh
+python3 - <<'PYTHON' > preserve-dense.txt
+import re
+from gguf import GGUFReader
+
+for tensor in GGUFReader("text-bf16.gguf").tensors:
+    if tensor.tensor_type.name == "BF16" and not tensor.name.endswith("_exps.weight"):
+        print(re.escape(tensor.name) + "=bf16")
+PYTHON
+llama-quantize --tensor-type-file preserve-dense.txt --token-embedding-type bf16 \
+  text-bf16.gguf text-expert-q8_0.gguf Q8_0 8
+```
+
+
 ### Native complete encoder and decoder layers
 
 The Zig layer now computes input normalization, attention, both FFN branches, route selection, residual and output scaling directly from the BF16 GGUF. The bounded expert implementation uploads the selected expert slices, executes the three projections on the GPU and accumulates the weighted outputs on the host. The encoder publishes updated layer KV after the complete layer succeeds. Refinement borrows that prefix.
@@ -480,3 +496,5 @@ The public macOS binary built on Stinkbug ran locally on the 36 GiB M4 Max. Usin
 The LSM request committed two 256-token blocks over 25 refinement passes and stopped at the length limit. Its 45 prompt IDs, 512 output IDs and streamed stdout bytes matched the earlier Metal development CLI. Time to the first committed block was 1,061.179 s. The separately measured diffusion-fork median was 494.783 s after preparation for the same prompt and output length in 24 passes. Each public CLI input ran once, with CPU compilation on the host. The separately rebuilt retry-corrected CLI requires its own measurement. [Public Metal timings and token digests](diffusiongemma-public-metal.csv)
 
 A three-second macOS stack sample during the public two-block LSM run found 1,155 of 1,231 main-thread samples in the encoder. The three expert projections accounted for 436 samples making F32 weights device-resident, including 320 waiting for Metal upload command buffers. Positional file reads accounted for 144 samples. These counts describe one encoder interval. [Main-thread sample counts](diffusiongemma-metal-encoder-sample.csv)
+
+For new CLI runs, `--json-timing` records `media_projection_ns` within `load_and_prompt_ns`. After preparation, `prompt_prefill_ns` measures encoding the original prompt, `refinement_ns` sums canvas initialization and refinement through each commit decision, and `committed_block_encode_ns` measures encoding finalized blocks into KV before the next block. A one-block request records zero for committed-block encoding. These are host elapsed durations with the synchronization already required by generation.

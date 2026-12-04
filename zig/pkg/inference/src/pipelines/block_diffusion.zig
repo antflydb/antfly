@@ -17,6 +17,7 @@
 // Intermediate canvas IDs never enter the encoder cache. The caller encodes
 // the final argmax IDs once and supplies a fresh canvas for the next block.
 const std = @import("std");
+const monotonicNs = @import("antfly_platform").time.monotonicNs;
 
 pub const model = @import("../architectures/diffusion_gemma.zig");
 
@@ -161,6 +162,11 @@ pub const Generation = struct {
     emitted_tokens: usize = 0,
     committed_blocks: usize = 0,
     decoder_passes: usize = 0,
+    // Host elapsed time at phase boundaries, including any device waits already
+    // required by that phase. No extra GPU synchronization is introduced.
+    prompt_prefill_ns: u64 = 0,
+    refinement_ns: u64 = 0,
+    committed_block_encode_ns: u64 = 0,
     reason: enum { length, eos } = .length,
 };
 
@@ -384,11 +390,14 @@ pub fn generate(request: anytype, max_new_tokens: usize, eos_ids: []const u32, c
     var result: Generation = .{};
     try request.check();
     if (max_new_tokens == 0) return result;
+    const prefill_start = monotonicNs();
     try request.encodePrompt();
+    result.prompt_prefill_ns = monotonicNs() - prefill_start;
     var canvas: Tokens = undefined;
     var pass: Pass = undefined;
     while (result.emitted_tokens < max_new_tokens) {
         try request.check();
+        const refinement_start = monotonicNs();
         try request.beginCanvas(&canvas);
         var refinement: Refinement = .{};
         while (true) {
@@ -398,6 +407,7 @@ pub fn generate(request: anytype, max_new_tokens: usize, eos_ids: []const u32, c
             if (try refinement.advance(config, &pass.entropy, &pass.argmax, &pass.sampled, &pass.noise, &canvas) == .commit) break;
         }
         try request.check();
+        result.refinement_ns += monotonicNs() - refinement_start;
         const remaining = max_new_tokens - result.emitted_tokens;
         var count: usize = @min(remaining, canvas_length);
         for (canvas[0..count], 0..) |token, i| {
@@ -412,7 +422,9 @@ pub fn generate(request: anytype, max_new_tokens: usize, eos_ids: []const u32, c
         result.committed_blocks += 1;
         if (result.reason == .eos or result.emitted_tokens == max_new_tokens) break;
         try request.check();
+        const encode_start = monotonicNs();
         try request.encodeBlock(&canvas);
+        result.committed_block_encode_ns += monotonicNs() - encode_start;
     }
     return result;
 }

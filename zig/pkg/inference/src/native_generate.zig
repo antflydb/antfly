@@ -8385,10 +8385,12 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
 
 fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, initial_ids: []const i64, rendered: []const u8, start: u64, media_inputs: *const DiffusionMediaInputs, encoding: DiffusionPromptEncoding, budget: *runtime.tier.memory.RunBudget) !void {
     const diffusion = @import("pipelines/block_diffusion.zig");
+    const projection_start = platform.time.monotonicNs();
     var projected = if (media_inputs.count != 0) try DiffusionMediaInputs.Projector.encodeProjectedImagesWithResample(cb, allocator, media_inputs.projector.?, media_inputs.bytes[0..media_inputs.count], .torchvision_bicubic) else null;
     defer if (projected) |*rows| rows.deinit();
     var video = if (media_inputs.video) |bytes| try @import("pipelines/gemma4_video.zig").encode(cb, .{ .run_budget = budget, .explicit_scratch_limit = opts.scratch_budget_mb }, allocator, media_inputs.projector, bytes) else null;
     defer if (video) |*v| v.deinit();
+    const media_projection_ns = if (projected != null or video != null) platform.time.monotonicNs() - projection_start else 0;
     const video_ids = if (video) |v| ids: {
         const prompt = try @import("architectures/gemma4_multimodal.zig").expandDiffusionVideoPrompt(allocator, rendered, v.timestamps_us, v.images.tokens_per_image);
         defer allocator.free(prompt);
@@ -8492,6 +8494,10 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
             .decoder_passes = result.decoder_passes,
             .finish_reason = @tagName(result.reason),
             .load_and_prompt_ns = loaded_at - start,
+            .media_projection_ns = media_projection_ns,
+            .prompt_prefill_ns = result.prompt_prefill_ns,
+            .refinement_ns = result.refinement_ns,
+            .committed_block_encode_ns = result.committed_block_encode_ns,
             .request_ns = finished - loaded_at,
             .total_ns = finished - start,
             .first_commit_ns = if (sink.first) |at| at - start else null,
