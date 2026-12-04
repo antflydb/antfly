@@ -530,12 +530,13 @@ pub const Manager = struct {
         // below this boundary can exist without a directory or pattern owner.
         if (self.dir == null and self.pattern_file == null and self.patterns.items.len == 0) {
             self.patterns.deinit(self.allocator());
+            self.patterns = .empty;
             return;
         }
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
         for (self.patterns.items) |pattern| pattern.close(pattern.ptr);
-        self.patterns.deinit(self.alloc);
+        self.patterns.deinit(self.allocator());
         self.patterns = .empty;
         if (self.pattern_file) |file| {
             file.close();
@@ -11204,4 +11205,15 @@ test "SQL document read failures survive columnar spill without entering persist
         try std.testing.expectError(error.SqlNumericOutOfRange, held.demand());
         try std.testing.expectEqualStrings("ok", (try block.cell(1, 0)).value.string);
     }
+}
+
+test "SQL memory-only spill manager can retire twice with reserved pattern capacity" {
+    var unused: u8 = 0;
+    var manager = initSearchSpill(std.testing.allocator, undefined, &unused, struct {
+        fn check(_: *anyopaque) !void {}
+    }.check);
+    try manager.patterns.ensureTotalCapacity(manager.allocator(), 4);
+    manager.deinit();
+    try std.testing.expectEqual(@as(usize, 0), manager.patterns.capacity);
+    manager.deinit();
 }

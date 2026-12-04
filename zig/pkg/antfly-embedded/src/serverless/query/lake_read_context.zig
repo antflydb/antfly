@@ -191,6 +191,24 @@ pub const Context = struct {
         if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return true;
         return if (self.cancellation) |token| token.isCancelled() else false;
     }
+    pub fn sha256(self: Context, bytes: []const u8) ![32]u8 {
+        if (self.cancellation == null and self.deadline_ns == null and self.checkpoint == null and self.additional_checkpoint == null) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            return digest;
+        }
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            try self.ensureActive();
+            const len = @min(@as(usize, 256 * 1024), bytes.len - offset);
+            hash.update(bytes[offset..][0..len]);
+            offset += len;
+        }
+        const digest = hash.finalResult();
+        try self.ensureActive();
+        return digest;
+    }
     pub fn ensureActive(self: Context) !void {
         // The scoped deadline remains precise when an in-flight transport
         // adapter reports that same expiration through a boolean callback.

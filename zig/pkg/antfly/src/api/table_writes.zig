@@ -49355,6 +49355,108 @@ fn implementationTests() type {
             try std.testing.expectEqual(primary_after_idle.manifest_writes, primary_after_recheck.manifest_writes);
         }
 
+        test "LSM table maintenance selection compares offered foreground writes and cold service" {
+            const Cache = ProvisionedTableWriteCache;
+            const Mode = enum { current, fair, window };
+            const Fixture = struct {
+                noinline fn open(a: std.mem.Allocator, path: []const u8) !db_mod.DB {
+                    return db_mod.DB.open(a, path, .{ .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false });
+                }
+                noinline fn close(db: *db_mod.DB) void {
+                    db.close();
+                }
+
+                fn candidate(cache: *Cache, stamps: []usize, turn: usize, mode: Mode) ?Cache.CachedDb {
+                    if (mode == .current) return cache.leaseLsmMaintenanceDueLocked() orelse cache.leaseLsmMaintenanceRoundBestEffortLocked();
+                    // Use two windows so a small physical fixture exercises a full sweep.
+                    const width = if (mode == .window) cache.entries.items.len / 2 else cache.entries.items.len;
+                    const windows = cache.entries.items.len / width;
+                    const start = turn % windows * width;
+                    const fair_turn = turn / windows % 2 == 1;
+                    var chosen: ?usize = null;
+                    var best_due = false;
+                    var best_score: u64 = 0;
+                    for (cache.entries.items[start..][0..width], start..) |entry, i| {
+                        const due = if (entry.db.nextLsmMaintenanceWakeDelayNsBestEffort()) |delay| delay == 0 else false;
+                        const score = if (entry.bulk_ingest_session_open or entry.db.hasActiveDenseBulkWork()) 0 else entry.db.lsmMaintenanceDebtHint();
+                        if (!due and score == 0) continue;
+                        if (chosen) |prev| {
+                            if (fair_turn and stamps[i] != stamps[prev]) {
+                                if (stamps[i] > stamps[prev]) continue;
+                            } else if (due != best_due) {
+                                if (!due) continue;
+                            } else if (score < best_score or (score == best_score and stamps[i] >= stamps[prev])) continue;
+                        }
+                        chosen = i;
+                        best_due = due;
+                        best_score = score;
+                    }
+                    const index = chosen orelse return null;
+                    stamps[index] = turn + 1;
+                    return cache.leaseEntryLocked(cache.entries.items[index]);
+                }
+            };
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var cache = Cache.init(alloc);
+            defer cache.deinit();
+            var entries: [8]Cache.Entry = undefined;
+            var initialized: usize = 0;
+            defer {
+                cache.entries.clearRetainingCapacity();
+                for (entries[0..initialized]) |*entry| {
+                    std.debug.assert(entry.active_leases == 0);
+                    entry.db.source_pin_cleanup.epoch.store(0, .release);
+                    Fixture.close(&entry.db);
+                }
+            }
+            for (&entries, 0..) |*entry, i| {
+                const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/table-{d}", .{ tmp.sub_path, i });
+                defer alloc.free(path);
+                entry.* = .{ .group_id = i, .lsm_root_generation = 1, .table_name = @constCast("docs"), .managed_config_fingerprint = @splat(0), .db = try Fixture.open(alloc, path), .bulk_ingest_session_open = i == entries.len - 1 };
+                initialized += 1;
+                entry.db.source_pin_cleanup.next_ns.store(if (i == 0) 0 else std.math.maxInt(u64), .release);
+                entry.db.source_pin_cleanup.epoch.store(1, .release);
+                try cache.entries.append(alloc, entry);
+            }
+            // Rotate run order so each policy is first, middle, and last once.
+            for ([_]Mode{ .current, .fair, .window, .fair, .window, .current, .window, .current, .fair }, 0..) |mode, run| {
+                var stamps: [entries.len]usize = @splat(0);
+                var serviced: [entries.len]usize = @splat(0);
+                var last: [entries.len]usize = @splat(0);
+                var max_gap: usize = 0;
+                var foreground: [128]u64 = undefined;
+                var selection: [foreground.len]u64 = undefined;
+                for (&foreground, &selection, 0..) |*elapsed, *select_ns, turn| {
+                    var buf: [48]u8 = undefined;
+                    const value = try std.fmt.bufPrint(&buf, "{{\"turn\":{d}}}", .{turn});
+                    const offered = platform_time.monotonicNs();
+                    var choice = Fixture.candidate(&cache, &stamps, turn, mode).?;
+                    const i = choice.entry.?.group_id;
+                    choice.deinit(alloc);
+                    select_ns.* = platform_time.monotonicNs() - offered;
+                    // The first table stays due. All other eligible tables retain
+                    // positive debt, including when a selected worker makes no progress.
+                    serviced[i] += 1;
+                    last[i] = turn + 1;
+                    for (last[1 .. entries.len - 1]) |previous| max_gap = @max(max_gap, turn + 1 - previous);
+                    try entries[0].db.batch(.{ .writes = &.{.{ .key = "foreground", .value = value }}, .sync_level = .write });
+                    elapsed.* = platform_time.monotonicNs() - offered;
+                }
+                std.mem.sort(u64, &foreground, {}, std.sort.asc(u64));
+                std.mem.sort(u64, &selection, {}, std.sort.asc(u64));
+                std.debug.print("sample={d} lsm_selection={s} hot_attempts={d} max_cold_gap_rounds={d} selection_p95_ns={d} select_and_write_p95_ns={d}\n", .{
+                    run / 3, @tagName(mode), serviced[0], max_gap, selection[121], foreground[121],
+                });
+                try std.testing.expectEqual(@as(usize, 0), serviced[entries.len - 1]);
+                if (mode == .current) try std.testing.expectEqual(foreground.len, max_gap) else {
+                    try std.testing.expect(max_gap <= 2 * entries.len);
+                    for (serviced[0 .. entries.len - 1]) |attempts| try std.testing.expect(attempts > 0);
+                }
+            }
+        }
+
         test "maintenance lease batch releases all pins on every allocation failure" {
             const Fixture = struct {
                 fn run(alloc: std.mem.Allocator) !void {

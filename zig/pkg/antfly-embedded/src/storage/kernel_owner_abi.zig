@@ -82,7 +82,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 140 exposes resolver publication admission in replay status.
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
 /// Reconciliation returns whether a durably advanced repair is ready for another slice.
-pub const abi_version: u32 = 142;
+// The immutable state header and DB maintenance owners have new lifetime metadata.
+pub const abi_version: u32 = 143;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
