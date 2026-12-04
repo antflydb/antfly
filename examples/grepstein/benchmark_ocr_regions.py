@@ -98,13 +98,16 @@ def run(args):
         for i, case in enumerate(cases):
             pdf = args.manifest.parent / case["pdf"]
             with pdf.open("rb") as fp:
-                if hashlib.file_digest(fp, "sha256").hexdigest() != case["sha256"]:
+                digest = hashlib.sha256()
+                for block in iter(lambda: fp.read(1 << 20), b""):
+                    digest.update(block)
+                if digest.hexdigest() != case["sha256"]:
                     raise ValueError("source digest mismatch")
             image = crop_page(pdf, case["page"], case["bbox"], folder)
-            for variant in (("baseline", 0), ("oriented", case["angle"]))[
-                :: 1 if i % 2 == 0 else -1
-            ]:
-                name, angle = variant
+            variants = [("baseline", 0), ("oriented", case["angle"])]
+            if i % 2:
+                variants.reverse()
+            for name, angle in variants:
                 if not math.isfinite(angle) or abs(angle) > 180:
                     raise ValueError("invalid orientation")
                 start = time.monotonic()
