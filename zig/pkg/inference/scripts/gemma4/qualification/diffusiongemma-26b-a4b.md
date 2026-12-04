@@ -107,3 +107,14 @@ On the 11-token text fixture, the native output after the attention output proje
 ### Normalized and learned expert routing weights
 
 The native layer now selects eight experts per token from its checkpoint router logits, renormalizes their probabilities and applies each selected expert's learned `ffn_down_exps.scale`. The sampled checkpoint tests use the shared host selector after GPU logit computation when the backend declines device selection. Each aligned expert ID is compared against the Transformers hook's final scaled weight. Across encoder sliding/full and decoder sliding/full, 87/88, 88/88, 2,029/2,048 and 2,015/2,048 selected IDs aligned. CUDA relative L2 for the aligned weights rounded to 0.000000 in all four cases. Metal measured 0.000000, 0.000000, 0.000595 and 0.000363. The mismatched selections at tied cutoffs still need end-to-end expert-output comparison. The Metal BF16 subset including the learned scales has SHA-256 `3da46c20179067d4cc774f0330ad2451c6ea15e6eb17b1dffa4830bdd9713635`.
+
+### Routed branch precision with fixed reference routes
+
+Glowworm replayed the experts for sliding layer 0 and full-attention layer 5 using the Transformers fixture residual, expert IDs and scaled routing weights. Both GGUF variants used the same PyTorch CUDA BF16 computation and checkpoint pre/post RMS norms. The expert-only Q4_0 weights were unpacked before the BF16 projections. Each 11-position encoder case activated 40 distinct experts. The 256-position decoder activated 71 experts in layer 0 and 65 in layer 5. [Per-layer errors and cosine similarities](diffusiongemma-expert-quantization.csv)
+
+| Routed output relative L2 vs Transformers | Encoder layer 0 | Encoder layer 5 | Decoder layer 0 | Decoder layer 5 |
+|---|---:|---:|---:|---:|
+| BF16 GGUF | 0.00440 | 0.00423 | 0.00420 | 0.00419 |
+| Expert-only Q4_0 GGUF | 0.06704 | 0.07677 | 0.04353 | 0.04480 |
+
+These differences arise with identical routing decisions and measure one branch before the shared FFN and residual addition. The BF16 replay provides a layer-level reference for native execution. Whole-model output quality still requires qualification.
