@@ -37,6 +37,9 @@ class DocumentExtractionOcrConfig:
             quality (DocumentExtractionTextQualityConfig | Unset): Text-quality thresholds. `native_text.quality` assesses
                 native document text and selects fallback independently of whether OCR is configured; `ocr.quality` assesses OCR
                 output. Quality flags are not guarantees of correct reading order or complete document semantics.
+            recovery_model (str | Unset): Immutable Antfly reader model for bounded PDF OCR recovery after truncation.
+                Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the
+                primary endpoint and effective request settings. Part of the extraction recipe.
     """
 
     reader: DocumentExtractionReaderConfig | Unset = UNSET
@@ -45,6 +48,7 @@ class DocumentExtractionOcrConfig:
     prompt: str | Unset = UNSET
     render: DocumentExtractionRenderConfig | Unset = UNSET
     quality: DocumentExtractionTextQualityConfig | Unset = UNSET
+    recovery_model: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -70,6 +74,8 @@ class DocumentExtractionOcrConfig:
         if not isinstance(self.quality, Unset):
             quality = self.quality.to_dict()
 
+        recovery_model = self.recovery_model
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update({})
@@ -85,6 +91,8 @@ class DocumentExtractionOcrConfig:
             field_dict["render"] = render
         if quality is not UNSET:
             field_dict["quality"] = quality
+        if recovery_model is not UNSET:
+            field_dict["recovery_model"] = recovery_model
 
         return field_dict
 
@@ -133,6 +141,8 @@ class DocumentExtractionOcrConfig:
         else:
             quality = DocumentExtractionTextQualityConfig.from_dict(_quality)
 
+        recovery_model = d.pop("recovery_model", UNSET)
+
         document_extraction_ocr_config = cls(
             reader=reader,
             generator=generator,
@@ -140,6 +150,7 @@ class DocumentExtractionOcrConfig:
             prompt=prompt,
             render=render,
             quality=quality,
+            recovery_model=recovery_model,
         )
 
         document_extraction_ocr_config.additional_properties = d

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.inference_text_region_coordinate_space import InferenceTextRegionCoordinateSpace
 from ..models.inference_text_region_origin import InferenceTextRegionOrigin
 from ..types import UNSET, Unset
 
@@ -38,6 +39,8 @@ class InferenceTextRegion:
         fields (InferenceTextRegionFieldsType0 | None | Unset): Structured output owned by this region.
         confidence (float | Unset): Recognition confidence score (0-1)
         label (str | Unset): Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space (InferenceTextRegionCoordinateSpace | Unset): Coordinate convention reported by the reader for
+            this region of the supplied image.
     """
 
     text: str
@@ -51,6 +54,7 @@ class InferenceTextRegion:
     fields: InferenceTextRegionFieldsType0 | None | Unset = UNSET
     confidence: float | Unset = UNSET
     label: str | Unset = UNSET
+    coordinate_space: InferenceTextRegionCoordinateSpace | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -109,6 +113,10 @@ class InferenceTextRegion:
 
         label = self.label
 
+        coordinate_space: str | Unset = UNSET
+        if not isinstance(self.coordinate_space, Unset):
+            coordinate_space = self.coordinate_space.value
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -135,6 +143,8 @@ class InferenceTextRegion:
             field_dict["confidence"] = confidence
         if label is not UNSET:
             field_dict["label"] = label
+        if coordinate_space is not UNSET:
+            field_dict["coordinate_space"] = coordinate_space
 
         return field_dict
 
@@ -228,6 +238,13 @@ class InferenceTextRegion:
 
         label = d.pop("label", UNSET)
 
+        _coordinate_space = d.pop("coordinate_space", UNSET)
+        coordinate_space: InferenceTextRegionCoordinateSpace | Unset
+        if isinstance(_coordinate_space, Unset):
+            coordinate_space = UNSET
+        else:
+            coordinate_space = InferenceTextRegionCoordinateSpace(_coordinate_space)
+
         inference_text_region = cls(
             text=text,
             bbox=bbox,
@@ -240,6 +257,7 @@ class InferenceTextRegion:
             fields=fields,
             confidence=confidence,
             label=label,
+            coordinate_space=coordinate_space,
         )
 
         inference_text_region.additional_properties = d

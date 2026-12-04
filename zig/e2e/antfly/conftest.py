@@ -1808,6 +1808,7 @@ class PdfOcrE2EServer:
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
+        self.recovery_model: str | None = None
         self.recovery_crop_text: str | None = None
         self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
@@ -1817,49 +1818,51 @@ class PdfOcrE2EServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith(f"{INFERENCE_PUBLIC_API_ROOT}/models?"):
-                    body = json.dumps(
-                        {
-                            "readers": {
-                                (
-                                    "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                                    if outer.recovery_crop_text is not None
-                                    else "antflydb/Florence-2-base"
-                                ): {
-                                    "inputs": ["text", "image"],
-                                    "inference_capabilities": {
-                                        "version": 4,
-                                        "task": "read",
-                                        "input_modalities": ["text", "image"],
-                                        "accepted_mime_types": [
-                                            "image/png",
-                                            "image/jpeg",
-                                        ],
-                                        "input_granularity": "page",
-                                        "output": "read_result",
-                                        "result_cardinality": "one_per_item",
-                                        "prompt_policy": "explicit",
-                                        "borrowed_attachments": False,
-                                        "task_limits": {
-                                            "max_text_bytes_per_item": 65536,
-                                            "max_input_tokens_per_item": 4096,
-                                            "max_output_tokens_per_item": 4096,
-                                            "max_candidates_per_request": None,
-                                            "max_schema_bytes": None,
-                                        },
-                                        "batch": {
-                                            "mode": "native",
-                                            "preferred_items": 8,
-                                            "max_items": 8,
-                                            "max_encoded_media_bytes": 67108864,
-                                            "max_decoded_pixels": 32000000,
-                                            "max_media_parts_per_item": 1,
-                                            "per_item_failures": False,
-                                        },
+                    catalog = {
+                        "readers": {
+                            (
+                                "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                if outer.recovery_crop_text is not None
+                                else "antflydb/Florence-2-base"
+                            ): {
+                                "inputs": ["text", "image"],
+                                "inference_capabilities": {
+                                    "version": 4,
+                                    "task": "read",
+                                    "input_modalities": ["text", "image"],
+                                    "accepted_mime_types": [
+                                        "image/png",
+                                        "image/jpeg",
+                                    ],
+                                    "input_granularity": "page",
+                                    "output": "read_result",
+                                    "result_cardinality": "one_per_item",
+                                    "prompt_policy": "explicit",
+                                    "borrowed_attachments": False,
+                                    "task_limits": {
+                                        "max_text_bytes_per_item": 65536,
+                                        "max_input_tokens_per_item": 4096,
+                                        "max_output_tokens_per_item": 4096,
+                                        "max_candidates_per_request": None,
+                                        "max_schema_bytes": None,
                                     },
-                                }
+                                    "batch": {
+                                        "mode": "native",
+                                        "preferred_items": 8,
+                                        "max_items": 8,
+                                        "max_encoded_media_bytes": 67108864,
+                                        "max_decoded_pixels": 32000000,
+                                        "max_media_parts_per_item": 1,
+                                        "per_item_failures": False,
+                                    },
+                                },
                             }
                         }
-                    ).encode("utf-8")
+                    }
+                    if outer.recovery_model:
+                        readers = catalog["readers"]
+                        readers[outer.recovery_model] = next(iter(readers.values()))
+                    body = json.dumps(catalog).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -1991,7 +1994,13 @@ class PdfOcrE2EServer:
                     )
 
                 with outer._lock:
-                    outer._requests.append({"prompt": prompt, "images": request_images})
+                    outer._requests.append(
+                        {
+                            "model": payload.get("model"),
+                            "prompt": prompt,
+                            "images": request_images,
+                        }
+                    )
                 body = json.dumps(
                     {
                         "object": "list",

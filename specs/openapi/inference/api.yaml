@@ -3152,6 +3152,10 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space:
+          type: string
+          enum: [unknown, image_pixels_top_left]
+          description: Coordinate convention reported by the reader for this region of the supplied image.
     ReadResult:
       type: object
       required:

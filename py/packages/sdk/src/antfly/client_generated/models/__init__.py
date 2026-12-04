@@ -1235,6 +1235,7 @@ from .inference_text_content_part import InferenceTextContentPart
 from .inference_text_content_part_type import InferenceTextContentPartType
 from .inference_text_region import InferenceTextRegion
 from .inference_text_region_children_item import InferenceTextRegionChildrenItem
+from .inference_text_region_coordinate_space import InferenceTextRegionCoordinateSpace
 from .inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
 from .inference_text_region_origin import InferenceTextRegionOrigin
 from .inference_text_region_tables_item import InferenceTextRegionTablesItem
@@ -3949,6 +3950,7 @@ __all__ = (
     "InferenceTextContentPartType",
     "InferenceTextRegion",
     "InferenceTextRegionChildrenItem",
+    "InferenceTextRegionCoordinateSpace",
     "InferenceTextRegionFieldsType0",
     "InferenceTextRegionOrigin",
     "InferenceTextRegionTablesItem",

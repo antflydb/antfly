@@ -1098,7 +1098,7 @@ func corpusStatsCmd(args []string) error {
 // Graph unit content is indexed by the ordinary row index for graph seed search.
 func corpusTableSchema() map[string]any {
 	properties := map[string]any{}
-	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata"} {
+	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata", "ocr_reviews"} {
 		properties[name] = map[string]any{"x-antfly-index": false}
 	}
 	properties["title"] = map[string]any{"type": "string"}

@@ -1044,3 +1044,67 @@ Changing a reader file alone does not update an existing table's execution
 policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
 the stored producer, then an explicit incomplete-only reprocess job if needed.
 The loader's binding migration performs no table writes or OCR.
+
+### Search legible fragments of a page that still has incomplete OCR
+
+Use this workflow when a photograph or redacted form contains a legible line
+but the rest of the page cannot be transcribed reliably. It works on main and
+v0.3.x with the corresponding `antfly-grep` build. Keep the PDF extraction
+stream in the grep configuration so a whole-corpus search still reports its
+native coverage. A search restricted to `--artifact reviewed` covers only the
+submitted fragments.
+
+1. Fetch the PDF window's current row with the normal document lookup. Save
+   its response body and the `X-Antfly-Version` response header together as
+   `record.json`, shaped as `{"table":"grepstein_corpus","id":"document-key","row_version":"4182","document":{...}}`.
+   Download the exact window at its published GCS generation. The helper
+   checks its bytes against the SHA-256 in the row's `version`.
+2. Inspect the original pixels. Rotate or magnify the view when needed. Write
+   each legible line separately, in reading order. Draw its rectangle on
+   the displayed page **before any reviewer rotation or crop**, as fractions
+   of the displayed width and height measured from the upper left. Skip
+   uncertain characters and keep fragments on opposite sides of a redaction
+   separate. Record who or what actually reviewed the pixels.
+3. Prepare a conditional transaction and an updated grep binding. This
+   example uses original page 26, which is page 1 of a 26–50 window.
+
+```json
+{
+  "document": "document-key",
+  "source_version": "<window sha256>:<GCS generation>",
+  "page": 26,
+  "reviewer": "reviewer identifier",
+  "fragments": [{"text": "LEGIBLE LABEL", "bbox": [0.12, 0.20, 0.48, 0.27]}]
+}
+```
+
+```sh
+python3 review_ocr_fragments.py record.json window.pdf review.json > transaction.json
+python3 review_ocr_fragments.py record.json window.pdf review.json \
+  --grep-config grep.json > grep-with-review.json
+```
+
+Submit `transaction.json` to `POST /transactions/commit` on the database API.
+A version conflict requires a fresh row lookup and source check. A successful
+transaction sets a page-scoped field on the existing PDF row. Corrections to
+the same page replace that version's previous review. The PDF's permissions
+also govern the review. For an existing table, use the same disabled indexing
+mapping for `ocr_reviews` as for `metadata` before storing annotations; the
+review binding reads specific document IDs directly. To withdraw a review,
+unset its page field in a version-guarded transaction and remove its binding.
+
+Keep the review JSON with the private source records. A full-row replacement
+can remove application annotations. For the same PDF generation, a fresh
+lookup and the saved review can restore the page field. A different source
+version requires inspecting the new bytes.
+
+```sh
+antfly-grep --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
+```
+
+The match location includes both page numbers, reviewer, byte spans, boxes
+and `coverage: partial`. Use the combined binding as input when adding another
+review. Grep checks the current source revision in the same snapshot as the
+text, including when using an old binding. A changed revision asks for a
+fresh review. The extraction manifest continues to report its actual OCR
+outcome. Only a verified whole-page transcription qualifies for page repair.

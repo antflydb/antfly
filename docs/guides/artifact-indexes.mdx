@@ -523,6 +523,44 @@ including output longer than a subsequently lowered budget. The node/provider's
 request limits still apply. Do not remove `max_tokens` from the old stored
 producer while applying this update: changing the recipe changes its identity.
 
+When a pinned PDF reader returns `ReadOutputTruncated`, an optional
+`execution.max_ocr_recovery_regions` of 1–8 allows that many additional
+reader calls per affected page. Antfly can isolate text bands, ruled forms,
+or a photograph separated from its footer by blank rows. Recovery requires
+the complete sequence of crop reads to agree with the embedded text. A
+photograph can itself contain writing. Reading its footer alone cannot
+establish that the page is complete.
+
+Set `ocr.recovery_model` to an immutable Antfly reader reference to use a
+different recognizer after a pinned primary reader truncates. It inherits the
+primary reader endpoint, credentials and output budget. For ruled forms,
+the alternate reader sees enough surrounding grid to distinguish a rule from
+a printed character. Adjacent ink bands are kept in separate crops and all
+crops must corroborate the embedded text in reading order. Changing the
+recovery model changes the recipe identity.
+
+Inspect the published units and the manifest together:
+
+- `method=pdf_text` and `ocr_attempted=false` identifies native extraction.
+  In automatic mode, a short label alongside a proven empty ruled grid can
+  finish this way. The unit's `tables` array records the native grid shape.
+- `method=ocr_text_regions` and `ocr_used=true` identifies accepted crop reads.
+- An incomplete page keeps its original failure code and any searchable
+  embedded text. For a truncated page evaluated for region recovery,
+  `ocr_failure_details[].error_message` records the recovery outcome and
+  number of crop calls attempted. For example, `no_supported_layout` with
+  zero calls means the planner could not separate the page within policy.
+  `insufficient_band_reference` means a dense page has fewer embedded words
+  than separated bands. Such pages need additional transcription evidence.
+  `reference_mismatch` means the crop text did not corroborate the embedded
+  text. Inspect the source before repeating that repair.
+
+An edit to unrelated document fields can reuse a published PDF generation when
+all recorded failures are terminal output truncations and the source, recipe
+and execution policy still match. Coverage continues to show the failed pages.
+A transient error, incomplete diagnostic inventory, or pending publication is
+ineligible for this reuse. Explicit reprocessing still runs the extraction.
+
 To retry only missing or incomplete document-extraction artifacts, submit a
 bounded job with an explicit selection:
 
