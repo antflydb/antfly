@@ -52143,6 +52143,30 @@ test "api http server serves local index runtime status" {
     try std.testing.expectEqual(@as(?u64, 1), local_shard.doc_count);
 }
 
+test "DAG activation observations override index milestones and preserve source status" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var resource = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"status":{"readiness_state":"ready","sources":[{"artifact":"edges"}],"milestones":{"queryable":{"reached":true},"complete":{"reached":true}}}}
+    , .{});
+    for ([_]ApiHttpServer.DagStatusContract.IndexStatus{ .pending, .graph_cycle }) |observed| {
+        try ApiHttpServer.applyDagIndexStatus(a, &resource, observed);
+        const status = resource.object.get("status").?.object;
+        try std.testing.expect(!status.contains("readiness"));
+        const cyclic = observed == .graph_cycle;
+        try std.testing.expectEqualStrings(if (cyclic) "failed" else "pending", status.get("readiness_state").?.string);
+        try std.testing.expectEqualStrings(if (cyclic) "load_failure" else "publication", status.get("pending_reasons").?.array.items[0].string);
+        try std.testing.expectEqualStrings("edges", status.get("sources").?.array.items[0].object.get("artifact").?.string);
+        const milestones = status.get("milestones").?.object;
+        for ([_][]const u8{ "queryable", "complete" }) |name| {
+            const entry = milestones.get(name).?.object;
+            try std.testing.expect(!entry.get("reached").?.bool);
+            try std.testing.expectEqualStrings(if (cyclic) "graph_cycle" else "dag_activation", entry.get("blockers").?.array.items[0].string);
+        }
+    }
+}
+
 test "api http server create index installs exact visible config and defers lagging projection" {
     const alloc = std.testing.allocator;
 
@@ -52380,16 +52404,8 @@ test "api http server create index installs exact visible config and defers lagg
                 .body = "{\"type\":\"embeddings\",\"dimension\":384,\"sources\":[{\"artifact\":\"p1_chunkvec_v1\"}]}",
             },
             .{
-                .name = "artifact_compat_idx",
-                .body = "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\",\"dimension\":384,\"distance_metric\":\"cosine\"}",
-            },
-            .{
                 .name = "artifact_sources_inferred_idx",
                 .body = "{\"type\":\"embeddings\",\"sources\":[{\"artifact\":\"p1_chunkvec_v1\"}]}",
-            },
-            .{
-                .name = "artifact_compat_inferred_idx",
-                .body = "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\"}",
             },
         };
         for (cases) |case| {
@@ -52408,6 +52424,22 @@ test "api http server create index installs exact visible config and defers lagg
             defer if (stored) |*found| found.deinit();
             try std.testing.expect(stored != null);
             try std.testing.expectEqual(@as(i64, 384), stored.?.config.object.get("dimension").?.integer);
+        }
+        // A v0.3 catalog can still supply the producer above. New requests
+        // must select its artifact through sources, even with an explicit dimension.
+        for ([_][]const u8{
+            "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\"}",
+            "{\"type\":\"embeddings\",\"embedding_name\":\"p1_chunkvec_v1\",\"dimension\":384}",
+        }) |body| {
+            var legacy_response = try executeHttpxTestRequest(&artifact_server, .{
+                .method = .POST,
+                .uri = "/tables/docs/indexes/legacy_artifact_idx",
+                .content_type = "application/json",
+                .body = body,
+            });
+            defer legacy_response.deinit(alloc);
+            try std.testing.expectEqual(@as(u16, 400), legacy_response.status);
+            try std.testing.expectEqualStrings("use sources on the index and source_artifact_name on the embedding enrichment", legacy_response.body);
         }
         try std.testing.expectEqual(@as(usize, cases.len), artifact_writes.create_calls);
         try std.testing.expectEqual(@as(usize, cases.len), artifact_source.replace_definition_calls);

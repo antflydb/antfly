@@ -1869,6 +1869,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http maps missing physical index only for rebuilding lifecycle",
             "api http classifies catalog-to-serving index convergence without runtime status",
             "remote rebuild quarantine preserves its source and index failure",
+            "DAG activation observations override index milestones",
             "api http server create index installs exact visible config and defers lagging projection",
             "api http server create index expands schema-derived algebraic config",
             "hosted index lifecycle callback hands exact target to persistent control plane",
