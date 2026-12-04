@@ -995,7 +995,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 next_close_retry_ns = @min(next_close_retry_ns orelse entry.close_retry_at_ns, entry.close_retry_at_ns);
             } else null;
             if (retired_index) |index| {
-                self.destroyEntryAtIndexLocked(index);
+                _ = self.destroyEntryAtIndexLocked(index, false);
                 self.mutex.unlock();
                 continue;
             }
@@ -1239,7 +1239,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         self.drainRetiredLocked(null, null);
         // Final destruction is the sole forced-abandon path. Native context
         // debt remains dirty, so this can never publish a clean boot proof.
-        while (self.entries.items.len != 0) self.destroyEntryAtIndexLockedMode(0, true);
+        while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
         std.debug.assert(self.publications.items.len == 0);
         self.publications.deinit(self.alloc);
         std.debug.assert(self.native_initializers.count() == 0);
@@ -1292,7 +1292,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     // Admission remains closed while destruction temporarily
                     // unlocks the registry to join the owner's own workers.
                     self.shutdown_abandoned = true;
-                    while (self.entries.items.len != 0) self.destroyEntryAtIndexLockedMode(0, true);
+                    while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
                     break :blk .abandoned;
                 };
                 break :blk null;
@@ -1720,9 +1720,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const index = self.sql_persistence_drain_cursor;
             const entry = self.entries.items[index];
             if (entry.sql_persistence != null and entry.active_users == 0 and !entry.exclusive_active and !entry.closing) {
-                const before_close = self.entries.items.len;
-                self.destroyEntryAtIndexLocked(index);
-                if (self.entries.items.len >= before_close) self.sql_persistence_drain_cursor += 1;
+                if (!self.destroyEntryAtIndexLocked(index, false)) self.sql_persistence_drain_cursor += 1;
             } else self.sql_persistence_drain_cursor += 1;
         }
         self.mutex.unlock();
@@ -2165,9 +2163,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (table_name) |name| if (!std.mem.eql(u8, entry.table_name, name)) continue;
                 break i;
             } else return;
-            const before_close = self.entries.items.len;
-            self.destroyEntryAtIndexLocked(index);
-            if (self.entries.items.len >= before_close) return;
+            if (!self.destroyEntryAtIndexLocked(index, false)) return;
         }
     }
 
@@ -4137,14 +4133,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         platform_sync.lockYielding(mutex);
     }
 
-    fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize) void {
-        self.destroyEntryAtIndexLockedMode(index, false);
-    }
-
-    fn destroyEntryAtIndexLockedMode(self: *ProvisionedKernelOwnerSource, index: usize, force_abandon: bool) void {
+    // Closing drops the registry mutex. Other groups may enter or leave while
+    // it is unlocked, so only this close can report whether its entry retired.
+    fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize, force_abandon: bool) bool {
         const entry = self.entries.items[index];
         std.debug.assert(entry.active_users == 0 and !entry.exclusive_active and !entry.closing);
-        if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return;
+        if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return false;
         entry.retired = true;
         entry.closing = true;
         // Keep the closing owner registered until all storage work has drained.
@@ -4167,7 +4161,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     entry.close_failure_reported = true;
                     entry.close_retry_at_ns = platform_time.monotonicNs() +| entry.close_retry_delay_ns;
                     entry.close_retry_delay_ns = @min(entry.close_retry_delay_ns *| 2, std.time.ns_per_s);
-                    return;
+                    return false;
                 }
             };
         } else entry.owner.deinit();
@@ -4189,6 +4183,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (entry.restore) |*identity| identity.deinit(self.alloc);
         if (entry.repair_target) |target| self.alloc.free(target);
         self.alloc.destroy(entry);
+        return true;
     }
 
     fn release(self: *ProvisionedKernelOwnerSource, entry: *Entry, exclusive: bool, apply_only: bool) void {
@@ -4215,7 +4210,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!entry.retired or entry.active_users != 0) return;
         for (self.entries.items, 0..) |candidate, index| {
             if (candidate != entry) continue;
-            self.destroyEntryAtIndexLocked(index);
+            _ = self.destroyEntryAtIndexLocked(index, false);
             return;
         }
         unreachable;
@@ -9017,9 +9012,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .source = self, .entry = entry, .exclusive = exclusive };
         }
         if (stale_index) |index| {
-            const before_close = self.entries.items.len;
-            self.destroyEntryAtIndexLocked(index);
-            if (self.entries.items.len >= before_close) return error.SqlRelationOwnerUnavailable;
+            if (!self.destroyEntryAtIndexLocked(index, false)) return error.SqlRelationOwnerUnavailable;
             // Closing releases the registry mutex. Recheck the descriptor on
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
