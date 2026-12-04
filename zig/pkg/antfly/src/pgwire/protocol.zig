@@ -47,14 +47,30 @@ pub const Limits = struct {
     cursor_bytes: usize = 8 << 20,
     startup_timeout_ms: u32 = 5000,
     idle_timeout_ms: u32 = 60000,
-    idle_transaction_timeout_ms: u32 = 60000,
+    /// An omitted transaction limit inherits the embedder's ordinary idle limit.
+    idle_transaction_timeout_ms: ?u32 = null,
     statement_timeout_ms: u32 = 30000,
     replication_timeout_ms: u32 = 60000,
     replication_keepalive_ms: u32 = 10000,
     replication_poll_ms: u32 = 50,
     replication_callback_ms: u32 = 500,
     replication_write_ms: u32 = 5000,
+
+    fn idleTimeout(self: Limits, in_transaction: bool) u32 {
+        if (!in_transaction) return self.idle_timeout_ms;
+        return @min(self.idle_timeout_ms, self.idle_transaction_timeout_ms orelse self.idle_timeout_ms);
+    }
 };
+
+test "pgwire omitted transaction idle timeout inherits the listener idle policy" {
+    var limits: Limits = .{ .idle_timeout_ms = 120000 };
+    try std.testing.expectEqual(@as(u32, 120000), limits.idleTimeout(true));
+    limits.idle_transaction_timeout_ms = 500;
+    try std.testing.expectEqual(@as(u32, 500), limits.idleTimeout(true));
+    try std.testing.expectEqual(@as(u32, 120000), limits.idleTimeout(false));
+    limits.idle_timeout_ms = 100;
+    try std.testing.expectEqual(@as(u32, 100), limits.idleTimeout(true));
+}
 
 pub const CancelHooks = struct {
     context: *anyopaque,
@@ -269,6 +285,10 @@ pub const Session = struct {
         if (self.timer) |timer| timer.update(self.io, ns);
     }
 
+    fn checkConnection(self: *Session) error{Canceled}!void {
+        if (self.timer) |timer| if (timer.finished.isSet()) return error.Canceled;
+    }
+
     pub fn run(self: *Session) !void {
         self.setDeadline(self.limits.startup_timeout_ms);
         const started = self.startup() catch |err| {
@@ -286,6 +306,7 @@ pub const Session = struct {
             };
             const payload = try self.readPayload(4);
             defer self.alloc.free(payload);
+            try self.checkConnection();
             if (tag == 'X') {
                 if (payload.len != 0) return error.ProtocolViolation;
                 return;
@@ -384,10 +405,9 @@ pub const Session = struct {
                 pool.observeTransaction(self.io, &self.slot, self.status != .idle);
             };
             try self.writer.flush();
-            self.setDeadline(if (self.status == .idle)
-                self.limits.idle_timeout_ms
-            else
-                @min(self.limits.idle_timeout_ms, self.limits.idle_transaction_timeout_ms));
+            // An extended cycle can hold its transaction slot until Sync even
+            // while the explicit SQL transaction status is idle.
+            self.setDeadline(self.limits.idleTimeout(self.status != .idle or self.slot.held));
         }
     }
 
@@ -576,6 +596,7 @@ pub const Session = struct {
         self.notification_backlog = false;
         // An idle CancelRequest must not poison subsequent notification ticks.
         self.cancel_requested.store(false, .release);
+        try self.checkConnection();
         const page = poll(self.source.context, a, self.identity.?, self.request("", &.{}, &.{}), .{ .poll = 128 }) catch |err| switch (err) {
             error.SqlConnectionBusy, error.CatalogPublicationProofPending, error.MetadataMutationOutcomeUnknown, error.SqlWriteCapacityUnavailable, error.DeadlineExceeded, error.Canceled => return,
             else => return err,
@@ -1579,6 +1600,7 @@ pub const Session = struct {
         const active = tag == 'Q' or tag == 'P' or tag == 'B' or tag == 'D' or tag == 'E';
         if (active) {
             self.cancel_requested.store(false, .release);
+            try self.checkConnection();
             self.executing.store(true, .release);
         }
         defer if (active) self.executing.store(false, .release);

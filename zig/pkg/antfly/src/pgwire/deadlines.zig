@@ -40,7 +40,10 @@ pub const Timer = struct {
         defer queue.mutex.unlock(io);
         switch (self.state) {
             .expired => return,
-            .armed => self.unlink(),
+            .armed => {
+                if (self.node.key.ns == ns) return;
+                self.unlink();
+            },
             .inactive => {},
         }
         var entry = queue.tree.getEntryFor(.{ .ns = ns, .address = @intFromPtr(self) });
@@ -106,22 +109,27 @@ test "pgwire shared watcher handles shortened, extended, removed and equal deadl
     var jobs: std.Io.Group = .init;
     var timers: [4]Timer = @splat(.{ .queue = &queue });
     defer for (&timers) |*timer| timer.remove(io);
-    try jobs.concurrent(io, Queue.run, .{ &queue, io });
-    defer jobs.cancel(io);
 
     const now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
     const late = now + 60 * std.time.ns_per_s;
-    for (&timers) |*timer| timer.update(io, late);
+    // Register the same elapsed deadline twice before the watcher starts.
+    // Extend one timer and remove the other without racing wall-clock time.
+    timers[1].update(io, now);
+    timers[2].update(io, now);
+    timers[1].update(io, late);
+    timers[2].remove(io);
+    timers[0].update(io, late);
+    timers[3].update(io, late);
+    try jobs.concurrent(io, Queue.run, .{ &queue, io });
+    defer jobs.cancel(io);
     // Wait until the watcher has consumed the original wakeup and is using
     // the long deadline, before installing the earlier one.
     for (0..3000) |_| {
         if (!queue.changed.isSet()) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     } else return error.WatcherDidNotStart;
-    const soon: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds + 100 * std.time.ns_per_ms);
-    for (&timers) |*timer| timer.update(io, soon);
-    timers[1].update(io, late);
-    timers[2].remove(io);
+    timers[0].update(io, now);
+    timers[3].update(io, now);
     for ([_]usize{ 0, 3 }) |i| {
         try timers[i].finished.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
     }

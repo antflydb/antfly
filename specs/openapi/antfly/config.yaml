@@ -370,7 +370,7 @@ components:
           minimum: 1
           maximum: 4294967295
           default: 60000
-          description: Maximum idle time between messages in an open or failed transaction, in milliseconds. The ordinary connection idle timeout also applies.
+          description: Maximum time in milliseconds between messages while a transaction holds a slot, including failed transactions and implicit extended-query cycles. The ordinary connection idle timeout also applies.
         externally_protected_transport:
           type: boolean
           default: false

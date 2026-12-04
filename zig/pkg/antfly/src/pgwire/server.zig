@@ -304,41 +304,72 @@ fn serveConnection(state: *State, stream: std.Io.net.Stream) void {
                 defer state.alloc.free(bytes);
                 // Completion delivery has its own watchdog after execution
                 // ownership has joined; a stalled reader cannot pin a slot.
-                const Send = struct {
-                    fn send(w: *std.Io.Writer, payload: []const u8) !void {
-                        try w.writeByte('y');
-                        try w.writeInt(u32, @intCast(payload.len + 4), .big);
-                        try w.writeAll(payload);
-                        try w.flush();
-                    }
-                    fn timeout(clock: std.Io) std.Io.Cancelable!void {
-                        try clock.sleep(.fromSeconds(5), .awake);
-                    }
-                };
-                const Delivered = union(enum) { write: anyerror!void, timeout: std.Io.Cancelable!void };
-                var deliveries: [2]Delivered = undefined;
-                var delivery = std.Io.Select(Delivered).init(io, &deliveries);
-                defer delivery.cancelDiscard();
-                delivery.concurrent(.write, Send.send, .{ &writer.interface, bytes }) catch {};
-                delivery.concurrent(.timeout, Send.timeout, .{io}) catch {};
-                _ = delivery.await() catch {};
+                deliverCompletion(io, &writer.interface, bytes) catch {};
             }
         }
     }
 
     session.setDeadline(session.limits.startup_timeout_ms);
     defer timer.remove(io);
-    var protocol_task = io.concurrent(runProtocol, .{ &session, &timer.finished }) catch return;
+    var protocol_done = std.atomic.Value(bool).init(false);
+    var protocol_task = io.concurrent(runProtocol, .{ &session, &timer.finished, &protocol_done }) catch return;
     defer {
-        session.cancel_requested.store(true, .release);
+        if (!protocol_done.load(.acquire)) {
+            // A backend can consume task cancellation and return a SQL error.
+            // Interrupt the transport too, so another read or write cannot
+            // strand a timed-out connection or a listener that is stopping.
+            timer.finished.set(io);
+            session.cancel_requested.store(true, .release);
+            const protection = io.swapCancelProtection(.blocked);
+            stream.shutdown(io, .both) catch {};
+            _ = io.swapCancelProtection(protection);
+        }
         protocol_task.cancel(io);
     }
     timer.finished.wait(io) catch return;
 }
 
-fn runProtocol(session: *protocol.Session, finished: *std.Io.Event) void {
+fn runProtocol(session: *protocol.Session, finished: *std.Io.Event, done: *std.atomic.Value(bool)) void {
     defer finished.set(session.io);
+    defer done.store(true, .release);
     session.run() catch {};
+}
+
+fn writeCompletion(io: std.Io, writer: *std.Io.Writer, bytes: []const u8, done: *std.Io.Event) !void {
+    defer done.set(io);
+    try writer.writeByte('y');
+    try writer.writeInt(u32, @intCast(bytes.len + 4), .big);
+    try writer.writeAll(bytes);
+    try writer.flush();
+}
+
+fn deliverCompletion(io: std.Io, writer: *std.Io.Writer, bytes: []const u8) !void {
+    const deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .clock = .awake, .raw = .fromSeconds(5) });
+    var done: std.Io.Event = .unset;
+    var write = try io.concurrent(writeCompletion, .{ io, writer, bytes, &done });
+    defer _ = write.cancel(io) catch {};
+    while (!done.isSet()) {
+        done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Canceled => return err,
+            error.Timeout => if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.raw.nanoseconds) return err,
+        };
+    }
+    try write.await(io);
+}
+
+test "pgwire completion delivery needs only one worker and fails promptly at capacity" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var storage: [64]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&storage);
+    try deliverCompletion(io, &writer, "ok");
+    try std.testing.expectEqualSlices(u8, "y\x00\x00\x00\x06ok", writer.buffered());
+
+    var hold: std.Io.Event = .unset;
+    var worker = try io.concurrent(std.Io.Event.wait, .{ &hold, io });
+    defer _ = worker.cancel(io) catch {};
+    try std.testing.expectError(error.ConcurrencyUnavailable, deliverCompletion(io, &writer, "busy"));
 }
 
 test "pgwire remote plaintext binding fails closed" {

@@ -2326,7 +2326,7 @@ pub const PgwireConfig = struct {
     max_transaction_waiters: ?i64 = null,
     /// Maximum time in milliseconds to wait for a transaction slot, also bounded by the statement timeout.
     transaction_wait_timeout_ms: ?i64 = null,
-    /// Maximum idle time between messages in an open or failed transaction, in milliseconds. The ordinary connection idle timeout also applies.
+    /// Maximum time in milliseconds between messages while a transaction holds a slot, including failed transactions and implicit extended-query cycles. The ordinary connection idle timeout also applies.
     idle_transaction_timeout_ms: ?i64 = null,
     /// Acknowledges that a TLS proxy or authenticated private transport protects a non-loopback listener. Does not enable native TLS.
     externally_protected_transport: ?bool = null,
