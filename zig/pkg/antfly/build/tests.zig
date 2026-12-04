@@ -4351,6 +4351,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_source_file = b.path("pkg/antfly/src/lake_integration_test_root.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = options.strip,
     });
     var lake_integration_imports = test_imports;
     lake_integration_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
