@@ -23532,6 +23532,7 @@ test "host preparation rejects explicit PJRT when provider support is disabled" 
 }
 
 test "CUDA counter delta excludes earlier quantized operations and saturates resets" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const before: CudaRuntimeStats = .{ .kernel_launches = 30, .quant_ops = .{ .total = 10, .mul_mv = 7, .fallback = 3 } };
     const after: CudaRuntimeStats = .{ .kernel_launches = 35, .quant_ops = .{ .total = 12, .mul_mv = 9, .fallback = 1 } };
     const delta = cudaStatsDelta(after, before);

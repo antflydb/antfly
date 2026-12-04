@@ -16,6 +16,7 @@
 const std = @import("std");
 
 pub const Import = enum {
+    antfly_decisions,
     antfly_extracting,
     antfly_image,
     antfly_video,
@@ -83,6 +84,7 @@ pub const Context = struct {
 
     pub fn moduleFor(ctx: Context, import: Import) *std.Build.Module {
         return switch (import) {
+            .antfly_decisions => ctx.inference_internal_mod.import_table.get("antfly_decisions").?,
             .antfly_extracting => ctx.inference_internal_mod.import_table.get("antfly_extracting").?,
             .antfly_image => ctx.antfly_image_mod,
             .antfly_video => ctx.inference_internal_mod.import_table.get("antfly_video").?,
