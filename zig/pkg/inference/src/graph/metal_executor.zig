@@ -2599,6 +2599,20 @@ fn runtimePrefill(
     const decode_context = try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
+    const decoder_config = runtime_ctx.definition.configuration.value;
+    if (request.prepared_rows) |rows| {
+        if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
+            const cb = &runtime_ctx.cb;
+            // The embedding forward consumes its input. Keep the caller's
+            // resident slice alive through its existing cleanup boundary.
+            const owned = try cb.sliceRows2D(allocator, rows.tensor, 0, rows.rows, rows.width);
+            const hidden = try gpt_arch.forwardPrefillHiddenFromEmbeddingsWithLayer0Overrides(cb, allocator, decoder_config, owned, .{}, 1, request.seq_len, &decode_context, null);
+            defer cb.free(hidden.hidden);
+            runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+            if (request.kv_only) return .{};
+            return .{ .logits = (try gpt_arch.projectPrefillHead(cb, allocator, decoder_config, hidden, .last_logits)).last_logits };
+        }
+    }
     // The qualified A4B fast path owns qLen=1 decode only. Let canonical
     // prefill establish its dynamic packed-weight slots first, then install
     // the fixed decode plan on the first generated token. Preparing in the

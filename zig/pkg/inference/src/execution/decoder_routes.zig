@@ -37,7 +37,8 @@ pub fn metalPreparedEmbeddingChunkRows(config: gpt_mod.Config, admitted_rows: us
 /// Prepared media can use the same resident decoder and KV policy as tokens.
 /// Keep qualification scoped until every additional geometry is measured.
 pub fn supportsPreparedMediaRuntime(config: gpt_mod.Config, dtype: runtime.kv.pool.KvDType) bool {
-    return dtype == .f16 and config.sharedKvPrefillDonorLayers() != null;
+    return dtype == .f16 and (config.sharedKvPrefillDonorLayers() != null or
+        (config.ple_hidden_size == 0 and gemma4_runtime.hasQualifiedA4bDecoder(config)));
 }
 
 /// Profitability/promotion is separate from the provider's legal input forms.

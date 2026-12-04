@@ -3379,6 +3379,11 @@ pub const NativeGenerationPipeline = struct {
                     while (expanded_prompt_tokens < expanded_encoded.attention_mask.len and expanded_encoded.attention_mask[expanded_prompt_tokens] != 0) : (expanded_prompt_tokens += 1) {}
                     if (expanded_prompt_tokens == 0) return error.EmptyPrompt;
 
+                    if (image_rows) |rows| debugGenerationStage("visual prefill expanded_tokens={d} rows_per_input={any} timestamps_us={any}", .{
+                        expanded_prompt_tokens,
+                        rows.rows_per_item,
+                        if (projected_video) |*video| video.timestamps_us else @as([]const i64, &.{}),
+                    });
                     prepared_multimodal_prompt = try gemma4_mm.prepareExpandedPromptEmbeddingsFromRows(
                         &self.cb,
                         allocator,
