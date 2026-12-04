@@ -2777,7 +2777,19 @@ pub const Owner = struct {
     /// serve it. A writer-mode open can run recovery writes, so that case
     /// goes back through the writer path.
     pub fn refreshForRead(self: *Owner) !?*h.Handle {
-        return self.refreshImpl(true);
+        return self.refreshImpl(true) catch |err| switch (err) {
+            // The lease-free probe can race a peer folding or replacing the
+            // redo log. Join the normal fair writer queue for one stable cut.
+            error.FileBusy, error.WouldBlock => null,
+            error.NativeRedoLogCorrupt => blk: {
+                // Verify from disk under the lease before serving any rows.
+                // A corrupt stable log still fails the guarded refresh.
+                self.foreground_runtime_stale = true;
+                self.redo_recovery_cursor = null;
+                break :blk null;
+            },
+            else => err,
+        };
     }
 
     fn promotePeerReadRuntime(self: *Owner, root: *h.Handle) !bool {
