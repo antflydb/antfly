@@ -53,11 +53,40 @@ pub const SelfConditioning = struct {
     }
 };
 
+/// Unpadded decoder attention for a single canvas. Query, key and value are
+/// head-major. Keys and values span the live encoder prefix followed by the
+/// current canvas, so every query sees future canvas positions on every layer.
+pub fn decoderAttention(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT) !CT {
+    const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
+    const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
+    const v = (try cb.tensorShapeFixed(3, value)) orelse return error.InvalidShape;
+    if (!std.mem.eql(i64, &k, &v) or q[0] <= 0 or q[1] <= 0 or q[2] <= 0 or
+        k[0] <= 0 or @mod(q[0], k[0]) != 0 or k[1] < q[1] or k[2] != q[2]) return error.InvalidShape;
+    const key_count = std.math.cast(u32, k[1]) orelse return error.InvalidShape;
+    // Adjacent query heads share one KV head. Fold them into the matrix rows
+    // so neither the prefix nor the canvas KV is repeated across query heads.
+    const group_rows = try std.math.mul(i64, @divExact(q[0], k[0]), q[1]);
+    const grouped_shape = [_]i64{ k[0], group_rows, q[2] };
+    const grouped = try cb.primReshape(query, &grouped_shape);
+    defer cb.free(grouped);
+    // DiffusionGemma sets the QK scale to one for both attention types.
+    const scores = try cb.primDotGeneral(grouped, key, &grouped_shape, &k, &.{2}, &.{2}, &.{0}, &.{0});
+    defer cb.free(scores);
+    const weights = try cb.primSoftmax(scores, key_count);
+    defer cb.free(weights);
+    const weights_shape = [_]i64{ k[0], group_rows, k[1] };
+    const mixed = try cb.primDotGeneral(weights, value, &weights_shape, &v, &.{2}, &.{1}, &.{0}, &.{0});
+    defer cb.free(mixed);
+    const heads = try cb.primReshape(mixed, &q);
+    defer cb.free(heads);
+    return cb.primTranspose(heads, &.{ 1, 0, 2 }, &q);
+}
+
 fn fixtureTensor(reader: anytype, cb: *const ops.ComputeBackend, name: []const u8) !CT {
     var tensor = try reader.readTensor(name);
     defer tensor.deinit();
-    if (tensor.dtype != .f32 or tensor.shape.len > 2) return error.InvalidFixture;
-    var shape: [2]i32 = undefined;
+    if (tensor.dtype != .f32 or tensor.shape.len > 3) return error.InvalidFixture;
+    var shape: [3]i32 = undefined;
     for (tensor.shape, 0..) |dim, i| shape[i] = std.math.cast(i32, dim) orelse return error.InvalidFixture;
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(tensor.asFloat32(), shape[0..tensor.shape.len]));
 }
@@ -103,20 +132,58 @@ fn compareFixture(cb: *const ops.ComputeBackend, path: []const u8) !void {
     }
 }
 
-test "DiffusionGemma device self-conditioning matches real checkpoint activations" {
-    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.SkipZigTest;
+fn checkOnDevice(fixture: []const u8, comptime compare: anytype) !void {
     const options = @import("build_options");
     const allocator = std.testing.allocator;
     if (comptime options.enable_cuda) {
         var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(allocator);
         defer compute.deinit();
-        try compareFixture(&compute.computeBackend(), fixture);
+        try compare(&compute.computeBackend(), fixture);
     } else if (comptime options.enable_metal) {
         const metal = @import("../ops/metal_compute.zig");
         var store = @import("../ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
         defer store.lazy_weights.deinit(allocator);
         var compute = try metal.MetalCompute.init(allocator, &store, null);
         defer compute.deinit();
-        try compareFixture(&compute.computeBackend(), fixture);
+        try compare(&compute.computeBackend(), fixture);
     } else return error.SkipZigTest;
+}
+
+test "DiffusionGemma device self-conditioning matches real checkpoint activations" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CONDITIONING_FIXTURE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareFixture);
+}
+
+fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, path);
+    defer reader.deinit();
+    const q = try fixtureTensor(&reader, cb, "q");
+    defer cb.free(q);
+    const k = try fixtureTensor(&reader, cb, "k");
+    defer cb.free(k);
+    const v = try fixtureTensor(&reader, cb, "v");
+    defer cb.free(v);
+    const result = try decoderAttention(cb, q, k, v);
+    defer cb.free(result);
+    const data = try cb.toFloat32(result, allocator);
+    defer allocator.free(data);
+    var expected = try reader.readTensor("expected");
+    defer expected.deinit();
+    try std.testing.expectEqual(expected.asFloat32().len, data.len);
+    var delta: f64 = 0;
+    var norm: f64 = 0;
+    for (data, expected.asFloat32()) |x, y| {
+        const d = @as(f64, x) - y;
+        delta += d * d;
+        norm += @as(f64, y) * y;
+    }
+    const relative = @sqrt(delta / norm);
+    std.debug.print("DiffusionGemma {s} decoder attention relative_l2={d:.6}\n", .{ @tagName(cb.kind()), relative });
+    try std.testing.expect(relative < 0.02);
+}
+
+test "DiffusionGemma bidirectional grouped decoder attention matches real checkpoint" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_ATTENTION_FIXTURE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareAttentionFixture);
 }

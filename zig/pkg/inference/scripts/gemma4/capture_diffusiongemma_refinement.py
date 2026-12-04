@@ -17,7 +17,48 @@
 """Capture deterministic BF16 model outputs for native canvas refinement comparisons."""
 
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import patch
+
+
+@contextmanager
+def capture_decoder_attention(directory):
+    if directory is None:
+        yield
+        return
+
+    from safetensors.torch import save_file
+    from transformers.models.diffusion_gemma import modeling_diffusion_gemma as model
+
+    directory.mkdir(parents=True, exist_ok=True)
+    reference = model.eager_attention_forward
+    captured = set()
+
+    def record(layer, q, k, v, mask, *args, **kwargs):
+        result = reference(layer, q, k, v, mask, *args, **kwargs)
+        if isinstance(layer, model.DiffusionGemmaDecoderTextAttention):
+            kind = layer.layer_type
+            if kind not in captured:
+                if mask is not None or layer.scaling != 1 or q.shape[0] != 1:
+                    raise ValueError(
+                        "expected one unpadded decoder canvas and unit QK scale"
+                    )
+                tensors = dict(q=q[0], k=k[0], v=v[0], expected=result[0][0])
+                save_file(
+                    {
+                        key: tensor.float().cpu().contiguous()
+                        for key, tensor in tensors.items()
+                    },
+                    str(directory / (kind + ".safetensors")),
+                )
+                captured.add(kind)
+        return result
+
+    with patch.object(model, "eager_attention_forward", record):
+        yield
+    if captured != {"full_attention", "sliding_attention"}:
+        raise RuntimeError(f"incomplete decoder attention capture: {captured}")
 
 
 def main():
@@ -29,6 +70,11 @@ def main():
         "--conditioning-output",
         type=Path,
         help="Save four canvas rows and the conditioning MLP weights for native backend qualification",
+    )
+    parser.add_argument(
+        "--attention-output-dir",
+        type=Path,
+        help="Capture the first sliding and full decoder attention operations",
     )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
@@ -70,7 +116,8 @@ def main():
 
         handle = module.register_forward_hook(capture_conditioning)
     with torch.inference_mode():
-        first = model(input_ids=prompt, decoder_input_ids=canvas)
+        with capture_decoder_attention(args.attention_output_dir):
+            first = model(input_ids=prompt, decoder_input_ids=canvas)
         cache = first.cache
         expected_length = prompt.shape[1]
         if cache.get_seq_length() != expected_length:
