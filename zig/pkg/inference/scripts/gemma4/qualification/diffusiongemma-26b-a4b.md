@@ -408,3 +408,9 @@ Nsight Systems traced separate five-token Paris requests. Moving from compact up
 ### HTTP dispatch on Glowworm
 
 A loopback public `antfly inference run` server received text requests at `/ai/v1/generate` with explicit CUDA eager execution, a 16-token cap, and streaming both off and on. With the CLI-qualified decoder and vision projector installed together, both requests returned `INCOMPATIBLE_MODEL` at projector matching. With the decoder alone, both returned `MODEL_RESOURCE_LIMIT`. The generic backend reservation was 113,716,881,216 bytes against the 85,899,345,920-byte limit. Neither request reached the diffusion scheduler. The projector check now recognizes the image-only Gemma 4 projector for both DiffusionGemma architecture spellings. CUDA unit checks cover that pairing and reject audio and unrelated projectors. HTTP generation still requires diffusion-specific admission and dispatch.
+
+Glowworm also validated the real BF16 vision companion through the server's CUDA compatibility function using the 2,816-wide decoder contract. The shared check accepted the image projector. This exercises checkpoint metadata and tensor validation before HTTP dispatch.
+
+### Parallel host sampling on CUDA
+
+An eight-worker host sampler divided the 256 canvas positions into disjoint ranges. It drew uniform variates and noise tokens in the existing order before processing the rows. All four Paris runs emitted the same five IDs in two passes, and all four LSM runs reproduced the resident control's 512 IDs in 27 passes. With the same resident two-phase test executable, the median loaded LSM request fell from 87.701 to 70.699 s across two pairs. Paris increased from 8.761 to 9.198 s. CPU compiler activity overlapped these measurements. [Every timing, peak RSS and output hash](diffusion-cuda-parallel-sampling.csv)
