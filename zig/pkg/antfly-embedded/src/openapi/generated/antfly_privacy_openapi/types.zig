@@ -396,15 +396,11 @@ pub const PrivacyScan = struct {
     /// Documents scheduled for inspection; processing verifies current receipts and publication before success.
     reprocessed: ?u64 = null,
     failed: ?u64 = null,
-    /// Reserved internal checkpoint; omitted from public scan status.
-    next_key: OpenApiOptionalNullable([]const u8) = .absent,
     skipped: ?u64 = null,
     last_error: OpenApiOptionalNullable([]const u8) = .absent,
     consecutive_errors: ?i64 = null,
     retry_after_millis: ?i64 = null,
     updated_at_millis: ?i64 = null,
-    /// Reserved internal checkpoint; omitted from public scan status.
-    verification_cursor: OpenApiOptionalNullable([]const u8) = .absent,
     verification_current: ?u64 = null,
     verification_pending: ?u64 = null,
     verification_failed: ?u64 = null,
@@ -420,13 +416,11 @@ pub const PrivacyScan = struct {
         .{ "scanned", "scanned", true },
         .{ "reprocessed", "reprocessed", true },
         .{ "failed", "failed", true },
-        .{ "next_key", "next_key", false },
         .{ "skipped", "skipped", true },
         .{ "last_error", "last_error", false },
         .{ "consecutive_errors", "consecutive_errors", true },
         .{ "retry_after_millis", "retry_after_millis", true },
         .{ "updated_at_millis", "updated_at_millis", true },
-        .{ "verification_cursor", "verification_cursor", false },
         .{ "verification_current", "verification_current", true },
         .{ "verification_pending", "verification_pending", true },
         .{ "verification_failed", "verification_failed", true },
@@ -462,17 +456,6 @@ pub const PrivacyScan = struct {
             try jw.objectField("failed");
             try jw.write(value);
         }
-        switch (self.next_key) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("next_key");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("next_key");
-                try jw.write(value);
-            },
-        }
         if (self.skipped) |value| {
             try jw.objectField("skipped");
             try jw.write(value);
@@ -499,17 +482,6 @@ pub const PrivacyScan = struct {
         if (self.updated_at_millis) |value| {
             try jw.objectField("updated_at_millis");
             try jw.write(value);
-        }
-        switch (self.verification_cursor) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("verification_cursor");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("verification_cursor");
-                try jw.write(value);
-            },
         }
         if (self.verification_current) |value| {
             try jw.objectField("verification_current");

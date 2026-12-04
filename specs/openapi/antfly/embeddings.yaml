@@ -696,27 +696,6 @@ components:
                   "inputs": ["text", "image"]
                 }
                 ```
-            query_input_type:
-              type: string
-              deprecated: true
-              description: |-
-                Deprecated compatibility form of
-                `retrieval.query_input_type`. New configurations should use the
-                nested `retrieval` object.
-            document_input_type:
-              type: string
-              deprecated: true
-              description: |-
-                Deprecated compatibility form of
-                `retrieval.document_input_type`. New configurations should use
-                the nested `retrieval` object.
-            query_instruction:
-              type: string
-              deprecated: true
-              description: |-
-                Deprecated compatibility form of
-                `retrieval.query_instruction`. New configurations should use the
-                nested `retrieval` object.
             retrieval:
               $ref: "#/components/schemas/EmbeddingRetrievalConfig"
           required:

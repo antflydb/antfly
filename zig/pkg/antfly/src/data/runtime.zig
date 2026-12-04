@@ -40207,7 +40207,7 @@ pub fn runFromIterator(
     };
     const process_memory_limit_bytes = process_memory_resolution.limit_bytes;
 
-    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.tls else null) catch |err| {
+    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("data startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
     };

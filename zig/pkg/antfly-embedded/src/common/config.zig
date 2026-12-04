@@ -76,7 +76,7 @@ pub const Config = struct {
     health_enabled: bool = true,
     health_port: ?u16 = null,
     log: ?logging_openapi.Config = null,
-    tls: ?TlsConfig = null,
+    server_tls_configured: bool = false,
     cors: ?CorsConfig = null,
     resources: platform.resource_policy.Resources = .{},
     mcp: McpConfig = .{},
@@ -187,22 +187,11 @@ pub const Config = struct {
         }
     };
 
-    pub const TlsConfig = struct {
-        cert: ?[]u8 = null,
-        key: ?[]u8 = null,
-
-        pub fn deinit(self: *TlsConfig, alloc: std.mem.Allocator) void {
-            if (self.cert) |value| alloc.free(value);
-            if (self.key) |value| alloc.free(value);
-            self.* = undefined;
-        }
-    };
-
     /// The Zig HTTP server currently relies on trusted reverse-proxy TLS
     /// termination. Every role must reject a configured server TLS block
     /// instead of silently serving plaintext.
-    pub fn validateServerTlsConfig(tls: ?TlsConfig) !void {
-        if (tls != null) return error.ServerTlsUnsupported;
+    pub fn validateServerTlsConfig(configured: bool) !void {
+        if (configured) return error.ServerTlsUnsupported;
     }
 
     pub const LakeCacheConfig = struct {
@@ -1092,10 +1081,7 @@ pub const Config = struct {
             else
                 default_health_port,
             .log = validated.value.log,
-            .tls = if (validated.value.tls) |tls| .{
-                .cert = if (tls.cert) |value| try alloc.dupe(u8, value) else null,
-                .key = if (tls.key) |value| try alloc.dupe(u8, value) else null,
-            } else null,
+            .server_tls_configured = if (root.get("tls")) |v| v != .null else false,
             .cors = if (validated.value.cors) |cors| try corsFromOpenApi(alloc, cors) else null,
             .resources = resources,
             .mcp = .{ .max_tool_result_bytes = mcp_max_tool_result_bytes },
@@ -1350,7 +1336,6 @@ pub const Config = struct {
             if (wire.replication_publication) |publication| self.registry.allocator.free(publication);
             if (wire.replication_spool) |spool| self.registry.allocator.free(spool.directory);
         }
-        if (self.tls) |*tls| tls.deinit(self.registry.allocator);
         if (self.cors) |*cors| cors.deinit(self.registry.allocator);
         self.metadata.deinit(self.registry.allocator);
         self.storage.deinit(self.registry.allocator);
@@ -3815,8 +3800,7 @@ test "common config preserves tls and cors fields" {
     var cfg = try Config.parseFromSlice(alloc, raw);
     defer cfg.deinit();
 
-    try std.testing.expectEqualStrings("/tmp/server.crt", cfg.tls.?.cert.?);
-    try std.testing.expectEqualStrings("/tmp/server.key", cfg.tls.?.key.?);
+    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(cfg.server_tls_configured));
     try std.testing.expectEqual(@as(?bool, true), cfg.cors.?.enabled);
     try std.testing.expectEqualStrings("https://example.com", cfg.cors.?.allowed_origins.?[0]);
     try std.testing.expectEqualStrings("DELETE", cfg.cors.?.allowed_methods.?[3]);
@@ -4298,8 +4282,8 @@ test "common config can disable health server" {
 }
 
 test "common config rejects unsupported built-in server TLS" {
-    try Config.validateServerTlsConfig(null);
-    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(.{}));
+    try Config.validateServerTlsConfig(false);
+    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(true));
 }
 
 test "common config accepts partial metadata and storage objects" {

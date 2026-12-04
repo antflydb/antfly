@@ -52,3 +52,32 @@ A new embeddings index consumes `sources: [{"artifact":"dense_v1"}]`. Set `sourc
 ## Scheduled archives
 
 Colony backup and restore resources require a named server connection with `backup.write` or `restore.read`. The optional `spec.apiTokenSecretRef` selects a bearer credential for the public Antfly HTTP API. The server owns access to the archive location.
+
+## Query and inference contracts
+
+Table queries use `QueryRequest` and return `QueryResponses` containing `QueryResult`.
+SDK callers importing the corresponding `StatefulQuery*` types should switch to
+the canonical names. The global query request still supports a composed source and
+its continuation cursor.
+
+Use `task_type` in inference embedding requests. Map `query` or `search_query` to
+`RETRIEVAL_QUERY`, `document` or `search_document` to `RETRIEVAL_DOCUMENT`,
+and the classification and clustering roles to `CLASSIFICATION` and `CLUSTERING`.
+For new embedder configs put `query_input_type`, `document_input_type` and
+`query_instruction` under `retrieval`. Reopening v0.3 recipes preserves their
+role settings and semantic producer identity. The server continues to accept
+`sync_level: "full_text"` so clients can use the same request across a v0.3.x upgrade.
+
+Terminate server TLS at a trusted reverse proxy. A non-null server `tls` config
+still stops startup. Configure logging with top-level `log`. Privacy scan
+resumption checkpoints are internal to the worker.
+
+Colony Cloud starts standby replication for the entire catalog on approved stable
+v0.3.x and v0.4.x images, including an empty instance. The dashboard uses the
+eligibility returned by Cloud. Send `node_config.data_storage` for volume capacity
+and top-level `storage` for engine placement. Hosted rerank accepts `documents`
+containing strings or arrays of content parts.
+
+Bugeye runs migrations before submitting each platform service deployment through
+the asynchronous deploy endpoint. The synchronous deploy-all endpoint has been
+removed. The dashboard continues to report progress service by service.

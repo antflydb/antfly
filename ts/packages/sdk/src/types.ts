@@ -97,7 +97,6 @@ export type QueryHit = components["schemas"]["QueryHit"];
 export type QueryHitsTotal = components["schemas"]["QueryHitsTotal"];
 export type QueryResponses = components["schemas"]["QueryResponses"];
 /** Responses from the stateful query endpoint. */
-export type StatefulQueryResponses = components["schemas"]["StatefulQueryResponses"];
 
 export interface QueryHitsTotalFormatOptions {
   locale?: Intl.LocalesArgument;

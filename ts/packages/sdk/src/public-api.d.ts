@@ -7921,11 +7921,6 @@ export interface components {
             reprocessed?: number;
             /** Format: uint64 */
             failed?: number;
-            /**
-             * @deprecated
-             * @description Reserved internal checkpoint; omitted from public scan status.
-             */
-            next_key?: string | null;
             /** Format: uint64 */
             skipped?: number;
             last_error?: string | null;
@@ -7934,11 +7929,6 @@ export interface components {
             retry_after_millis?: number;
             /** Format: int64 */
             updated_at_millis?: number;
-            /**
-             * @deprecated
-             * @description Reserved internal checkpoint; omitted from public scan status.
-             */
-            verification_cursor?: string | null;
             /** Format: uint64 */
             verification_current?: number;
             /** Format: uint64 */
@@ -9319,27 +9309,6 @@ export interface components {
              *     ```
              */
             inputs?: ("text" | "image" | "audio")[];
-            /**
-             * @deprecated
-             * @description Deprecated compatibility form of
-             *     `retrieval.query_input_type`. New configurations should use the
-             *     nested `retrieval` object.
-             */
-            query_input_type?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility form of
-             *     `retrieval.document_input_type`. New configurations should use
-             *     the nested `retrieval` object.
-             */
-            document_input_type?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility form of
-             *     `retrieval.query_instruction`. New configurations should use the
-             *     nested `retrieval` object.
-             */
-            query_instruction?: string;
             retrieval?: components["schemas"]["EmbeddingRetrievalConfig"];
         };
         /**
@@ -15355,7 +15324,6 @@ export interface components {
                 [key: string]: components["schemas"]["ForeignSource"];
             };
         };
-        StatefulQueryRequest: components["schemas"]["QueryRequest"];
         ComposedTableSource: {
             /** @description Literal native table name. Each source is independently authorized. */
             table: string;
@@ -15480,7 +15448,7 @@ export interface components {
             overlay?: components["schemas"]["ComposedSourceOverlay"];
         };
         /** @description A stateful global query. Specify a table target or a composed source. */
-        GlobalStatefulQueryRequest: components["schemas"]["StatefulQueryRequest"] & {
+        GlobalStatefulQueryRequest: components["schemas"]["QueryRequest"] & {
             /** @description Name of the table to query; mutually exclusive with source. */
             table?: string;
             source?: components["schemas"]["ComposedQuerySource"];
@@ -16341,11 +16309,7 @@ export interface components {
         QueryResponses: {
             responses?: components["schemas"]["QueryResult"][];
         };
-        /** @description Responses from the stateful query endpoint. */
-        StatefulQueryResponses: {
-            responses?: components["schemas"]["StatefulQueryResult"][];
-        };
-        /** @description Fields shared by canonical and stateful query result envelopes. */
+        /** @description Fields returned by a query operation. */
         QueryResultBase: {
             /** @description Concrete index names selected for this query before embedding and execution. */
             resolved_indexes?: string[];
@@ -16399,10 +16363,6 @@ export interface components {
         };
         /** @description Result of a canonical query operation. */
         QueryResult: components["schemas"]["QueryResultBase"] & {
-            graph_results?: components["schemas"]["GraphQueryResults"];
-        };
-        /** @description Result emitted by the stateful compatibility transport. */
-        StatefulQueryResult: components["schemas"]["QueryResultBase"] & {
             graph_results?: components["schemas"]["GraphQueryResults"];
         };
         /**
@@ -25796,12 +25756,6 @@ export interface components {
             task_type?: "RETRIEVAL_QUERY" | "RETRIEVAL_DOCUMENT" | "QUESTION_ANSWERING" | "FACT_VERIFICATION" | "FACT_CHECKING" | "CODE_RETRIEVAL_QUERY" | "CODE_RETRIEVAL" | "CLASSIFICATION" | "CLUSTERING" | "SEMANTIC_SIMILARITY";
             /** @description Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support. */
             instruction?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-             * @enum {string}
-             */
-            input_type?: "search_query" | "search_document" | "query" | "document" | "classification" | "clustering";
             /**
              * @description Controls how dense embedding requests report per-input failures.
              *     `fail_fast` preserves OpenAI-compatible all-or-error behavior.
@@ -37054,7 +37008,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StatefulQueryResponses"];
+                    "application/json": components["schemas"]["QueryResponses"];
                 };
             };
             /** @description Invalid query request */
@@ -37551,7 +37505,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["StatefulQueryRequest"];
+                "application/json": components["schemas"]["QueryRequest"];
                 "application/x-ndjson": string;
             };
         };
@@ -37562,7 +37516,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StatefulQueryResponses"];
+                    "application/json": components["schemas"]["QueryResponses"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -40789,7 +40743,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["StatefulQueryRequest"];
+                "application/json": components["schemas"]["QueryRequest"];
                 "application/x-ndjson": string;
             };
         };

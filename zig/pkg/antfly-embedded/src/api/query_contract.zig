@@ -3215,7 +3215,7 @@ fn parseQueryRequestWithDeadlineCore(
     const body_for_contract = contract_body orelse effective_body;
 
     var parsed = ant_json.parseFromSlice(
-        metadata_openapi.StatefulQueryRequest,
+        metadata_openapi.QueryRequest,
         alloc,
         body_for_contract,
         .{ .parse_numbers = false },

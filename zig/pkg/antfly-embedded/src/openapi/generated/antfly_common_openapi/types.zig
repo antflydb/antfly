@@ -265,7 +265,6 @@ pub const Config = struct {
     /// Deployment policy for public inference APIs. Does not disable internal database inference.
     public_inference: ?std.json.Value = null,
     inference: ?antfly_inference_config_openapi.RuntimeConfig = null,
-    tls: ?TLSInfo = null,
     remote_content: ?antfly_scraping_openapi.RemoteContentConfig = null,
     /// Deployment policy for integrations, separate from named connections and login providers.
     connectors: ?std.json.Value = null,
@@ -337,7 +336,6 @@ pub const Config = struct {
         .{ "metadata", "metadata", true },
         .{ "public_inference", "public_inference", true },
         .{ "inference", "inference", false },
-        .{ "tls", "tls", true },
         .{ "remote_content", "remote_content", false },
         .{ "connectors", "connectors", true },
         .{ "connections", "connections", true },
@@ -449,10 +447,6 @@ pub const Config = struct {
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("inference");
             try jw.write(@as(?u8, null));
-        }
-        if (self.tls) |value| {
-            try jw.objectField("tls");
-            try jw.write(value);
         }
         if (self.remote_content) |value| {
             try jw.objectField("remote_content");
@@ -2631,41 +2625,6 @@ pub const StorageEngine = enum {
             .{ "object", .object },
         });
         return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
-/// Unsupported by the built-in Zig server. Any non-null `tls` object causes startup to fail closed. Terminate TLS at a trusted reverse proxy or load balancer.
-pub const TLSInfo = struct {
-    /// Legacy certificate path; rejected by the current Zig server.
-    cert: ?[]const u8 = null,
-    /// Legacy private-key path; rejected by the current Zig server.
-    key: ?[]const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "cert", "cert", true },
-        .{ "key", "key", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.cert) |value| {
-            try jw.objectField("cert");
-            try jw.write(value);
-        }
-        if (self.key) |value| {
-            try jw.objectField("key");
-            try jw.write(value);
-        }
-        try jw.endObject();
     }
 };
 

@@ -7267,7 +7267,7 @@ pub fn runFromIterator(
     defer if (loaded_config) |*cfg| cfg.deinit();
     if (loaded_config) |*cfg| try applyHotStandbyConfigDefaults(alloc, &cli, cfg);
 
-    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.tls else null) catch |err| {
+    antfly.common.config.Config.validateServerTlsConfig(if (loaded_config) |*cfg| cfg.server_tls_configured else false) catch |err| {
         std.log.err("standalone startup rejected configured tls: built-in server TLS is unsupported; terminate TLS at a trusted reverse proxy", .{});
         return err;
     };
@@ -14019,8 +14019,8 @@ test "standalone public HTTP server is restart-safe and uses public API request 
 }
 
 test "standalone rejects configured server TLS instead of serving plaintext" {
-    try antfly.common.config.Config.validateServerTlsConfig(null);
-    try std.testing.expectError(error.ServerTlsUnsupported, antfly.common.config.Config.validateServerTlsConfig(.{}));
+    try antfly.common.config.Config.validateServerTlsConfig(false);
+    try std.testing.expectError(error.ServerTlsUnsupported, antfly.common.config.Config.validateServerTlsConfig(true));
 }
 
 test "standalone Lite transaction sessions survive file reopen" {

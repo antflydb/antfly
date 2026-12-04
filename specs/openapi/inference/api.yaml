@@ -2279,17 +2279,6 @@ components:
         instruction:
           type: string
           description: "Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper (\"Instruct: {instruction}\\nQuery:{input}\"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support."
-        input_type:
-          type: string
-          deprecated: true
-          description: Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-          enum:
-            - search_query
-            - search_document
-            - query
-            - document
-            - classification
-            - clustering
         error_policy:
           type: string
           description: |
@@ -5445,35 +5434,6 @@ components:
           type: string
           description: Optional AWS session token for temporary credentials. Supports keystore syntax for secret lookup.
           example: your-session-token
-    Level:
-      type: string
-      description: Logging verbosity level
-      enum:
-        - debug
-        - info
-        - warn
-        - error
-      default: info
-      example: info
-    Style:
-      type: string
-      description: Logging output format style. 'terminal' for colorized console, 'json' for structured JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-      enum:
-        - terminal
-        - json
-        - logfmt
-        - noop
-      default: terminal
-      example: terminal
-    schemas-Config:
-      type: object
-      description: Legacy inference-local logging configuration. The current unified Zig runtime ignores it; configure the top-level `log` object instead.
-      deprecated: true
-      properties:
-        level:
-          $ref: '#/components/schemas/Level'
-        style:
-          $ref: '#/components/schemas/Style'
     EmbeddingObject:
       type: object
       description: A single embedding result

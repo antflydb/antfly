@@ -5155,7 +5155,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StatefulQueryResponses'
+                $ref: '#/components/schemas/QueryResponses'
         '400':
           description: Invalid query request
           content:
@@ -5948,7 +5948,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/StatefulQueryRequest'
+              $ref: '#/components/schemas/QueryRequest'
           application/x-ndjson:
             schema:
               type: string
@@ -5959,7 +5959,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StatefulQueryResponses'
+                $ref: '#/components/schemas/QueryResponses'
         '400':
           $ref: '#/components/responses/BadRequest'
         '409':
@@ -9900,7 +9900,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/StatefulQueryRequest'
+              $ref: '#/components/schemas/QueryRequest'
           application/x-ndjson:
             schema:
               type: string
@@ -25926,11 +25926,6 @@ components:
         failed:
           type: integer
           format: uint64
-        next_key:
-          type: string
-          nullable: true
-          deprecated: true
-          description: Reserved internal checkpoint; omitted from public scan status.
         skipped:
           type: integer
           format: uint64
@@ -25946,11 +25941,6 @@ components:
         updated_at_millis:
           type: integer
           format: int64
-        verification_cursor:
-          type: string
-          nullable: true
-          deprecated: true
-          description: Reserved internal checkpoint; omitted from public scan status.
         verification_current:
           type: integer
           format: uint64
@@ -28649,33 +28639,6 @@ components:
                 }
 
                 ```
-            query_input_type:
-              type: string
-              deprecated: true
-              description: >-
-                Deprecated compatibility form of
-
-                `retrieval.query_input_type`. New configurations should use the
-
-                nested `retrieval` object.
-            document_input_type:
-              type: string
-              deprecated: true
-              description: >-
-                Deprecated compatibility form of
-
-                `retrieval.document_input_type`. New configurations should use
-
-                the nested `retrieval` object.
-            query_instruction:
-              type: string
-              deprecated: true
-              description: >-
-                Deprecated compatibility form of
-
-                `retrieval.query_instruction`. New configurations should use the
-
-                nested `retrieval` object.
             retrieval:
               $ref: '#/components/schemas/EmbeddingRetrievalConfig'
           required:
@@ -38864,8 +38827,6 @@ components:
             }
 
             ```
-    StatefulQueryRequest:
-      $ref: '#/components/schemas/QueryRequest'
     ComposedTableSource:
       type: object
       additionalProperties: false
@@ -39208,7 +39169,7 @@ components:
     GlobalStatefulQueryRequest:
       description: A stateful global query. Specify a table target or a composed source.
       allOf:
-        - $ref: '#/components/schemas/StatefulQueryRequest'
+        - $ref: '#/components/schemas/QueryRequest'
         - type: object
           properties:
             table:
@@ -40640,17 +40601,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/QueryResult'
-    StatefulQueryResponses:
-      type: object
-      description: Responses from the stateful query endpoint.
-      properties:
-        responses:
-          type: array
-          items:
-            $ref: '#/components/schemas/StatefulQueryResult'
     QueryResultBase:
       type: object
-      description: Fields shared by canonical and stateful query result envelopes.
+      description: Fields returned by a query operation.
       required:
         - took
         - status
@@ -40729,14 +40682,6 @@ components:
           description: Which table this result came from
     QueryResult:
       description: Result of a canonical query operation.
-      allOf:
-        - $ref: '#/components/schemas/QueryResultBase'
-        - type: object
-          properties:
-            graph_results:
-              $ref: '#/components/schemas/GraphQueryResults'
-    StatefulQueryResult:
-      description: Result emitted by the stateful compatibility transport.
       allOf:
         - $ref: '#/components/schemas/QueryResultBase'
         - type: object
@@ -58506,19 +58451,6 @@ components:
             inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional
             for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task
             types; rejected for document tasks and models without instruction support.'
-        input_type:
-          type: string
-          deprecated: true
-          description: Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY;
-            search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their
-            Google task_type equivalents.
-          enum:
-            - search_query
-            - search_document
-            - query
-            - document
-            - classification
-            - clustering
         error_policy:
           type: string
           description: >

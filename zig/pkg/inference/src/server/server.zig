@@ -42331,14 +42331,6 @@ fn parseEmbeddingTaskType(value: []const u8) ?EmbeddingTaskType {
     return null;
 }
 
-fn parseLegacyEmbeddingInputType(value: []const u8) ?EmbeddingTaskType {
-    if (std.mem.eql(u8, value, "search_query") or std.mem.eql(u8, value, "query")) return .RETRIEVAL_QUERY;
-    if (std.mem.eql(u8, value, "search_document") or std.mem.eql(u8, value, "document")) return .RETRIEVAL_DOCUMENT;
-    if (std.mem.eql(u8, value, "classification")) return .CLASSIFICATION;
-    if (std.mem.eql(u8, value, "clustering")) return .CLUSTERING;
-    return null;
-}
-
 const ParsedTextEmbedInput = struct {
     index: usize,
     text: []const u8,
@@ -42848,14 +42840,7 @@ fn parseEmbedRequest(body: std.json.Value) !ParsedEmbedRequest {
         break :blk parseEmbeddingTaskType(value.string) orelse return error.UnsupportedEmbeddingTaskType;
     } else null;
 
-    const legacy_task_type: ?EmbeddingTaskType = if (obj.get("input_type")) |value| blk: {
-        if (value != .string) return error.InputTypeMustBeString;
-        break :blk parseLegacyEmbeddingInputType(value.string) orelse return error.UnsupportedEmbeddingInputType;
-    } else null;
-
-    if (task_type != null and legacy_task_type != null and task_type.? != legacy_task_type.?) {
-        return error.ConflictingEmbeddingTaskTypes;
-    }
+    if (obj.contains("input_type")) return error.UseEmbeddingTaskType;
 
     const error_policy: EmbedErrorPolicy = if (obj.get("error_policy")) |value| blk: {
         if (value != .string) return error.ErrorPolicyMustBeString;
@@ -42874,7 +42859,7 @@ fn parseEmbedRequest(body: std.json.Value) !ParsedEmbedRequest {
         .input = input_value,
         .encoding_format = encoding_format,
         .dimensions = dimensions,
-        .task_type = task_type orelse legacy_task_type,
+        .task_type = task_type,
         .instruction = instruction,
         .error_policy = error_policy,
     };
@@ -42890,9 +42875,7 @@ fn embedRequestParseErrorMessage(err: anyerror) []const u8 {
         error.DimensionsMustBeInteger => "dimensions must be an integer",
         error.TaskTypeMustBeString => "task_type must be a string",
         error.UnsupportedEmbeddingTaskType => "task_type must be one of RETRIEVAL_QUERY, RETRIEVAL_DOCUMENT, QUESTION_ANSWERING, FACT_VERIFICATION, CODE_RETRIEVAL_QUERY, CLASSIFICATION, CLUSTERING, or SEMANTIC_SIMILARITY",
-        error.InputTypeMustBeString => "input_type must be a string",
-        error.UnsupportedEmbeddingInputType => "input_type must be a legacy alias for a supported embedding task type",
-        error.ConflictingEmbeddingTaskTypes => "task_type and input_type specify different embedding task types",
+        error.UseEmbeddingTaskType => "use task_type instead of input_type",
         error.ErrorPolicyMustBeString => "error_policy must be a string",
         error.UnsupportedEmbeddingErrorPolicy => "error_policy must be one of fail_fast or per_item",
         error.InstructionMustBeString => "instruction must be a string",
@@ -45448,42 +45431,6 @@ test "jina embedding request options switch query and document prefixes" {
     try std.testing.expectError(error.UnsupportedEmbeddingTaskType, applyDenseEmbeddingRequestOptionsForTest(&pipeline, &manifest, bad_task_type));
 }
 
-test "jina embedding request options support legacy input_type aliases" {
-    const allocator = std.testing.allocator;
-    var manifest = manifest_mod.ModelManifest{
-        .allocator = allocator,
-        .pooling = .last,
-    };
-    defer manifest.deinit();
-    manifest.embedding_profile = .{
-        .task_contract = .profiled,
-        .query = .{ .prefix = try allocator.dupe(u8, "Query: "), .declared = true },
-        .document = .{ .prefix = try allocator.dupe(u8, "Document: "), .declared = true },
-    };
-
-    var pipeline = embedding_mod.EmbeddingPipeline{
-        .allocator = allocator,
-        .session = undefined,
-        .tok = undefined,
-        .config = .{},
-    };
-
-    const body =
-        \\{
-        \\  "model": "jina-merged",
-        \\  "input": "hello",
-        \\  "input_type": "query"
-        \\}
-    ;
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-
-    const request = try parseEmbedRequest(parsed.value);
-    try std.testing.expectEqual(EmbeddingTaskType.RETRIEVAL_QUERY, request.task_type.?);
-    try applyDenseEmbeddingRequestOptionsForTest(&pipeline, &manifest, request);
-    try std.testing.expectEqualStrings("Query: ", pipeline.config.text_prefix);
-}
-
 test "embedding request parser uses Google task_type as canonical field" {
     const allocator = std.testing.allocator;
     const body =
@@ -45513,7 +45460,7 @@ test "embedding request parser rejects conflicting task aliases" {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
 
-    try std.testing.expectError(error.ConflictingEmbeddingTaskTypes, parseEmbedRequest(parsed.value));
+    try std.testing.expectError(error.UseEmbeddingTaskType, parseEmbedRequest(parsed.value));
 }
 
 test "Antfly inference embed parser accepts per-item error policy" {

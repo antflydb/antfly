@@ -4406,9 +4406,7 @@ fn semanticProducerComparisonConfigJsonAlloc(
         task_encoding: ?[]const u8 = null,
         input_type: ?[]const u8 = null,
         truncate: ?[]const u8 = null,
-        query_input_type: ?[]const u8 = null,
-        document_input_type: ?[]const u8 = null,
-        query_instruction: ?[]const u8 = null,
+        retrieval: ?embeddings_openapi.EmbeddingRetrievalConfig = null,
         model_identity: ?[]const u8 = null,
     };
     const optionalString = struct {
@@ -4426,6 +4424,11 @@ fn semanticProducerComparisonConfigJsonAlloc(
     // location from the comparison process's environment.
     const pinned_region = try optionalString(object, "region");
     const vertex = std.mem.eql(u8, provider.string, "vertex");
+    const retrieval: embeddings_openapi.EmbeddingRetrievalConfig = .{
+        .query_input_type = try optionalString(object, "query_input_type"),
+        .document_input_type = try optionalString(object, "document_input_type"),
+        .query_instruction = try optionalString(object, "query_instruction"),
+    };
     return try std.json.Stringify.valueAlloc(alloc, SemanticExecutionConfig{
         .provider = provider.string,
         .model = model.string,
@@ -4437,9 +4440,7 @@ fn semanticProducerComparisonConfigJsonAlloc(
         .task_encoding = try optionalString(object, "task_encoding"),
         .input_type = try optionalString(object, "input_type"),
         .truncate = try optionalString(object, "truncate"),
-        .query_input_type = try optionalString(object, "query_input_type"),
-        .document_input_type = try optionalString(object, "document_input_type"),
-        .query_instruction = try optionalString(object, "query_instruction"),
+        .retrieval = if (retrieval.query_input_type != null or retrieval.document_input_type != null or retrieval.query_instruction != null) retrieval else null,
         .model_identity = try optionalString(object, "model_identity"),
     }, .{ .emit_null_optional_fields = false });
 }
@@ -6473,12 +6474,29 @@ fn parseEmbedderConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !embeddings_types.Config {
+    if (value != .object) return error.InvalidEmbedderConfig;
     const parsed = try std.json.parseFromValue(embeddings_openapi.EmbedderConfig, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
-    return try embeddings_types.configFromOpenApi(alloc, parsed.value);
+    var config = parsed.value;
+    // Released recipes stored the role settings at the root. Preserve the
+    // exact strings when reconstructing their semantic identity.
+    var retrieval = config.retrieval orelse embeddings_openapi.EmbeddingRetrievalConfig{};
+    inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
+        if (value.object.get(field)) |old| {
+            if (old != .null) {
+                if (old != .string) return error.InvalidEmbedderConfig;
+                if (@field(retrieval, field)) |nested| {
+                    if (!std.mem.eql(u8, nested, old.string)) return error.InvalidEmbedderConfig;
+                }
+                @field(retrieval, field) = old.string;
+            }
+        }
+    }
+    config.retrieval = retrieval;
+    return try embeddings_types.configFromOpenApi(alloc, config);
 }
 
 fn resolveEmbedderRequestsPerMinute(value: std.json.Value, provider: ProviderKind) !u32 {
@@ -8290,6 +8308,23 @@ pub fn testEmbeddingTaskRouting() !void {
     try std.testing.expectEqualStrings("search_query", config.query_input_type);
     try std.testing.expectEqualStrings("search_document", config.document_input_type);
     try std.testing.expectEqualStrings("", config.query_instruction);
+
+    // A released inline config and its canonical replacement describe the
+    // same vector space and must reproduce the same stored identity bytes.
+    const old_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"embeddings","dimension":16,"field":"body","embedder":{"provider":"cohere","model":"embed-v4.0","query_input_type":"search_query","document_input_type":"search_document"}}
+    , .{});
+    defer old_index.deinit();
+    const new_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"embeddings","dimension":16,"field":"body","embedder":{"provider":"cohere","model":"embed-v4.0","retrieval":{"query_input_type":"search_query","document_input_type":"search_document"}}}
+    , .{});
+    defer new_index.deinit();
+    const old_identity = try embeddingSemanticProducerJsonAlloc(std.testing.allocator, old_index.value);
+    defer std.testing.allocator.free(old_identity);
+    const new_identity = try embeddingSemanticProducerJsonAlloc(std.testing.allocator, new_index.value);
+    defer std.testing.allocator.free(new_identity);
+    try std.testing.expect(std.mem.indexOf(u8, old_identity, "\"query_input_type\":\"search_query\"") != null);
+    try std.testing.expectEqualStrings(old_identity, new_identity);
 
     var antfly_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF","retrieval":{"query_instruction":"retrieve passages"}}

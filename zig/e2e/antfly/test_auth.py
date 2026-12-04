@@ -567,6 +567,18 @@ def test_v04_request_spellings(auth_api: AuthApi):
     )
     assert auth_api.get("/tables/ttl_test")["schema"]["ttl"]["duration"] == "1d"
     path = f"{auth_api.url}/tables/ttl_test/indexes"
+    for field in ("query_input_type", "document_input_type", "query_instruction"):
+        response = auth_api.s.post(
+            f"{path}/vectors",
+            json={
+                "type": "embeddings",
+                "dimension": 3,
+                "embedder": {"provider": "cohere", "model": "embed-v4.0", field: "old"},
+            },
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+        assert "embedder.retrieval" in response.text, response.text
     for field in ("embedding_name", "source_artifact_name"):
         response = auth_api.s.post(
             f"{path}/vectors",

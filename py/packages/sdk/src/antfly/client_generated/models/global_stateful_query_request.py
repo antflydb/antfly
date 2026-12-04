@@ -49,17 +49,17 @@ if TYPE_CHECKING:
     from ..models.query_execution import QueryExecution
     from ..models.query_hierarchy import QueryHierarchy
     from ..models.query_highlight import QueryHighlight
+    from ..models.query_request_aggregations import QueryRequestAggregations
+    from ..models.query_request_embeddings import QueryRequestEmbeddings
+    from ..models.query_request_foreign_sources import QueryRequestForeignSources
+    from ..models.query_request_params import QueryRequestParams
+    from ..models.query_request_query import QueryRequestQuery
+    from ..models.query_request_select import QueryRequestSelect
     from ..models.query_string_query import QueryStringQuery
     from ..models.read_requirements import ReadRequirements
     from ..models.regexp_query import RegexpQuery
     from ..models.reranker_config import RerankerConfig
     from ..models.sort_field import SortField
-    from ..models.stateful_query_request_aggregations import StatefulQueryRequestAggregations
-    from ..models.stateful_query_request_embeddings import StatefulQueryRequestEmbeddings
-    from ..models.stateful_query_request_foreign_sources import StatefulQueryRequestForeignSources
-    from ..models.stateful_query_request_params import StatefulQueryRequestParams
-    from ..models.stateful_query_request_query import StatefulQueryRequestQuery
-    from ..models.stateful_query_request_select import StatefulQueryRequestSelect
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -90,7 +90,7 @@ class GlobalStatefulQueryRequest:
         table_target (CatalogTableTarget | Unset): An explicit native table target. Components are literal names; dots
             do not qualify a string table name.
         table (str | Unset): Name of the table to query; mutually exclusive with source. Example: wikipedia.
-        query (StatefulQueryRequestQuery | Unset): Canonical public query AST. Prefer this field for new clients.
+        query (QueryRequestQuery | Unset): Canonical public query AST. Prefer this field for new clients.
 
             Boolean clauses are normalized before planning:
             - `bool.must` is scoring query input.
@@ -181,8 +181,8 @@ class GlobalStatefulQueryRequest:
             | MatchesQuery | MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery |
             NumericRangeQuery | PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery |
             Unset | WildcardQuery):
-        aggregations (StatefulQueryRequestAggregations | Unset): Aggregation requests for computing metrics and
-            bucketing results.
+        aggregations (QueryRequestAggregations | Unset): Aggregation requests for computing metrics and bucketing
+            results.
             Each key is a user-defined name for the aggregation, and the value specifies the aggregation configuration.
 
             When `hierarchy.group_by` is present, aggregations operate on the complete
@@ -207,8 +207,8 @@ class GlobalStatefulQueryRequest:
               }
             }
             ```
-        embeddings (StatefulQueryRequestEmbeddings | Unset): Pre-computed embeddings to use for semantic searches
-            instead of embedding the semantic_search string.
+        embeddings (QueryRequestEmbeddings | Unset): Pre-computed embeddings to use for semantic searches instead of
+            embedding the semantic_search string.
             The keys are the index names. Values can be either:
             - **Dense (array)**: an array of floats, e.g. `[0.1, 0.2, 0.3]`
             - **Dense (packed)**: a base64 string of little-endian float32 bytes (~4x more compact)
@@ -232,13 +232,13 @@ class GlobalStatefulQueryRequest:
             When omitted, Antfly uses the balanced default effort (`0.5`) unless
             lower-level vector search overrides are provided internally.
              Default: 0.5. Example: 0.5.
-        select (StatefulQueryRequestSelect | Unset): Pure named output expressions evaluated after final filtering,
-            ranking and pagination; returned in _computed. Compatible with fields, which selects stored _source. Uses the
-            SQL scalar engine and lazy CASE branches. Aliases may reference other select aliases with ref; cycles and
-            collisions with evaluate.compute are rejected. Does not change hit membership or paging.
-        params (StatefulQueryRequestParams | Unset): Request-local values bound by select expressions through param.
-            Parameters are data, never executable expressions or read grants. The serialized parameter object is limited to
-            1 MiB and 1024 named parameters.
+        select (QueryRequestSelect | Unset): Pure named output expressions evaluated after final filtering, ranking and
+            pagination; returned in _computed. Compatible with fields, which selects stored _source. Uses the SQL scalar
+            engine and lazy CASE branches. Aliases may reference other select aliases with ref; cycles and collisions with
+            evaluate.compute are rejected. Does not change hit membership or paging.
+        params (QueryRequestParams | Unset): Request-local values bound by select expressions through param. Parameters
+            are data, never executable expressions or read grants. The serialized parameter object is limited to 1 MiB and
+            1024 named parameters.
         fields (list[str] | Unset): List of fields to include in the results. If not specified, all fields are returned.
             Use to reduce response size and improve performance. This field is required when
             hierarchy.group_by is present so a grouped query cannot accidentally hydrate an
@@ -372,8 +372,8 @@ class GlobalStatefulQueryRequest:
             configured and before offset/limit paging.
         join (JoinClause | Unset): Configuration for joining data from another table.
             Supports inner, left, and right joins with automatic strategy selection.
-        foreign_sources (StatefulQueryRequestForeignSources | Unset): Map of table name to foreign data source
-            configuration for query-time federated access.
+        foreign_sources (QueryRequestForeignSources | Unset): Map of table name to foreign data source configuration for
+            query-time federated access.
             When a table name referenced in this query (or in a join's `right_table`) appears as a key
             here, the query is routed to the external database instead of Antfly shards.
 
@@ -425,7 +425,7 @@ class GlobalStatefulQueryRequest:
     evaluate: QueryEvaluation | Unset = UNSET
     table_target: CatalogTableTarget | Unset = UNSET
     table: str | Unset = UNSET
-    query: StatefulQueryRequestQuery | Unset = UNSET
+    query: QueryRequestQuery | Unset = UNSET
     full_text_search: (
         AutocompleteQuery
         | BooleanQuery
@@ -533,11 +533,11 @@ class GlobalStatefulQueryRequest:
         | Unset
         | WildcardQuery
     ) = UNSET
-    aggregations: StatefulQueryRequestAggregations | Unset = UNSET
-    embeddings: StatefulQueryRequestEmbeddings | Unset = UNSET
+    aggregations: QueryRequestAggregations | Unset = UNSET
+    embeddings: QueryRequestEmbeddings | Unset = UNSET
     search_effort: float | Unset = 0.5
-    select: StatefulQueryRequestSelect | Unset = UNSET
-    params: StatefulQueryRequestParams | Unset = UNSET
+    select: QueryRequestSelect | Unset = UNSET
+    params: QueryRequestParams | Unset = UNSET
     fields: list[str] | Unset = UNSET
     hierarchy: QueryHierarchy | Unset = UNSET
     highlight: QueryHighlight | Unset = UNSET
@@ -560,7 +560,7 @@ class GlobalStatefulQueryRequest:
     document_renderer: str | Unset = UNSET
     pruner: Pruner | Unset = UNSET
     join: JoinClause | Unset = UNSET
-    foreign_sources: StatefulQueryRequestForeignSources | Unset = UNSET
+    foreign_sources: QueryRequestForeignSources | Unset = UNSET
     source: ComposedQuerySource | Unset = UNSET
     source_ranking: GlobalStatefulQueryRequestSourceRanking | Unset = UNSET
     source_cursor: str | Unset = UNSET
@@ -1078,17 +1078,17 @@ class GlobalStatefulQueryRequest:
         from ..models.query_execution import QueryExecution
         from ..models.query_hierarchy import QueryHierarchy
         from ..models.query_highlight import QueryHighlight
+        from ..models.query_request_aggregations import QueryRequestAggregations
+        from ..models.query_request_embeddings import QueryRequestEmbeddings
+        from ..models.query_request_foreign_sources import QueryRequestForeignSources
+        from ..models.query_request_params import QueryRequestParams
+        from ..models.query_request_query import QueryRequestQuery
+        from ..models.query_request_select import QueryRequestSelect
         from ..models.query_string_query import QueryStringQuery
         from ..models.read_requirements import ReadRequirements
         from ..models.regexp_query import RegexpQuery
         from ..models.reranker_config import RerankerConfig
         from ..models.sort_field import SortField
-        from ..models.stateful_query_request_aggregations import StatefulQueryRequestAggregations
-        from ..models.stateful_query_request_embeddings import StatefulQueryRequestEmbeddings
-        from ..models.stateful_query_request_foreign_sources import StatefulQueryRequestForeignSources
-        from ..models.stateful_query_request_params import StatefulQueryRequestParams
-        from ..models.stateful_query_request_query import StatefulQueryRequestQuery
-        from ..models.stateful_query_request_select import StatefulQueryRequestSelect
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
@@ -1127,11 +1127,11 @@ class GlobalStatefulQueryRequest:
         table = d.pop("table", UNSET)
 
         _query = d.pop("query", UNSET)
-        query: StatefulQueryRequestQuery | Unset
+        query: QueryRequestQuery | Unset
         if isinstance(_query, Unset):
             query = UNSET
         else:
-            query = StatefulQueryRequestQuery.from_dict(_query)
+            query = QueryRequestQuery.from_dict(_query)
 
         def _parse_full_text_search(
             data: object,
@@ -2002,34 +2002,34 @@ class GlobalStatefulQueryRequest:
         exclusion_query = _parse_exclusion_query(d.pop("exclusion_query", UNSET))
 
         _aggregations = d.pop("aggregations", UNSET)
-        aggregations: StatefulQueryRequestAggregations | Unset
+        aggregations: QueryRequestAggregations | Unset
         if isinstance(_aggregations, Unset):
             aggregations = UNSET
         else:
-            aggregations = StatefulQueryRequestAggregations.from_dict(_aggregations)
+            aggregations = QueryRequestAggregations.from_dict(_aggregations)
 
         _embeddings = d.pop("embeddings", UNSET)
-        embeddings: StatefulQueryRequestEmbeddings | Unset
+        embeddings: QueryRequestEmbeddings | Unset
         if isinstance(_embeddings, Unset):
             embeddings = UNSET
         else:
-            embeddings = StatefulQueryRequestEmbeddings.from_dict(_embeddings)
+            embeddings = QueryRequestEmbeddings.from_dict(_embeddings)
 
         search_effort = d.pop("search_effort", UNSET)
 
         _select = d.pop("select", UNSET)
-        select: StatefulQueryRequestSelect | Unset
+        select: QueryRequestSelect | Unset
         if isinstance(_select, Unset):
             select = UNSET
         else:
-            select = StatefulQueryRequestSelect.from_dict(_select)
+            select = QueryRequestSelect.from_dict(_select)
 
         _params = d.pop("params", UNSET)
-        params: StatefulQueryRequestParams | Unset
+        params: QueryRequestParams | Unset
         if isinstance(_params, Unset):
             params = UNSET
         else:
-            params = StatefulQueryRequestParams.from_dict(_params)
+            params = QueryRequestParams.from_dict(_params)
 
         fields = cast(list[str], d.pop("fields", UNSET))
 
@@ -2133,11 +2133,11 @@ class GlobalStatefulQueryRequest:
             join = JoinClause.from_dict(_join)
 
         _foreign_sources = d.pop("foreign_sources", UNSET)
-        foreign_sources: StatefulQueryRequestForeignSources | Unset
+        foreign_sources: QueryRequestForeignSources | Unset
         if isinstance(_foreign_sources, Unset):
             foreign_sources = UNSET
         else:
-            foreign_sources = StatefulQueryRequestForeignSources.from_dict(_foreign_sources)
+            foreign_sources = QueryRequestForeignSources.from_dict(_foreign_sources)
 
         _source = d.pop("source", UNSET)
         source: ComposedQuerySource | Unset

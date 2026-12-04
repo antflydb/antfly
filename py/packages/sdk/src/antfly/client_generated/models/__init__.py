@@ -1179,7 +1179,6 @@ from .inference_document_table_origin import InferenceDocumentTableOrigin
 from .inference_embed_request import InferenceEmbedRequest
 from .inference_embed_request_encoding_format import InferenceEmbedRequestEncodingFormat
 from .inference_embed_request_error_policy import InferenceEmbedRequestErrorPolicy
-from .inference_embed_request_input_type import InferenceEmbedRequestInputType
 from .inference_embed_request_task_type import InferenceEmbedRequestTaskType
 from .inference_embed_response import InferenceEmbedResponse
 from .inference_embed_response_object import InferenceEmbedResponseObject
@@ -2662,15 +2661,6 @@ from .start_table_privacy_scan_response_409 import StartTablePrivacyScanResponse
 from .start_table_privacy_scan_response_412 import StartTablePrivacyScanResponse412
 from .start_table_privacy_scan_response_422 import StartTablePrivacyScanResponse422
 from .start_table_privacy_scan_response_428 import StartTablePrivacyScanResponse428
-from .stateful_query_request import StatefulQueryRequest
-from .stateful_query_request_aggregations import StatefulQueryRequestAggregations
-from .stateful_query_request_embeddings import StatefulQueryRequestEmbeddings
-from .stateful_query_request_foreign_sources import StatefulQueryRequestForeignSources
-from .stateful_query_request_params import StatefulQueryRequestParams
-from .stateful_query_request_query import StatefulQueryRequestQuery
-from .stateful_query_request_select import StatefulQueryRequestSelect
-from .stateful_query_responses import StatefulQueryResponses
-from .stateful_query_result import StatefulQueryResult
 from .storage_maintenance_capabilities import StorageMaintenanceCapabilities
 from .storage_resource_exhausted_error import StorageResourceExhaustedError
 from .storage_resource_exhausted_error_code import StorageResourceExhaustedErrorCode
@@ -4038,7 +4028,6 @@ __all__ = (
     "InferenceEmbedRequest",
     "InferenceEmbedRequestEncodingFormat",
     "InferenceEmbedRequestErrorPolicy",
-    "InferenceEmbedRequestInputType",
     "InferenceEmbedRequestTaskType",
     "InferenceEmbedResponse",
     "InferenceEmbedResponseObject",
@@ -5291,15 +5280,6 @@ __all__ = (
     "StartTablePrivacyScanResponse412",
     "StartTablePrivacyScanResponse422",
     "StartTablePrivacyScanResponse428",
-    "StatefulQueryRequest",
-    "StatefulQueryRequestAggregations",
-    "StatefulQueryRequestEmbeddings",
-    "StatefulQueryRequestForeignSources",
-    "StatefulQueryRequestParams",
-    "StatefulQueryRequestQuery",
-    "StatefulQueryRequestSelect",
-    "StatefulQueryResponses",
-    "StatefulQueryResult",
     "StorageMaintenanceCapabilities",
     "StorageResourceExhaustedError",
     "StorageResourceExhaustedErrorCode",

@@ -14944,12 +14944,6 @@ pub const EmbedderConfig = struct {
     rate_limit: ?RateLimitConfig = null,
     /// Input types the model accepts. Normally omitted: Antfly learns them from the model's capabilities, which Antfly inference publishes for every model it serves. Set it only to use a model whose capabilities Antfly cannot discover yet, such as a newly released model. When set, it replaces the discovered input types. Only providers whose adapters can send media accept media inputs: `antfly` (`image`, `audio`) and `bedrock` (`image`). Other providers reject `image` and `audio` here rather than silently discarding media. **Example:** ```json { "provider": "antfly", "model": "some-future-multimodal-model", "inputs": ["text", "image"] } ```
     inputs: ?[]const []const u8 = null,
-    /// Deprecated compatibility form of `retrieval.query_input_type`. New configurations should use the nested `retrieval` object.
-    query_input_type: ?[]const u8 = null,
-    /// Deprecated compatibility form of `retrieval.document_input_type`. New configurations should use the nested `retrieval` object.
-    document_input_type: ?[]const u8 = null,
-    /// Deprecated compatibility form of `retrieval.query_instruction`. New configurations should use the nested `retrieval` object.
-    query_instruction: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -14977,9 +14971,6 @@ pub const EmbedderConfig = struct {
         .{ "sparse", "sparse", true },
         .{ "rate_limit", "rate_limit", true },
         .{ "inputs", "inputs", true },
-        .{ "query_input_type", "query_input_type", true },
-        .{ "document_input_type", "document_input_type", true },
-        .{ "query_instruction", "query_instruction", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -15086,18 +15077,6 @@ pub const EmbedderConfig = struct {
         }
         if (self.inputs) |value| {
             try jw.objectField("inputs");
-            try jw.write(value);
-        }
-        if (self.query_input_type) |value| {
-            try jw.objectField("query_input_type");
-            try jw.write(value);
-        }
-        if (self.document_input_type) |value| {
-            try jw.objectField("document_input_type");
-            try jw.write(value);
-        }
-        if (self.query_instruction) |value| {
-            try jw.objectField("query_instruction");
             try jw.write(value);
         }
         try jw.endObject();
@@ -33707,8 +33686,6 @@ pub const InferenceEmbedRequest = struct {
     task_type: ?[]const u8 = null,
     /// Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support.
     instruction: ?[]const u8 = null,
-    /// Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-    input_type: ?[]const u8 = null,
     /// Controls how dense embedding requests report per-input failures. `fail_fast` preserves OpenAI-compatible all-or-error behavior. `per_item` returns successful embeddings in `data` and indexed permanent/transient failures in `errors` without failing the entire HTTP request.
     error_policy: ?[]const u8 = null,
 
@@ -33722,7 +33699,6 @@ pub const InferenceEmbedRequest = struct {
         .{ "dimensions", "dimensions", true },
         .{ "task_type", "task_type", true },
         .{ "instruction", "instruction", true },
-        .{ "input_type", "input_type", true },
         .{ "error_policy", "error_policy", true },
     };
 
@@ -33762,10 +33738,6 @@ pub const InferenceEmbedRequest = struct {
         }
         if (self.instruction) |value| {
             try jw.objectField("instruction");
-            try jw.write(value);
-        }
-        if (self.input_type) |value| {
-            try jw.objectField("input_type");
             try jw.write(value);
         }
         if (self.error_policy) |value| {
@@ -47517,15 +47489,11 @@ pub const PrivacyScan = struct {
     /// Documents scheduled for inspection; processing verifies current receipts and publication before success.
     reprocessed: ?u64 = null,
     failed: ?u64 = null,
-    /// Reserved internal checkpoint; omitted from public scan status.
-    next_key: OpenApiOptionalNullable([]const u8) = .absent,
     skipped: ?u64 = null,
     last_error: OpenApiOptionalNullable([]const u8) = .absent,
     consecutive_errors: ?i64 = null,
     retry_after_millis: ?i64 = null,
     updated_at_millis: ?i64 = null,
-    /// Reserved internal checkpoint; omitted from public scan status.
-    verification_cursor: OpenApiOptionalNullable([]const u8) = .absent,
     verification_current: ?u64 = null,
     verification_pending: ?u64 = null,
     verification_failed: ?u64 = null,
@@ -47541,13 +47509,11 @@ pub const PrivacyScan = struct {
         .{ "scanned", "scanned", true },
         .{ "reprocessed", "reprocessed", true },
         .{ "failed", "failed", true },
-        .{ "next_key", "next_key", false },
         .{ "skipped", "skipped", true },
         .{ "last_error", "last_error", false },
         .{ "consecutive_errors", "consecutive_errors", true },
         .{ "retry_after_millis", "retry_after_millis", true },
         .{ "updated_at_millis", "updated_at_millis", true },
-        .{ "verification_cursor", "verification_cursor", false },
         .{ "verification_current", "verification_current", true },
         .{ "verification_pending", "verification_pending", true },
         .{ "verification_failed", "verification_failed", true },
@@ -47583,17 +47549,6 @@ pub const PrivacyScan = struct {
             try jw.objectField("failed");
             try jw.write(value);
         }
-        switch (self.next_key) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("next_key");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("next_key");
-                try jw.write(value);
-            },
-        }
         if (self.skipped) |value| {
             try jw.objectField("skipped");
             try jw.write(value);
@@ -47620,17 +47575,6 @@ pub const PrivacyScan = struct {
         if (self.updated_at_millis) |value| {
             try jw.objectField("updated_at_millis");
             try jw.write(value);
-        }
-        switch (self.verification_cursor) {
-            .absent => {},
-            .null_value => {
-                try jw.objectField("verification_cursor");
-                try jw.write(@as(?u8, null));
-            },
-            .value => |value| {
-                try jw.objectField("verification_cursor");
-                try jw.write(value);
-            },
         }
         if (self.verification_current) |value| {
             try jw.objectField("verification_current");
@@ -49879,7 +49823,7 @@ pub const QueryResult = struct {
     }
 };
 
-/// Fields shared by canonical and stateful query result envelopes.
+/// Fields returned by a query operation.
 pub const QueryResultBase = struct {
     /// Concrete index names selected for this query before embedding and execution.
     resolved_indexes: ?[]const []const u8 = null,
@@ -60565,162 +60509,6 @@ pub const SqlSettingRoleDefault = struct {
 
 /// One typed setting value, matching the declared kind.
 pub const SqlSettingValue = std.json.Value;
-
-pub const StatefulQueryRequest = QueryRequest;
-
-/// Responses from the stateful query endpoint.
-pub const StatefulQueryResponses = struct {
-    responses: ?[]const StatefulQueryResult = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "responses", "responses", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.responses) |value| {
-            try jw.objectField("responses");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Result emitted by the stateful compatibility transport.
-pub const StatefulQueryResult = struct {
-    /// Concrete index names selected for this query before embedding and execution.
-    resolved_indexes: ?[]const []const u8 = null,
-    /// Ranking contract for a composed result.
-    source_ranking: ?[]const u8 = null,
-    /// Opaque continuation for composed queries. Pass as source_cursor with the same query; valid until the earliest retained leaf cut expires (default five minutes; maximum one hour). Publication and restart preserve it; authorization and incarnation fences remain enforced.
-    next_source_cursor: ?[]const u8 = null,
-    /// Opaque snapshot to echo with ordered pagination. Native tokens retain the complete physical generation; lake tokens retain the archive publication, metadata and accepted WAL cut, for the configured retention period (default five minutes; maximum one hour). Every use rechecks access, incarnation and recipe. Unavailable retained generations return 409.
-    remote_snapshot: ?[]const u8 = null,
-    /// True when an ordered query read live state because this deployment's storage (Lite) cannot retain a snapshot. No remote_snapshot is returned, so the page cannot be continued with search_after or search_before.
-    live_read: ?bool = null,
-    /// Function evaluation scope, population, usage, and scoped aggregations.
-    evaluation: ?std.json.ArrayHashMap(std.json.Value) = null,
-    hits: ?QueryHits = null,
-    /// Aggregation results keyed by the user-defined aggregation names from the request. Contains computed metrics or buckets depending on the aggregation type.
-    aggregations: ?std.json.ArrayHashMap(AggregationResult) = null,
-    /// Analysis results like PCA and t-SNE per index embeddings.
-    analyses: ?std.json.ArrayHashMap(AnalysesResult) = null,
-    /// Results from direct graph metric reads.
-    graph_metric_results: ?std.json.ArrayHashMap(GraphMetricResult) = null,
-    /// Detailed execution profile (present when `profile: true` in request).
-    profile: ?std.json.Value = null,
-    /// Duration of the query in milliseconds.
-    took: i64,
-    /// HTTP status code of the query operation.
-    status: i32,
-    /// Error message if the query failed.
-    @"error": ?[]const u8 = null,
-    /// Which table this result came from
-    table: ?[]const u8 = null,
-    graph_results: ?GraphQueryResults = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "resolved_indexes", "resolved_indexes", true },
-        .{ "source_ranking", "source_ranking", true },
-        .{ "next_source_cursor", "next_source_cursor", true },
-        .{ "remote_snapshot", "remote_snapshot", true },
-        .{ "live_read", "live_read", true },
-        .{ "evaluation", "evaluation", true },
-        .{ "hits", "hits", true },
-        .{ "aggregations", "aggregations", true },
-        .{ "analyses", "analyses", true },
-        .{ "graph_metric_results", "graph_metric_results", true },
-        .{ "profile", "profile", true },
-        .{ "took", "took", false },
-        .{ "status", "status", false },
-        .{ "error", "error", true },
-        .{ "table", "table", true },
-        .{ "graph_results", "graph_results", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.resolved_indexes) |value| {
-            try jw.objectField("resolved_indexes");
-            try jw.write(value);
-        }
-        if (self.source_ranking) |value| {
-            try jw.objectField("source_ranking");
-            try jw.write(value);
-        }
-        if (self.next_source_cursor) |value| {
-            try jw.objectField("next_source_cursor");
-            try jw.write(value);
-        }
-        if (self.remote_snapshot) |value| {
-            try jw.objectField("remote_snapshot");
-            try jw.write(value);
-        }
-        if (self.live_read) |value| {
-            try jw.objectField("live_read");
-            try jw.write(value);
-        }
-        if (self.evaluation) |value| {
-            try jw.objectField("evaluation");
-            try jw.write(value);
-        }
-        if (self.hits) |value| {
-            try jw.objectField("hits");
-            try jw.write(value);
-        }
-        if (self.aggregations) |value| {
-            try jw.objectField("aggregations");
-            try jw.write(value);
-        }
-        if (self.analyses) |value| {
-            try jw.objectField("analyses");
-            try jw.write(value);
-        }
-        if (self.graph_metric_results) |value| {
-            try jw.objectField("graph_metric_results");
-            try jw.write(value);
-        }
-        if (self.profile) |value| {
-            try jw.objectField("profile");
-            try jw.write(value);
-        }
-        try jw.objectField("took");
-        try jw.write(self.took);
-        try jw.objectField("status");
-        try jw.write(self.status);
-        if (self.@"error") |value| {
-            try jw.objectField("error");
-            try jw.write(value);
-        }
-        if (self.table) |value| {
-            try jw.objectField("table");
-            try jw.write(value);
-        }
-        if (self.graph_results) |value| {
-            try jw.objectField("graph_results");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
 
 pub const StorageMaintenanceCapabilities = struct {
     check: bool,

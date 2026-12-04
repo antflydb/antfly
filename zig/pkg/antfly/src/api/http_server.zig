@@ -252,7 +252,7 @@ fn parsePublicGlobalQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.j
     return metadata_server_openapi.server.parseGlobalQueryBody(alloc, body);
 }
 
-fn parsePublicTableQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.StatefulQueryRequest) {
+fn parsePublicTableQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.QueryRequest) {
     try query_contract.validatePublicQuerySortTupleContract(alloc, body);
     return metadata_server_openapi.server.parseQueryTableBody(alloc, body);
 }
@@ -20556,6 +20556,7 @@ pub const ApiHttpServer = struct {
         const index_json = table_contract.parseCreateIndexRequest(alloc, index_name, body) catch |err| return switch (err) {
             error.UseEmbeddingSources => error.UseEmbeddingSources,
             error.UseGraphTtl => error.UseGraphTtl,
+            error.UseNestedEmbeddingRetrieval => error.UseNestedEmbeddingRetrieval,
             error.UseTypedProducer => error.UseTypedProducer,
             error.UseTypedScorer => error.UseTypedScorer,
             error.UseTypedChunker => error.UseTypedChunker,
@@ -21875,6 +21876,7 @@ pub const ApiHttpServer = struct {
         const request_json = table_contract.parseArtifactEnrichmentRequest(alloc, artifact_name, body) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=request table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             return switch (err) {
+                error.UseNestedEmbeddingRetrieval => error.UseNestedEmbeddingRetrieval,
                 error.UseTypedProducer => error.UseTypedProducer,
                 error.UseTypedScorer => error.UseTypedScorer,
                 error.UseTypedChunker => error.UseTypedChunker,

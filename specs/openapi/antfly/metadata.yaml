@@ -11602,8 +11602,6 @@ components:
               }
             }
             ```
-    StatefulQueryRequest:
-      $ref: '#/components/schemas/QueryRequest'
     ComposedTableSource:
       type: object
       additionalProperties: false
@@ -11808,7 +11806,7 @@ components:
     GlobalStatefulQueryRequest:
       description: A stateful global query. Specify a table target or a composed source.
       allOf:
-        - $ref: '#/components/schemas/StatefulQueryRequest'
+        - $ref: '#/components/schemas/QueryRequest'
         - type: object
           properties:
             table:
@@ -12931,18 +12929,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/QueryResult"
-    StatefulQueryResponses:
-      type: object
-      description: >-
-        Responses from the stateful query endpoint.
-      properties:
-        responses:
-          type: array
-          items:
-            $ref: "#/components/schemas/StatefulQueryResult"
     QueryResultBase:
       type: object
-      description: Fields shared by canonical and stateful query result envelopes.
+      description: Fields returned by a query operation.
       required:
         - took
         - status
@@ -13011,14 +13000,6 @@ components:
           description: Which table this result came from
     QueryResult:
       description: Result of a canonical query operation.
-      allOf:
-        - $ref: "#/components/schemas/QueryResultBase"
-        - type: object
-          properties:
-            graph_results:
-              $ref: "indexes.yaml#/components/schemas/GraphQueryResults"
-    StatefulQueryResult:
-      description: Result emitted by the stateful compatibility transport.
       allOf:
         - $ref: "#/components/schemas/QueryResultBase"
         - type: object
@@ -16448,7 +16429,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatefulQueryResponses"
+                $ref: "#/components/schemas/QueryResponses"
         "400":
           description: Invalid query request
           content:
@@ -17106,7 +17087,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StatefulQueryRequest" # Table name in path takes precedence
+              $ref: "#/components/schemas/QueryRequest" # Table name in path takes precedence
           application/x-ndjson:
             schema:
               type: string
@@ -17117,7 +17098,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatefulQueryResponses"
+                $ref: "#/components/schemas/QueryResponses"
         "400":
           $ref: "#/components/responses/BadRequest"
         "409":
@@ -20391,7 +20372,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StatefulQueryRequest"
+              $ref: "#/components/schemas/QueryRequest"
           application/x-ndjson:
             schema:
               type: string
