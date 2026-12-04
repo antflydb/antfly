@@ -474,7 +474,6 @@ fn generatedGqaScorePreworkBaseEligible(request: GeneratedGqaScorePreworkRequest
         request.num_kv_heads,
     ) and
         request.kv_seq_len > 0 and
-        request.kv_seq_len <= cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens and
         request.mask_len == 0 and
         request.bias_mode == 0 and
         request.key_row_bytes > 0 and
@@ -500,14 +499,22 @@ fn generatedGqaScorePreworkSelectionFor(
         request.format == 2 and request.value_format == 2 and
         request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes;
 
+    // The local score buffer indexes the visible window. Absolute positions
+    // still use the full paged layout, including past the global score limit.
+    const a4b_local = compute_major == 12 and compute_minor == 1 and
+        request.num_heads == 16 and request.num_kv_heads == 8 and request.head_dim == 256 and
+        request.sliding_window == 1024 and request.format == 2 and request.value_format == 2 and
+        request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes;
+    if (a4b_local and (mode == .explicit or request.kv_seq_len >= 29))
+        return .{ .route = .gemma4_f16_local, .score_capacity = 1024 };
+    if (request.kv_seq_len > cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens) return null;
+
     // A4B has 25 local 8-KV-head layers and five global 2-KV-head layers.
     if (compute_major == 12 and compute_minor == 1 and request.num_heads == 16 and
         request.format == 2 and request.value_format == 2 and
         request.key_row_bytes == f16_row_bytes and request.value_row_bytes == f16_row_bytes and
         (mode == .explicit or request.kv_seq_len >= 29))
     {
-        if (request.num_kv_heads == 8 and request.head_dim == 256 and request.sliding_window == 1024)
-            return .{ .route = .gemma4_f16_local, .score_capacity = 1024 };
         if (request.num_kv_heads == 2 and request.head_dim == 512 and request.sliding_window == 0)
             return .{ .route = .gemma4_f16_global, .score_capacity = cuda_kernel_renderer.generated_attention_score_prework_max_kv_tokens };
     }
@@ -21727,6 +21734,13 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     try std.testing.expectEqual(@as(usize, 1024), local.score_capacity);
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .disabled, 12, 1) == null);
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 8, 9) == null);
+    request.kv_seq_len = 4261;
+    request.block_count = 134;
+    request.physical_token_capacity = 4288;
+    const extended = generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) orelse return error.MissingScorePreworkSelection;
+    try std.testing.expectEqual(local.score_capacity, extended.score_capacity);
+    request.block_count = 1;
+    try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
     request.kv_seq_len = 28;
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
     request.kv_seq_len = 29;
