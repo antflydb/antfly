@@ -1051,9 +1051,13 @@ pub const Adapter = struct {
                 if (command == .commit) break :lease null;
                 // A failed session keeps its locks until ROLLBACK completes.
                 // Unrelated transactions can briefly own the same execution stripe.
-                if (command == .rollback and self.context.deadline_ns != null) {
+                if (command == .rollback) {
                     if (self.server.sharedApiNetworkIo()) |io| {
-                        break :lease self.server.txn_sessions.acquireCommitExecutionControlled(id, io, self.context) catch |err| {
+                        var cleanup = try self.context.platformDeadline();
+                        const limit = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+                        cleanup.deadline_io = null;
+                        cleanup.deadline_ns = @min(cleanup.deadline_ns orelse limit, limit);
+                        break :lease self.server.txn_sessions.acquireCommitExecutionControlled(id, io, cleanup) catch |err| {
                             zig017_return_error = err;
                             return err;
                         };

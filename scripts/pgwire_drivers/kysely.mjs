@@ -72,7 +72,7 @@ try {
   startPhase("CRUD and transaction visibility");
   // The standard dialect is sufficient for SQL execution.
   assert.deepEqual((await sql`SELECT 1 AS n`.execute(standard)).rows, [{ n: 1 }]);
-  await assert.rejects(standard.introspection.getTables());
+  assert.ok((await standard.introspection.getSchemas()).some((s) => s.name === "public"));
   await db.schema
     .createTable("kysely_people")
     .addColumn("id", "text", (col) => col.primaryKey())
@@ -80,6 +80,51 @@ try {
     .addColumn("n", "bigint")
     .addColumn("payload", "jsonb")
     .execute();
+  await sql`COMMENT ON COLUMN kysely_people.name IS 'Display name'`.execute(standard);
+  await sql.raw("CREATE TYPE kysely_stage AS ENUM ('draft', 'live')").execute(standard);
+  await sql.raw("CREATE DOMAIN kysely_label AS TEXT").execute(standard);
+  await sql.raw("CREATE TABLE kysely_catalog_types (id TEXT PRIMARY KEY, token BIGSERIAL, stage kysely_stage, label kysely_label)").execute(standard);
+  const stockTables = await standard.introspection.getTables();
+  const catalogTypes = stockTables.find((table) => table.name === "kysely_catalog_types");
+  for (const [name, type] of [["stage", "kysely_stage"], ["label", "kysely_label"]]) {
+    const column = catalogTypes?.columns.find((column) => column.name === name);
+    assert.equal(column?.dataType, type);
+    assert.equal(column.dataTypeSchema, "public");
+  }
+  assert.equal(catalogTypes.columns.find((column) => column.name === "token").isAutoIncrementing, true);
+  const people = stockTables.find(
+    (table) => table.schema === "public" && table.name === "kysely_people"
+  );
+  assert.ok(people);
+  assert.equal(people.columns.find((column) => column.name === "name").comment, "Display name");
+  assert.equal(people.columns.find((column) => column.name === "n").dataType, "int8");
+  // A controlled transaction retains its Kysely connection when rollback fails.
+  // Make the first rollback lose its reply and queue real work on a size-one pool.
+  let signalRollback;
+  const rollbackStarted = new Promise((resolve) => { signalRollback = resolve; });
+  class StalledRollbackClient extends pg.Client {
+    query(statement, ...args) {
+      if (statement === "rollback") {
+        signalRollback();
+        return new Promise(() => {});
+      }
+      return super.query(statement, ...args);
+    }
+  }
+  const cleanupDb = new Kysely({ dialect: new AntflyPostgresDialect({
+    pool: new pg.Pool({ connectionString, max: 1, Client: StalledRollbackClient }),
+  }) });
+  try {
+    const transaction = await cleanupDb.startTransaction().execute();
+    await transaction.insertInto("kysely_people").values({ id: "uncommitted" }).execute();
+    const failed = assert.rejects(transaction.rollback().execute(), /Timed out/);
+    await rollbackStarted;
+    const waiting = cleanupDb.selectFrom("kysely_people").select("id").where("id", "=", "uncommitted").execute();
+    await failed;
+    assert.deepEqual(await waiting, []);
+  } finally {
+    await cleanupDb.destroy();
+  }
   const hostile = "Ada'); DROP TABLE kysely_people; --";
   await db
     .insertInto("kysely_people")

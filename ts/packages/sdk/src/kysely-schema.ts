@@ -253,7 +253,10 @@ export function generateKyselyTypes(
       if (columns.has(column.name))
         throw new Error(`Duplicate column ${JSON.stringify(column.name)}`);
       columns.add(column.name);
-      let type = scalarType(column.dataType, options);
+      let type =
+        column.dataTypeSchema && column.dataTypeSchema !== "pg_catalog"
+          ? "unknown"
+          : scalarType(column.dataType, options);
       hasArrays ||= type.startsWith("SQLArray<");
       if (column.isNullable && type !== "unknown") type += " | null";
       if (column.isGeneratedAlways) {

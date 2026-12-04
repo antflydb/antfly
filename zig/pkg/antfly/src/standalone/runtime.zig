@@ -4225,6 +4225,10 @@ const LocalStandaloneMetadata = struct {
                 return std.json.Stringify.valueAlloc(alloc, @import("../system_catalog/server_call.zig").GraphAuthorityResult{ .present = record != null and record.?.id == request.graph_id }, .{});
             },
             .read => |request| {
+                if (request.type_page != null) {
+                    const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
+                    return store.systemCatalogRead(alloc, group_ids.main_metadata_group_id, request);
+                }
                 var empty = try system_catalog.StateIndex.init(alloc, .{});
                 defer empty.deinit(alloc);
                 const index = if (self.system_catalog_state) |*state| &state.index else &empty;

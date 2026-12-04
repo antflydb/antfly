@@ -4326,6 +4326,7 @@ pub const ApiHttpServer = struct {
     cfg: ApiHttpServerConfig,
     query_admission: RequestAdmission,
     sql_preparation_admission: RequestAdmission,
+    sql_rollback_admission: RequestAdmission,
     sql_settlement_active: std.atomic.Value(bool) = .init(false),
     sql_completion_owner_active: std.atomic.Value(bool) = .init(false),
     sql_completion_recovery_after: u64 = 0,
@@ -4693,6 +4694,7 @@ pub const ApiHttpServer = struct {
             .cfg = cfg,
             .query_admission = RequestAdmission.init(cfg.query_max_concurrent_requests),
             .sql_preparation_admission = RequestAdmission.init(@max(1, cfg.sql_max_concurrent_preparations)),
+            .sql_rollback_admission = RequestAdmission.init(@max(1, cfg.sql_max_concurrent_preparations)),
             .write_admission = RequestAdmission.init(cfg.write_max_concurrent_requests),
             .inference_admission = RequestAdmission.init(cfg.inference_max_concurrent_requests),
             .source = source,
@@ -67205,12 +67207,12 @@ test "SQL pgwire native producer capacity is reserved before execution and recov
     defer a.free(bytes);
     try storage.put("\x00\x00__sql_completion_producer__", bytes);
     try std.testing.expectError(error.SessionLimitExceeded, durable.reserveRegistrations(3));
-    try std.testing.expectEqual(@as(usize, 0), durable.reserved_registrations);
+    try std.testing.expectEqual(@as(usize, 0), durable.reserved_registrations.load(.acquire));
     try durable.removeRegistration(first);
     try durable.reserveRegistrations(outbox.max_window);
     try std.testing.expectError(error.SessionLimitExceeded, durable.createRegistration(@splat(4), .{ .transaction_id = "unreserved" }));
     const reserved = try durable.createReservedRegistration(@splat(4), .{ .transaction_id = "reserved" });
-    try std.testing.expectEqual(@as(usize, outbox.max_window - 1), durable.reserved_registrations);
+    try std.testing.expectEqual(@as(usize, outbox.max_window - 1), durable.reserved_registrations.load(.acquire));
     durable.releaseRegistrations(outbox.max_window - 1);
     try durable.removeRegistration(reserved);
     state = .{ .id = first[0..8].*, .next = std.math.maxInt(u64) - 1, .active = 0 };
