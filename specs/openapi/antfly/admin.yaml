@@ -867,6 +867,38 @@ paths:
         "204":
           description: Statistics cleared.
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /policies/optimize:
+    post:
+      tags: [policies]
+      operationId: optimizePolicies
+      summary: Run the policy optimizer agent
+      description: |
+        Recommends promotions for installed shadow policies from their
+        counters. With a generation `chain`, the optimizer also asks the model
+        for new policies from the hook catalog, query statistics and hook
+        counters. Every proposal goes through the checker (with one repair
+        round that shows the model the checker's counterexample) and, when
+        proven and `install_shadow` is set, is installed in shadow mode on a
+        hook that has no shadow policy. The optimizer never installs or
+        promotes an active policy: promotion stays an operator decision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PolicyOptimizeRequest" }
+      responses:
+        "200":
+          description: Proposals and recommendations.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyOptimizeResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "502":
+          description: The model call failed.
+          content:
+            text/plain:
+              schema: { type: string }
   /policies/hooks:
     get:
       tags: [policies]
@@ -954,9 +986,17 @@ paths:
       tags: [policies]
       operationId: promotePolicy
       summary: Make the shadow policy active
+      description: |
+        Refused with 409 for shadow-only hooks (`shadow_only: true`), whose
+        mechanisms keep deciding while shadow disagreements are counted.
       responses:
         "204":
           description: Promoted.
+        "409":
+          description: The hook accepts shadow policies only.
+          content:
+            text/plain:
+              schema: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
   /policies/hooks/{hook}/rules:
@@ -3081,7 +3121,7 @@ components:
         builtin: { type: boolean, description: Part of the hook definition; cannot be removed. }
     PolicyCheckStatus:
       type: string
-      enum: [ok, compile_error, violated, unproven, rule_conflict]
+      enum: [ok, compile_error, violated, unproven, rule_conflict, shadow_only]
     PolicyCheckResult:
       type: object
       required: [status, message]
@@ -3123,6 +3163,94 @@ components:
         shadow_evaluations: { type: integer, format: uint64, minimum: 0 }
         shadow_disagreements: { type: integer, format: uint64, minimum: 0 }
         shadow_violations: { type: integer, format: uint64, minimum: 0 }
+    PolicyOptimizeRequest:
+      type: object
+      properties:
+        chain:
+          type: array
+          description: Generation chain (the agents' ChainLink objects). Without it the optimizer only recommends.
+          items:
+            type: object
+            additionalProperties: true
+        hooks:
+          type: array
+          description: Hooks to propose policies for. Defaults to every hook without a shadow policy.
+          items: { type: string }
+        max_proposals:
+          type: integer
+          minimum: 1
+          maximum: 8
+          default: 3
+        install_shadow:
+          type: boolean
+          default: true
+          description: Install proven proposals in shadow mode.
+        min_shadow_evaluations:
+          type: integer
+          minimum: 1
+          default: 200
+          description: Shadow evaluations a policy needs before the optimizer recommends promoting it.
+        max_total_tokens:
+          type: integer
+          format: int64
+          minimum: 0
+        max_cost_micro_usd:
+          type: integer
+          format: int64
+          minimum: 0
+    PolicyProposal:
+      type: object
+      required: [hook, name, source, check, installed, attempts]
+      properties:
+        hook: { type: string }
+        name: { type: string }
+        source: { type: string }
+        rationale: { type: string }
+        check: { $ref: "#/components/schemas/PolicyCheckResult" }
+        installed:
+          type: boolean
+          description: Installed in shadow mode.
+        attempts:
+          type: integer
+          description: 2 when the proposal was repaired after a failed check.
+    PolicyRecommendation:
+      type: object
+      required: [hook, action, reason, shadow_evaluations, shadow_disagreements, shadow_violations]
+      properties:
+        hook: { type: string }
+        action:
+          type: string
+          enum: [promote, keep_shadow, uninstall_shadow]
+        reason: { type: string }
+        shadow_policy: { type: string }
+        shadow_evaluations: { type: integer, format: int64 }
+        shadow_disagreements: { type: integer, format: int64 }
+        shadow_violations: { type: integer, format: int64 }
+    PolicyOptimizeUsage:
+      type: object
+      required: [llm_calls, input_tokens, output_tokens]
+      properties:
+        llm_calls: { type: integer, format: int64 }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        cost_micro_usd:
+          type: integer
+          format: int64
+          description: Present only when every call was priced.
+    PolicyOptimizeResult:
+      type: object
+      required: [proposals, recommendations]
+      properties:
+        proposals:
+          type: array
+          items: { $ref: "#/components/schemas/PolicyProposal" }
+        recommendations:
+          type: array
+          items: { $ref: "#/components/schemas/PolicyRecommendation" }
+        usage: { $ref: "#/components/schemas/PolicyOptimizeUsage" }
+        stopped:
+          type: string
+          description: Why proposing stopped early (a usage budget or an unparseable model reply).
     PolicyHook:
       type: object
       required: [name, version, description, inputs, output, default_policy, rules, counters]
@@ -3135,6 +3263,9 @@ components:
           items: { $ref: "#/components/schemas/PolicyField" }
         output: { $ref: "#/components/schemas/PolicyField" }
         default_policy: { type: string }
+        shadow_only:
+          type: boolean
+          description: Policies may only be installed in shadow mode; the mechanism keeps deciding.
         rules:
           type: array
           items: { $ref: "#/components/schemas/PolicyRule" }

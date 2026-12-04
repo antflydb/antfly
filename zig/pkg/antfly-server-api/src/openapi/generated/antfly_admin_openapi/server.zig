@@ -65,6 +65,11 @@ pub const UninstallPolicyPathParams = struct {
     mode: []const u8,
 };
 
+/// Parse the JSON request body for optimizePolicies.
+pub fn parseOptimizePoliciesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.PolicyOptimizeRequest) {
+    return std.json.parseFromSlice(types.PolicyOptimizeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Parse the JSON request body for beginHABaseBackup.
 pub fn parseBeginHABaseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BaseBackupStartRequest) {
     return std.json.parseFromSlice(types.BaseBackupStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
@@ -227,6 +232,7 @@ pub const routes = [_]Route{
     .{ .method = "PUT", .path = "/policies/hooks/{hook}/rules", .operation_id = "setPolicyRules", .request_body = .buffered, .streaming_response = false },
     .{ .method = "PUT", .path = "/policies/hooks/{hook}/{mode}", .operation_id = "installPolicy", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/policies/hooks/{hook}/{mode}", .operation_id = "uninstallPolicy", .request_body = .none, .streaming_response = false },
+    .{ .method = "POST", .path = "/policies/optimize", .operation_id = "optimizePolicies", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/base-backups", .operation_id = "beginHABaseBackup", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/base-backups/activate", .operation_id = "activateHASeededSlot", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/standby/base-backups/capture", .operation_id = "captureHASeedArtifact", .request_body = .buffered, .streaming_response = false },
@@ -281,6 +287,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "setPolicyRules")) @compileError("ServerRouter: Impl missing required method 'setPolicyRules'");
         if (!@hasDecl(Impl, "installPolicy")) @compileError("ServerRouter: Impl missing required method 'installPolicy'");
         if (!@hasDecl(Impl, "uninstallPolicy")) @compileError("ServerRouter: Impl missing required method 'uninstallPolicy'");
+        if (!@hasDecl(Impl, "optimizePolicies")) @compileError("ServerRouter: Impl missing required method 'optimizePolicies'");
         if (!@hasDecl(Impl, "beginHABaseBackup")) @compileError("ServerRouter: Impl missing required method 'beginHABaseBackup'");
         if (!@hasDecl(Impl, "activateHASeededSlot")) @compileError("ServerRouter: Impl missing required method 'activateHASeededSlot'");
         if (!@hasDecl(Impl, "captureHASeedArtifact")) @compileError("ServerRouter: Impl missing required method 'captureHASeedArtifact'");
@@ -333,6 +340,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.put("/policies/hooks/:hook/rules", httpx.Handler.bind(self.impl, setPolicyRules));
             try server.put("/policies/hooks/:hook/:mode", httpx.Handler.bind(self.impl, installPolicy));
             try server.delete("/policies/hooks/:hook/:mode", httpx.Handler.bind(self.impl, uninstallPolicy));
+            try server.post("/policies/optimize", httpx.Handler.bind(self.impl, optimizePolicies));
             try server.post("/standby/base-backups", httpx.Handler.bind(self.impl, beginHABaseBackup));
             try server.post("/standby/base-backups/activate", httpx.Handler.bind(self.impl, activateHASeededSlot));
             try server.post("/standby/base-backups/capture", httpx.Handler.bind(self.impl, captureHASeedArtifact));
@@ -438,6 +446,12 @@ pub fn ServerRouter(comptime Impl: type) type {
             const hook = ctx.param("hook") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: hook" });
             const mode = ctx.param("mode") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: mode" });
             return impl.uninstallPolicy(ctx, hook, mode);
+        }
+
+        /// Run the policy optimizer agent
+        /// POST /policies/optimize
+        fn optimizePolicies(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.optimizePolicies(ctx);
         }
 
         /// Begin a hot-standby base backup and reserve its replication slot
@@ -656,6 +670,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn setPolicyRules(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
 //   fn installPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8) !httpx.Response
 //   fn uninstallPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, mode: []const u8) !httpx.Response
+//   fn optimizePolicies(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn beginHABaseBackup(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn activateHASeededSlot(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn captureHASeedArtifact(self: *Impl, ctx: *httpx.Context) !httpx.Response

@@ -62,7 +62,7 @@ pub fn priceTable() PriceTable {
     return shared_prices;
 }
 
-pub const Agent = enum { retrieval, research, query_builder };
+pub const Agent = enum { retrieval, research, query_builder, policy_optimizer };
 
 pub const Role = enum {
     /// Final answer generation.
@@ -599,5 +599,8 @@ test "agent usage metrics fold extra series and render labels" {
     var w: std.Io.Writer = .fixed(&out);
     try m.append(&w);
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "antfly_agent_input_tokens_total{agent=\"retrieval\",role=\"generation\",provider=\"openai\",model=\"gpt\"} 15") != null);
-    try testing.expect(std.mem.indexOf(u8, w.buffered(), "antfly_agent_llm_calls_total{agent=\"research\",role=\"writer\",provider=\"other\",model=\"other\"} 41") != null);
+    // One named slot went to retrieval; every research series past the rest folds.
+    var expected_buf: [160]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf, "antfly_agent_llm_calls_total{{agent=\"research\",role=\"writer\",provider=\"other\",model=\"other\"}} {d}", .{Metrics.capacity + 10 - (Metrics.named_capacity - 1)});
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), expected) != null);
 }

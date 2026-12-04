@@ -1962,6 +1962,7 @@ pub const AntflyApiHandler = struct {
         try server.get(admin_routes.stats_queries, httpx.Handler.bind(self, getQueryStats));
         try server.delete(admin_routes.stats_queries, httpx.Handler.bind(self, resetQueryStats));
         try server.get(admin_routes.policy_hooks, httpx.Handler.bind(self, listPolicyHooks));
+        try server.post(admin_routes.policies_optimize, httpx.Handler.bind(self, optimizePolicies));
         try server.post(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
         try server.put(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
         try server.delete(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
@@ -3005,6 +3006,34 @@ pub const AntflyApiHandler = struct {
         return ctx.openApiJson(.{ .hooks = try policy_admin.listHooks(arena.allocator()) });
     }
 
+    /// Runs the policy optimizer agent: promotion recommendations, and with a
+    /// chain, checked proposals installed in shadow mode only.
+    fn optimizePolicies(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing body");
+        var runner = AgentGenerationRunner{
+            .antfly_provider = self.api_server.antfly_provider,
+            .secret_store = self.api_server.cfg.secret_store,
+            .io = self.api_server.inferenceIo(),
+            .request_context = self.agentRequestContext(ctx),
+            .inference_api_url = self.api_server.configuredInferenceAPIURL(),
+            .inference_api_key = self.api_server.cfg.inference_api_key,
+            .managed_connections = self.api_server.managedGenerationConnections(ApiHttpServer.queryEmbeddingSecurityScope(identity)),
+        };
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const outcome = @import("policy_optimizer.zig").run(arena.allocator(), runner.iface(), body) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 502, @errorName(err)),
+        };
+        return switch (outcome) {
+            .ok => |result| ctx.openApiJson(result),
+            .bad_request => |message| textResponse(ctx, 400, message),
+        };
+    }
+
     /// `/admin/v1/policies/hooks/{hook}/{check|active|shadow|promote|rules}`.
     fn policyHookRoute(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var identity: ?AuthenticatedIdentity = null;
@@ -3026,6 +3055,7 @@ pub const AntflyApiHandler = struct {
         }
         if (method == .POST and std.mem.eql(u8, action, "promote")) {
             const status = try policy_admin.promote(hook);
+            if (status == 409) return textResponse(ctx, status, "hook accepts shadow policies only");
             if (status != 204) return textResponse(ctx, status, "no shadow policy installed");
             _ = ctx.status(204);
             return ctx.response.build();

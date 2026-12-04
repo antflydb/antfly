@@ -151,6 +151,32 @@ pub const ContextHooks = struct {
     }
 };
 
+/// Per-hook decision and shadow counters in Prometheus text format. Hooks
+/// are listed whether or not a policy is installed, so dashboards see zeros.
+pub fn appendMetrics(writer: *std.Io.Writer) !void {
+    const prom = @import("../common/health_server.zig");
+    const reg = try registry();
+    const families = [_]struct { name: []const u8, help: []const u8, field: []const u8 }{
+        .{ .name = "antfly_policy_decisions_total", .help = "Hook evaluations", .field = "decisions" },
+        .{ .name = "antfly_policy_active_decisions_total", .help = "Decisions made by an installed active policy", .field = "policy_decisions" },
+        .{ .name = "antfly_policy_violations_total", .help = "Active policy outputs that broke a rule at run time; the default decided", .field = "violations" },
+        .{ .name = "antfly_policy_default_violations_total", .help = "Default policy outputs that broke a rule at run time (a checker or definition bug)", .field = "default_violations" },
+        .{ .name = "antfly_policy_shadow_evaluations_total", .help = "Shadow policy evaluations", .field = "shadow_evaluations" },
+        .{ .name = "antfly_policy_shadow_disagreements_total", .help = "Shadow policy outputs that differed from the decision", .field = "shadow_disagreements" },
+        .{ .name = "antfly_policy_shadow_violations_total", .help = "Shadow policy outputs that broke a rule", .field = "shadow_violations" },
+    };
+    var snaps: [hooks.count]policy.runtime.Counters.Snapshot = undefined;
+    for (std.enums.values(hooks.Id), &snaps) |id, *snap| snap.* = reg.hook(id).counters.snapshot();
+    inline for (families) |family| {
+        try prom.appendPromMetricHeader(writer, family.name, "counter", family.help);
+        for (std.enums.values(hooks.Id), snaps) |id, snap| {
+            try prom.appendPromSampleLabeled(writer, family.name, &.{
+                .{ .name = "hook", .value = hooks.definition(id).name },
+            }, @field(snap, family.field));
+        }
+    }
+}
+
 test "agent policy context hooks are inert without policies" {
     var h: ContextHooks = undefined;
     try std.testing.expect(!try ContextHooks.init(.{ .context_window_tokens = 1000 }, &h));
@@ -186,4 +212,13 @@ test "agent policy installed hooks decide only when installed" {
     defer _ = reg.uninstall(.agent_stop_check, .active);
     try std.testing.expectEqual(hooks.StopAction.stop, installed(hooks.StopCheck, .agent_stop_check, input).?);
     try std.testing.expectEqual(@as(u32, 50), pctOf(@as(usize, 5), @as(i64, 10)));
+}
+
+test "agent policy metrics list every hook" {
+    var buf: [64 * 1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try appendMetrics(&writer);
+    const text = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, text, "antfly_policy_shadow_disagreements_total{hook=\"storage.split_shard\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "antfly_policy_decisions_total{hook=\"agent.stop_check\"}") != null);
 }

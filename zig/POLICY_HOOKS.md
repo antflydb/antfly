@@ -1,6 +1,7 @@
 # Policy Hooks
 
-Status: design proposal. Nothing here is implemented yet.
+Status: implemented in part. [Implementation status](#implementation-status) says what exists and where it
+differs from the proposal below; where they disagree, that section describes the code.
 
 Antfly makes many tuning decisions with fixed heuristics: when an agent compacts its context, how a research run
 splits its budget, when a shard splits, which algebraic aggregates to materialize, how wide a dense search goes.
@@ -10,6 +11,69 @@ run them.
 
 The design follows "Agent Harnesses Need Their eBPF" (Wang and Akella, UT Austin, December 2026,
 <https://ut-infraai.github.io/2026/12/01/agent-harnesses-need-their-ebpf/>).
+
+## Implementation status
+
+All six rollout phases have code. The proposal's names and units changed in a few places:
+
+**Usage accounting** (`zig/pkg/antfly/src/api/agent_usage.zig`). One `Ledger` per agent run, chained to its
+parent, reserves the worst case before each call and settles to reported usage. Cost is integer **micro-USD**
+(not micro-cents) from the node's `agents.model_prices` table; a cost budget on a chain with an unpriced model is
+rejected with 400. `usage_budget.max_total_tokens` and `max_cost_micro_usd` are accepted by the retrieval agent,
+and `ResearchBudget` gained the same caps. Responses carry tokens, cost and a per-role breakdown. Prometheus:
+`antfly_agent_{llm_calls,estimated_calls,input_tokens,output_tokens,cost_micro_usd,unpriced_calls}_total` with
+`agent`, `role`, `provider` and `model` labels; the table is bounded and folds extra series into `other`. Latency
+and a tokens-per-request histogram are not recorded yet.
+
+**Policy language, checker and runtime** (`zig/pkg/antfly-embedded/src/policy/`). Integer-only expressions;
+the checker samples, then runs interval analysis, then enumerates, and rejects what it cannot prove as
+`unproven`. Relational rules between two inputs defeat interval analysis, so hooks expose differences and
+percentages (`shards_left`, `progress_pct`) instead. The registry holds an active policy, a shadow policy and
+project rules per hook; installing or promoting a shadow policy resets its shadow counters.
+
+**Hooks.** The catalog uses these names (the proposal's names in parentheses):
+
+| Hook | Output | Default | Built-in rules |
+|---|---|---|---|
+| `agent.compaction_target` (`should_compact`) | 25-100 % of the target to compact down to | 100 | no thrashing |
+| `agent.unit_action` (`compact_action`) | `reduce` / `skip` per exchange | `reduce` | none |
+| `agent.tool_output` (`shape_tool_output`) | 10-100 % of the remaining tool context one result may use | 100 | the first result may use at least half |
+| `agent.stop_check` (`stop_check`) | `proceed` / `stop` | `proceed` | search before stopping |
+| `agent.model_tier` (`choose_effort`) | first chain link to use | 0 | stay in the chain |
+| `research.allocate_budget` (`allocate_budget`) | 25-100 % share per researcher round | 100 | spend fully on the last round |
+| `research.verify_focus` (`verify_focus`) | `verify` / `skip` per section | `verify` | always verify uncited sections |
+| `storage.split_shard` (`split_or_merge`) | `keep` / `split` | the reconciler's threshold | no small splits, shard cap |
+| `storage.materialize` (`should_materialize`) | `observe` / `recommend` | the adaptive threshold | at least half the evidence |
+
+Agent context hooks also accept request-scoped policies in `context_management.policies`, checked once and cached
+by source. Agent hooks run only when a policy is installed; without one the code path is unchanged.
+
+**Storage hooks are shadow-only.** `storage.*` hooks refuse active policies (`shadow_only` status) and promotion
+(409); the mechanism keeps deciding and the hook counts shadow disagreements. `storage.split_shard` is evaluated
+by the leader's reconciler for each shard that passed its safety checks, through a new `policy_hooks` capability
+of the API-kernel ABI (`policy_observe`), because the reconciler and the registry live in different archives.
+`storage.materialize` is in the catalog but not reported yet: the algebraic index runs in the storage-engine
+archive, which has no channel to the registry. Merge, LSM compaction score, HBC search width and lake
+maintenance hooks are not implemented.
+
+**Statistics** (`api/query_stats.zig`). Per-table query patterns keyed by the request's top-level features, with
+counts, errors, latency percentiles and response bytes, plus a slow query log. Per-index latency, recall
+estimates and compaction debt are not implemented.
+
+**API** (admin listener, storage-maintenance permission): `GET`/`DELETE /admin/v1/stats/queries`,
+`GET /admin/v1/policies/hooks`, and under `/admin/v1/policies/hooks/{hook}/`: `POST check`,
+`PUT`/`DELETE active|shadow`, `POST promote`, `PUT rules`. Policy counters are exported as
+`antfly_policy_{decisions,active_decisions,violations,default_violations,shadow_evaluations,shadow_disagreements,shadow_violations}_total{hook}`.
+
+**Optimizer agent** (`api/policy_optimizer.zig`, `POST /admin/v1/policies/optimize`). Without a chain it only
+recommends promote, keep or uninstall for each shadow policy from its counters. With a chain it asks the model
+for policies, using the hook catalog, counters and query statistics; checks each one; gives the model one repair
+round with the checker's counterexample; and installs proven proposals in shadow mode on hooks with no shadow
+experiment. It never installs or promotes an active policy. `EXPLAIN ANALYZE` input is not used yet.
+
+**Not done.** Policies are node-local and lost on restart: Raft replication, the extension `policy` object kind,
+and cluster/table/agent scopes are open. Hook versions exist but nothing rechecks policies on a version change.
+Mutation testing and simulation runs with random policies are not written.
 
 ## Background
 

@@ -28,6 +28,7 @@ pub const raft = base ++ "/raft";
 pub const stats_queries = base ++ "/stats/queries";
 pub const policies = base ++ "/policies";
 pub const policy_hooks = policies ++ "/hooks";
+pub const policies_optimize = policies ++ "/optimize";
 pub const policy_hooks_prefix = policy_hooks ++ "/";
 pub const raft_quarantines = raft ++ "/quarantines";
 pub const raft_groups = raft ++ "/groups";
