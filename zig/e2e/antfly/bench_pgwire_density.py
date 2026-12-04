@@ -82,6 +82,24 @@ def pool_metrics(server):
     }
 
 
+def retained_snapshot(server, wire, connected):
+    # Health metrics are cached. Keep the suspended portal alive through a
+    # snapshot refresh; Flush neither fetches rows nor releases its slot.
+    observed = time.monotonic()
+    while time.monotonic() - observed < 12:
+        wire.sendall(frame(b"H"))
+        sample = pool_metrics(server)
+        if (
+            time.monotonic() - observed >= 5.1
+            and sample["connected_clients"] == connected
+            and sample["transaction_slots_in_use"] == 1
+            and sample["retained_bytes"] > 0
+        ):
+            return sample
+        time.sleep(0.25)
+    raise TimeoutError("no fresh metrics snapshot for the suspended portal")
+
+
 def frame(tag, payload=b""):
     return tag + struct.pack("!I", len(payload) + 4) + payload
 
@@ -224,7 +242,9 @@ def measure(server, args, report):
                         raise ValueError("incorrect held cursor prefix")
                     cursor.execute("COMMIT")
                     open_portal(wire, reader)
-                    retained_sample = pool_metrics(server)
+                    retained_sample = retained_snapshot(
+                        server, wire, count + len(active) + 2
+                    )
                 offered = time.perf_counter()
                 jobs = [
                     workers.submit(queries, client, offered if args.mixed else None)

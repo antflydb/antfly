@@ -668,6 +668,9 @@ const Mock = struct {
         }
         if (self.expected_result_tag) |tag| return .{ .command_tag = tag, .mutation_outcome = .committed };
         if (self.nested_owned_results) {
+            // The native adapter can keep its independently owned results
+            // out of the envelope arena and still charge the retained budget.
+            try std.testing.expect(request.retained_result_allocator != null);
             const owner = try alloc.create(NestedResult);
             owner.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .mock = self };
             const a = owner.arena.allocator();

@@ -214,6 +214,7 @@ pub const Session = struct {
     deadline_ns: std.atomic.Value(i64) = .init(0),
     connection_budget: ?*Budget = null,
     retained_allocator: ?std.mem.Allocator = null,
+    retaining_result: bool = false,
     timer: ?*@import("deadlines.zig").Timer = null,
     diagnostic: backend.Diagnostic = .{},
     mutation_ack_pending: bool = false,
@@ -699,6 +700,7 @@ pub const Session = struct {
             .backend_pid = self.backend_pid,
             .statement = statement,
             .scratch_allocator = self.alloc,
+            .retained_result_allocator = if (self.retaining_result) self.retainedAllocator() else null,
             .parameters = parameters,
             .statement_instant = if (self.copy_running) self.copy_instant else null,
             .copy_source_statement = if (self.copy_running) self.copy_source_statement else null,
@@ -2018,6 +2020,9 @@ pub const Session = struct {
                 }
                 const first_delivery = portal.result == null;
                 if (first_delivery) {
+                    const previous = self.retaining_result;
+                    self.retaining_result = true;
+                    defer self.retaining_result = previous;
                     portal.result = try self.executeCells(portal.arena.allocator(), portal.statement, portal.parameters, portal.types, portal.description.parameter_descriptors, portal.parameter_cells, portal.parameter_owner, portal.description.binding_guard, portal.description.setting_epoch, if (portal.description.is_select) .require_select else .none);
                     const result = portal.result.?;
                     if (!columnsEqual(portal.description.columns, result.columns)) return error.ResultShapeChanged;
@@ -2190,6 +2195,7 @@ pub const Session = struct {
             // once under the statement row cap, then copy into the shared
             // cursor byte/row budget before exposing a cursor name.
             req.capture_cursor_authority = .require_select;
+            req.retained_result_allocator = self.retainedAllocator();
             var result = try self.source.vtable.execute(self.source.context, arena.allocator(), identity, req);
             defer result.deinit();
             const authority = result.cursor_authority orelse return error.UnsupportedSqlExecution;
