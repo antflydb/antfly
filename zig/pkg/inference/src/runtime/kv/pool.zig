@@ -15,6 +15,8 @@
 
 const std = @import("std");
 const block = @import("block.zig");
+const os = @import("builtin").os.tag;
+const supports_mapped_host_blocks = os == .linux or os == .macos;
 const turboquant = @import("turboquant.zig");
 
 pub const BackendKind = enum {
@@ -211,6 +213,9 @@ pub const KvPoolConfig = struct {
     value_values_per_token: ?u32 = null,
     sliding_window_size: ?u32 = null,
     store_cpu_bytes: bool = true,
+    /// GPU requests can reserve large zero-filled host fallback pages without
+    /// touching their contents until a host read or write actually needs them.
+    demand_paged_host_blocks: bool = false,
 
     pub fn defaultValuesPerToken(self: KvPoolConfig) usize {
         return @as(usize, self.num_kv_heads) * @as(usize, self.head_dim);
@@ -272,6 +277,7 @@ pub const KvPoolConfig = struct {
             self.key_values_per_token == other.key_values_per_token and
             self.value_values_per_token == other.value_values_per_token and
             self.store_cpu_bytes == other.store_cpu_bytes and
+            self.demand_paged_host_blocks == other.demand_paged_host_blocks and
             self.sliding_window_size == other.sliding_window_size;
     }
 };
@@ -281,7 +287,15 @@ pub const KvBlockStorage = struct {
     k_data: []align(4) u8,
     v_data: []align(4) u8,
 
+    mapping: ?[]align(std.heap.page_size_min) u8 = null,
+
     pub fn deinit(self: *KvBlockStorage, allocator: std.mem.Allocator) void {
+        if (supports_mapped_host_blocks) {
+            if (self.mapping) |bytes| {
+                std.posix.munmap(bytes);
+                return;
+            }
+        }
         allocator.free(self.k_data);
         allocator.free(self.v_data);
     }
@@ -371,18 +385,29 @@ pub const KvPool = struct {
         try self.free_list.ensureTotalCapacity(allocator, try std.math.add(usize, self.blocks.items.len, 1));
         try self.blocks.ensureUnusedCapacity(allocator, 1);
 
-        var k_data: []align(4) u8 = &.{};
-        errdefer if (k_data.len != 0) allocator.free(k_data);
-        var v_data: []align(4) u8 = &.{};
-        errdefer if (v_data.len != 0) allocator.free(v_data);
+        var entry = KvBlockStorage{
+            .meta = .{ .pool_id = self.pool_id, .block_id = id, .token_capacity = self.config.page_size_tokens },
+            .k_data = &.{},
+            .v_data = &.{},
+        };
+        errdefer entry.deinit(allocator);
         if (self.config.store_cpu_bytes) {
-            const key_bytes_per_block = self.bytesPerKeyBlock();
-            const value_bytes_per_block = self.bytesPerValueBlock();
-            if (key_bytes_per_block == 0 or value_bytes_per_block == 0) return error.UnsupportedKvHeadDim;
-            k_data = try allocator.alignedAlloc(u8, .@"4", key_bytes_per_block);
-            v_data = try allocator.alignedAlloc(u8, .@"4", value_bytes_per_block);
-            @memset(k_data, 0);
-            @memset(v_data, 0);
+            const k_bytes = self.bytesPerKeyBlock();
+            const v_bytes = self.bytesPerValueBlock();
+            if (k_bytes == 0 or v_bytes == 0) return error.UnsupportedKvHeadDim;
+            if (supports_mapped_host_blocks and self.config.demand_paged_host_blocks and k_bytes >= 1024 * 1024 and k_bytes % 4 == 0) {
+                const len = try std.math.add(usize, k_bytes, v_bytes);
+                entry.mapping = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch null;
+            }
+            if (entry.mapping) |bytes| {
+                entry.k_data = bytes[0..k_bytes];
+                entry.v_data = @alignCast(bytes[k_bytes..]);
+            } else {
+                entry.k_data = try allocator.alignedAlloc(u8, .@"4", k_bytes);
+                entry.v_data = try allocator.alignedAlloc(u8, .@"4", v_bytes);
+                @memset(entry.k_data, 0);
+                @memset(entry.v_data, 0);
+            }
         }
 
         // Lazily allocate scratch buffers for dequantization on first block acquire.
@@ -395,15 +420,7 @@ pub const KvPool = struct {
             self.read_scratch_v = scratch_v;
         }
 
-        self.blocks.appendAssumeCapacity(.{
-            .meta = .{
-                .pool_id = self.pool_id,
-                .block_id = id,
-                .token_capacity = self.config.page_size_tokens,
-            },
-            .k_data = k_data,
-            .v_data = v_data,
-        });
+        self.blocks.appendAssumeCapacity(entry);
         return id;
     }
 
@@ -1451,4 +1468,35 @@ test "KV grown pool shared references and retirement reuse allocate nothing" {
         try std.testing.expect(storage.storage(id) != null);
     }
     try std.testing.expect(!failure.has_induced_failure);
+}
+
+test "demand paged CUDA host blocks retain writable zeroed fallback storage" {
+    if (!supports_mapped_host_blocks) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var pool = KvPool.init(.{
+        .backend = .cuda,
+        .dtype = .f16,
+        .page_size_tokens = 16,
+        .num_layers_packed = 128,
+        .num_kv_heads = 1,
+        .head_dim = 256,
+        .demand_paged_host_blocks = true,
+    });
+    defer pool.deinit(allocator);
+    const id = try pool.acquire(allocator);
+    try std.testing.expect(pool.storage(id).?.mapping != null);
+    const empty = try pool.readEncodedToken(id, 127, 15);
+    try std.testing.expect(std.mem.allEqual(u8, empty.k_bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, empty.v_bytes, 0));
+    const keys: [256]f32 = @splat(3.5);
+    const values: [256]f32 = @splat(-2.25);
+    try pool.writeToken(id, 127, 15, &keys, &values);
+    const written = try pool.readToken(id, 127, 15);
+    try std.testing.expectEqualSlices(f32, &keys, written.k);
+    try std.testing.expectEqualSlices(f32, &values, written.v);
+    try pool.release(allocator, id);
+    try std.testing.expectEqual(id, try pool.acquire(allocator));
+    const cleared = try pool.readEncodedToken(id, 127, 15);
+    try std.testing.expect(std.mem.allEqual(u8, cleared.k_bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, cleared.v_bytes, 0));
 }
