@@ -67,3 +67,118 @@ static __device__ __forceinline__ void antfly_routed_q4_q8_warp_columns(
         }
     }
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static __device__ __forceinline__ void routed_q4_q8_mma_s8(int (&out)[4], uint32_t a0, uint32_t a1,
+                                                           uint32_t a2, uint32_t a3,
+                                                           const unsigned char *weight) {
+    // Q4_0 nibbles for K[0:16] and K[16:32] share the same byte.
+    const unsigned short *words = (const unsigned short *)(weight + 2 + 4 * (threadIdx.x % 4));
+    uint32_t packed = uint32_t(words[0]) | (uint32_t(words[1]) << 16);
+    uint32_t lo = __vsub4(packed & 0x0f0f0f0f, 0x08080808);
+    uint32_t hi = __vsub4((packed >> 4) & 0x0f0f0f0f, 0x08080808);
+    int zero = 0;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+                 : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(lo), "r"(hi), "r"(zero));
+}
+struct RoutedHalfBlockSums {
+    float v[2][4];
+};
+template <unsigned First, unsigned Count>
+static __device__ __forceinline__ RoutedHalfBlockSums
+routed_q4_q8_half_block_tree(unsigned group, unsigned blocks, const unsigned char *input_low,
+                             const unsigned char *input_high, const unsigned char *weight) {
+    RoutedHalfBlockSums v = {};
+    if constexpr (Count == 1) {
+        constexpr unsigned reversed =
+            ((First & 1) << 3) | ((First & 2) << 1) | ((First & 4) >> 1) | ((First & 8) >> 3);
+        // Bit-reversed leaves reproduce the shuffle-down reduction of sixteen GGUF blocks.
+        const unsigned k = group * 16 + reversed, lane_in_quad = threadIdx.x % 4;
+        if (k >= blocks)
+            return v;
+        input_low += k * 36;
+        input_high += k * 36;
+        weight += k * 18;
+        const uint32_t *a = (const uint32_t *)(input_low + 4), *b = (const uint32_t *)(input_high + 4);
+        const uint32_t a0 = a[lane_in_quad], a1 = b[lane_in_quad], a2 = a[lane_in_quad + 4],
+                       a3 = b[lane_in_quad + 4], mask = lane_in_quad < 2 ? ~0u : 0u;
+        // A second MMA isolates the lanes of the original half-block DP4A sum.
+        int full[4], first[4];
+        routed_q4_q8_mma_s8(full, a0, a1, a2, a3, weight);
+        routed_q4_q8_mma_s8(first, a0 & mask, a1 & mask, a2 & mask, a3 & mask, weight);
+        const float d = termite_half_to_float(*(const unsigned short *)weight);
+        const float weight_scale_even = __shfl_sync(0xffffffff, d, lane_in_quad * 8),
+                    weight_scale_odd = __shfl_sync(0xffffffff, d, lane_in_quad * 8 + 4);
+        const float input_scale_low = termite_half_to_float(*(const unsigned short *)input_low);
+        const float input_scale_high = termite_half_to_float(*(const unsigned short *)input_high);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float scale = __fmul_rn((j & 1) ? weight_scale_odd : weight_scale_even,
+                                          j >= 2 ? input_scale_high : input_scale_low);
+            v.v[0][j] = __fmul_rn(scale, (float)first[j]);
+            v.v[1][j] = __fmul_rn(scale, (float)(full[j] - first[j]));
+        }
+    } else {
+        auto lhs =
+            routed_q4_q8_half_block_tree<First, Count / 2>(group, blocks, input_low, input_high, weight);
+        auto rhs = routed_q4_q8_half_block_tree<First + Count / 2, Count / 2>(group, blocks, input_low,
+                                                                              input_high, weight);
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+#pragma unroll
+            for (int j = 0; j < 4; j++)
+                v.v[h][j] = __fadd_rn(lhs.v[h][j], rhs.v[h][j]);
+        }
+    }
+    return v;
+}
+template <bool Paired>
+static __device__ __forceinline__ void
+routed_q4_q8_mma_projection(float *out, const unsigned char *x, const unsigned char *bank,
+                            const unsigned char *second, const unsigned *tiles, unsigned width,
+                            unsigned columns, unsigned top_k, size_t expert_stride, size_t second_stride,
+                            unsigned activation) {
+    const unsigned lane = threadIdx.x, row = lane >> 2, lane_in_quad = lane % 4, tile = blockIdx.x;
+    const unsigned first_column = (blockIdx.y * blockDim.y + threadIdx.y) * 8;
+    if (first_column >= columns)
+        return;
+    const unsigned blocks = width / 32;
+
+    const unsigned tag = tiles[tile * 16];
+    if (tag == ~0u)
+        return;
+    const unsigned expert = tag & 255u;
+    const unsigned tag_low = tiles[tile * 16 + row], tag_high = tiles[tile * 16 + row + 8];
+    const unsigned route_low = tag_low == ~0u ? ~0u : tag_low >> 8,
+                   route_high = tag_high == ~0u ? ~0u : tag_high >> 8;
+    const unsigned char *input_low =
+        x + (size_t)(route_low == ~0u ? 0 : (Paired ? route_low / top_k : route_low)) * blocks * 36;
+    const unsigned char *input_high =
+        x + (size_t)(route_high == ~0u ? 0 : (Paired ? route_high / top_k : route_high)) * blocks * 36;
+    const unsigned char *w = bank + expert * expert_stride + (size_t)(first_column + row) * blocks * 18;
+    float acc[4] = {}, up[4] = {};
+    for (unsigned group = 0; group < (blocks + 15) / 16; group++) {
+#pragma unroll
+        for (unsigned part = 0; part < (Paired ? 2 : 1); part++) {
+            const unsigned char *weight_block =
+                part ? second + expert * second_stride + (size_t)(first_column + row) * blocks * 18 : w;
+            RoutedHalfBlockSums partial =
+                routed_q4_q8_half_block_tree<0, 16>(group, blocks, input_low, input_high, weight_block);
+            float *result = part ? up : acc;
+#pragma unroll
+            for (unsigned j = 0; j < 4; j++)
+                result[j] = __fadd_rn(result[j], __fadd_rn(partial.v[0][j], partial.v[1][j]));
+        }
+    }
+#pragma unroll
+    for (unsigned i = 0; i < 4; i++) {
+        unsigned route = i < 2 ? route_low : route_high;
+        if (route != ~0u)
+            out[(size_t)route * columns + first_column + 2 * lane_in_quad + i % 2] =
+                Paired ? termite_decoder_activation_f32(acc[i], activation) * up[i] : acc[i];
+    }
+}
+
+#endif

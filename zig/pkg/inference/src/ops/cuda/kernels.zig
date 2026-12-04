@@ -2617,6 +2617,9 @@ pub const KernelModule = struct {
     embedding_lookup_i32_f16_weight_f32: driver_mod.CUfunction = null,
     take_rows_f32: driver_mod.CUfunction = null,
     gemma4_a4b_topk_rows_f32: driver_mod.CUfunction = null,
+    group_routes_u32_tile4096_pad16: driver_mod.CUfunction = null,
+    routed_gate_up_q4_0_q8_1_mma16x8_f32: driver_mod.CUfunction = null,
+    routed_down_q4_0_q8_1_mma16x8_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_gate_up_rows_q8_1_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32_compact: driver_mod.CUfunction = null,
@@ -3008,6 +3011,7 @@ pub const KernelModule = struct {
     rms_channel_source_finish_bf16_values_f32: driver_mod.CUfunction = null,
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
         if (std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return "antfly_gemma4_vision_attention_registers";
         if (std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return "antfly_linear_gemma4_q4_0_bf16_raw";
@@ -7407,6 +7411,33 @@ pub const KernelModule = struct {
         try launchBlocks(function, ctx, rows, 128, &params);
     }
 
+    pub const RoutedQ4Q8Rows = struct {
+        ids: buffer_mod.DeviceBuffer,
+        tile_count: ?usize = null,
+    };
+
+    /// Pack routes for both projections inside the eventual combined F32 output.
+    /// The combine kernel overwrites that storage after both consumers finish.
+    pub fn prepareRoutedQ4Q8Tiles(self: *KernelModule, ctx: *context_mod.CudaContext, ids: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, rows: usize, experts: usize, top_k: usize, width: usize, intermediate: usize) driver_mod.Error!RoutedQ4Q8Rows {
+        if (!cuda_artifact.is_fatbin or ctx.info.compute_major != 12 or ctx.info.compute_minor != 1 or rows < 256 or experts != 128 or top_k != 8 or width != 2816 or intermediate != 704) return .{ .ids = ids };
+        const group_routes = self.group_routes_u32_tile4096_pad16 orelse return .{ .ids = ids };
+        if (self.routed_gate_up_q4_0_q8_1_mma16x8_f32 == null or self.routed_down_q4_0_q8_1_mma16x8_f32 == null) return .{ .ids = ids };
+        const routes = try checkedTensorElements(rows, top_k);
+        // The low eight bits hold the expert. All-ones is padding.
+        if (routes > 1 << 24) return .{ .ids = ids };
+        const groups = std.math.divCeil(usize, routes, 4096) catch return error.InvalidCudaState;
+        const padded = routes + groups * 128 * 15;
+        const tiles = (padded + 15) / 16;
+        try checkRawBytes(ids, try checkedTensorElements(routes, @sizeOf(u32)));
+        try checkRawBytes(output, try checkedTensorElements(tiles, 16 * @sizeOf(u32)));
+        var source = ids.ptr;
+        var packed_routes = output.ptr;
+        var count = try toU32(routes);
+        var params = launch_abi.addresses(.{ &source, &packed_routes, &count });
+        try launch2d(group_routes, ctx, groups, 1, 256, &params);
+        return .{ .ids = output, .tile_count = tiles };
+    }
+
     pub fn launchGemma4A4BGateUpRowsQ4_0Q8_1F32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -7423,6 +7454,26 @@ pub const KernelModule = struct {
         out_dim: usize,
         activation: u8,
     ) driver_mod.Error!void {
+        return self.launchRoutedGateUpQ4_0Q8_1F32(ctx, dst, q8_input, gate, up, .{ .ids = route_ids }, gate_expert_stride, up_expert_stride, rows, top_k, in_dim, out_dim, activation);
+    }
+
+    pub fn launchRoutedGateUpQ4_0Q8_1F32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        q8_input: buffer_mod.DeviceBuffer,
+        gate: buffer_mod.DeviceBuffer,
+        up: buffer_mod.DeviceBuffer,
+        layout: RoutedQ4Q8Rows,
+        gate_expert_stride: usize,
+        up_expert_stride: usize,
+        rows: usize,
+        top_k: usize,
+        in_dim: usize,
+        out_dim: usize,
+        activation: u8,
+    ) driver_mod.Error!void {
+        const route_ids = layout.ids;
         const function = self.gemma4_a4b_q4_0_gate_up_rows_q8_1_f32 orelse return error.CudaKernelUnavailable;
         if (rows == 0 or top_k == 0 or top_k > 8 or in_dim == 0 or in_dim % 32 != 0 or out_dim == 0)
             return error.InvalidCudaState;
@@ -7432,6 +7483,12 @@ pub const KernelModule = struct {
         try checkRawBytes(route_ids, try checkedTensorElements(routes, @sizeOf(u32)));
         var arguments: launch_abi.ArgumentsFor("GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32") = .{ .dst = dst.ptr, .q8_input = q8_input.ptr, .gate_base = gate.ptr, .up_base = up.ptr, .route_ids = route_ids.ptr, .gate_expert_stride = gate_expert_stride, .up_expert_stride = up_expert_stride, .rows = try toU32(rows), .top_k = try toU32(top_k), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim), .activation = activation };
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32", &arguments);
+        if (layout.tile_count) |tile_count| {
+            const mma = self.routed_gate_up_q4_0_q8_1_mma16x8_f32 orelse return error.CudaKernelUnavailable;
+            if (out_dim % 32 != 0) return error.InvalidCudaState;
+            try checkRawBytes(route_ids, try checkedTensorElements(tile_count, 16 * @sizeOf(u32)));
+            return launchRoutedWarpColumns(mma, ctx, tile_count, out_dim / 32, &params);
+        }
         const tiles = (out_dim + 3) / 4;
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and rows >= 29 and in_dim == 2816 and out_dim == 704) {
             return launchRoutedWarpColumns(function, ctx, routes, out_dim / 16, &params);
@@ -7452,6 +7509,23 @@ pub const KernelModule = struct {
         in_dim: usize,
         out_dim: usize,
     ) driver_mod.Error!void {
+        return self.launchRoutedDownQ4_0Q8_1F32(ctx, dst, q8_input, down, .{ .ids = route_ids }, down_expert_stride, rows, top_k, in_dim, out_dim);
+    }
+
+    pub fn launchRoutedDownQ4_0Q8_1F32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        q8_input: buffer_mod.DeviceBuffer,
+        down: buffer_mod.DeviceBuffer,
+        layout: RoutedQ4Q8Rows,
+        down_expert_stride: usize,
+        rows: usize,
+        top_k: usize,
+        in_dim: usize,
+        out_dim: usize,
+    ) driver_mod.Error!void {
+        const route_ids = layout.ids;
         const function = self.gemma4_a4b_q4_0_down_rows_q8_1_f32 orelse return error.CudaKernelUnavailable;
         if (rows == 0 or top_k == 0 or top_k > 8 or in_dim == 0 or in_dim % 32 != 0 or out_dim == 0)
             return error.InvalidCudaState;
@@ -7461,6 +7535,12 @@ pub const KernelModule = struct {
         try checkRawBytes(route_ids, try checkedTensorElements(routes, @sizeOf(u32)));
         var arguments: launch_abi.ArgumentsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32") = .{ .expert_output = dst.ptr, .q8_activated = q8_input.ptr, .down_base = down.ptr, .route_ids = route_ids.ptr, .down_expert_stride = down_expert_stride, .rows = try toU32(rows), .top_k = try toU32(top_k), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32", &arguments);
+        if (layout.tile_count) |tile_count| {
+            const mma = self.routed_down_q4_0_q8_1_mma16x8_f32 orelse return error.CudaKernelUnavailable;
+            if (out_dim % 32 != 0) return error.InvalidCudaState;
+            try checkRawBytes(route_ids, try checkedTensorElements(tile_count, 16 * @sizeOf(u32)));
+            return launchRoutedWarpColumns(mma, ctx, tile_count, out_dim / 32, &params);
+        }
         const tiles = (out_dim + 7) / 8;
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and rows >= 29 and in_dim == 704 and out_dim == 2816) {
             return launchRoutedWarpColumns(function, ctx, routes, out_dim / 64, &params);

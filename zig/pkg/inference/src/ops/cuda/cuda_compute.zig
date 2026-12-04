@@ -40506,13 +40506,18 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
     try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, runtime.scratch.encoded, input.buffer, request.total, request.hidden_size);
     const gate = try layer.gate.view();
     const up = try layer.up.view();
-    try self.kernels.launchGemma4A4BGateUpRowsQ4_0Q8_1F32(
+    const shape = try allocShape2(self.allocator, request.total, request.hidden_size);
+    errdefer self.allocator.free(shape);
+    var output_buffer = try allocDeviceBuffer(self, try checkedMul(try checkedMul(request.total, request.hidden_size), @sizeOf(f32)));
+    errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
+    const projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, runtime.scratch.ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size);
+    try self.kernels.launchRoutedGateUpQ4_0Q8_1F32(
         &self.ctx,
         runtime.scratch.dense,
         runtime.scratch.encoded,
         gate,
         up,
-        runtime.scratch.ids,
+        projection_routes,
         layer.gate.expert_stride,
         layer.up.expert_stride,
         request.total,
@@ -40560,12 +40565,12 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
             );
         }
     } else {
-        try self.kernels.launchGemma4A4BDownRowsQ4_0Q8_1F32(
+        try self.kernels.launchRoutedDownQ4_0Q8_1F32(
             &self.ctx,
             runtime.scratch.dense,
             runtime.scratch.encoded,
             down,
-            runtime.scratch.ids,
+            projection_routes,
             layer.down.expert_stride,
             request.total,
             request.top_k,
@@ -40574,10 +40579,6 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
         );
     }
 
-    const shape = try allocShape2(self.allocator, request.total, request.hidden_size);
-    errdefer self.allocator.free(shape);
-    var output_buffer = try allocDeviceBuffer(self, try checkedMul(try checkedMul(request.total, request.hidden_size), @sizeOf(f32)));
-    errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
     try self.kernels.launchGemma4A4BCombineRowsF32(
         &self.ctx,
         output_buffer,

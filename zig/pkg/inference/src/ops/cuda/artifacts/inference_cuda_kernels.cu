@@ -10808,6 +10808,52 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
 
 #include "../kernels/routed_q4_q8_warp_columns.cuh"
 
+extern "C" __global__ void antfly_group_routes_u32_tile4096_pad16(const unsigned *ids, unsigned *order,
+                                                                  unsigned count) {
+    constexpr unsigned Tile = 4096;
+    __shared__ unsigned offsets[128];
+    // Reserve up to fifteen padding slots for each of the 128 experts.
+    unsigned tid = threadIdx.x, begin = blockIdx.x * Tile;
+    const unsigned dst = blockIdx.x * (Tile + 128 * 15);
+    const unsigned cap = ((min(Tile, count - begin) + 128u * 15u + 15u) / 16u) * 16u;
+    for (unsigned j = tid; j < cap; j += blockDim.x)
+        order[dst + j] = ~0u;
+    if (tid < 128)
+        offsets[tid] = 0;
+    __syncthreads();
+    for (unsigned j = tid; j < Tile && begin + j < count; j += blockDim.x)
+        atomicAdd(offsets + ids[begin + j], 1u);
+    __syncthreads();
+    if (!tid) {
+        unsigned sum = 0;
+        for (unsigned i = 0; i < 128; i++) {
+            unsigned c = offsets[i];
+            offsets[i] = sum;
+            sum += (c + 15u) & ~15u;
+        }
+    }
+    __syncthreads();
+    for (unsigned j = tid; j < Tile && begin + j < count; j += blockDim.x)
+        order[dst + atomicAdd(offsets + ids[begin + j], 1u)] = ((begin + j) << 8) | ids[begin + j];
+}
+
+extern "C" __global__ void
+antfly_routed_gate_up_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    routed_q4_q8_mma_projection<true>(dst, q8_input, gate_base, up_base, route_ids, in_dim, out_dim, top_k,
+                                      gate_expert_stride, up_expert_stride, activation);
+#endif
+}
+
+extern "C" __global__ void
+antfly_routed_down_q4_0_q8_1_mma16x8_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    routed_q4_q8_mma_projection<false>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim,
+                                       out_dim, top_k, down_expert_stride, 0, 0);
+#endif
+}
+
+
 // tile-codegen:begin expert.projection.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
     if (blockDim.y == 4u) {
