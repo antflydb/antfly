@@ -20,7 +20,19 @@ The BF16 GGUF header reports `qwen4exp`. The table pins files from ggml-org revi
 
 Both the 111,092,612,832-byte BF16 decoder and the 902,822,368-byte vision projector downloaded on Glowworm matched the published SHA-256 digests above.
 
-The custom Q4_0 target uses the pinned BF16 source, Q4_0 routed expert matrices, Q5_0 n-gram embeddings and high-precision hyper-connection, SSM gate and PLE convolution tensors. The recipe verifies the input digest, checks output tensor types and computes an output SHA-256 before publication. Use the quantizer and gguf-py from llama.cpp commit `74e7f44650e264c311e777cd894e24f9847dc050`. The custom artifact awaits conversion and numerical qualification. [Recipe](prepare_q4_0.py) · [Qwen4-capable llama.cpp revision](https://github.com/ggml-org/llama.cpp/commit/74e7f44650e264c311e777cd894e24f9847dc050)
+The custom Q4_0 target uses the pinned BF16 source, Q4_0 routed expert matrices, Q5_0 n-gram embeddings and high-precision hyper-connection, SSM gate and PLE convolution tensors. The recipe verifies the input digest, checks output tensor types and computes an output SHA-256 before publication. Use the quantizer and gguf-py from llama.cpp commit `74e7f44650e264c311e777cd894e24f9847dc050`. Glowworm produced `Qwen4-35B-A3B-Antfly-Q4_0.gguf` (34,525,932,960 bytes), SHA-256 `a493082b99701a671ad8945e76487bb9ca1fbc8d975a22eb6551a2378a640cbc`. All 120 expert matrices use Q4_0. The 40 shared-expert gate vectors lost a trailing singleton dimension during conversion. All coefficients in those vectors matched the source byte for byte. [Recipe](prepare_q4_0.py) · [Qwen4-capable llama.cpp revision](https://github.com/ggml-org/llama.cpp/commit/74e7f44650e264c311e777cd894e24f9847dc050)
+
+The row comparison sampled each of the 882 tensors. Relative L2 was 0.08942 for the routed experts, 0.04267 for the n-gram table, 0.10476 for other Q4_0 weights and 0.01882 for the single Q6_K tensor. Samples from all 213 retained BF16 and 324 F32 tensors matched exactly. Generation quality against BF16 remains open. [Weight sampling script](check_quantized_rows.py)
+
+## Glowworm llama.cpp text baseline
+
+The pinned CUDA llama-bench loaded the custom file with GPU offload and flash attention. Each cell reports the mean of three trials. Prompt processing and generation were timed independently. The spread on longer prompt runs warrants repeating them alongside Antfly.
+
+| Tokens | Prefill (tokens/s ± SD) | Tokens | Decode (tokens/s ± SD) |
+|---:|---:|---:|---:|
+| 29 | 629.27 ± 13.12 | 16 | 68.64 ± 0.69 |
+| 870 | 1945.73 ± 457.17 | 128 | 71.22 ± 0.03 |
+| 3750 | 2229.10 ± 285.90 | 512 | 71.31 ± 0.03 |
 
 ## End-to-end performance
 

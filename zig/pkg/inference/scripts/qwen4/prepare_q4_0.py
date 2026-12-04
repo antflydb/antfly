@@ -43,8 +43,23 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def tensor_shapes(reader):
-    return {tensor.name: tuple(tensor.shape) for tensor in reader.tensors}
+def check_shape(source, output):
+    original, result = tuple(source.shape), tuple(output.shape)
+    if original == result:
+        return False
+    # ggml reports the single-output shared-expert gate as a vector. It
+    # remains an unquantized FP32 dot product; verify all 2,048 coefficients.
+    if (
+        source.name.endswith(".ffn_gate_inp_shexp.weight")
+        and original == (2048, 1)
+        and result == (2048,)
+        and source.tensor_type.name == output.tensor_type.name == "F32"
+        and source.data.tobytes() == output.data.tobytes()
+    ):
+        return True
+    raise ValueError(
+        f"unexpected dimensions or gate contents for {source.name}: {original} -> {result}"
+    )
 
 
 def verify(source, path):
@@ -52,9 +67,11 @@ def verify(source, path):
     architecture = reader.fields["general.architecture"].contents()
     if architecture != "qwen4exp":
         raise ValueError(f"unexpected GGUF architecture {architecture}")
-    if tensor_shapes(GGUFReader(source)) != tensor_shapes(reader):
-        raise ValueError("quantization changed the source tensor names or dimensions")
+    source_tensors = {t.name: t for t in GGUFReader(source).tensors}
     tensors = {t.name: t.tensor_type.name for t in reader.tensors}
+    if source_tensors.keys() != tensors.keys():
+        raise ValueError("quantization changed the source tensor names")
+    vector_gates = sum(check_shape(source_tensors[t.name], t) for t in reader.tensors)
     if tensors.get("per_layer_token_embd.weight") != "Q5_0":
         raise ValueError("unexpected n-gram embedding type")
     expert_names = [name for name in tensors if name.endswith("_exps.weight")]
@@ -67,7 +84,9 @@ def verify(source, path):
             if t.tensor_type.name not in {"BF16", "F32"}:
                 raise ValueError(f"unexpected sensitive tensor type for {t.name}")
     return dict(
-        expert_matrices=len(expert_names), tensor_types=dict(Counter(tensors.values()))
+        expert_matrices=len(expert_names),
+        vector_gates=vector_gates,
+        tensor_types=dict(Counter(tensors.values())),
     )
 
 
