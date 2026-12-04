@@ -3640,7 +3640,7 @@ fn appendUniqueOpenAiModelEntry(
 const DiscoveredModelListing = struct {
     entry_index: usize,
     manifest: manifest_mod.ModelManifest,
-    reader_supported: bool,
+    support: ListingSupport,
     /// `@tagName(manifest.model_type)`, not the path-derived registry kind.
     kind: []const u8,
     /// Compatibility derived from the artifact and available runtime paths.
@@ -3806,18 +3806,23 @@ fn collectModelCounts(node: *Node, allocator: std.mem.Allocator, io: std.Io) Mod
     return counts;
 }
 
-// Multi-stage readers own a detector and recognizer in nested directories.
-// The generic model loader only inspects top-level weights.
-fn listingReaderSupport(allocator: std.mem.Allocator, path: []const u8, man: *const manifest_mod.ModelManifest) !?bool {
-    const loadable = model_manager_mod.isManifestPotentiallyLoadableInCurrentBuild(man.*);
-    if (manifestMatchesModelListingTask("readers", @tagName(man.model_type), man)) {
-        if (isGenerativeReadModel(man)) return if (loadable) true else null;
-        switch (try readers_mod.probeManifest(allocator, path, man.*)) {
-            .supported => |kind| if (loadable or kind == .multistage) return true,
-            .unsupported => {},
-        }
+const ListingSupport = struct {
+    generic: bool,
+    reader: bool,
+
+    fn supports(self: @This(), task: []const u8) bool {
+        return if (std.mem.eql(u8, task, "readers")) self.reader else self.generic;
     }
-    return if (loadable) false else null;
+};
+
+fn listingSupport(allocator: std.mem.Allocator, path: []const u8, man: *const manifest_mod.ModelManifest) !?ListingSupport {
+    const generic = model_manager_mod.isManifestPotentiallyLoadableInCurrentBuild(man.*);
+    const reader = if (isGenerativeReadModel(man))
+        generic
+    else
+        manifestMatchesModelListingTask("readers", @tagName(man.model_type), man) and
+            (try readers_mod.probeManifest(allocator, path, man.*)).isLoadable(man.*);
+    return if (generic or reader) .{ .generic = generic, .reader = reader } else null;
 }
 
 fn collectDiscoveredModelCounts(models_dir: []const u8, allocator: std.mem.Allocator, io: std.Io) !ModelCounts {
@@ -3846,11 +3851,11 @@ fn collectDiscoveredModelCounts(models_dir: []const u8, allocator: std.mem.Alloc
         // tokenizer tables and was the dominant cost of readiness discovery.
         var man = (try manifest_mod.loadListingCandidateFromDir(allocator, entry.path)) orelse continue;
         defer man.deinit();
-        const reader_supported = (try listingReaderSupport(allocator, entry.path, &man)) orelse continue;
+        const support = (try listingSupport(allocator, entry.path, &man)) orelse continue;
 
         for (task_names) |task| {
             if (std.mem.eql(u8, task, "chunkers")) continue;
-            if (std.mem.eql(u8, task, "readers") and !reader_supported) continue;
+            if (!support.supports(task)) continue;
             if (manifestMatchesModelListingTask(task, @tagName(man.model_type), &man)) {
                 incrementModelCount(&counts, task);
             }
@@ -27498,7 +27503,7 @@ pub const Node = struct {
                 },
             };
             errdefer manifest.deinit();
-            const reader_supported = (try listingReaderSupport(a, entry.path, &manifest)) orelse {
+            const support = (try listingSupport(a, entry.path, &manifest)) orelse {
                 manifest.deinit();
                 continue;
             };
@@ -27514,7 +27519,7 @@ pub const Node = struct {
             try discovered_listings.append(a, .{
                 .entry_index = entry_index,
                 .manifest = manifest,
-                .reader_supported = reader_supported,
+                .support = support,
                 .kind = model_kind,
                 .compatibility_level = @tagName(compatibility_summary.level),
             });
@@ -27691,7 +27696,7 @@ pub const Node = struct {
                 // not proof that a model-backed chunk execution path exists.
                 if (std.mem.eql(u8, task, "chunkers")) continue;
                 const entry = discovered[listing.entry_index];
-                if (std.mem.eql(u8, task, "readers") and !listing.reader_supported) continue;
+                if (!listing.support.supports(task)) continue;
 
                 const capabilities = listing.manifest.capabilities;
                 const gliner_model_type = listing.manifest.gliner_model_type;

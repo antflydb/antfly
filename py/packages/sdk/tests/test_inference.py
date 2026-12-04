@@ -937,3 +937,24 @@ def test_inference_error_preserves_positional_constructor():
     assert error.budget is UNSET
     assert error.required_bytes is UNSET
     assert error.limit_bytes is UNSET
+
+
+def test_ocr_optional_fields_preserve_existing_positional_calls():
+    from antfly.client_generated.models import (
+        DocumentExtractionOcrConfig,
+        DocumentExtractionOcrConfigMode,
+        InferenceTextRegion,
+        InferenceTextRegionCoordinateSpace,
+    )
+    from antfly.client_generated.types import UNSET
+
+    config = DocumentExtractionOcrConfig(UNSET, UNSET, DocumentExtractionOcrConfigMode.ALWAYS, "Read labels")
+    assert config.to_dict() == {"mode": "always", "prompt": "Read labels"}
+    config.recovery_model = "acme/reader@" + "b" * 40
+    assert DocumentExtractionOcrConfig.from_dict(config.to_dict()).recovery_model == config.recovery_model
+
+    region = InferenceTextRegion("label", [1, 2, 3, 4], UNSET, UNSET, 0, 5, UNSET, UNSET, UNSET, 0.9, "title")
+    assert region.to_dict()["confidence"] == 0.9
+    assert region.to_dict()["label"] == "title"
+    region.coordinate_space = InferenceTextRegionCoordinateSpace.IMAGE_PIXELS_TOP_LEFT
+    assert InferenceTextRegion.from_dict(region.to_dict()).coordinate_space == region.coordinate_space

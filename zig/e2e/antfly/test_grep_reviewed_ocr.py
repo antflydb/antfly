@@ -229,3 +229,14 @@ def test_reviewed_fragments_preserve_failed_page_and_source_revision(
     changed = search("--artifact", "reviewed")
     assert changed.returncode == 2 and "café label" not in changed.stdout
     assert "SourceRevisionChanged" in changed.stdout + changed.stderr
+
+    # Full-row replacement can remove both the pinned version and the review.
+    # Only authorized rows should contribute revision diagnostics.
+    replacement = {k: v for k, v in row.items() if k != "version"}
+    api.batch_write(table, inserts={key: replacement}, sync_level="write")
+    missing = search("--artifact", "reviewed")
+    assert missing.returncode == 2
+    assert "SourceRevisionChanged" in missing.stdout + missing.stderr
+    binding["principals"] = ["other"]
+    hidden = search("--artifact", "reviewed")
+    assert hidden.returncode == 1, (hidden.stdout, hidden.stderr)
