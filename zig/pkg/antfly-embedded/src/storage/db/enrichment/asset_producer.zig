@@ -400,6 +400,9 @@ pub const Producer = struct {
     invocation_context: InvocationContext = .{},
 
     pub const VTable = struct {
+        /// All entry points enforce Request.require_complete_generation against
+        /// provider completion metadata or return an error.
+        verifies_generation_completion: bool = false,
         produce: *const fn (ptr: *anyopaque, alloc: Allocator, request: Request) anyerror![]u8,
         produce_with_context: ?*const fn (ptr: *anyopaque, alloc: Allocator, request: Request, context: InvocationContext) anyerror![]u8 = null,
         produce_batch: ?*const fn (ptr: *anyopaque, alloc: Allocator, requests: []const Request) anyerror![][]u8 = null,
@@ -721,6 +724,9 @@ pub const Producer = struct {
         requests: []const Request,
     ) !?inference_work.InvocationMemoryPlan {
         if (requests.len == 0) return null;
+        if (!self.vtable.verifies_generation_completion) for (requests) |request| {
+            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
+        };
         if (self.vtable.invocation_memory_for_requests == null and
             self.vtable.invocation_memory_for_requests_with_context == null)
         {
@@ -971,6 +977,19 @@ test "asset producer parses document extraction config" {
     defer cfg.deinit(alloc);
     try std.testing.expectEqual(ProducerType.document_extraction, cfg.type);
     try std.testing.expect(std.mem.indexOf(u8, cfg.config_json, "\"routes\"") != null);
+}
+
+test "page repair rejects text-only generation callbacks before dispatch" {
+    const Stub = struct {
+        fn produce(_: *anyopaque, _: Allocator, _: Request) ![]u8 {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    const producer = Producer{ .ptr = &context, .vtable = &.{ .produce = Stub.produce } };
+    const req = Request{ .producer_type = .generator, .config_json = "{}", .source_text = "", .require_complete_generation = true };
+    try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produce(std.testing.allocator, req));
+    try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produceBatchReported(std.testing.allocator, &.{req}));
 }
 
 test "asset producer media invocation memory fails closed without route contract" {

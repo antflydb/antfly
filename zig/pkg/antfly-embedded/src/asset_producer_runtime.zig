@@ -985,6 +985,7 @@ pub const Runtime = struct {
             // so this borrowed interface cannot advertise the foreground
             // liveness contract.
             .vtable = &.{
+                .verifies_generation_completion = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -1010,6 +1011,7 @@ pub const Runtime = struct {
         return .{
             .ptr = self,
             .vtable = &.{
+                .verifies_generation_completion = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -3996,7 +3998,7 @@ pub const Runtime = struct {
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
             // This linked callback returns bare text without a completion reason.
-            if (request.require_complete_generation) return error.InferenceOutputIncomplete;
+            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;
@@ -4060,6 +4062,7 @@ pub const Runtime = struct {
         }
         const link = generating_runtime.ChainLink{ .generator = cfg };
         var result = generating_runtime.executeChainWithOptions(alloc, provider_http, &.{link}, .{
+            .require_completion = request.require_complete_generation,
             .antfly_provider = self.antfly_provider,
             .secret_store = self.secret_store,
             .max_response_bytes = self.responseLimitForTask(.generator, 1),
@@ -4074,7 +4077,6 @@ pub const Runtime = struct {
             return err;
         };
         defer result.deinit();
-        if (request.require_complete_generation and result.finish_reason != .stop) return error.InferenceOutputIncomplete;
         if (parsed_cfg.tool_output == .arguments) {
             return try toolCallArgumentsOutputAlloc(alloc, result.tool_calls, parsed_cfg.tool_name);
         }
@@ -8122,10 +8124,10 @@ fn parseAntflyGenerateBatchResponseAlloc(
     const data = parsed.value.object.get("data") orelse return error.InvalidGenerateBatchResponse;
     if (data != .array) return error.InvalidGenerateBatchResponse;
 
-    const out = try alloc.alloc(asset_producer.ProducedItem, requests.len);
     var seen = try alloc.alloc(bool, requests.len);
     defer alloc.free(seen);
     @memset(seen, false);
+    const out = try alloc.alloc(asset_producer.ProducedItem, requests.len);
     errdefer {
         for (out, seen) |item, was_seen| if (was_seen) switch (item.result) {
             .value => |value| if (value.len > 0) alloc.free(value),
@@ -8233,6 +8235,13 @@ fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value, requ
     }
     const message = choice.object.get("message") orelse return error.InvalidGenerateBatchResponse;
     if (message != .object) return error.InvalidGenerateBatchResponse;
+    if (require_complete) {
+        const content = message.object.get("content") orelse return error.InvalidGenerateBatchResponse;
+        if (content != .string) return error.InvalidGenerateBatchResponse;
+        if (message.object.get("refusal")) |reason| if (reason != .null) return error.InvalidGenerateBatchResponse;
+        if (message.object.get("tool_calls")) |calls| if (calls != .null and (calls != .array or calls.array.items.len != 0)) return error.InvalidGenerateBatchResponse;
+        return alloc.dupe(u8, content.string);
+    }
     const content = message.object.get("content") orelse return try alloc.dupe(u8, "");
     return switch (content) {
         .string => |text| try alloc.dupe(u8, text),

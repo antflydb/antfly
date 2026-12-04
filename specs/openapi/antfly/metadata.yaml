@@ -6929,8 +6929,6 @@ components:
         Its additional string fields `reader_model` and `reader_revision` name
         the reader that produced the replacement text.
       properties:
-        review:
-          $ref: '#/components/schemas/PdfPageFragmentReview'
         text:
           type: string
         unit_type:
@@ -6976,6 +6974,8 @@ components:
           minLength: 1
           maxLength: 512
           description: Required only for page repair. Caller-asserted immutable reader revision.
+        review:
+          $ref: '#/components/schemas/PdfPageFragmentReview'
     PdfPageFragmentReview:
       type: object
       additionalProperties: false

@@ -207,7 +207,19 @@ pub fn uniqueSourceSpan(source: []const u8, candidate: []const u8) ?[2]u32 {
     return found;
 }
 
+/// The same source bytes cannot belong to two disjoint locations.
+pub fn conflictsWithRegion(candidate: anytype, observed: @TypeOf(candidate)) bool {
+    if (candidate.span[1] <= observed.span[0] or observed.span[1] <= candidate.span[0]) return false;
+    const c = candidate.bbox;
+    const o = observed.bbox;
+    return c[2] <= o[0] or o[2] <= c[0] or c[3] <= o[1] or o[3] <= c[1];
+}
+
 test "partial generation grounds only unique complete words in retained text" {
+    const region: struct { span: [2]u32, bbox: [4]f64 } = .{ .span = .{ 2, 7 }, .bbox = .{ 0, 10, 20, 20 } };
+    try std.testing.expect(conflictsWithRegion(region, .{ .span = .{ 0, 8 }, .bbox = .{ 0, 50, 20, 60 } }));
+    try std.testing.expect(!conflictsWithRegion(region, .{ .span = .{ 7, 8 }, .bbox = .{ 0, 50, 20, 60 } }));
+    try std.testing.expect(!conflictsWithRegion(region, .{ .span = .{ 0, 8 }, .bbox = .{ 0, 9, 30, 21 } }));
     try std.testing.expectEqual([2]u32{ 3, 8 }, uniqueSourceSpan("é label later", "label").?);
     for ([_][]const u8{ "echo", "pref", "guess", "" }) |candidate|
         try std.testing.expect(uniqueSourceSpan("echo echo prefix", candidate) == null);

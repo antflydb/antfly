@@ -459,7 +459,7 @@ def _region_window_pdf(
             # A dense color plate, a genuinely blank gutter, and one native footer.
             grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
             if labeled_plate:
-                grid += "BT /F1 18 Tf 20 140 Td (FOOTER) Tj ET "
+                grid += f"BT /F1 18 Tf 20 140 Td ({footer}) Tj ET "
             text = footer
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
@@ -509,8 +509,10 @@ def _region_window_pdf(
     [
         ("stop", "FOOTER", True),
         ("length", "FOOTER", False),
+        ("stop", '{"text":"A"}', True),
         ("stop", "INVENTED", False),
         ("stop", ["INVENTED", "PRINT"], False),
+        (["length", "stop"], ["FINE", "PRINT"], False),
     ],
 )
 def test_generator_repairs_only_corroborated_completed_crops(
@@ -525,9 +527,8 @@ def test_generator_repairs_only_corroborated_completed_crops(
     table = f"generator_page_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
     partial = isinstance(reading, list)
-    pdf = _region_window_pdf(
-        1, labeled_plate=not partial, footer="FINE PRINT" if partial else "FOOTER"
-    )
+    footer = "FINE PRINT" if partial else reading if complete else "FOOTER"
+    pdf = _region_window_pdf(1, labeled_plate=not partial, footer=footer)
     artifact = _document_units_asset_enrichment()
     artifact["producer_json"]["config"]["ocr"] = {
         "mode": "always",

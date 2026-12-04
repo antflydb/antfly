@@ -19,6 +19,7 @@ const std = @import("std");
 const extraction = @import("document_extraction.zig");
 const Allocator = std.mem.Allocator;
 
+pub const max_fragments = 256;
 pub const Fragment = struct { text: []const u8, bbox: [4]f64 };
 pub const Review = struct {
     pdf_sha256: []const u8,
@@ -27,7 +28,7 @@ pub const Review = struct {
 };
 
 pub fn validate(r: Review) !void {
-    if (r.pdf_sha256.len != 64 or r.reviewer.len == 0 or r.reviewer.len > 256 or r.fragments.len > 256) return error.InvalidArtifactSeed;
+    if (r.pdf_sha256.len != 64 or std.mem.trim(u8, r.reviewer, &std.ascii.whitespace).len == 0 or r.reviewer.len > 256 or r.fragments.len > max_fragments) return error.InvalidArtifactSeed;
     for (r.pdf_sha256) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return error.InvalidArtifactSeed;
     var total: usize = 0;
     for (r.fragments, 0..) |fragment, i| {
@@ -60,19 +61,30 @@ pub fn apply(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !
     const base_text = if (unit.page_review) |prior| prior.base_text_bytes else unit.text.len;
     const base_regions = if (unit.page_review) |prior| prior.base_region_count else unit.text_regions.len;
     if (base_text > unit.text.len or base_regions > unit.text_regions.len) return error.InvalidDocumentExtractionState;
-    var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(a, unit.text[0..base_text]);
-    var regions: std.ArrayList(extraction.TextRegion) = .empty;
-    try regions.appendSlice(a, unit.text_regions[0..base_regions]);
+    if (r.fragments.len == 0) {
+        unit.text = unit.text[0..base_text];
+        unit.text_regions = unit.text_regions[0..base_regions];
+        unit.page_review = null;
+        return;
+    }
+    // Retained page text can dwarf the bounded review. Size each arena buffer
+    // once so appending a line does not leave an extra page-sized copy live.
+    var size: usize = base_text;
+    for (r.fragments) |fragment| size = size +| @intFromBool(size != 0) +| fragment.text.len;
+    if (size > std.math.maxInt(u32)) return error.DocumentExtractionOffsetOverflow;
+    var text = try std.ArrayList(u8).initCapacity(a, size);
+    text.appendSliceAssumeCapacity(unit.text[0..base_text]);
+    var regions = try std.ArrayList(extraction.TextRegion).initCapacity(a, base_regions + r.fragments.len);
+    regions.appendSliceAssumeCapacity(unit.text_regions[0..base_regions]);
     for (r.fragments) |fragment| {
-        if (text.items.len != 0) try text.append(a, '\n');
-        const start = std.math.cast(u32, text.items.len) orelse return error.DocumentExtractionOffsetOverflow;
-        try text.appendSlice(a, fragment.text);
-        try regions.append(a, .{ .span = .{ start, std.math.cast(u32, text.items.len) orelse return error.DocumentExtractionOffsetOverflow }, .bbox = try pageBox(fragment.bbox, unit.page_bbox orelse return error.InvalidDocumentExtractionState, unit.page_rotation orelse 0) });
+        if (text.items.len != 0) text.appendAssumeCapacity('\n');
+        const start: u32 = @intCast(text.items.len);
+        text.appendSliceAssumeCapacity(fragment.text);
+        regions.appendAssumeCapacity(.{ .span = .{ start, @intCast(text.items.len) }, .bbox = try pageBox(fragment.bbox, unit.page_bbox orelse return error.InvalidDocumentExtractionState, unit.page_rotation orelse 0) });
     }
     unit.text = text.items;
     unit.text_regions = regions.items;
-    unit.page_review = if (r.fragments.len == 0) null else .{ .reviewer = r.reviewer, .source_generation = generation, .base_text_bytes = @intCast(base_text), .base_region_count = @intCast(base_regions) };
+    unit.page_review = .{ .reviewer = r.reviewer, .source_generation = generation, .base_text_bytes = @intCast(base_text), .base_region_count = @intCast(base_regions) };
 }
 
 test "partial PDF review replaces and withdraws only the reviewed suffix" {
@@ -90,6 +102,7 @@ test "partial PDF review replaces and withdraws only the reviewed suffix" {
     const fingerprints = @import("document_unit_fingerprint.zig");
     const digest = try fingerprints.fingerprintAlloc(a, unit);
     defer a.free(digest);
+    try std.testing.expect(fingerprints.isCurrent(digest));
     try std.testing.expectEqual(.v9, fingerprints.persistedVersion(digest).?);
     try std.testing.expect(try fingerprints.matchesPersistedFingerprint(a, unit, digest));
     unit.page_review.?.reviewer = "somebody else";

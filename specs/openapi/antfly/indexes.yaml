@@ -376,12 +376,12 @@ components:
           $ref: '#/components/schemas/DocumentExtractionRenderConfig'
         quality:
           $ref: '#/components/schemas/DocumentExtractionTextQualityConfig'
-        recovery_generator:
-          $ref: '../shared/generating.yaml#/components/schemas/AntflyGeneratorConfig'
-          description: Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
         recovery_model:
           type: string
           description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+        recovery_generator:
+          $ref: '../shared/generating.yaml#/components/schemas/AntflyGeneratorConfig'
+          description: Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
     DocumentExtractionReaderConfig:
       type: object
       required: [provider]

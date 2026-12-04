@@ -441,9 +441,10 @@ fn integerValue(comptime T: type, value: std.json.Value) !T {
 }
 
 pub fn isCurrent(fingerprint: []const u8) bool {
-    return fingerprint.len == current_prefix.len + Sha256.digest_length * 2 and
-        (std.mem.startsWith(u8, fingerprint, current_prefix) or std.mem.startsWith(u8, fingerprint, "duf8:")) and
-        isLowerHex(fingerprint[current_prefix.len..]);
+    return switch (persistedVersion(fingerprint) orelse return false) {
+        .v7, .v8, .v9 => true,
+        .v5, .v6 => false,
+    };
 }
 
 /// Returns whether a stored extraction state was written with this or a newer

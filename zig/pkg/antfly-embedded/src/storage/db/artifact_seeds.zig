@@ -1253,7 +1253,7 @@ pub const TranscriptSpan = struct {
 /// Nothing absent is fabricated.
 const page_review = @import("enrichment/pdf_page_review.zig");
 pub const ExtractionUnit = struct {
-    review: ?std.json.Parsed(page_review.Review) = null,
+    review: ?page_review.Review = null,
     review_generation: u64 = 0,
     reader_model: ?[]const u8 = null,
     reader_revision: ?[]const u8 = null,
@@ -1357,7 +1357,7 @@ pub fn freeExtractionUnits(alloc: Allocator, units: []ExtractionUnit) void {
 }
 
 fn freeExtractionUnitParts(alloc: Allocator, unit: ExtractionUnit) void {
-    if (unit.review) |review| review.deinit();
+    if (unit.review) |review| alloc.free(review.fragments);
     if (unit.spans.len > 0) alloc.free(unit.spans);
     if (unit.text_regions.len > 0) alloc.free(unit.text_regions);
     if (unit.text_blocks.len > 0) alloc.free(unit.text_blocks);
@@ -1403,6 +1403,28 @@ pub fn decodeStoredRepairUnitsAlloc(alloc: Allocator, value: std.json.Value) ![]
     return decodeUnits(alloc, value, true);
 }
 
+/// Strings borrow the parsed seed. Bound the only owned array before allocation.
+fn decodePageReview(alloc: Allocator, value: std.json.Value) !page_review.Review {
+    if (value != .object or value.object.count() != 3) return error.InvalidArtifactSeed;
+    const digest = value.object.get("pdf_sha256") orelse return error.InvalidArtifactSeed;
+    const reviewer = value.object.get("reviewer") orelse return error.InvalidArtifactSeed;
+    const items = value.object.get("fragments") orelse return error.InvalidArtifactSeed;
+    if (digest != .string or reviewer != .string or items != .array or items.array.items.len > page_review.max_fragments) return error.InvalidArtifactSeed;
+    const fragments = try alloc.alloc(page_review.Fragment, items.array.items.len);
+    errdefer alloc.free(fragments);
+    for (fragments, items.array.items) |*fragment, item| {
+        if (item != .object or item.object.count() != 2) return error.InvalidArtifactSeed;
+        const text = item.object.get("text") orelse return error.InvalidArtifactSeed;
+        const box = item.object.get("bbox") orelse return error.InvalidArtifactSeed;
+        if (text != .string or box != .array or box.array.items.len != 4) return error.InvalidArtifactSeed;
+        fragment.text = text.string;
+        for (&fragment.bbox, box.array.items) |*dst, coordinate| dst.* = try jsonF64(coordinate);
+    }
+    const review = page_review.Review{ .pdf_sha256 = digest.string, .reviewer = reviewer.string, .fragments = fragments };
+    try page_review.validate(review);
+    return review;
+}
+
 fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]ExtractionUnit {
     if (value == .string) return &.{};
     if (value != .object) return error.InvalidArtifactSeed;
@@ -1430,12 +1452,7 @@ fn decodeUnits(alloc: Allocator, value: std.json.Value, stored: bool) ![]Extract
             const number = try pageNumber(item);
             const generation = if (stored) try jsonU64(item.object.get("_review_generation") orelse return error.InvalidArtifactSeed) else guard.generation;
             if (number == 0 or generation == 0 or generation > guard.generation) return error.InvalidArtifactSeed;
-            const review = std.json.parseFromValue(page_review.Review, alloc, review_value, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidArtifactSeed,
-            };
-            errdefer review.deinit();
-            try page_review.validate(review.value);
+            const review = try decodePageReview(alloc, review_value);
             unit.* = .{ .page_number = number, .text = "", .unit_type = "page", .review = review, .review_generation = generation };
             initialized += 1;
             continue;

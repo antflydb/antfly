@@ -45,6 +45,7 @@ def crop_page(pdf, page, bbox, folder):
             "-l",
             str(page),
             "-singlefile",
+            "-cropbox",
             "-scale-to",
             "2400",
             "-png",

@@ -3178,10 +3178,10 @@ pub const DocumentExtractionOcrConfig = struct {
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
-    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
-    recovery_generator: ?antfly_generating_openapi.AntflyGeneratorConfig = null,
     /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
+    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    recovery_generator: ?antfly_generating_openapi.AntflyGeneratorConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -3191,8 +3191,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
-        .{ "recovery_generator", "recovery_generator", false },
         .{ "recovery_model", "recovery_model", true },
+        .{ "recovery_generator", "recovery_generator", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3232,16 +3232,16 @@ pub const DocumentExtractionOcrConfig = struct {
             try jw.objectField("quality");
             try jw.write(value);
         }
+        if (self.recovery_model) |value| {
+            try jw.objectField("recovery_model");
+            try jw.write(value);
+        }
         if (self.recovery_generator) |value| {
             try jw.objectField("recovery_generator");
             try jw.write(value);
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("recovery_generator");
             try jw.write(@as(?u8, null));
-        }
-        if (self.recovery_model) |value| {
-            try jw.objectField("recovery_model");
-            try jw.write(value);
         }
         try jw.endObject();
     }

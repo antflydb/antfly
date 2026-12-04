@@ -709,6 +709,8 @@ Only a failed OCR page is eligible. The guarded batch and publication use the
 same source and artifact generation checks as a whole-page repair. The
 stored review records the generation the reviewer observed. Repairs on a
 different page preserve that observation. An empty list withdraws a review.
+For older pages at mutable URLs identified only by metadata, run a fresh
+extraction first so the published page records the digest of the original bytes.
 
 Automatic recovery runs inside extraction under the configured region and
 output budgets. It records the pinned model in producer provenance. The seed

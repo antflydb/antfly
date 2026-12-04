@@ -23028,6 +23028,7 @@ fn processDocumentExtractionAsset(
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
         .unit_seeds = &unit_seeds,
         .retain_published_units = repair_retained,
+        .fresh_pdf_sha256 = if (source_is_pdf and retained_route == null) std.fmt.bytesToHex(prepared_source.content_sha256, .lower) else null,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -23052,13 +23053,15 @@ fn processDocumentExtractionAsset(
     const page_seeds = @import("../artifact_seeds.zig");
     const repair_pages: []page_seeds.ExtractionUnit = if (repair_matches) try page_seeds.decodeStoredRepairUnitsAlloc(collection_alloc, repair_parsed.?.value) else &.{};
     defer page_seeds.freeExtractionUnits(collection_alloc, repair_pages);
-    var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink(), .retained = repair_retained, .pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower) };
+    const pdf_sha256 = std.fmt.bytesToHex(prepared_source.content_sha256, .lower);
+    var repaired_pages = @import("seeded_extraction_units.zig").RepairPagesSink{ .alloc = collection_alloc, .inner = collect_ctx.sink() };
     defer repaired_pages.pages.deinit(collection_alloc);
     for (repair_pages) |*page| {
-        if (page.review) |review| if (!std.mem.eql(u8, review.value.pdf_sha256, &repaired_pages.pdf_sha256)) {
-            if (repair_retained and page.review_generation == from_generation) return error.ArtifactSeedNotAccepted;
-            continue;
-        };
+        if (page.review) |review| {
+            // Older reviews already live in the retained unit. Fresh OCR can supersede them.
+            if (!repair_retained or page.review_generation != from_generation) continue;
+            if (!std.mem.eql(u8, review.pdf_sha256, &pdf_sha256)) return error.ArtifactSeedNotAccepted;
+        }
         try repaired_pages.pages.put(collection_alloc, page.page_number.?, page);
     }
     const repaired_sink = if (repair_pages.len > 0) repaired_pages.sink() else collect_ctx.sink();
@@ -25698,6 +25701,7 @@ fn recoverTruncatedPdfPage(
         (try recovery.plan(page.bytes, page.width, page.height, stride, limit, owner)) orelse return .no_supported_layout;
     const generator = producer_type == .generator;
     var whole = plan.hasReferenceForBands(unit.text);
+    var truncated_crop = false;
     if (!generator and !whole) return .insufficient_band_reference;
     var fragments: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
     defer fragments.deinit(work);
@@ -25759,9 +25763,11 @@ fn recoverTruncatedPdfPage(
         retry_after_ms = null;
         calls.* += 1;
         const result = produceRuntimeOcrCrop(runtime, scoped, invocation_alloc, req, if (borrowed) &raster[0] else null) catch |err| {
-            if (err == error.InferenceOutputIncomplete) {
+            if (generator and err == error.InferenceOutputIncomplete) {
                 try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
-                return .output_limit;
+                truncated_crop = true;
+                whole = false;
+                continue;
             }
             if (readerHasRetryAfter(err)) noteExtractionRetry(runtime, policy.retry_fingerprint, .ocr, err, retry_after_ms);
             return invocation.mapError(err);
@@ -25776,13 +25782,15 @@ fn recoverTruncatedPdfPage(
             },
         };
         defer invocation_alloc.free(value);
-        var output = parseRuntimeGeneratedUnitTextOutputAlloc(work, value, output_mode) catch |err| switch (err) {
+        // The completion envelope has already been checked. A generator may
+        // transcribe literal JSON printed on the page, including a "text" key.
+        var reader_output = if (generator) null else parseStructuredReaderUnitTextOutputAlloc(work, value) catch |err| switch (err) {
             error.InvalidReaderResponseIdentity => return .{ .failed = err },
             else => return err,
         };
-        defer output.deinit(work);
-        const line = std.mem.trim(u8, output.text, &std.ascii.whitespace);
-        if (output.warning != null) return .reader_warning;
+        defer if (reader_output) |*output| output.deinit(work);
+        if (reader_output) |output| if (output.warning != null) return .reader_warning;
+        const line = std.mem.trim(u8, if (reader_output) |output| output.text else value, &std.ascii.whitespace);
         if (document_extraction_mod.isOcrPromptEcho(line, prompt)) return .prompt_echo;
         if (plan.require_text_per_band and !document_extraction_mod.hasMeaningfulOcrContent(line)) {
             if (!generator) return .empty_band_result;
@@ -25790,8 +25798,15 @@ fn recoverTruncatedPdfPage(
             continue;
         }
         if (generator and document_extraction_mod.hasMeaningfulOcrContent(line)) {
-            if (recovery.uniqueSourceSpan(unit.text, line)) |span|
-                try fragments.append(work, .{ .span = span, .bbox = source_box });
+            if (recovery.uniqueSourceSpan(unit.text, line)) |span| {
+                const candidate = document_extraction_mod.TextRegion{ .span = span, .bbox = source_box };
+                for (unit.text_regions) |prior| {
+                    if (recovery.conflictsWithRegion(candidate, prior)) {
+                        whole = false;
+                        break;
+                    }
+                } else try fragments.append(work, candidate);
+            }
         }
         if (!corroboration.accept(line)) {
             if (!generator) return .reference_mismatch;
@@ -25808,13 +25823,13 @@ fn recoverTruncatedPdfPage(
     }
     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
     if (!whole or !corroboration.complete()) {
-        if (!generator or fragments.items.len == 0) return .reference_mismatch;
+        if (!generator or fragments.items.len == 0) return if (truncated_crop) .output_limit else .reference_mismatch;
         var merged: std.ArrayList(document_extraction_mod.TextRegion) = .empty;
         defer merged.deinit(alloc);
         try merged.appendSlice(alloc, unit.text_regions);
         for (fragments.items, 0..) |region, n| {
             for (fragments.items, 0..) |other, m| {
-                if (n != m and std.meta.eql(region.span, other.span)) break;
+                if (n != m and (std.meta.eql(region.span, other.span) or recovery.conflictsWithRegion(region, other))) break;
             } else {
                 for (unit.text_regions) |prior| {
                     if (std.meta.eql(region.span, prior.span)) break;
@@ -29841,6 +29856,7 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
 
 const RuntimeDocumentExtractionCollectContext = struct {
     retain_published_units: bool = false,
+    fresh_pdf_sha256: ?[64]u8 = null,
     runtime: *EnrichmentRuntime,
     unit_seeds: *const ExtractionUnitSeeds,
     /// Owns every retained collection allocation and charges its actual
@@ -29980,9 +29996,13 @@ const RuntimeDocumentExtractionCollectContext = struct {
         self.resolved_char_cursor = std.math.add(usize, self.resolved_char_cursor, unit.text.len) catch
             return error.DocumentExtractionOffsetOverflow;
         unit.char_end = std.math.cast(u32, self.resolved_char_cursor) orelse return error.DocumentExtractionOffsetOverflow;
-        try self.recordOcrSummary(unit.*);
-        if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, unit.*);
-        try self.collectUnit(unit.*, generated);
+        var resolved = unit.*;
+        if (self.fresh_pdf_sha256) |*digest| {
+            if (std.mem.eql(u8, resolved.extraction_status orelse "", "failed_ocr")) resolved.source_sha256 = digest;
+        }
+        try self.recordOcrSummary(resolved);
+        if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);
+        try self.collectUnit(resolved, generated);
     }
 
     fn onEnd(ptr: *anyopaque) anyerror!void {

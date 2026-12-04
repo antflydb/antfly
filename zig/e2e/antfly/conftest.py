@@ -1955,6 +1955,11 @@ class PdfOcrE2EServer:
                             text = outer.generator_text
                             if isinstance(text, list):
                                 text = text[len(outer.generator_calls) % len(text)]
+                            reason = outer.generator_finish_reason
+                            if isinstance(reason, list):
+                                reason = reason[
+                                    len(outer.generator_calls) % len(reason)
+                                ]
                             outer.generator_calls.append(item["body"])
                         results.append(
                             {
@@ -1962,7 +1967,7 @@ class PdfOcrE2EServer:
                                 "response": {
                                     "choices": [
                                         {
-                                            "finish_reason": outer.generator_finish_reason,
+                                            "finish_reason": reason,
                                             "message": {"content": text},
                                         }
                                     ]

@@ -76,7 +76,8 @@ def prepare(record, review, pdf, *, manifest=None):
     if (
         not isinstance(reviewer, str)
         or not reviewer.strip()
-        or len(reviewer.encode("utf-8")) > 256
+        or len(reviewer) > 256
+        or (manifest is not None and len(reviewer.encode("utf-8")) > 256)
     ):
         raise ValueError(
             "expected the person or review process responsible for these readings"
@@ -84,7 +85,8 @@ def prepare(record, review, pdf, *, manifest=None):
     fragments = review["fragments"]
     if (
         not isinstance(fragments, list)
-        or not (0 if manifest else 1) <= len(fragments) <= 256
+        or len(fragments) > 256
+        or (not fragments and manifest is None)
     ):
         raise ValueError(
             "expected up to 256 reviewed fragments (withdrawal requires a native manifest)"

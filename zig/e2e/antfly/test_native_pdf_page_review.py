@@ -217,6 +217,17 @@ def test_native_partial_review_search_correction_withdrawal(
                 assert call(
                     "POST", "/tables/docs/batch", json=batch(2, generation)
                 ).status_code in (400, 409)
+                if word:
+                    review["fragments"][0]["bbox"][0] = "0.1"
+                    assert call(
+                        "POST", "/tables/docs/batch", json=batch(1, generation)
+                    ).status_code in (400, 409)
+                    review["fragments"][0]["bbox"][0] = 0.1
+                review["pdf_sha256"] = "0" * 64
+                assert call(
+                    "POST", "/tables/docs/batch", json=batch(1, generation)
+                ).status_code in (400, 409)
+                review["pdf_sha256"] = hashlib.sha256(pdf).hexdigest()
                 put("POST", "/tables/docs/batch", batch(1, generation))
                 updated = wait_until(
                     lambda: published(generation), timeout_s=45, interval_s=0.2
