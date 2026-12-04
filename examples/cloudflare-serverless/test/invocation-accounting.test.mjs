@@ -44,7 +44,7 @@ test('invocation reconciliation binds every role, version and acknowledgement to
 });
 
 test('attempt tags round-trip full UUID entropy while avoiding documented log redaction shapes',()=>{
- for(const id of['00000000-0000-0000-0000-000000000000','ffffffff-ffff-ffff-ffff-ffffffffffff',...Array.from({length:100},()=>crypto.randomUUID())]){const parameter=attemptParameter(id);assert.match(parameter,/^q[0-9a-z]{25}$/);assert.doesNotMatch(parameter,/^[0-9a-f+-_]{32,}$/i);assert.equal(requestAttemptIdentity('https://fixture.invalid/?__antfly_qualification_attempt='+parameter),attemptIdentity(id));}
+ for(const id of['00000000-0000-0000-0000-000000000000','ffffffff-ffff-ffff-ffff-ffffffffffff',...Array.from({length:100},()=>crypto.randomUUID())]){const parameter=attemptParameter(id);assert.match(parameter,/^q[0-9a-z]{25}$/);assert.doesNotMatch(parameter,/^[0-9a-f+_-]{32,}$/i);assert.equal(requestAttemptIdentity('https://fixture.invalid/?__antfly_qualification_attempt='+parameter),attemptIdentity(id));}
  for(const parameter of['REDACTED','q'+'z'.repeat(25),'q123','q'+'0'.repeat(24)+'-'])assert.equal(requestAttemptIdentity('https://fixture.invalid/?__antfly_qualification_attempt='+parameter),null);
 });
 

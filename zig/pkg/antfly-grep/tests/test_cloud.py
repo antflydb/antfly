@@ -43,6 +43,7 @@ class CloudTests(unittest.TestCase):
         self.long_catalog = False
         self.instance_root = "/cloud/v1/instance"
         self.subject = "user:alice"
+        source_numbers = {f"source-{i:03}": i for i in range(70)}
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -55,6 +56,8 @@ class CloudTests(unittest.TestCase):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 for key, value in headers.items():
+                    if "\r" in key or "\n" in key or "\r" in value or "\n" in value:
+                        continue
                     self.send_header(key.replace("_", "-"), value)
                 self.end_headers()
                 self.wfile.write(raw)
@@ -193,8 +196,14 @@ class CloudTests(unittest.TestCase):
                         **headers,
                     )
                     return
-                identity = self.headers.get("X-Antfly-Source-ID")
-                proof = "policy-" + str(identity)
+                source_number = source_numbers.get(
+                    self.headers.get("X-Antfly-Source-ID")
+                )
+                if source_number is None:
+                    self.reply(404)
+                    return
+                identity = f"source-{source_number:03}"
+                proof = "policy-" + identity
                 if body.get("search_after") and test.mode == "source-policy-changed":
                     self.reply(
                         409, X_Antfly_Source_Access="changed", X_Antfly_Subject=subject
