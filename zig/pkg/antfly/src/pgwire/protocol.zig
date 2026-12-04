@@ -416,25 +416,33 @@ pub const Session = struct {
             self.replication_administration = false;
             const status_before_frame = self.status;
             const dispatched = if (received != null) self.dispatch(tag, payload) else error.OutOfMemory;
-            dispatched catch |err| {
+            dispatched catch |failure| {
                 self.cleanupCredit(true);
-                if (self.replication_failed) return err;
+                if (self.replication_failed) return failure;
                 if (self.replication_copy_active) {
                     // Cancelled reads may have consumed a partial frontend
                     // frame. Close after the error, never resume SQL framing
                     // from an unknown byte boundary or acknowledge delivery.
-                    if (err != error.Canceled and err != error.EndOfStream) {
-                        self.sendError(sqlstate(err), @errorName(err)) catch {};
+                    if (failure != error.Canceled and failure != error.EndOfStream) {
+                        self.sendError(sqlstate(failure), @errorName(failure)) catch {};
                         self.writer.flush() catch {};
                     }
-                    return err;
+                    return failure;
                 }
-                const completion_code: []const u8 = if (self.diagnostic.code) |*code| code else sqlstate(err);
+                const completion_code: []const u8 = if (self.diagnostic.code) |*code| code else sqlstate(failure);
                 if (std.mem.eql(u8, completion_code, "40003") and !self.mutation_ack_pending and !self.replication_administration) {
                     self.completion_safe = false;
                     self.addCompletion(if (self.diagnostic.transaction_id) |*id| id else null, null);
                 }
-                if (err == error.Canceled) return err;
+                const err = if (failure == error.Canceled) canceled: {
+                    // The listener marks the connection finished before it cancels
+                    // this task, even if a callback consumes the cancellation.
+                    // A backend can also cancel work while the socket is healthy.
+                    if (self.timer == null) return failure;
+                    try self.checkConnection();
+                    try self.io.checkCancel();
+                    break :canceled error.QueryCanceled;
+                } else failure;
                 const copied_sync = self.copy_sync_received;
                 self.copy_sync_received = false;
                 self.skip_until_sync = tag != 'Q' and !copied_sync;

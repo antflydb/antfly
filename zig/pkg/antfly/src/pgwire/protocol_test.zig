@@ -3473,6 +3473,47 @@ test "pgwire retained saturation permits Close Sync and rollback and credits the
     try expectPoolReady(&peer_reader.interface, 'I', null);
 }
 
+test "pgwire backend cancellation returns 57014 and keeps the same connection usable" {
+    const io = std.testing.io;
+    inline for (.{ error.Canceled, error.Cancelled }) |failure| {
+        var mock: Mock = .{};
+        var source = mock.source();
+        var vtable = source.vtable.*;
+        vtable.execute = struct {
+            fn execute(raw: *anyopaque, a: std.mem.Allocator, identity: backend.Identity, request: backend.Request) !backend.Result {
+                if (std.ascii.eqlIgnoreCase(request.statement, "SELECT wait")) {
+                    try request.check();
+                    return failure;
+                }
+                return Mock.execute(raw, a, identity, request);
+            }
+        }.execute;
+        source.vtable = &vtable;
+        var listener = try @import("server.zig").start(std.testing.allocator, .{
+            .io = io,
+            .backend = source,
+            .bind_port = 0,
+        });
+        defer listener.deinit();
+        const client = try listener.address().connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        var buf: [1024]u8 = undefined;
+        var reader = client.reader(io, &buf);
+        _ = try clientStartup(client, &reader.interface);
+        var writer = client.writer(io, &.{});
+        try frame(&writer.interface, 'Q', "BEGIN\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'T', null);
+        try sendQuery(client);
+        try expectPoolReady(&reader.interface, 'E', "57014");
+        try frame(&writer.interface, 'Q', "ROLLBACK\x00");
+        try frame(&writer.interface, 'Q', "SHOW statement_timeout\x00");
+        try writer.interface.flush();
+        try expectPoolReady(&reader.interface, 'I', null);
+        try expectPoolReady(&reader.interface, 'I', null);
+    }
+}
+
 test "pgwire expiry joins a backend that translates task cancellation to a query error" {
     const io = std.testing.io;
     var entered: std.Io.Event = .unset;
