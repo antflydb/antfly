@@ -128,6 +128,7 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/metal/residual_sum_bf16.metal",
     "src/tile/families/native/metal/routed_block_scaled_projection.metal",
     "src/tile/families/native/metal/row_rms_bf16.metal",
+    "src/tile/families/native/metal/sdpa_f32_hd72_q8.metal",
     "src/tile/families/native/metal/selection.metal",
     "src/tile/families/native/metal/sequence_transforms.metal",
     "src/tile/families/native/metal/tensor_layout.metal",

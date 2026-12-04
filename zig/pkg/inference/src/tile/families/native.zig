@@ -157,6 +157,7 @@ pub const regions = r.regions(&.{
     r.nativeFamily("src/ops/cuda/kernels/local_relative_attention_program.cuh", "", "attention.local_relative_source", @import("native/cuda_local_relative_source.zig")),
     r.metalFamily("attention.kv_seed", @import("native/metal_attention_kv_seed.zig")),
     r.metalFamily("attention.qkv_split", @import("native/metal_attention_qkv_split.zig")),
+    r.metalSourceFamily("attention.sdpa_f32_hd72_q8", @embedFile("native/metal/sdpa_f32_hd72_q8.metal")),
     r.metalFamily("attention.vision_flash_q32", @import("native/metal_attention_vision_flash_q32.zig")),
     r.metalFamily("attention.shifted_window", @import("native/metal_attention_shifted_window.zig")),
     r.metalFamily("attention.dense_causal_sg", @import("native/metal_attention_dense_causal_sg.zig")),
