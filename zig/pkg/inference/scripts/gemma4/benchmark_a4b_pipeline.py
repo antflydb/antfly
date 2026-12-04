@@ -53,7 +53,16 @@ async def send(proc, data):
 
 
 async def relay_stage(
-    workers, idx, width, prompt_len, chunk, tokens, stage_seconds, boundaries, ready
+    workers,
+    idx,
+    width,
+    prompt_len,
+    chunk,
+    tokens,
+    stage_seconds,
+    boundaries,
+    ready,
+    prefill_read_ahead=False,
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
@@ -76,16 +85,29 @@ async def relay_stage(
             prefill_frames.append(frame)
         if following is not None:
             remaining = rows * width * 4
+            # Drain one prompt frame locally so the producer can compute its
+            # next chunk while this frame is still being sent over SSH.
+            buffered = None
+            if prefill_read_ahead and position <= prompt_len:
+                buffered = memoryview(await proc.stdout.readexactly(remaining))
+            offset = 0
             while remaining:
                 size = min(remaining, 64 * 1024)
-                data = await proc.stdout.readexactly(size)
+                if buffered is None:
+                    data = await proc.stdout.readexactly(size)
+                else:
+                    data = buffered[offset : offset + size]
+                    offset += size
                 if position > prompt_len and remaining == size:
                     arrived = time.monotonic()
                     stage_seconds[idx] += arrived - boundaries[idx - 1]
                     boundaries[idx] = arrived
-                await send(following, header + data)
+                if header:
+                    following.stdin.write(header)
+                await send(following, data)
                 header = b""
                 remaining -= size
+            del data, buffered
             if position <= prompt_len:
                 frame["relay_finished_seconds"] = time.monotonic() - ready
         elif position >= prompt_len:
@@ -198,6 +220,7 @@ async def benchmark(args):
                     stage_seconds,
                     boundaries,
                     ready,
+                    args.prefill_read_ahead,
                 )
             )
             for idx in range(len(workers))
@@ -220,6 +243,7 @@ async def benchmark(args):
             "prompt": args.prompt,
             "prompt_tokens": prompt_len,
             "prefill_chunk": chunk,
+            "prefill_read_ahead": args.prefill_read_ahead,
             "token_ids": generated,
             "verify_seconds": verified - started,
             "startup_seconds": ready - verified,
@@ -269,6 +293,11 @@ def main():
     )
     parser.add_argument(
         "--prefill-chunk-size", type=int, help="Prompt rows per stage submission"
+    )
+    parser.add_argument(
+        "--prefill-read-ahead",
+        action="store_true",
+        help="Buffer one activation frame per link during prefill",
     )
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--prompt", required=True)
