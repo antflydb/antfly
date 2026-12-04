@@ -374,7 +374,7 @@ On the invoice, the Metal packed gate/up projection preserved every generated ID
 
 Moving the expert sum from the host to CUDA preserved the 512 LSM output IDs and the 27-pass count in one pair. Request time increased from 74.105 to 163.888 s and peak process RSS from 20,808,928 to 34,408,784 KiB. Both reductions retained expert order and rounded after each addition. The host reduction remains the faster measured CUDA configuration. A separate change to perform the router projection with BF16 cuBLAS reduced first-pass agreement to 40/256 argmax positions, with relative L2 0.339767.
 
-The forward-video fixture showed a different timing result on Metal. A packed projection took 467.725 s and the control took 324.452 s. Both returned all four colors in order and produced identical 27-token output. The invoice gains have yet to generalize to video.
+Both video fixtures completed two pairs on Metal. Packed gate/up increased forward-video request time from 324.452 to 467.725 s and from 358.672 to 441.462 s. It reduced reverse-video request time from 219.881 to 203.793 s and from 284.968 to 258.114 s. All eight runs correctly identified the four colors in playback order. Within each fixture every prompt and output ID matched across runs. Concurrent local builds limit timing attribution. [Paired times, token hashes, RSS and macOS peak memory footprint](diffusion-metal-packed-video.csv)
 
 ### Production CUDA CLI, two committed blocks
 
@@ -398,3 +398,5 @@ On Glowworm, the same development binary ran each request once per mode. It read
 | Reverse video | 46.428 → 32.270 | 35.462 → 8.676 | 46.428 → 32.270 |
 
 Every packed output reproduced the public CLI token IDs. Resident mode reproduced every image and video output ID. Its LSM output shared the first 42 tokens with packed mode and matched all 512 IDs from the earlier resident run, completing in 27 versus 36 refinement passes. The 73.405 s loaded LSM request still exceeds the separate diffusion-fork median of 9.629 s. On the three media requests, sampled GPU allocation rose from about 15,100 MiB to 56,100–56,500 MiB while peak process RSS fell from about 41 GiB to 7.1 GiB. These metrics cover different allocations on unified memory. GPU samples are lower bounds and resident LSM telemetry was unavailable. [Per-launch data, hashes and memory samples](diffusion-cuda-resident-bank-cli.csv)
+
+A grouped cuBLAS expert projection trial changed the first-pass logit hash to `476d2d63b4b7493dd12414578de5517449fbb32fc608600f8ba48f9ceb6287b5`. Relative L2 against Transformers CUDA was 0.229559, above the 0.03 qualification limit. Argmax agreement fell from 157/256 in the resident control to 49/256. The comparison stopped before timing.
