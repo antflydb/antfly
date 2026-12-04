@@ -1561,6 +1561,17 @@ test "recovery model requires immutable reader pins and inherits effective invoc
     try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, primary) != null);
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\"},\"recovery_model\":\"acme/mutable\"}}"));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"acme/mutable\"},\"recovery_model\":\"" ++ fallback ++ "\"}}"));
+    const prefix = "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ primary ++ "\"},\"recovery_generator\":{\"provider\":\"antfly\",\"model\":\"" ++ fallback ++ "\"";
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, prefix ++ ",\"output_schema\":{}}}}"));
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(alloc, prefix ++ "},\"recovery_model\":\"" ++ fallback ++ "\"}}"));
+    var generator = try parseConfig(alloc, prefix ++ ",\"max_tokens\":128}}}");
+    defer generator.deinit(alloc);
+    try applyExecutionPolicy(alloc, &generator, "{\"max_output_tokens_per_item\":96}");
+    const execution = (try recoveryReaderConfigAlloc(alloc, generator)).?;
+    defer alloc.free(execution);
+    const resolved = try std.json.parseFromSlice(std.json.Value, alloc, execution, .{});
+    defer resolved.deinit();
+    try std.testing.expectEqual(@as(i64, 96), resolved.value.object.get("max_tokens").?.integer);
 }
 
 test "document extraction parses explicit render resolution policy" {
@@ -2445,6 +2456,9 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         @import("asset_producer.zig").immutableAntflyModel(config.ocr_model);
     if (ocr.get("recovery_generator")) |candidate| {
         if (!config.pinned_ocr_reader or ocr.contains("recovery_model") or candidate != .object) return error.InvalidDocumentExtractionConfig;
+        // A recovery crop requires ordinary vision transcription. Structured
+        // generation and tool dispatch consume a different output contract.
+        try rejectUnknownFields(candidate.object, &.{ "provider", "model", "api_url", "temperature", "max_tokens", "top_p", "top_k", "timeout" });
         const provider = candidate.object.get("provider") orelse return error.InvalidDocumentExtractionConfig;
         const model = candidate.object.get("model") orelse return error.InvalidDocumentExtractionConfig;
         if (provider != .string or !std.mem.eql(u8, provider.string, "antfly") or model != .string or
