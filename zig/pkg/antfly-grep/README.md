@@ -72,25 +72,23 @@ format limits are tracked in [Colony #813](https://github.com/antflydb/colony/is
 and its `docs/dev/connected-source-search.md`. This integration does not itself
 implement provider synchronization, OAuth consent screens or document rendering.
 
-## Optional Codex hook for local ripgrep calls
+## Optional Codex hooks for search
 
 On macOS or Linux, install `antfly-grep` on PATH. Copy
 [local_rg.py](examples/codex/local_rg.py) to `~/.codex/hooks/antfly_local_rg.py`
-and merge the [PreToolUse registration](examples/codex/hooks.json) into the
-project’s `.codex/hooks.json`. Review and trust it in Codex with `/hooks`.
+and merge the [hook registrations](examples/codex/hooks.json) into the
+project’s `.codex/hooks.json`. Review and trust the hooks in Codex with `/hooks`.
 
-The handler substitutes the local binary for simple commands such as
+The `PreToolUse` handler substitutes the local binary for simple commands such as
 `rg -n 'retry|budget' src/` and `rg --files`. It preserves the working directory
 and reads the current files, including uncommitted edits. Commands with shell
 operators, expansions, unsupported flags, a configured `RIPGREP_CONFIG_PATH`,
 or a missing local binary pass through to the shell unchanged.
 
-For an agent that should also search connected sources, put this instruction
-in the project’s agent guidance: “For connected content, run
-`antfly-grep --source-list --json`, then search the chosen ID with
-`antfly-grep --source ID PATTERN`. Use `--source all` when the user requests
-all sources.” Exact searches use the lexical CLI. Explicit `ask` requests use
-the configured decision model.
+The `SessionStart` hook prints search guidance on startup, resume, and
+compaction. It explains how to list sources, search one or all authorized
+sources, use a decision model for behavioral search, and handle a Cloud login
+request. Printing the guidance works offline.
 
 ## Build and test
 

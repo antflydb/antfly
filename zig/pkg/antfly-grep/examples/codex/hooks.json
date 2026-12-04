@@ -1,5 +1,17 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '%s\\n' 'For connected content, run antfly-grep --source-list --json to find source IDs, aliases and publication status. Use antfly-grep --source ALIAS -n PATTERN for exact search in one source. Use antfly-grep --source all -n PATTERN when the user requests all authorized sources. For behavioral search, use antfly-grep ask QUESTION PATH locally or antfly-grep ask QUESTION --source ALIAS for connected content, with a configured model or --model MODEL. If a Cloud command requires login, ask the user to run antfly-cloud login.'",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
