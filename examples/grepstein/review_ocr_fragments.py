@@ -73,7 +73,11 @@ def prepare(record, review, pdf, *, manifest=None):
     ):
         raise ValueError("original page lies outside the published window")
     reviewer = review["reviewer"]
-    if not isinstance(reviewer, str) or not reviewer.strip() or len(reviewer) > 256:
+    if (
+        not isinstance(reviewer, str)
+        or not reviewer.strip()
+        or len(reviewer.encode("utf-8")) > 256
+    ):
         raise ValueError(
             "expected the person or review process responsible for these readings"
         )
