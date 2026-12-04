@@ -27,7 +27,7 @@ Omitting `hierarchy` and passing `hierarchy: {}` both return direct index hits. 
 }
 ```
 
-This returns up to ten source documents and up to three passages per document in `hit.hierarchy.matches`. Migrate consumers of `hit.hierarchy.chunks`. Verify result identities and pagination against a source with several matching passages.
+This returns up to ten source documents and up to three passages per document in `hit.hierarchy.matches`. Replace `return_level`, `rollup`, `include` and `max_children_per_parent` with explicit grouping, `ancestors` for context, or `children` for traversal. Read grouped evidence from `matches` in place of `chunks`. Verify result identities and pagination against a source with several matching passages.
 
 ## Index definitions
 
@@ -81,3 +81,11 @@ containing strings or arrays of content parts.
 Bugeye runs migrations before submitting each platform service deployment through
 the asynchronous deploy endpoint. The synchronous deploy-all endpoint has been
 removed. The dashboard continues to report progress service by service.
+
+Use `tables.replaceSchema` for full schema replacement in the TypeScript SDK.
+Standalone and inference commands use `--process-memory-budget-mb`.
+
+Colony object listings return `objects`, `prefixes` and `truncated`. Authenticated
+invitation lists return `invitation_id`. Emailed links use the issued bearer token.
+The metering scheduler uses `cloud_meter_resources`. The queue migration renames
+outstanding `cloud_meter_node_hours` jobs before the new workers start.

@@ -5046,7 +5046,7 @@ fn searchHitHierarchyJsonValue(alloc: std.mem.Allocator, req: db_mod.types.Searc
         } else try appendHierarchyNavigationMetadata(alloc, &obj, hit);
     }
 
-    if (hit.chunk_hits.len > 0) {
+    if (req.hierarchy_grouped_matches and hit.chunk_hits.len > 0) {
         var chunks = try std.json.Array.initCapacity(alloc, hit.chunk_hits.len);
         errdefer chunks.deinit();
         for (hit.chunk_hits) |chunk_hit| {
@@ -5054,7 +5054,7 @@ fn searchHitHierarchyJsonValue(alloc: std.mem.Allocator, req: db_mod.types.Searc
         }
         try obj.put(
             alloc,
-            try alloc.dupe(u8, if (req.hierarchy_grouped_matches) "matches" else "chunks"),
+            try alloc.dupe(u8, "matches"),
             .{ .array = chunks },
         );
     }
@@ -12586,81 +12586,14 @@ fn applyPublicHierarchyControls(
     const hierarchy = parsed.value.object.get("hierarchy") orelse return;
     if (hierarchy != .object) return error.InvalidQueryRequest;
 
-    var return_level: ?[]const u8 = null;
-    var rollup: ?[]const u8 = null;
-    var include_chunk = false;
-    var max_children_set = false;
-    var group_by_set = false;
-    var children_set = false;
-    var grouped_matches_set = false;
-    // Presence of an empty hierarchy object is the canonical direct-match form.
-    // Omission selects the same direct-match mode.
-    var has_new_controls = hierarchy.object.count() == 0;
-    var has_legacy_controls = false;
-
-    var style_it = hierarchy.object.iterator();
-    while (style_it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        if (std.mem.eql(u8, key, "group_by") or
-            std.mem.eql(u8, key, "children") or
-            std.mem.eql(u8, key, "ancestors"))
-        {
-            has_new_controls = true;
-            if (std.mem.eql(u8, key, "group_by")) group_by_set = true;
-            if (std.mem.eql(u8, key, "children")) children_set = true;
-        } else if (std.mem.eql(u8, key, "return_level") or
-            std.mem.eql(u8, key, "rollup") or
-            std.mem.eql(u8, key, "include") or
-            std.mem.eql(u8, key, "max_children_per_parent"))
-        {
-            has_legacy_controls = true;
-        } else {
-            return error.InvalidQueryRequest;
-        }
-    }
-    if (has_new_controls and has_legacy_controls) return error.InvalidQueryRequest;
+    const group_by_set = hierarchy.object.contains("group_by");
+    const children_set = hierarchy.object.contains("children");
 
     var it = hierarchy.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const value = entry.value_ptr.*;
-        if (std.mem.eql(u8, key, "return_level")) {
-            if (value != .string) return error.InvalidQueryRequest;
-            if (std.mem.eql(u8, value.string, "source") or std.mem.eql(u8, value.string, "unit") or std.mem.eql(u8, value.string, "chunk") or std.mem.eql(u8, value.string, "mention")) {
-                return_level = value.string;
-            } else {
-                return error.InvalidQueryRequest;
-            }
-        } else if (std.mem.eql(u8, key, "rollup")) {
-            if (value != .string) return error.InvalidQueryRequest;
-            if (std.mem.eql(u8, value.string, "source") or std.mem.eql(u8, value.string, "none")) {
-                rollup = value.string;
-            } else if (std.mem.eql(u8, value.string, "unit") or std.mem.eql(u8, value.string, "mention")) {
-                return error.UnsupportedQueryRequest;
-            } else {
-                return error.InvalidQueryRequest;
-            }
-        } else if (std.mem.eql(u8, key, "include")) {
-            if (value != .array) return error.InvalidQueryRequest;
-            for (value.array.items) |item| {
-                if (item != .string) return error.InvalidQueryRequest;
-                if (std.mem.eql(u8, item.string, "chunk") or std.mem.eql(u8, item.string, "chunks")) {
-                    include_chunk = true;
-                } else if (std.mem.eql(u8, item.string, "source")) {
-                    req.hierarchy_include_source = true;
-                } else if (std.mem.eql(u8, item.string, "unit")) {
-                    req.hierarchy_include_unit = true;
-                } else if (std.mem.eql(u8, item.string, "mention") or std.mem.eql(u8, item.string, "mentions")) {
-                    // Mention evidence is returned as the hit itself for now;
-                    // there is no descendant grouping knob to set here.
-                } else {
-                    return error.InvalidQueryRequest;
-                }
-            }
-        } else if (std.mem.eql(u8, key, "max_children_per_parent")) {
-            req.max_chunks_per_parent = try parseOptionalU32Json(value, req.max_chunks_per_parent);
-            max_children_set = true;
-        } else if (std.mem.eql(u8, key, "group_by")) {
+        if (std.mem.eql(u8, key, "group_by")) {
             if (value != .object) return error.InvalidQueryRequest;
             var level_set = false;
 
@@ -12680,8 +12613,6 @@ fn applyPublicHierarchyControls(
                     level_set = true;
                 } else if (std.mem.eql(u8, group_key, "matches")) {
                     if (group_value != .object) return error.InvalidQueryRequest;
-                    grouped_matches_set = true;
-                    include_chunk = true;
                     req.max_chunks_per_parent = 3;
                     req.hierarchy_grouped_matches = true;
                     var fields_set = false;
@@ -12794,109 +12725,84 @@ fn applyPublicHierarchyControls(
                 }
                 if (!fields_set) return error.InvalidQueryRequest;
             }
+        } else {
+            inline for (.{ "return_level", "rollup", "include", "max_children_per_parent" }) |retired| {
+                if (std.mem.eql(u8, key, retired)) return invalidQueryField("/hierarchy/" ++ retired, "retired hierarchy field; use group_by for grouping, children for traversal, or ancestors for context");
+            }
+            return error.InvalidQueryRequest;
         }
     }
 
-    if (has_new_controls) {
-        if (children_set) {
-            if (group_by_set or hierarchy.object.get("ancestors") != null) return error.InvalidQueryRequest;
-            if (!objectHasNonNullField(parsed.value.object, "fields") and req.hierarchy_children.?.artifact_name == null) return error.InvalidQueryRequest;
-            var root_it = parsed.value.object.iterator();
-            while (root_it.next()) |entry| {
-                if (entry.value_ptr.* == .null) continue;
-                const root_key = entry.key_ptr.*;
-                if (!std.mem.eql(u8, root_key, "table") and
-                    !std.mem.eql(u8, root_key, "fields") and
-                    !std.mem.eql(u8, root_key, "hierarchy") and
-                    !std.mem.eql(u8, root_key, "limit") and
-                    !std.mem.eql(u8, root_key, "timeout_ms") and
-                    !std.mem.eql(u8, root_key, "order_by") and
-                    !std.mem.eql(u8, root_key, "search_after") and
-                    // The retained cut is required to resume child traversal;
-                    // it is capability metadata, not a relevance/filter knob.
-                    !std.mem.eql(u8, root_key, "remote_snapshot") and
-                    // A member filter admits source parents before paging their artifacts.
-                    !(std.mem.eql(u8, root_key, "filter_query") and req.hierarchy_children.?.artifact_name != null) and
-                    !isInternalShardFieldName(root_key))
-                {
-                    // Sequential traversal has no relevance/filter execution
-                    // phase. Reject ignored knobs instead of silently giving
-                    // callers a result set they did not ask for.
-                    return error.InvalidQueryRequest;
-                }
-            }
-            if (req.offset != 0 or req.count_only or req.aggregations_json.len > 0) return error.InvalidQueryRequest;
-            if (req.limit == 0 or req.limit > 100) return error.InvalidQueryRequest;
-            if (req.order_by.len != 2 or
-                !std.mem.eql(u8, req.order_by[0].field, "_hierarchy.position") or
-                req.order_by[0].desc or
-                !std.mem.eql(u8, req.order_by[1].field, "_id") or
-                req.order_by[1].desc)
+    if (children_set) {
+        if (group_by_set or hierarchy.object.get("ancestors") != null) return error.InvalidQueryRequest;
+        if (!objectHasNonNullField(parsed.value.object, "fields") and req.hierarchy_children.?.artifact_name == null) return error.InvalidQueryRequest;
+        var root_it = parsed.value.object.iterator();
+        while (root_it.next()) |entry| {
+            if (entry.value_ptr.* == .null) continue;
+            const root_key = entry.key_ptr.*;
+            if (!std.mem.eql(u8, root_key, "table") and
+                !std.mem.eql(u8, root_key, "fields") and
+                !std.mem.eql(u8, root_key, "hierarchy") and
+                !std.mem.eql(u8, root_key, "limit") and
+                !std.mem.eql(u8, root_key, "timeout_ms") and
+                !std.mem.eql(u8, root_key, "order_by") and
+                !std.mem.eql(u8, root_key, "search_after") and
+                // The retained cut is required to resume child traversal;
+                // it is capability metadata, not a relevance/filter knob.
+                !std.mem.eql(u8, root_key, "remote_snapshot") and
+                // A member filter admits source parents before paging their artifacts.
+                !(std.mem.eql(u8, root_key, "filter_query") and req.hierarchy_children.?.artifact_name != null) and
+                !isInternalShardFieldName(root_key))
             {
-                return invalidQueryField("/order_by", "hierarchy.children requires order_by with _hierarchy.position ascending followed by _id ascending");
-            }
-            if (req.search_after.len > 0 and
-                (req.search_after.len != 2 or req.search_after[0] != .string or req.search_after[1] != .string))
-            {
+                // Sequential traversal has no relevance/filter execution
+                // phase. Reject ignored knobs instead of silently giving
+                // callers a result set they did not ask for.
                 return error.InvalidQueryRequest;
             }
-            if (req.search_before.len > 0) return error.InvalidQueryRequest;
-            req.return_mode = if (req.hierarchy_children.?.artifact_name != null) .member else .unit;
-        } else if (group_by_set) {
-            // Group hits hydrate source documents, which may contain large
-            // stored child materializations. Require an explicit projection
-            // so canonical grouping cannot accidentally recreate the
-            // unbounded `_chunks.*` response shape it is intended to avoid.
-            if (!objectHasNonNullField(parsed.value.object, "fields")) return error.InvalidQueryRequest;
-            // A source group already carries its projected source document in
-            // the top-level hit. Repeating it on the group and every nested
-            // match defeats the bounded hierarchy response contract.
-            if (req.hierarchy_group_level == .source and req.hierarchy_include_source) return error.InvalidQueryRequest;
-            // Unit grouping is a relevance operation over chunk-backed
-            // candidates. The grouped unit does not have a canonical stored
-            // field sort tuple, so accepting order/cursor controls would
-            // produce non-replayable `_sort` values after collapse.
-            if (req.hierarchy_group_level == .unit and
-                (req.order_by.len > 0 or req.search_after.len > 0 or req.search_before.len > 0))
-            {
-                const field = if (req.order_by.len > 0) req.order_by[0].field else "*";
-                return unsupportedExactSort(field, "unsupported_exact_sort", "unsupported_exact_sort");
-            }
-            req.return_mode = switch (req.hierarchy_group_level) {
-                .source => if (grouped_matches_set) .parent_with_chunks else .parent,
-                .unit => if (grouped_matches_set) .unit_with_chunks else .unit,
-            };
-        } else {
-            req.return_mode = .member;
         }
-        return;
-    }
-
-    const has_child_limit = max_children_set and req.max_chunks_per_parent > 0;
-    const wants_source_rollup = if (rollup) |value| std.mem.eql(u8, value, "source") else false;
-    const wants_no_rollup = if (rollup) |value| std.mem.eql(u8, value, "none") else false;
-
-    if (return_level) |level| {
-        if (std.mem.eql(u8, level, "chunk") or std.mem.eql(u8, level, "unit") or std.mem.eql(u8, level, "mention")) {
-            req.return_mode = if (wants_source_rollup or include_chunk or has_child_limit)
-                .parent_with_chunks
-            else
-                .chunk;
-        } else {
-            req.return_mode = if (include_chunk or has_child_limit)
-                .parent_with_chunks
-            else
-                .parent;
+        if (req.offset != 0 or req.count_only or req.aggregations_json.len > 0) return error.InvalidQueryRequest;
+        if (req.limit == 0 or req.limit > 100) return error.InvalidQueryRequest;
+        if (req.order_by.len != 2 or
+            !std.mem.eql(u8, req.order_by[0].field, "_hierarchy.position") or
+            req.order_by[0].desc or
+            !std.mem.eql(u8, req.order_by[1].field, "_id") or
+            req.order_by[1].desc)
+        {
+            return invalidQueryField("/order_by", "hierarchy.children requires order_by with _hierarchy.position ascending followed by _id ascending");
         }
-    } else if (wants_source_rollup) {
-        req.return_mode = if (include_chunk or has_child_limit)
-            .parent_with_chunks
-        else
-            .parent;
-    } else if (wants_no_rollup) {
-        req.return_mode = .chunk;
-    } else if (include_chunk or has_child_limit) {
-        req.return_mode = .parent_with_chunks;
+        if (req.search_after.len > 0 and
+            (req.search_after.len != 2 or req.search_after[0] != .string or req.search_after[1] != .string))
+        {
+            return error.InvalidQueryRequest;
+        }
+        if (req.search_before.len > 0) return error.InvalidQueryRequest;
+        req.return_mode = if (req.hierarchy_children.?.artifact_name != null) .member else .unit;
+    } else if (group_by_set) {
+        // Group hits hydrate source documents, which may contain large
+        // stored child materializations. Require an explicit projection
+        // so canonical grouping cannot accidentally recreate the
+        // unbounded `_chunks.*` response shape it is intended to avoid.
+        if (!objectHasNonNullField(parsed.value.object, "fields")) return error.InvalidQueryRequest;
+        // A source group already carries its projected source document in
+        // the top-level hit. Repeating it on the group and every nested
+        // match defeats the bounded hierarchy response contract.
+        if (req.hierarchy_group_level == .source and req.hierarchy_include_source) return error.InvalidQueryRequest;
+        // Unit grouping is a relevance operation over chunk-backed
+        // candidates. The grouped unit does not have a canonical stored
+        // field sort tuple, so accepting order/cursor controls would
+        // produce non-replayable `_sort` values after collapse.
+        if (req.hierarchy_group_level == .unit and
+            (req.order_by.len > 0 or req.search_after.len > 0 or req.search_before.len > 0))
+        {
+            const field = if (req.order_by.len > 0) req.order_by[0].field else "*";
+            return unsupportedExactSort(field, "unsupported_exact_sort", "unsupported_exact_sort");
+        }
+        req.return_mode = switch (req.hierarchy_group_level) {
+            .source => if (req.hierarchy_grouped_matches) .parent_with_chunks else .parent,
+            .unit => if (req.hierarchy_grouped_matches) .unit_with_chunks else .unit,
+        };
+    } else {
+        req.return_mode = .member;
     }
 }
 
@@ -14142,20 +14048,6 @@ fn consumerTests() type {
                     .unit_id = try alloc.dupe(u8, "page:000001"),
                 },
             };
-
-            var legacy_response = try encodeQueryResponses(alloc, "docs", .{}, .{}, result);
-            defer legacy_response.deinit(alloc);
-            var parsed_legacy = try std.json.parseFromSlice(std.json.Value, alloc, legacy_response.json, .{});
-            defer parsed_legacy.deinit();
-            const legacy_hit = parsed_legacy.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items[0];
-            const legacy_hierarchy = legacy_hit.object.get("hierarchy") orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqualStrings("source", legacy_hierarchy.object.get("level").?.string);
-            try std.testing.expectEqualStrings("title_dense_v1", legacy_hierarchy.object.get("matched_artifact").?.object.get("name").?.string);
-            try std.testing.expect(legacy_hierarchy.object.get("artifact") == null);
-            try std.testing.expect(legacy_hierarchy.object.get("chunks") != null);
-            try std.testing.expect(legacy_hierarchy.object.get("matches") == null);
-            const legacy_chunk_source = legacy_hierarchy.object.get("chunks").?.array.items[0].object.get("_source").?.object;
-            try std.testing.expect(legacy_chunk_source.get(hierarchy_navigation.unit_fingerprint_field) == null);
 
             const match_fields = [_][]const u8{"text"};
             const source_hit_fields = [_][]const u8{"title"};
@@ -16198,75 +16090,6 @@ fn consumerTests() type {
 
         test "api query contract parses public hierarchy controls" {
             const alloc = std.testing.allocator;
-            const chunk_body =
-                \\{
-                \\  "full_text_search": {"match":"needle","field":"content"},
-                \\  "hierarchy": {"return_level":"chunk"}
-                \\}
-            ;
-            var chunk = try parseQueryRequest(alloc, null, "docs", chunk_body);
-            defer chunk.deinit(alloc);
-            try std.testing.expectEqual(db_mod.types.ReturnMode.chunk, chunk.req.return_mode);
-            try std.testing.expectEqual(@as(u32, 0), chunk.req.max_chunks_per_parent);
-
-            const unit_body =
-                \\{
-                \\  "full_text_search": {"match":"needle","field":"content"},
-                \\  "hierarchy": {"return_level":"unit"}
-                \\}
-            ;
-            var unit = try parseQueryRequest(alloc, null, "docs", unit_body);
-            defer unit.deinit(alloc);
-            try std.testing.expectEqual(db_mod.types.ReturnMode.chunk, unit.req.return_mode);
-            try std.testing.expectEqual(@as(u32, 0), unit.req.max_chunks_per_parent);
-
-            const grouped_body =
-                \\{
-                \\  "full_text_search": {"match":"needle","field":"content"},
-                \\  "hierarchy": {
-                \\    "return_level": "source",
-                \\    "rollup": "source",
-                \\    "include": ["unit", "chunk"],
-                \\    "max_children_per_parent": 2
-                \\  }
-                \\}
-            ;
-            var grouped = try parseQueryRequest(alloc, null, "docs", grouped_body);
-            defer grouped.deinit(alloc);
-            try std.testing.expectEqual(db_mod.types.ReturnMode.parent_with_chunks, grouped.req.return_mode);
-            try std.testing.expectEqual(@as(u32, 2), grouped.req.max_chunks_per_parent);
-            try std.testing.expect(!grouped.req.hierarchy_include_source);
-            try std.testing.expect(grouped.req.hierarchy_include_unit);
-
-            const hydrate_body =
-                \\{
-                \\  "full_text_search": {"match":"needle","field":"content"},
-                \\  "hierarchy": {
-                \\    "return_level": "chunk",
-                \\    "include": ["source", "unit"]
-                \\  }
-                \\}
-            ;
-            var hydrate = try parseQueryRequest(alloc, null, "docs", hydrate_body);
-            defer hydrate.deinit(alloc);
-            try std.testing.expectEqual(db_mod.types.ReturnMode.chunk, hydrate.req.return_mode);
-            try std.testing.expect(hydrate.req.hierarchy_include_source);
-            try std.testing.expect(hydrate.req.hierarchy_include_unit);
-
-            const mention_body =
-                \\{
-                \\  "full_text_search": {"match":"needle","field":"content"},
-                \\  "hierarchy": {
-                \\    "return_level": "mention",
-                \\    "include": ["source", "mention"]
-                \\  }
-                \\}
-            ;
-            var mention = try parseQueryRequest(alloc, null, "docs", mention_body);
-            defer mention.deinit(alloc);
-            try std.testing.expectEqual(db_mod.types.ReturnMode.chunk, mention.req.return_mode);
-            try std.testing.expect(mention.req.hierarchy_include_source);
-
             const projected_matches_body =
                 \\{
                 \\  "full_text_search": {"match":"needle","field":"content"},
@@ -16281,8 +16104,6 @@ fn consumerTests() type {
             ;
             var projected_matches = try parseQueryRequest(alloc, null, "docs", projected_matches_body);
             defer projected_matches.deinit(alloc);
-            // Canonical `ancestors` without `group_by` selects direct member hits;
-            // the legacy `return_level: chunk` spelling above is what maps to `.chunk`.
             try std.testing.expectEqual(db_mod.types.ReturnMode.member, projected_matches.req.return_mode);
             try std.testing.expect(projected_matches.req.hierarchy_include_source);
             try std.testing.expect(projected_matches.req.hierarchy_include_unit);
@@ -16336,13 +16157,14 @@ fn consumerTests() type {
 
         test "api query contract validates canonical hierarchy controls" {
             const alloc = std.testing.allocator;
-            const body =
-                \\{
-                \\  "full_text_search": {"match":"needle","field":"content"},
-                \\  "hierarchy": {"rollup":"mention"}
-                \\}
-            ;
-            try std.testing.expectError(error.UnsupportedQueryRequest, parseQueryRequest(alloc, null, "docs", body));
+            var diagnostics: ValidationDiagnosticStorage = .{};
+            const binding = bindValidationDiagnostic(&diagnostics);
+            defer binding.deinit();
+            inline for (.{ "return_level", "rollup", "include", "max_children_per_parent" }, .{ "\"chunk\"", "\"source\"", "[\"source\"]", "2" }) |field, value| {
+                const body = "{\"fields\":[],\"hierarchy\":{\"" ++ field ++ "\":" ++ value ++ "}}";
+                try std.testing.expectError(error.InvalidQueryRequest, parseQueryRequest(alloc, null, "docs", body));
+                try std.testing.expectEqualStrings("/hierarchy/" ++ field, takeValidationDiagnostic().?.pointer);
+            }
 
             const unit_group_level =
                 \\{

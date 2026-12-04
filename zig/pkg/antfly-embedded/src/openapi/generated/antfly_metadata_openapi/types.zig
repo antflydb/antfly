@@ -9693,8 +9693,6 @@ pub const QueryHitHierarchy = struct {
     position: ?[]const u8 = null,
     /// Composite source hierarchy revision to which the position and cursor are bound.
     revision: ?[]const u8 = null,
-    /// Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
-    chunks: ?[]const HierarchyMatchHit = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -9708,7 +9706,6 @@ pub const QueryHitHierarchy = struct {
         .{ "matches", "matches", true },
         .{ "position", "position", true },
         .{ "revision", "revision", true },
-        .{ "chunks", "chunks", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -9759,10 +9756,6 @@ pub const QueryHitHierarchy = struct {
         }
         if (self.revision) |value| {
             try jw.objectField("revision");
-            try jw.write(value);
-        }
-        if (self.chunks) |value| {
-            try jw.objectField("chunks");
             try jw.write(value);
         }
         try jw.endObject();

@@ -5422,7 +5422,7 @@ pub fn parseRemoteHierarchyMatchesAlloc(
     hierarchy: ?metadata_openapi.QueryHitHierarchy,
 ) ![]db_mod.types.ChunkHit {
     const value = hierarchy orelse return &.{};
-    const matches = value.matches orelse value.chunks orelse return &.{};
+    const matches = value.matches orelse return &.{};
     const out = try alloc.alloc(db_mod.types.ChunkHit, matches.len);
     var initialized: usize = 0;
     errdefer {

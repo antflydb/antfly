@@ -2254,7 +2254,6 @@ func TestLiteNativeArtifactSourcedDenseVectorChunkPipeline(t *testing.T) {
 	chunkQuery, err := json.Marshal(map[string]any{
 		"full_text_search": map[string]any{"match": map[string]any{"field": "body", "text": "gamma"}},
 		"full_text_index":  "document_text_chunks",
-		"hierarchy":        map[string]any{"return_level": "chunk"},
 		"limit":            5,
 	})
 	if err != nil {
@@ -2277,7 +2276,6 @@ func TestLiteNativeArtifactSourcedDenseVectorChunkPipeline(t *testing.T) {
 		"semantic_search":  bodyA,
 		"indexes":          []string{"document_vectors"},
 		"merge_config":     map[string]any{"strategy": "rrf"},
-		"hierarchy":        map[string]any{"return_level": "chunk"},
 		"limit":            5,
 	})
 	if err != nil {
@@ -2461,7 +2459,6 @@ func TestLiteNativeDogfoodShapedChunkVectorsAndKnowledgeGraphConverge(t *testing
 	semanticQuery, err := json.Marshal(map[string]any{
 		"semantic_search": targetBody,
 		"indexes":         []string{"chunk_vectors"},
-		"hierarchy":       map[string]any{"return_level": "chunk"},
 		"limit":           5,
 	})
 	if err != nil {

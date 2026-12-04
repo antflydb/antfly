@@ -609,9 +609,7 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
             http_max_connections = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
         } else if (std.mem.eql(u8, arg, "--http-max-request-tasks")) {
             http_max_request_tasks = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
-        } else if (std.mem.eql(u8, arg, "--process-memory-budget-mb") or
-            std.mem.eql(u8, arg, "--inference-process-memory-budget-mb"))
-        {
+        } else if (std.mem.eql(u8, arg, "--process-memory-budget-mb")) {
             process_memory_budget_mb_override = try parseBudgetMbArg(args);
         } else if (std.mem.eql(u8, arg, "--host-budget-mb")) {
             budget_overrides_mb.host_budget_mb = try parseBudgetMbArg(args);
@@ -1237,7 +1235,6 @@ fn printUsage() void {
         \\  --http-max-connections <n> Concurrent HTTP connections (default: 64)
         \\  --http-max-request-tasks <n> Concurrent HTTP handlers (default: 64)
         \\  --process-memory-budget-mb <n> Whole-process host-memory envelope; 0 selects cgroup/host detection
-        \\  --inference-process-memory-budget-mb <n> Compatibility alias for --process-memory-budget-mb
         \\  --host-budget-mb <n>      Native generation host budget override
         \\  --backend-budget-mb <n>   Native generation backend budget override
         \\  --combined-budget-mb <n>  Native generation combined budget override

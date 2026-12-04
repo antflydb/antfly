@@ -16083,11 +16083,6 @@ export interface components {
             position?: string;
             /** @description Composite source hierarchy revision to which the position and cursor are bound. */
             revision?: string;
-            /**
-             * @deprecated
-             * @description Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
-             */
-            chunks?: components["schemas"]["HierarchyMatchHit"][];
         };
         /** @description Optional score provenance for ranking features that changed the final hit score. */
         QueryScoreDetails: {
@@ -34026,15 +34021,6 @@ export interface components {
             };
             content: {
                 "application/json": components["schemas"]["QueryUnprocessableError"];
-            };
-        };
-        /** @description Deprecated response component retained for generated-client source compatibility; query endpoints now use QueryConflict */
-        HierarchyCursorStale: {
-            headers: {
-                [name: string]: unknown;
-            };
-            content: {
-                "application/json": components["schemas"]["HierarchyCursorStaleError"];
             };
         };
         /** @description The retained query snapshot is unavailable, the pinned hierarchy or table topology changed, or a requested source artifact failed publication */

@@ -12636,12 +12636,6 @@ components:
         revision:
           type: string
           description: Composite source hierarchy revision to which the position and cursor are bound.
-        chunks:
-          type: array
-          deprecated: true
-          description: Deprecated child hits for explicit legacy hierarchy projections. Use group_by.matches for grouped results.
-          items:
-            $ref: "#/components/schemas/HierarchyMatchHit"
 
     QueryScoreDetails:
       type: object
@@ -13815,12 +13809,6 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/QueryUnprocessableError"
-    HierarchyCursorStale:
-      description: Deprecated response component retained for generated-client source compatibility; query endpoints now use QueryConflict
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/HierarchyCursorStaleError"
     QueryConflict:
       description: The retained query snapshot is unavailable, the pinned hierarchy or table topology changed, or a requested source artifact failed publication
       content:

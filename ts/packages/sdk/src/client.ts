@@ -3246,21 +3246,6 @@ export class AntflyClient {
       return data;
     },
 
-    /** @deprecated Use replaceSchema for explicit full-replacement semantics. */
-    updateSchema: async (
-      tableName: string,
-      config: TableSchema,
-      options?: SchemaMutationOptions
-    ): Promise<Table | CommittedMutationOutcome | RestoreJob> => {
-      const { data, error } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
-        ...schemaMutationParams(tableName, options),
-        body: config,
-      });
-      if (error) throw new Error(`Failed to replace table schema: ${error.error}`);
-      if (!data) throw new Error("Failed to replace table schema: unexpected empty response");
-      return data;
-    },
-
     /**
      * Query a specific table
      */
