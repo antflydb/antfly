@@ -2394,8 +2394,11 @@ pub const Adapter = struct {
         scan_request.opts.relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, self.context, table.sql_persistence);
         scan_request.opts.execution_deadline_ns = (try self.context.platformDeadline()).deadline_ns;
         scan_request.opts.cancellation = self.context.cancellation;
-        scan_request.opts.row_policy_principal_proof = (try self.rowPolicyProof(alloc, table)) orelse "";
-        scan_request.opts.row_policy_database = (table.scope orelse return error.InvalidSqlBackendResponse).database;
+        const scope = table.scope orelse return error.InvalidSqlBackendResponse;
+        if (try self.rowPolicyProof(alloc, table)) |proof| {
+            scan_request.opts.row_policy_principal_proof = proof;
+            scan_request.opts.row_policy_database = scope.database;
+        }
         if (request.primary_key != null) {
             scan_request.opts.inclusive_from = true;
             scan_request.opts.exclusive_to = true;
@@ -4363,7 +4366,7 @@ pub const Adapter = struct {
             .relational_query = .{ .fields = &.{}, .schema_version = table.schema_version, .require_normalized_visibility = require_visible, .normalization_transaction_micros = self.context.sql_transaction_micros },
             .relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, self.context, table.sql_persistence),
             .row_policy_principal_proof = policy_proof orelse "",
-            .row_policy_database = scope.database,
+            .row_policy_database = if (policy_proof != null) scope.database else "",
             .filter_query_json = mandatory_filter orelse "",
             .execution_deadline_ns = (try self.context.platformDeadline()).deadline_ns,
             .cancellation = self.context.cancellation,
@@ -4537,7 +4540,7 @@ pub const Adapter = struct {
                     .relational_query = .{ .fields = &.{}, .schema_version = table.schema_version, .normalization_transaction_micros = self.context.sql_transaction_micros },
                     .relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, self.context, table.sql_persistence),
                     .row_policy_principal_proof = policy_proof orelse "",
-                    .row_policy_database = scope.database,
+                    .row_policy_database = if (policy_proof != null) scope.database else "",
                     .execution_deadline_ns = (try self.context.platformDeadline()).deadline_ns,
                     .cancellation = self.context.cancellation,
                 }, .read_index) catch |read_err| return physicalReadAdmissionError(self.context, read_err)) orelse return error.SqlStatementReadUnavailable;
@@ -4976,7 +4979,8 @@ test "SQL require-index equality uses exact native bounds only inside a guarded 
     try std.testing.expectEqualDeep(&values, scan.opts.relational_query.?.lower.?.values);
     try std.testing.expectEqualDeep(&values, scan.opts.relational_query.?.upper.?.values);
     try std.testing.expect(!scan.opts.relational_query.?.auto_index);
-    try std.testing.expectEqualStrings("d", scan.opts.row_policy_database);
+    try std.testing.expectEqualStrings("", scan.opts.row_policy_principal_proof);
+    try std.testing.expectEqualStrings("", scan.opts.row_policy_database);
     const composite_values = [_]std.json.Value{ .{ .string = "ready" }, .{ .integer = 7 } };
     const composite = try adapter.prepareScan(alloc, table, .{ .fields = &.{}, .index_equality = .{ .name = "label_tenant_idx", .values = &composite_values }, .limit = 17 });
     try std.testing.expectEqualDeep(&composite_values, composite.opts.relational_query.?.lower.?.values);
@@ -4999,6 +5003,7 @@ test "SQL require-index equality uses exact native bounds only inside a guarded 
     fake = 3;
     const disabled = try adapter.prepareScan(alloc, table, request);
     try std.testing.expectEqualStrings("", disabled.opts.row_policy_principal_proof);
+    try std.testing.expectEqualStrings("", disabled.opts.row_policy_database);
 }
 
 // Test authorities fail through typed callbacks instead of undefined server

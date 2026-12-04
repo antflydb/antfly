@@ -27179,7 +27179,7 @@ pub const ApiHttpServer = struct {
         const proof = if (table_id) |id| try self.rowPolicyReadProof(self.alloc, identity, .{}, id, request.table_name, database, null) else null;
         defer if (proof) |token| self.alloc.free(token);
         lookup_options.opts.row_policy_principal_proof = proof orelse "";
-        lookup_options.opts.row_policy_database = database;
+        lookup_options.opts.row_policy_database = if (proof != null) database else "";
         var result = (source.lookup(self.alloc, request.table_name, request.key, lookup_options.opts, .read_index) catch |err| switch (err) {
             error.TableNotFound => return try contextual_operations.textAlloc(self.alloc, 404, "not found"),
             else => return err,

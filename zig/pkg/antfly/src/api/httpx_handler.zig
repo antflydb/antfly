@@ -12335,7 +12335,7 @@ pub const AntflyApiHandler = struct {
                 else => err,
             };
             scan_req.opts.row_policy_principal_proof = row_policy_proof orelse "";
-            scan_req.opts.row_policy_database = target.database;
+            scan_req.opts.row_policy_database = if (row_policy_proof != null) target.database else "";
         }
 
         const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
@@ -12621,7 +12621,7 @@ pub const AntflyApiHandler = struct {
                 null,
             );
             lookup_opts.opts.row_policy_principal_proof = row_policy_proof orelse "";
-            lookup_opts.opts.row_policy_database = target.database;
+            lookup_opts.opts.row_policy_database = if (row_policy_proof != null) target.database else "";
         }
         const consistency = http_server_mod.parseLookupReadConsistency(ctx.request.uri.query orelse "") catch {
             _ = ctx.status(400);
