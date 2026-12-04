@@ -5832,3 +5832,24 @@ test "OCR sampling page overrides survive prepared batch rendering" {
     try std.testing.expect(!std.mem.eql(u8, exact.encoded, automatic.encoded));
     try std.testing.expectEqualSlices(u8, automatic.encoded, smooth.encoded);
 }
+
+test "table stream hybrid and incremental xrefs resolve identical current text and pixels" {
+    const alloc = std.testing.allocator;
+    var expected: ?[]u8 = null;
+    defer if (expected) |bytes| alloc.free(bytes);
+    inline for (.{ "table", "stream", "hybrid", "incremental" }) |kind| {
+        var parsed = try reader.Reader.init(alloc, @embedFile("../testdata/xref-" ++ kind ++ ".pdf"));
+        defer parsed.deinit();
+        var analysis = try parsed.extractPageTextAnalysisAlloc(1);
+        defer analysis.deinit(alloc);
+        try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, analysis.text, " \r\n"));
+        try std.testing.expectEqual(reader.GlyphMappings{ .fallback = 7 }, analysis.diagnostics.glyph_mappings.?);
+        var page = try renderParsedPagePngAdaptiveWithProfileAlloc(alloc, &parsed, 1, 72, 1_000_000, 1024, .exact);
+        defer page.deinit(alloc);
+        if (expected) |bytes| try std.testing.expectEqualSlices(u8, bytes, page.png) else expected = try alloc.dupe(u8, page.png);
+        if (comptime std.mem.eql(u8, kind, "incremental")) {
+            try std.testing.expectError(error.ObjectNotFound, parsed.readIndirectObject(.{ .id = 10, .gen = 0 }));
+            try std.testing.expectError(error.ObjectNotInUse, parsed.readIndirectObject(.{ .id = 10, .gen = 1 }));
+        }
+    }
+}
