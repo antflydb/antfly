@@ -39,3 +39,16 @@ The pinned CUDA llama-bench loaded the custom file with GPU offload and flash at
 All native Qwen4 performance cells are open. Compare the same decoder file and, for visual inputs, the same projector on both engines. Record greedy output correctness, identical expanded prompt IDs, frame count and timestamps alongside timing. Run text prefill at 29, 870 and 3,750 input tokens and generation at 16, 128 and 512 output tokens. Include invoice and chart questions and forward/reverse video clips. Record prefill, first visible text, sustained decode, total latency and peak memory separately for Glowworm CUDA, each admitted Metal placement and Tailscale multi-Mac. Disable speculative MTP on both engines for the initial comparison. Report memory admission failures as placement results.
 
 A native CUDA CLI text request against the custom Q4_0 failed in memory admission before decoder execution. Default preflight imposed a 14 GiB backend limit. With explicit host, backend and combined budgets the generic loader requested 34,525,932,960 host bytes and 77,683,349,160 backend bytes. The resolved unified limit was 104,891,170,816 bytes. These figures are reservations. Peak memory for a native Qwen4 implementation, including lazy n-gram reads, remains unmeasured.
+
+### Glowworm llama.cpp modality checks
+
+Three greedy trials per input used the custom Q4_0 decoder and the verified BF16 projector for visual inputs. The table reports whole-process wall time, including loading and generated reasoning. Text used llama-completion with the Qwen chat format. Image and video used llama-mtmd-cli with its Jinja chat template. Video requested 4 fps in both conditions. [Individual timings and output hashes](gb10-q4-modalities.csv)
+
+| Input | Correct final answers | Median wall time |
+|---|---:|---:|
+| Text, capital of France | 3/3 | 10.669 s |
+| Invoice image, read 12345 | 3/3 | 11.207 s |
+| Four-second video, forward / reverse, source 1 fps | 0/3 each | 17.199 / 18.584 s |
+| Same video, forward / reverse, source 4 fps | 3/3 each | 11.450 / 12.997 s |
+
+The 1 fps clips yielded “Red, Red, Green, Green” and “Blue, Blue, Yellow, Yellow.” Repeating each decoded frame four times at 4 fps preserved the four-second duration. Per-frame hashes confirmed identical pixels for every repeat. The answers then matched the forward red-yellow-green-blue sequence and its reverse. Include both encodings when qualifying native video.
