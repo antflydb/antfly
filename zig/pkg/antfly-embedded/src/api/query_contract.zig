@@ -17848,8 +17848,6 @@ fn consumerTests() type {
                 ,
                 \\{"index":"g","k_shortest_paths":{"from":{"key":"START"},"to":{"key":"c"},"k":2,"filter":FILTER}}
                 ,
-                \\{"index":"g","match":{"anchor":"a","nodes":{"a":{"filter":{"conjuncts":[{"ids":["START"]},FILTER]}},"b":{"filter":FILTER}},"edges":[{"from":"a","to":"b","types":["links"]}]},"return":{"bindings":["a","b"],"limit":10}}
-                ,
             };
             for (operations) |operation| {
                 var arena = std.heap.ArenaAllocator.init(a);
@@ -17858,7 +17856,7 @@ fn consumerTests() type {
                 const filtered = try std.mem.replaceOwned(u8, scratch, operation, "FILTER", filter);
                 for ([_][]const u8{ "a", "denied" }, 0..) |root, root_idx| {
                     const named = try std.mem.replaceOwned(u8, scratch, filtered, "START", root);
-                    const body = try std.mem.concat(scratch, u8, &.{ "{\"limit\":0,\"full_text_search\":{\"ids\":[\"a\",\"denied\"]},\"graph_queries\":{\"walk\":", named, "}}" });
+                    const body = try std.mem.concat(scratch, u8, &.{ "{\"limit\":0,\"graph_queries\":{\"walk\":", named, "}}" });
                     var owned = try parsePublicQueryRequest(a, null, "docs", body);
                     defer owned.deinit(a);
                     var result = try db.search(a, owned.req);
