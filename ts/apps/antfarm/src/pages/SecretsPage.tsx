@@ -41,8 +41,8 @@ import {
 import { AlertTriangle, Eye, EyeOff, KeyRound, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { NoSecretsState } from "@/components/branded-empty-state";
-import { useAuth } from "../hooks/use-auth";
 import { useApiConfig } from "../hooks/use-api-config";
+import { useAuth } from "../hooks/use-auth";
 
 interface SecretEntry {
   key: string;
