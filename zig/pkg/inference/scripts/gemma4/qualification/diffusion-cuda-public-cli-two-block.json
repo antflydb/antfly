@@ -1,0 +1,23 @@
+{
+  "executable": "antfly inference generate",
+  "executable_sha256": "fbab287831a8b8381fecb1d09c9d26ab4b00a36d17eb813a19cb67d220d51ad1",
+  "backend": "cuda",
+  "host": "glowworm",
+  "checkpoint": "text-bf16.gguf",
+  "prompt": "Write a detailed 500-word explanation of how a log-structured merge tree handles writes, flushes, compaction, reads and tombstones. Use complete sentences.",
+  "prompt_tokens": 45,
+  "prompt_sha256_le_u32": "15132a898f72091a99c9fe852617e17319f510376c58154c1fb50f475ea09bdf",
+  "output_tokens": 512,
+  "output_sha256_le_u32": "0ba9663728db0420c2849b0dea32bad1b947bfcac5d278b1667e00d0085a3d58",
+  "block_sha256_le_u32": [
+    "05033495fbf6b20e9592caf592d69c6c7e75f31bfaee8cb4621e567f76fce86f",
+    "9f0044d53ff2cf6d06f7df17ee057ee699726c905397245d3cf57bc6e6886d03"
+  ],
+  "finish_reason": "length",
+  "passes": 36,
+  "blocks": 2,
+  "first_commit_ns": 306359912091,
+  "total_ns": 521984937875,
+  "wall_seconds": 522.94,
+  "peak_process_rss_kib": 45847584
+}
