@@ -1,0 +1,10 @@
+candidate,kernel,launches,gpu_ms
+0,antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1,375,19.114112
+0,antfly_gqa_attention_decode_turboquant_score_prework_hd512_f32_v1,75,21.130464
+0,antfly_gqa_attention_decode_turboquant_score_prework_serial_hd256_f32_v1,375,52.018272
+0,antfly_gqa_attention_decode_turboquant_score_prework_serial_hd512_f32_v1,75,60.834688
+0,termite_gqa_attention_decode_turboquant_f32,120,1991.810336
+1,antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1,375,19.002272
+1,antfly_gqa_attention_decode_turboquant_score_prework_hd512_f32_v1,75,21.186176
+1,chunk_consume,450,116.78144
+1,indexed_prefill,120,2133.539808
