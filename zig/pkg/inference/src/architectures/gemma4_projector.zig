@@ -8650,6 +8650,22 @@ fn loadProjectorLinearWeight(
         if (!((try backend.tensorShapeMatches(resident, &expected)) orelse false)) return error.InvalidTensorShape;
         return resident;
     }
+    if (comptime @import("build_options").enable_metal) {
+        const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+        if (Metal.acceptsEmbeddingStage(cb) and (std.mem.startsWith(u8, name, "v.") or std.mem.eql(u8, name, "mm.input_projection.weight"))) {
+            if (source.gguf) |gguf| {
+                const tensors = gguf.tensorStore();
+                var ref = try tensors.describeTensor(allocator, name);
+                defer ref.deinit(allocator);
+                if (tensors.mappedGgufDense(&ref)) |mapped| {
+                    // GGUF lists the input dimension first. Transposed weights
+                    // continue through the shape-normalizing loader below.
+                    if (mapped.dtype == .bf16 and std.mem.eql(u64, mapped.dimensions, &.{ in_dim, out_dim }))
+                        return Metal.copyBf16Matrix(cb, mapped.payload, out_dim, in_dim);
+                }
+            }
+        }
+    }
     if (comptime @import("build_options").enable_cuda) {
         if (cb.kind() == .cuda) {
             const gguf = source.gguf orelse return error.InvalidTensorShape;

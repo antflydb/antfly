@@ -6695,6 +6695,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
     }
 
+    pub fn copyBf16Matrix(cb: *const ops.ComputeBackend, payload: []const u8, rows: usize, cols: usize) !CT {
+        if (!acceptsEmbeddingStage(cb)) return error.UnsupportedBackend;
+        const elements = try std.math.mul(usize, rows, cols);
+        if (payload.len != try tensor_mod.DType.bf16.byteCount(elements)) return error.InvalidTensorShape;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const shape = try self.allocator.dupe(i64, &.{ @intCast(rows), @intCast(cols) });
+        errdefer self.allocator.free(shape);
+        const bytes = try self.allocator.dupe(u8, payload);
+        errdefer self.allocator.free(bytes);
+        const handle = try self.makeWeightBuf(empty_f32[0..], false, shape, null, null, null);
+        const buf = toBuf(handle);
+        buf.native_dense_bytes = bytes;
+        buf.native_dense_dtype = .bf16;
+        buf.native_dense_bytes_owned = true;
+        return handle;
+    }
+
     fn makeWeightBuf(
         self: *MetalCompute,
         data: []f32,

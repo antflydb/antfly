@@ -4571,6 +4571,52 @@ extern "C" __global__ void antfly_gqa_attention_decode_turboquant_score_prework_
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_score_prework_tiled64_hd512_f32_v1(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     antfly_gqa_score_consumer<512u, 64u, 16u, 32u, 4096u, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+template<unsigned Width>
+__device__ __forceinline__ void antfly_paged_score_f16_warp_per_key(ANTFLY_GQA_SCORE_PARAMS) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    if (batch != 1 || q_seq_len != 1 || format != 2 ||
+        query_position_offset < kv_position_offset || !kv_seq_len) return;
+
+    const unsigned tiles_per_head = (score_capacity + 7) / 8;
+    const unsigned head = blockIdx.x / tiles_per_head;
+    const unsigned offset = (blockIdx.x % tiles_per_head) * 8 + threadIdx.x / 32;
+    unsigned begin = 0, end = 0;
+    ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+        kv_position_offset, sliding_window, begin, end)
+    if (offset >= end - begin || end - begin > score_capacity) return;
+    const unsigned row = termite_tq_physical_token(begin + offset, block_table,
+        block_count, page_size_tokens, physical_token_capacity);
+    if (row == 0xffffffffu) return;
+
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const half* key = (const half*)(k + (size_t)row * key_row_bytes) + kv_head * Width;
+    float partial = 0;
+    // Match the original block-wide two-stage sum with one warp per key.
+    #pragma unroll
+    for (unsigned group = 0; group < Width / 32; ++group) {
+        const unsigned i = group * 32 + lane;
+        const float product = __fmul_rn(q[head * Width + i], __half2float(key[i]));
+        const float sum = __shfl_sync(0xffffffffu, termite_warp_reduce_sum_f32(product), 0);
+        if (lane == group) partial = sum;
+    }
+    const float dot = termite_warp_reduce_sum_f32(partial);
+    // The baseline uses a device reciprocal square root of the runtime dimension.
+    float scale;
+    asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"((float)head_dim));
+    if (lane == 0) scores[(size_t)head * score_capacity + offset] = dot * scale;
+}
+
+extern "C" __global__ void antfly_paged_score_f16_hd256_warp_per_key(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_paged_score_f16_warp_per_key<256>(ANTFLY_GQA_SCORE_ARGS);
+}
+extern "C" __global__ void antfly_paged_score_f16_hd512_warp_per_key(ANTFLY_GQA_SCORE_PARAMS) {
+    antfly_paged_score_f16_warp_per_key<512>(ANTFLY_GQA_SCORE_ARGS);
+}
+#endif
 // The long-prefix SM121 schedule shares the paged score and serial value
 // programs above. Keep shorter contexts on their original shared-memory size.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200

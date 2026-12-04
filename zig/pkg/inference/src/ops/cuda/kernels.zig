@@ -2707,6 +2707,8 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_consume_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
+    paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
+    paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
     paged_value_serial_hd512_cap5120: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_hd512_f32: driver_mod.CUfunction = null,
@@ -3011,6 +3013,7 @@ pub const KernelModule = struct {
     rms_channel_source_finish_bf16_values_f32: driver_mod.CUfunction = null,
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
         if (std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return "antfly_gemma4_vision_attention_registers";
@@ -10645,7 +10648,19 @@ pub const KernelModule = struct {
             },
             else => unreachable,
         };
-        const score = score_function orelse {
+        // Eligibility above fixes the head geometry, row layout and score capacity.
+        // Keep explicit and runtime-compiled schedules on their selected producers.
+        const warp_score = if (cuda_artifact.is_fatbin and self.runtime_jit_module_count == 0 and
+            self.gqa_score_prework_mode == .automatic and r.num_heads == 16 and
+            ctx.info.compute_major == 12 and ctx.info.compute_minor == 1)
+            switch (selection.route) {
+                .gemma4_f16_local => self.paged_score_f16_hd256_warp_per_key,
+                .gemma4_f16_global, .paged_f16_hd512_cap5120 => self.paged_score_f16_hd512_warp_per_key,
+                else => null,
+            }
+        else
+            null;
+        const score = warp_score orelse score_function orelse {
             if (selection.tiled64_required) {
                 noteGeneratedGqaScorePreworkConsumerEvent(
                     .rejected_required,
@@ -10735,7 +10750,9 @@ pub const KernelModule = struct {
         if (plan.launch.grid != .batch_query_heads_by_splits or consume_launch.grid != expected_consume_grid) {
             return error.InvalidCudaState;
         }
-        const score_grid_x = try toU32(try checkedTensorElements(r.num_heads, plan.lowering.kv_splits));
+        const score_tiles: usize = if (warp_score != null) (selection.score_capacity + 7) / 8 else plan.lowering.kv_splits;
+        const score_grid_x = try toU32(try checkedTensorElements(r.num_heads, score_tiles));
+        const score_threads: u32 = if (warp_score != null) 256 else plan.launch.threads_per_block;
         const consume_grid_x = try toU32(r.num_heads);
         const consume_grid_y: u32 = switch (consumer) {
             .serial => 1,
@@ -10771,7 +10788,7 @@ pub const KernelModule = struct {
                 workspace_bytes,
                 chunk_count_u32,
                 score_grid_x,
-                plan.launch.threads_per_block,
+                score_threads,
                 consume_grid_x,
                 consume_grid_y,
                 consume_launch.threads_per_block,
@@ -10784,7 +10801,7 @@ pub const KernelModule = struct {
             score_grid_x,
             1,
             1,
-            plan.launch.threads_per_block,
+            score_threads,
             1,
             1,
             plan.launch.dynamic_shared_memory_bytes,
