@@ -45,13 +45,11 @@ def build():
         src.symlink_to(ROOT / "zig/pkg/inference/src", target_is_directory=True)
         # The parser includes model metadata helpers outside src/gguf.
         (stage / "gguf.zig").write_text(
+            'pub const graph = @import("inference-src/architectures/qwen4_graph.zig");\n'
             'pub const cuda_programs = @import("inference-src/tile/cuda_standalone.zig");\n'
             'pub const cubin = @embedFile("primitives.cubin");\n'
             'pub const stream_ptx = @embedFile("inference-src/ops/cuda/" ++ cuda_programs.stream_gates.file);\n'
             'pub const attention_ptx = @embedFile("inference-src/ops/cuda/" ++ cuda_programs.paged_causal_prefill.file);\n'
-            'pub const format = @import("inference-src/gguf/format.zig");\n'
-            'pub const metadata = @import("inference-src/gguf/metadata.zig");\n'
-            'pub const tensor_types = @import("inference-src/gguf/tensor_types.zig");\n'
         )
         cuda = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
         subprocess.run(
@@ -61,7 +59,7 @@ def build():
                 "--cubin",
                 "-arch=sm_121a",
                 "-std=c++17",
-                SOURCE / "primitives.cu",
+                src / "ops/cuda/kernels/hybrid_decode.cu",
                 "-o",
                 stage / "primitives.cubin",
             ],

@@ -573,7 +573,7 @@ extern "C" __global__ void expand_bf16(const u8 *w, __nv_bfloat16 *y, int kind,
   }
   y[i] = __float2bfloat16(v);
 }
-#include "expert-tiles.cuh"
+#include "expert_qk_tiles.cuh"
 // Affine Q4 or signed Q6, arranged as independent aligned code and scale
 // planes.
 template <bool Q6>

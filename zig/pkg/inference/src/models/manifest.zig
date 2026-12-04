@@ -902,6 +902,10 @@ pub const ModelManifest = struct {
         return std.mem.eql(u8, self.inference_bundle_family, qwen3_vl_reranker_safetensors_bundle_family);
     }
 
+    pub fn isQwen4(self: *const ModelManifest) bool {
+        return std.mem.eql(u8, self.config_model_arch, "qwen4_moe") or std.mem.eql(u8, self.config_model_arch, "qwen4exp");
+    }
+
     pub fn isInkling2(self: *const ModelManifest) bool {
         return std.mem.eql(u8, self.config_model_arch, @import("../architectures/inkling2_checkpoint.zig").architecture);
     }
@@ -2361,7 +2365,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         manifest.model_type_origin == .config;
     if (architecture_may_select_role and
         manifest.config_model_arch.len > 0 and
-        (manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
+        (manifest.isQwen4() or manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
     {
         manifest.model_type = .generator;
         manifest.model_type_origin = .config;
@@ -2659,7 +2663,7 @@ fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
     const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
-    if (std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
+    if (std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
         manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
     } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
         manifest.gguf_generator_gemma4 = true;
