@@ -31097,3 +31097,47 @@ test "time series prepared scans bound empty and rejected preparation work" {
         if (limit_work) |baseline| try std.testing.expectEqualDeep(baseline, current) else limit_work = current;
     }
 }
+
+test "algebraic index reports persisted query shape observations to storage.materialize" {
+    const Recorder = struct {
+        var calls: usize = 0;
+        var last: [policy_hooks.Materialize.T.field_count]i64 = undefined;
+        fn configured(hook: u8) callconv(.c) bool {
+            return hook == @backingInt(policy_hooks.Id.storage_materialize);
+        }
+        fn observe(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
+            if (hook != @backingInt(policy_hooks.Id.storage_materialize)) return;
+            calls += 1;
+            @memcpy(last[0..len], inputs[0..len]);
+        }
+    };
+    const table: policy_observer.Observer = .{ .configured = Recorder.configured, .observe = Recorder.observe };
+    policy_observer.set(&table);
+    defer policy_observer.set(null);
+
+    var allocator_state: @import("../../test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var backend = @import("../../mem_backend.zig").Backend.init(alloc, .{});
+    defer backend.close();
+    const runtime_store = try backend.runtimeStore(alloc, .{});
+    var store = try docstore_mod.DocStore.openRuntime(alloc, runtime_store);
+    defer store.close();
+    var idx = try Index.open(alloc, "alg_observe_policy",
+        \\{"version":1,"table":"orders","group_fields":[{"name":"customer","path":"customer","type":"string"}],"measure_fields":[{"name":"amount","path":"amount","type":"number"}],"adaptive":{"observe":true,"lazy_materialization":false,"min_observations":4},"materializations":[]}
+    );
+    defer idx.close();
+    const query = ir.Query{
+        .kind = .terms,
+        .aggregation_name = "amount_by_customer",
+        .bucket_field = "customer",
+        .metric = .{ .name = "amount", .op = .sum, .field = "amount" },
+    };
+    const M = policy_hooks.Materialize;
+    idx.recordObservedQueryShapeWithStore(&store, query, "no_materialization");
+    try std.testing.expectEqual(@as(usize, 1), Recorder.calls);
+    try std.testing.expectEqualSlices(i64, &M.T.encode(.{ .observations = 1, .progress_pct = 25, .lazy = false }), &Recorder.last);
+    idx.recordObservedQueryShapeWithStore(&store, query, "no_materialization");
+    try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
+    try std.testing.expectEqualSlices(i64, &M.T.encode(.{ .observations = 2, .progress_pct = 50, .lazy = false }), &Recorder.last);
+}

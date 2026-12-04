@@ -38790,3 +38790,62 @@ test "full effort filtered recall matches eligible cosine oracle across dimensio
         }
     }
 }
+
+test "hbc approximate searches report storage.hbc_search_width only when a policy wants them" {
+    const Recorder = struct {
+        var wanted: bool = false;
+        var calls: usize = 0;
+        var last: [policy_hooks.HbcSearchWidth.T.field_count]i64 = undefined;
+        fn configured(hook: u8) callconv(.c) bool {
+            return wanted and hook == @backingInt(policy_hooks.Id.storage_hbc_search_width);
+        }
+        fn observe(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
+            if (hook != @backingInt(policy_hooks.Id.storage_hbc_search_width)) return;
+            calls += 1;
+            @memcpy(last[0..len], inputs[0..len]);
+        }
+    };
+    const table: policy_observer.Observer = .{ .configured = Recorder.configured, .observe = Recorder.observe };
+    policy_observer.set(&table);
+    defer policy_observer.set(null);
+
+    var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
+    defer allocator_state.deinit();
+    const alloc = allocator_state.allocator();
+    var tp: TestPath = .{};
+    const path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(alloc, path, .{ .dims = 4 });
+    defer idx.close();
+    for (1..9) |i| {
+        const f: f32 = @floatFromInt(i);
+        try idx.insert(i, &.{ f, 1.0, 0.5, -f });
+    }
+    const query = [_]f32{ 1.0, 1.0, 0.5, -1.0 };
+
+    // No policy for the hook: nothing is built or reported.
+    {
+        var results = try idx.searchWithRequest(.{ .query = &query, .k = 3, .load_metadata = false });
+        defer results.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 0), Recorder.calls);
+
+    Recorder.wanted = true;
+    {
+        var results = try idx.searchWithRequest(.{ .query = &query, .k = 3, .load_metadata = false });
+        defer results.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 1), Recorder.calls);
+    const T = policy_hooks.HbcSearchWidth.T;
+    const plain = T.encode(policy_hooks.HbcSearchWidth.input(idx.config.search_width, false, 3, idx.publishedActiveCount(), false));
+    try std.testing.expectEqualSlices(i64, &plain, &Recorder.last);
+
+    // An explicit, filtered search reports both.
+    {
+        var profiled = try idx.searchProfiledRequest(.{ .query = &query, .k = 2, .search_width = 40, .exclude_ids = &.{1}, .load_metadata = false });
+        defer profiled.results.deinit();
+    }
+    try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
+    const filtered = T.encode(policy_hooks.HbcSearchWidth.input(40, true, 2, idx.publishedActiveCount(), true));
+    try std.testing.expectEqualSlices(i64, &filtered, &Recorder.last);
+}
