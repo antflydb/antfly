@@ -110,6 +110,13 @@ test "partial PDF review replaces and withdraws only the reviewed suffix" {
     try std.testing.expectEqualStrings("native\nété", unit.text);
     try std.testing.expectEqual([2]u32{ 7, 12 }, unit.text_regions[0].span);
     try std.testing.expectEqual([4]f64{ 10, 20, 60, 70 }, unit.text_regions[0].bbox);
+    const fingerprints = @import("document_unit_fingerprint.zig");
+    const digest = try fingerprints.fingerprintAlloc(a, unit);
+    defer a.free(digest);
+    try std.testing.expectEqual(.v9, fingerprints.persistedVersion(digest).?);
+    try std.testing.expect(try fingerprints.matchesPersistedFingerprint(a, unit, digest));
+    unit.page_review.?.reviewer = "somebody else";
+    try std.testing.expect(!try fingerprints.matchesPersistedFingerprint(a, unit, digest));
     r.fragments = &.{};
     try apply(arena.allocator(), r, &unit);
     try std.testing.expectEqualStrings("native", unit.text);
