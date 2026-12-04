@@ -144,3 +144,7 @@ The packed expert loader also expanded BF16 directly from its mapped slice and r
 A subsequent 30-layer CUDA trace compared every encoder and decoder boundary to a Transformers replay that reproduced the original reference logits bit for bit. Final logit relative L2 improved to 0.236635 while argmax agreement fell to 76/256. Hidden-state relative L2 first exceeded 0.03 at encoder layer 7 (0.03611) and decoder layer 3 (0.03435), reaching 0.23035 and 0.14344 at layer 29. First-pass qualification remains open.
 
 Checkpoint-backed complete-layer tests also passed on M4 Max. Starting from reference inputs, encoder / decoder relative L2 was 0.014235 / 0.018398 at layer 0 and 0.004557 / 0.020188 at layer 5.
+
+### Two committed blocks on Glowworm
+
+The native BF16 text request encoded 11 checkpoint fixture prompt IDs and emitted 512 token IDs in two 256-token callbacks. The test used seed 17, disabled EOS stopping and capped refinement at two passes per block. All four passes completed. Each of the 30 caches held 267 positions after the second block was emitted, confirming the first block was encoded before the next canvas completed. The SHA-256 digests of the committed little-endian u32 IDs were `446be6f596108ffe7d0822fcc75e9e23fea36bbcda116feb3bd0642718f1071a` and `ca9b284b6cd9ba8e0c8ca48a6291ba9f9fadfeb4c094fbac6ffeb7dc35bc7527`. The first attempt failed to acquire the CUDA context. The retry passed after the other benchmark finished. This exercises the request API. CLI text output, default refinement, whole-model parity and serving behavior remain open.
