@@ -224,7 +224,9 @@ export class InferenceClient {
           Accept: "application/json",
         },
         fetch: (request) =>
-          fetchLimitedInferenceResponse(request, this.maxBinaryResponseBytes, fetchInference),
+          fetchLimitedInferenceResponse(request, this.maxBinaryResponseBytes, (input, init) =>
+            fetchInference(input, init, this.admission.fetch)
+          ),
       }),
       (send) => (request) =>
         fetchLimitedInferenceResponse(request, this.maxBinaryResponseBytes, (input, init) =>

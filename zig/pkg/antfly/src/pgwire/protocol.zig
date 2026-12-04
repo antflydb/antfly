@@ -19,6 +19,7 @@
 const std = @import("std");
 pub const backend = @import("backend.zig");
 const values = @import("values.zig");
+const WorkContext = @import("antfly_local_sources").sql_numeric_value.Context;
 const formatting = @import("formatting.zig");
 const commands = @import("session_commands.zig");
 const replication_commands = backend.replication_commands;
@@ -2328,7 +2329,9 @@ pub const Session = struct {
     fn cursorRow(self: *Session, bytes: *std.Io.Writer.Allocating, columns: []const backend.Column, formats: []const u16, spool: *Spool, row: usize) !void {
         bytes.writer.end = 0;
         try bytes.writer.writeInt(u16, @intCast(columns.len), .big);
-        for (columns, 0..) |column, i| try self.appendDataCell(bytes, self.alloc, column, formatAt(formats, i), try spool.cell(row, i), columns.len - i);
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(self.alloc);
+        for (columns, 0..) |column, i| try self.appendDataCell(bytes, &work, column, formatAt(formats, i), try spool.cell(row, i), columns.len - i);
         if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
         try self.message('D', bytes.written());
         self.trimRowBuffer(bytes);
@@ -3226,14 +3229,12 @@ pub const Session = struct {
             bytes.* = std.Io.Writer.Allocating.init(self.alloc);
         }
     }
-    fn encodeDataRow(self: *Session, bytes: *std.Io.Writer.Allocating, columns: []const backend.Column, formats: []const u16, row: []const std.json.Value, null_flags: ?[]const bool) !void {
-        const req = self.request("", &.{}, &.{});
-        var work = req.workContext(self.alloc);
+    fn encodeDataRow(self: *Session, bytes: *std.Io.Writer.Allocating, work: *WorkContext, columns: []const backend.Column, formats: []const u16, row: []const std.json.Value, null_flags: ?[]const bool) !void {
         if (row.len != columns.len) return error.InvalidResult;
         if (null_flags) |flags| if (flags.len != row.len) return error.InvalidResult;
         bytes.writer.writeInt(u16, @intCast(row.len), .big) catch return error.OutOfMemory;
         for (row, columns, 0..) |value, column, index| {
-            try req.check();
+            try work.pollCheckpoint(1);
             const payload_limit = self.limits.frame_bytes -| 4;
             const remaining_headers = (row.len - index) * 4;
             if (bytes.written().len > payload_limit or remaining_headers > payload_limit - bytes.written().len) return error.ProgramLimitExceeded;
@@ -3246,17 +3247,15 @@ pub const Session = struct {
             }
             const position = bytes.written().len;
             bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
-            values.encodeColumnWithContext(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit, &work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+            values.encodeColumnWithContext(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit, work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
             const length = bytes.written().len - position - 4;
             if (length > self.limits.frame_bytes -| 4 or length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
             std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
         }
         if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
     }
-    fn appendDataCell(self: *Session, bytes: *std.Io.Writer.Allocating, scratch: std.mem.Allocator, column: backend.Column, format: u16, value: backend.Cell, remaining_columns: usize) !void {
-        const req = self.request("", &.{}, &.{});
-        try req.check();
-        var work = req.workContext(scratch);
+    fn appendDataCell(self: *Session, bytes: *std.Io.Writer.Allocating, work: *WorkContext, column: backend.Column, format: u16, value: backend.Cell, remaining_columns: usize) !void {
+        try work.pollCheckpoint(1);
         const payload_limit = self.limits.frame_bytes -| 4;
         const remaining_headers = std.math.mul(usize, remaining_columns, 4) catch return error.ProgramLimitExceeded;
         if (bytes.written().len > payload_limit or remaining_headers > payload_limit - bytes.written().len) return error.ProgramLimitExceeded;
@@ -3268,7 +3267,7 @@ pub const Session = struct {
         }
         const position = bytes.written().len;
         bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
-        values.encodeCellWithContext(scratch, &bytes.writer, column, format, value, cell_limit, &work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+        values.encodeCellWithContext(work.alloc, &bytes.writer, column, format, value, cell_limit, work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
         const length = bytes.written().len - position - 4;
         if (length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
         std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
@@ -3312,13 +3311,15 @@ pub const Session = struct {
         defer bytes.deinit();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(scratch.allocator());
         for (0..cells.count) |row| {
             if (!scratch.reset(.{ .retain_with_limit = 64 * 1024 })) _ = scratch.reset(.free_all);
             bytes.writer.end = 0;
             bytes.writer.writeInt(u16, @intCast(result.columns.len), .big) catch return error.OutOfMemory;
             for (result.columns, 0..) |column, index| {
                 const value = try result.cell(scratch.allocator(), row, index);
-                try self.appendDataCell(&bytes, scratch.allocator(), column, formatAt(formats, index), value, result.columns.len - index);
+                try self.appendDataCell(&bytes, &work, column, formatAt(formats, index), value, result.columns.len - index);
             }
             if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
             try self.message('D', bytes.written());
@@ -3330,9 +3331,11 @@ pub const Session = struct {
         if (flags) |bits| if (bits.len != rows.len) return error.InvalidResult;
         var bytes = std.Io.Writer.Allocating.init(self.alloc);
         defer bytes.deinit();
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(self.alloc);
         for (rows, 0..) |row, index| {
             bytes.writer.end = 0;
-            try self.encodeDataRow(&bytes, columns, formats, row, if (flags) |bits| bits[index] else null);
+            try self.encodeDataRow(&bytes, &work, columns, formats, row, if (flags) |bits| bits[index] else null);
             try self.message('D', bytes.written());
             self.trimRowBuffer(&bytes);
         }

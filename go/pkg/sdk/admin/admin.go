@@ -53,16 +53,24 @@ func NewInternalClient(baseURL string, httpClient *http.Client) *InternalClient 
 // A supplied bounded client is shared when policy is nil; it is never rewrapped.
 // Caller HTTP clients retain their transport ownership and timeout policy.
 func NewInternalClientWithAdmission(baseURL string, next HTTPRequestDoer, policy *admission.Config) (*InternalClient, error) {
+	standard, isStandard := next.(*http.Client)
+	if next == nil || (isStandard && standard == nil) {
+		// Internal peer traffic historically dials the cluster directly.
+		// Preserve its pool and proxy settings even when admission is enabled.
+		transport := &http.Transport{
+			MaxIdleConns: 100, MaxIdleConnsPerHost: 10, IdleConnTimeout: time.Minute,
+		}
+		bounded, err := admission.WithOwnedTransport(transport, policy)
+		if err != nil {
+			return nil, err
+		}
+		return &InternalClient{baseURL: baseURL, httpClient: bounded, timeout: admission.DefaultOperationTimeout}, nil
+	}
 	bounded, err := admission.Optional(next, policy)
 	if err != nil {
 		return nil, err
 	}
-	client := &InternalClient{baseURL: baseURL, httpClient: bounded}
-	standard, isStandard := next.(*http.Client)
-	if next == nil || (isStandard && standard == nil) {
-		client.timeout = 90 * time.Second
-	}
-	return client, nil
+	return &InternalClient{baseURL: baseURL, httpClient: bounded}, nil
 }
 
 // Close stops new operations and wakes local waiters. Active operations retain

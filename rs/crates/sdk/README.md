@@ -102,8 +102,7 @@ caller-supplied reqwest client keeps its caller-selected transport policy.
 The queue budget is separate from reqwest's transport timeout. Wrap the entire
 SDK future in the caller's original timeout/cancellation scope when it must
 cover both. This is a request/body concurrency bound, not a complete bound on
-caller payloads, decoded result memory or post-body CPU. Native tests cover the
-owner and real HTTP body lifetime; WebAssembly is not qualified by these checks.
+caller payloads, decoded result memory or post-body CPU. Bounded admission uses the native reqwest response body. WebAssembly clients use the browser fetch transport.
 
 ## Used by
 

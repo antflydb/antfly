@@ -89,7 +89,7 @@ def test_queue_consumes_original_timeout(monkeypatch: pytest.MonkeyPatch) -> Non
     assert_drained(client)
 
 
-@pytest.mark.parametrize("stage", ["encoding", "pool_construction"])
+@pytest.mark.parametrize("stage", ["encoding", "pool_construction", "httpx_encoding"])
 def test_budget_expiring_during_preparation_never_sends(stage: str, monkeypatch: pytest.MonkeyPatch) -> None:
     import antfly._admission as admission_module
     import antfly.client as client_module
@@ -106,6 +106,16 @@ def test_budget_expiring_during_preparation_never_sends(stage: str, monkeypatch:
         return httpx.Response(200, json={})
 
     pooled = httpx.Client(base_url="http://test", transport=httpx.MockTransport(respond))
+
+    build = pooled.build_request
+
+    def build_request(*args, **kwargs):
+        result = build(*args, **kwargs)
+        if stage == "httpx_encoding":
+            now[0] = 111.0
+        return result
+
+    monkeypatch.setattr(pooled, "build_request", build_request)
 
     def construct(owner):
         if stage == "pool_construction":
@@ -370,7 +380,7 @@ def test_real_tcp_slow_body_holds_admission_and_fifo_reuses_connection(monkeypat
 )
 def test_invalid_policy_is_rejected(options) -> None:
     with pytest.raises(ValueError):
-        AntflyClient("http://test", **options)
+        AntflyClient("http://test", **({"max_concurrent_requests": 1} | options))
 
 
 def chunk_coverage() -> dict:

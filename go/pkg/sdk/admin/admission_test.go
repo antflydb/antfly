@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -548,5 +549,31 @@ func TestStandbyRouteCacheBoundsTargetsAndCopiedKeyBytes(t *testing.T) {
 	tasks.Wait()
 	if len(cache.entries) > negotiatedPathCacheEntries {
 		t.Fatal("concurrent cache exceeded target ceiling")
+	}
+}
+
+func TestOwnedInternalClientUsesDirectClusterTransport(t *testing.T) {
+	previous := http.DefaultTransport
+	proxyCalled := atomic.Bool{}
+	global := &http.Transport{Proxy: func(*http.Request) (*url.URL, error) {
+		proxyCalled.Store(true)
+		return nil, errors.New("unexpected process proxy")
+	}}
+	http.DefaultTransport = global
+	defer func() { http.DefaultTransport = previous }()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	for _, policy := range []*sdk.RequestAdmissionConfig{nil, {MaxConcurrentRequests: 1}} {
+		client, err := NewInternalClientWithAdmission(server.URL, nil, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = client.AddMetadataPeer(2, "raft://node-2")
+		_ = client.Close()
+		if err != nil || proxyCalled.Load() {
+			t.Fatalf("internal request used global transport: %v", err)
+		}
 	}
 }

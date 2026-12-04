@@ -65,8 +65,10 @@ fn ConnectionMixin(comptime Self: type) type {
     };
 }
 
-/// Pooled TCP connection.
+/// Shared physical socket capacity, including connecting sockets.
 pub const ConnectionSlots = struct {
+    io: Io,
+    generation: std.atomic.Value(u32) = .init(0),
     limit: usize,
     used: std.atomic.Value(usize) = .init(0),
     pub fn acquire(self: *ConnectionSlots) bool {
@@ -78,6 +80,11 @@ pub const ConnectionSlots = struct {
     }
     pub fn release(self: *ConnectionSlots) void {
         std.debug.assert(self.used.fetchSub(1, .acq_rel) > 0);
+        self.notifyAvailable();
+    }
+    pub fn notifyAvailable(self: *ConnectionSlots) void {
+        _ = self.generation.fetchAdd(1, .release);
+        self.io.futexWake(u32, &self.generation.raw, 1);
     }
 };
 
@@ -445,6 +452,7 @@ pub fn GenericPool(comptime Entry: type, comptime Context: type) type {
             defer self.mutex.unlock(self.io);
             const now = milliTimestamp(self.io);
             entry.release(now);
+            if (entry.slots) |slots| slots.notifyAvailable();
             self.active_count -|= 1;
             // Opportunistic cleanup on release.
             if (now - self.last_cleanup > self.config.health_check_interval_ms) {

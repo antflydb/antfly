@@ -43,13 +43,23 @@ fn main() {
         .expect("failed to generate client");
 
     let mut ast: syn::File = syn::parse2(tokens).expect("failed to parse generated tokens");
-    inject_request_admission(&mut ast);
+    let native =
+        std::env::var("CARGO_CFG_TARGET_ARCH").expect("missing target architecture") != "wasm32";
+    if native {
+        inject_request_admission(&mut ast);
+    }
     let mut code = prettyplease::unparse(&ast);
     inject_create_index_validation(&mut code);
     inject_create_table_validation(&mut code);
     inject_mutation_success_decoding(&mut code);
-    assert_eq!(code.matches(".connect_timeout(dur)").count(), 1);
-    code = code.replace(".connect_timeout(dur)", ".pool_max_idle_per_host(crate::RequestAdmissionConfig::default().max_active).redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).connect_timeout(dur)");
+    if native {
+        let constructor = "reqwest::ClientBuilder::new().connect_timeout(dur)";
+        assert_eq!(code.matches(constructor).count(), 1);
+        code = code.replace(
+            constructor,
+            "crate::owned_http_client_builder().connect_timeout(dur)",
+        );
+    }
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("client.rs");

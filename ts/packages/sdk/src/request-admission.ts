@@ -158,18 +158,25 @@ export class RequestAdmission {
     if (!this.enabled) return build(transport);
     const release = await this.acquire(signal);
     let transferred = false;
+    let response: Response | undefined;
     try {
       signal?.throwIfAborted();
       return await build(async (input, init) => {
         if (transferred) throw new Error("request already sent");
         transferred = true;
         try {
-          return this.retain(await transport(input, init), release);
+          response = this.retain(await transport(input, init), release);
+          return response;
         } catch (error) {
           release();
           throw error;
         }
       });
+    } catch (error) {
+      // Parsing or response middleware can fail after headers, leaving the
+      // caller with no response handle to retire the transport body.
+      if (response?.body && !response.body.locked) await response.body.cancel().catch(() => {});
+      throw error;
     } finally {
       if (!transferred) release();
     }
@@ -230,18 +237,19 @@ export class RequestAdmission {
     const body = new ReadableStream<Uint8Array>(
       {
         start(controller) {
-          // Fetch can abort/error an unread body after returning headers.
-          // Observe that terminal failure without requiring another pull.
-          // A successful close is not enough: explicit cancellation closes
-          // pending reads before its physical cancellation promise settles.
-          void reader.closed.catch((error: unknown) => {
-            if (canceling) return;
-            controller.error(error);
-            // An already failed body may never be pulled. Release its reader
-            // here as well as in pull's failure path.
-            reader.releaseLock();
-            release();
-          });
+          // A zero-length response can reach EOF without a pull. Cancellation
+          // also closes the reader, but its transport promise may still be pending.
+          void reader.closed.then(
+            () => {
+              if (!canceling) release();
+            },
+            (error: unknown) => {
+              if (canceling) return;
+              controller.error(error);
+              reader.releaseLock();
+              release();
+            }
+          );
         },
         async pull(controller) {
           try {

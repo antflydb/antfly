@@ -36,7 +36,7 @@ const Page = struct {
 // Identity is valid only during one append lease. Entries point to page-owned
 // copies; the fixed table bounds scratch independently of page cardinality.
 const PayloadMemo = struct {
-    const Key = struct { pointer: usize, length: usize, kind: enum { frozen, json, array, numeric, range, enumeration }, flags: u8 = 0 };
+    const Key = struct { pointer: usize, length: usize, kind: enum { frozen, json, bytea, array, numeric, range, enumeration }, flags: u8 = 0 };
     const Entry = struct { key: Key, value: backend.Cell };
     entries: [64]?Entry = @splat(null),
     fn slot(key: Key) usize {
@@ -127,7 +127,16 @@ pub const Store = struct {
         }
         const index = row - page.begin;
         return switch (page.columns[column]) {
-            .json => |data| if (data.frozen.len != 0 and data.frozen[index] != null) .{ .frozen_json = data.frozen[index], .sql_null = false } else if (data.encoded.len != 0 and data.encoded[index] != null) .{ .json_bytes = data.encoded[index], .sql_null = false } else .{ .value = data.values[index], .sql_null = data.nulls[index] },
+            .json => |data| blk: {
+                if (data.frozen.len != 0) if (data.frozen[index]) |value| break :blk .{ .frozen_json = value, .sql_null = false };
+                if (data.encoded.len != 0) if (data.encoded[index]) |bytes| {
+                    break :blk if (definitions[column].type == .bytea)
+                        .{ .bytea = bytes, .sql_null = false }
+                    else
+                        .{ .json_bytes = bytes, .sql_null = false };
+                };
+                break :blk .{ .value = data.values[index], .sql_null = data.nulls[index] };
+            },
             .array => |values| if (values[index]) |value| .{ .array = value, .sql_null = false } else .{ .sql_null = true },
             .numeric => |values| if (values[index]) |value| .{ .numeric = value, .sql_null = false } else .{ .sql_null = true },
             .range => |values| if (values[index]) |value| .{ .range = value, .sql_null = false } else .{ .sql_null = true },
@@ -164,7 +173,7 @@ pub const Store = struct {
         const sources = @import("antfly_local_sources");
         for (definitions, page.columns) |definition, *payload| {
             _ = try @import("values.zig").columnOid(definition);
-            payload.* = if (definition.type == .enumeration) .{ .enumeration = try a.alloc(?*const sources.sql_scalar.EnumValues.Value, count) } else if (sources.sql_range_value.kindFromType(definition.type) != null) .{ .range = try a.alloc(?*const sources.sql_range_value.Value, count) } else if (definition.type == .array) .{ .array = try a.alloc(?*const sources.sql_array_value.Value, count) } else if (definition.type == .number and definition.element_type == .numeric) .{ .numeric = try a.alloc(?*const sources.sql_numeric_value.Value, count) } else .{ .json = .{ .values = try a.alloc(std.json.Value, count), .nulls = try a.alloc(bool, count), .encoded = if (definition.type == .json) try a.alloc(?[]const u8, count) else &.{}, .frozen = if (definition.type == .json) try a.alloc(?sources.sql_execution_batch.FrozenJson, count) else &.{} } };
+            payload.* = if (definition.type == .enumeration) .{ .enumeration = try a.alloc(?*const sources.sql_scalar.EnumValues.Value, count) } else if (sources.sql_range_value.kindFromType(definition.type) != null) .{ .range = try a.alloc(?*const sources.sql_range_value.Value, count) } else if (definition.type == .array) .{ .array = try a.alloc(?*const sources.sql_array_value.Value, count) } else if (definition.type == .number and definition.element_type == .numeric) .{ .numeric = try a.alloc(?*const sources.sql_numeric_value.Value, count) } else .{ .json = .{ .values = try a.alloc(std.json.Value, count), .nulls = try a.alloc(bool, count), .encoded = if (definition.type == .json or definition.type == .bytea) try a.alloc(?[]const u8, count) else &.{}, .frozen = if (definition.type == .json) try a.alloc(?sources.sql_execution_batch.FrozenJson, count) else &.{} } };
         }
         var context_storage: sources.sql_numeric_value.Context = undefined;
         const work = if (request) |req| work: {
@@ -175,6 +184,7 @@ pub const Store = struct {
         for (0..count) |row| for (definitions, page.columns, 0..) |definition, *payload, column| {
             if (request) |req| try req.check();
             const value = try result.cell(a, row, column);
+            if (value.bytea != null and (definition.type != .bytea or value.sql_null or value.value != .null or value.array != null or value.numeric != null or value.range != null or value.enumeration != null or value.json_bytes != null or value.frozen_json != null)) return error.InvalidResult;
             if (value.sql_null and (value.value != .null or value.array != null or value.numeric != null or value.range != null or value.enumeration != null or value.json_bytes != null or value.frozen_json != null)) return error.InvalidResult;
             if (value.frozen_json != null and (definition.type != .json or value.value != .null or value.array != null or value.numeric != null or value.range != null or value.enumeration != null or value.json_bytes != null)) return error.InvalidResult;
             switch (payload.*) {
@@ -188,6 +198,11 @@ pub const Store = struct {
                         memo.put(key, .{ .frozen_json = owned, .sql_null = false });
                         data.frozen[row] = owned;
                         data.encoded[row] = null;
+                        data.values[row] = .null;
+                    } else if (value.bytea) |bytes| {
+                        const key: PayloadMemo.Key = .{ .pointer = @intFromPtr(bytes.ptr), .length = bytes.len, .kind = .bytea };
+                        data.encoded[row] = if (memo.get(key)) |cached| cached.bytea.? else try copyBytes(a, bytes, request);
+                        memo.put(key, .{ .bytea = data.encoded[row], .sql_null = false });
                         data.values[row] = .null;
                     } else if (value.json_bytes) |bytes| {
                         if (definition.type != .json or value.value != .null) return error.InvalidResult;
@@ -255,7 +270,7 @@ pub const Store = struct {
                     }
                     if (value.array != null or value.numeric != null or value.json_bytes != null or value.frozen_json != null) return error.InvalidResult;
                     const ranges = sources.sql_range_value;
-                    var context: ranges.Context = .{ .alloc = a };
+                    var context: ranges.Context = .{ .alloc = a, .parent = work };
                     const kind = ranges.kindFromType(definition.type) orelse return error.InvalidResult;
                     if (value.range) |range| {
                         if (value.value != .null or range.kind != kind) return error.InvalidResult;
@@ -755,4 +770,22 @@ test "pgwire cancellation during a spool page leaves the published prefix intact
     try std.testing.expectEqual(@as(usize, 1), reader.reads);
     try std.testing.expectEqual(@as(usize, 1), store.row_count);
     try std.testing.expectEqual(@as(i64, 1), (try store.cell(0, 0)).value.integer);
+}
+
+test "pgwire spool retains native bytea after its source retires" {
+    const Reader = struct {
+        bytes: [3]u8 = .{ 0, 0xff, 1 },
+        fn read(raw: *anyopaque, _: std.mem.Allocator, row: usize, _: usize) !backend.Cell {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return if (row == 0) .{ .bytea = &self.bytes, .sql_null = false } else .{ .sql_null = true };
+        }
+    };
+    var budget: Budget = .{ .child = std.testing.allocator, .limit = 128 << 10 };
+    var spool = Store.init(&budget);
+    defer spool.deinit();
+    var reader: Reader = .{};
+    try spool.append(.{ .columns = &.{.{ .name = "bytes", .type = .bytea }}, .command_tag = "SELECT", .cells = .{ .context = &reader, .count = 2, .width = 1, .read = Reader.read } }, 2);
+    @memset(&reader.bytes, 0);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0xff, 1 }, (try spool.cell(0, 0)).bytea.?);
+    try std.testing.expect((try spool.cell(1, 0)).sql_null);
 }

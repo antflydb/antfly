@@ -82,14 +82,25 @@ type Client struct {
 // 100 active requests, 100 waiters and a one-second wait ceiling. A nil next
 // creates an owned HTTP client with DefaultOperationTimeout; otherwise next is borrowed. An already bounded
 // client with a nil policy is reused, so constructors never stack local queues.
-func New(next Doer, policy *Config) (*Client, error) { return newClient(next, policy, true) }
+func New(next Doer, policy *Config) (*Client, error) {
+	return newClient(next, policy, true, http.DefaultTransport)
+}
 
 // Optional keeps the supplied transport unbounded unless its caller opts in.
 func Optional(next Doer, policy *Config) (*Client, error) {
-	return newClient(next, policy, policy != nil)
+	return newClient(next, policy, policy != nil, http.DefaultTransport)
 }
 
-func newClient(next Doer, policy *Config, bounded bool) (*Client, error) {
+// WithOwnedTransport clones the transport settings and owns the resulting
+// connection pool. A nil policy leaves local request admission unbounded.
+func WithOwnedTransport(transport *http.Transport, policy *Config) (*Client, error) {
+	if transport == nil {
+		return Optional(nil, policy)
+	}
+	return newClient(nil, policy, policy != nil, transport)
+}
+
+func newClient(next Doer, policy *Config, bounded bool, transport http.RoundTripper) (*Client, error) {
 	if existing, ok := next.(*Client); ok && existing != nil {
 		if policy != nil {
 			return nil, errors.New("HTTP client already has request admission")
@@ -106,7 +117,6 @@ func newClient(next Doer, policy *Config, bounded bool) (*Client, error) {
 	client := &Client{next: next, policy: config, bounded: bounded}
 	// A typed nil *http.Client can enter through a generated client option.
 	if httpClient, ok := next.(*http.Client); next == nil || (ok && httpClient == nil) {
-		transport := http.DefaultTransport
 		if standard, ok := transport.(*http.Transport); ok {
 			owned := standard.Clone()
 			// Retain a useful admitted burst without accumulating unbounded

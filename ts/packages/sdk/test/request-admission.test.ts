@@ -498,3 +498,38 @@ it("rejects generated requests before serializing the body and returns capacity 
   });
   expect(encode).toHaveBeenCalledOnce();
 });
+
+it("releases empty transport streams when generated clients skip body parsing", async () => {
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.close();
+          },
+        }),
+        { headers: { "Content-Length": "0" } }
+      )
+  );
+  const owner = new RequestAdmission({ maxConcurrent: 1, maxQueued: 0 });
+  const client = new AntflyClient({ baseUrl: base, requestAdmission: owner });
+  await client.api.GET("/db/v1/tables");
+  await client.api.GET("/db/v1/tables");
+  expect(owner.stats.active).toBe(0);
+});
+
+it("retires an unread response after response middleware throws", async () => {
+  const canceled = vi.fn();
+  vi.stubGlobal("fetch", async () => heldResponse(canceled));
+  const owner = new RequestAdmission({ maxConcurrent: 1, maxQueued: 0 });
+  const client = new AntflyClient({ baseUrl: base, requestAdmission: owner });
+  client.api.use({
+    onResponse() {
+      throw new Error("bad response");
+    },
+  });
+  await expect(client.api.GET("/db/v1/tables")).rejects.toThrow("bad response");
+  expect(canceled).toHaveBeenCalledOnce();
+  expect(owner.stats.active).toBe(0);
+});

@@ -59,7 +59,7 @@ class Admission:
                         if self._waiters[0] is waiter and self._active < self._capacity:
                             self._active += 1
                             break
-                        self._condition.wait(remaining)
+                        self._condition.wait(min(remaining, threading.TIMEOUT_MAX))
                 finally:
                     # Cancellation/interrupt, expiry and close retire their own
                     # entry. Waking everyone also lets a newly eligible head run.

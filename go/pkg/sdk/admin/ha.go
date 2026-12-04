@@ -3167,12 +3167,17 @@ func NewStandbyClientWithAdmission(baseURL string, doer HTTPRequestDoer, policy 
 	if err != nil {
 		return nil, err
 	}
+	standard, isStandard := doer.(*http.Client)
+	owned := doer == nil || (isStandard && standard == nil)
+	if owned && policy == nil {
+		// Keep the legacy process client and its timeout for long-running HA
+		// calls. The negotiating doer still suppresses redirects on its copy.
+		doer = http.DefaultClient
+	}
 	bounded, err := admission.Optional(doer, policy)
 	if err != nil {
 		return nil, err
 	}
-	standard, isStandard := doer.(*http.Client)
-	owned := doer == nil || (isStandard && standard == nil)
 	negotiating := &pathNegotiatingDoer{admission: bounded, owned: owned}
 	client, err := oapi.NewClientWithResponses(normalizedBaseURL, oapi.WithHTTPClient(negotiating))
 	if err != nil {

@@ -87,10 +87,10 @@ from antfly.client_generated.types import UNSET, Unset
 from ._admission import Admission
 from .exceptions import (
     AntflyException,
-    ClientCapacityError,
     AntflyHTTPError,
     AntflyNotFoundError,
     AntflyResponseError,
+    ClientCapacityError,
     IndexMutationTemporarilyUnavailableError,
     InferenceAPIError,
     InferenceCapacityError,
@@ -924,7 +924,12 @@ class AntflyClient:
         """
         if max_json_response_bytes <= 0 or max_error_response_bytes <= 0:
             raise ValueError("response byte limits must be positive")
-        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+        if max_concurrent_requests is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
             raise ValueError("timeout must be finite and positive")
         self._admission = Admission(max_concurrent_requests, max_queued_requests, max_queue_wait)
         self._bounded = max_concurrent_requests is not None
@@ -1016,19 +1021,26 @@ class AntflyClient:
                 kwargs["content"] = encode_content()
             with self._transport_lock:
                 transport = self._client.get_httpx_client()
+            # HTTPX encodes normal json= bodies inside build_request. Sample the
+            # remaining budget after that work, immediately before transmission.
+            send_options = {key: kwargs.pop(key) for key in ("auth", "follow_redirects") if key in kwargs}
+            request = transport.build_request(method, path, **kwargs)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ClientCapacityError("deadline_exceeded")
             # Admission never restarts the request's budget. HTTPX applies
             # these remaining limits to its individual I/O phases.
-            kwargs["timeout"] = Timeout(
+            request.extensions["timeout"] = Timeout(
                 connect=min(limits.connect, remaining) if limits.connect is not None else remaining,
                 read=min(limits.read, remaining) if limits.read is not None else remaining,
                 write=min(limits.write, remaining) if limits.write is not None else remaining,
                 pool=min(limits.pool, remaining) if limits.pool is not None else remaining,
-            )
-            with transport.stream(method, path, **kwargs) as response:
+            ).as_dict()
+            response = transport.send(request, stream=True, **send_options)
+            try:
                 yield response
+            finally:
+                response.close()
 
     def _request(
         self,

@@ -68,6 +68,7 @@ pub const H2Connection = struct {
 
     /// Signaled when send window increases (WINDOW_UPDATE received), allowing
     /// writeDataBlocking to wake up and send more data.
+    transport_closed: bool = false, // Protected by write_mutex.
     send_window_generation: std.atomic.Value(u32) = .init(0),
 
     /// Maximum bytes of DATA payload allowed per stream. 0 = unlimited.
@@ -308,6 +309,11 @@ pub const H2Connection = struct {
         const hdr_bytes = hdr.serialize();
         try writer.writeAll(&hdr_bytes);
         if (payload.len > 0) try writer.writeAll(payload);
+        // A buffered TLS transport must publish the whole frame before the
+        // owner waits for a reply or flow-control credit.
+        const W = @TypeOf(writer);
+        const T = if (@typeInfo(W) == .pointer) std.meta.Child(W) else W;
+        if (@hasDecl(T, "flushFrame")) try writer.flushFrame();
     }
 
     /// Sends HEADERS (+ CONTINUATION if needed), splitting at MAX_FRAME_SIZE.
@@ -380,8 +386,6 @@ pub const H2Connection = struct {
     }
 
     pub fn writeDataBlocking(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool) !void {
-        const max_size = self.peer_settings.max_frame_size;
-
         var offset: usize = 0;
         var stall_deadline: ?Io.Timeout = null;
         while (offset < data.len) {
@@ -394,7 +398,7 @@ pub const H2Connection = struct {
             const sw: usize = if (stream.send_window > 0) @intCast(stream.send_window) else 0;
             const cw: usize = if (self.stream_manager.connection_send_window > 0) @intCast(self.stream_manager.connection_send_window) else 0;
             const window = @min(sw, cw);
-            const chunk_size = @min(remaining, @min(window, max_size));
+            const chunk_size = @min(remaining, @min(window, self.peer_settings.max_frame_size));
 
             if (chunk_size == 0) {
                 if (stall_deadline == null) stall_deadline = self.send_window_timeout.toDeadline(self.io);
@@ -1234,6 +1238,7 @@ pub const H2Connection = struct {
         self.write_mutex.lockUncancelable(self.io);
         defer self.write_mutex.unlock(self.io);
         defer self.notifySendCredit(self.io);
+        self.transport_closed = true;
         var it = self.stream_manager.streams.iterator();
         while (it.next()) |entry| {
             const s = entry.value_ptr.*;
@@ -1274,11 +1279,16 @@ pub const H2Connection = struct {
         } else if (@hasDecl(Child, "recv")) {
             return reader.recv(buf);
         } else if (Reader == *std.Io.Reader) {
-            var iov = [_][]u8{buf};
-            return reader.readVec(&iov) catch |err| switch (err) {
-                error.EndOfStream => @as(usize, 0),
-                else => err,
+            // Io.Reader can return zero after buffering input. Only an explicit
+            // EndOfStream is EOF; preserve the progress already in its buffer.
+            const bytes = reader.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => return 0,
+                else => return err,
             };
+            const n = @min(buf.len, bytes.len);
+            @memcpy(buf[0..n], bytes[0..n]);
+            reader.toss(n);
+            return n;
         } else {
             @compileError("readSome: reader must have .read() or .recv() method, got " ++ @typeName(Reader));
         }
