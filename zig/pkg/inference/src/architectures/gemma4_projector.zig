@@ -7937,7 +7937,8 @@ fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.me
         return publishSourceStoredTensor(cb, storage, try cb.add(input, offsets));
     }
     if ((cb.kind() == .cuda or cb.kind() == .metal or cb.kind() == .graph) and cb.vtable.takeRows != null and cb.vtable.reshapeOp != null and cb.vtable.transposeOp != null) {
-        if (cb.kind() == .metal) if (store.gguf) |gguf| {
+        const request_cuda_table = cb.kind() == .cuda and store.owner != null and store.owner.?.owns_gguf and !store.require_resident_weights;
+        if (cb.kind() == .metal or request_cuda_table) if (store.gguf) |gguf| {
             const name = "v.position_embd.weight";
             const catalog = @import("../gguf/tensor_catalog.zig").Catalog.init(&gguf.parsed);
             if (catalog.find(name)) |entry| {
