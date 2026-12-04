@@ -79,6 +79,7 @@ pub const text_structure = @import("pdf_text_structure");
 pub const reader = struct {
     pub const TextExtractionPolicy = pdf_values.reader.TextExtractionPolicy;
     pub const SemanticTextSpan = pdf_values.reader.SemanticTextSpan;
+    pub const GlyphMappings = pdf_values.reader.GlyphMappings;
     pub const NativeTextDiagnostics = pdf_values.reader.NativeTextDiagnostics;
     pub const PageRenderRuns = pdf_values.reader.PageRenderRuns;
     pub const ShapeRun = pdf_values.reader.ShapeRun;

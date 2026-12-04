@@ -195,7 +195,8 @@ counts single-byte characters decoded through an alternate encoding or glyph
 name. `unresolved` counts missing or unusable mappings. Trusted `/ActualText`
 owns the covered glyphs, including intentionally empty replacements, so those
 glyphs are excluded. A null value means this observation is unavailable,
-including for older units and incomplete extraction. These counts help explain
+including for older units, incomplete extraction, and text whose font or
+character code boundaries cannot be identified. These counts help explain
 loss of searchable text. The OCR routing policy continues to use its existing
 quality checks.
 

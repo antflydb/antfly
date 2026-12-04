@@ -146,6 +146,34 @@ pub const NativeTextDiagnosticsProvenance = struct {
     outline_fallback: bool,
     has_nontext_visual: bool,
     has_unrendered_annotations: bool,
+
+    pub fn from(source: anytype) ?@This() {
+        const diagnostics = source orelse return null;
+        return .{
+            .policy = @tagName(diagnostics.policy),
+            .extraction_complete = diagnostics.extraction_complete,
+            .semantic_coverage = @tagName(diagnostics.semantic_coverage),
+            .glyph_mappings = if (diagnostics.glyph_mappings) |counts| .{
+                .direct = counts.direct,
+                .fallback = counts.fallback,
+                .unresolved = counts.unresolved,
+            } else null,
+            .actual_text_replacements = diagnostics.actual_text_replacements,
+            .outside_page_runs = diagnostics.outside_page_runs,
+            .invisible_runs = diagnostics.invisible_runs,
+            .unaligned_runs = diagnostics.unaligned_runs,
+            .unsupported_ordering_runs = diagnostics.unsupported_ordering_runs,
+            .source_run_count = diagnostics.source_run_count,
+            .emitted_run_count = diagnostics.emitted_run_count,
+            .outside_page_spans = diagnostics.outside_page_spans,
+            .invisible_spans = diagnostics.invisible_spans,
+            .unpositioned_spans = diagnostics.unpositioned_spans,
+            .actual_text_incomplete = diagnostics.actual_text_incomplete,
+            .outline_fallback = diagnostics.outline_fallback,
+            .has_nontext_visual = diagnostics.has_nontext_visual,
+            .has_unrendered_annotations = diagnostics.has_unrendered_annotations,
+        };
+    }
 };
 
 pub const RenderPolicyProvenance = struct {
@@ -688,6 +716,7 @@ fn exerciseNativeTextProvenanceOwnership(alloc: Allocator) !void {
     });
     try putStructJsonValue(alloc, &object, "native_text_diagnostics", NativeTextDiagnosticsProvenance{
         .policy = "visible",
+        .glyph_mappings = .{ .direct = 1, .fallback = 2, .unresolved = 3 },
         .extraction_complete = true,
         .semantic_coverage = "text_only",
         .actual_text_replacements = 2,

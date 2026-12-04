@@ -518,6 +518,7 @@ const CodeSpaceRange = struct {
 const FontDecoder = struct {
     code_bytes: usize = 1,
     simple_font: bool = false,
+    composite_font: bool = false,
     base_encoding: text_encoding.NamedEncoding = .pdf_doc,
     differences: [256]?[]u8 = @as([256]?[]u8, @splat(null)),
     difference_codepoints: [256]?u21 = @as([256]?u21, @splat(null)),
@@ -562,7 +563,11 @@ const FontDecoder = struct {
                 if (self.lookupToUnicode(parseRawCode(code), @intCast(width))) |decoded| {
                     try out.appendSlice(alloc, decoded);
                     if (counts) |c| {
-                        if (glyph.truncated) c.unresolved +|= 1 else c.direct +|= 1;
+                        if (glyph.truncated or decoded.len == 0 or
+                            std.mem.indexOf(u8, decoded, "�") != null or !std.unicode.utf8ValidateSlice(decoded))
+                            c.unresolved +|= 1
+                        else
+                            c.direct +|= 1;
                     }
                     continue;
                 }
@@ -572,7 +577,7 @@ const FontDecoder = struct {
                 for (code) |byte| try self.appendSingleByteFallback(alloc, &out, byte);
             if (counts) |c| {
                 const result = out.items[start..];
-                if (glyph.truncated or width != 1 or result.len == 0 or std.mem.eql(u8, result, "�")) {
+                if (self.composite_font or glyph.truncated or width != 1 or result.len == 0 or std.mem.eql(u8, result, "�")) {
                     c.unresolved +|= 1;
                 } else c.fallback +|= 1;
             }
@@ -670,6 +675,7 @@ const PageFont = struct {
     bold: ?bool = null,
     italic: ?bool = null,
     borrowed: bool = false,
+    unpainted_cid_encoding: ?CidEncoding = null,
 
     pub fn deinit(self: *PageFont, alloc: Allocator) void {
         alloc.free(self.name);
@@ -678,6 +684,7 @@ const PageFont = struct {
             return;
         }
         self.decoder.deinit(alloc);
+        if (self.unpainted_cid_encoding) |*encoding| encoding.deinit(alloc);
         if (self.type3) |*type3| type3.deinit(alloc);
         if (self.type1) |*type1| type1.deinit(alloc);
         if (self.truetype) |*truetype| truetype.deinit(alloc);
@@ -690,6 +697,7 @@ const PageFont = struct {
         return .{
             .name = try alloc.dupe(u8, name),
             .decoder = self.decoder,
+            .unpainted_cid_encoding = self.unpainted_cid_encoding,
             .type3 = self.type3,
             .type1 = self.type1,
             .truetype = self.truetype,
@@ -700,6 +708,33 @@ const PageFont = struct {
             .italic = self.italic,
             .borrowed = true,
         };
+    }
+
+    fn cidEncoding(self: *const PageFont) ?CidEncoding {
+        if (self.truetype) |font| if (font.cid_encoding) |encoding| return encoding;
+        if (self.cff_otf) |font| if (font.cid_encoding) |encoding| return encoding;
+        if (self.cff) |font| if (font.cid_encoding) |encoding| return encoding;
+        return self.unpainted_cid_encoding;
+    }
+
+    fn decodeTextAlloc(self: *const PageFont, alloc: Allocator, raw: []const u8, observation: ?*?GlyphMappings) ![]u8 {
+        if (observation) |observed| if (observed.*) |*counts| {
+            if (!self.decoder.composite_font or self.decoder.to_unicode.len > 0)
+                return self.decoder.decodeObservedAlloc(alloc, raw, counts);
+
+            // The legacy transcript decodes these bytes individually. Only
+            // the font's encoding CMap knows how many source codes they hold.
+            if (raw.len > 0) {
+                if (self.cidEncoding()) |encoding| {
+                    var pos: usize = 0;
+                    while (pos < raw.len) {
+                        pos += encoding.detectCodeWidth(raw[pos..]);
+                        counts.unresolved +|= 1;
+                    }
+                } else observed.* = null;
+            }
+        };
+        return self.decoder.decodeAlloc(alloc, raw);
     }
 
     fn isVertical(self: PageFont) bool {
@@ -3893,7 +3928,7 @@ const SemanticPaint = @import("pdf_values").SemanticPaint;
 pub const SemanticTextSpan = @import("pdf_values").SemanticTextSpan;
 
 const SemanticTextContext = struct {
-    glyph_mappings: ?*GlyphMappings = null,
+    glyph_mappings: ?*?GlyphMappings = null,
     structure: ?*structure_text.Lookup = null,
     structure_parent: ?i64 = null,
     structure_spans: ?*std.AutoHashMapUnmanaged(u64, usize) = null,
@@ -7858,7 +7893,7 @@ pub const Reader = struct {
         defer run_parser.deinit();
         var structure_spans: std.AutoHashMapUnmanaged(u64, usize) = .empty;
         defer structure_spans.deinit(alloc);
-        var mappings = GlyphMappings{};
+        var mappings: ?GlyphMappings = .{};
         if (positioned) run_parser.semantic.glyph_mappings = &mappings;
         run_parser.semantic.structure = structure;
         run_parser.semantic.structure_parent = structure_parent;
@@ -7894,7 +7929,7 @@ pub const Reader = struct {
             try text_parser.consume(decoded[range.start..range.end], fonts, forms, properties, 0);
         };
 
-        var diagnostics = NativeTextDiagnostics{ .glyph_mappings = if (positioned) mappings else null, .actual_text_replacements = spans.items.len, .actual_text_incomplete = structure.incomplete };
+        var diagnostics = NativeTextDiagnostics{ .glyph_mappings = if (positioned and !structure.incomplete) mappings else null, .actual_text_replacements = spans.items.len, .actual_text_incomplete = structure.incomplete };
         if (positioned or self.text_extraction_policy != .source) applyTextExtractionPolicy(runs.items, page_box, self.text_extraction_policy, &diagnostics);
         var owned_text = try text.toOwnedSlice(alloc);
         errdefer alloc.free(owned_text);
@@ -13366,6 +13401,16 @@ pub const Reader = struct {
         // builder successfully claimed the font.
         if (font.type3 != null or font.type1 != null or font.truetype != null or font.cff_otf != null or font.cff != null)
             font.outline_fallback = false;
+        if (font.decoder.composite_font and font.decoder.to_unicode.len == 0 and font.cidEncoding() == null) {
+            if (font_obj.get("Encoding")) |value| {
+                var encoding = try self.resolveValue(value);
+                defer encoding.deinit(self.alloc);
+                font.unpainted_cid_encoding = self.parseCidEncodingAlloc(&encoding) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => null,
+                };
+            }
+        }
         return font;
     }
 
@@ -13421,7 +13466,7 @@ pub const Reader = struct {
         var decoder = FontDecoder{ .simple_font = std.mem.eql(u8, subtype_name, "Type1") or
             std.mem.eql(u8, subtype_name, "MMType1") or
             std.mem.eql(u8, subtype_name, "TrueType") or
-            std.mem.eql(u8, subtype_name, "Type3") };
+            std.mem.eql(u8, subtype_name, "Type3"), .composite_font = std.mem.eql(u8, subtype_name, "Type0") };
         errdefer decoder.deinit(self.alloc);
 
         if (font_obj.get("Encoding") == null and std.mem.eql(u8, subtype_name, "Type1"))
@@ -14626,42 +14671,50 @@ fn parseXrefTable(
     defer index.by_id.deinit(alloc);
     var visited: std.AutoHashMapUnmanaged(usize, void) = .empty;
     defer visited.deinit(alloc);
+    // Incremental writers can copy /XRefStm forward with the rest of a
+    // trailer. Apply each stream at the oldest revision that references it.
+    var supplements: std.AutoHashMapUnmanaged(usize, u16) = .empty;
+    defer supplements.deinit(alloc);
     var next: ?usize = offset;
     while (next) |start| {
         try cancellation.check();
         var cursor = start;
         if (cursor >= bytes.len) return error.InvalidStartXref;
         skipPdfWs(bytes, &cursor);
-        try visitXref(alloc, &visited, cursor);
-        index.revision_start = entries.items.len;
+        if ((try visited.getOrPut(alloc, cursor)).found_existing) return error.CyclicXref;
+        if (visited.count() + supplements.count() > 4096) return error.InvalidXref;
+        index.priority = @intCast(2 * visited.count());
         next = if (std.mem.startsWith(u8, bytes[cursor..], "xref"))
-            try parseXrefRevision(alloc, bytes, cursor, &index, trailer_out, &visited, decode_limits, cancellation)
+            try parseXrefRevision(alloc, bytes, cursor, &index, trailer_out, &supplements, cancellation)
         else
             try parseXrefStream(alloc, bytes, cursor, &index, trailer_out, decode_limits, cancellation);
     }
-}
-
-fn visitXref(alloc: Allocator, visited: *std.AutoHashMapUnmanaged(usize, void), offset: usize) !void {
-    if ((try visited.getOrPut(alloc, offset)).found_existing) return error.CyclicXref;
-    if (visited.count() > 4096) return error.InvalidXref;
+    if (visited.count() + supplements.count() > 4096) return error.InvalidXref;
+    var streams = supplements.iterator();
+    while (streams.next()) |entry| {
+        const supplemental = entry.key_ptr.*;
+        if (visited.contains(supplemental)) return error.CyclicXref;
+        index.priority = entry.value_ptr.*;
+        _ = try parseXrefStream(alloc, bytes, supplemental, &index, trailer_out, decode_limits, cancellation);
+    }
 }
 
 const XrefAssembly = struct {
     entries: *std.ArrayList(XrefEntry),
-    by_id: std.AutoHashMapUnmanaged(u32, struct { index: usize, table: bool }) = .empty,
-    revision_start: usize = 0,
+    by_id: std.AutoHashMapUnmanaged(u32, struct { index: usize, priority: u16 }) = .empty,
+    // Lower priorities win. A supplement ranks just ahead of its own table.
+    priority: u16 = 0,
 
-    fn put(self: *@This(), alloc: Allocator, entry: XrefEntry, table: bool) !void {
+    fn put(self: *@This(), alloc: Allocator, entry: XrefEntry) !void {
         const slot = try self.by_id.getOrPut(alloc, entry.ptr.id);
         if (slot.found_existing) {
-            // A hybrid stream supersedes only table entries in its own revision.
-            if (!table and slot.value_ptr.table and slot.value_ptr.index >= self.revision_start) {
+            if (self.priority < slot.value_ptr.priority) {
                 self.entries.items[slot.value_ptr.index] = entry;
-                slot.value_ptr.table = false;
+                slot.value_ptr.priority = self.priority;
             }
             return;
         }
-        slot.value_ptr.* = .{ .index = self.entries.items.len, .table = table };
+        slot.value_ptr.* = .{ .index = self.entries.items.len, .priority = self.priority };
         try self.entries.append(alloc, entry);
     }
 };
@@ -14672,8 +14725,7 @@ fn parseXrefRevision(
     offset: usize,
     assembly: *XrefAssembly,
     trailer_out: *?syntax.Object,
-    visited: *std.AutoHashMapUnmanaged(usize, void),
-    decode_limits: DecodeLimits,
+    supplements: *std.AutoHashMapUnmanaged(usize, u16),
     cancellation: CancellationProbe,
 ) !?usize {
     var cursor = offset;
@@ -14696,7 +14748,7 @@ fn parseXrefRevision(
             const entry_line = try readLine(bytes, &cursor);
             const index = std.math.add(usize, start, i) catch return error.MalformedXrefTable;
             const parsed = try parseXrefEntry(index, entry_line);
-            if (parsed) |entry| try assembly.put(alloc, entry, true);
+            if (parsed) |entry| try assembly.put(alloc, entry);
         }
     }
 
@@ -14711,11 +14763,11 @@ fn parseXrefRevision(
         trailer_out.* = try trailer.clone(alloc);
     }
     if (trailer.get("XRefStm")) |value| {
+        if (value.* == .null) return previousXref(trailer);
         var supplemental = std.math.cast(usize, value.asInteger() orelse return error.MalformedXrefStream) orelse return error.InvalidStartXref;
         if (supplemental >= bytes.len) return error.InvalidStartXref;
         skipPdfWs(bytes, &supplemental);
-        try visitXref(alloc, visited, supplemental);
-        _ = try parseXrefStream(alloc, bytes, supplemental, assembly, trailer_out, decode_limits, cancellation);
+        try supplements.put(alloc, supplemental, assembly.priority - 1);
     }
     return previousXref(trailer);
 }
@@ -14751,11 +14803,7 @@ fn parseXrefStream(
         return error.UnsupportedXrefFormat;
     }
 
-    var trailer = try cloneStreamHeaderAsDict(alloc, xref_stream);
-    defer trailer.deinit(alloc);
-    if (trailer_out.* == null) {
-        trailer_out.* = try trailer.clone(alloc);
-    }
+    if (trailer_out.* == null) trailer_out.* = try cloneStreamHeaderAsDict(alloc, xref_stream);
 
     const decoded = try decodeStreamDataAlloc(alloc, bytes, xref_stream, decode_limits, cancellation);
     defer alloc.free(decoded);
@@ -14764,7 +14812,7 @@ fn parseXrefStream(
     const widths = try parseXrefWidths(xref_stream.get("W") orelse return error.MalformedXrefStream);
     try parseXrefStreamEntries(alloc, decoded, widths, xref_stream, assembly, cancellation);
 
-    return previousXref(trailer);
+    return previousXref(xref_stream.*);
 }
 
 fn skipPdfWs(bytes: []const u8, cursor: *usize) void {
@@ -15371,7 +15419,7 @@ fn parseXrefStreamEntries(
                         .in_use = entry_type == 1,
                         .compressed_obj_stream_id = null,
                         .compressed_index = null,
-                    }, false);
+                    });
                 },
                 2 => {
                     const stream_id = std.math.cast(u32, field2) orelse return error.MalformedXrefStream;
@@ -15382,9 +15430,15 @@ fn parseXrefStreamEntries(
                         .in_use = true,
                         .compressed_obj_stream_id = stream_id,
                         .compressed_index = compressed_index,
-                    }, false);
+                    });
                 },
-                else => return error.MalformedXrefStream,
+                // Unknown entry types denote a null reference, including
+                // when they supersede a live object in an older revision.
+                else => try assembly.put(alloc, .{
+                    .ptr = .{ .id = obj_id, .gen = 0 },
+                    .offset = 0,
+                    .in_use = false,
+                }),
             }
         }
     }
@@ -19412,7 +19466,7 @@ fn appendTextRunOperand(
     current_clip_points: []const [2]f64,
     current_clip_fill_rule: @FieldType(ShapeRun, "fill_rule"),
     fonts: []const PageFont,
-    mappings: ?*GlyphMappings,
+    mappings: ?*?GlyphMappings,
     paint_order: usize,
     obj: *const syntax.Object,
 ) !void {
@@ -19427,14 +19481,16 @@ fn appendTextRunDecodedString(
     current_clip_points: []const [2]f64,
     current_clip_fill_rule: @FieldType(ShapeRun, "fill_rule"),
     fonts: []const PageFont,
-    mappings: ?*GlyphMappings,
+    mappings: ?*?GlyphMappings,
     paint_order: usize,
     raw: []const u8,
 ) !void {
     const decoded = if (state.current_font_index) |font_idx|
-        try fonts[font_idx].decoder.decodeObservedAlloc(alloc, raw, mappings)
+        try fonts[font_idx].decodeTextAlloc(alloc, raw, mappings)
     else blk: {
-        if (mappings) |c| c.unresolved +|= raw.len;
+        if (raw.len != 0) {
+            if (mappings) |c| c.* = null;
+        }
         break :blk try text_encoding.decodeNamedAlloc(alloc, .pdf_doc, raw);
     };
     defer alloc.free(decoded);
@@ -25229,7 +25285,7 @@ test "reader named ActualText in forms and nested scopes replaces once" {
     }
     var parser = try PositionedTextParser.init(alloc, .{ .analysis = .{ .runs = &runs, .max_runs = 8 } }, .{}, &.{}, .nonzero);
     defer parser.deinit();
-    var counted = GlyphMappings{};
+    var counted: ?GlyphMappings = .{};
     parser.semantic.glyph_mappings = &counted;
     try parser.consume("/Fm0 Do", &.{}, &.{}, &.{form}, &page_properties);
     try parser.consume("/Span /Outer BDC /Fm0 Do EMC", &.{}, &.{}, &.{form}, &page_properties);
@@ -25244,9 +25300,12 @@ test "reader named ActualText in forms and nested scopes replaces once" {
     for (runs.items) |run| try std.testing.expect(run.raw_text != null);
     try std.testing.expectEqual(@as(usize, 2), parser.semantic.spans().items.len);
 
-    try std.testing.expectEqual(GlyphMappings{}, counted);
-    try parser.consume("/Span << /ActualText () >> BDC BT (hidden) Tj ET EMC BT (x) Tj ET", &.{}, &.{}, &.{}, &.{});
-    try std.testing.expectEqual(GlyphMappings{ .unresolved = 1 }, counted);
+    try std.testing.expectEqual(GlyphMappings{}, counted.?);
+    const fonts = [_]PageFont{.{ .name = @constCast("F1"), .decoder = .{ .simple_font = true } }};
+    try parser.consume("BT /F1 10 Tf /Span << /ActualText () >> BDC (hidden) Tj EMC (x) Tj ET", &fonts, &.{}, &.{}, &.{});
+    try std.testing.expectEqual(GlyphMappings{ .fallback = 1 }, counted.?);
+    try parser.consume("BT /Missing 10 Tf (unknown) Tj ET", &fonts, &.{}, &.{}, &.{});
+    try std.testing.expectEqual(null, counted);
 
     const canonical = try extractTextFromContentAlloc(
         alloc,
@@ -39815,14 +39874,15 @@ test "glyph diagnostics count encoded characters before Unicode loss" {
     var entries = [_]ToUnicodeEntry{
         .{ .src = 1, .src_len = 2, .dst = @constCast("many") },
         .{ .src = 2, .src_len = 2, .dst = @constCast("") },
+        .{ .src = 4, .src_len = 2, .dst = @constCast("�") },
     };
     const decoder = FontDecoder{ .code_bytes = 2, .to_unicode = &entries };
     var counts = GlyphMappings{};
-    const raw = "\x00\x01\x00\x02\x00\x03\x00";
+    const raw = "\x00\x01\x00\x02\x00\x03\x00\x04\x00";
     const result = try decoder.decodeObservedAlloc(alloc, raw, &counts);
     defer alloc.free(result);
-    try std.testing.expectEqualStrings("many", result);
-    try std.testing.expectEqual(GlyphMappings{ .direct = 2, .unresolved = 2 }, counts);
+    try std.testing.expectEqualStrings("many�", result);
+    try std.testing.expectEqual(GlyphMappings{ .direct = 1, .unresolved = 4 }, counts);
     // Width selection historically decodes an incomplete codespace tail as
     // a byte. Preserve that text while keeping the missing glyph observable.
     var ranged = decoder;
@@ -39851,4 +39911,82 @@ test "hybrid xref rejects a cyclic or invalid supplemental offset" {
     const invalid = try std.mem.replaceOwned(u8, alloc, sample, original, "/XRefStm -01");
     defer alloc.free(invalid);
     try std.testing.expectError(error.InvalidStartXref, Reader.init(alloc, invalid));
+}
+
+test "glyph diagnostics count unmapped Type0 source codes using the font encoding" {
+    const alloc = std.testing.allocator;
+    const cmap = "2 begincodespacerange <00> <7F> <8000> <FFFF> endcodespacerange";
+    const cmap_obj = try std.fmt.allocPrint(alloc, "2 0 obj\n<< /Length {d} >>\nstream\n{s}\nendstream\nendobj\n", .{ cmap.len, cmap });
+    defer alloc.free(cmap_obj);
+    const sample = try buildImageDecodeTestPdfAlloc(alloc, &.{
+        "1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+        cmap_obj,
+    });
+    defer alloc.free(sample);
+    var reader = try Reader.init(alloc, sample);
+    defer reader.deinit();
+    const raw = "A\x80\x41Z";
+    for ([_][]const u8{ "/Identity-H", "/Identity-V", "2 0 R", "/Unknown" }, [_]?usize{ 2, 2, 3, null }) |encoding, expected| {
+        const dict = try std.fmt.allocPrint(alloc, "<< /Type /Font /Subtype /Type0 /Encoding {s} >>", .{encoding});
+        defer alloc.free(dict);
+        var scanner = syntax.Scanner.init(alloc, dict);
+        defer scanner.deinit();
+        var object = try scanner.readObject();
+        defer object.deinit(alloc);
+        var owner = try reader.buildPageFont("F1", &object);
+        defer owner.deinit(alloc);
+        var font = try owner.borrowAlloc(alloc, "F2");
+        defer font.deinit(alloc);
+        var observed: ?GlyphMappings = .{};
+        const text = try font.decodeTextAlloc(alloc, raw, &observed);
+        defer alloc.free(text);
+        const legacy = try font.decoder.decodeAlloc(alloc, raw);
+        defer alloc.free(legacy);
+        try std.testing.expectEqualStrings(legacy, text);
+        if (expected) |n| {
+            try std.testing.expectEqual(GlyphMappings{ .unresolved = n }, observed.?);
+        } else try std.testing.expectEqual(null, observed);
+    }
+}
+
+test "null supplemental offset and unknown supplemental entry preserve unrelated objects" {
+    const alloc = std.testing.allocator;
+    const table = @embedFile("../testdata/xref-table.pdf");
+    const with_null = try std.mem.replaceOwned(u8, alloc, table, "trailer\n<<", "trailer\n<< /XRefStm null");
+    defer alloc.free(with_null);
+    var regular = try Reader.init(alloc, with_null);
+    defer regular.deinit();
+    try std.testing.expectEqual(@as(usize, 1), try regular.pageCount());
+
+    const hybrid = try alloc.dupe(u8, @embedFile("../testdata/xref-hybrid.pdf"));
+    defer alloc.free(hybrid);
+    // The second seven-byte record covers object 8, also live in the table.
+    const marker = "/Length 14 >>\nstream\n";
+    const start = std.mem.indexOf(u8, hybrid, marker).? + marker.len;
+    hybrid[start + 7] = 42;
+    var parsed = try Reader.init(alloc, hybrid);
+    defer parsed.deinit();
+    try std.testing.expectError(error.ObjectNotInUse, parsed.readIndirectObject(.{ .id = 8, .gen = 0 }));
+    var analysis = try parsed.extractPageTextAnalysisAlloc(1);
+    defer analysis.deinit(alloc);
+    try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, analysis.text, &std.ascii.whitespace));
+}
+
+test "copied hybrid trailer keeps its supplemental stream in its original revision" {
+    const a = std.testing.allocator;
+    const base = @embedFile("../testdata/xref-hybrid.pdf");
+    const footer = std.mem.lastIndexOf(u8, base, "startxref").?;
+    const prev = try parseStartXref(base[footer..]);
+    const key = "/XRefStm ";
+    const start = std.mem.indexOf(u8, base, key).? + key.len;
+    const end = std.mem.indexOfPos(u8, base, start, " ").?;
+    const updated = try std.fmt.allocPrint(a, "{s}xref\n8 1\n0000000000 00001 f \ntrailer\n<< /Root 1 0 R /Size 11 /XRefStm {s} /Prev {d} >>\nstartxref\n{d}\n%%EOF\n", .{ base, base[start..end], prev, base.len });
+    defer a.free(updated);
+    var parsed = try Reader.init(a, updated);
+    defer parsed.deinit();
+    try std.testing.expectError(error.ObjectNotFound, parsed.readIndirectObject(.{ .id = 8, .gen = 0 }));
+    try std.testing.expectError(error.ObjectNotInUse, parsed.readIndirectObject(.{ .id = 8, .gen = 1 }));
+    var page = try parsed.extractPageTextAnalysisAlloc(1);
+    defer page.deinit(a);
+    try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, page.text, &std.ascii.whitespace));
 }
