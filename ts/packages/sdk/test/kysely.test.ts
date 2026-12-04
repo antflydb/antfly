@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { fileURLToPath } from "node:url";
-import { DummyDriver, Kysely, PostgresDialect } from "kysely";
+import { type DatabaseConnection, DummyDriver, Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
 import ts from "typescript";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -99,6 +99,21 @@ describe("server capabilities", () => {
     ).rejects.toThrow("require a migrationLock");
     expect(pool).not.toHaveBeenCalled();
     await db.destroy();
+  });
+
+  it("finishes a capacity-rejected rollback on the same connection", async () => {
+    const driver = new AntflyPostgresDialect({ pool: vi.fn() }).createDriver();
+    const executeQuery = vi
+      .fn()
+      .mockRejectedValueOnce({ code: "53300" })
+      .mockResolvedValueOnce({ rows: [] });
+    const connection = { executeQuery } as unknown as DatabaseConnection;
+    await driver.rollbackTransaction(connection);
+    expect(executeQuery.mock.calls.map(([query]) => query.sql)).toEqual(["rollback", "rollback"]);
+    const unknown = { code: "08006" };
+    executeQuery.mockRejectedValueOnce(unknown);
+    await expect(driver.rollbackTransaction(connection)).rejects.toBe(unknown);
+    expect(executeQuery).toHaveBeenCalledTimes(3);
   });
 
   it("delegates lock acquisition/release to the configured deployment lock", async () => {

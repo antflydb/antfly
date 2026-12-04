@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  type DatabaseConnection,
   type DatabaseIntrospector,
   type Kysely,
   type MigrationLockOptions,
   PostgresAdapter,
   PostgresDialect,
   type PostgresDialectConfig,
+  PostgresDriver,
 } from "kysely";
 
 /** Must exclude every migration runner for the same database, including other processes. */
@@ -47,6 +49,33 @@ class AntflyPostgresAdapter extends PostgresAdapter {
   }
 }
 
+class AntflyPostgresDriver extends PostgresDriver {
+  override async rollbackTransaction(connection: DatabaseConnection): Promise<void> {
+    const deadline = performance.now() + 5_000;
+    for (;;) {
+      try {
+        await super.rollbackTransaction(connection);
+        return;
+      } catch (error) {
+        // Antfly can reject cleanup before admission. The same connection
+        // still owns the failed transaction until ROLLBACK completes.
+        if (
+          !(
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "53300"
+          )
+        )
+          throw error;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw error;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(50, remaining)));
+      }
+    }
+  }
+}
+
 /**
  * Reuses Kysely's pg driver/compiler, adapting DDL and migration capabilities.
  * Supply an Antfly introspector for schema tooling. Pool ownership follows
@@ -55,6 +84,10 @@ class AntflyPostgresAdapter extends PostgresAdapter {
 export class AntflyPostgresDialect extends PostgresDialect {
   constructor(private readonly antflyConfig: AntflyPostgresDialectConfig) {
     super(antflyConfig);
+  }
+
+  override createDriver(): PostgresDriver {
+    return new AntflyPostgresDriver(this.antflyConfig);
   }
 
   override createAdapter(): PostgresAdapter {
