@@ -818,6 +818,7 @@ const LocalStandaloneMetadata = struct {
 
     system_catalog_state: ?system_catalog.MutableState = null,
     routing_generation: ?*antfly.public_api.table_catalog.RoutingGeneration = null,
+    routing_build: std.atomic.Mutex = .unlocked,
     // Replicated catalog replacement can reuse a locally initialized revision.
     // Fence out-of-lock cache builders independently of that durable revision.
     projection_incarnation: u64 = 0,
@@ -2190,25 +2191,35 @@ const LocalStandaloneMetadata = struct {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var budget: antfly.public_api.table_catalog.RoutingBudget = .{ .cancellation = input_budget.cancellation };
         budget.deadline_ns = budget.deadlineFrom(input_budget);
-        try lockRoutingBudget(&self.mutex, budget);
-        if (self.catalog_durability_failed) {
-            self.mutex.unlock();
-            return error.MetadataMutationOutcomeUnknown;
-        }
-        // Lifecycle writers can commit outside this facade. Confirm the
-        // persisted head before handing out an authoritative cached cut.
-        if (authoritative or self.durable_revision == 0) self.refreshLifecycleProjectionLocked() catch |err| {
-            self.mutex.unlock();
-            return err;
-        };
-        // The metadata mutex is the standalone linearizable-read barrier.
-        if (self.routing_generation) |generation| {
-            if (generation.indexed.snapshot.value.catalog_revision == self.epoch) {
-                generation.retain();
+        // Many workers can miss the same generation at startup or after DDL.
+        // Build it once. Waiters keep their own deadlines and recheck the
+        // authoritative head and cached generation before starting a build.
+        while (true) {
+            try lockRoutingBudget(&self.mutex, budget);
+            if (self.catalog_durability_failed) {
                 self.mutex.unlock();
-                return generation;
+                return error.MetadataMutationOutcomeUnknown;
             }
+            // Lifecycle writers can commit outside this facade. Confirm the
+            // persisted head before handing out an authoritative cached cut.
+            if (authoritative or self.durable_revision == 0) self.refreshLifecycleProjectionLocked() catch |err| {
+                self.mutex.unlock();
+                return err;
+            };
+            // The metadata mutex is the standalone linearizable-read barrier.
+            if (self.routing_generation) |generation| {
+                if (generation.indexed.snapshot.value.catalog_revision == self.epoch) {
+                    generation.retain();
+                    self.mutex.unlock();
+                    return generation;
+                }
+            }
+            if (self.routing_build.tryLock()) break;
+            self.mutex.unlock();
+            try lockRoutingBudget(&self.routing_build, budget);
+            self.routing_build.unlock();
         }
+        defer self.routing_build.unlock();
         const projection_incarnation = self.projection_incarnation;
         var snapshot = self.routingSnapshotLocked(budget.deadline_ns) catch |err| {
             self.mutex.unlock();
