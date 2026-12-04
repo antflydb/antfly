@@ -54,7 +54,7 @@ EDITS = {
         "pub const PublicationReadLease = extern struct {\n",
     ),
     "relational_state": (
-        "pkg/antfly-embedded/src/storage/db/relational_read_session.zig",
+        "pkg/antfly-embedded/src/storage/db/relational/rows/read_session.zig",
         "pub const Implementation = struct {\n",
     ),
     "document_state": (
@@ -78,7 +78,7 @@ EDITS = {
         "pub const Budget = struct {\n",
     ),
     "reader_state": (
-        "pkg/antfly-embedded/src/storage/db/relational_rows.zig",
+        "pkg/antfly-embedded/src/storage/db/relational/rows/rows.zig",
         "pub const Reader = struct {\n",
     ),
     "shared_reader_request": (
