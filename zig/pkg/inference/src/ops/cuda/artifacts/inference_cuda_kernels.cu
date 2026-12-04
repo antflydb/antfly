@@ -10731,8 +10731,18 @@ extern "C" __global__ void termite_gemma4_a4b_topk_rows_f32(
 }
 // tile-codegen:end selection.direct.9 family
 
+#include "../kernels/routed_q4_q8_warp_columns.cuh"
+
 // tile-codegen:begin expert.projection.direct.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+    if (blockDim.y == 4u) {
+        const size_t expert = route_ids[blockIdx.x];
+        antfly_routed_q4_q8_warp_columns<88, 4, true>(dst,
+            q8_input + (size_t)(blockIdx.x / top_k) * 88u * 36u,
+            gate_base + expert * gate_expert_stride, up_base + expert * up_expert_stride,
+            out_dim, activation);
+        return;
+    }
     const unsigned int cols = 4u;
     const unsigned int tiles = (out_dim + cols - 1u) / cols;
     // During prefill, consecutive blocks reuse an output tile across routes.
@@ -10799,6 +10809,13 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_gate_up_rows_q8_1_f32(ANTFLY_
 
 // tile-codegen:begin expert.projection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+    if (blockDim.y == 4u) {
+        const size_t expert = route_ids[blockIdx.x];
+        antfly_routed_q4_q8_warp_columns<22, 16, false>(expert_output,
+            q8_activated + (size_t)blockIdx.x * 22u * 36u, down_base + expert * down_expert_stride,
+            nullptr, out_dim, 0u);
+        return;
+    }
     const unsigned int cols = 8u;
     const bool tile_major = gridDim.z > 1u;
     const unsigned int col_tile = (tile_major ? blockIdx.z : blockIdx.x) * cols;

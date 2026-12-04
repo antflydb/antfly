@@ -7418,6 +7418,7 @@ pub const KernelModule = struct {
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32", &arguments);
         const tiles = (out_dim + 3) / 4;
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and rows >= 29 and in_dim == 2816 and out_dim == 704) {
+            if (rows >= 256) return launchRoutedWarpColumns(function, ctx, routes, out_dim / 16, &params);
             return launch2d(function, ctx, routes, tiles, 256, &params);
         }
         try launchBlocks(function, ctx, try checkedTensorElements(routes, tiles), 256, &params);
@@ -7447,6 +7448,7 @@ pub const KernelModule = struct {
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32", &arguments);
         const tiles = (out_dim + 7) / 8;
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and rows >= 29 and in_dim == 704 and out_dim == 2816) {
+            if (rows >= 256) return launchRoutedWarpColumns(function, ctx, routes, out_dim / 64, &params);
             return launch3d(function, ctx, routes, 1, tiles, 128, &params);
         }
         try launch2d(function, ctx, tiles, routes, 128, &params);
@@ -15602,6 +15604,13 @@ fn launchBlocksShared(function: driver_mod.CUfunction, ctx: *context_mod.CudaCon
         params,
         null,
     );
+    ctx.noteKernelLaunch();
+}
+
+// Four warps per CTA, one route per grid row, one output tile per grid column.
+fn launchRoutedWarpColumns(function: driver_mod.CUfunction, ctx: *context_mod.CudaContext, routes: usize, tiles: usize, params: [*]?*anyopaque) driver_mod.Error!void {
+    try ctx.makeCurrent();
+    try ctx.launchKernel(function, try toU32(routes), try toU32(tiles), 1, 32, 4, 1, 0, ctx.stream, params, null);
     ctx.noteKernelLaunch();
 }
 
