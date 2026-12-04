@@ -915,6 +915,7 @@ const CidDecodedCode = struct { source: u32, cid: ?u16, len: usize };
 /// embedded CMaps retain compact source ranges instead of expanding them into
 /// an attacker-controlled per-code table.
 const CidEncoding = struct {
+    base: ?*CidEncoding = null,
     identity: bool = true,
     vertical: bool = false,
     code_bytes: usize = 2,
@@ -924,30 +925,43 @@ const CidEncoding = struct {
     pub fn deinit(self: *CidEncoding, alloc: Allocator) void {
         if (self.codespace_ranges.len > 0) alloc.free(self.codespace_ranges);
         if (self.mappings.len > 0) alloc.free(self.mappings);
+        if (self.base) |parent| {
+            parent.deinit(alloc);
+            alloc.destroy(parent);
+        }
         self.* = undefined;
     }
 
     fn detectCodeWidth(self: CidEncoding, remaining: []const u8) usize {
-        if (self.codespace_ranges.len > 0) {
+        if (self.codespace_ranges.len > 0 or self.base != null) {
             var len: usize = 1;
             while (len <= 4 and len <= remaining.len) : (len += 1) {
                 const code = parseRawCode(remaining[0..len]);
-                for (self.codespace_ranges) |range| {
-                    if (range.len == len and code >= range.lo and code <= range.hi) return len;
-                }
+                if (self.inCodespace(code, len)) return len;
             }
         }
         // Malformed producer CMaps occasionally omit codespaces. Keep their
         // explicit mappings usable without linearly scanning the range table
         // for every glyph; unmapped identity-base codes retain the declared
         // maximum width.
-        if (self.mappings.len > 0) {
+        if (self.mappings.len > 0 or self.base != null) {
             var len: usize = 1;
             while (len <= 4 and len <= remaining.len) : (len += 1) {
-                if (self.mappedCid(parseRawCode(remaining[0..len]), len) != null) return len;
+                if (self.inheritedCid(parseRawCode(remaining[0..len]), len) != null) return len;
             }
         }
         return @min(self.code_bytes, remaining.len);
+    }
+
+    fn inCodespace(self: *const CidEncoding, code: u32, len: usize) bool {
+        for (self.codespace_ranges) |range| {
+            if (range.len == len and code >= range.lo and code <= range.hi) return true;
+        }
+        return if (self.base) |parent| parent.inCodespace(code, len) else false;
+    }
+
+    fn inheritedCid(self: *const CidEncoding, code: u32, len: usize) ?u16 {
+        return self.mappedCid(code, len) orelse if (self.base) |parent| parent.inheritedCid(code, len) else null;
     }
 
     fn mappedCid(self: CidEncoding, source: u32, len: usize) ?u16 {
@@ -969,7 +983,7 @@ const CidEncoding = struct {
         const len = self.detectCodeWidth(remaining);
         if (len == 0) return .{ .source = 0, .cid = null, .len = 0 };
         const source = parseRawCode(remaining[0..len]);
-        if (self.mappedCid(source, len)) |cid| return .{ .source = source, .cid = cid, .len = len };
+        if (self.inheritedCid(source, len)) |cid| return .{ .source = source, .cid = cid, .len = len };
         if (self.identity) return .{
             .source = source,
             .cid = if (source <= std.math.maxInt(u16)) @intCast(source) else null,
@@ -5326,6 +5340,10 @@ pub const Reader = struct {
         try parseXrefTable(alloc, bytes, startxref_offset, &entries, &trailer, decode_limits, cancellation);
         if (trailer == null) return error.MissingTrailer;
 
+        // Revision precedence is settled. Share a single immutable lookup
+        // directory with render forks without retaining the assembly hash map.
+        try sortXrefDirectory(entries.items, cancellation);
+        try cancellation.check();
         const xref_entries = try entries.toOwnedSlice(alloc);
 
         const font_cache = alloc.create(std.AutoHashMapUnmanaged(u64, PageFont)) catch |err| {
@@ -7469,8 +7487,24 @@ pub const Reader = struct {
     }
 
     fn findXref(self: *const Reader, ptr: syntax.ObjRef) ?XrefEntry {
-        for (self.xref_entries) |entry| {
-            if (entry.ptr.id == ptr.id and entry.ptr.gen == ptr.gen) return entry;
+        const entries = self.xref_entries;
+        // Classic dense tables include object zero at position zero.
+        if (ptr.id < entries.len and entries[ptr.id].ptr.id == ptr.id) {
+            const entry = entries[ptr.id];
+            return if (entry.ptr.gen == ptr.gen) entry else null;
+        }
+        var lo: usize = 0;
+        var hi = entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const entry = entries[mid];
+            if (entry.ptr.id < ptr.id) {
+                lo = mid + 1;
+            } else if (entry.ptr.id > ptr.id) {
+                hi = mid;
+            } else {
+                return if (entry.ptr.gen == ptr.gen) entry else null;
+            }
         }
         return null;
     }
@@ -14000,7 +14034,17 @@ pub const Reader = struct {
         return (try self.resolvedNumericObjectValue(width_obj)) orelse 1000;
     }
 
+    const max_cid_cmap_bytes = 8 * 1024 * 1024;
+
     fn parseCidEncodingAlloc(self: *const Reader, encoding_obj: *const syntax.Object) !CidEncoding {
+        var guard = TraversalGuard{};
+        defer guard.deinit(self.alloc);
+        var remaining: usize = @min(self.decode_limits.max_working_set_bytes, max_cid_cmap_bytes);
+        return self.parseCidEncodingChain(encoding_obj, &guard, &remaining);
+    }
+
+    fn parseCidEncodingChain(self: *const Reader, encoding_obj: *const syntax.Object, guard: *TraversalGuard, remaining: *usize) anyerror!CidEncoding {
+        try self.checkCancellation();
         if (encoding_obj.asName()) |name| {
             if (std.mem.eql(u8, name, "Identity-H")) return .{};
             if (std.mem.eql(u8, name, "Identity-V")) return .{ .vertical = true };
@@ -14008,32 +14052,47 @@ pub const Reader = struct {
         }
         if (encoding_obj.* != .stream) return error.UnsupportedPdfRendering;
 
-        var inherited_identity = false;
-        var inherited_vertical = false;
-        if (encoding_obj.get("UseCMap")) |base_obj| {
-            var base = try self.resolveValue(base_obj);
-            defer base.deinit(self.alloc);
-            const base_name = base.asName() orelse return error.UnsupportedPdfRendering;
-            if (std.mem.eql(u8, base_name, "Identity-H")) {
-                inherited_identity = true;
-            } else if (std.mem.eql(u8, base_name, "Identity-V")) {
-                inherited_identity = true;
-                inherited_vertical = true;
-            } else return error.UnsupportedPdfRendering;
+        var result = CidEncoding{ .identity = false };
+        errdefer result.deinit(self.alloc);
+        var base_object: ?syntax.Object = null;
+        defer if (base_object) |*base| base.deinit(self.alloc);
+        var resolved_name: ?syntax.Object = null;
+        defer if (resolved_name) |*name| name.deinit(self.alloc);
+        var base_name: ?[]const u8 = null;
+        if (encoding_obj.get("UseCMap")) |raw| {
+            if (guard.nodes >= 8) return error.PdfDecodeWorkingSetTooLarge;
+            try guard.enter(self.alloc, raw, error.InvalidPdf);
+            base_object = try self.resolveValue(raw);
+            const base = &base_object.?;
+            base_name = base.asName();
+            if (base.get("CMapName")) |name| {
+                if (name.* == .obj_ref) {
+                    resolved_name = try self.resolveValue(name);
+                    base_name = resolved_name.?.asName();
+                } else base_name = name.asName();
+            }
+            var parsed = try self.parseCidEncodingChain(base, guard, remaining);
+            errdefer parsed.deinit(self.alloc);
+            if (base.* == .stream) {
+                result.base = try self.alloc.create(CidEncoding);
+                result.base.?.* = parsed;
+            }
+            result.identity = parsed.identity;
+            result.vertical = parsed.vertical;
         }
         if (encoding_obj.get("WMode")) |wmode_obj| {
             const wmode = (try self.resolvedIntegerObjectValue(wmode_obj)) orelse return error.InvalidPdf;
             if (wmode != 0 and wmode != 1) return error.InvalidPdf;
-            inherited_vertical = wmode == 1;
+            result.vertical = wmode == 1;
         }
-
-        const decoded = try self.readDecodedStreamDataWithLimits(encoding_obj, .{
-            .max_decoded_stream_bytes = @min(self.decode_limits.max_decoded_stream_bytes, 8 * 1024 * 1024),
+        // Only final CMap bytes consume the chain allowance. Intermediate
+        // filter output still obeys the original per-stream ceiling.
+        const decoded = try self.readDecodedStreamDataWithLimitsAndFinalLimit(encoding_obj, .{
+            .max_decoded_stream_bytes = @min(self.decode_limits.max_decoded_stream_bytes, max_cid_cmap_bytes),
             .max_working_set_bytes = self.decode_limits.max_working_set_bytes,
-        });
+        }, remaining.*);
         defer self.alloc.free(decoded);
-        var result = CidEncoding{ .identity = inherited_identity, .vertical = inherited_vertical };
-        errdefer result.deinit(self.alloc);
+        remaining.* -= decoded.len;
         var codespaces = std.ArrayList(CodeSpaceRange).empty;
         defer codespaces.deinit(self.alloc);
         var mappings = std.ArrayList(CidEncodingRange).empty;
@@ -14044,12 +14103,15 @@ pub const Reader = struct {
         // Identity-H and Identity-V contribute their two-byte codespace to a
         // derived CMap. Local one-byte overrides may coexist with that base,
         // but must not shrink the inherited identity fallback to one byte.
-        var max_code_bytes: usize = if (inherited_identity) 2 else 1;
+        var max_code_bytes: usize = if (result.base) |parent| parent.code_bytes else if (result.identity) 2 else 1;
+        var pending_base = false;
         var pending_identity: ?bool = null;
         var expect_wmode = false;
         var scanner = syntax.Scanner.init(self.alloc, decoded);
         defer scanner.deinit();
-        while (true) {
+        var lexemes: usize = 0;
+        while (true) : (lexemes += 1) {
+            if (lexemes % 256 == 0) try self.checkCancellation();
             var lex = try scanner.readLexeme();
             defer syntax.Scanner.freeLexeme(self.alloc, &lex);
             if (lex == .eof) break;
@@ -14060,20 +14122,25 @@ pub const Reader = struct {
             }
             if (lex == .name) {
                 expect_wmode = std.mem.eql(u8, lex.name, "WMode");
+                pending_base = if (base_name) |name| std.mem.eql(u8, name, lex.name) else false;
                 pending_identity = if (std.mem.eql(u8, lex.name, "Identity-H")) false else if (std.mem.eql(u8, lex.name, "Identity-V")) true else null;
                 continue;
             }
+            const matched_base = pending_base;
+            const identity = pending_identity;
+            pending_base = false;
+            pending_identity = null;
             if (lex == .keyword) {
                 if (std.mem.eql(u8, lex.keyword, "usecmap")) {
-                    if (pending_identity) |vertical| {
+                    if (base_object != null) {
+                        if (!matched_base) return error.UnsupportedPdfRendering;
+                    } else if (identity) |vertical| {
                         result.identity = true;
                         result.vertical = vertical;
                         max_code_bytes = @max(max_code_bytes, 2);
                     } else return error.UnsupportedPdfRendering;
-                    pending_identity = null;
                     continue;
                 }
-                pending_identity = null;
                 if (std.mem.eql(u8, lex.keyword, "begincodespacerange")) {
                     section = .codespace;
                     continue;
@@ -14141,7 +14208,7 @@ pub const Reader = struct {
                 .none => unreachable,
             }
         }
-        if (codespaces.items.len == 0 and mappings.items.len == 0 and !result.identity) return error.UnsupportedPdfRendering;
+        if (codespaces.items.len == 0 and mappings.items.len == 0 and !result.identity and result.base == null) return error.UnsupportedPdfRendering;
         std.mem.sort(CidEncodingRange, mappings.items, {}, struct {
             fn lessThan(_: void, left: CidEncodingRange, right: CidEncodingRange) bool {
                 return left.src_len < right.src_len or (left.src_len == right.src_len and left.src_lo < right.src_lo);
@@ -14703,6 +14770,43 @@ fn parseXrefTable(
         index.priority = entry.value_ptr.*;
         _ = try parseXrefStream(alloc, bytes, supplemental, &index, trailer_out, decode_limits, cancellation);
     }
+}
+
+fn xrefIdLessThan(_: void, a: XrefEntry, b: XrefEntry) bool {
+    return a.ptr.id < b.ptr.id;
+}
+
+// Most classic tables are already sorted. Larger incremental tables may have
+// scattered id ranges. Split on the highest differing bit so that each leaf
+// sort has bounded cancellation latency and no second directory is needed.
+fn sortXrefDirectory(entries: []XrefEntry, cancellation: CancellationProbe) !void {
+    if (entries.len < 2) return;
+    var sorted = true;
+    var differences: u32 = 0;
+    const first = entries[0].ptr.id;
+    var prev = first;
+    for (entries, 0..) |entry, i| {
+        if (i % 4096 == 0) try cancellation.check();
+        sorted = sorted and prev <= entry.ptr.id;
+        differences |= first ^ entry.ptr.id;
+        prev = entry.ptr.id;
+    }
+    if (sorted) return;
+    if (entries.len <= 4096) {
+        std.mem.sortUnstable(XrefEntry, entries, {}, xrefIdLessThan);
+        return;
+    }
+    const mask = std.math.floorPowerOfTwo(u32, differences);
+    var split: usize = 0;
+    for (0..entries.len) |i| {
+        if (i % 4096 == 0) try cancellation.check();
+        if (entries[i].ptr.id & mask == 0) {
+            std.mem.swap(XrefEntry, &entries[split], &entries[i]);
+            split += 1;
+        }
+    }
+    try sortXrefDirectory(entries[0..split], cancellation);
+    try sortXrefDirectory(entries[split..], cancellation);
 }
 
 const XrefAssembly = struct {
@@ -40005,4 +40109,94 @@ test "compressed member requires an uncompressed object stream" {
     // Object 6 is a compressed dictionary, so it cannot be a container for
     // another member, even when its own object stream is otherwise valid.
     try std.testing.expectError(error.InvalidObjectStream, parsed.readCompressedObject(.{ .id = 9, .gen = 0 }, 6, 0, .full, null));
+}
+
+test "embedded CID base inherits widths and vertical mode and permits a child mapping to zero" {
+    const alloc = std.testing.allocator;
+    const parent = "2 begincodespacerange <00> <7f> <8100> <81ff> endcodespacerange 1 begincidrange <8100> <81ff> 10 endcidrange";
+    const child = "/Bench-V usecmap 1 begincidchar <8110> 0 endcidchar";
+    const base_obj = try std.fmt.allocPrint(alloc, "2 0 obj\n<< /Length {d} /CMapName /Bench-V /WMode 1 >>\nstream\n{s}\nendstream\nendobj\n", .{ parent.len, parent });
+    defer alloc.free(base_obj);
+    const child_obj = try std.fmt.allocPrint(alloc, "3 0 obj\n<< /Length {d} /UseCMap 2 0 R >>\nstream\n{s}\nendstream\nendobj\n", .{ child.len, child });
+    defer alloc.free(child_obj);
+    const sample = try buildImageDecodeTestPdfAlloc(alloc, &.{ "1 0 obj\n<< /Type /Catalog >>\nendobj\n", base_obj, child_obj, "4 0 obj\n<< /Length 0 /UseCMap 4 0 R >>\nstream\nendstream\nendobj\n" });
+    defer alloc.free(sample);
+    var reader = try Reader.init(alloc, sample);
+    defer reader.deinit();
+    var child_stream = try reader.readIndirectObject(.{ .id = 3, .gen = 0 });
+    defer child_stream.deinit(alloc);
+    var enc = try reader.parseCidEncodingAlloc(&child_stream);
+    defer enc.deinit(alloc);
+    try std.testing.expect(enc.vertical);
+    try std.testing.expectEqual(CidDecodedCode{ .source = 0x8110, .len = 2, .cid = 0 }, enc.decode("\x81\x10"));
+    try std.testing.expectEqual(CidDecodedCode{ .source = 0x8111, .len = 2, .cid = 27 }, enc.decode("\x81\x11"));
+    try std.testing.expectEqual(CidDecodedCode{ .source = 0x30, .len = 1, .cid = null }, enc.decode("0A"));
+    var guard = Reader.TraversalGuard{};
+    defer guard.deinit(alloc);
+    var remaining: usize = parent.len + child.len - 1;
+    try std.testing.expectError(error.DecodedStreamTooLarge, reader.parseCidEncodingChain(&child_stream, &guard, &remaining));
+
+    // A name in the program must refer to the supplied base, immediately.
+    for ([_][]const u8{ "/Foreign usecmap", "/Bench-V 3 usecmap" }) |program| {
+        const bad_obj = try std.fmt.allocPrint(alloc, "3 0 obj\n<< /Length {d} /UseCMap 2 0 R >>\nstream\n{s}\nendstream\nendobj\n", .{ program.len, program });
+        defer alloc.free(bad_obj);
+        const bad_pdf = try buildImageDecodeTestPdfAlloc(alloc, &.{ "1 0 obj\n<< /Type /Catalog >>\nendobj\n", base_obj, bad_obj });
+        defer alloc.free(bad_pdf);
+        var bad_reader = try Reader.init(alloc, bad_pdf);
+        defer bad_reader.deinit();
+        var bad_stream = try bad_reader.readIndirectObject(.{ .id = 3, .gen = 0 });
+        defer bad_stream.deinit(alloc);
+        try std.testing.expectError(error.UnsupportedPdfRendering, bad_reader.parseCidEncodingAlloc(&bad_stream));
+    }
+    var cycle = try reader.readIndirectObject(.{ .id = 4, .gen = 0 });
+    defer cycle.deinit(alloc);
+    try std.testing.expectError(error.InvalidPdf, reader.parseCidEncodingAlloc(&cycle));
+}
+
+test "embedded CID base names resolve indirect values and charge final filter output" {
+    const alloc = std.testing.allocator;
+    const parent = "1 begincidchar <41> 7 endcidchar";
+    const child = "/Base usecmap";
+    const base_obj = try std.fmt.allocPrint(alloc, "2 0 obj\n<< /Length {d} /CMapName 3 0 R >>\nstream\n{s}\nendstream\nendobj\n", .{ parent.len, parent });
+    defer alloc.free(base_obj);
+    const child_obj = try std.fmt.allocPrint(alloc, "4 0 obj\n<< /Length {d} /UseCMap 2 0 R >>\nstream\n{s}\nendstream\nendobj\n", .{ child.len, child });
+    defer alloc.free(child_obj);
+    const sample = try buildImageDecodeTestPdfAlloc(alloc, &.{
+        "1 0 obj\n<< /Type /Catalog >>\nendobj\n",
+        base_obj,
+        "3 0 obj\n/Base\nendobj\n",
+        child_obj,
+        // ASCIIHex decodes to a three-byte RunLength stream containing one space.
+        "5 0 obj\n<< /Length 7 /UseCMap 2 0 R /Filter [/ASCIIHexDecode /RunLengthDecode] >>\nstream\n002080>\nendstream\nendobj\n",
+        "6 0 obj\n<< /Length 0 /UseCMap 2 0 R >>\nstream\nendstream\nendobj\n",
+    });
+    defer alloc.free(sample);
+    var reader = try Reader.init(alloc, sample);
+    defer reader.deinit();
+    for ([_]usize{ child.len, 1, 0 }, 4..) |final_bytes, id| {
+        var object = try reader.readIndirectObject(.{ .id = @intCast(id), .gen = 0 });
+        defer object.deinit(alloc);
+        var guard = Reader.TraversalGuard{};
+        defer guard.deinit(alloc);
+        var remaining: usize = parent.len + final_bytes;
+        var encoding = try reader.parseCidEncodingChain(&object, &guard, &remaining);
+        defer encoding.deinit(alloc);
+        try std.testing.expectEqual(0, remaining);
+        try std.testing.expectEqual(CidDecodedCode{ .source = 'A', .cid = 7, .len = 1 }, encoding.decode("A"));
+    }
+}
+
+test "large disordered sparse xref directory preserves generations and object offsets" {
+    const entries = try std.testing.allocator.alloc(XrefEntry, 8193);
+    defer std.testing.allocator.free(entries);
+    for (entries, 0..) |*entry, i| {
+        const n: u32 = @intCast(entries.len - i);
+        entry.* = .{ .ptr = .{ .id = n * 23, .gen = @truncate(n) }, .offset = n * 5, .in_use = true };
+    }
+    try sortXrefDirectory(entries, .{});
+    for (entries, 1..) |entry, n| {
+        try std.testing.expectEqual(n * 23, entry.ptr.id);
+        try std.testing.expectEqual(n, entry.ptr.gen);
+        try std.testing.expectEqual(n * 5, entry.offset);
+    }
 }
