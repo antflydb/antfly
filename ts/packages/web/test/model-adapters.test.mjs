@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveAdapter, inspectModel } from "../dist/runtime-assets/runtime/model-adapters.js";
+import { inspectBundle } from "../dist/runtime-assets/runtime/extraction-bundle.js";
 const marker = {
   model_type: "extractor",
   architecture: "span",
@@ -110,8 +111,9 @@ test("metadata inspection needs no weights and supports upstream Laya folders", 
           return reason ? 0 : 1;
         },
         extraction_unload: () => {},
-        extraction_error_ptr: () => 0,
-        extraction_error_len: () => reason.length,
+        inference_error_ptr: () => 0,
+        inference_error_len: () => reason.length,
+        inference_error_kind: () => reason ? 1 : 0,
       },
     };
   };
@@ -166,4 +168,95 @@ test("explicit empty or decision-only capabilities cannot inherit extraction tas
       capabilities.includes("typed_decisions")
     );
   }
+});
+
+const whisperConfig = {
+  model_type: "whisper",
+  d_model: 384,
+  encoder_layers: 4,
+  decoder_layers: 4,
+  encoder_attention_heads: 6,
+  decoder_attention_heads: 6,
+  encoder_ffn_dim: 1536,
+  decoder_ffn_dim: 1536,
+  vocab_size: 51865,
+  num_mel_bins: 80,
+  max_source_positions: 1500,
+  max_target_positions: 448,
+  decoder_start_token_id: 50258,
+  eos_token_id: 50257,
+};
+function whisperFiles(dtype = "F32") {
+  const names = [
+    "model.encoder.conv1.weight",
+    "model.encoder.conv2.weight",
+    "model.encoder.embed_positions.weight",
+    "model.decoder.embed_tokens.weight",
+    "model.decoder.embed_positions.weight",
+  ];
+  const width = dtype === "F32" ? 4 : 2;
+  const header = new TextEncoder().encode(JSON.stringify(Object.fromEntries(
+    names.map((name, index) => [name, { dtype, shape: [1], data_offsets: [index * width, (index + 1) * width] }])
+  )));
+  const prefix = new ArrayBuffer(8);
+  new DataView(prefix).setBigUint64(0, BigInt(header.length), true);
+  return new Map([
+    ["config.json", new Blob([JSON.stringify(whisperConfig)])],
+    ["tokenizer.json", new Blob([JSON.stringify({
+      model: { type: "BPE", vocab: { hello: 0 } },
+      added_tokens: [{ id: 50363, content: "<|notimestamps|>", special: true }],
+    })])],
+    ["model.safetensors", new Blob([prefix, header, new Uint8Array(names.length * width)])],
+  ]);
+}
+
+test("Whisper inspection recognizes upstream bundles without fetching an extraction runtime", async (t) => {
+  const previousFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = previousFetch; });
+  globalThis.fetch = () => assert.fail("Whisper inspection must not load the extraction ABI");
+  for (const [dtype, precision] of [["F32", "fp32"], ["F16", "fp16"], ["BF16", "bf16"]]) {
+    const files = whisperFiles(dtype);
+    const weights = files.get("model.safetensors");
+    weights.arrayBuffer = () => assert.fail("Inspection must not read the complete weights");
+    const result = await inspectModel(files);
+    assert.equal(result.family, "whisper");
+    assert.equal(result.architecture, "whisper");
+    assert.deepEqual(result.execution.tasks, ["transcribe"]);
+    assert.deepEqual(result.execution.capabilities, ["transcription"]);
+    assert.deepEqual(result.execution.decisionKinds, []);
+    const bundle = await inspectBundle(files);
+    assert.equal(bundle.runtimeArchitecture, "whisper");
+    assert.equal(bundle.precision, precision);
+    assert.equal(bundle.bytes, weights.size);
+    assert.deepEqual(bundle.weights, ["model.safetensors"]);
+  }
+});
+
+test("Whisper identifies missing inputs and unsupported audio frontends", async () => {
+  for (const name of ["config.json", "tokenizer.json", "model.safetensors"]) {
+    const files = whisperFiles();
+    files.delete(name);
+    await assert.rejects(inspectModel(files), new RegExp(name.replaceAll(".", "\\.")));
+    await assert.rejects(inspectBundle(files), new RegExp(name.replaceAll(".", "\\.")));
+  }
+  const unsupported = resolveAdapter({ ...whisperConfig, num_mel_bins: 128 });
+  assert.deepEqual(unsupported.execution.tasks, []);
+  assert.match(unsupported.availability.reason, /num_mel_bins=80/);
+  const invalidHeads = resolveAdapter({ ...whisperConfig, decoder_attention_heads: 7 });
+  assert.deepEqual(invalidHeads.execution.tasks, []);
+  assert.match(invalidHeads.availability.reason, /divisible/);
+  const invalidTokenizer = whisperFiles();
+  invalidTokenizer.set("tokenizer.json", new Blob(['{"model":{"type":"WordPiece","vocab":{}}}']));
+  await assert.rejects(inspectBundle(invalidTokenizer), /BPE tokenizer\.json/);
+  await assert.rejects(inspectBundle(whisperFiles(), "q8_0"), /fp32, not q8_0/);
+});
+
+test("Whisper metadata cannot grant extraction, embedding or decisions", () => {
+  const result = resolveAdapter(whisperConfig, undefined, {
+    tasks: ["transcribe", "extract", "decide", "embed"],
+    capabilities: ["transcription", "extraction", "typed_decisions", "embedding_similarity"],
+  });
+  assert.deepEqual(result.execution.tasks, ["transcribe"]);
+  assert.deepEqual(result.execution.capabilities, ["transcription"]);
+  assert.deepEqual(resolveAdapter(whisperConfig, undefined, { tasks: [] }).execution.tasks, []);
 });

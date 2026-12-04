@@ -16,16 +16,16 @@
 import { inspectBundle, tensorDirectory } from './extraction-bundle.js';
 const encoder = new TextEncoder(), decoder = new TextDecoder();
 export class ExtractionSession {
-  constructor(wasm, abi) { this.wasm = wasm; this.abi = abi; this.handle = 0; }
+  constructor(wasm, abi) { this.wasm = abi.exports; this.abi = abi; this.handle = 0; }
   bytes(bytes, callback) {
     const ptr = this.abi.alloc(bytes.length);
-    if (!ptr && bytes.length) throw new Error('WASM memory budget exceeded');
+    if (!ptr && bytes.length) throw this.abi.error('WASM memory budget exceeded');
     try { this.abi.copyBytesIn(ptr, bytes); return callback(ptr, this.abi.size(bytes.length)); }
     finally { this.abi.free(ptr, bytes.length); }
   }
   text(text, callback) { return this.bytes(encoder.encode(text), callback); }
   check(value) {
-    if (!value) throw new Error(decoder.decode(this.abi.view(Uint8Array, this.wasm.extraction_error_ptr(), Number(this.wasm.extraction_error_len()))));
+    this.abi.check();
     return value;
   }
   async hash(file, onProgress) {
@@ -110,17 +110,9 @@ export class ExtractionSession {
     if (bytes.length > 512 * 1024) throw new Error('Extraction request exceeds 512 KiB');
     try {
       this.check(this.bytes(bytes, (ptr, len) => task ? this.wasm.inference_run(this.handle, ptr, len, { extract: 0, decide: 1, embed: 2 }[task] ?? 0, Number(validateOnly)) : this.wasm.extraction_run(this.handle, ptr, len, Number(validateOnly))));
-    } catch (error) {
-      if (error instanceof WebAssembly.RuntimeError) {
-        const detail = decoder.decode(this.abi.view(Uint8Array, this.wasm.extraction_error_ptr(), Number(this.wasm.extraction_error_len())));
-        throw new Error(`WASM trapped${detail ? `: ${detail}` : ''}; reload the model`, { cause: error });
-      }
-      throw error;
-    }
-    try {
-      const value = JSON.parse(decoder.decode(this.abi.view(Uint8Array, this.wasm.extraction_result_ptr(), Number(this.wasm.extraction_result_len()))));
+      const value = JSON.parse(decoder.decode(this.abi.view(Uint8Array, this.wasm.extraction_result_ptr(), this.abi.offset(this.wasm.extraction_result_len()))));
       return { value, elapsedMs: performance.now() - start, wasmBytes: this.wasm.memory.buffer.byteLength };
-    } finally { this.wasm.extraction_result_free(); }
+    } finally { if (!this.abi.invalidated) this.wasm.extraction_result_free(); }
   }
-  unload() { this.wasm.extraction_unload(); this.handle = 0; }
+  unload() { this.handle = 0; if (!this.abi.invalidated) this.wasm.extraction_unload(); }
 }

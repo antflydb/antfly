@@ -1977,16 +1977,6 @@ export class WebGPUOps {
         break;
       }
 
-      case 'upload': {
-        const buf = this.buffers.get(msg.id);
-        if (buf) {
-          const size = toJsIndex(msg.size, 'GPU upload size');
-          const src = new Uint8Array(sab, dataOffset, size);
-          this.device.queue.writeBuffer(buf, 0, src);
-        }
-        break;
-      }
-
       case 'write_buffer_at_offset': {
         const buf = this.buffers.get(msg.id);
         if (buf) {

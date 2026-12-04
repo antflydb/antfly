@@ -27,7 +27,15 @@ pub fn load(
     config_json: []const u8,
 ) !u32 {
     const config = try whisper_config.parseConfig(allocator, config_json);
+    if (config.d_model == 0 or config.vocab_size == 0 or config.num_mel_bins == 0 or
+        config.encoder_attention_heads == 0 or config.d_model % config.encoder_attention_heads != 0 or
+        config.decoder_attention_heads == 0 or config.d_model % config.decoder_attention_heads != 0)
+        return error.InvalidWhisperConfig;
     var compute = wasm_compute.WasmCompute.init(allocator);
+    errdefer {
+        var cb = compute.computeBackend();
+        cb.deinit();
+    }
     try web_weights.loadSafetensorsWeights(allocator, &compute, st_data, null);
     return runtime.storeModel(compute, .{ .whisper = config });
 }
@@ -38,12 +46,17 @@ pub fn encode(
     mel_features: []const f32,
     batch: u32,
     time_steps: u32,
-    out_ptr: [*]f32,
+    out: []f32,
 ) !u32 {
     const config = switch (model.config) {
         .whisper => |cfg| cfg,
         .bert, .clap, .clip, .deberta, .florence, .gpt, .t5 => return error.UnsupportedModelType,
     };
+    const enc_seq = time_steps / 2 + time_steps % 2;
+    if (batch == 0 or enc_seq == 0 or enc_seq > config.max_source_positions) return error.InvalidInputShape;
+    if (mel_features.len != try elements(batch, time_steps, config.num_mel_bins)) return error.InvalidInputShape;
+    const count = try elements(batch, enc_seq, config.d_model);
+    if (out.len < count) return error.OutputBufferTooSmall;
 
     var cb = model.compute.computeBackend();
     const mel_ct = try cb.fromFloat32(mel_features);
@@ -59,8 +72,9 @@ pub fn encode(
     );
     defer allocator.free(result);
 
-    @memcpy(out_ptr[0..result.len], result);
-    return @intCast(result.len);
+    if (result.len != count) return error.InvalidOutputShape;
+    @memcpy(out[0..count], result);
+    return count;
 }
 
 pub fn decode(
@@ -72,12 +86,22 @@ pub fn decode(
     batch: u32,
     dec_seq: u32,
     enc_seq: u32,
-    out_ptr: [*]f32,
+    out: []f32,
 ) !u32 {
     const config = switch (model.config) {
         .whisper => |cfg| cfg,
         .bert, .clap, .clip, .deberta, .florence, .gpt, .t5 => return error.UnsupportedModelType,
     };
+    if (batch == 0 or dec_seq == 0 or dec_seq > config.max_target_positions or
+        enc_seq == 0 or enc_seq > config.max_source_positions) return error.InvalidInputShape;
+    if (decoder_ids.len != try elements(batch, dec_seq, 1) or
+        enc_hidden.len != try elements(batch, enc_seq, config.d_model) or
+        enc_mask.len != try elements(batch, enc_seq, 1)) return error.InvalidInputShape;
+    for (decoder_ids) |id| {
+        if (id < 0 or id >= config.vocab_size) return error.InvalidTokenId;
+    }
+    const count = try elements(batch, dec_seq, config.vocab_size);
+    if (out.len < count) return error.OutputBufferTooSmall;
 
     var cb = model.compute.computeBackend();
     const enc_ct = try cb.fromFloat32(enc_hidden);
@@ -96,6 +120,11 @@ pub fn decode(
     );
     defer allocator.free(result);
 
-    @memcpy(out_ptr[0..result.len], result);
-    return @intCast(result.len);
+    if (result.len != count) return error.InvalidOutputShape;
+    @memcpy(out[0..count], result);
+    return count;
+}
+
+fn elements(batch: u32, sequence: u32, width: u32) !u32 {
+    return std.math.mul(u32, try std.math.mul(u32, batch, sequence), width);
 }

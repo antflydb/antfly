@@ -26,8 +26,7 @@ test("Decide keeps encoder activations on WebGPU with CPU output parity", {
         if (stats) {
           stats.commands[msg.cmd] = (stats.commands[msg.cmd] ?? 0) + 1;
           if (msg.cmd === "download") stats.downloadBytes += Number(msg.size ?? msg.sizeBytes);
-          if (msg.cmd === "upload" || msg.cmd === "write_buffer_at_offset")
-            stats.uploadBytes += Number(msg.size ?? msg.sizeBytes);
+          if (msg.cmd === "write_buffer_at_offset") stats.uploadBytes += Number(msg.sizeBytes);
         }
         return original.call(this, msg, sab);
       };

@@ -115,3 +115,16 @@ async function extractionResult(inference: Inference) {
   result.value.data[0].decisions;
 }
 void extractionResult;
+
+async function transcriptionResult(inference: Inference) {
+  const result = await inference.transcribe({ audio: new Blob(["audio"]), max_tokens: 32 });
+  const text: string = result.value.text;
+  await inference.transcribe({ audio: new ArrayBuffer(8) });
+  await inference.transcribe({ audio: new Uint8Array(8) });
+  // @ts-expect-error Audio is binary, not text or an inference JSON request.
+  inference.transcribe({ audio: "a transcript" });
+  // @ts-expect-error Transcription has no extraction outputs.
+  result.value.entities;
+  void text;
+}
+void transcriptionResult;
