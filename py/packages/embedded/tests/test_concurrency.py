@@ -784,7 +784,12 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
 
             def sample():
                 nonlocal backlog, folds_at_backlog, overlapped
-                pending = quiet_segments(db)
+                # A peer can hold the writer lease through the observation
+                # deadline. A missed sample proves neither a backlog nor a fold.
+                try:
+                    pending = quiet_segments(db)
+                except antfly_embedded.BusyError:
+                    return None
                 folds = peer_progress()[1]
                 backlog = max(backlog, pending)
                 if pending > 4:
@@ -799,7 +804,7 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
                 sample()
             deadline = time.monotonic() + 30
             segments = sample()
-            while time.monotonic() < deadline and segments >= LEVEL0_FOLD_MIN:
+            while time.monotonic() < deadline and (segments is None or segments >= LEVEL0_FOLD_MIN):
                 time.sleep(0.05)
                 segments = sample()
             # Taken before the stop request: the peer kept writing.
@@ -812,7 +817,7 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
     assert backlog >= LEVEL0_FOLD_MIN, backlog
     assert overlapped, (backlog, folds_at_backlog, peer_progress())
     assert still_busy and writes_after > writes_before >= 20, (writes_before, writes_after)
-    assert segments < LEVEL0_FOLD_MIN, (backlog, segments)
+    assert segments is not None and segments < LEVEL0_FOLD_MIN, (backlog, segments)
 
 
 def test_writes_proceed_while_a_peer_keeps_invalidating_allocator_proofs(tmp_path: Path) -> None:
