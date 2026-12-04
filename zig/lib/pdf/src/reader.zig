@@ -39842,7 +39842,8 @@ test "hybrid xref rejects a cyclic or invalid supplemental offset" {
     const start = std.mem.indexOf(u8, sample, prefix).? + prefix.len;
     const end = std.mem.indexOfPos(u8, sample, start, " ").?;
     const original = sample[start - prefix.len .. end];
-    const back_edge = try std.fmt.allocPrint(alloc, prefix ++ "{d}", .{try parseStartXref(sample)});
+    const footer = std.mem.lastIndexOf(u8, sample, "startxref").?;
+    const back_edge = try std.fmt.allocPrint(alloc, prefix ++ "{d}", .{try parseStartXref(sample[footer..])});
     defer alloc.free(back_edge);
     const cycle = try std.mem.replaceOwned(u8, alloc, sample, original, back_edge);
     defer alloc.free(cycle);
