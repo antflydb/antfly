@@ -1589,24 +1589,31 @@ fn compareCommittedBlocks(cb: *const ops.ComputeBackend, fixture: []const u8) !v
     const Capture = struct {
         blocks: [2]diffusion.Tokens = undefined,
         written: usize = 0,
+        published_at: [2]u64 = undefined,
 
         fn publish(context: *anyopaque, ids: []const u32) !void {
             const self: *@This() = @ptrCast(@alignCast(context));
             if (ids.len != diffusion.canvas_length or self.written == self.blocks.len) return error.InvalidShape;
             @memcpy(&self.blocks[self.written], ids);
+            self.published_at[self.written] = @import("antfly_platform").time.monotonicNs();
             self.written += 1;
         }
     };
     var capture = Capture{};
+    const started = @import("antfly_platform").time.monotonicNs();
     var request = try diffusion.TextRequest.init(allocator, cb, &weights, prompt.asInt64(), 17, .{ .context = &capture, .publish = Capture.publish });
     defer request.deinit();
     const result = try diffusion.generate(&request, 512, &.{}, .{ .max_steps = 2 });
+    const finished = @import("antfly_platform").time.monotonicNs();
     try std.testing.expectEqual(@as(usize, 4), result.decoder_passes);
     try std.testing.expectEqual(@as(usize, 2), result.committed_blocks);
     try std.testing.expectEqual(@as(usize, 512), result.emitted_tokens);
     try std.testing.expectEqual(@as(usize, 2), capture.written);
     for (request.cache) |entry| try std.testing.expectEqual(prompt.asInt64().len + diffusion.canvas_length, entry.positions);
+    std.debug.print("DiffusionGemma loaded request first commit {d} ms, total {d} ms\n", .{ (capture.published_at[0] - started) / std.time.ns_per_ms, (finished - started) / std.time.ns_per_ms });
     for (&capture.blocks, 0..) |*block, index| {
+        if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_REPORT_TOKEN_IDS") != null)
+            std.debug.print("DiffusionGemma block {d} token IDs {any}\n", .{ index, block.* });
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(block), &digest, .{});
         std.debug.print("DiffusionGemma native committed block {d} SHA256 {x}\n", .{ index, &digest });
