@@ -584,7 +584,7 @@ def main():
         return
     sys.path.insert(0, str(ROOT / "zig" / "e2e" / "antfly"))
     import psycopg
-    from conftest import AUTH_BOOTSTRAP_PASSWORD, StandaloneAntflyServer
+    from conftest import AUTH_BOOTSTRAP_PASSWORD, StandaloneAntflyServer, _read_log_tail
 
     startup_ddl = iter(
         (
@@ -624,7 +624,8 @@ def main():
         )
     except BaseException:
         failed = True
-        print(server.log_path.read_text()[-16000:], file=sys.stderr)
+        if logs := _read_log_tail(server.log_path, limit=16000):
+            print(logs, file=sys.stderr)
         raise
     finally:
         server.stop(test_failed=failed)

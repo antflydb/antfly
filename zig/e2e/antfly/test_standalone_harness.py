@@ -30,6 +30,15 @@ import test_backup_restore as backups
 import test_standalone as standalone
 
 
+def test_server_log_tail_survives_cleanup_and_preserves_unicode(tmp_path):
+    path = tmp_path / "server.log"
+    assert e2e_conftest._read_log_tail(path, limit=5) == ""
+    with path.open("wb") as log:
+        log.seek(1024 * 1024)
+        log.write(("🐜" * 6 + "\r\nab").encode())
+    assert e2e_conftest._read_log_tail(path, limit=5) == "🐜🐜\nab"
+
+
 @pytest.mark.parametrize("missing", [None, *e2e_conftest.EMBEDDINGGEMMA2_FILES])
 def test_embeddinggemma2_availability_requires_complete_bundle(tmp_path, missing):
     for name in e2e_conftest.EMBEDDINGGEMMA2_FILES:
