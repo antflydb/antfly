@@ -176,6 +176,9 @@ class CatalogTests(unittest.TestCase):
         self.thread.join()
 
     def search(self, *flags):
+        return self.invoke("--source", "manuals", *flags, "retry budget")
+
+    def invoke(self, *flags):
         env = {
             key: value
             for key, value in os.environ.items()
@@ -195,15 +198,22 @@ class CatalogTests(unittest.TestCase):
                     if self.file_catalog
                     else ["--source-endpoint", self.endpoint]
                 ),
-                "--source",
-                "manuals",
                 *flags,
-                "retry budget",
             ],
             env=env,
             capture_output=True,
             timeout=15,
         )
+
+    def test_listing_reads_the_self_hosted_catalog_snapshot_only(self):
+        result = self.invoke("--source-list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [row["id"] for row in json.loads(result.stdout)],
+            [row["_id"] for row in self.records],
+        )
+        self.assertEqual(len(self.pages), 2)
+        self.assertFalse(self.content_requests)
 
     def test_discovers_complete_snapshot_without_cloud_or_file(self):
         result = self.search()

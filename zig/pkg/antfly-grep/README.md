@@ -21,13 +21,26 @@ After `antfly-cloud login` and active instance selection, compatible Colony serv
 provide source discovery without hand-authored table JSON or copied data-plane tokens:
 
 ```sh
-antfly-grep --cloud --files
+antfly-grep --source-list --json
+antfly-grep --source all --files
 antfly-grep --source engineering -n 'retry|budget'
 antfly-grep --source engineering --source work-drive 'deadline'
 antfly-grep ask 'Why was this retry policy chosen?' --source engineering --model MODEL
 ```
 
-`--cloud` selects all authorized sources; repeat `--source` to select aliases or
+`--source-list` reports catalog ID, alias, and publication status in ID order.
+Plain output is tab-separated. With `--json` the result is an array of objects
+with `id`, nullable `alias`, and `status` fields. An empty catalog gives `[]`.
+Listing reads catalog metadata only. A searchable publication can still have
+incomplete artifact coverage. Inspect the search summary for coverage.
+
+`--source all` replaces the beta `--cloud` flag. It selects every authorized
+source in the selected catalog, including when using `--source-endpoint` or
+`--source-catalog`. Lowercase `all` is reserved. If an existing source has that
+ID or alias, use its other identifier to select it individually and rename the
+conflicting identifier before using the all-sources selector.
+
+Repeat `--source` to select aliases or
 stable source IDs across repositories/providers. Exact IDs take precedence over
 aliases; an ambiguous alias fails before querying. Repeated selectors select each
 resolved source once. `--cloud-cli PATH` selects the CLI
@@ -55,6 +68,26 @@ Colony's source-management and data-plane protocols, provider setup and current
 format limits are tracked in [Colony #813](https://github.com/antflydb/colony/issues/813)
 and its `docs/dev/connected-source-search.md`. This integration does not itself
 implement provider synchronization, OAuth consent screens or document rendering.
+
+## Optional Codex hook for local ripgrep calls
+
+On macOS or Linux, install `antfly-grep` on PATH. Copy
+[local_rg.py](examples/codex/local_rg.py) to `~/.codex/hooks/antfly_local_rg.py`
+and merge the [PreToolUse registration](examples/codex/hooks.json) into the
+project’s `.codex/hooks.json`. Review and trust it in Codex with `/hooks`.
+
+The handler substitutes the local binary for simple commands such as
+`rg -n 'retry|budget' src/` and `rg --files`. It preserves the working directory
+and reads the current files, including uncommitted edits. Commands with shell
+operators, expansions, unsupported flags, a configured `RIPGREP_CONFIG_PATH`,
+or a missing local binary pass through to the shell unchanged.
+
+For an agent that should also search connected sources, put this instruction
+in the project’s agent guidance: “For connected content, run
+`antfly-grep --source-list --json`, then search the chosen ID with
+`antfly-grep --source ID PATTERN`. Use `--source all` when the user requests
+all sources.” Exact searches use the lexical CLI. Explicit `ask` requests use
+the configured decision model.
 
 ## Build and test
 

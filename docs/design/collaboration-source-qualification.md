@@ -94,7 +94,7 @@ browser, then `connections resources CONNECTION_ID --resource discord` and selec
 channels for preview/add. No bot token or guild ID should be entered by the user.
 
 Wait for an actual successful run and a searchable catalog publication. With normal
-Cloud context, run `antfly-grep --cloud --files`, then search the source alias for a
+Cloud context, run `antfly-grep --source all --files`, then search the source alias for a
 known message and attachment phrase. Confirm provenance and parent links. Repeat
 after a message/event edit and attachment removal; confirm old content disappears
 without affecting sibling sources. Revoke provider access and verify the source

@@ -133,7 +133,9 @@ class CloudTests(unittest.TestCase):
                     if body.get("remote_snapshot") and test.mode == "catalog-failed":
                         self.reply(503)
                         return
-                    count = 70 if test.long_catalog else 2
+                    count = (
+                        0 if test.mode == "empty" else (70 if test.long_catalog else 2)
+                    )
                     records = []
                     for i in range(count):
                         identity = f"source-{i:03}"
@@ -361,6 +363,50 @@ class CloudTests(unittest.TestCase):
             {source for source, _, _ in self.content_requests},
             {"source-000", "source-001"},
         )
+
+    def test_source_list_and_all_use_only_the_authorized_catalog(self):
+        result = self.run_cli("--source-list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            json.loads(result.stdout),
+            [
+                {"id": "source-000", "alias": "manuals", "status": "searchable"},
+                {"id": "source-001", "alias": "slides", "status": "searchable"},
+            ],
+        )
+        self.assertEqual(len(self.catalog_requests), 1)
+        self.assertFalse(self.content_requests)
+        result = self.run_cli("--source=all", "retry budget")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [row[0] for row in self.content_requests], ["source-000", "source-001"]
+        )
+
+    def test_listing_is_atomic_and_reports_expired_or_empty_sources(self):
+        self.mode = "expired"
+        result = self.run_cli("--source-list")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[0], b"source-000\tmanuals\texpired")
+        self.mode = "empty"
+        result = self.run_cli("--source-list", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [])
+        self.mode = "catalog-policy-changed"
+        self.long_catalog = True
+        result = self.run_cli("--source-list", "--json")
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(result.stdout)
+        self.assertFalse(self.content_requests)
+
+    def test_reserved_selector_never_silently_expands_an_existing_alias(self):
+        self.aliases[0] = "all"
+        result = self.run_cli("--source", "all", "retry budget")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"--source-list", result.stderr)
+        self.assertFalse(self.content_requests)
+        result = self.run_cli("--source", "source-000", "retry budget")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([row[0] for row in self.content_requests], ["source-000"])
 
     def test_overlapping_authorized_sources_deduplicate_only_within_connection(self):
         for mode, count in (("overlap", 1), ("separate-connections", 2)):

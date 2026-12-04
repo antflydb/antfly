@@ -38,7 +38,7 @@ const values = [_]ValueSpec{
     .{ .name = "--library", .path = true },
     .{ .name = "--dictionary", .path = true },
     .{ .name = "--cloud-cli", .path = true },
-    .{ .name = "--source" },
+    .{ .name = "--source", .choices = "all" },
     .{ .name = "--artifact" },
     .{ .name = "--source-catalog", .path = true },
     .{ .name = "--source-endpoint" },

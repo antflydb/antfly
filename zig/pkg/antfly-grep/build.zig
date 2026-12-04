@@ -226,6 +226,10 @@ pub fn addConfigured(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     cloud_integration.addFileArg(b.path("pkg/antfly-grep/tests/test_cloud.py"));
     cloud_integration.addArtifactArg(cli_tests);
     test_step.dependOn(&cloud_integration.step);
+    const codex_hook = b.addSystemCommand(&.{"python3"});
+    codex_hook.addFileArg(b.path("pkg/antfly-grep/tests/test_codex_hook.py"));
+    codex_hook.addArtifactArg(cli_tests);
+    test_step.dependOn(&codex_hook.step);
     const catalog_integration = b.addSystemCommand(&.{"python3"});
     catalog_integration.addFileArg(b.path("pkg/antfly-grep/tests/test_catalog.py"));
     catalog_integration.addArtifactArg(cli_tests);

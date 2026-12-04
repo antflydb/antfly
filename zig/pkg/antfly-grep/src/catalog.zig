@@ -72,7 +72,49 @@ pub fn table(source: Source) !indexed.Table {
     if (!std.mem.eql(u8, source.status, "searchable") and !std.mem.eql(u8, source.status, "pending") and !std.mem.eql(u8, source.status, "syncing") and !std.mem.eql(u8, source.status, "stale")) return error.InvalidSourceCatalog;
     return .{ .acquisition_id = source.acquisition_id, .knowledge = source.knowledge, .search_version = source.search_version, .artifacts = source.artifacts, .fields = source.fields, .streams = source.streams, .name = source.id, .alias = source.alias, .table = source.table, .source_id = source.id, .row_source_id = source.row_source_id, .document_field = source.document_field, .source_filter = source.filter, .access_id = source.access_id, .status = source.status, .valid_until = source.valid_until, .published_revision = source.published_revision };
 }
+pub const Output = enum { tables, text, json };
+
+fn formatCatalog(a: A, state: A, io: std.Io, endpoint: []const u8, tables: []const indexed.Table, principals: []const []const u8, output: Output) ![]const u8 {
+    if (output == .tables) {
+        if (tables.len == 0) return error.NoConnectedSources;
+        return std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 1), .endpoint = endpoint, .tables = tables, .principals = principals }, .{});
+    }
+    const Row = struct {
+        id: []const u8,
+        alias: ?[]const u8,
+        status: []const u8,
+
+        fn less(_: void, x: @This(), y: @This()) bool {
+            return std.mem.order(u8, x.id, y.id) == .lt;
+        }
+    };
+    const rows = try state.alloc(Row, tables.len);
+    const now = std.Io.Clock.real.now(io).toSeconds();
+    for (tables, rows) |item, *row| {
+        const status = item.status.?;
+        const expired = std.mem.eql(u8, status, "searchable") and if (item.valid_until) |until| now >= until else false;
+        row.* = .{ .id = item.name, .alias = item.alias, .status = if (expired) "expired" else status };
+    }
+    std.mem.sort(Row, rows, {}, Row.less);
+    for (rows, 0..) |row, i| {
+        if (i > 0 and std.mem.eql(u8, rows[i - 1].id, row.id)) return error.DuplicateSourceID;
+    }
+    var result: std.Io.Writer.Allocating = .init(a);
+    errdefer result.deinit();
+    if (output == .json) {
+        try std.json.Stringify.value(rows, .{}, &result.writer);
+        try result.writer.writeByte('\n');
+    } else for (rows) |row| {
+        try result.writer.print("{f}\t{f}\t{s}\n", .{ std.zig.fmtString(row.id), std.zig.fmtString(row.alias orelse ""), row.status });
+    }
+    return result.toOwnedSlice();
+}
+
 pub fn load(a: A, io: std.Io, path: []const u8) ![]const u8 {
+    return loadOutput(a, io, path, .tables);
+}
+
+pub fn loadOutput(a: A, io: std.Io, path: []const u8, output: Output) ![]const u8 {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(32 * 1024 * 1024));
     defer a.free(bytes);
     var memory: @import("antfly_regex").Budget = .{ .backing = a, .limit = 64 * 1024 * 1024 };
@@ -80,15 +122,14 @@ pub fn load(a: A, io: std.Io, path: []const u8) ![]const u8 {
     defer arena.deinit();
     const state = arena.allocator();
     const catalog = try std.json.parseFromSliceLeaky(Catalog, state, bytes, .{});
-    if (catalog.version != 2 or catalog.sources.len == 0 or catalog.sources.len > 1000 or catalog.principals.len > 262144) return error.InvalidSourceCatalog;
+    if (catalog.version != 2 or catalog.sources.len > 1000 or catalog.principals.len > 262144) return error.InvalidSourceCatalog;
     try @import("providers.zig").validateCustom(catalog.endpoint);
     var tables: std.ArrayList(indexed.Table) = .empty;
     for (catalog.sources) |source| {
         if (source.document_version == 2 and std.mem.eql(u8, source.publication, "media")) continue;
         try tables.append(state, try table(source));
     }
-    if (tables.items.len == 0) return error.NoConnectedSources;
-    return std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 1), .endpoint = catalog.endpoint, .tables = tables.items, .principals = catalog.principals }, .{});
+    return formatCatalog(a, state, io, catalog.endpoint, tables.items, catalog.principals, output);
 }
 
 /// Discover ordinary catalog-table rows through the caller's data-plane identity.
@@ -97,9 +138,12 @@ pub fn discover(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u
     return discoverWithSession(a, io, endpoint, catalog_table, credential, principals, timeout_ms, null);
 }
 pub fn discoverWithSession(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session) ![]const u8 {
-    return discoverSelected(a, io, endpoint, catalog_table, credential, principals, timeout_ms, session, null);
+    return discoverOutput(a, io, endpoint, catalog_table, credential, principals, timeout_ms, session, .tables);
 }
-fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session, source_id: ?[]const u8) ![]const u8 {
+pub fn discoverOutput(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session, output: Output) ![]const u8 {
+    return discoverSelected(a, io, endpoint, catalog_table, credential, principals, timeout_ms, session, null, output);
+}
+fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []const u8, credential: ?[]const u8, principals: []const []const u8, timeout_ms: u64, session: ?*@import("cloud.zig").Session, source_id: ?[]const u8, output: Output) ![]const u8 {
     try @import("providers.zig").validateCustom(endpoint);
     if (catalog_table.len == 0 or std.mem.eql(u8, catalog_table, ".") or std.mem.eql(u8, catalog_table, "..")) return error.InvalidSourceCatalog;
     const httpx = @import("httpx");
@@ -111,7 +155,7 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
     const url = try std.fmt.allocPrint(state, "{s}/tables/{s}/query", .{ std.mem.trimEnd(u8, endpoint, "/"), escaped });
     var http = httpx.Client.init(a, io);
     defer http.deinit();
-    var sources: std.ArrayList(Source) = .empty;
+    var tables: std.ArrayList(indexed.Table) = .empty;
     var snapshot: ?[]const u8 = null;
     var previous: ?[]const u8 = null;
     var wire_bytes: usize = 0;
@@ -191,17 +235,13 @@ fn discoverSelected(a: A, io: std.Io, endpoint: []const u8, catalog_table: []con
                 if (source_id != null) return error.UnsupportedSourceKind;
                 continue;
             }
-            _ = try table(hit._source.source);
             var binding = hit._source.source;
             binding.published_revision = hit._source.published_revision;
-            try sources.append(state, binding);
-            if (sources.items.len > 1000) return error.SourceCatalogBudgetExceeded;
+            try tables.append(state, try table(binding));
+            if (tables.items.len > 1000) return error.SourceCatalogBudgetExceeded;
         }
         if (result.hits.hits.len < 64) {
-            if (sources.items.len == 0) return error.NoConnectedSources;
-            var tables: std.ArrayList(indexed.Table) = .empty;
-            for (sources.items) |source| try tables.append(state, try table(source));
-            return std.json.Stringify.valueAlloc(a, .{ .version = @as(u32, 1), .endpoint = endpoint, .tables = tables.items, .principals = principals }, .{});
+            return formatCatalog(a, state, io, endpoint, tables.items, principals, output);
         }
     }
     return error.SourceCatalogBudgetExceeded;
@@ -218,7 +258,7 @@ pub fn validatePublication(a: A, io: std.Io, options: *const @import("options.zi
     const bytes = if (options.source_catalog) |path|
         try load(a, io, path)
     else
-        try discoverSelected(a, io, endpoint, options.source_table, options.table_token, options.source_principals.items, options.timeout_ms, null, expected.source_id);
+        try discoverSelected(a, io, endpoint, options.source_table, options.table_token, options.source_principals.items, options.timeout_ms, null, expected.source_id, .tables);
     defer a.free(bytes);
     const parsed = try std.json.parseFromSlice(indexed.Config, a, bytes, .{});
     defer parsed.deinit();

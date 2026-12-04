@@ -67,8 +67,8 @@ const help =
     \\      --all-artifacts       Search every configured text/artifact stream
     \\      --source-principal ID Additional local reader identity (repeatable)
     \\      --source-catalog FILE Portable source profile (no Cloud dependency)
-    \\      --cloud              Search authorized sources from antfly-cloud login
-    \\      --source NAME        Select connected source alias/ID (repeatable)
+    \\      --source-list        List catalog source IDs, aliases and status (also --json)
+    \\      --source NAME        Select by alias/ID (repeatable); use --source all for every source
     \\      --cloud-cli PATH     Cloud CLI executable (default antfly-cloud)
     \\      --table-config PATH  Versioned Antfly table connection JSON
     \\      --table NAME         Select a configured table (repeatable)
@@ -218,21 +218,25 @@ fn run(init: std.process.Init) !u8 {
     if (workspace_service and o.indexed()) return error.UnsupportedIndexedWorkspace;
     var cloud_session: ?grep.cloud.Session = null;
     defer if (cloud_session) |*session| session.deinit();
-    if (o.cloud and !o.help and !o.version and o.generate == null) {
-        cloud_session = try grep.cloud.Session.init(a, init.io, o.cloud_cli);
-        const session = &cloud_session.?;
-        o.cloud_session = session;
-        o.table_token = session.token();
-        o.table_config_json = try session.discover(persistent, o.timeout_ms);
+    const catalog_output: grep.catalog.Output = if (!o.source_list) .tables else if (o.json) .json else .text;
+    if (o.sourced() and !o.help and !o.version and o.generate == null and !o.pcre2_version) {
+        const discovered = if (o.source_catalog) |path|
+            try grep.catalog.loadOutput(persistent, init.io, path, catalog_output)
+        else if (o.source_endpoint) |endpoint|
+            try grep.catalog.discoverOutput(persistent, init.io, endpoint, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, null, catalog_output)
+        else cloud: {
+            cloud_session = try grep.cloud.Session.init(a, init.io, o.cloud_cli orelse "antfly-cloud");
+            const session = &cloud_session.?;
+            o.cloud_session = session;
+            o.table_token = session.token();
+            break :cloud try session.discoverOutput(persistent, o.timeout_ms, catalog_output);
+        };
+        if (o.source_list) {
+            try std.Io.File.stdout().writeStreamingAll(init.io, discovered);
+            return 0;
+        }
+        o.table_config_json = discovered;
     }
-
-    if (!o.help and !o.version and o.generate == null) if (o.source_catalog) |path| {
-        o.table_config_json = try grep.catalog.load(persistent, init.io, path);
-    };
-
-    if (!o.help and !o.version and o.generate == null) if (o.source_endpoint) |endpoint| {
-        o.table_config_json = try grep.catalog.discover(persistent, init.io, endpoint, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms);
-    };
 
     inline for (.{ "types", "types_not" }) |field| for (@field(o, field).items) |name| if (!grep.filetypes.known(&o, name)) return error.UnknownFileType;
     if (o.type_list) {

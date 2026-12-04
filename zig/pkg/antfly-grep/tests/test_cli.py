@@ -1497,6 +1497,14 @@ class CliTests(unittest.TestCase):
             self.assertEqual(request_path, "/api/v1/tables/source%20files/query")
             self.assertEqual(token, "Bearer independent-table-token")
             self.assertIn("source-one", json.dumps(body["filter_query"]))
+        listed = self.raw_cli("--source-list", "--json", "--source-catalog", path)
+        self.assertEqual(
+            json.loads(listed.stdout),
+            [{"id": "source-one", "alias": "manuals", "status": "searchable"}],
+        )
+        self.assertEqual(len(self.server.index_requests), 1)
+        result = self.raw_cli("--source-catalog", path, "--source", "all", "needle")
+        self.assertIn(b"needle", result.stdout)
         for state in ("stale", "syncing", "pending"):
             source["status"] = state
             self.write("catalog.json", json.dumps(catalog))
@@ -1510,7 +1518,7 @@ class CliTests(unittest.TestCase):
         result = self.raw_cli("--source-catalog", path, "needle", code=2)
         self.assertIn(b"SourceNotSearchable", result.stderr)
         result = self.raw_cli("--source-catalog", path, "--cloud", "needle", code=2)
-        self.assertIn(b"ConflictingCloudSourceOptions", result.stderr)
+        self.assertIn(b"UnknownFlag", result.stderr)
         self.raw_cli("--source-catalog", "missing.json", "--help")
         source.pop("valid_until")
         for missing in ("filter", "status"):

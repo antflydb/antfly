@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 ~/.codex/hooks/antfly_local_rg.py" }
+        ]
+      }
+    ]
+  }
+}

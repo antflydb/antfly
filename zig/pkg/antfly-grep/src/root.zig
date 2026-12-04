@@ -629,6 +629,8 @@ pub const Search = struct {
             if (self.shared_limits) |limits| limits.cancel.store(true, .monotonic);
         }
         if (self.options.json) try self.json(.{ .type = "error", .path = path, .message = @errorName(err) });
+        if (err == error.ReservedSourceSelectorAll and !self.options.no_messages)
+            std.debug.print("The catalog contains a source named 'all'. Use --source-list and select its other identifier, or rename it before using --source all.\n", .{});
         if (!self.options.no_messages) std.debug.print("antfly-grep: {s}: {s}\n", .{ path, @errorName(err) });
     }
     pub fn run(self: *Search) !u8 {
