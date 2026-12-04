@@ -345,3 +345,17 @@ Spiderbeetle ran PyTorch 2.14.1 on MPS using byte-identical probabilities from t
 ### Native two-block Metal request
 
 The local Metal development CLI completed the LSM request with the same 45 prompt IDs as all three fork runs. It streamed two finalized blocks, produced 512 output IDs in 25 passes and stopped at the length limit. The native request took 933.615 s after loading and prompt preparation, against the fork median of 494.783 s in 24 passes. The first native block was committed at 586.581 s after preparation, versus 233.240 s for the fork. From CLI entry the first commit was 600.903 s, the first visible text was 600.928 s, and completion was 947.938 s. The process reached 30,058,719,360 bytes of physical footprint and 5,390,745,600 bytes of RSS. The native Metal and CUDA token hashes differ on this prompt. [Native timings and hashes](diffusiongemma-metal-native-two-block.csv)
+
+### Native CUDA refinement with reference routing
+
+All five native runs below used the 11 prompt and 256 canvas IDs of the frozen Transformers CUDA fixture. Forcing CUDA's reference expert IDs and scaled weights at each of the 30 encoder and 30 decoder routers reduced first-logit relative L2 to 0.027166. This passes the 0.03 threshold only with reference routing supplied at runtime. With prior layers using the reference tables, the native selector independently matched 2,545/2,640 encoder and 60,125/61,440 decoder expert memberships before substitution.
+
+| Native CUDA first pass | Matching argmax / 256 | Relative L2 |
+|---|---:|---:|
+| Packed F32-expanded experts | 159 | 0.260621 |
+| Resident BF16 experts | 157 | 0.271825 |
+| Lower-index ties, packed experts | 126 | 0.256554 |
+| Lower-index ties, resident BF16 experts | 78 | 0.266639 |
+| Reference expert IDs and weights, packed experts | 227 | 0.027166 |
+
+A lower-index tie rule matches sampled CUDA expert sets on identical probabilities. Native activations introduce additional score differences. The end-to-end experiment leaves the native first-pass parity gate open.
