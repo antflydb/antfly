@@ -25,6 +25,11 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument(
+        "--conditioning-output",
+        type=Path,
+        help="Save four canvas rows and the conditioning MLP weights for native backend qualification",
+    )
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
         "--prompt", default="Explain how a log-structured merge tree stores writes."
@@ -51,6 +56,19 @@ def main():
         (1, model.config.canvas_length),
         generator=generator,
     ).to(args.device)
+    conditioning_rows = {}
+    if args.conditioning_output:
+        module = model.model.decoder.self_conditioning
+        positions = [0, 1, 127, 255]
+
+        def capture_conditioning(_module, inputs, output):
+            label = "second" if "first" in conditioning_rows else "first"
+            conditioning_rows[label] = inputs[0][0, positions].float().cpu()
+            conditioning_rows[label + "_expected"] = output[0, positions].float().cpu()
+            if label == "second":
+                conditioning_rows["signal"] = inputs[1][0, positions].float().cpu()
+
+        handle = module.register_forward_hook(capture_conditioning)
     with torch.inference_mode():
         first = model(input_ids=prompt, decoder_input_ids=canvas)
         cache = first.cache
@@ -76,6 +94,21 @@ def main():
         )
         if second.cache.get_seq_length() != expected_length:
             raise RuntimeError("self-conditioned refinement modified the cached prefix")
+        if args.conditioning_output:
+            handle.remove()
+            if "second_expected" not in conditioning_rows:
+                raise RuntimeError("missing second self-conditioning activation")
+            conditioning_rows.update(
+                {
+                    key: value.detach().float().cpu()
+                    for key, value in module.state_dict().items()
+                }
+            )
+            save_file(
+                conditioning_rows,
+                str(args.conditioning_output),
+                metadata={"rows": str(positions), "dtype": "bf16"},
+            )
         tensors = {
             "prompt_ids": prompt,
             "canvas_ids": canvas,

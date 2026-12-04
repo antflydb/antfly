@@ -18,6 +18,8 @@
 // the final argmax IDs once and supplies a fresh canvas for the next block.
 const std = @import("std");
 
+pub const model = @import("../architectures/diffusion_gemma.zig");
+
 pub const canvas_length = 256;
 pub const Tokens = [canvas_length]u32;
 pub const Entropies = [canvas_length]f32;

@@ -39,6 +39,7 @@ test {
     _ = document_token_classification;
     _ = ner;
     _ = block_diffusion;
+    _ = block_diffusion.model;
     _ = generation;
     _ = encoder_decoder;
     _ = rewriting;
