@@ -557,6 +557,13 @@ fn hashTaggedNativeTextDiagnostics(hasher: *Sha256, diagnostics: ?document_extra
             @intFromBool(value.extraction_complete),
             @intCast(@backingInt(value.semantic_coverage)),
         });
+        // Absent observations retain the fingerprints of stored older units.
+        if (value.glyph_mappings) |counts| {
+            hasher.update("glyph-mappings-v1");
+            hashU64(hasher, counts.direct);
+            hashU64(hasher, counts.fallback);
+            hashU64(hasher, counts.unresolved);
+        }
         hashU64(hasher, @intCast(value.actual_text_replacements));
         hashU64(hasher, @intCast(value.outside_page_runs));
         hashU64(hasher, @intCast(value.invisible_runs));
@@ -750,6 +757,18 @@ test "document unit fingerprint includes native quality diagnostics region style
         try std.testing.expect(!std.mem.eql(u8, metadata, fingerprint));
     }
 
+    var measured = enriched;
+    measured.native_text_diagnostics.?.glyph_mappings = .{};
+    const measured_fingerprint = try fingerprintAlloc(alloc, measured);
+    defer alloc.free(measured_fingerprint);
+    try std.testing.expect(!std.mem.eql(u8, metadata, measured_fingerprint));
+    inline for (.{ "direct", "fallback", "unresolved" }) |field| {
+        var loss = measured;
+        @field(loss.native_text_diagnostics.?.glyph_mappings.?, field) = 1;
+        const fingerprint = try fingerprintAlloc(alloc, loss);
+        defer alloc.free(fingerprint);
+        try std.testing.expect(!std.mem.eql(u8, measured_fingerprint, fingerprint));
+    }
     var partial_structure = enriched;
     partial_structure.native_text_diagnostics.?.actual_text_incomplete = true;
     const partial_fingerprint = try fingerprintAlloc(alloc, partial_structure);
