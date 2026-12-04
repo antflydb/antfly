@@ -438,7 +438,14 @@ def run(root, command, log, timeout, lease):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--timeout", type=int, default=1800)
+    # Cold unstripped client, kernel and physical-owner compiles are serialized
+    # under the native memory budget. The full archive build takes about an hour.
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=3600,
+        help="Time limit in seconds for each build phase",
+    )
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--profile", choices=PROFILES, default="sessions")
     parser.add_argument(
