@@ -73,3 +73,16 @@ The native feed-forward implementation now computes the post-attention residual,
 | Decoder 5, full | 0.002595 / 0.002595 | 0.003338 / 0.003338 |
 
 The CUDA comparison caught a scale-order error on encoder layer 0. Scaling one summand produced relative L2 error 11.239622. Scaling the whole sum lowered it to 0.003794. Metal used a byte-checked 71 MB subset of the shared weights, SHA-256 `381ae35c1ccca561f9da1d416e05f81dd1276a668a9dcfa0131f0e61017b219b`. CUDA loaded these weights from the full expert-Q4 checkpoint. The reference capture accepts `--layer-output-dir` and records expert IDs and weights for the subsequent routed-branch comparison. The native hardware test takes `ANTFLY_DIFFUSIONGEMMA_LAYER_FIXTURE_DIR` and `ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF`. End-to-end two-block generation still requires the routed branch and whole-model execution.
+
+### Expert router before the first refinement
+
+The native layer projects its post-attention residual to all 128 expert logits using the checkpoint's learned router scale, inverse square root of the hidden width and router matrix. The reference capture records the output of the router projection alongside the selected expert IDs and weights. Both GPU tests measured all 11 encoder rows and all 256 decoder rows from each sampled layer. Membership compares the eight highest native logits with the reference expert set, using ascending expert index to resolve native ties. The test continues to supply the routed expert output from the reference.
+
+| Side and layer | CUDA relative L2 | Metal relative L2 | Matching expert IDs on each GPU | Rows with exact top-eight membership |
+|---|---:|---:|---:|---:|
+| Encoder 0, sliding | 0.002334 | 0.002334 | 87 / 88 | 10 / 11 |
+| Encoder 5, full | 0.002117 | 0.002117 | 88 / 88 | 11 / 11 |
+| Decoder 0, sliding | 0.002485 | 0.002485 | 2,021 / 2,048 | 229 / 256 |
+| Decoder 5, full | 0.002129 | 0.002130 | 2,007 / 2,048 | 215 / 256 |
+
+A CPU replay isolated the arithmetic using the captured BF16 residual as input. F32 normalization, scaling and projection matched 2,004 of 2,048 selected IDs on decoder layer 5. Rounding the normalized activation, learned-channel product, hidden-width scaling and projection at their reference BF16 boundaries reproduced every captured logit and all eight selected IDs on every row of all four fixtures. This identifies a precision difference before expert execution. Metal loaded a byte-verified subset with SHA-256 `080835b8d848e112463385fb3049b0a110aa865c2651d94975905d16735d1e5f`. CUDA loaded the full expert-Q4 GGUF.

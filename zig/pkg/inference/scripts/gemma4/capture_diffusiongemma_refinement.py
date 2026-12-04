@@ -144,6 +144,9 @@ def capture_layer_outputs(network, directory):
         def save_attention(module, inputs, output):
             save("attention", output[0][0].float())
 
+        def save_router_logits(module, inputs, output):
+            save("router_logits", output.float())
+
         def save_router(module, inputs, output):
             save("residual", inputs[0].float())
             save("topk_ids", output[2].long())
@@ -163,6 +166,7 @@ def capture_layer_outputs(network, directory):
 
         stack.enter_context(layer.input_layernorm.register_forward_pre_hook(save_input))
         stack.enter_context(layer.self_attn.register_forward_hook(save_attention))
+        stack.enter_context(layer.router.proj.register_forward_hook(save_router_logits))
         stack.enter_context(layer.router.register_forward_hook(save_router))
         stack.enter_context(
             layer.post_feedforward_layernorm_1.register_forward_hook(save_shared)
@@ -193,6 +197,7 @@ def capture_layer_outputs(network, directory):
             "input",
             "attention",
             "residual",
+            "router_logits",
             "topk_ids",
             "topk_weights",
             "shared_output",

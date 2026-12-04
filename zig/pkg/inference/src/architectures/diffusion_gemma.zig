@@ -143,6 +143,9 @@ pub const LayerFeedForward = struct {
     gate: CT,
     up: CT,
     down: CT,
+    router_scale: CT,
+    router_weight: CT,
+    experts: u32,
     shared_post_norm: CT,
     post_norm: CT,
     encoder_scale: CT,
@@ -164,22 +167,26 @@ pub const LayerFeedForward = struct {
         result.intermediate = intermediate;
         result.epsilon = cfg.norm_eps;
         var buf: [96]u8 = undefined;
-        var loaded: [9]CT = undefined;
+        result.experts = cfg.num_local_experts;
+        if (result.experts == 0) return error.InvalidCheckpoint;
+        var loaded: [11]CT = undefined;
         var count: usize = 0;
         errdefer for (loaded[0..count]) |weight| cb.free(weight);
         inline for (.{
-            .{ "attention_norm", "post_attention_norm", .{width} },
-            .{ "pre_norm", "ffn_norm", .{width} },
-            .{ "gate", "ffn_gate", .{ intermediate, width } },
-            .{ "up", "ffn_up", .{ intermediate, width } },
-            .{ "down", "ffn_down", .{ width, intermediate } },
-            .{ "shared_post_norm", "post_ffw_norm_1", .{width} },
-            .{ "post_norm", "post_ffw_norm", .{width} },
-            .{ "encoder_scale", "enc_layer_output_scale", .{1} },
-            .{ "decoder_scale", "layer_output_scale", .{1} },
+            .{ "attention_norm", "post_attention_norm.weight", .{width} },
+            .{ "pre_norm", "ffn_norm.weight", .{width} },
+            .{ "gate", "ffn_gate.weight", .{ intermediate, width } },
+            .{ "up", "ffn_up.weight", .{ intermediate, width } },
+            .{ "down", "ffn_down.weight", .{ width, intermediate } },
+            .{ "router_scale", "ffn_gate_inp.scale", .{width} },
+            .{ "router_weight", "ffn_gate_inp.weight", .{ result.experts, width } },
+            .{ "shared_post_norm", "post_ffw_norm_1.weight", .{width} },
+            .{ "post_norm", "post_ffw_norm.weight", .{width} },
+            .{ "encoder_scale", "enc_layer_output_scale.weight", .{1} },
+            .{ "decoder_scale", "layer_output_scale.weight", .{1} },
         }) |entry| {
             const dims: [entry[2].len]i64 = entry[2];
-            @field(result, entry[0]) = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.{s}.weight", .{ layer, entry[1] }), &dims);
+            @field(result, entry[0]) = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ layer, entry[1] }), &dims);
             loaded[count] = @field(result, entry[0]);
             count += 1;
         }
@@ -187,13 +194,28 @@ pub const LayerFeedForward = struct {
     }
 
     pub fn deinit(self: LayerFeedForward, cb: *const ops.ComputeBackend) void {
-        inline for (.{ self.attention_norm, self.pre_norm, self.gate, self.up, self.down, self.shared_post_norm, self.post_norm, self.encoder_scale, self.decoder_scale }) |weight| cb.free(weight);
+        inline for (.{ self.attention_norm, self.pre_norm, self.gate, self.up, self.down, self.router_scale, self.router_weight, self.shared_post_norm, self.post_norm, self.encoder_scale, self.decoder_scale }) |weight| cb.free(weight);
     }
 
     pub fn attentionResidual(self: LayerFeedForward, cb: *const ops.ComputeBackend, input: CT, attention: CT) !CT {
         const normalized = try cb.rmsNorm(attention, self.attention_norm, self.width, self.epsilon);
         defer cb.free(normalized);
         return cb.residualAdd(input, normalized);
+    }
+
+    pub fn routerLogits(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
+        const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
+        if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
+        const normalized = try cb.rmsNorm(residual, self.router_scale, self.width, self.epsilon);
+        defer cb.free(normalized);
+        const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(self.width)));
+        const scaled = (try cb.multiplyScalar(normalized, factor)) orelse blk: {
+            const scalar = try cb.fromFloat32Shape(&.{factor}, &.{1});
+            defer cb.free(scalar);
+            break :blk try cb.multiply(normalized, scalar);
+        };
+        defer cb.free(scaled);
+        return cb.linearNoBias(scaled, self.router_weight, @intCast(dims[0]), self.width, self.experts);
     }
 
     pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
@@ -652,6 +674,37 @@ test "DiffusionGemma GGUF conditioning weights reproduce real checkpoint activat
     try checkOnDevice(fixture, compareCheckpointConditioning);
 }
 
+// Compare membership independently of the ordering of equal top-eight scores.
+fn compareTopExpertSets(cb: *const ops.ComputeBackend, logits: CT, reader: anytype, experts: usize, top_k: usize) !void {
+    const allocator = std.testing.allocator;
+    var expected = try reader.readTensor("topk_ids");
+    defer expected.deinit();
+    const scores = try cb.toFloat32(logits, allocator);
+    defer allocator.free(scores);
+    if (expected.dtype != .i64 or experts == 0 or top_k == 0 or scores.len % experts != 0) return error.InvalidFixture;
+    const ids = expected.asInt64();
+    const rows = scores.len / experts;
+    if (ids.len != rows * top_k or rows == 0) return error.InvalidFixture;
+    var matched: usize = 0;
+    var exact_rows: usize = 0;
+    for (0..rows) |row| {
+        const row_scores = scores[row * experts ..][0..experts];
+        const before = matched;
+        for (ids[row * top_k ..][0..top_k]) |id| {
+            const expert = std.math.cast(usize, id) orelse return error.InvalidFixture;
+            if (expert >= experts) return error.InvalidFixture;
+            var ahead: usize = 0;
+            for (row_scores, 0..) |other, j| {
+                if (other > row_scores[expert] or (other == row_scores[expert] and j < expert)) ahead += 1;
+            }
+            if (ahead < top_k) matched += 1;
+        }
+        if (matched == before + top_k) exact_rows += 1;
+    }
+    std.debug.print("DiffusionGemma {s} expert membership {d}/{d}, exact rows {d}/{d}\n", .{ @tagName(cb.kind()), matched, ids.len, exact_rows, rows });
+    try std.testing.expect(matched * 100 >= ids.len * 97);
+}
+
 fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !void {
     const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
     const allocator = std.testing.allocator;
@@ -676,6 +729,10 @@ fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !v
             defer cb.free(routed);
             const residual = try weights.attentionResidual(cb, input, attention);
             defer cb.free(residual);
+            const logits = try weights.routerLogits(cb, residual);
+            defer cb.free(logits);
+            try compareAttentionOutput(cb, logits, &reader, "router_logits");
+            try compareTopExpertSets(cb, logits, &reader, config.num_local_experts, config.num_experts_per_tok);
             const shared = try weights.sharedBranch(cb, residual);
             defer cb.free(shared);
             const output = try weights.finish(cb, residual, shared, routed, @field(LayerFeedForward.Side, side));
