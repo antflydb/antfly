@@ -18,6 +18,36 @@
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod request_admission;
+#[cfg(not(target_arch = "wasm32"))]
+pub use request_admission::{
+    ClientCapacityError, RequestAdmission, RequestAdmissionConfig, RequestAdmissionStats,
+    client_capacity_error,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Client {
+    /// Share a bounded request owner with this handle. Existing clones retain
+    /// their previous owner; clones created afterward share the supplied owner.
+    pub fn with_request_admission(mut self, admission: RequestAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub fn request_admission(&self) -> Option<&RequestAdmission> {
+        self.admission.as_ref()
+    }
+
+    /// Reject new and queued requests across every handle sharing this owner.
+    /// Active response bodies retain capacity until EOF, failure or drop.
+    pub fn close(&self) {
+        if let Some(owner) = &self.admission {
+            owner.close();
+        }
+    }
+}
+
 pub const MAX_ARTIFACT_SOURCES: usize = 64;
 
 #[test]
@@ -613,6 +643,16 @@ pub fn new_client(base_url: &str, http_client: reqwest::Client) -> Client {
     Client::new_with_client(&normalize_base_url(base_url), http_client)
 }
 
+fn owned_http_client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder
+        .pool_max_idle_per_host(RequestAdmissionConfig::default().max_active)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    builder
+}
+
 pub fn new_client_with_token(
     base_url: &str,
     token: &str,
@@ -622,7 +662,7 @@ pub fn new_client_with_token(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
-    let http_client = reqwest::Client::builder()
+    let http_client = owned_http_client_builder()
         .default_headers(headers)
         .build()?;
     Ok(new_client(base_url, http_client))

@@ -71374,6 +71374,11 @@ type ClientInterface interface {
 //
 // Corresponds with POST /ai/v1/chat/completions (the `ChatCompletions` operationId).
 func (c *Client) ChatCompletionsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewChatCompletionsRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71394,6 +71399,11 @@ func (c *Client) ChatCompletionsWithBody(ctx context.Context, contentType string
 //
 // Corresponds with POST /ai/v1/chat/completions (the `ChatCompletions` operationId).
 func (c *Client) ChatCompletions(ctx context.Context, body ChatCompletionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewChatCompletionsRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -71445,6 +71455,11 @@ func (c *Client) ChatCompletions(ctx context.Context, body ChatCompletionsJSONRe
 //
 // Corresponds with POST /ai/v1/chunk (the `ChunkText` operationId).
 func (c *Client) ChunkTextWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewChunkTextRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71496,6 +71511,11 @@ func (c *Client) ChunkTextWithBody(ctx context.Context, contentType string, body
 //
 // Corresponds with POST /ai/v1/chunk (the `ChunkText` operationId).
 func (c *Client) ChunkText(ctx context.Context, body ChunkTextJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewChunkTextRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -71515,6 +71535,11 @@ func (c *Client) ChunkText(ctx context.Context, body ChunkTextJSONRequestBody, r
 //
 // Corresponds with POST /ai/v1/decisions (the `Decide` operationId).
 func (c *Client) DecideWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDecideRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71534,6 +71559,11 @@ func (c *Client) DecideWithBody(ctx context.Context, contentType string, body io
 //
 // Corresponds with POST /ai/v1/decisions (the `Decide` operationId).
 func (c *Client) Decide(ctx context.Context, body DecideJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDecideRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -71606,6 +71636,11 @@ func (c *Client) Decide(ctx context.Context, body DecideJSONRequestBody, reqEdit
 //
 // Corresponds with POST /ai/v1/dictate (the `Dictate` operationId).
 func (c *Client) DictateWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDictateRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71678,6 +71713,11 @@ func (c *Client) DictateWithBody(ctx context.Context, contentType string, body i
 //
 // Corresponds with POST /ai/v1/dictate (the `Dictate` operationId).
 func (c *Client) Dictate(ctx context.Context, body DictateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDictateRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -71703,6 +71743,11 @@ func (c *Client) Dictate(ctx context.Context, body DictateJSONRequestBody, reqEd
 //
 // Corresponds with POST /ai/v1/embed (the `GenerateEmbeddings` operationId).
 func (c *Client) GenerateEmbeddingsWithBody(ctx context.Context, params *GenerateEmbeddingsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGenerateEmbeddingsRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71728,6 +71773,11 @@ func (c *Client) GenerateEmbeddingsWithBody(ctx context.Context, params *Generat
 //
 // Corresponds with POST /ai/v1/embed (the `GenerateEmbeddings` operationId).
 func (c *Client) GenerateEmbeddings(ctx context.Context, params *GenerateEmbeddingsParams, body GenerateEmbeddingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGenerateEmbeddingsRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -71754,6 +71804,11 @@ func (c *Client) GenerateEmbeddings(ctx context.Context, params *GenerateEmbeddi
 //
 // Corresponds with POST /ai/v1/embeddings (the `CreateEmbedding` operationId).
 func (c *Client) CreateEmbeddingWithBody(ctx context.Context, params *CreateEmbeddingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateEmbeddingRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71780,6 +71835,11 @@ func (c *Client) CreateEmbeddingWithBody(ctx context.Context, params *CreateEmbe
 //
 // Corresponds with POST /ai/v1/embeddings (the `CreateEmbedding` operationId).
 func (c *Client) CreateEmbedding(ctx context.Context, params *CreateEmbeddingParams, body CreateEmbeddingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateEmbeddingRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -71813,6 +71873,11 @@ func (c *Client) CreateEmbedding(ctx context.Context, params *CreateEmbeddingPar
 //
 // Corresponds with POST /ai/v1/extract (the `Extract` operationId).
 func (c *Client) ExtractWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExtractRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71846,6 +71911,11 @@ func (c *Client) ExtractWithBody(ctx context.Context, contentType string, body i
 //
 // Corresponds with POST /ai/v1/extract (the `Extract` operationId).
 func (c *Client) Extract(ctx context.Context, body ExtractJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExtractRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -71865,6 +71935,11 @@ func (c *Client) Extract(ctx context.Context, body ExtractJSONRequestBody, reqEd
 //
 // Corresponds with POST /ai/v1/extract/execute (the `ExecuteExtractDocumentRemote` operationId).
 func (c *Client) ExecuteExtractDocumentRemoteWithBody(ctx context.Context, params *ExecuteExtractDocumentRemoteParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteExtractDocumentRemoteRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71884,6 +71959,11 @@ func (c *Client) ExecuteExtractDocumentRemoteWithBody(ctx context.Context, param
 //
 // Corresponds with POST /ai/v1/extract/jobs (the `CreateExtractDocumentJob` operationId).
 func (c *Client) CreateExtractDocumentJobWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateExtractDocumentJobRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -71903,6 +71983,11 @@ func (c *Client) CreateExtractDocumentJobWithBody(ctx context.Context, contentTy
 //
 // Corresponds with POST /ai/v1/extract/jobs (the `CreateExtractDocumentJob` operationId).
 func (c *Client) CreateExtractDocumentJob(ctx context.Context, body CreateExtractDocumentJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateExtractDocumentJobRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -71918,6 +72003,11 @@ func (c *Client) CreateExtractDocumentJob(ctx context.Context, body CreateExtrac
 //
 // Corresponds with GET /ai/v1/extract/jobs/{job_id} (the `GetExtractDocumentJob` operationId).
 func (c *Client) GetExtractDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetExtractDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -71933,6 +72023,11 @@ func (c *Client) GetExtractDocumentJob(ctx context.Context, jobId string, reqEdi
 //
 // Corresponds with POST /ai/v1/extract/jobs/{job_id}/cancel (the `CancelExtractDocumentJob` operationId).
 func (c *Client) CancelExtractDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCancelExtractDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -71948,6 +72043,11 @@ func (c *Client) CancelExtractDocumentJob(ctx context.Context, jobId string, req
 //
 // Corresponds with GET /ai/v1/extract/jobs/{job_id}/events (the `EventsExtractDocumentJob` operationId).
 func (c *Client) EventsExtractDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEventsExtractDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -71965,6 +72065,11 @@ func (c *Client) EventsExtractDocumentJob(ctx context.Context, jobId string, req
 //
 // Corresponds with GET /ai/v1/extract/jobs/{job_id}/result (the `ResultExtractDocumentJob` operationId).
 func (c *Client) ResultExtractDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResultExtractDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -71980,6 +72085,11 @@ func (c *Client) ResultExtractDocumentJob(ctx context.Context, jobId string, req
 //
 // Corresponds with POST /ai/v1/extract/jobs/{job_id}/resume (the `ResumeExtractDocumentJob` operationId).
 func (c *Client) ResumeExtractDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResumeExtractDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -72038,6 +72148,11 @@ func (c *Client) ResumeExtractDocumentJob(ctx context.Context, jobId string, req
 //
 // Corresponds with POST /ai/v1/generate (the `GenerateContent` operationId).
 func (c *Client) GenerateContentWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGenerateContentRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72096,6 +72211,11 @@ func (c *Client) GenerateContentWithBody(ctx context.Context, contentType string
 //
 // Corresponds with POST /ai/v1/generate (the `GenerateContent` operationId).
 func (c *Client) GenerateContent(ctx context.Context, body GenerateContentJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGenerateContentRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72132,6 +72252,11 @@ func (c *Client) GenerateContent(ctx context.Context, body GenerateContentJSONRe
 //
 // Corresponds with POST /ai/v1/generate/batch (the `GenerateBatchContent` operationId).
 func (c *Client) GenerateBatchContentWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGenerateBatchContentRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72168,6 +72293,11 @@ func (c *Client) GenerateBatchContentWithBody(ctx context.Context, contentType s
 //
 // Corresponds with POST /ai/v1/generate/batch (the `GenerateBatchContent` operationId).
 func (c *Client) GenerateBatchContent(ctx context.Context, body GenerateBatchContentJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGenerateBatchContentRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72209,6 +72339,11 @@ func (c *Client) GenerateBatchContent(ctx context.Context, body GenerateBatchCon
 //
 // Corresponds with POST /ai/v1/generate/context/checkpoint (the `PrepareNativeKvCheckpoint` operationId).
 func (c *Client) PrepareNativeKvCheckpointWithBody(ctx context.Context, params *PrepareNativeKvCheckpointParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareNativeKvCheckpointRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72250,6 +72385,11 @@ func (c *Client) PrepareNativeKvCheckpointWithBody(ctx context.Context, params *
 //
 // Corresponds with POST /ai/v1/generate/context/checkpoint (the `PrepareNativeKvCheckpoint` operationId).
 func (c *Client) PrepareNativeKvCheckpoint(ctx context.Context, params *PrepareNativeKvCheckpointParams, body PrepareNativeKvCheckpointJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareNativeKvCheckpointRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -72275,6 +72415,11 @@ func (c *Client) PrepareNativeKvCheckpoint(ctx context.Context, params *PrepareN
 //
 // Corresponds with POST /ai/v1/generate/context/prepare (the `PrepareChatContext` operationId).
 func (c *Client) PrepareChatContextWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareChatContextRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72300,6 +72445,11 @@ func (c *Client) PrepareChatContextWithBody(ctx context.Context, contentType str
 //
 // Corresponds with POST /ai/v1/generate/context/prepare (the `PrepareChatContext` operationId).
 func (c *Client) PrepareChatContext(ctx context.Context, body PrepareChatContextJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareChatContextRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72333,6 +72483,11 @@ func (c *Client) PrepareChatContext(ctx context.Context, body PrepareChatContext
 //
 // Corresponds with POST /ai/v1/generate/context/resume (the `ResumeNativeKvCheckpoint` operationId).
 func (c *Client) ResumeNativeKvCheckpointWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResumeNativeKvCheckpointRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72392,6 +72547,11 @@ func (c *Client) ResumeNativeKvCheckpointWithBody(ctx context.Context, contentTy
 //
 // Corresponds with GET /ai/v1/models (the `ListModels` operationId).
 func (c *Client) ListModels(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListModelsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -72409,6 +72569,11 @@ func (c *Client) ListModels(ctx context.Context, reqEditors ...RequestEditorFn) 
 //
 // Corresponds with GET /ai/v1/models/instances (the `ListModelInstances` operationId).
 func (c *Client) ListModelInstances(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListModelInstancesRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -72428,6 +72593,11 @@ func (c *Client) ListModelInstances(ctx context.Context, reqEditors ...RequestEd
 //
 // Corresponds with POST /ai/v1/models/instances (the `LoadModelInstance` operationId).
 func (c *Client) LoadModelInstanceWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLoadModelInstanceRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72447,6 +72617,11 @@ func (c *Client) LoadModelInstanceWithBody(ctx context.Context, contentType stri
 //
 // Corresponds with POST /ai/v1/models/instances (the `LoadModelInstance` operationId).
 func (c *Client) LoadModelInstance(ctx context.Context, body LoadModelInstanceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLoadModelInstanceRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72464,6 +72639,11 @@ func (c *Client) LoadModelInstance(ctx context.Context, body LoadModelInstanceJS
 //
 // Corresponds with DELETE /ai/v1/models/instances/{instance_id} (the `UnloadModelInstance` operationId).
 func (c *Client) UnloadModelInstance(ctx context.Context, instanceId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnloadModelInstanceRequest(c.Server, instanceId)
 	if err != nil {
 		return nil, err
@@ -72528,6 +72708,11 @@ func (c *Client) UnloadModelInstance(ctx context.Context, instanceId string, req
 //
 // Corresponds with POST /ai/v1/read (the `ReadImages` operationId).
 func (c *Client) ReadImagesWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReadImagesRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72592,6 +72777,11 @@ func (c *Client) ReadImagesWithBody(ctx context.Context, contentType string, bod
 //
 // Corresponds with POST /ai/v1/read (the `ReadImages` operationId).
 func (c *Client) ReadImages(ctx context.Context, body ReadImagesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReadImagesRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72611,6 +72801,11 @@ func (c *Client) ReadImages(ctx context.Context, body ReadImagesJSONRequestBody,
 //
 // Corresponds with POST /ai/v1/read/execute (the `ExecuteReadDocumentRemote` operationId).
 func (c *Client) ExecuteReadDocumentRemoteWithBody(ctx context.Context, params *ExecuteReadDocumentRemoteParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteReadDocumentRemoteRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72630,6 +72825,11 @@ func (c *Client) ExecuteReadDocumentRemoteWithBody(ctx context.Context, params *
 //
 // Corresponds with POST /ai/v1/read/jobs (the `CreateReadDocumentJob` operationId).
 func (c *Client) CreateReadDocumentJobWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateReadDocumentJobRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72649,6 +72849,11 @@ func (c *Client) CreateReadDocumentJobWithBody(ctx context.Context, contentType 
 //
 // Corresponds with POST /ai/v1/read/jobs (the `CreateReadDocumentJob` operationId).
 func (c *Client) CreateReadDocumentJob(ctx context.Context, body CreateReadDocumentJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateReadDocumentJobRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72664,6 +72869,11 @@ func (c *Client) CreateReadDocumentJob(ctx context.Context, body CreateReadDocum
 //
 // Corresponds with GET /ai/v1/read/jobs/{job_id} (the `GetReadDocumentJob` operationId).
 func (c *Client) GetReadDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetReadDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -72679,6 +72889,11 @@ func (c *Client) GetReadDocumentJob(ctx context.Context, jobId string, reqEditor
 //
 // Corresponds with POST /ai/v1/read/jobs/{job_id}/cancel (the `CancelReadDocumentJob` operationId).
 func (c *Client) CancelReadDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCancelReadDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -72694,6 +72909,11 @@ func (c *Client) CancelReadDocumentJob(ctx context.Context, jobId string, reqEdi
 //
 // Corresponds with GET /ai/v1/read/jobs/{job_id}/events (the `EventsReadDocumentJob` operationId).
 func (c *Client) EventsReadDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEventsReadDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -72711,6 +72931,11 @@ func (c *Client) EventsReadDocumentJob(ctx context.Context, jobId string, reqEdi
 //
 // Corresponds with GET /ai/v1/read/jobs/{job_id}/result (the `ResultReadDocumentJob` operationId).
 func (c *Client) ResultReadDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResultReadDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -72726,6 +72951,11 @@ func (c *Client) ResultReadDocumentJob(ctx context.Context, jobId string, reqEdi
 //
 // Corresponds with POST /ai/v1/read/jobs/{job_id}/resume (the `ResumeReadDocumentJob` operationId).
 func (c *Client) ResumeReadDocumentJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResumeReadDocumentJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -72769,6 +72999,11 @@ func (c *Client) ResumeReadDocumentJob(ctx context.Context, jobId string, reqEdi
 //
 // Corresponds with POST /ai/v1/rerank (the `RerankDocuments` operationId).
 func (c *Client) RerankDocumentsWithBody(ctx context.Context, params *RerankDocumentsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRerankDocumentsRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72812,6 +73047,11 @@ func (c *Client) RerankDocumentsWithBody(ctx context.Context, params *RerankDocu
 //
 // Corresponds with POST /ai/v1/rerank (the `RerankDocuments` operationId).
 func (c *Client) RerankDocuments(ctx context.Context, params *RerankDocumentsParams, body RerankDocumentsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRerankDocumentsRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -72844,6 +73084,11 @@ func (c *Client) RerankDocuments(ctx context.Context, params *RerankDocumentsPar
 //
 // Corresponds with POST /ai/v1/rewrite (the `RewriteText` operationId).
 func (c *Client) RewriteTextWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRewriteTextRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72876,6 +73121,11 @@ func (c *Client) RewriteTextWithBody(ctx context.Context, contentType string, bo
 //
 // Corresponds with POST /ai/v1/rewrite (the `RewriteText` operationId).
 func (c *Client) RewriteText(ctx context.Context, body RewriteTextJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRewriteTextRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72893,6 +73143,11 @@ func (c *Client) RewriteText(ctx context.Context, body RewriteTextJSONRequestBod
 //
 // Corresponds with POST /ai/v1/synthesize (the `SynthesizeSpeech` operationId).
 func (c *Client) SynthesizeSpeechWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSynthesizeSpeechRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72910,6 +73165,11 @@ func (c *Client) SynthesizeSpeechWithBody(ctx context.Context, contentType strin
 //
 // Corresponds with POST /ai/v1/synthesize (the `SynthesizeSpeech` operationId).
 func (c *Client) SynthesizeSpeech(ctx context.Context, body SynthesizeSpeechJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSynthesizeSpeechRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72942,6 +73202,11 @@ func (c *Client) SynthesizeSpeech(ctx context.Context, body SynthesizeSpeechJSON
 //
 // Corresponds with POST /ai/v1/transcription/sessions (the `CreateTranscriptionSession` operationId).
 func (c *Client) CreateTranscriptionSessionWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTranscriptionSessionRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -72974,6 +73239,11 @@ func (c *Client) CreateTranscriptionSessionWithBody(ctx context.Context, content
 //
 // Corresponds with POST /ai/v1/transcription/sessions (the `CreateTranscriptionSession` operationId).
 func (c *Client) CreateTranscriptionSession(ctx context.Context, body CreateTranscriptionSessionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTranscriptionSessionRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -72991,6 +73261,11 @@ func (c *Client) CreateTranscriptionSession(ctx context.Context, body CreateTran
 //
 // Corresponds with DELETE /ai/v1/transcription/sessions/{session_id} (the `DeleteTranscriptionSession` operationId).
 func (c *Client) DeleteTranscriptionSession(ctx context.Context, sessionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteTranscriptionSessionRequest(c.Server, sessionId)
 	if err != nil {
 		return nil, err
@@ -73006,6 +73281,11 @@ func (c *Client) DeleteTranscriptionSession(ctx context.Context, sessionId strin
 //
 // Corresponds with GET /ai/v1/transcription/sessions/{session_id} (the `GetTranscriptionSession` operationId).
 func (c *Client) GetTranscriptionSession(ctx context.Context, sessionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTranscriptionSessionRequest(c.Server, sessionId)
 	if err != nil {
 		return nil, err
@@ -73043,6 +73323,11 @@ func (c *Client) GetTranscriptionSession(ctx context.Context, sessionId string, 
 //
 // Corresponds with POST /ai/v1/transcription/sessions/{session_id}/audio (the `AppendTranscriptionAudio` operationId).
 func (c *Client) AppendTranscriptionAudioWithBody(ctx context.Context, sessionId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAppendTranscriptionAudioRequestWithBody(c.Server, sessionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73080,6 +73365,11 @@ func (c *Client) AppendTranscriptionAudioWithBody(ctx context.Context, sessionId
 //
 // Corresponds with POST /ai/v1/transcription/sessions/{session_id}/audio (the `AppendTranscriptionAudio` operationId).
 func (c *Client) AppendTranscriptionAudio(ctx context.Context, sessionId string, body AppendTranscriptionAudioJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAppendTranscriptionAudioRequest(c.Server, sessionId, body)
 	if err != nil {
 		return nil, err
@@ -73103,6 +73393,11 @@ func (c *Client) AppendTranscriptionAudio(ctx context.Context, sessionId string,
 //
 // Corresponds with GET /ai/v1/transcription/sessions/{session_id}/events (the `StreamTranscriptionSessionEvents` operationId).
 func (c *Client) StreamTranscriptionSessionEvents(ctx context.Context, sessionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStreamTranscriptionSessionEventsRequest(c.Server, sessionId)
 	if err != nil {
 		return nil, err
@@ -73132,6 +73427,11 @@ func (c *Client) StreamTranscriptionSessionEvents(ctx context.Context, sessionId
 //
 // Corresponds with POST /ai/v1/transcription/sessions/{session_id}/stream (the `StreamTranscriptionAudio` operationId).
 func (c *Client) StreamTranscriptionAudioWithBody(ctx context.Context, sessionId string, params *StreamTranscriptionAudioParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStreamTranscriptionAudioRequestWithBody(c.Server, sessionId, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73149,6 +73449,11 @@ func (c *Client) StreamTranscriptionAudioWithBody(ctx context.Context, sessionId
 //
 // Corresponds with GET /auth/v1/me (the `GetCurrentUser` operationId).
 func (c *Client) GetCurrentUser(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetCurrentUserRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -73166,6 +73471,11 @@ func (c *Client) GetCurrentUser(ctx context.Context, reqEditors ...RequestEditor
 //
 // Corresponds with GET /auth/v1/subjects (the `ListAuthSubjects` operationId).
 func (c *Client) ListAuthSubjects(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListAuthSubjectsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -73183,6 +73493,11 @@ func (c *Client) ListAuthSubjects(ctx context.Context, reqEditors ...RequestEdit
 //
 // Corresponds with GET /auth/v1/subjects/{subject}/row-filters (the `ListSubjectRowFilters` operationId).
 func (c *Client) ListSubjectRowFilters(ctx context.Context, subject SubjectPathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListSubjectRowFiltersRequest(c.Server, subject)
 	if err != nil {
 		return nil, err
@@ -73200,6 +73515,11 @@ func (c *Client) ListSubjectRowFilters(ctx context.Context, subject SubjectPathP
 //
 // Corresponds with DELETE /auth/v1/subjects/{subject}/row-filters/{table} (the `RemoveSubjectRowFilter` operationId).
 func (c *Client) RemoveSubjectRowFilter(ctx context.Context, subject SubjectPathParameter, table string, params *RemoveSubjectRowFilterParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRemoveSubjectRowFilterRequest(c.Server, subject, table, params)
 	if err != nil {
 		return nil, err
@@ -73217,6 +73537,11 @@ func (c *Client) RemoveSubjectRowFilter(ctx context.Context, subject SubjectPath
 //
 // Corresponds with GET /auth/v1/subjects/{subject}/row-filters/{table} (the `GetSubjectRowFilter` operationId).
 func (c *Client) GetSubjectRowFilter(ctx context.Context, subject SubjectPathParameter, table string, params *GetSubjectRowFilterParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetSubjectRowFilterRequest(c.Server, subject, table, params)
 	if err != nil {
 		return nil, err
@@ -73236,6 +73561,11 @@ func (c *Client) GetSubjectRowFilter(ctx context.Context, subject SubjectPathPar
 //
 // Corresponds with PUT /auth/v1/subjects/{subject}/row-filters/{table} (the `SetSubjectRowFilter` operationId).
 func (c *Client) SetSubjectRowFilterWithBody(ctx context.Context, subject SubjectPathParameter, table string, params *SetSubjectRowFilterParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetSubjectRowFilterRequestWithBody(c.Server, subject, table, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73255,6 +73585,11 @@ func (c *Client) SetSubjectRowFilterWithBody(ctx context.Context, subject Subjec
 //
 // Corresponds with PUT /auth/v1/subjects/{subject}/row-filters/{table} (the `SetSubjectRowFilter` operationId).
 func (c *Client) SetSubjectRowFilter(ctx context.Context, subject SubjectPathParameter, table string, params *SetSubjectRowFilterParams, body SetSubjectRowFilterJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetSubjectRowFilterRequest(c.Server, subject, table, params, body)
 	if err != nil {
 		return nil, err
@@ -73272,6 +73607,11 @@ func (c *Client) SetSubjectRowFilter(ctx context.Context, subject SubjectPathPar
 //
 // Corresponds with GET /auth/v1/users (the `ListUsers` operationId).
 func (c *Client) ListUsers(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListUsersRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -73289,6 +73629,11 @@ func (c *Client) ListUsers(ctx context.Context, reqEditors ...RequestEditorFn) (
 //
 // Corresponds with DELETE /auth/v1/users/{userName} (the `DeleteUser` operationId).
 func (c *Client) DeleteUser(ctx context.Context, userName UserNamePathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteUserRequest(c.Server, userName)
 	if err != nil {
 		return nil, err
@@ -73306,6 +73651,11 @@ func (c *Client) DeleteUser(ctx context.Context, userName UserNamePathParameter,
 //
 // Corresponds with GET /auth/v1/users/{userName} (the `GetUserByName` operationId).
 func (c *Client) GetUserByName(ctx context.Context, userName UserNamePathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetUserByNameRequest(c.Server, userName)
 	if err != nil {
 		return nil, err
@@ -73325,6 +73675,11 @@ func (c *Client) GetUserByName(ctx context.Context, userName UserNamePathParamet
 //
 // Corresponds with POST /auth/v1/users/{userName} (the `CreateUser` operationId).
 func (c *Client) CreateUserWithBody(ctx context.Context, userName UserNamePathParameter, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateUserRequestWithBody(c.Server, userName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73344,6 +73699,11 @@ func (c *Client) CreateUserWithBody(ctx context.Context, userName UserNamePathPa
 //
 // Corresponds with POST /auth/v1/users/{userName} (the `CreateUser` operationId).
 func (c *Client) CreateUser(ctx context.Context, userName UserNamePathParameter, body CreateUserJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateUserRequest(c.Server, userName, body)
 	if err != nil {
 		return nil, err
@@ -73361,6 +73721,11 @@ func (c *Client) CreateUser(ctx context.Context, userName UserNamePathParameter,
 //
 // Corresponds with GET /auth/v1/users/{userName}/api-keys (the `ListApiKeys` operationId).
 func (c *Client) ListApiKeys(ctx context.Context, userName UserNamePathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListApiKeysRequest(c.Server, userName)
 	if err != nil {
 		return nil, err
@@ -73380,6 +73745,11 @@ func (c *Client) ListApiKeys(ctx context.Context, userName UserNamePathParameter
 //
 // Corresponds with POST /auth/v1/users/{userName}/api-keys (the `CreateApiKey` operationId).
 func (c *Client) CreateApiKeyWithBody(ctx context.Context, userName UserNamePathParameter, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateApiKeyRequestWithBody(c.Server, userName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73399,6 +73769,11 @@ func (c *Client) CreateApiKeyWithBody(ctx context.Context, userName UserNamePath
 //
 // Corresponds with POST /auth/v1/users/{userName}/api-keys (the `CreateApiKey` operationId).
 func (c *Client) CreateApiKey(ctx context.Context, userName UserNamePathParameter, body CreateApiKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateApiKeyRequest(c.Server, userName, body)
 	if err != nil {
 		return nil, err
@@ -73416,6 +73791,11 @@ func (c *Client) CreateApiKey(ctx context.Context, userName UserNamePathParamete
 //
 // Corresponds with DELETE /auth/v1/users/{userName}/api-keys/{keyId} (the `DeleteApiKey` operationId).
 func (c *Client) DeleteApiKey(ctx context.Context, userName UserNamePathParameter, keyId KeyIdPathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteApiKeyRequest(c.Server, userName, keyId)
 	if err != nil {
 		return nil, err
@@ -73435,6 +73815,11 @@ func (c *Client) DeleteApiKey(ctx context.Context, userName UserNamePathParamete
 //
 // Corresponds with PUT /auth/v1/users/{userName}/password (the `UpdateUserPassword` operationId).
 func (c *Client) UpdateUserPasswordWithBody(ctx context.Context, userName UserNamePathParameter, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateUserPasswordRequestWithBody(c.Server, userName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73454,6 +73839,11 @@ func (c *Client) UpdateUserPasswordWithBody(ctx context.Context, userName UserNa
 //
 // Corresponds with PUT /auth/v1/users/{userName}/password (the `UpdateUserPassword` operationId).
 func (c *Client) UpdateUserPassword(ctx context.Context, userName UserNamePathParameter, body UpdateUserPasswordJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateUserPasswordRequest(c.Server, userName, body)
 	if err != nil {
 		return nil, err
@@ -73471,6 +73861,11 @@ func (c *Client) UpdateUserPassword(ctx context.Context, userName UserNamePathPa
 //
 // Corresponds with DELETE /auth/v1/users/{userName}/permissions (the `RemovePermissionFromUser` operationId).
 func (c *Client) RemovePermissionFromUser(ctx context.Context, userName UserNamePathParameter, params *RemovePermissionFromUserParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRemovePermissionFromUserRequest(c.Server, userName, params)
 	if err != nil {
 		return nil, err
@@ -73488,6 +73883,11 @@ func (c *Client) RemovePermissionFromUser(ctx context.Context, userName UserName
 //
 // Corresponds with GET /auth/v1/users/{userName}/permissions (the `GetUserPermissions` operationId).
 func (c *Client) GetUserPermissions(ctx context.Context, userName UserNamePathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetUserPermissionsRequest(c.Server, userName)
 	if err != nil {
 		return nil, err
@@ -73507,6 +73907,11 @@ func (c *Client) GetUserPermissions(ctx context.Context, userName UserNamePathPa
 //
 // Corresponds with POST /auth/v1/users/{userName}/permissions (the `AddPermissionToUser` operationId).
 func (c *Client) AddPermissionToUserWithBody(ctx context.Context, userName UserNamePathParameter, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAddPermissionToUserRequestWithBody(c.Server, userName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73526,6 +73931,11 @@ func (c *Client) AddPermissionToUserWithBody(ctx context.Context, userName UserN
 //
 // Corresponds with POST /auth/v1/users/{userName}/permissions (the `AddPermissionToUser` operationId).
 func (c *Client) AddPermissionToUser(ctx context.Context, userName UserNamePathParameter, body AddPermissionToUserJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAddPermissionToUserRequest(c.Server, userName, body)
 	if err != nil {
 		return nil, err
@@ -73543,6 +73953,11 @@ func (c *Client) AddPermissionToUser(ctx context.Context, userName UserNamePathP
 //
 // Corresponds with DELETE /auth/v1/users/{userName}/roles (the `RemoveRoleFromUser` operationId).
 func (c *Client) RemoveRoleFromUser(ctx context.Context, userName UserNamePathParameter, params *RemoveRoleFromUserParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRemoveRoleFromUserRequest(c.Server, userName, params)
 	if err != nil {
 		return nil, err
@@ -73560,6 +73975,11 @@ func (c *Client) RemoveRoleFromUser(ctx context.Context, userName UserNamePathPa
 //
 // Corresponds with GET /auth/v1/users/{userName}/roles (the `ListUserRoles` operationId).
 func (c *Client) ListUserRoles(ctx context.Context, userName UserNamePathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListUserRolesRequest(c.Server, userName)
 	if err != nil {
 		return nil, err
@@ -73579,6 +73999,11 @@ func (c *Client) ListUserRoles(ctx context.Context, userName UserNamePathParamet
 //
 // Corresponds with POST /auth/v1/users/{userName}/roles (the `AddRoleToUser` operationId).
 func (c *Client) AddRoleToUserWithBody(ctx context.Context, userName UserNamePathParameter, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAddRoleToUserRequestWithBody(c.Server, userName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73598,6 +74023,11 @@ func (c *Client) AddRoleToUserWithBody(ctx context.Context, userName UserNamePat
 //
 // Corresponds with POST /auth/v1/users/{userName}/roles (the `AddRoleToUser` operationId).
 func (c *Client) AddRoleToUser(ctx context.Context, userName UserNamePathParameter, body AddRoleToUserJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAddRoleToUserRequest(c.Server, userName, body)
 	if err != nil {
 		return nil, err
@@ -73615,6 +74045,11 @@ func (c *Client) AddRoleToUser(ctx context.Context, userName UserNamePathParamet
 //
 // Corresponds with GET /auth/v1/users/{userName}/row-filters (the `ListRowFilters` operationId).
 func (c *Client) ListRowFilters(ctx context.Context, userName UserNamePathParameter, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListRowFiltersRequest(c.Server, userName)
 	if err != nil {
 		return nil, err
@@ -73632,6 +74067,11 @@ func (c *Client) ListRowFilters(ctx context.Context, userName UserNamePathParame
 //
 // Corresponds with DELETE /auth/v1/users/{userName}/row-filters/{table} (the `RemoveRowFilter` operationId).
 func (c *Client) RemoveRowFilter(ctx context.Context, userName UserNamePathParameter, table string, params *RemoveRowFilterParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRemoveRowFilterRequest(c.Server, userName, table, params)
 	if err != nil {
 		return nil, err
@@ -73649,6 +74089,11 @@ func (c *Client) RemoveRowFilter(ctx context.Context, userName UserNamePathParam
 //
 // Corresponds with GET /auth/v1/users/{userName}/row-filters/{table} (the `GetRowFilter` operationId).
 func (c *Client) GetRowFilter(ctx context.Context, userName UserNamePathParameter, table string, params *GetRowFilterParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetRowFilterRequest(c.Server, userName, table, params)
 	if err != nil {
 		return nil, err
@@ -73668,6 +74113,11 @@ func (c *Client) GetRowFilter(ctx context.Context, userName UserNamePathParamete
 //
 // Corresponds with PUT /auth/v1/users/{userName}/row-filters/{table} (the `SetRowFilter` operationId).
 func (c *Client) SetRowFilterWithBody(ctx context.Context, userName UserNamePathParameter, table string, params *SetRowFilterParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetRowFilterRequestWithBody(c.Server, userName, table, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73687,6 +74137,11 @@ func (c *Client) SetRowFilterWithBody(ctx context.Context, userName UserNamePath
 //
 // Corresponds with PUT /auth/v1/users/{userName}/row-filters/{table} (the `SetRowFilter` operationId).
 func (c *Client) SetRowFilter(ctx context.Context, userName UserNamePathParameter, table string, params *SetRowFilterParams, body SetRowFilterJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetRowFilterRequest(c.Server, userName, table, params, body)
 	if err != nil {
 		return nil, err
@@ -73712,6 +74167,11 @@ func (c *Client) SetRowFilter(ctx context.Context, userName UserNamePathParamete
 //
 // Corresponds with POST /db/v1/agents/query-builder (the `QueryBuilderAgent` operationId).
 func (c *Client) QueryBuilderAgentWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryBuilderAgentRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73737,6 +74197,11 @@ func (c *Client) QueryBuilderAgentWithBody(ctx context.Context, contentType stri
 //
 // Corresponds with POST /db/v1/agents/query-builder (the `QueryBuilderAgent` operationId).
 func (c *Client) QueryBuilderAgent(ctx context.Context, body QueryBuilderAgentJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryBuilderAgentRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -73773,6 +74238,11 @@ func (c *Client) QueryBuilderAgent(ctx context.Context, body QueryBuilderAgentJS
 //
 // Corresponds with POST /db/v1/agents/research (the `ResearchAgent` operationId).
 func (c *Client) ResearchAgentWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResearchAgentRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73809,6 +74279,11 @@ func (c *Client) ResearchAgentWithBody(ctx context.Context, contentType string, 
 //
 // Corresponds with POST /db/v1/agents/research (the `ResearchAgent` operationId).
 func (c *Client) ResearchAgent(ctx context.Context, body ResearchAgentJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResearchAgentRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -73831,6 +74306,11 @@ func (c *Client) ResearchAgent(ctx context.Context, body ResearchAgentJSONReques
 //
 // Corresponds with POST /db/v1/agents/research/jobs (the `StartResearchJob` operationId).
 func (c *Client) StartResearchJobWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartResearchJobRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73853,6 +74333,11 @@ func (c *Client) StartResearchJobWithBody(ctx context.Context, contentType strin
 //
 // Corresponds with POST /db/v1/agents/research/jobs (the `StartResearchJob` operationId).
 func (c *Client) StartResearchJob(ctx context.Context, body StartResearchJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartResearchJobRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -73868,6 +74353,11 @@ func (c *Client) StartResearchJob(ctx context.Context, body StartResearchJobJSON
 //
 // Corresponds with GET /db/v1/agents/research/jobs/{jobId} (the `GetResearchJob` operationId).
 func (c *Client) GetResearchJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetResearchJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -73889,6 +74379,11 @@ func (c *Client) GetResearchJob(ctx context.Context, jobId string, reqEditors ..
 //
 // Corresponds with POST /db/v1/agents/research/jobs/{jobId}/advance (the `AdvanceResearchJob` operationId).
 func (c *Client) AdvanceResearchJobWithBody(ctx context.Context, jobId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceResearchJobRequestWithBody(c.Server, jobId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -73910,6 +74405,11 @@ func (c *Client) AdvanceResearchJobWithBody(ctx context.Context, jobId string, c
 //
 // Corresponds with POST /db/v1/agents/research/jobs/{jobId}/advance (the `AdvanceResearchJob` operationId).
 func (c *Client) AdvanceResearchJob(ctx context.Context, jobId string, body AdvanceResearchJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceResearchJobRequest(c.Server, jobId, body)
 	if err != nil {
 		return nil, err
@@ -73925,6 +74425,11 @@ func (c *Client) AdvanceResearchJob(ctx context.Context, jobId string, body Adva
 //
 // Corresponds with POST /db/v1/agents/research/jobs/{jobId}/cancel (the `CancelResearchJob` operationId).
 func (c *Client) CancelResearchJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCancelResearchJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -73973,6 +74478,11 @@ func (c *Client) CancelResearchJob(ctx context.Context, jobId string, reqEditors
 //
 // Corresponds with POST /db/v1/agents/retrieval (the `RetrievalAgent` operationId).
 func (c *Client) RetrievalAgentWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetrievalAgentRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74021,6 +74531,11 @@ func (c *Client) RetrievalAgentWithBody(ctx context.Context, contentType string,
 //
 // Corresponds with POST /db/v1/agents/retrieval (the `RetrievalAgent` operationId).
 func (c *Client) RetrievalAgent(ctx context.Context, body RetrievalAgentJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetrievalAgentRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -74063,6 +74578,11 @@ func (c *Client) RetrievalAgent(ctx context.Context, body RetrievalAgentJSONRequ
 //
 // Corresponds with POST /db/v1/backup (the `Backup` operationId).
 func (c *Client) BackupWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBackupRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74105,6 +74625,11 @@ func (c *Client) BackupWithBody(ctx context.Context, contentType string, body io
 //
 // Corresponds with POST /db/v1/backup (the `Backup` operationId).
 func (c *Client) Backup(ctx context.Context, body BackupJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBackupRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -74125,6 +74650,11 @@ func (c *Client) Backup(ctx context.Context, body BackupJSONRequestBody, reqEdit
 //
 // Corresponds with GET /db/v1/backups (the `ListBackups` operationId).
 func (c *Client) ListBackups(ctx context.Context, params *ListBackupsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListBackupsRequest(c.Server, params)
 	if err != nil {
 		return nil, err
@@ -74153,6 +74683,11 @@ func (c *Client) ListBackups(ctx context.Context, params *ListBackupsParams, req
 //
 // Corresponds with POST /db/v1/batch (the `MultiBatchWrite` operationId).
 func (c *Client) MultiBatchWriteWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMultiBatchWriteRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74181,6 +74716,11 @@ func (c *Client) MultiBatchWriteWithBody(ctx context.Context, contentType string
 //
 // Corresponds with POST /db/v1/batch (the `MultiBatchWrite` operationId).
 func (c *Client) MultiBatchWrite(ctx context.Context, body MultiBatchWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMultiBatchWriteRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -74198,6 +74738,11 @@ func (c *Client) MultiBatchWrite(ctx context.Context, body MultiBatchWriteJSONRe
 //
 // Corresponds with POST /db/v1/changefeeds (the `CreateChangefeed` operationId).
 func (c *Client) CreateChangefeedWithBody(ctx context.Context, params *CreateChangefeedParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateChangefeedRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74215,6 +74760,11 @@ func (c *Client) CreateChangefeedWithBody(ctx context.Context, params *CreateCha
 //
 // Corresponds with POST /db/v1/changefeeds (the `CreateChangefeed` operationId).
 func (c *Client) CreateChangefeed(ctx context.Context, params *CreateChangefeedParams, body CreateChangefeedJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateChangefeedRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -74230,6 +74780,11 @@ func (c *Client) CreateChangefeed(ctx context.Context, params *CreateChangefeedP
 //
 // Corresponds with DELETE /db/v1/changefeeds/{feed_id} (the `CloseChangefeed` operationId).
 func (c *Client) CloseChangefeed(ctx context.Context, feedId ChangefeedId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCloseChangefeedRequest(c.Server, feedId)
 	if err != nil {
 		return nil, err
@@ -74245,6 +74800,11 @@ func (c *Client) CloseChangefeed(ctx context.Context, feedId ChangefeedId, reqEd
 //
 // Corresponds with GET /db/v1/changefeeds/{feed_id} (the `InspectChangefeed` operationId).
 func (c *Client) InspectChangefeed(ctx context.Context, feedId ChangefeedId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInspectChangefeedRequest(c.Server, feedId)
 	if err != nil {
 		return nil, err
@@ -74262,6 +74822,11 @@ func (c *Client) InspectChangefeed(ctx context.Context, feedId ChangefeedId, req
 //
 // Corresponds with POST /db/v1/changefeeds/{feed_id}/ack (the `AcknowledgeChangefeed` operationId).
 func (c *Client) AcknowledgeChangefeedWithBody(ctx context.Context, feedId ChangefeedId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAcknowledgeChangefeedRequestWithBody(c.Server, feedId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74279,6 +74844,11 @@ func (c *Client) AcknowledgeChangefeedWithBody(ctx context.Context, feedId Chang
 //
 // Corresponds with POST /db/v1/changefeeds/{feed_id}/ack (the `AcknowledgeChangefeed` operationId).
 func (c *Client) AcknowledgeChangefeed(ctx context.Context, feedId ChangefeedId, body AcknowledgeChangefeedJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAcknowledgeChangefeedRequest(c.Server, feedId, body)
 	if err != nil {
 		return nil, err
@@ -74294,6 +74864,11 @@ func (c *Client) AcknowledgeChangefeed(ctx context.Context, feedId ChangefeedId,
 //
 // Corresponds with GET /db/v1/changefeeds/{feed_id}/events (the `PullChangefeed` operationId).
 func (c *Client) PullChangefeed(ctx context.Context, feedId ChangefeedId, params *PullChangefeedParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPullChangefeedRequest(c.Server, feedId, params)
 	if err != nil {
 		return nil, err
@@ -74311,6 +74886,11 @@ func (c *Client) PullChangefeed(ctx context.Context, feedId ChangefeedId, params
 //
 // Corresponds with POST /db/v1/changefeeds/{feed_id}/renew (the `RenewChangefeed` operationId).
 func (c *Client) RenewChangefeedWithBody(ctx context.Context, feedId ChangefeedId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenewChangefeedRequestWithBody(c.Server, feedId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74328,6 +74908,11 @@ func (c *Client) RenewChangefeedWithBody(ctx context.Context, feedId ChangefeedI
 //
 // Corresponds with POST /db/v1/changefeeds/{feed_id}/renew (the `RenewChangefeed` operationId).
 func (c *Client) RenewChangefeed(ctx context.Context, feedId ChangefeedId, body RenewChangefeedJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenewChangefeedRequest(c.Server, feedId, body)
 	if err != nil {
 		return nil, err
@@ -74345,6 +74930,11 @@ func (c *Client) RenewChangefeed(ctx context.Context, feedId ChangefeedId, body 
 //
 // Corresponds with GET /db/v1/cluster (the `GetCluster` operationId).
 func (c *Client) GetCluster(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetClusterRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -74371,6 +74961,11 @@ func (c *Client) GetCluster(ctx context.Context, reqEditors ...RequestEditorFn) 
 //
 // Corresponds with GET /db/v1/connections (the `ListConnections` operationId).
 func (c *Client) ListConnections(ctx context.Context, params *ListConnectionsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListConnectionsRequest(c.Server, params)
 	if err != nil {
 		return nil, err
@@ -74386,6 +74981,11 @@ func (c *Client) ListConnections(ctx context.Context, params *ListConnectionsPar
 //
 // Corresponds with GET /db/v1/connections/chatgpt/accounts (the `ListChatGPTAccounts` operationId).
 func (c *Client) ListChatGPTAccounts(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListChatGPTAccountsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -74401,6 +75001,11 @@ func (c *Client) ListChatGPTAccounts(ctx context.Context, reqEditors ...RequestE
 //
 // Corresponds with GET /db/v1/connections/chatgpt/attempts/{attempt_id} (the `GetChatGPTAttempt` operationId).
 func (c *Client) GetChatGPTAttempt(ctx context.Context, attemptId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetChatGPTAttemptRequest(c.Server, attemptId)
 	if err != nil {
 		return nil, err
@@ -74418,6 +75023,11 @@ func (c *Client) GetChatGPTAttempt(ctx context.Context, attemptId string, reqEdi
 //
 // Corresponds with POST /db/v1/connections/chatgpt/authorize (the `AuthorizeChatGPT` operationId).
 func (c *Client) AuthorizeChatGPTWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAuthorizeChatGPTRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74435,6 +75045,11 @@ func (c *Client) AuthorizeChatGPTWithBody(ctx context.Context, contentType strin
 //
 // Corresponds with POST /db/v1/connections/chatgpt/authorize (the `AuthorizeChatGPT` operationId).
 func (c *Client) AuthorizeChatGPT(ctx context.Context, body AuthorizeChatGPTJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAuthorizeChatGPTRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -74450,6 +75065,11 @@ func (c *Client) AuthorizeChatGPT(ctx context.Context, body AuthorizeChatGPTJSON
 //
 // Corresponds with POST /db/v1/connections/{connection_id}/chatgpt/disconnect (the `DisconnectChatGPT` operationId).
 func (c *Client) DisconnectChatGPT(ctx context.Context, connectionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDisconnectChatGPTRequest(c.Server, connectionId)
 	if err != nil {
 		return nil, err
@@ -74465,6 +75085,11 @@ func (c *Client) DisconnectChatGPT(ctx context.Context, connectionId string, req
 //
 // Corresponds with GET /db/v1/connections/{connection_id}/chatgpt/models (the `ListChatGPTModels` operationId).
 func (c *Client) ListChatGPTModels(ctx context.Context, connectionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListChatGPTModelsRequest(c.Server, connectionId)
 	if err != nil {
 		return nil, err
@@ -74487,6 +75112,11 @@ func (c *Client) ListChatGPTModels(ctx context.Context, connectionId string, req
 //
 // Corresponds with POST /db/v1/connections/{connection_id}/inference/{operation} (the `InvokeInferenceConnection` operationId).
 func (c *Client) InvokeInferenceConnectionWithBody(ctx context.Context, connectionId string, operation InvokeInferenceConnectionParamsOperation, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInvokeInferenceConnectionRequestWithBody(c.Server, connectionId, operation, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74509,6 +75139,11 @@ func (c *Client) InvokeInferenceConnectionWithBody(ctx context.Context, connecti
 //
 // Corresponds with POST /db/v1/connections/{connection_id}/inference/{operation} (the `InvokeInferenceConnection` operationId).
 func (c *Client) InvokeInferenceConnection(ctx context.Context, connectionId string, operation InvokeInferenceConnectionParamsOperation, body InvokeInferenceConnectionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInvokeInferenceConnectionRequest(c.Server, connectionId, operation, body)
 	if err != nil {
 		return nil, err
@@ -74526,6 +75161,11 @@ func (c *Client) InvokeInferenceConnection(ctx context.Context, connectionId str
 //
 // Corresponds with GET /db/v1/databases (the `ListDatabases` operationId).
 func (c *Client) ListDatabases(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListDatabasesRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -74543,6 +75183,11 @@ func (c *Client) ListDatabases(ctx context.Context, reqEditors ...RequestEditorF
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName} (the `DropDatabase` operationId).
 func (c *Client) DropDatabase(ctx context.Context, databaseName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropDatabaseRequest(c.Server, databaseName)
 	if err != nil {
 		return nil, err
@@ -74558,6 +75203,11 @@ func (c *Client) DropDatabase(ctx context.Context, databaseName string, reqEdito
 //
 // Corresponds with GET /db/v1/databases/{databaseName} (the `GetDatabase` operationId).
 func (c *Client) GetDatabase(ctx context.Context, databaseName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetDatabaseRequest(c.Server, databaseName)
 	if err != nil {
 		return nil, err
@@ -74575,6 +75225,11 @@ func (c *Client) GetDatabase(ctx context.Context, databaseName string, reqEditor
 //
 // Corresponds with POST /db/v1/databases/{databaseName} (the `CreateDatabase` operationId).
 func (c *Client) CreateDatabase(ctx context.Context, databaseName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateDatabaseRequest(c.Server, databaseName)
 	if err != nil {
 		return nil, err
@@ -74592,6 +75247,11 @@ func (c *Client) CreateDatabase(ctx context.Context, databaseName string, reqEdi
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces (the `ListNamespaces` operationId).
 func (c *Client) ListNamespaces(ctx context.Context, databaseName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListNamespacesRequest(c.Server, databaseName)
 	if err != nil {
 		return nil, err
@@ -74609,6 +75269,11 @@ func (c *Client) ListNamespaces(ctx context.Context, databaseName string, reqEdi
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName} (the `DropNamespace` operationId).
 func (c *Client) DropNamespace(ctx context.Context, databaseName string, namespaceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropNamespaceRequest(c.Server, databaseName, namespaceName)
 	if err != nil {
 		return nil, err
@@ -74626,6 +75291,11 @@ func (c *Client) DropNamespace(ctx context.Context, databaseName string, namespa
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName} (the `CreateNamespace` operationId).
 func (c *Client) CreateNamespace(ctx context.Context, databaseName string, namespaceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateNamespaceRequest(c.Server, databaseName, namespaceName)
 	if err != nil {
 		return nil, err
@@ -74643,6 +75313,11 @@ func (c *Client) CreateNamespace(ctx context.Context, databaseName string, names
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/rename (the `RenameNamespace` operationId).
 func (c *Client) RenameNamespaceWithBody(ctx context.Context, databaseName string, namespaceName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameNamespaceRequestWithBody(c.Server, databaseName, namespaceName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74660,6 +75335,11 @@ func (c *Client) RenameNamespaceWithBody(ctx context.Context, databaseName strin
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/rename (the `RenameNamespace` operationId).
 func (c *Client) RenameNamespace(ctx context.Context, databaseName string, namespaceName string, body RenameNamespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameNamespaceRequest(c.Server, databaseName, namespaceName, body)
 	if err != nil {
 		return nil, err
@@ -74677,6 +75357,11 @@ func (c *Client) RenameNamespace(ctx context.Context, databaseName string, names
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables (the `ListNamespaceTables` operationId).
 func (c *Client) ListNamespaceTables(ctx context.Context, databaseName string, namespaceName string, params *ListNamespaceTablesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListNamespaceTablesRequest(c.Server, databaseName, namespaceName, params)
 	if err != nil {
 		return nil, err
@@ -74694,6 +75379,11 @@ func (c *Client) ListNamespaceTables(ctx context.Context, databaseName string, n
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName} (the `DropNamespaceTable` operationId).
 func (c *Client) DropNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -74711,6 +75401,11 @@ func (c *Client) DropNamespaceTable(ctx context.Context, databaseName string, na
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName} (the `GetNamespaceTable` operationId).
 func (c *Client) GetNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -74730,6 +75425,11 @@ func (c *Client) GetNamespaceTable(ctx context.Context, databaseName string, nam
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName} (the `CreateNamespaceTable` operationId).
 func (c *Client) CreateNamespaceTableWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateNamespaceTableRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74749,6 +75449,11 @@ func (c *Client) CreateNamespaceTableWithBody(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName} (the `CreateNamespaceTable` operationId).
 func (c *Client) CreateNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, body CreateNamespaceTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -74766,6 +75471,11 @@ func (c *Client) CreateNamespaceTable(ctx context.Context, databaseName string, 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/backup (the `BackupNamespaceTable` operationId).
 func (c *Client) BackupNamespaceTableWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBackupNamespaceTableRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74783,6 +75493,11 @@ func (c *Client) BackupNamespaceTableWithBody(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/backup (the `BackupNamespaceTable` operationId).
 func (c *Client) BackupNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, body BackupNamespaceTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBackupNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -74802,6 +75517,11 @@ func (c *Client) BackupNamespaceTable(ctx context.Context, databaseName string, 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/batch (the `BatchNamespaceTable` operationId).
 func (c *Client) BatchNamespaceTableWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBatchNamespaceTableRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74821,6 +75541,11 @@ func (c *Client) BatchNamespaceTableWithBody(ctx context.Context, databaseName s
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/batch (the `BatchNamespaceTable` operationId).
 func (c *Client) BatchNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, body BatchNamespaceTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBatchNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -74846,6 +75571,11 @@ func (c *Client) BatchNamespaceTable(ctx context.Context, databaseName string, n
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/repair (the `RepairNamespaceRelationalConstraints` operationId).
 func (c *Client) RepairNamespaceRelationalConstraintsWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairNamespaceRelationalConstraintsRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74871,6 +75601,11 @@ func (c *Client) RepairNamespaceRelationalConstraintsWithBody(ctx context.Contex
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/repair (the `RepairNamespaceRelationalConstraints` operationId).
 func (c *Client) RepairNamespaceRelationalConstraints(ctx context.Context, databaseName string, namespaceName string, tableName string, body RepairNamespaceRelationalConstraintsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairNamespaceRelationalConstraintsRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -74894,6 +75629,11 @@ func (c *Client) RepairNamespaceRelationalConstraints(ctx context.Context, datab
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retire (the `RetireNamespaceRelationalConstraints` operationId).
 func (c *Client) RetireNamespaceRelationalConstraintsWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetireNamespaceRelationalConstraintsRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74917,6 +75657,11 @@ func (c *Client) RetireNamespaceRelationalConstraintsWithBody(ctx context.Contex
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retire (the `RetireNamespaceRelationalConstraints` operationId).
 func (c *Client) RetireNamespaceRelationalConstraints(ctx context.Context, databaseName string, namespaceName string, tableName string, body RetireNamespaceRelationalConstraintsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetireNamespaceRelationalConstraintsRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -74942,6 +75687,11 @@ func (c *Client) RetireNamespaceRelationalConstraints(ctx context.Context, datab
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retry (the `RetryNamespaceRelationalConstraints` operationId).
 func (c *Client) RetryNamespaceRelationalConstraintsWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryNamespaceRelationalConstraintsRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -74967,6 +75717,11 @@ func (c *Client) RetryNamespaceRelationalConstraintsWithBody(ctx context.Context
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retry (the `RetryNamespaceRelationalConstraints` operationId).
 func (c *Client) RetryNamespaceRelationalConstraints(ctx context.Context, databaseName string, namespaceName string, tableName string, body RetryNamespaceRelationalConstraintsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryNamespaceRelationalConstraintsRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -74982,6 +75737,11 @@ func (c *Client) RetryNamespaceRelationalConstraints(ctx context.Context, databa
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/status (the `GetNamespaceRelationalConstraintStatus` operationId).
 func (c *Client) GetNamespaceRelationalConstraintStatus(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceRelationalConstraintStatusRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -74997,6 +75757,11 @@ func (c *Client) GetNamespaceRelationalConstraintStatus(ctx context.Context, dat
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals (the `NamespaceListCurationProposals` operationId).
 func (c *Client) NamespaceListCurationProposals(ctx context.Context, databaseName string, namespaceName string, tableName string, params *NamespaceListCurationProposalsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListCurationProposalsRequest(c.Server, databaseName, namespaceName, tableName, params)
 	if err != nil {
 		return nil, err
@@ -75014,6 +75779,11 @@ func (c *Client) NamespaceListCurationProposals(ctx context.Context, databaseNam
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals (the `NamespaceProposeCuration` operationId).
 func (c *Client) NamespaceProposeCurationWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceProposeCurationRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75031,6 +75801,11 @@ func (c *Client) NamespaceProposeCurationWithBody(ctx context.Context, databaseN
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals (the `NamespaceProposeCuration` operationId).
 func (c *Client) NamespaceProposeCuration(ctx context.Context, databaseName string, namespaceName string, tableName string, body NamespaceProposeCurationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceProposeCurationRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -75046,6 +75821,11 @@ func (c *Client) NamespaceProposeCuration(ctx context.Context, databaseName stri
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId} (the `NamespaceGetCurationProposal` operationId).
 func (c *Client) NamespaceGetCurationProposal(ctx context.Context, databaseName string, namespaceName string, tableName string, proposalId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceGetCurationProposalRequest(c.Server, databaseName, namespaceName, tableName, proposalId)
 	if err != nil {
 		return nil, err
@@ -75063,6 +75843,11 @@ func (c *Client) NamespaceGetCurationProposal(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:accept (the `NamespaceAcceptCurationProposal` operationId).
 func (c *Client) NamespaceAcceptCurationProposalWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceAcceptCurationProposalRequestWithBody(c.Server, databaseName, namespaceName, tableName, proposalId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75080,6 +75865,11 @@ func (c *Client) NamespaceAcceptCurationProposalWithBody(ctx context.Context, da
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:accept (the `NamespaceAcceptCurationProposal` operationId).
 func (c *Client) NamespaceAcceptCurationProposal(ctx context.Context, databaseName string, namespaceName string, tableName string, proposalId string, body NamespaceAcceptCurationProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceAcceptCurationProposalRequest(c.Server, databaseName, namespaceName, tableName, proposalId, body)
 	if err != nil {
 		return nil, err
@@ -75097,6 +75887,11 @@ func (c *Client) NamespaceAcceptCurationProposal(ctx context.Context, databaseNa
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:reject (the `NamespaceRejectCurationProposal` operationId).
 func (c *Client) NamespaceRejectCurationProposalWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceRejectCurationProposalRequestWithBody(c.Server, databaseName, namespaceName, tableName, proposalId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75114,6 +75909,11 @@ func (c *Client) NamespaceRejectCurationProposalWithBody(ctx context.Context, da
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:reject (the `NamespaceRejectCurationProposal` operationId).
 func (c *Client) NamespaceRejectCurationProposal(ctx context.Context, databaseName string, namespaceName string, tableName string, proposalId string, body NamespaceRejectCurationProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceRejectCurationProposalRequest(c.Server, databaseName, namespaceName, tableName, proposalId, body)
 	if err != nil {
 		return nil, err
@@ -75131,6 +75931,11 @@ func (c *Client) NamespaceRejectCurationProposal(ctx context.Context, databaseNa
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/documents/{key} (the `LookupNamespaceTableDocument` operationId).
 func (c *Client) LookupNamespaceTableDocument(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, params *LookupNamespaceTableDocumentParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLookupNamespaceTableDocumentRequest(c.Server, databaseName, namespaceName, tableName, key, params)
 	if err != nil {
 		return nil, err
@@ -75148,6 +75953,11 @@ func (c *Client) LookupNamespaceTableDocument(ctx context.Context, databaseName 
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}/progress (the `NamespaceListEntityResolverProgress` operationId).
 func (c *Client) NamespaceListEntityResolverProgress(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, params *NamespaceListEntityResolverProgressParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListEntityResolverProgressRequest(c.Server, databaseName, namespaceName, tableName, key, params)
 	if err != nil {
 		return nil, err
@@ -75163,6 +75973,11 @@ func (c *Client) NamespaceListEntityResolverProgress(ctx context.Context, databa
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}/redirects (the `NamespaceListEntityResolverState` operationId).
 func (c *Client) NamespaceListEntityResolverState(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListEntityResolverStateRequest(c.Server, databaseName, namespaceName, tableName, key)
 	if err != nil {
 		return nil, err
@@ -75180,6 +75995,11 @@ func (c *Client) NamespaceListEntityResolverState(ctx context.Context, databaseN
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:distinct (the `NamespacePinEntitiesDistinct` operationId).
 func (c *Client) NamespacePinEntitiesDistinctWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespacePinEntitiesDistinctRequestWithBody(c.Server, databaseName, namespaceName, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75197,6 +76017,11 @@ func (c *Client) NamespacePinEntitiesDistinctWithBody(ctx context.Context, datab
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:distinct (the `NamespacePinEntitiesDistinct` operationId).
 func (c *Client) NamespacePinEntitiesDistinct(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, body NamespacePinEntitiesDistinctJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespacePinEntitiesDistinctRequest(c.Server, databaseName, namespaceName, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -75216,6 +76041,11 @@ func (c *Client) NamespacePinEntitiesDistinct(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:merge (the `NamespaceMergeEntity` operationId).
 func (c *Client) NamespaceMergeEntityWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceMergeEntityRequestWithBody(c.Server, databaseName, namespaceName, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75235,6 +76065,11 @@ func (c *Client) NamespaceMergeEntityWithBody(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:merge (the `NamespaceMergeEntity` operationId).
 func (c *Client) NamespaceMergeEntity(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, body NamespaceMergeEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceMergeEntityRequest(c.Server, databaseName, namespaceName, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -75254,6 +76089,11 @@ func (c *Client) NamespaceMergeEntity(ctx context.Context, databaseName string, 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:suppress (the `NamespaceSuppressEntity` operationId).
 func (c *Client) NamespaceSuppressEntityWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceSuppressEntityRequestWithBody(c.Server, databaseName, namespaceName, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75273,6 +76113,11 @@ func (c *Client) NamespaceSuppressEntityWithBody(ctx context.Context, databaseNa
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:suppress (the `NamespaceSuppressEntity` operationId).
 func (c *Client) NamespaceSuppressEntity(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, body NamespaceSuppressEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceSuppressEntityRequest(c.Server, databaseName, namespaceName, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -75292,6 +76137,11 @@ func (c *Client) NamespaceSuppressEntity(ctx context.Context, databaseName strin
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unmerge (the `NamespaceUnmergeEntity` operationId).
 func (c *Client) NamespaceUnmergeEntityWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnmergeEntityRequestWithBody(c.Server, databaseName, namespaceName, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75311,6 +76161,11 @@ func (c *Client) NamespaceUnmergeEntityWithBody(ctx context.Context, databaseNam
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unmerge (the `NamespaceUnmergeEntity` operationId).
 func (c *Client) NamespaceUnmergeEntity(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, body NamespaceUnmergeEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnmergeEntityRequest(c.Server, databaseName, namespaceName, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -75330,6 +76185,11 @@ func (c *Client) NamespaceUnmergeEntity(ctx context.Context, databaseName string
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unsuppress (the `NamespaceUnsuppressEntity` operationId).
 func (c *Client) NamespaceUnsuppressEntityWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnsuppressEntityRequestWithBody(c.Server, databaseName, namespaceName, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75349,6 +76209,11 @@ func (c *Client) NamespaceUnsuppressEntityWithBody(ctx context.Context, database
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unsuppress (the `NamespaceUnsuppressEntity` operationId).
 func (c *Client) NamespaceUnsuppressEntity(ctx context.Context, databaseName string, namespaceName string, tableName string, key string, body NamespaceUnsuppressEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnsuppressEntityRequest(c.Server, databaseName, namespaceName, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -75366,6 +76231,11 @@ func (c *Client) NamespaceUnsuppressEntity(ctx context.Context, databaseName str
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName} (the `DeleteNamespaceTableIndexAlias` operationId).
 func (c *Client) DeleteNamespaceTableIndexAlias(ctx context.Context, databaseName string, namespaceName string, tableName string, aliasName string, params *DeleteNamespaceTableIndexAliasParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteNamespaceTableIndexAliasRequest(c.Server, databaseName, namespaceName, tableName, aliasName, params)
 	if err != nil {
 		return nil, err
@@ -75381,6 +76251,11 @@ func (c *Client) DeleteNamespaceTableIndexAlias(ctx context.Context, databaseNam
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName} (the `GetNamespaceTableIndexAlias` operationId).
 func (c *Client) GetNamespaceTableIndexAlias(ctx context.Context, databaseName string, namespaceName string, tableName string, aliasName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceTableIndexAliasRequest(c.Server, databaseName, namespaceName, tableName, aliasName)
 	if err != nil {
 		return nil, err
@@ -75400,6 +76275,11 @@ func (c *Client) GetNamespaceTableIndexAlias(ctx context.Context, databaseName s
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName} (the `PutNamespaceTableIndexAlias` operationId).
 func (c *Client) PutNamespaceTableIndexAliasWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, aliasName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutNamespaceTableIndexAliasRequestWithBody(c.Server, databaseName, namespaceName, tableName, aliasName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75419,6 +76299,11 @@ func (c *Client) PutNamespaceTableIndexAliasWithBody(ctx context.Context, databa
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName} (the `PutNamespaceTableIndexAlias` operationId).
 func (c *Client) PutNamespaceTableIndexAlias(ctx context.Context, databaseName string, namespaceName string, tableName string, aliasName string, body PutNamespaceTableIndexAliasJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutNamespaceTableIndexAliasRequest(c.Server, databaseName, namespaceName, tableName, aliasName, body)
 	if err != nil {
 		return nil, err
@@ -75436,6 +76321,11 @@ func (c *Client) PutNamespaceTableIndexAlias(ctx context.Context, databaseName s
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes (the `ListNamespaceTableIndexes` operationId).
 func (c *Client) ListNamespaceTableIndexes(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListNamespaceTableIndexesRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -75451,6 +76341,11 @@ func (c *Client) ListNamespaceTableIndexes(ctx context.Context, databaseName str
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName} (the `DropNamespaceTableIndex` operationId).
 func (c *Client) DropNamespaceTableIndex(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropNamespaceTableIndexRequest(c.Server, databaseName, namespaceName, tableName, indexName)
 	if err != nil {
 		return nil, err
@@ -75466,6 +76361,11 @@ func (c *Client) DropNamespaceTableIndex(ctx context.Context, databaseName strin
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName} (the `GetNamespaceTableIndex` operationId).
 func (c *Client) GetNamespaceTableIndex(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceTableIndexRequest(c.Server, databaseName, namespaceName, tableName, indexName)
 	if err != nil {
 		return nil, err
@@ -75483,6 +76383,11 @@ func (c *Client) GetNamespaceTableIndex(ctx context.Context, databaseName string
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName} (the `CreateNamespaceTableIndex` operationId).
 func (c *Client) CreateNamespaceTableIndexWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateNamespaceTableIndexRequestWithBody(c.Server, databaseName, namespaceName, tableName, indexName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75500,6 +76405,11 @@ func (c *Client) CreateNamespaceTableIndexWithBody(ctx context.Context, database
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName} (the `CreateNamespaceTableIndex` operationId).
 func (c *Client) CreateNamespaceTableIndex(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, body CreateNamespaceTableIndexJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateNamespaceTableIndexRequest(c.Server, databaseName, namespaceName, tableName, indexName, body)
 	if err != nil {
 		return nil, err
@@ -75523,6 +76433,11 @@ func (c *Client) CreateNamespaceTableIndex(ctx context.Context, databaseName str
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action} (the `ExecuteNamespaceTableGraphMetricAction` operationId).
 func (c *Client) ExecuteNamespaceTableGraphMetricAction(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, metricName string, action string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteNamespaceTableGraphMetricActionRequest(c.Server, databaseName, namespaceName, tableName, indexName, metricName, action)
 	if err != nil {
 		return nil, err
@@ -75540,6 +76455,11 @@ func (c *Client) ExecuteNamespaceTableGraphMetricAction(ctx context.Context, dat
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication (the `GetNamespaceTableIndexPublication` operationId).
 func (c *Client) GetNamespaceTableIndexPublication(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, params *GetNamespaceTableIndexPublicationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceTableIndexPublicationRequest(c.Server, databaseName, namespaceName, tableName, indexName, params)
 	if err != nil {
 		return nil, err
@@ -75559,6 +76479,11 @@ func (c *Client) GetNamespaceTableIndexPublication(ctx context.Context, database
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/repair (the `RepairNamespaceIndex` operationId).
 func (c *Client) RepairNamespaceIndexWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairNamespaceIndexRequestWithBody(c.Server, databaseName, namespaceName, tableName, indexName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75578,6 +76503,11 @@ func (c *Client) RepairNamespaceIndexWithBody(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/repair (the `RepairNamespaceIndex` operationId).
 func (c *Client) RepairNamespaceIndex(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, body RepairNamespaceIndexJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairNamespaceIndexRequest(c.Server, databaseName, namespaceName, tableName, indexName, body)
 	if err != nil {
 		return nil, err
@@ -75597,6 +76527,11 @@ func (c *Client) RepairNamespaceIndex(ctx context.Context, databaseName string, 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/retry (the `RetryNamespaceIndex` operationId).
 func (c *Client) RetryNamespaceIndexWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryNamespaceIndexRequestWithBody(c.Server, databaseName, namespaceName, tableName, indexName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75616,6 +76551,11 @@ func (c *Client) RetryNamespaceIndexWithBody(ctx context.Context, databaseName s
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/retry (the `RetryNamespaceIndex` operationId).
 func (c *Client) RetryNamespaceIndex(ctx context.Context, databaseName string, namespaceName string, tableName string, indexName string, body RetryNamespaceIndexJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryNamespaceIndexRequest(c.Server, databaseName, namespaceName, tableName, indexName, body)
 	if err != nil {
 		return nil, err
@@ -75631,6 +76571,11 @@ func (c *Client) RetryNamespaceIndex(ctx context.Context, databaseName string, n
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy (the `GetNamespaceTablePrivacy` operationId).
 func (c *Client) GetNamespaceTablePrivacy(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceTablePrivacyRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -75648,6 +76593,11 @@ func (c *Client) GetNamespaceTablePrivacy(ctx context.Context, databaseName stri
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy (the `PutNamespaceTablePrivacy` operationId).
 func (c *Client) PutNamespaceTablePrivacyWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, params *PutNamespaceTablePrivacyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutNamespaceTablePrivacyRequestWithBody(c.Server, databaseName, namespaceName, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75665,6 +76615,11 @@ func (c *Client) PutNamespaceTablePrivacyWithBody(ctx context.Context, databaseN
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy (the `PutNamespaceTablePrivacy` operationId).
 func (c *Client) PutNamespaceTablePrivacy(ctx context.Context, databaseName string, namespaceName string, tableName string, params *PutNamespaceTablePrivacyParams, body PutNamespaceTablePrivacyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutNamespaceTablePrivacyRequest(c.Server, databaseName, namespaceName, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -75680,6 +76635,11 @@ func (c *Client) PutNamespaceTablePrivacy(ctx context.Context, databaseName stri
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings (the `ListNamespaceTablePrivacyFindings` operationId).
 func (c *Client) ListNamespaceTablePrivacyFindings(ctx context.Context, databaseName string, namespaceName string, tableName string, params *ListNamespaceTablePrivacyFindingsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListNamespaceTablePrivacyFindingsRequest(c.Server, databaseName, namespaceName, tableName, params)
 	if err != nil {
 		return nil, err
@@ -75699,6 +76659,11 @@ func (c *Client) ListNamespaceTablePrivacyFindings(ctx context.Context, database
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings (the `QueryNamespaceTablePrivacyFindings` operationId).
 func (c *Client) QueryNamespaceTablePrivacyFindingsWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryNamespaceTablePrivacyFindingsRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75718,6 +76683,11 @@ func (c *Client) QueryNamespaceTablePrivacyFindingsWithBody(ctx context.Context,
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings (the `QueryNamespaceTablePrivacyFindings` operationId).
 func (c *Client) QueryNamespaceTablePrivacyFindings(ctx context.Context, databaseName string, namespaceName string, tableName string, body QueryNamespaceTablePrivacyFindingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryNamespaceTablePrivacyFindingsRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -75735,6 +76705,11 @@ func (c *Client) QueryNamespaceTablePrivacyFindings(ctx context.Context, databas
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/preview (the `PreviewNamespaceTablePrivacy` operationId).
 func (c *Client) PreviewNamespaceTablePrivacyWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPreviewNamespaceTablePrivacyRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75752,6 +76727,11 @@ func (c *Client) PreviewNamespaceTablePrivacyWithBody(ctx context.Context, datab
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/preview (the `PreviewNamespaceTablePrivacy` operationId).
 func (c *Client) PreviewNamespaceTablePrivacy(ctx context.Context, databaseName string, namespaceName string, tableName string, body PreviewNamespaceTablePrivacyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPreviewNamespaceTablePrivacyRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -75769,6 +76749,11 @@ func (c *Client) PreviewNamespaceTablePrivacy(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans (the `StartNamespaceTablePrivacyScan` operationId).
 func (c *Client) StartNamespaceTablePrivacyScanWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartNamespaceTablePrivacyScanRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75786,6 +76771,11 @@ func (c *Client) StartNamespaceTablePrivacyScanWithBody(ctx context.Context, dat
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans (the `StartNamespaceTablePrivacyScan` operationId).
 func (c *Client) StartNamespaceTablePrivacyScan(ctx context.Context, databaseName string, namespaceName string, tableName string, body StartNamespaceTablePrivacyScanJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartNamespaceTablePrivacyScanRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -75801,6 +76791,11 @@ func (c *Client) StartNamespaceTablePrivacyScan(ctx context.Context, databaseNam
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans/{scanId} (the `GetNamespaceTablePrivacyScan` operationId).
 func (c *Client) GetNamespaceTablePrivacyScan(ctx context.Context, databaseName string, namespaceName string, tableName string, scanId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceTablePrivacyScanRequest(c.Server, databaseName, namespaceName, tableName, scanId)
 	if err != nil {
 		return nil, err
@@ -75820,6 +76815,11 @@ func (c *Client) GetNamespaceTablePrivacyScan(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/query (the `QueryNamespaceTable` operationId).
 func (c *Client) QueryNamespaceTableWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryNamespaceTableRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75839,6 +76839,11 @@ func (c *Client) QueryNamespaceTableWithBody(ctx context.Context, databaseName s
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/query (the `QueryNamespaceTable` operationId).
 func (c *Client) QueryNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, body QueryNamespaceTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -75856,6 +76861,11 @@ func (c *Client) QueryNamespaceTable(ctx context.Context, databaseName string, n
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rename (the `RenameNamespaceTable` operationId).
 func (c *Client) RenameNamespaceTableWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameNamespaceTableRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75873,6 +76883,11 @@ func (c *Client) RenameNamespaceTableWithBody(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rename (the `RenameNamespaceTable` operationId).
 func (c *Client) RenameNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, body RenameNamespaceTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -75888,6 +76903,11 @@ func (c *Client) RenameNamespaceTable(ctx context.Context, databaseName string, 
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers (the `NamespaceListResolvers` operationId).
 func (c *Client) NamespaceListResolvers(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListResolversRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -75905,6 +76925,11 @@ func (c *Client) NamespaceListResolvers(ctx context.Context, databaseName string
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName} (the `NamespaceDropResolverIdentity` operationId).
 func (c *Client) NamespaceDropResolverIdentity(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceDropResolverIdentityRequest(c.Server, databaseName, namespaceName, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -75920,6 +76945,11 @@ func (c *Client) NamespaceDropResolverIdentity(ctx context.Context, databaseName
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName} (the `NamespaceGetResolver` operationId).
 func (c *Client) NamespaceGetResolver(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceGetResolverRequest(c.Server, databaseName, namespaceName, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -75935,6 +76965,11 @@ func (c *Client) NamespaceGetResolver(ctx context.Context, databaseName string, 
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects (the `NamespaceListResolverRedirects` operationId).
 func (c *Client) NamespaceListResolverRedirects(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListResolverRedirectsRequest(c.Server, databaseName, namespaceName, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -75954,6 +76989,11 @@ func (c *Client) NamespaceListResolverRedirects(ctx context.Context, databaseNam
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects (the `NamespaceMergeResolverKeys` operationId).
 func (c *Client) NamespaceMergeResolverKeysWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceMergeResolverKeysRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -75973,6 +77013,11 @@ func (c *Client) NamespaceMergeResolverKeysWithBody(ctx context.Context, databas
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects (the `NamespaceMergeResolverKeys` operationId).
 func (c *Client) NamespaceMergeResolverKeys(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, body NamespaceMergeResolverKeysJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceMergeResolverKeysRequest(c.Server, databaseName, namespaceName, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -75992,6 +77037,11 @@ func (c *Client) NamespaceMergeResolverKeys(ctx context.Context, databaseName st
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects/{key} (the `NamespaceUnmergeResolverKey` operationId).
 func (c *Client) NamespaceUnmergeResolverKeyWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, key string, params *NamespaceUnmergeResolverKeyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnmergeResolverKeyRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, key, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76011,6 +77061,11 @@ func (c *Client) NamespaceUnmergeResolverKeyWithBody(ctx context.Context, databa
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects/{key} (the `NamespaceUnmergeResolverKey` operationId).
 func (c *Client) NamespaceUnmergeResolverKey(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, key string, params *NamespaceUnmergeResolverKeyParams, body NamespaceUnmergeResolverKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnmergeResolverKeyRequest(c.Server, databaseName, namespaceName, tableName, resolverName, key, params, body)
 	if err != nil {
 		return nil, err
@@ -76026,6 +77081,11 @@ func (c *Client) NamespaceUnmergeResolverKey(ctx context.Context, databaseName s
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews (the `NamespaceListResolverReviews` operationId).
 func (c *Client) NamespaceListResolverReviews(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, params *NamespaceListResolverReviewsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListResolverReviewsRequest(c.Server, databaseName, namespaceName, tableName, resolverName, params)
 	if err != nil {
 		return nil, err
@@ -76045,6 +77105,11 @@ func (c *Client) NamespaceListResolverReviews(ctx context.Context, databaseName 
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId} (the `NamespaceReviewResolverMention` operationId).
 func (c *Client) NamespaceReviewResolverMentionWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, reviewId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceReviewResolverMentionRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, reviewId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76064,6 +77129,11 @@ func (c *Client) NamespaceReviewResolverMentionWithBody(ctx context.Context, dat
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId} (the `NamespaceReviewResolverMention` operationId).
 func (c *Client) NamespaceReviewResolverMention(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, reviewId string, body NamespaceReviewResolverMentionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceReviewResolverMentionRequest(c.Server, databaseName, namespaceName, tableName, resolverName, reviewId, body)
 	if err != nil {
 		return nil, err
@@ -76079,6 +77149,11 @@ func (c *Client) NamespaceReviewResolverMention(ctx context.Context, databaseNam
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions (the `NamespaceListResolverSuppressions` operationId).
 func (c *Client) NamespaceListResolverSuppressions(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceListResolverSuppressionsRequest(c.Server, databaseName, namespaceName, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -76098,6 +77173,11 @@ func (c *Client) NamespaceListResolverSuppressions(ctx context.Context, database
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions (the `NamespaceSuppressResolverKeys` operationId).
 func (c *Client) NamespaceSuppressResolverKeysWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceSuppressResolverKeysRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76117,6 +77197,11 @@ func (c *Client) NamespaceSuppressResolverKeysWithBody(ctx context.Context, data
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions (the `NamespaceSuppressResolverKeys` operationId).
 func (c *Client) NamespaceSuppressResolverKeys(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, body NamespaceSuppressResolverKeysJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceSuppressResolverKeysRequest(c.Server, databaseName, namespaceName, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -76136,6 +77221,11 @@ func (c *Client) NamespaceSuppressResolverKeys(ctx context.Context, databaseName
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions/{key} (the `NamespaceUnsuppressResolverKey` operationId).
 func (c *Client) NamespaceUnsuppressResolverKeyWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnsuppressResolverKeyRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76155,6 +77245,11 @@ func (c *Client) NamespaceUnsuppressResolverKeyWithBody(ctx context.Context, dat
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions/{key} (the `NamespaceUnsuppressResolverKey` operationId).
 func (c *Client) NamespaceUnsuppressResolverKey(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, key string, body NamespaceUnsuppressResolverKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceUnsuppressResolverKeyRequest(c.Server, databaseName, namespaceName, tableName, resolverName, key, body)
 	if err != nil {
 		return nil, err
@@ -76174,6 +77269,11 @@ func (c *Client) NamespaceUnsuppressResolverKey(ctx context.Context, databaseNam
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:namespace (the `NamespaceSetResolverNamespace` operationId).
 func (c *Client) NamespaceSetResolverNamespaceWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceSetResolverNamespaceRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76193,6 +77293,11 @@ func (c *Client) NamespaceSetResolverNamespaceWithBody(ctx context.Context, data
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:namespace (the `NamespaceSetResolverNamespace` operationId).
 func (c *Client) NamespaceSetResolverNamespace(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, body NamespaceSetResolverNamespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceSetResolverNamespaceRequest(c.Server, databaseName, namespaceName, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -76212,6 +77317,11 @@ func (c *Client) NamespaceSetResolverNamespace(ctx context.Context, databaseName
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:render (the `NamespaceRenderResolverKey` operationId).
 func (c *Client) NamespaceRenderResolverKeyWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceRenderResolverKeyRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76231,6 +77341,11 @@ func (c *Client) NamespaceRenderResolverKeyWithBody(ctx context.Context, databas
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:render (the `NamespaceRenderResolverKey` operationId).
 func (c *Client) NamespaceRenderResolverKey(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, body NamespaceRenderResolverKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceRenderResolverKeyRequest(c.Server, databaseName, namespaceName, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -76250,6 +77365,11 @@ func (c *Client) NamespaceRenderResolverKey(ctx context.Context, databaseName st
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:resolve (the `NamespaceResolveResolverQuery` operationId).
 func (c *Client) NamespaceResolveResolverQueryWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceResolveResolverQueryRequestWithBody(c.Server, databaseName, namespaceName, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76269,6 +77389,11 @@ func (c *Client) NamespaceResolveResolverQueryWithBody(ctx context.Context, data
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:resolve (the `NamespaceResolveResolverQuery` operationId).
 func (c *Client) NamespaceResolveResolverQuery(ctx context.Context, databaseName string, namespaceName string, tableName string, resolverName string, body NamespaceResolveResolverQueryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewNamespaceResolveResolverQueryRequest(c.Server, databaseName, namespaceName, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -76286,6 +77411,11 @@ func (c *Client) NamespaceResolveResolverQuery(ctx context.Context, databaseName
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/restore (the `RestoreNamespaceTable` operationId).
 func (c *Client) RestoreNamespaceTableWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, params *RestoreNamespaceTableParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRestoreNamespaceTableRequestWithBody(c.Server, databaseName, namespaceName, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76303,6 +77433,11 @@ func (c *Client) RestoreNamespaceTableWithBody(ctx context.Context, databaseName
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/restore (the `RestoreNamespaceTable` operationId).
 func (c *Client) RestoreNamespaceTable(ctx context.Context, databaseName string, namespaceName string, tableName string, params *RestoreNamespaceTableParams, body RestoreNamespaceTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRestoreNamespaceTableRequest(c.Server, databaseName, namespaceName, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -76320,6 +77455,11 @@ func (c *Client) RestoreNamespaceTable(ctx context.Context, databaseName string,
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/mutate (the `MutateNamespaceRelationalRows` operationId).
 func (c *Client) MutateNamespaceRelationalRowsWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMutateNamespaceRelationalRowsRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76337,6 +77477,11 @@ func (c *Client) MutateNamespaceRelationalRowsWithBody(ctx context.Context, data
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/mutate (the `MutateNamespaceRelationalRows` operationId).
 func (c *Client) MutateNamespaceRelationalRows(ctx context.Context, databaseName string, namespaceName string, tableName string, body MutateNamespaceRelationalRowsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMutateNamespaceRelationalRowsRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -76354,6 +77499,11 @@ func (c *Client) MutateNamespaceRelationalRows(ctx context.Context, databaseName
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/query (the `QueryNamespaceRelationalRows` operationId).
 func (c *Client) QueryNamespaceRelationalRowsWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryNamespaceRelationalRowsRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76371,6 +77521,11 @@ func (c *Client) QueryNamespaceRelationalRowsWithBody(ctx context.Context, datab
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/query (the `QueryNamespaceRelationalRows` operationId).
 func (c *Client) QueryNamespaceRelationalRows(ctx context.Context, databaseName string, namespaceName string, tableName string, body QueryNamespaceRelationalRowsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryNamespaceRelationalRowsRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -76392,6 +77547,11 @@ func (c *Client) QueryNamespaceRelationalRows(ctx context.Context, databaseName 
 //
 // Corresponds with PATCH /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema (the `PatchNamespaceTableSchema` operationId).
 func (c *Client) PatchNamespaceTableSchemaWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, params *PatchNamespaceTableSchemaParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPatchNamespaceTableSchemaRequestWithBody(c.Server, databaseName, namespaceName, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76413,6 +77573,11 @@ func (c *Client) PatchNamespaceTableSchemaWithBody(ctx context.Context, database
 //
 // Corresponds with PATCH /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema (the `PatchNamespaceTableSchema` operationId).
 func (c *Client) PatchNamespaceTableSchema(ctx context.Context, databaseName string, namespaceName string, tableName string, params *PatchNamespaceTableSchemaParams, body PatchNamespaceTableSchemaJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPatchNamespaceTableSchemaRequest(c.Server, databaseName, namespaceName, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -76434,6 +77599,11 @@ func (c *Client) PatchNamespaceTableSchema(ctx context.Context, databaseName str
 //
 // Corresponds with PATCH /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema (the `PatchNamespaceTableSchema` operationId).
 func (c *Client) PatchNamespaceTableSchemaWithApplicationMergePatchPlusJSONBody(ctx context.Context, databaseName string, namespaceName string, tableName string, params *PatchNamespaceTableSchemaParams, body PatchNamespaceTableSchemaApplicationMergePatchPlusJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPatchNamespaceTableSchemaRequestWithApplicationMergePatchPlusJSONBody(c.Server, databaseName, namespaceName, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -76454,6 +77624,11 @@ func (c *Client) PatchNamespaceTableSchemaWithApplicationMergePatchPlusJSONBody(
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema (the `UpdateNamespaceTableSchema` operationId).
 func (c *Client) UpdateNamespaceTableSchemaWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, params *UpdateNamespaceTableSchemaParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateNamespaceTableSchemaRequestWithBody(c.Server, databaseName, namespaceName, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76474,6 +77649,11 @@ func (c *Client) UpdateNamespaceTableSchemaWithBody(ctx context.Context, databas
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema (the `UpdateNamespaceTableSchema` operationId).
 func (c *Client) UpdateNamespaceTableSchema(ctx context.Context, databaseName string, namespaceName string, tableName string, params *UpdateNamespaceTableSchemaParams, body UpdateNamespaceTableSchemaJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateNamespaceTableSchemaRequest(c.Server, databaseName, namespaceName, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -76491,6 +77671,11 @@ func (c *Client) UpdateNamespaceTableSchema(ctx context.Context, databaseName st
 //
 // Corresponds with GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication (the `GetNamespaceSchemaValidationPublication` operationId).
 func (c *Client) GetNamespaceSchemaValidationPublication(ctx context.Context, databaseName string, namespaceName string, tableName string, params *GetNamespaceSchemaValidationPublicationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetNamespaceSchemaValidationPublicationRequest(c.Server, databaseName, namespaceName, tableName, params)
 	if err != nil {
 		return nil, err
@@ -76508,6 +77693,11 @@ func (c *Client) GetNamespaceSchemaValidationPublication(ctx context.Context, da
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace (the `ClearNamespaceTableTablespace` operationId).
 func (c *Client) ClearNamespaceTableTablespace(ctx context.Context, databaseName string, namespaceName string, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewClearNamespaceTableTablespaceRequest(c.Server, databaseName, namespaceName, tableName)
 	if err != nil {
 		return nil, err
@@ -76527,6 +77717,11 @@ func (c *Client) ClearNamespaceTableTablespace(ctx context.Context, databaseName
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace (the `SetNamespaceTableTablespace` operationId).
 func (c *Client) SetNamespaceTableTablespaceWithBody(ctx context.Context, databaseName string, namespaceName string, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetNamespaceTableTablespaceRequestWithBody(c.Server, databaseName, namespaceName, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76546,6 +77741,11 @@ func (c *Client) SetNamespaceTableTablespaceWithBody(ctx context.Context, databa
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace (the `SetNamespaceTableTablespace` operationId).
 func (c *Client) SetNamespaceTableTablespace(ctx context.Context, databaseName string, namespaceName string, tableName string, body SetNamespaceTableTablespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetNamespaceTableTablespaceRequest(c.Server, databaseName, namespaceName, tableName, body)
 	if err != nil {
 		return nil, err
@@ -76563,6 +77763,11 @@ func (c *Client) SetNamespaceTableTablespace(ctx context.Context, databaseName s
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tablespace (the `ClearNamespaceTablespace` operationId).
 func (c *Client) ClearNamespaceTablespace(ctx context.Context, databaseName string, namespaceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewClearNamespaceTablespaceRequest(c.Server, databaseName, namespaceName)
 	if err != nil {
 		return nil, err
@@ -76582,6 +77787,11 @@ func (c *Client) ClearNamespaceTablespace(ctx context.Context, databaseName stri
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tablespace (the `SetNamespaceTablespace` operationId).
 func (c *Client) SetNamespaceTablespaceWithBody(ctx context.Context, databaseName string, namespaceName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetNamespaceTablespaceRequestWithBody(c.Server, databaseName, namespaceName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76601,6 +77811,11 @@ func (c *Client) SetNamespaceTablespaceWithBody(ctx context.Context, databaseNam
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tablespace (the `SetNamespaceTablespace` operationId).
 func (c *Client) SetNamespaceTablespace(ctx context.Context, databaseName string, namespaceName string, body SetNamespaceTablespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetNamespaceTablespaceRequest(c.Server, databaseName, namespaceName, body)
 	if err != nil {
 		return nil, err
@@ -76618,6 +77833,11 @@ func (c *Client) SetNamespaceTablespace(ctx context.Context, databaseName string
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/rename (the `RenameDatabase` operationId).
 func (c *Client) RenameDatabaseWithBody(ctx context.Context, databaseName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameDatabaseRequestWithBody(c.Server, databaseName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76635,6 +77855,11 @@ func (c *Client) RenameDatabaseWithBody(ctx context.Context, databaseName string
 //
 // Corresponds with POST /db/v1/databases/{databaseName}/rename (the `RenameDatabase` operationId).
 func (c *Client) RenameDatabase(ctx context.Context, databaseName string, body RenameDatabaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameDatabaseRequest(c.Server, databaseName, body)
 	if err != nil {
 		return nil, err
@@ -76652,6 +77877,11 @@ func (c *Client) RenameDatabase(ctx context.Context, databaseName string, body R
 //
 // Corresponds with DELETE /db/v1/databases/{databaseName}/tablespace (the `ClearDatabaseTablespace` operationId).
 func (c *Client) ClearDatabaseTablespace(ctx context.Context, databaseName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewClearDatabaseTablespaceRequest(c.Server, databaseName)
 	if err != nil {
 		return nil, err
@@ -76671,6 +77901,11 @@ func (c *Client) ClearDatabaseTablespace(ctx context.Context, databaseName strin
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/tablespace (the `SetDatabaseTablespace` operationId).
 func (c *Client) SetDatabaseTablespaceWithBody(ctx context.Context, databaseName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetDatabaseTablespaceRequestWithBody(c.Server, databaseName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76690,6 +77925,11 @@ func (c *Client) SetDatabaseTablespaceWithBody(ctx context.Context, databaseName
 //
 // Corresponds with PUT /db/v1/databases/{databaseName}/tablespace (the `SetDatabaseTablespace` operationId).
 func (c *Client) SetDatabaseTablespace(ctx context.Context, databaseName string, body SetDatabaseTablespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetDatabaseTablespaceRequest(c.Server, databaseName, body)
 	if err != nil {
 		return nil, err
@@ -76716,6 +77956,11 @@ func (c *Client) SetDatabaseTablespace(ctx context.Context, databaseName string,
 //
 // Corresponds with POST /db/v1/eval (the `Evaluate` operationId).
 func (c *Client) EvaluateWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEvaluateRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76742,6 +77987,11 @@ func (c *Client) EvaluateWithBody(ctx context.Context, contentType string, body 
 //
 // Corresponds with POST /db/v1/eval (the `Evaluate` operationId).
 func (c *Client) Evaluate(ctx context.Context, body EvaluateJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEvaluateRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -76757,6 +78007,11 @@ func (c *Client) Evaluate(ctx context.Context, body EvaluateJSONRequestBody, req
 //
 // Corresponds with GET /db/v1/graphs (the `ListGraphs` operationId).
 func (c *Client) ListGraphs(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListGraphsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -76772,6 +78027,11 @@ func (c *Client) ListGraphs(ctx context.Context, reqEditors ...RequestEditorFn) 
 //
 // Corresponds with DELETE /db/v1/graphs/{graphName} (the `DropGraph` operationId).
 func (c *Client) DropGraph(ctx context.Context, graphName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropGraphRequest(c.Server, graphName)
 	if err != nil {
 		return nil, err
@@ -76787,6 +78047,11 @@ func (c *Client) DropGraph(ctx context.Context, graphName string, reqEditors ...
 //
 // Corresponds with GET /db/v1/graphs/{graphName} (the `GetGraph` operationId).
 func (c *Client) GetGraph(ctx context.Context, graphName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetGraphRequest(c.Server, graphName)
 	if err != nil {
 		return nil, err
@@ -76806,6 +78071,11 @@ func (c *Client) GetGraph(ctx context.Context, graphName string, reqEditors ...R
 //
 // Corresponds with POST /db/v1/graphs/{graphName} (the `CreateGraph` operationId).
 func (c *Client) CreateGraphWithBody(ctx context.Context, graphName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateGraphRequestWithBody(c.Server, graphName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76825,6 +78095,11 @@ func (c *Client) CreateGraphWithBody(ctx context.Context, graphName string, cont
 //
 // Corresponds with POST /db/v1/graphs/{graphName} (the `CreateGraph` operationId).
 func (c *Client) CreateGraph(ctx context.Context, graphName string, body CreateGraphJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateGraphRequest(c.Server, graphName, body)
 	if err != nil {
 		return nil, err
@@ -76844,6 +78119,11 @@ func (c *Client) CreateGraph(ctx context.Context, graphName string, body CreateG
 //
 // Corresponds with PUT /db/v1/graphs/{graphName} (the `UpdateGraph` operationId).
 func (c *Client) UpdateGraphWithBody(ctx context.Context, graphName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateGraphRequestWithBody(c.Server, graphName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76863,6 +78143,11 @@ func (c *Client) UpdateGraphWithBody(ctx context.Context, graphName string, cont
 //
 // Corresponds with PUT /db/v1/graphs/{graphName} (the `UpdateGraph` operationId).
 func (c *Client) UpdateGraph(ctx context.Context, graphName string, body UpdateGraphJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateGraphRequest(c.Server, graphName, body)
 	if err != nil {
 		return nil, err
@@ -76882,6 +78167,11 @@ func (c *Client) UpdateGraph(ctx context.Context, graphName string, body UpdateG
 //
 // Corresponds with POST /db/v1/graphs/{graphName}/query (the `ExecuteGraphQuery` operationId).
 func (c *Client) ExecuteGraphQueryWithBody(ctx context.Context, graphName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteGraphQueryRequestWithBody(c.Server, graphName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -76901,6 +78191,11 @@ func (c *Client) ExecuteGraphQueryWithBody(ctx context.Context, graphName string
 //
 // Corresponds with POST /db/v1/graphs/{graphName}/query (the `ExecuteGraphQuery` operationId).
 func (c *Client) ExecuteGraphQuery(ctx context.Context, graphName string, body ExecuteGraphQueryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteGraphQueryRequest(c.Server, graphName, body)
 	if err != nil {
 		return nil, err
@@ -76981,6 +78276,11 @@ func (c *Client) ExecuteGraphQuery(ctx context.Context, graphName string, body E
 //
 // Corresponds with POST /db/v1/query (the `GlobalQuery` operationId).
 func (c *Client) GlobalQueryWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGlobalQueryRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77061,6 +78361,11 @@ func (c *Client) GlobalQueryWithBody(ctx context.Context, contentType string, bo
 //
 // Corresponds with POST /db/v1/query (the `GlobalQuery` operationId).
 func (c *Client) GlobalQuery(ctx context.Context, body GlobalQueryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGlobalQueryRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77099,6 +78404,11 @@ func (c *Client) GlobalQuery(ctx context.Context, body GlobalQueryJSONRequestBod
 //
 // Corresponds with POST /db/v1/restore (the `Restore` operationId).
 func (c *Client) RestoreWithBody(ctx context.Context, params *RestoreParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRestoreRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77137,6 +78447,11 @@ func (c *Client) RestoreWithBody(ctx context.Context, params *RestoreParams, con
 //
 // Corresponds with POST /db/v1/restore (the `Restore` operationId).
 func (c *Client) Restore(ctx context.Context, params *RestoreParams, body RestoreJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRestoreRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -77154,6 +78469,11 @@ func (c *Client) Restore(ctx context.Context, params *RestoreParams, body Restor
 //
 // Corresponds with GET /db/v1/restore/jobs (the `ListRestoreJobs` operationId).
 func (c *Client) ListRestoreJobs(ctx context.Context, params *ListRestoreJobsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListRestoreJobsRequest(c.Server, params)
 	if err != nil {
 		return nil, err
@@ -77174,6 +78494,11 @@ func (c *Client) ListRestoreJobs(ctx context.Context, params *ListRestoreJobsPar
 //
 // Corresponds with DELETE /db/v1/restore/jobs/{job_id} (the `CancelRestoreJob` operationId).
 func (c *Client) CancelRestoreJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCancelRestoreJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -77194,6 +78519,11 @@ func (c *Client) CancelRestoreJob(ctx context.Context, jobId string, reqEditors 
 //
 // Corresponds with GET /db/v1/restore/jobs/{job_id} (the `GetRestoreJob` operationId).
 func (c *Client) GetRestoreJob(ctx context.Context, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetRestoreJobRequest(c.Server, jobId)
 	if err != nil {
 		return nil, err
@@ -77212,6 +78542,11 @@ func (c *Client) GetRestoreJob(ctx context.Context, jobId string, reqEditors ...
 //
 // Corresponds with GET /db/v1/secrets (the `ListSecrets` operationId).
 func (c *Client) ListSecrets(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListSecretsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -77230,6 +78565,11 @@ func (c *Client) ListSecrets(ctx context.Context, reqEditors ...RequestEditorFn)
 //
 // Corresponds with DELETE /db/v1/secrets/{key} (the `DeleteSecret` operationId).
 func (c *Client) DeleteSecret(ctx context.Context, key string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteSecretRequest(c.Server, key)
 	if err != nil {
 		return nil, err
@@ -77250,6 +78590,11 @@ func (c *Client) DeleteSecret(ctx context.Context, key string, reqEditors ...Req
 //
 // Corresponds with PUT /db/v1/secrets/{key} (the `PutSecret` operationId).
 func (c *Client) PutSecretWithBody(ctx context.Context, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutSecretRequestWithBody(c.Server, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77270,6 +78615,11 @@ func (c *Client) PutSecretWithBody(ctx context.Context, key string, contentType 
 //
 // Corresponds with PUT /db/v1/secrets/{key} (the `PutSecret` operationId).
 func (c *Client) PutSecret(ctx context.Context, key string, body PutSecretJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutSecretRequest(c.Server, key, body)
 	if err != nil {
 		return nil, err
@@ -77289,6 +78639,11 @@ func (c *Client) PutSecret(ctx context.Context, key string, body PutSecretJSONRe
 //
 // Corresponds with POST /db/v1/settings (the `AdministerSqlSettings` operationId).
 func (c *Client) AdministerSqlSettingsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdministerSqlSettingsRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77308,6 +78663,11 @@ func (c *Client) AdministerSqlSettingsWithBody(ctx context.Context, contentType 
 //
 // Corresponds with POST /db/v1/settings (the `AdministerSqlSettings` operationId).
 func (c *Client) AdministerSqlSettings(ctx context.Context, body AdministerSqlSettingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdministerSqlSettingsRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77323,6 +78683,11 @@ func (c *Client) AdministerSqlSettings(ctx context.Context, body AdministerSqlSe
 //
 // Corresponds with GET /db/v1/sources (the `ListQuerySources` operationId).
 func (c *Client) ListQuerySources(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListQuerySourcesRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -77338,6 +78703,11 @@ func (c *Client) ListQuerySources(ctx context.Context, reqEditors ...RequestEdit
 //
 // Corresponds with DELETE /db/v1/sources/{sourceName} (the `DropQuerySource` operationId).
 func (c *Client) DropQuerySource(ctx context.Context, sourceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropQuerySourceRequest(c.Server, sourceName)
 	if err != nil {
 		return nil, err
@@ -77353,6 +78723,11 @@ func (c *Client) DropQuerySource(ctx context.Context, sourceName string, reqEdit
 //
 // Corresponds with GET /db/v1/sources/{sourceName} (the `GetQuerySource` operationId).
 func (c *Client) GetQuerySource(ctx context.Context, sourceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetQuerySourceRequest(c.Server, sourceName)
 	if err != nil {
 		return nil, err
@@ -77372,6 +78747,11 @@ func (c *Client) GetQuerySource(ctx context.Context, sourceName string, reqEdito
 //
 // Corresponds with POST /db/v1/sources/{sourceName} (the `CreateQuerySource` operationId).
 func (c *Client) CreateQuerySourceWithBody(ctx context.Context, sourceName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateQuerySourceRequestWithBody(c.Server, sourceName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77391,6 +78771,11 @@ func (c *Client) CreateQuerySourceWithBody(ctx context.Context, sourceName strin
 //
 // Corresponds with POST /db/v1/sources/{sourceName} (the `CreateQuerySource` operationId).
 func (c *Client) CreateQuerySource(ctx context.Context, sourceName string, body CreateQuerySourceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateQuerySourceRequest(c.Server, sourceName, body)
 	if err != nil {
 		return nil, err
@@ -77430,6 +78815,11 @@ func (c *Client) CreateQuerySource(ctx context.Context, sourceName string, body 
 //
 // Corresponds with POST /db/v1/sql (the `ExecuteSQL` operationId).
 func (c *Client) ExecuteSQLWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteSQLRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77469,6 +78859,11 @@ func (c *Client) ExecuteSQLWithBody(ctx context.Context, contentType string, bod
 //
 // Corresponds with POST /db/v1/sql (the `ExecuteSQL` operationId).
 func (c *Client) ExecuteSQL(ctx context.Context, body ExecuteSQLJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteSQLRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77488,6 +78883,11 @@ func (c *Client) ExecuteSQL(ctx context.Context, body ExecuteSQLJSONRequestBody,
 //
 // Corresponds with POST /db/v1/sql/connections (the `OpenSQLConnection` operationId).
 func (c *Client) OpenSQLConnectionWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewOpenSQLConnectionRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77507,6 +78907,11 @@ func (c *Client) OpenSQLConnectionWithBody(ctx context.Context, contentType stri
 //
 // Corresponds with POST /db/v1/sql/connections (the `OpenSQLConnection` operationId).
 func (c *Client) OpenSQLConnection(ctx context.Context, body OpenSQLConnectionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewOpenSQLConnectionRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77524,6 +78929,11 @@ func (c *Client) OpenSQLConnection(ctx context.Context, body OpenSQLConnectionJS
 //
 // Corresponds with DELETE /db/v1/sql/connections/{connection_id} (the `CloseSQLConnection` operationId).
 func (c *Client) CloseSQLConnection(ctx context.Context, connectionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCloseSQLConnectionRequest(c.Server, connectionId)
 	if err != nil {
 		return nil, err
@@ -77549,6 +78959,11 @@ func (c *Client) CloseSQLConnection(ctx context.Context, connectionId string, re
 //
 // Corresponds with POST /db/v1/sql/connections/{connection_id}/notifications (the `PollSQLNotifications` operationId).
 func (c *Client) PollSQLNotificationsWithBody(ctx context.Context, connectionId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPollSQLNotificationsRequestWithBody(c.Server, connectionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77574,6 +78989,11 @@ func (c *Client) PollSQLNotificationsWithBody(ctx context.Context, connectionId 
 //
 // Corresponds with POST /db/v1/sql/connections/{connection_id}/notifications (the `PollSQLNotifications` operationId).
 func (c *Client) PollSQLNotifications(ctx context.Context, connectionId string, body PollSQLNotificationsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPollSQLNotificationsRequest(c.Server, connectionId, body)
 	if err != nil {
 		return nil, err
@@ -77597,6 +79017,11 @@ func (c *Client) PollSQLNotifications(ctx context.Context, connectionId string, 
 //
 // Corresponds with POST /db/v1/sql/operations/status (the `GetSQLCatalogOperation` operationId).
 func (c *Client) GetSQLCatalogOperationWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetSQLCatalogOperationRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77620,6 +79045,11 @@ func (c *Client) GetSQLCatalogOperationWithBody(ctx context.Context, contentType
 //
 // Corresponds with POST /db/v1/sql/operations/status (the `GetSQLCatalogOperation` operationId).
 func (c *Client) GetSQLCatalogOperation(ctx context.Context, body GetSQLCatalogOperationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetSQLCatalogOperationRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77639,6 +79069,11 @@ func (c *Client) GetSQLCatalogOperation(ctx context.Context, body GetSQLCatalogO
 //
 // Corresponds with POST /db/v1/sql/prepared (the `PrepareSQL` operationId).
 func (c *Client) PrepareSQLWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareSQLRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77658,6 +79093,11 @@ func (c *Client) PrepareSQLWithBody(ctx context.Context, contentType string, bod
 //
 // Corresponds with POST /db/v1/sql/prepared (the `PrepareSQL` operationId).
 func (c *Client) PrepareSQL(ctx context.Context, body PrepareSQLJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareSQLRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77673,6 +79113,11 @@ func (c *Client) PrepareSQL(ctx context.Context, body PrepareSQLJSONRequestBody,
 //
 // Corresponds with DELETE /db/v1/sql/prepared/{prepared_id} (the `ClosePreparedSQL` operationId).
 func (c *Client) ClosePreparedSQL(ctx context.Context, preparedId string, params *ClosePreparedSQLParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewClosePreparedSQLRequest(c.Server, preparedId, params)
 	if err != nil {
 		return nil, err
@@ -77692,6 +79137,11 @@ func (c *Client) ClosePreparedSQL(ctx context.Context, preparedId string, params
 //
 // Corresponds with POST /db/v1/sql/prepared/{prepared_id}/execute (the `ExecutePreparedSQL` operationId).
 func (c *Client) ExecutePreparedSQLWithBody(ctx context.Context, preparedId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecutePreparedSQLRequestWithBody(c.Server, preparedId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77711,6 +79161,11 @@ func (c *Client) ExecutePreparedSQLWithBody(ctx context.Context, preparedId stri
 //
 // Corresponds with POST /db/v1/sql/prepared/{prepared_id}/execute (the `ExecutePreparedSQL` operationId).
 func (c *Client) ExecutePreparedSQL(ctx context.Context, preparedId string, body ExecutePreparedSQLJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecutePreparedSQLRequest(c.Server, preparedId, body)
 	if err != nil {
 		return nil, err
@@ -77728,6 +79183,11 @@ func (c *Client) ExecutePreparedSQL(ctx context.Context, preparedId string, body
 //
 // Corresponds with GET /db/v1/status (the `GetStatus` operationId).
 func (c *Client) GetStatus(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetStatusRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -77747,6 +79207,11 @@ func (c *Client) GetStatus(ctx context.Context, reqEditors ...RequestEditorFn) (
 //
 // Corresponds with POST /db/v1/store-roots/enroll (the `EnrollStoreRoot` operationId).
 func (c *Client) EnrollStoreRootWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEnrollStoreRootRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77766,6 +79231,11 @@ func (c *Client) EnrollStoreRootWithBody(ctx context.Context, contentType string
 //
 // Corresponds with POST /db/v1/store-roots/enroll (the `EnrollStoreRoot` operationId).
 func (c *Client) EnrollStoreRoot(ctx context.Context, body EnrollStoreRootJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEnrollStoreRootRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77785,6 +79255,11 @@ func (c *Client) EnrollStoreRoot(ctx context.Context, body EnrollStoreRootJSONRe
 //
 // Corresponds with POST /db/v1/store-roots/enrollment-status (the `GetStoreRootEnrollmentStatus` operationId).
 func (c *Client) GetStoreRootEnrollmentStatusWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetStoreRootEnrollmentStatusRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -77804,6 +79279,11 @@ func (c *Client) GetStoreRootEnrollmentStatusWithBody(ctx context.Context, conte
 //
 // Corresponds with POST /db/v1/store-roots/enrollment-status (the `GetStoreRootEnrollmentStatus` operationId).
 func (c *Client) GetStoreRootEnrollmentStatus(ctx context.Context, body GetStoreRootEnrollmentStatusJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetStoreRootEnrollmentStatusRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -77819,6 +79299,11 @@ func (c *Client) GetStoreRootEnrollmentStatus(ctx context.Context, body GetStore
 //
 // Corresponds with GET /db/v1/tables (the `ListTables` operationId).
 func (c *Client) ListTables(ctx context.Context, params *ListTablesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListTablesRequest(c.Server, params)
 	if err != nil {
 		return nil, err
@@ -77834,6 +79319,11 @@ func (c *Client) ListTables(ctx context.Context, params *ListTablesParams, reqEd
 //
 // Corresponds with DELETE /db/v1/tables/{tableName} (the `DropTable` operationId).
 func (c *Client) DropTable(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropTableRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -77849,6 +79339,11 @@ func (c *Client) DropTable(ctx context.Context, tableName string, reqEditors ...
 //
 // Corresponds with GET /db/v1/tables/{tableName} (the `GetTable` operationId).
 func (c *Client) GetTable(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTableRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -77975,6 +79470,11 @@ func (c *Client) GetTable(ctx context.Context, tableName string, reqEditors ...R
 //
 // Corresponds with POST /db/v1/tables/{tableName} (the `CreateTable` operationId).
 func (c *Client) CreateTableWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTableRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78101,6 +79601,11 @@ func (c *Client) CreateTableWithBody(ctx context.Context, tableName string, cont
 //
 // Corresponds with POST /db/v1/tables/{tableName} (the `CreateTable` operationId).
 func (c *Client) CreateTable(ctx context.Context, tableName string, body CreateTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTableRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78121,6 +79626,11 @@ func (c *Client) CreateTable(ctx context.Context, tableName string, body CreateT
 //
 // Corresponds with GET /db/v1/tables/{tableName}/artifacts (the `ListArtifactEnrichments` operationId).
 func (c *Client) ListArtifactEnrichments(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListArtifactEnrichmentsRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -78140,6 +79650,11 @@ func (c *Client) ListArtifactEnrichments(ctx context.Context, tableName string, 
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment (the `DeleteArtifactEnrichment` operationId).
 func (c *Client) DeleteArtifactEnrichment(ctx context.Context, tableName string, artifactName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteArtifactEnrichmentRequest(c.Server, tableName, artifactName)
 	if err != nil {
 		return nil, err
@@ -78171,6 +79686,11 @@ func (c *Client) DeleteArtifactEnrichment(ctx context.Context, tableName string,
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment (the `PutArtifactEnrichment` operationId).
 func (c *Client) PutArtifactEnrichmentWithBody(ctx context.Context, tableName string, artifactName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutArtifactEnrichmentRequestWithBody(c.Server, tableName, artifactName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78202,6 +79722,11 @@ func (c *Client) PutArtifactEnrichmentWithBody(ctx context.Context, tableName st
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment (the `PutArtifactEnrichment` operationId).
 func (c *Client) PutArtifactEnrichment(ctx context.Context, tableName string, artifactName string, body PutArtifactEnrichmentJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutArtifactEnrichmentRequest(c.Server, tableName, artifactName, body)
 	if err != nil {
 		return nil, err
@@ -78226,6 +79751,11 @@ func (c *Client) PutArtifactEnrichment(ctx context.Context, tableName string, ar
 //
 // Corresponds with POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess (the `ReprocessDocumentArtifactRange` operationId).
 func (c *Client) ReprocessDocumentArtifactRangeWithBody(ctx context.Context, tableName string, artifactName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReprocessDocumentArtifactRangeRequestWithBody(c.Server, tableName, artifactName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78250,6 +79780,11 @@ func (c *Client) ReprocessDocumentArtifactRangeWithBody(ctx context.Context, tab
 //
 // Corresponds with POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess (the `ReprocessDocumentArtifactRange` operationId).
 func (c *Client) ReprocessDocumentArtifactRange(ctx context.Context, tableName string, artifactName string, body ReprocessDocumentArtifactRangeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReprocessDocumentArtifactRangeRequest(c.Server, tableName, artifactName, body)
 	if err != nil {
 		return nil, err
@@ -78273,6 +79808,11 @@ func (c *Client) ReprocessDocumentArtifactRange(ctx context.Context, tableName s
 //
 // Corresponds with POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs (the `StartDocumentArtifactReprocessJob` operationId).
 func (c *Client) StartDocumentArtifactReprocessJobWithBody(ctx context.Context, tableName string, artifactName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartDocumentArtifactReprocessJobRequestWithBody(c.Server, tableName, artifactName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78296,6 +79836,11 @@ func (c *Client) StartDocumentArtifactReprocessJobWithBody(ctx context.Context, 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs (the `StartDocumentArtifactReprocessJob` operationId).
 func (c *Client) StartDocumentArtifactReprocessJob(ctx context.Context, tableName string, artifactName string, body StartDocumentArtifactReprocessJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartDocumentArtifactReprocessJobRequest(c.Server, tableName, artifactName, body)
 	if err != nil {
 		return nil, err
@@ -78311,6 +79856,11 @@ func (c *Client) StartDocumentArtifactReprocessJob(ctx context.Context, tableNam
 //
 // Corresponds with GET /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId} (the `GetDocumentArtifactReprocessJob` operationId).
 func (c *Client) GetDocumentArtifactReprocessJob(ctx context.Context, tableName string, artifactName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetDocumentArtifactReprocessJobRequest(c.Server, tableName, artifactName, jobId)
 	if err != nil {
 		return nil, err
@@ -78328,6 +79878,11 @@ func (c *Client) GetDocumentArtifactReprocessJob(ctx context.Context, tableName 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance (the `AdvanceDocumentArtifactReprocessJob` operationId).
 func (c *Client) AdvanceDocumentArtifactReprocessJob(ctx context.Context, tableName string, artifactName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceDocumentArtifactReprocessJobRequest(c.Server, tableName, artifactName, jobId)
 	if err != nil {
 		return nil, err
@@ -78348,6 +79903,11 @@ func (c *Client) AdvanceDocumentArtifactReprocessJob(ctx context.Context, tableN
 //
 // Corresponds with POST /db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/cancel (the `CancelDocumentArtifactReprocessJob` operationId).
 func (c *Client) CancelDocumentArtifactReprocessJob(ctx context.Context, tableName string, artifactName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCancelDocumentArtifactReprocessJobRequest(c.Server, tableName, artifactName, jobId)
 	if err != nil {
 		return nil, err
@@ -78367,6 +79927,11 @@ func (c *Client) CancelDocumentArtifactReprocessJob(ctx context.Context, tableNa
 //
 // Corresponds with POST /db/v1/tables/{tableName}/backup (the `BackupTable` operationId).
 func (c *Client) BackupTableWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBackupTableRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78386,6 +79951,11 @@ func (c *Client) BackupTableWithBody(ctx context.Context, tableName string, cont
 //
 // Corresponds with POST /db/v1/tables/{tableName}/backup (the `BackupTable` operationId).
 func (c *Client) BackupTable(ctx context.Context, tableName string, body BackupTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBackupTableRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78403,6 +79973,11 @@ func (c *Client) BackupTable(ctx context.Context, tableName string, body BackupT
 //
 // Corresponds with POST /db/v1/tables/{tableName}/batch (the `BatchWrite` operationId).
 func (c *Client) BatchWriteWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBatchWriteRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78420,6 +79995,11 @@ func (c *Client) BatchWriteWithBody(ctx context.Context, tableName string, conte
 //
 // Corresponds with POST /db/v1/tables/{tableName}/batch (the `BatchWrite` operationId).
 func (c *Client) BatchWrite(ctx context.Context, tableName string, body BatchWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBatchWriteRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78445,6 +80025,11 @@ func (c *Client) BatchWrite(ctx context.Context, tableName string, body BatchWri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/constraints/repair (the `RepairRelationalConstraints` operationId).
 func (c *Client) RepairRelationalConstraintsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairRelationalConstraintsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78470,6 +80055,11 @@ func (c *Client) RepairRelationalConstraintsWithBody(ctx context.Context, tableN
 //
 // Corresponds with POST /db/v1/tables/{tableName}/constraints/repair (the `RepairRelationalConstraints` operationId).
 func (c *Client) RepairRelationalConstraints(ctx context.Context, tableName string, body RepairRelationalConstraintsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairRelationalConstraintsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78493,6 +80083,11 @@ func (c *Client) RepairRelationalConstraints(ctx context.Context, tableName stri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/constraints/retire (the `RetireRelationalConstraints` operationId).
 func (c *Client) RetireRelationalConstraintsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetireRelationalConstraintsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78516,6 +80111,11 @@ func (c *Client) RetireRelationalConstraintsWithBody(ctx context.Context, tableN
 //
 // Corresponds with POST /db/v1/tables/{tableName}/constraints/retire (the `RetireRelationalConstraints` operationId).
 func (c *Client) RetireRelationalConstraints(ctx context.Context, tableName string, body RetireRelationalConstraintsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetireRelationalConstraintsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78541,6 +80141,11 @@ func (c *Client) RetireRelationalConstraints(ctx context.Context, tableName stri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/constraints/retry (the `RetryRelationalConstraints` operationId).
 func (c *Client) RetryRelationalConstraintsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryRelationalConstraintsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78566,6 +80171,11 @@ func (c *Client) RetryRelationalConstraintsWithBody(ctx context.Context, tableNa
 //
 // Corresponds with POST /db/v1/tables/{tableName}/constraints/retry (the `RetryRelationalConstraints` operationId).
 func (c *Client) RetryRelationalConstraints(ctx context.Context, tableName string, body RetryRelationalConstraintsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryRelationalConstraintsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78581,6 +80191,11 @@ func (c *Client) RetryRelationalConstraints(ctx context.Context, tableName strin
 //
 // Corresponds with GET /db/v1/tables/{tableName}/constraints/status (the `GetRelationalConstraintStatus` operationId).
 func (c *Client) GetRelationalConstraintStatus(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetRelationalConstraintStatusRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -78596,6 +80211,11 @@ func (c *Client) GetRelationalConstraintStatus(ctx context.Context, tableName st
 //
 // Corresponds with GET /db/v1/tables/{tableName}/curation/proposals (the `ListCurationProposals` operationId).
 func (c *Client) ListCurationProposals(ctx context.Context, tableName string, params *ListCurationProposalsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListCurationProposalsRequest(c.Server, tableName, params)
 	if err != nil {
 		return nil, err
@@ -78613,6 +80233,11 @@ func (c *Client) ListCurationProposals(ctx context.Context, tableName string, pa
 //
 // Corresponds with POST /db/v1/tables/{tableName}/curation/proposals (the `ProposeCuration` operationId).
 func (c *Client) ProposeCurationWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeCurationRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78630,6 +80255,11 @@ func (c *Client) ProposeCurationWithBody(ctx context.Context, tableName string, 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/curation/proposals (the `ProposeCuration` operationId).
 func (c *Client) ProposeCuration(ctx context.Context, tableName string, body ProposeCurationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeCurationRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78645,6 +80275,11 @@ func (c *Client) ProposeCuration(ctx context.Context, tableName string, body Pro
 //
 // Corresponds with GET /db/v1/tables/{tableName}/curation/proposals/{proposalId} (the `GetCurationProposal` operationId).
 func (c *Client) GetCurationProposal(ctx context.Context, tableName string, proposalId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetCurationProposalRequest(c.Server, tableName, proposalId)
 	if err != nil {
 		return nil, err
@@ -78662,6 +80297,11 @@ func (c *Client) GetCurationProposal(ctx context.Context, tableName string, prop
 //
 // Corresponds with POST /db/v1/tables/{tableName}/curation/proposals/{proposalId}:accept (the `AcceptCurationProposal` operationId).
 func (c *Client) AcceptCurationProposalWithBody(ctx context.Context, tableName string, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAcceptCurationProposalRequestWithBody(c.Server, tableName, proposalId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78679,6 +80319,11 @@ func (c *Client) AcceptCurationProposalWithBody(ctx context.Context, tableName s
 //
 // Corresponds with POST /db/v1/tables/{tableName}/curation/proposals/{proposalId}:accept (the `AcceptCurationProposal` operationId).
 func (c *Client) AcceptCurationProposal(ctx context.Context, tableName string, proposalId string, body AcceptCurationProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAcceptCurationProposalRequest(c.Server, tableName, proposalId, body)
 	if err != nil {
 		return nil, err
@@ -78696,6 +80341,11 @@ func (c *Client) AcceptCurationProposal(ctx context.Context, tableName string, p
 //
 // Corresponds with POST /db/v1/tables/{tableName}/curation/proposals/{proposalId}:reject (the `RejectCurationProposal` operationId).
 func (c *Client) RejectCurationProposalWithBody(ctx context.Context, tableName string, proposalId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRejectCurationProposalRequestWithBody(c.Server, tableName, proposalId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78713,6 +80363,11 @@ func (c *Client) RejectCurationProposalWithBody(ctx context.Context, tableName s
 //
 // Corresponds with POST /db/v1/tables/{tableName}/curation/proposals/{proposalId}:reject (the `RejectCurationProposal` operationId).
 func (c *Client) RejectCurationProposal(ctx context.Context, tableName string, proposalId string, body RejectCurationProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRejectCurationProposalRequest(c.Server, tableName, proposalId, body)
 	if err != nil {
 		return nil, err
@@ -78736,6 +80391,11 @@ func (c *Client) RejectCurationProposal(ctx context.Context, tableName string, p
 //
 // Corresponds with POST /db/v1/tables/{tableName}/dependencies/impact (the `AnalyzeDependencyImpact` operationId).
 func (c *Client) AnalyzeDependencyImpactWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAnalyzeDependencyImpactRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78759,6 +80419,11 @@ func (c *Client) AnalyzeDependencyImpactWithBody(ctx context.Context, tableName 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/dependencies/impact (the `AnalyzeDependencyImpact` operationId).
 func (c *Client) AnalyzeDependencyImpact(ctx context.Context, tableName string, body AnalyzeDependencyImpactJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAnalyzeDependencyImpactRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78781,6 +80446,11 @@ func (c *Client) AnalyzeDependencyImpact(ctx context.Context, tableName string, 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/destination-authorization (the `ReauthorizeTableDestinations` operationId).
 func (c *Client) ReauthorizeTableDestinations(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReauthorizeTableDestinationsRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -78803,6 +80473,11 @@ func (c *Client) ReauthorizeTableDestinations(ctx context.Context, tableName str
 //
 // Corresponds with POST /db/v1/tables/{tableName}/documents (the `ScanKeys` operationId).
 func (c *Client) ScanKeysWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewScanKeysRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78825,6 +80500,11 @@ func (c *Client) ScanKeysWithBody(ctx context.Context, tableName string, content
 //
 // Corresponds with POST /db/v1/tables/{tableName}/documents (the `ScanKeys` operationId).
 func (c *Client) ScanKeys(ctx context.Context, tableName string, body ScanKeysJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewScanKeysRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -78840,6 +80520,11 @@ func (c *Client) ScanKeys(ctx context.Context, tableName string, body ScanKeysJS
 //
 // Corresponds with GET /db/v1/tables/{tableName}/documents/{key} (the `LookupKey` operationId).
 func (c *Client) LookupKey(ctx context.Context, tableName string, key string, params *LookupKeyParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLookupKeyRequest(c.Server, tableName, key, params)
 	if err != nil {
 		return nil, err
@@ -78859,6 +80544,11 @@ func (c *Client) LookupKey(ctx context.Context, tableName string, key string, pa
 //
 // Corresponds with GET /db/v1/tables/{tableName}/documents/{key}/artifacts (the `ListDocumentArtifactManifests` operationId).
 func (c *Client) ListDocumentArtifactManifests(ctx context.Context, tableName string, key string, params *ListDocumentArtifactManifestsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListDocumentArtifactManifestsRequest(c.Server, tableName, key, params)
 	if err != nil {
 		return nil, err
@@ -78897,6 +80587,11 @@ func (c *Client) ListDocumentArtifactManifests(ctx context.Context, tableName st
 //
 // Corresponds with GET /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName} (the `GetDocumentArtifactManifest` operationId).
 func (c *Client) GetDocumentArtifactManifest(ctx context.Context, tableName string, key string, artifactName string, params *GetDocumentArtifactManifestParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetDocumentArtifactManifestRequest(c.Server, tableName, key, artifactName, params)
 	if err != nil {
 		return nil, err
@@ -78921,6 +80616,11 @@ func (c *Client) GetDocumentArtifactManifest(ctx context.Context, tableName stri
 //
 // Corresponds with GET /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies (the `GetArtifactDependencies` operationId).
 func (c *Client) GetArtifactDependencies(ctx context.Context, tableName string, key string, artifactName string, params *GetArtifactDependenciesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetArtifactDependenciesRequest(c.Server, tableName, key, artifactName, params)
 	if err != nil {
 		return nil, err
@@ -78948,6 +80648,11 @@ func (c *Client) GetArtifactDependencies(ctx context.Context, tableName string, 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess (the `ReprocessDocumentArtifact` operationId).
 func (c *Client) ReprocessDocumentArtifact(ctx context.Context, tableName string, key string, artifactName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReprocessDocumentArtifactRequest(c.Server, tableName, key, artifactName)
 	if err != nil {
 		return nil, err
@@ -78971,6 +80676,11 @@ func (c *Client) ReprocessDocumentArtifact(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/enrichments/counts (the `CountEnrichmentOutputs` operationId).
 func (c *Client) CountEnrichmentOutputsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCountEnrichmentOutputsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -78994,6 +80704,11 @@ func (c *Client) CountEnrichmentOutputsWithBody(ctx context.Context, tableName s
 //
 // Corresponds with POST /db/v1/tables/{tableName}/enrichments/counts (the `CountEnrichmentOutputs` operationId).
 func (c *Client) CountEnrichmentOutputs(ctx context.Context, tableName string, body CountEnrichmentOutputsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCountEnrichmentOutputsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79011,6 +80726,11 @@ func (c *Client) CountEnrichmentOutputs(ctx context.Context, tableName string, b
 //
 // Corresponds with GET /db/v1/tables/{tableName}/entities/{key}/progress (the `ListEntityResolverProgress` operationId).
 func (c *Client) ListEntityResolverProgress(ctx context.Context, tableName string, key string, params *ListEntityResolverProgressParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListEntityResolverProgressRequest(c.Server, tableName, key, params)
 	if err != nil {
 		return nil, err
@@ -79026,6 +80746,11 @@ func (c *Client) ListEntityResolverProgress(ctx context.Context, tableName strin
 //
 // Corresponds with GET /db/v1/tables/{tableName}/entities/{key}/redirects (the `ListEntityResolverState` operationId).
 func (c *Client) ListEntityResolverState(ctx context.Context, tableName string, key string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListEntityResolverStateRequest(c.Server, tableName, key)
 	if err != nil {
 		return nil, err
@@ -79043,6 +80768,11 @@ func (c *Client) ListEntityResolverState(ctx context.Context, tableName string, 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:distinct (the `PinEntitiesDistinct` operationId).
 func (c *Client) PinEntitiesDistinctWithBody(ctx context.Context, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPinEntitiesDistinctRequestWithBody(c.Server, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79060,6 +80790,11 @@ func (c *Client) PinEntitiesDistinctWithBody(ctx context.Context, tableName stri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:distinct (the `PinEntitiesDistinct` operationId).
 func (c *Client) PinEntitiesDistinct(ctx context.Context, tableName string, key string, body PinEntitiesDistinctJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPinEntitiesDistinctRequest(c.Server, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -79079,6 +80814,11 @@ func (c *Client) PinEntitiesDistinct(ctx context.Context, tableName string, key 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:merge (the `MergeEntity` operationId).
 func (c *Client) MergeEntityWithBody(ctx context.Context, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMergeEntityRequestWithBody(c.Server, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79098,6 +80838,11 @@ func (c *Client) MergeEntityWithBody(ctx context.Context, tableName string, key 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:merge (the `MergeEntity` operationId).
 func (c *Client) MergeEntity(ctx context.Context, tableName string, key string, body MergeEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMergeEntityRequest(c.Server, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -79117,6 +80862,11 @@ func (c *Client) MergeEntity(ctx context.Context, tableName string, key string, 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:suppress (the `SuppressEntity` operationId).
 func (c *Client) SuppressEntityWithBody(ctx context.Context, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSuppressEntityRequestWithBody(c.Server, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79136,6 +80886,11 @@ func (c *Client) SuppressEntityWithBody(ctx context.Context, tableName string, k
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:suppress (the `SuppressEntity` operationId).
 func (c *Client) SuppressEntity(ctx context.Context, tableName string, key string, body SuppressEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSuppressEntityRequest(c.Server, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -79155,6 +80910,11 @@ func (c *Client) SuppressEntity(ctx context.Context, tableName string, key strin
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:unmerge (the `UnmergeEntity` operationId).
 func (c *Client) UnmergeEntityWithBody(ctx context.Context, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnmergeEntityRequestWithBody(c.Server, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79174,6 +80934,11 @@ func (c *Client) UnmergeEntityWithBody(ctx context.Context, tableName string, ke
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:unmerge (the `UnmergeEntity` operationId).
 func (c *Client) UnmergeEntity(ctx context.Context, tableName string, key string, body UnmergeEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnmergeEntityRequest(c.Server, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -79193,6 +80958,11 @@ func (c *Client) UnmergeEntity(ctx context.Context, tableName string, key string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:unsuppress (the `UnsuppressEntity` operationId).
 func (c *Client) UnsuppressEntityWithBody(ctx context.Context, tableName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnsuppressEntityRequestWithBody(c.Server, tableName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79212,6 +80982,11 @@ func (c *Client) UnsuppressEntityWithBody(ctx context.Context, tableName string,
 //
 // Corresponds with POST /db/v1/tables/{tableName}/entities/{key}:unsuppress (the `UnsuppressEntity` operationId).
 func (c *Client) UnsuppressEntity(ctx context.Context, tableName string, key string, body UnsuppressEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnsuppressEntityRequest(c.Server, tableName, key, body)
 	if err != nil {
 		return nil, err
@@ -79229,6 +81004,11 @@ func (c *Client) UnsuppressEntity(ctx context.Context, tableName string, key str
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/index-aliases/{aliasName} (the `DeleteTableIndexAlias` operationId).
 func (c *Client) DeleteTableIndexAlias(ctx context.Context, tableName string, aliasName string, params *DeleteTableIndexAliasParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDeleteTableIndexAliasRequest(c.Server, tableName, aliasName, params)
 	if err != nil {
 		return nil, err
@@ -79244,6 +81024,11 @@ func (c *Client) DeleteTableIndexAlias(ctx context.Context, tableName string, al
 //
 // Corresponds with GET /db/v1/tables/{tableName}/index-aliases/{aliasName} (the `GetTableIndexAlias` operationId).
 func (c *Client) GetTableIndexAlias(ctx context.Context, tableName string, aliasName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTableIndexAliasRequest(c.Server, tableName, aliasName)
 	if err != nil {
 		return nil, err
@@ -79263,6 +81048,11 @@ func (c *Client) GetTableIndexAlias(ctx context.Context, tableName string, alias
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/index-aliases/{aliasName} (the `PutTableIndexAlias` operationId).
 func (c *Client) PutTableIndexAliasWithBody(ctx context.Context, tableName string, aliasName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutTableIndexAliasRequestWithBody(c.Server, tableName, aliasName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79282,6 +81072,11 @@ func (c *Client) PutTableIndexAliasWithBody(ctx context.Context, tableName strin
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/index-aliases/{aliasName} (the `PutTableIndexAlias` operationId).
 func (c *Client) PutTableIndexAlias(ctx context.Context, tableName string, aliasName string, body PutTableIndexAliasJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutTableIndexAliasRequest(c.Server, tableName, aliasName, body)
 	if err != nil {
 		return nil, err
@@ -79297,6 +81092,11 @@ func (c *Client) PutTableIndexAlias(ctx context.Context, tableName string, alias
 //
 // Corresponds with GET /db/v1/tables/{tableName}/indexes (the `ListIndexes` operationId).
 func (c *Client) ListIndexes(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListIndexesRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -79312,6 +81112,11 @@ func (c *Client) ListIndexes(ctx context.Context, tableName string, reqEditors .
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/indexes/{indexName} (the `DropIndex` operationId).
 func (c *Client) DropIndex(ctx context.Context, tableName string, indexName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropIndexRequest(c.Server, tableName, indexName)
 	if err != nil {
 		return nil, err
@@ -79327,6 +81132,11 @@ func (c *Client) DropIndex(ctx context.Context, tableName string, indexName stri
 //
 // Corresponds with GET /db/v1/tables/{tableName}/indexes/{indexName} (the `GetIndex` operationId).
 func (c *Client) GetIndex(ctx context.Context, tableName string, indexName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetIndexRequest(c.Server, tableName, indexName)
 	if err != nil {
 		return nil, err
@@ -79344,6 +81154,11 @@ func (c *Client) GetIndex(ctx context.Context, tableName string, indexName strin
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName} (the `CreateIndex` operationId).
 func (c *Client) CreateIndexWithBody(ctx context.Context, tableName string, indexName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateIndexRequestWithBody(c.Server, tableName, indexName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79361,6 +81176,11 @@ func (c *Client) CreateIndexWithBody(ctx context.Context, tableName string, inde
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName} (the `CreateIndex` operationId).
 func (c *Client) CreateIndex(ctx context.Context, tableName string, indexName string, body CreateIndexJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateIndexRequest(c.Server, tableName, indexName, body)
 	if err != nil {
 		return nil, err
@@ -79384,6 +81204,11 @@ func (c *Client) CreateIndex(ctx context.Context, tableName string, indexName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action} (the `ExecuteGraphMetricAction` operationId).
 func (c *Client) ExecuteGraphMetricAction(ctx context.Context, tableName string, indexName string, metricName string, action string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExecuteGraphMetricActionRequest(c.Server, tableName, indexName, metricName, action)
 	if err != nil {
 		return nil, err
@@ -79401,6 +81226,11 @@ func (c *Client) ExecuteGraphMetricAction(ctx context.Context, tableName string,
 //
 // Corresponds with GET /db/v1/tables/{tableName}/indexes/{indexName}/publication (the `GetIndexPublication` operationId).
 func (c *Client) GetIndexPublication(ctx context.Context, tableName string, indexName string, params *GetIndexPublicationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetIndexPublicationRequest(c.Server, tableName, indexName, params)
 	if err != nil {
 		return nil, err
@@ -79420,6 +81250,11 @@ func (c *Client) GetIndexPublication(ctx context.Context, tableName string, inde
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName}/repair (the `RepairIndex` operationId).
 func (c *Client) RepairIndexWithBody(ctx context.Context, tableName string, indexName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairIndexRequestWithBody(c.Server, tableName, indexName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79439,6 +81274,11 @@ func (c *Client) RepairIndexWithBody(ctx context.Context, tableName string, inde
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName}/repair (the `RepairIndex` operationId).
 func (c *Client) RepairIndex(ctx context.Context, tableName string, indexName string, body RepairIndexJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRepairIndexRequest(c.Server, tableName, indexName, body)
 	if err != nil {
 		return nil, err
@@ -79458,6 +81298,11 @@ func (c *Client) RepairIndex(ctx context.Context, tableName string, indexName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName}/retry (the `RetryIndex` operationId).
 func (c *Client) RetryIndexWithBody(ctx context.Context, tableName string, indexName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryIndexRequestWithBody(c.Server, tableName, indexName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79477,6 +81322,11 @@ func (c *Client) RetryIndexWithBody(ctx context.Context, tableName string, index
 //
 // Corresponds with POST /db/v1/tables/{tableName}/indexes/{indexName}/retry (the `RetryIndex` operationId).
 func (c *Client) RetryIndex(ctx context.Context, tableName string, indexName string, body RetryIndexJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRetryIndexRequest(c.Server, tableName, indexName, body)
 	if err != nil {
 		return nil, err
@@ -79494,6 +81344,11 @@ func (c *Client) RetryIndex(ctx context.Context, tableName string, indexName str
 //
 // Corresponds with GET /db/v1/tables/{tableName}/lake/catalog (the `GetLakeCatalog` operationId).
 func (c *Client) GetLakeCatalog(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetLakeCatalogRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -79513,6 +81368,11 @@ func (c *Client) GetLakeCatalog(ctx context.Context, tableName string, reqEditor
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/catalog (the `InitializeLakeCatalog` operationId).
 func (c *Client) InitializeLakeCatalogWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInitializeLakeCatalogRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79532,6 +81392,11 @@ func (c *Client) InitializeLakeCatalogWithBody(ctx context.Context, tableName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/catalog (the `InitializeLakeCatalog` operationId).
 func (c *Client) InitializeLakeCatalog(ctx context.Context, tableName string, body InitializeLakeCatalogJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInitializeLakeCatalogRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79551,6 +81416,11 @@ func (c *Client) InitializeLakeCatalog(ctx context.Context, tableName string, bo
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/changes (the `IngestLakeChanges` operationId).
 func (c *Client) IngestLakeChangesWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewIngestLakeChangesRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79570,6 +81440,11 @@ func (c *Client) IngestLakeChangesWithBody(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/changes (the `IngestLakeChanges` operationId).
 func (c *Client) IngestLakeChanges(ctx context.Context, tableName string, body IngestLakeChangesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewIngestLakeChangesRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79589,6 +81464,11 @@ func (c *Client) IngestLakeChanges(ctx context.Context, tableName string, body I
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/commits (the `CommitLakeCatalog` operationId).
 func (c *Client) CommitLakeCatalogWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCommitLakeCatalogRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79608,6 +81488,11 @@ func (c *Client) CommitLakeCatalogWithBody(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/commits (the `CommitLakeCatalog` operationId).
 func (c *Client) CommitLakeCatalog(ctx context.Context, tableName string, body CommitLakeCatalogJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCommitLakeCatalogRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79625,6 +81510,11 @@ func (c *Client) CommitLakeCatalog(ctx context.Context, tableName string, body C
 //
 // Corresponds with GET /db/v1/tables/{tableName}/lake/commits/{commitId} (the `GetLakeCommitOutcome` operationId).
 func (c *Client) GetLakeCommitOutcome(ctx context.Context, tableName string, commitId string, params *GetLakeCommitOutcomeParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetLakeCommitOutcomeRequest(c.Server, tableName, commitId, params)
 	if err != nil {
 		return nil, err
@@ -79644,6 +81534,11 @@ func (c *Client) GetLakeCommitOutcome(ctx context.Context, tableName string, com
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/maintenance (the `MaintainLakeTable` operationId).
 func (c *Client) MaintainLakeTableWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMaintainLakeTableRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79663,6 +81558,11 @@ func (c *Client) MaintainLakeTableWithBody(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/lake/maintenance (the `MaintainLakeTable` operationId).
 func (c *Client) MaintainLakeTable(ctx context.Context, tableName string, body MaintainLakeTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMaintainLakeTableRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79704,6 +81604,11 @@ func (c *Client) MaintainLakeTable(ctx context.Context, tableName string, body M
 //
 // Corresponds with POST /db/v1/tables/{tableName}/merge (the `LinearMerge` operationId).
 func (c *Client) LinearMergeWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLinearMergeRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79745,6 +81650,11 @@ func (c *Client) LinearMergeWithBody(ctx context.Context, tableName string, cont
 //
 // Corresponds with POST /db/v1/tables/{tableName}/merge (the `LinearMerge` operationId).
 func (c *Client) LinearMerge(ctx context.Context, tableName string, body LinearMergeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLinearMergeRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79786,6 +81696,11 @@ func (c *Client) LinearMerge(ctx context.Context, tableName string, body LinearM
 //
 // Corresponds with POST /db/v1/tables/{tableName}/merge (the `LinearMerge` operationId).
 func (c *Client) LinearMergeWithApplicationVndAntflyScopedMergeV1PlusJSONBody(ctx context.Context, tableName string, body LinearMergeApplicationVndAntflyScopedMergeV1PlusJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewLinearMergeRequestWithApplicationVndAntflyScopedMergeV1PlusJSONBody(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79801,6 +81716,11 @@ func (c *Client) LinearMergeWithApplicationVndAntflyScopedMergeV1PlusJSONBody(ct
 //
 // Corresponds with GET /db/v1/tables/{tableName}/privacy (the `GetTablePrivacy` operationId).
 func (c *Client) GetTablePrivacy(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTablePrivacyRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -79818,6 +81738,11 @@ func (c *Client) GetTablePrivacy(ctx context.Context, tableName string, reqEdito
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/privacy (the `PutTablePrivacy` operationId).
 func (c *Client) PutTablePrivacyWithBody(ctx context.Context, tableName string, params *PutTablePrivacyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutTablePrivacyRequestWithBody(c.Server, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79835,6 +81760,11 @@ func (c *Client) PutTablePrivacyWithBody(ctx context.Context, tableName string, 
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/privacy (the `PutTablePrivacy` operationId).
 func (c *Client) PutTablePrivacy(ctx context.Context, tableName string, params *PutTablePrivacyParams, body PutTablePrivacyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutTablePrivacyRequest(c.Server, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -79850,6 +81780,11 @@ func (c *Client) PutTablePrivacy(ctx context.Context, tableName string, params *
 //
 // Corresponds with GET /db/v1/tables/{tableName}/privacy/findings (the `ListTablePrivacyFindings` operationId).
 func (c *Client) ListTablePrivacyFindings(ctx context.Context, tableName string, params *ListTablePrivacyFindingsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListTablePrivacyFindingsRequest(c.Server, tableName, params)
 	if err != nil {
 		return nil, err
@@ -79869,6 +81804,11 @@ func (c *Client) ListTablePrivacyFindings(ctx context.Context, tableName string,
 //
 // Corresponds with POST /db/v1/tables/{tableName}/privacy/findings (the `QueryTablePrivacyFindings` operationId).
 func (c *Client) QueryTablePrivacyFindingsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryTablePrivacyFindingsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79888,6 +81828,11 @@ func (c *Client) QueryTablePrivacyFindingsWithBody(ctx context.Context, tableNam
 //
 // Corresponds with POST /db/v1/tables/{tableName}/privacy/findings (the `QueryTablePrivacyFindings` operationId).
 func (c *Client) QueryTablePrivacyFindings(ctx context.Context, tableName string, body QueryTablePrivacyFindingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryTablePrivacyFindingsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79905,6 +81850,11 @@ func (c *Client) QueryTablePrivacyFindings(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/privacy/preview (the `PreviewTablePrivacy` operationId).
 func (c *Client) PreviewTablePrivacyWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPreviewTablePrivacyRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79922,6 +81872,11 @@ func (c *Client) PreviewTablePrivacyWithBody(ctx context.Context, tableName stri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/privacy/preview (the `PreviewTablePrivacy` operationId).
 func (c *Client) PreviewTablePrivacy(ctx context.Context, tableName string, body PreviewTablePrivacyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPreviewTablePrivacyRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79939,6 +81894,11 @@ func (c *Client) PreviewTablePrivacy(ctx context.Context, tableName string, body
 //
 // Corresponds with POST /db/v1/tables/{tableName}/privacy/scans (the `StartTablePrivacyScan` operationId).
 func (c *Client) StartTablePrivacyScanWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartTablePrivacyScanRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -79956,6 +81916,11 @@ func (c *Client) StartTablePrivacyScanWithBody(ctx context.Context, tableName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/privacy/scans (the `StartTablePrivacyScan` operationId).
 func (c *Client) StartTablePrivacyScan(ctx context.Context, tableName string, body StartTablePrivacyScanJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartTablePrivacyScanRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -79971,6 +81936,11 @@ func (c *Client) StartTablePrivacyScan(ctx context.Context, tableName string, bo
 //
 // Corresponds with GET /db/v1/tables/{tableName}/privacy/scans/{scanId} (the `GetTablePrivacyScan` operationId).
 func (c *Client) GetTablePrivacyScan(ctx context.Context, tableName string, scanId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTablePrivacyScanRequest(c.Server, tableName, scanId)
 	if err != nil {
 		return nil, err
@@ -79988,6 +81958,11 @@ func (c *Client) GetTablePrivacyScan(ctx context.Context, tableName string, scan
 //
 // Corresponds with POST /db/v1/tables/{tableName}/query (the `QueryTable` operationId).
 func (c *Client) QueryTableWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryTableRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80005,6 +81980,11 @@ func (c *Client) QueryTableWithBody(ctx context.Context, tableName string, conte
 //
 // Corresponds with POST /db/v1/tables/{tableName}/query (the `QueryTable` operationId).
 func (c *Client) QueryTable(ctx context.Context, tableName string, body QueryTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryTableRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80029,6 +82009,11 @@ func (c *Client) QueryTable(ctx context.Context, tableName string, body QueryTab
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/control-jobs (the `StartTableRepairControlJob` operationId).
 func (c *Client) StartTableRepairControlJobWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartTableRepairControlJobRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80053,6 +82038,11 @@ func (c *Client) StartTableRepairControlJobWithBody(ctx context.Context, tableNa
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/control-jobs (the `StartTableRepairControlJob` operationId).
 func (c *Client) StartTableRepairControlJob(ctx context.Context, tableName string, body StartTableRepairControlJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartTableRepairControlJobRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80077,6 +82067,11 @@ func (c *Client) StartTableRepairControlJob(ctx context.Context, tableName strin
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/issues (the `ListTableRepairIssues` operationId).
 func (c *Client) ListTableRepairIssuesWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListTableRepairIssuesRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80101,6 +82096,11 @@ func (c *Client) ListTableRepairIssuesWithBody(ctx context.Context, tableName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/issues (the `ListTableRepairIssues` operationId).
 func (c *Client) ListTableRepairIssues(ctx context.Context, tableName string, body ListTableRepairIssuesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListTableRepairIssuesRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80123,6 +82123,11 @@ func (c *Client) ListTableRepairIssues(ctx context.Context, tableName string, bo
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/jobs (the `StartTableRepairJob` operationId).
 func (c *Client) StartTableRepairJobWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartTableRepairJobRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80145,6 +82150,11 @@ func (c *Client) StartTableRepairJobWithBody(ctx context.Context, tableName stri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/jobs (the `StartTableRepairJob` operationId).
 func (c *Client) StartTableRepairJob(ctx context.Context, tableName string, body StartTableRepairJobJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartTableRepairJobRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80160,6 +82170,11 @@ func (c *Client) StartTableRepairJob(ctx context.Context, tableName string, body
 //
 // Corresponds with GET /db/v1/tables/{tableName}/repair/jobs/{jobId} (the `GetTableRepairJob` operationId).
 func (c *Client) GetTableRepairJob(ctx context.Context, tableName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTableRepairJobRequest(c.Server, tableName, jobId)
 	if err != nil {
 		return nil, err
@@ -80177,6 +82192,11 @@ func (c *Client) GetTableRepairJob(ctx context.Context, tableName string, jobId 
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/jobs/{jobId}/advance (the `AdvanceTableRepairJob` operationId).
 func (c *Client) AdvanceTableRepairJob(ctx context.Context, tableName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceTableRepairJobRequest(c.Server, tableName, jobId)
 	if err != nil {
 		return nil, err
@@ -80201,6 +82221,11 @@ func (c *Client) AdvanceTableRepairJob(ctx context.Context, tableName string, jo
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/jobs/{jobId}/cancel (the `CancelTableRepairJob` operationId).
 func (c *Client) CancelTableRepairJob(ctx context.Context, tableName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCancelTableRepairJobRequest(c.Server, tableName, jobId)
 	if err != nil {
 		return nil, err
@@ -80229,6 +82254,11 @@ func (c *Client) CancelTableRepairJob(ctx context.Context, tableName string, job
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/run (the `RunTableRepair` operationId).
 func (c *Client) RunTableRepairWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRunTableRepairRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80257,6 +82287,11 @@ func (c *Client) RunTableRepairWithBody(ctx context.Context, tableName string, c
 //
 // Corresponds with POST /db/v1/tables/{tableName}/repair/run (the `RunTableRepair` operationId).
 func (c *Client) RunTableRepair(ctx context.Context, tableName string, body RunTableRepairJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRunTableRepairRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80272,6 +82307,11 @@ func (c *Client) RunTableRepair(ctx context.Context, tableName string, body RunT
 //
 // Corresponds with GET /db/v1/tables/{tableName}/resolvers (the `ListResolvers` operationId).
 func (c *Client) ListResolvers(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListResolversRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -80289,6 +82329,11 @@ func (c *Client) ListResolvers(ctx context.Context, tableName string, reqEditors
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/resolvers/{resolverName} (the `DropResolverIdentity` operationId).
 func (c *Client) DropResolverIdentity(ctx context.Context, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropResolverIdentityRequest(c.Server, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -80304,6 +82349,11 @@ func (c *Client) DropResolverIdentity(ctx context.Context, tableName string, res
 //
 // Corresponds with GET /db/v1/tables/{tableName}/resolvers/{resolverName} (the `GetResolver` operationId).
 func (c *Client) GetResolver(ctx context.Context, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetResolverRequest(c.Server, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -80319,6 +82369,11 @@ func (c *Client) GetResolver(ctx context.Context, tableName string, resolverName
 //
 // Corresponds with GET /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects (the `ListResolverRedirects` operationId).
 func (c *Client) ListResolverRedirects(ctx context.Context, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListResolverRedirectsRequest(c.Server, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -80338,6 +82393,11 @@ func (c *Client) ListResolverRedirects(ctx context.Context, tableName string, re
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects (the `MergeResolverKeys` operationId).
 func (c *Client) MergeResolverKeysWithBody(ctx context.Context, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMergeResolverKeysRequestWithBody(c.Server, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80357,6 +82417,11 @@ func (c *Client) MergeResolverKeysWithBody(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects (the `MergeResolverKeys` operationId).
 func (c *Client) MergeResolverKeys(ctx context.Context, tableName string, resolverName string, body MergeResolverKeysJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMergeResolverKeysRequest(c.Server, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -80376,6 +82441,11 @@ func (c *Client) MergeResolverKeys(ctx context.Context, tableName string, resolv
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects/{key} (the `UnmergeResolverKey` operationId).
 func (c *Client) UnmergeResolverKeyWithBody(ctx context.Context, tableName string, resolverName string, key string, params *UnmergeResolverKeyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnmergeResolverKeyRequestWithBody(c.Server, tableName, resolverName, key, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80395,6 +82465,11 @@ func (c *Client) UnmergeResolverKeyWithBody(ctx context.Context, tableName strin
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}/redirects/{key} (the `UnmergeResolverKey` operationId).
 func (c *Client) UnmergeResolverKey(ctx context.Context, tableName string, resolverName string, key string, params *UnmergeResolverKeyParams, body UnmergeResolverKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnmergeResolverKeyRequest(c.Server, tableName, resolverName, key, params, body)
 	if err != nil {
 		return nil, err
@@ -80410,6 +82485,11 @@ func (c *Client) UnmergeResolverKey(ctx context.Context, tableName string, resol
 //
 // Corresponds with GET /db/v1/tables/{tableName}/resolvers/{resolverName}/reviews (the `ListResolverReviews` operationId).
 func (c *Client) ListResolverReviews(ctx context.Context, tableName string, resolverName string, params *ListResolverReviewsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListResolverReviewsRequest(c.Server, tableName, resolverName, params)
 	if err != nil {
 		return nil, err
@@ -80429,6 +82509,11 @@ func (c *Client) ListResolverReviews(ctx context.Context, tableName string, reso
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId} (the `ReviewResolverMention` operationId).
 func (c *Client) ReviewResolverMentionWithBody(ctx context.Context, tableName string, resolverName string, reviewId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewResolverMentionRequestWithBody(c.Server, tableName, resolverName, reviewId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80448,6 +82533,11 @@ func (c *Client) ReviewResolverMentionWithBody(ctx context.Context, tableName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId} (the `ReviewResolverMention` operationId).
 func (c *Client) ReviewResolverMention(ctx context.Context, tableName string, resolverName string, reviewId string, body ReviewResolverMentionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewResolverMentionRequest(c.Server, tableName, resolverName, reviewId, body)
 	if err != nil {
 		return nil, err
@@ -80463,6 +82553,11 @@ func (c *Client) ReviewResolverMention(ctx context.Context, tableName string, re
 //
 // Corresponds with GET /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions (the `ListResolverSuppressions` operationId).
 func (c *Client) ListResolverSuppressions(ctx context.Context, tableName string, resolverName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListResolverSuppressionsRequest(c.Server, tableName, resolverName)
 	if err != nil {
 		return nil, err
@@ -80482,6 +82577,11 @@ func (c *Client) ListResolverSuppressions(ctx context.Context, tableName string,
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions (the `SuppressResolverKeys` operationId).
 func (c *Client) SuppressResolverKeysWithBody(ctx context.Context, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSuppressResolverKeysRequestWithBody(c.Server, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80501,6 +82601,11 @@ func (c *Client) SuppressResolverKeysWithBody(ctx context.Context, tableName str
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions (the `SuppressResolverKeys` operationId).
 func (c *Client) SuppressResolverKeys(ctx context.Context, tableName string, resolverName string, body SuppressResolverKeysJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSuppressResolverKeysRequest(c.Server, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -80520,6 +82625,11 @@ func (c *Client) SuppressResolverKeys(ctx context.Context, tableName string, res
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions/{key} (the `UnsuppressResolverKey` operationId).
 func (c *Client) UnsuppressResolverKeyWithBody(ctx context.Context, tableName string, resolverName string, key string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnsuppressResolverKeyRequestWithBody(c.Server, tableName, resolverName, key, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80539,6 +82649,11 @@ func (c *Client) UnsuppressResolverKeyWithBody(ctx context.Context, tableName st
 //
 // Corresponds with DELETE /db/v1/tables/{tableName}/resolvers/{resolverName}/suppressions/{key} (the `UnsuppressResolverKey` operationId).
 func (c *Client) UnsuppressResolverKey(ctx context.Context, tableName string, resolverName string, key string, body UnsuppressResolverKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUnsuppressResolverKeyRequest(c.Server, tableName, resolverName, key, body)
 	if err != nil {
 		return nil, err
@@ -80558,6 +82673,11 @@ func (c *Client) UnsuppressResolverKey(ctx context.Context, tableName string, re
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}:namespace (the `SetResolverNamespace` operationId).
 func (c *Client) SetResolverNamespaceWithBody(ctx context.Context, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetResolverNamespaceRequestWithBody(c.Server, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80577,6 +82697,11 @@ func (c *Client) SetResolverNamespaceWithBody(ctx context.Context, tableName str
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}:namespace (the `SetResolverNamespace` operationId).
 func (c *Client) SetResolverNamespace(ctx context.Context, tableName string, resolverName string, body SetResolverNamespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSetResolverNamespaceRequest(c.Server, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -80596,6 +82721,11 @@ func (c *Client) SetResolverNamespace(ctx context.Context, tableName string, res
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}:render (the `RenderResolverKey` operationId).
 func (c *Client) RenderResolverKeyWithBody(ctx context.Context, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenderResolverKeyRequestWithBody(c.Server, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80615,6 +82745,11 @@ func (c *Client) RenderResolverKeyWithBody(ctx context.Context, tableName string
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}:render (the `RenderResolverKey` operationId).
 func (c *Client) RenderResolverKey(ctx context.Context, tableName string, resolverName string, body RenderResolverKeyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenderResolverKeyRequest(c.Server, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -80634,6 +82769,11 @@ func (c *Client) RenderResolverKey(ctx context.Context, tableName string, resolv
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}:resolve (the `ResolveResolverQuery` operationId).
 func (c *Client) ResolveResolverQueryWithBody(ctx context.Context, tableName string, resolverName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResolveResolverQueryRequestWithBody(c.Server, tableName, resolverName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80653,6 +82793,11 @@ func (c *Client) ResolveResolverQueryWithBody(ctx context.Context, tableName str
 //
 // Corresponds with POST /db/v1/tables/{tableName}/resolvers/{resolverName}:resolve (the `ResolveResolverQuery` operationId).
 func (c *Client) ResolveResolverQuery(ctx context.Context, tableName string, resolverName string, body ResolveResolverQueryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResolveResolverQueryRequest(c.Server, tableName, resolverName, body)
 	if err != nil {
 		return nil, err
@@ -80670,6 +82815,11 @@ func (c *Client) ResolveResolverQuery(ctx context.Context, tableName string, res
 //
 // Corresponds with POST /db/v1/tables/{tableName}/restore (the `RestoreTable` operationId).
 func (c *Client) RestoreTableWithBody(ctx context.Context, tableName string, params *RestoreTableParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRestoreTableRequestWithBody(c.Server, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80687,6 +82837,11 @@ func (c *Client) RestoreTableWithBody(ctx context.Context, tableName string, par
 //
 // Corresponds with POST /db/v1/tables/{tableName}/restore (the `RestoreTable` operationId).
 func (c *Client) RestoreTable(ctx context.Context, tableName string, params *RestoreTableParams, body RestoreTableJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRestoreTableRequest(c.Server, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -80704,6 +82859,11 @@ func (c *Client) RestoreTable(ctx context.Context, tableName string, params *Res
 //
 // Corresponds with POST /db/v1/tables/{tableName}/rows/mutate (the `MutateRelationalRows` operationId).
 func (c *Client) MutateRelationalRowsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMutateRelationalRowsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80721,6 +82881,11 @@ func (c *Client) MutateRelationalRowsWithBody(ctx context.Context, tableName str
 //
 // Corresponds with POST /db/v1/tables/{tableName}/rows/mutate (the `MutateRelationalRows` operationId).
 func (c *Client) MutateRelationalRows(ctx context.Context, tableName string, body MutateRelationalRowsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMutateRelationalRowsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80738,6 +82903,11 @@ func (c *Client) MutateRelationalRows(ctx context.Context, tableName string, bod
 //
 // Corresponds with POST /db/v1/tables/{tableName}/rows/query (the `QueryRelationalRows` operationId).
 func (c *Client) QueryRelationalRowsWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryRelationalRowsRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80755,6 +82925,11 @@ func (c *Client) QueryRelationalRowsWithBody(ctx context.Context, tableName stri
 //
 // Corresponds with POST /db/v1/tables/{tableName}/rows/query (the `QueryRelationalRows` operationId).
 func (c *Client) QueryRelationalRows(ctx context.Context, tableName string, body QueryRelationalRowsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewQueryRelationalRowsRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80776,6 +82951,11 @@ func (c *Client) QueryRelationalRows(ctx context.Context, tableName string, body
 //
 // Corresponds with PATCH /db/v1/tables/{tableName}/schema (the `PatchSchema` operationId).
 func (c *Client) PatchSchemaWithBody(ctx context.Context, tableName string, params *PatchSchemaParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPatchSchemaRequestWithBody(c.Server, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80797,6 +82977,11 @@ func (c *Client) PatchSchemaWithBody(ctx context.Context, tableName string, para
 //
 // Corresponds with PATCH /db/v1/tables/{tableName}/schema (the `PatchSchema` operationId).
 func (c *Client) PatchSchema(ctx context.Context, tableName string, params *PatchSchemaParams, body PatchSchemaJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPatchSchemaRequest(c.Server, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -80818,6 +83003,11 @@ func (c *Client) PatchSchema(ctx context.Context, tableName string, params *Patc
 //
 // Corresponds with PATCH /db/v1/tables/{tableName}/schema (the `PatchSchema` operationId).
 func (c *Client) PatchSchemaWithApplicationMergePatchPlusJSONBody(ctx context.Context, tableName string, params *PatchSchemaParams, body PatchSchemaApplicationMergePatchPlusJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPatchSchemaRequestWithApplicationMergePatchPlusJSONBody(c.Server, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -80838,6 +83028,11 @@ func (c *Client) PatchSchemaWithApplicationMergePatchPlusJSONBody(ctx context.Co
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/schema (the `UpdateSchema` operationId).
 func (c *Client) UpdateSchemaWithBody(ctx context.Context, tableName string, params *UpdateSchemaParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateSchemaRequestWithBody(c.Server, tableName, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80858,6 +83053,11 @@ func (c *Client) UpdateSchemaWithBody(ctx context.Context, tableName string, par
 //
 // Corresponds with PUT /db/v1/tables/{tableName}/schema (the `UpdateSchema` operationId).
 func (c *Client) UpdateSchema(ctx context.Context, tableName string, params *UpdateSchemaParams, body UpdateSchemaJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateSchemaRequest(c.Server, tableName, params, body)
 	if err != nil {
 		return nil, err
@@ -80875,6 +83075,11 @@ func (c *Client) UpdateSchema(ctx context.Context, tableName string, params *Upd
 //
 // Corresponds with GET /db/v1/tables/{tableName}/schema/publication (the `GetSchemaValidationPublication` operationId).
 func (c *Client) GetSchemaValidationPublication(ctx context.Context, tableName string, params *GetSchemaValidationPublicationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetSchemaValidationPublicationRequest(c.Server, tableName, params)
 	if err != nil {
 		return nil, err
@@ -80890,6 +83095,11 @@ func (c *Client) GetSchemaValidationPublication(ctx context.Context, tableName s
 //
 // Corresponds with GET /db/v1/tables/{tableName}/sources/managed (the `GetManagedSources` operationId).
 func (c *Client) GetManagedSources(ctx context.Context, tableName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetManagedSourcesRequest(c.Server, tableName)
 	if err != nil {
 		return nil, err
@@ -80907,6 +83117,11 @@ func (c *Client) GetManagedSources(ctx context.Context, tableName string, reqEdi
 //
 // Corresponds with POST /db/v1/tables/{tableName}/sources/managed (the `ReplaceManagedSources` operationId).
 func (c *Client) ReplaceManagedSourcesWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReplaceManagedSourcesRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80924,6 +83139,11 @@ func (c *Client) ReplaceManagedSourcesWithBody(ctx context.Context, tableName st
 //
 // Corresponds with POST /db/v1/tables/{tableName}/sources/managed (the `ReplaceManagedSources` operationId).
 func (c *Client) ReplaceManagedSources(ctx context.Context, tableName string, body ReplaceManagedSourcesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReplaceManagedSourcesRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80948,6 +83168,11 @@ func (c *Client) ReplaceManagedSources(ctx context.Context, tableName string, bo
 //
 // Corresponds with POST /db/v1/tables/{tableName}/storage/migrations (the `CreateTableStorageMigration` operationId).
 func (c *Client) CreateTableStorageMigrationWithBody(ctx context.Context, tableName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTableStorageMigrationRequestWithBody(c.Server, tableName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -80972,6 +83197,11 @@ func (c *Client) CreateTableStorageMigrationWithBody(ctx context.Context, tableN
 //
 // Corresponds with POST /db/v1/tables/{tableName}/storage/migrations (the `CreateTableStorageMigration` operationId).
 func (c *Client) CreateTableStorageMigration(ctx context.Context, tableName string, body CreateTableStorageMigrationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTableStorageMigrationRequest(c.Server, tableName, body)
 	if err != nil {
 		return nil, err
@@ -80993,6 +83223,11 @@ func (c *Client) CreateTableStorageMigration(ctx context.Context, tableName stri
 //
 // Corresponds with GET /db/v1/tables/{tableName}/storage/migrations/{jobId} (the `GetTableStorageMigration` operationId).
 func (c *Client) GetTableStorageMigration(ctx context.Context, tableName string, jobId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTableStorageMigrationRequest(c.Server, tableName, jobId)
 	if err != nil {
 		return nil, err
@@ -81016,6 +83251,11 @@ func (c *Client) GetTableStorageMigration(ctx context.Context, tableName string,
 //
 // Corresponds with POST /db/v1/tables/{tableName}/storage/migrations/{jobId} (the `AdvanceTableStorageMigration` operationId).
 func (c *Client) AdvanceTableStorageMigrationWithBody(ctx context.Context, tableName string, jobId string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceTableStorageMigrationRequestWithBody(c.Server, tableName, jobId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81039,6 +83279,11 @@ func (c *Client) AdvanceTableStorageMigrationWithBody(ctx context.Context, table
 //
 // Corresponds with POST /db/v1/tables/{tableName}/storage/migrations/{jobId} (the `AdvanceTableStorageMigration` operationId).
 func (c *Client) AdvanceTableStorageMigration(ctx context.Context, tableName string, jobId string, body AdvanceTableStorageMigrationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceTableStorageMigrationRequest(c.Server, tableName, jobId, body)
 	if err != nil {
 		return nil, err
@@ -81056,6 +83301,11 @@ func (c *Client) AdvanceTableStorageMigration(ctx context.Context, tableName str
 //
 // Corresponds with GET /db/v1/tablespaces (the `ListTablespaces` operationId).
 func (c *Client) ListTablespaces(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListTablespacesRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -81073,6 +83323,11 @@ func (c *Client) ListTablespaces(ctx context.Context, reqEditors ...RequestEdito
 //
 // Corresponds with DELETE /db/v1/tablespaces/{tablespaceName} (the `DropTablespace` operationId).
 func (c *Client) DropTablespace(ctx context.Context, tablespaceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropTablespaceRequest(c.Server, tablespaceName)
 	if err != nil {
 		return nil, err
@@ -81088,6 +83343,11 @@ func (c *Client) DropTablespace(ctx context.Context, tablespaceName string, reqE
 //
 // Corresponds with GET /db/v1/tablespaces/{tablespaceName} (the `GetTablespace` operationId).
 func (c *Client) GetTablespace(ctx context.Context, tablespaceName string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTablespaceRequest(c.Server, tablespaceName)
 	if err != nil {
 		return nil, err
@@ -81107,6 +83367,11 @@ func (c *Client) GetTablespace(ctx context.Context, tablespaceName string, reqEd
 //
 // Corresponds with POST /db/v1/tablespaces/{tablespaceName} (the `CreateTablespace` operationId).
 func (c *Client) CreateTablespaceWithBody(ctx context.Context, tablespaceName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTablespaceRequestWithBody(c.Server, tablespaceName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81126,6 +83391,11 @@ func (c *Client) CreateTablespaceWithBody(ctx context.Context, tablespaceName st
 //
 // Corresponds with POST /db/v1/tablespaces/{tablespaceName} (the `CreateTablespace` operationId).
 func (c *Client) CreateTablespace(ctx context.Context, tablespaceName string, body CreateTablespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTablespaceRequest(c.Server, tablespaceName, body)
 	if err != nil {
 		return nil, err
@@ -81143,6 +83413,11 @@ func (c *Client) CreateTablespace(ctx context.Context, tablespaceName string, bo
 //
 // Corresponds with POST /db/v1/tablespaces/{tablespaceName}/rename (the `RenameTablespace` operationId).
 func (c *Client) RenameTablespaceWithBody(ctx context.Context, tablespaceName string, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameTablespaceRequestWithBody(c.Server, tablespaceName, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81160,6 +83435,11 @@ func (c *Client) RenameTablespaceWithBody(ctx context.Context, tablespaceName st
 //
 // Corresponds with POST /db/v1/tablespaces/{tablespaceName}/rename (the `RenameTablespace` operationId).
 func (c *Client) RenameTablespace(ctx context.Context, tablespaceName string, body RenameTablespaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRenameTablespaceRequest(c.Server, tablespaceName, body)
 	if err != nil {
 		return nil, err
@@ -81175,6 +83455,11 @@ func (c *Client) RenameTablespace(ctx context.Context, tablespaceName string, bo
 //
 // Corresponds with GET /db/v1/transactions (the `ListTransactionSessions` operationId).
 func (c *Client) ListTransactionSessions(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListTransactionSessionsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -81192,6 +83477,11 @@ func (c *Client) ListTransactionSessions(ctx context.Context, reqEditors ...Requ
 //
 // Corresponds with POST /db/v1/transactions/begin (the `BeginTransaction` operationId).
 func (c *Client) BeginTransactionWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBeginTransactionRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81209,6 +83499,11 @@ func (c *Client) BeginTransactionWithBody(ctx context.Context, contentType strin
 //
 // Corresponds with POST /db/v1/transactions/begin (the `BeginTransaction` operationId).
 func (c *Client) BeginTransaction(ctx context.Context, body BeginTransactionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBeginTransactionRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -81224,6 +83519,11 @@ func (c *Client) BeginTransaction(ctx context.Context, body BeginTransactionJSON
 //
 // Corresponds with POST /db/v1/transactions/cleanup (the `CleanupTransactionSessions` operationId).
 func (c *Client) CleanupTransactionSessions(ctx context.Context, params *CleanupTransactionSessionsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCleanupTransactionSessionsRequest(c.Server, params)
 	if err != nil {
 		return nil, err
@@ -81263,6 +83563,11 @@ func (c *Client) CleanupTransactionSessions(ctx context.Context, params *Cleanup
 //
 // Corresponds with POST /db/v1/transactions/commit (the `CommitTransaction` operationId).
 func (c *Client) CommitTransactionWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCommitTransactionRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81302,6 +83607,11 @@ func (c *Client) CommitTransactionWithBody(ctx context.Context, contentType stri
 //
 // Corresponds with POST /db/v1/transactions/commit (the `CommitTransaction` operationId).
 func (c *Client) CommitTransaction(ctx context.Context, body CommitTransactionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCommitTransactionRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -81317,6 +83627,11 @@ func (c *Client) CommitTransaction(ctx context.Context, body CommitTransactionJS
 //
 // Corresponds with GET /db/v1/transactions/{transaction_id} (the `GetTransactionSession` operationId).
 func (c *Client) GetTransactionSession(ctx context.Context, transactionId TransactionId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTransactionSessionRequest(c.Server, transactionId)
 	if err != nil {
 		return nil, err
@@ -81332,6 +83647,11 @@ func (c *Client) GetTransactionSession(ctx context.Context, transactionId Transa
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/abort (the `AbortTransactionSession` operationId).
 func (c *Client) AbortTransactionSession(ctx context.Context, transactionId TransactionId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAbortTransactionSessionRequest(c.Server, transactionId)
 	if err != nil {
 		return nil, err
@@ -81349,6 +83669,11 @@ func (c *Client) AbortTransactionSession(ctx context.Context, transactionId Tran
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/commit (the `CommitTransactionSession` operationId).
 func (c *Client) CommitTransactionSessionWithBody(ctx context.Context, transactionId TransactionId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCommitTransactionSessionRequestWithBody(c.Server, transactionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81366,6 +83691,11 @@ func (c *Client) CommitTransactionSessionWithBody(ctx context.Context, transacti
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/commit (the `CommitTransactionSession` operationId).
 func (c *Client) CommitTransactionSession(ctx context.Context, transactionId TransactionId, body CommitTransactionSessionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCommitTransactionSessionRequest(c.Server, transactionId, body)
 	if err != nil {
 		return nil, err
@@ -81383,6 +83713,11 @@ func (c *Client) CommitTransactionSession(ctx context.Context, transactionId Tra
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/delete (the `StageTransactionDelete` operationId).
 func (c *Client) StageTransactionDeleteWithBody(ctx context.Context, transactionId TransactionId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionDeleteRequestWithBody(c.Server, transactionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81400,6 +83735,11 @@ func (c *Client) StageTransactionDeleteWithBody(ctx context.Context, transaction
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/delete (the `StageTransactionDelete` operationId).
 func (c *Client) StageTransactionDelete(ctx context.Context, transactionId TransactionId, body StageTransactionDeleteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionDeleteRequest(c.Server, transactionId, body)
 	if err != nil {
 		return nil, err
@@ -81417,6 +83757,11 @@ func (c *Client) StageTransactionDelete(ctx context.Context, transactionId Trans
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/read (the `StageTransactionRead` operationId).
 func (c *Client) StageTransactionReadWithBody(ctx context.Context, transactionId TransactionId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionReadRequestWithBody(c.Server, transactionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81434,6 +83779,11 @@ func (c *Client) StageTransactionReadWithBody(ctx context.Context, transactionId
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/read (the `StageTransactionRead` operationId).
 func (c *Client) StageTransactionRead(ctx context.Context, transactionId TransactionId, body StageTransactionReadJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionReadRequest(c.Server, transactionId, body)
 	if err != nil {
 		return nil, err
@@ -81449,6 +83799,11 @@ func (c *Client) StageTransactionRead(ctx context.Context, transactionId Transac
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/savepoints (the `CreateTransactionSavepoint` operationId).
 func (c *Client) CreateTransactionSavepoint(ctx context.Context, transactionId TransactionId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateTransactionSavepointRequest(c.Server, transactionId)
 	if err != nil {
 		return nil, err
@@ -81464,6 +83819,11 @@ func (c *Client) CreateTransactionSavepoint(ctx context.Context, transactionId T
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/savepoints/{savepoint_id}/rollback (the `RollbackTransactionSavepoint` operationId).
 func (c *Client) RollbackTransactionSavepoint(ctx context.Context, transactionId TransactionId, savepointId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRollbackTransactionSavepointRequest(c.Server, transactionId, savepointId)
 	if err != nil {
 		return nil, err
@@ -81481,6 +83841,11 @@ func (c *Client) RollbackTransactionSavepoint(ctx context.Context, transactionId
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/stage (the `StageTransactionSession` operationId).
 func (c *Client) StageTransactionSessionWithBody(ctx context.Context, transactionId TransactionId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionSessionRequestWithBody(c.Server, transactionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81498,6 +83863,11 @@ func (c *Client) StageTransactionSessionWithBody(ctx context.Context, transactio
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/stage (the `StageTransactionSession` operationId).
 func (c *Client) StageTransactionSession(ctx context.Context, transactionId TransactionId, body StageTransactionSessionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionSessionRequest(c.Server, transactionId, body)
 	if err != nil {
 		return nil, err
@@ -81520,6 +83890,11 @@ func (c *Client) StageTransactionSession(ctx context.Context, transactionId Tran
 //
 // Corresponds with GET /db/v1/transactions/{transaction_id}/status (the `GetTransactionStatus` operationId).
 func (c *Client) GetTransactionStatus(ctx context.Context, transactionId TransactionId, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetTransactionStatusRequest(c.Server, transactionId)
 	if err != nil {
 		return nil, err
@@ -81537,6 +83912,11 @@ func (c *Client) GetTransactionStatus(ctx context.Context, transactionId Transac
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/write (the `StageTransactionWrite` operationId).
 func (c *Client) StageTransactionWriteWithBody(ctx context.Context, transactionId TransactionId, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionWriteRequestWithBody(c.Server, transactionId, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81554,6 +83934,11 @@ func (c *Client) StageTransactionWriteWithBody(ctx context.Context, transactionI
 //
 // Corresponds with POST /db/v1/transactions/{transaction_id}/write (the `StageTransactionWrite` operationId).
 func (c *Client) StageTransactionWrite(ctx context.Context, transactionId TransactionId, body StageTransactionWriteJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageTransactionWriteRequest(c.Server, transactionId, body)
 	if err != nil {
 		return nil, err
@@ -81569,6 +83954,11 @@ func (c *Client) StageTransactionWrite(ctx context.Context, transactionId Transa
 //
 // Corresponds with GET /extensions/v1/installed (the `ListInstalledExtensions` operationId).
 func (c *Client) ListInstalledExtensions(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListInstalledExtensionsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -81584,6 +83974,11 @@ func (c *Client) ListInstalledExtensions(ctx context.Context, reqEditors ...Requ
 //
 // Corresponds with GET /extensions/v1/installed/{name} (the `GetInstalledExtension` operationId).
 func (c *Client) GetInstalledExtension(ctx context.Context, name ExtensionIdentifier, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetInstalledExtensionRequest(c.Server, name)
 	if err != nil {
 		return nil, err
@@ -81601,6 +83996,11 @@ func (c *Client) GetInstalledExtension(ctx context.Context, name ExtensionIdenti
 //
 // Corresponds with POST /extensions/v1/installed/{name} (the `InstallExtension` operationId).
 func (c *Client) InstallExtensionWithBody(ctx context.Context, name ExtensionIdentifier, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInstallExtensionRequestWithBody(c.Server, name, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81618,6 +84018,11 @@ func (c *Client) InstallExtensionWithBody(ctx context.Context, name ExtensionIde
 //
 // Corresponds with POST /extensions/v1/installed/{name} (the `InstallExtension` operationId).
 func (c *Client) InstallExtension(ctx context.Context, name ExtensionIdentifier, body InstallExtensionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewInstallExtensionRequest(c.Server, name, body)
 	if err != nil {
 		return nil, err
@@ -81635,6 +84040,11 @@ func (c *Client) InstallExtension(ctx context.Context, name ExtensionIdentifier,
 //
 // Corresponds with PUT /extensions/v1/installed/{name}/config (the `ConfigureInstalledExtension` operationId).
 func (c *Client) ConfigureInstalledExtensionWithBody(ctx context.Context, name ExtensionIdentifier, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewConfigureInstalledExtensionRequestWithBody(c.Server, name, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81652,6 +84062,11 @@ func (c *Client) ConfigureInstalledExtensionWithBody(ctx context.Context, name E
 //
 // Corresponds with PUT /extensions/v1/installed/{name}/config (the `ConfigureInstalledExtension` operationId).
 func (c *Client) ConfigureInstalledExtension(ctx context.Context, name ExtensionIdentifier, body ConfigureInstalledExtensionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewConfigureInstalledExtensionRequest(c.Server, name, body)
 	if err != nil {
 		return nil, err
@@ -81667,6 +84082,11 @@ func (c *Client) ConfigureInstalledExtension(ctx context.Context, name Extension
 //
 // Corresponds with POST /extensions/v1/installed/{name}/disable (the `DisableInstalledExtension` operationId).
 func (c *Client) DisableInstalledExtension(ctx context.Context, name ExtensionIdentifier, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDisableInstalledExtensionRequest(c.Server, name)
 	if err != nil {
 		return nil, err
@@ -81684,6 +84104,11 @@ func (c *Client) DisableInstalledExtension(ctx context.Context, name ExtensionId
 //
 // Corresponds with POST /extensions/v1/installed/{name}/drop (the `DropInstalledExtension` operationId).
 func (c *Client) DropInstalledExtensionWithBody(ctx context.Context, name ExtensionIdentifier, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropInstalledExtensionRequestWithBody(c.Server, name, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81701,6 +84126,11 @@ func (c *Client) DropInstalledExtensionWithBody(ctx context.Context, name Extens
 //
 // Corresponds with POST /extensions/v1/installed/{name}/drop (the `DropInstalledExtension` operationId).
 func (c *Client) DropInstalledExtension(ctx context.Context, name ExtensionIdentifier, body DropInstalledExtensionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewDropInstalledExtensionRequest(c.Server, name, body)
 	if err != nil {
 		return nil, err
@@ -81716,6 +84146,11 @@ func (c *Client) DropInstalledExtension(ctx context.Context, name ExtensionIdent
 //
 // Corresponds with POST /extensions/v1/installed/{name}/enable (the `EnableInstalledExtension` operationId).
 func (c *Client) EnableInstalledExtension(ctx context.Context, name ExtensionIdentifier, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewEnableInstalledExtensionRequest(c.Server, name)
 	if err != nil {
 		return nil, err
@@ -81731,6 +84166,11 @@ func (c *Client) EnableInstalledExtension(ctx context.Context, name ExtensionIde
 //
 // Corresponds with GET /extensions/v1/installed/{name}/objects (the `ListInstalledExtensionObjects` operationId).
 func (c *Client) ListInstalledExtensionObjects(ctx context.Context, name ExtensionIdentifier, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListInstalledExtensionObjectsRequest(c.Server, name)
 	if err != nil {
 		return nil, err
@@ -81748,6 +84188,11 @@ func (c *Client) ListInstalledExtensionObjects(ctx context.Context, name Extensi
 //
 // Corresponds with POST /extensions/v1/installed/{name}/update (the `UpdateInstalledExtension` operationId).
 func (c *Client) UpdateInstalledExtensionWithBody(ctx context.Context, name ExtensionIdentifier, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateInstalledExtensionRequestWithBody(c.Server, name, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81765,6 +84210,11 @@ func (c *Client) UpdateInstalledExtensionWithBody(ctx context.Context, name Exte
 //
 // Corresponds with POST /extensions/v1/installed/{name}/update (the `UpdateInstalledExtension` operationId).
 func (c *Client) UpdateInstalledExtension(ctx context.Context, name ExtensionIdentifier, body UpdateInstalledExtensionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewUpdateInstalledExtensionRequest(c.Server, name, body)
 	if err != nil {
 		return nil, err
@@ -81780,6 +84230,11 @@ func (c *Client) UpdateInstalledExtension(ctx context.Context, name ExtensionIde
 //
 // Corresponds with GET /extensions/v1/packages (the `ListExtensionPackages` operationId).
 func (c *Client) ListExtensionPackages(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListExtensionPackagesRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -81795,6 +84250,11 @@ func (c *Client) ListExtensionPackages(ctx context.Context, reqEditors ...Reques
 //
 // Corresponds with GET /extensions/v1/packages/{name} (the `GetExtensionPackage` operationId).
 func (c *Client) GetExtensionPackage(ctx context.Context, name ExtensionIdentifier, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetExtensionPackageRequest(c.Server, name)
 	if err != nil {
 		return nil, err
@@ -81810,6 +84270,11 @@ func (c *Client) GetExtensionPackage(ctx context.Context, name ExtensionIdentifi
 //
 // Corresponds with GET /extensions/v1/packages/{name}/sql-control (the `GetExtensionSqlPackageControl` operationId).
 func (c *Client) GetExtensionSqlPackageControl(ctx context.Context, name ExtensionIdentifier, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetExtensionSqlPackageControlRequest(c.Server, name)
 	if err != nil {
 		return nil, err
@@ -81825,6 +84290,11 @@ func (c *Client) GetExtensionSqlPackageControl(ctx context.Context, name Extensi
 //
 // Corresponds with GET /extensions/v1/packages/{name}/versions/{version} (the `GetExtensionPackageVersion` operationId).
 func (c *Client) GetExtensionPackageVersion(ctx context.Context, name ExtensionIdentifier, version string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetExtensionPackageVersionRequest(c.Server, name, version)
 	if err != nil {
 		return nil, err
@@ -81839,6 +84309,11 @@ func (c *Client) GetExtensionPackageVersion(ctx context.Context, name ExtensionI
 // CreateMemorySpaceWithBody performs a POST /memory/v1/spaces (the `CreateMemorySpace` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) CreateMemorySpaceWithBody(ctx context.Context, params *CreateMemorySpaceParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateMemorySpaceRequestWithBody(c.Server, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81853,6 +84328,11 @@ func (c *Client) CreateMemorySpaceWithBody(ctx context.Context, params *CreateMe
 // CreateMemorySpace performs a POST /memory/v1/spaces (the `CreateMemorySpace` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) CreateMemorySpace(ctx context.Context, params *CreateMemorySpaceParams, body CreateMemorySpaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCreateMemorySpaceRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
@@ -81866,6 +84346,11 @@ func (c *Client) CreateMemorySpace(ctx context.Context, params *CreateMemorySpac
 
 // GetMemorySpace performs a GET /memory/v1/spaces/{space} (the `GetMemorySpace` operationId) request.
 func (c *Client) GetMemorySpace(ctx context.Context, space string, params *GetMemorySpaceParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemorySpaceRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -81880,6 +84365,11 @@ func (c *Client) GetMemorySpace(ctx context.Context, space string, params *GetMe
 // ConfigureMemorySpaceWithBody performs a PATCH /memory/v1/spaces/{space} (the `ConfigureMemorySpace` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ConfigureMemorySpaceWithBody(ctx context.Context, space string, params *ConfigureMemorySpaceParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewConfigureMemorySpaceRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81894,6 +84384,11 @@ func (c *Client) ConfigureMemorySpaceWithBody(ctx context.Context, space string,
 // ConfigureMemorySpace performs a PATCH /memory/v1/spaces/{space} (the `ConfigureMemorySpace` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ConfigureMemorySpace(ctx context.Context, space string, params *ConfigureMemorySpaceParams, body ConfigureMemorySpaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewConfigureMemorySpaceRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -81908,6 +84403,11 @@ func (c *Client) ConfigureMemorySpace(ctx context.Context, space string, params 
 // PutMemorySpaceWithBody performs a PUT /memory/v1/spaces/{space} (the `PutMemorySpace` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) PutMemorySpaceWithBody(ctx context.Context, space string, params *PutMemorySpaceParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutMemorySpaceRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81922,6 +84422,11 @@ func (c *Client) PutMemorySpaceWithBody(ctx context.Context, space string, param
 // PutMemorySpace performs a PUT /memory/v1/spaces/{space} (the `PutMemorySpace` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) PutMemorySpace(ctx context.Context, space string, params *PutMemorySpaceParams, body PutMemorySpaceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutMemorySpaceRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -81936,6 +84441,11 @@ func (c *Client) PutMemorySpace(ctx context.Context, space string, params *PutMe
 // RecordMemoryAccessWithBody performs a POST /memory/v1/spaces/{space}/accesses (the `RecordMemoryAccess` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) RecordMemoryAccessWithBody(ctx context.Context, space string, params *RecordMemoryAccessParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRecordMemoryAccessRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81950,6 +84460,11 @@ func (c *Client) RecordMemoryAccessWithBody(ctx context.Context, space string, p
 // RecordMemoryAccess performs a POST /memory/v1/spaces/{space}/accesses (the `RecordMemoryAccess` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) RecordMemoryAccess(ctx context.Context, space string, params *RecordMemoryAccessParams, body RecordMemoryAccessJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRecordMemoryAccessRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -81964,6 +84479,11 @@ func (c *Client) RecordMemoryAccess(ctx context.Context, space string, params *R
 // StoreMemoryAssertionsWithBody performs a POST /memory/v1/spaces/{space}/assertions (the `StoreMemoryAssertions` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) StoreMemoryAssertionsWithBody(ctx context.Context, space string, params *StoreMemoryAssertionsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStoreMemoryAssertionsRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -81978,6 +84498,11 @@ func (c *Client) StoreMemoryAssertionsWithBody(ctx context.Context, space string
 // StoreMemoryAssertions performs a POST /memory/v1/spaces/{space}/assertions (the `StoreMemoryAssertions` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) StoreMemoryAssertions(ctx context.Context, space string, params *StoreMemoryAssertionsParams, body StoreMemoryAssertionsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStoreMemoryAssertionsRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -81991,6 +84516,11 @@ func (c *Client) StoreMemoryAssertions(ctx context.Context, space string, params
 
 // GetMemoryBrief performs a GET /memory/v1/spaces/{space}/brief (the `GetMemoryBrief` operationId) request.
 func (c *Client) GetMemoryBrief(ctx context.Context, space string, params *GetMemoryBriefParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryBriefRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82005,6 +84535,11 @@ func (c *Client) GetMemoryBrief(ctx context.Context, space string, params *GetMe
 // BriefMemoryWithBody performs a POST /memory/v1/spaces/{space}/brief (the `BriefMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) BriefMemoryWithBody(ctx context.Context, space string, params *BriefMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBriefMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82019,6 +84554,11 @@ func (c *Client) BriefMemoryWithBody(ctx context.Context, space string, params *
 // BriefMemory performs a POST /memory/v1/spaces/{space}/brief (the `BriefMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) BriefMemory(ctx context.Context, space string, params *BriefMemoryParams, body BriefMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewBriefMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82032,6 +84572,11 @@ func (c *Client) BriefMemory(ctx context.Context, space string, params *BriefMem
 
 // FollowMemoryChanges performs a GET /memory/v1/spaces/{space}/changes (the `FollowMemoryChanges` operationId) request.
 func (c *Client) FollowMemoryChanges(ctx context.Context, space string, params *FollowMemoryChangesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewFollowMemoryChangesRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82046,6 +84591,11 @@ func (c *Client) FollowMemoryChanges(ctx context.Context, space string, params *
 // PollMemoryChangesWithBody performs a POST /memory/v1/spaces/{space}/changes (the `PollMemoryChanges` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) PollMemoryChangesWithBody(ctx context.Context, space string, params *PollMemoryChangesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPollMemoryChangesRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82060,6 +84610,11 @@ func (c *Client) PollMemoryChangesWithBody(ctx context.Context, space string, pa
 // PollMemoryChanges performs a POST /memory/v1/spaces/{space}/changes (the `PollMemoryChanges` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) PollMemoryChanges(ctx context.Context, space string, params *PollMemoryChangesParams, body PollMemoryChangesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPollMemoryChangesRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82074,6 +84629,11 @@ func (c *Client) PollMemoryChanges(ctx context.Context, space string, params *Po
 // CheckpointMemoryLineageWithBody performs a POST /memory/v1/spaces/{space}/checkpoints (the `CheckpointMemoryLineage` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) CheckpointMemoryLineageWithBody(ctx context.Context, space string, params *CheckpointMemoryLineageParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCheckpointMemoryLineageRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82088,6 +84648,11 @@ func (c *Client) CheckpointMemoryLineageWithBody(ctx context.Context, space stri
 // CheckpointMemoryLineage performs a POST /memory/v1/spaces/{space}/checkpoints (the `CheckpointMemoryLineage` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) CheckpointMemoryLineage(ctx context.Context, space string, params *CheckpointMemoryLineageParams, body CheckpointMemoryLineageJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCheckpointMemoryLineageRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82101,6 +84666,11 @@ func (c *Client) CheckpointMemoryLineage(ctx context.Context, space string, para
 
 // GetMemoryConfiguration performs a GET /memory/v1/spaces/{space}/configurations/{id} (the `GetMemoryConfiguration` operationId) request.
 func (c *Client) GetMemoryConfiguration(ctx context.Context, space string, id string, params *GetMemoryConfigurationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryConfigurationRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82115,6 +84685,11 @@ func (c *Client) GetMemoryConfiguration(ctx context.Context, space string, id st
 // ConsolidateMemoryWithBody performs a POST /memory/v1/spaces/{space}/consolidation (the `ConsolidateMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ConsolidateMemoryWithBody(ctx context.Context, space string, params *ConsolidateMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewConsolidateMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82129,6 +84704,11 @@ func (c *Client) ConsolidateMemoryWithBody(ctx context.Context, space string, pa
 // ConsolidateMemory performs a POST /memory/v1/spaces/{space}/consolidation (the `ConsolidateMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ConsolidateMemory(ctx context.Context, space string, params *ConsolidateMemoryParams, body ConsolidateMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewConsolidateMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82143,6 +84723,11 @@ func (c *Client) ConsolidateMemory(ctx context.Context, space string, params *Co
 // PrepareMemoryConsolidationWithBody performs a POST /memory/v1/spaces/{space}/consolidation-proposals (the `PrepareMemoryConsolidation` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) PrepareMemoryConsolidationWithBody(ctx context.Context, space string, params *PrepareMemoryConsolidationParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareMemoryConsolidationRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82157,6 +84742,11 @@ func (c *Client) PrepareMemoryConsolidationWithBody(ctx context.Context, space s
 // PrepareMemoryConsolidation performs a POST /memory/v1/spaces/{space}/consolidation-proposals (the `PrepareMemoryConsolidation` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) PrepareMemoryConsolidation(ctx context.Context, space string, params *PrepareMemoryConsolidationParams, body PrepareMemoryConsolidationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPrepareMemoryConsolidationRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82171,6 +84761,11 @@ func (c *Client) PrepareMemoryConsolidation(ctx context.Context, space string, p
 // CorrectMemoryWithBody performs a POST /memory/v1/spaces/{space}/corrections (the `CorrectMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) CorrectMemoryWithBody(ctx context.Context, space string, params *CorrectMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCorrectMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82185,6 +84780,11 @@ func (c *Client) CorrectMemoryWithBody(ctx context.Context, space string, params
 // CorrectMemory performs a POST /memory/v1/spaces/{space}/corrections (the `CorrectMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) CorrectMemory(ctx context.Context, space string, params *CorrectMemoryParams, body CorrectMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCorrectMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82199,6 +84799,11 @@ func (c *Client) CorrectMemory(ctx context.Context, space string, params *Correc
 // StageMemoryEmbeddingsWithBody performs a POST /memory/v1/spaces/{space}/embeddings (the `StageMemoryEmbeddings` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) StageMemoryEmbeddingsWithBody(ctx context.Context, space string, params *StageMemoryEmbeddingsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageMemoryEmbeddingsRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82213,6 +84818,11 @@ func (c *Client) StageMemoryEmbeddingsWithBody(ctx context.Context, space string
 // StageMemoryEmbeddings performs a POST /memory/v1/spaces/{space}/embeddings (the `StageMemoryEmbeddings` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) StageMemoryEmbeddings(ctx context.Context, space string, params *StageMemoryEmbeddingsParams, body StageMemoryEmbeddingsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStageMemoryEmbeddingsRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82226,6 +84836,11 @@ func (c *Client) StageMemoryEmbeddings(ctx context.Context, space string, params
 
 // ListMemoryEntities performs a GET /memory/v1/spaces/{space}/entities (the `ListMemoryEntities` operationId) request.
 func (c *Client) ListMemoryEntities(ctx context.Context, space string, params *ListMemoryEntitiesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListMemoryEntitiesRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82239,6 +84854,11 @@ func (c *Client) ListMemoryEntities(ctx context.Context, space string, params *L
 
 // ResolveMemoryEntity performs a GET /memory/v1/spaces/{space}/entities/{id} (the `ResolveMemoryEntity` operationId) request.
 func (c *Client) ResolveMemoryEntity(ctx context.Context, space string, id string, params *ResolveMemoryEntityParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewResolveMemoryEntityRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82253,6 +84873,11 @@ func (c *Client) ResolveMemoryEntity(ctx context.Context, space string, id strin
 // GetMemoryEntityCandidatesWithBody performs a POST /memory/v1/spaces/{space}/entities/{id}/candidates (the `GetMemoryEntityCandidates` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) GetMemoryEntityCandidatesWithBody(ctx context.Context, space string, id string, params *GetMemoryEntityCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEntityCandidatesRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82267,6 +84892,11 @@ func (c *Client) GetMemoryEntityCandidatesWithBody(ctx context.Context, space st
 // GetMemoryEntityCandidates performs a POST /memory/v1/spaces/{space}/entities/{id}/candidates (the `GetMemoryEntityCandidates` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) GetMemoryEntityCandidates(ctx context.Context, space string, id string, params *GetMemoryEntityCandidatesParams, body GetMemoryEntityCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEntityCandidatesRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -82281,6 +84911,11 @@ func (c *Client) GetMemoryEntityCandidates(ctx context.Context, space string, id
 // GetMemoryEntityViewWithBody performs a POST /memory/v1/spaces/{space}/entities/{id}/view (the `GetMemoryEntityView` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) GetMemoryEntityViewWithBody(ctx context.Context, space string, id string, params *GetMemoryEntityViewParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEntityViewRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82295,6 +84930,11 @@ func (c *Client) GetMemoryEntityViewWithBody(ctx context.Context, space string, 
 // GetMemoryEntityView performs a POST /memory/v1/spaces/{space}/entities/{id}/view (the `GetMemoryEntityView` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) GetMemoryEntityView(ctx context.Context, space string, id string, params *GetMemoryEntityViewParams, body GetMemoryEntityViewJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEntityViewRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -82309,6 +84949,11 @@ func (c *Client) GetMemoryEntityView(ctx context.Context, space string, id strin
 // CurateMemoryEntityWithBody performs a POST /memory/v1/spaces/{space}/entity-corrections (the `CurateMemoryEntity` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) CurateMemoryEntityWithBody(ctx context.Context, space string, params *CurateMemoryEntityParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCurateMemoryEntityRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82323,6 +84968,11 @@ func (c *Client) CurateMemoryEntityWithBody(ctx context.Context, space string, p
 // CurateMemoryEntity performs a POST /memory/v1/spaces/{space}/entity-corrections (the `CurateMemoryEntity` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) CurateMemoryEntity(ctx context.Context, space string, params *CurateMemoryEntityParams, body CurateMemoryEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewCurateMemoryEntityRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82336,6 +84986,11 @@ func (c *Client) CurateMemoryEntity(ctx context.Context, space string, params *C
 
 // ListMemoryEntityProposals performs a GET /memory/v1/spaces/{space}/entity-proposals (the `ListMemoryEntityProposals` operationId) request.
 func (c *Client) ListMemoryEntityProposals(ctx context.Context, space string, params *ListMemoryEntityProposalsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListMemoryEntityProposalsRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82350,6 +85005,11 @@ func (c *Client) ListMemoryEntityProposals(ctx context.Context, space string, pa
 // ProposeMemoryEntityWithBody performs a POST /memory/v1/spaces/{space}/entity-proposals (the `ProposeMemoryEntity` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ProposeMemoryEntityWithBody(ctx context.Context, space string, params *ProposeMemoryEntityParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeMemoryEntityRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82364,6 +85024,11 @@ func (c *Client) ProposeMemoryEntityWithBody(ctx context.Context, space string, 
 // ProposeMemoryEntity performs a POST /memory/v1/spaces/{space}/entity-proposals (the `ProposeMemoryEntity` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ProposeMemoryEntity(ctx context.Context, space string, params *ProposeMemoryEntityParams, body ProposeMemoryEntityJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeMemoryEntityRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82377,6 +85042,11 @@ func (c *Client) ProposeMemoryEntity(ctx context.Context, space string, params *
 
 // GetMemoryEntityProposal performs a GET /memory/v1/spaces/{space}/entity-proposals/{id} (the `GetMemoryEntityProposal` operationId) request.
 func (c *Client) GetMemoryEntityProposal(ctx context.Context, space string, id string, params *GetMemoryEntityProposalParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEntityProposalRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82391,6 +85061,11 @@ func (c *Client) GetMemoryEntityProposal(ctx context.Context, space string, id s
 // ReviewMemoryEntityProposalWithBody performs a POST /memory/v1/spaces/{space}/entity-proposals/{id}/verdict (the `ReviewMemoryEntityProposal` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ReviewMemoryEntityProposalWithBody(ctx context.Context, space string, id string, params *ReviewMemoryEntityProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewMemoryEntityProposalRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82405,6 +85080,11 @@ func (c *Client) ReviewMemoryEntityProposalWithBody(ctx context.Context, space s
 // ReviewMemoryEntityProposal performs a POST /memory/v1/spaces/{space}/entity-proposals/{id}/verdict (the `ReviewMemoryEntityProposal` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ReviewMemoryEntityProposal(ctx context.Context, space string, id string, params *ReviewMemoryEntityProposalParams, body ReviewMemoryEntityProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewMemoryEntityProposalRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -82418,6 +85098,11 @@ func (c *Client) ReviewMemoryEntityProposal(ctx context.Context, space string, i
 
 // ListMemoryEpisodes performs a GET /memory/v1/spaces/{space}/episodes (the `ListMemoryEpisodes` operationId) request.
 func (c *Client) ListMemoryEpisodes(ctx context.Context, space string, params *ListMemoryEpisodesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListMemoryEpisodesRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82431,6 +85116,11 @@ func (c *Client) ListMemoryEpisodes(ctx context.Context, space string, params *L
 
 // GetMemoryEpisode performs a GET /memory/v1/spaces/{space}/episodes/{id} (the `GetMemoryEpisode` operationId) request.
 func (c *Client) GetMemoryEpisode(ctx context.Context, space string, id string, params *GetMemoryEpisodeParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEpisodeRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82445,6 +85135,11 @@ func (c *Client) GetMemoryEpisode(ctx context.Context, space string, id string, 
 // PutMemoryEvaluationDatasetWithBody performs a POST /memory/v1/spaces/{space}/evaluation-datasets (the `PutMemoryEvaluationDataset` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) PutMemoryEvaluationDatasetWithBody(ctx context.Context, space string, params *PutMemoryEvaluationDatasetParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutMemoryEvaluationDatasetRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82459,6 +85154,11 @@ func (c *Client) PutMemoryEvaluationDatasetWithBody(ctx context.Context, space s
 // PutMemoryEvaluationDataset performs a POST /memory/v1/spaces/{space}/evaluation-datasets (the `PutMemoryEvaluationDataset` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) PutMemoryEvaluationDataset(ctx context.Context, space string, params *PutMemoryEvaluationDatasetParams, body PutMemoryEvaluationDatasetJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPutMemoryEvaluationDatasetRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82472,6 +85172,11 @@ func (c *Client) PutMemoryEvaluationDataset(ctx context.Context, space string, p
 
 // GetMemoryEvaluationDataset performs a GET /memory/v1/spaces/{space}/evaluation-datasets/{id} (the `GetMemoryEvaluationDataset` operationId) request.
 func (c *Client) GetMemoryEvaluationDataset(ctx context.Context, space string, id string, params *GetMemoryEvaluationDatasetParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEvaluationDatasetRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82485,6 +85190,11 @@ func (c *Client) GetMemoryEvaluationDataset(ctx context.Context, space string, i
 
 // GetMemoryEvaluationCases performs a GET /memory/v1/spaces/{space}/evaluation-datasets/{id}/cases (the `GetMemoryEvaluationCases` operationId) request.
 func (c *Client) GetMemoryEvaluationCases(ctx context.Context, space string, id string, params *GetMemoryEvaluationCasesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEvaluationCasesRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82499,6 +85209,11 @@ func (c *Client) GetMemoryEvaluationCases(ctx context.Context, space string, id 
 // StartMemoryEvaluationWithBody performs a POST /memory/v1/spaces/{space}/evaluations (the `StartMemoryEvaluation` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) StartMemoryEvaluationWithBody(ctx context.Context, space string, params *StartMemoryEvaluationParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartMemoryEvaluationRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82513,6 +85228,11 @@ func (c *Client) StartMemoryEvaluationWithBody(ctx context.Context, space string
 // StartMemoryEvaluation performs a POST /memory/v1/spaces/{space}/evaluations (the `StartMemoryEvaluation` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) StartMemoryEvaluation(ctx context.Context, space string, params *StartMemoryEvaluationParams, body StartMemoryEvaluationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewStartMemoryEvaluationRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82526,6 +85246,11 @@ func (c *Client) StartMemoryEvaluation(ctx context.Context, space string, params
 
 // GetMemoryEvaluation performs a GET /memory/v1/spaces/{space}/evaluations/{id} (the `GetMemoryEvaluation` operationId) request.
 func (c *Client) GetMemoryEvaluation(ctx context.Context, space string, id string, params *GetMemoryEvaluationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEvaluationRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82539,6 +85264,11 @@ func (c *Client) GetMemoryEvaluation(ctx context.Context, space string, id strin
 
 // GetMemoryEvaluationResults performs a GET /memory/v1/spaces/{space}/evaluations/{id}/results (the `GetMemoryEvaluationResults` operationId) request.
 func (c *Client) GetMemoryEvaluationResults(ctx context.Context, space string, id string, params *GetMemoryEvaluationResultsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEvaluationResultsRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82552,6 +85282,11 @@ func (c *Client) GetMemoryEvaluationResults(ctx context.Context, space string, i
 
 // GetMemoryEvaluationTasks performs a GET /memory/v1/spaces/{space}/evaluations/{id}/tasks (the `GetMemoryEvaluationTasks` operationId) request.
 func (c *Client) GetMemoryEvaluationTasks(ctx context.Context, space string, id string, params *GetMemoryEvaluationTasksParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEvaluationTasksRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82566,6 +85301,11 @@ func (c *Client) GetMemoryEvaluationTasks(ctx context.Context, space string, id 
 // SubmitMemoryEvaluationVerdictsWithBody performs a POST /memory/v1/spaces/{space}/evaluations/{id}/verdicts (the `SubmitMemoryEvaluationVerdicts` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) SubmitMemoryEvaluationVerdictsWithBody(ctx context.Context, space string, id string, params *SubmitMemoryEvaluationVerdictsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSubmitMemoryEvaluationVerdictsRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82580,6 +85320,11 @@ func (c *Client) SubmitMemoryEvaluationVerdictsWithBody(ctx context.Context, spa
 // SubmitMemoryEvaluationVerdicts performs a POST /memory/v1/spaces/{space}/evaluations/{id}/verdicts (the `SubmitMemoryEvaluationVerdicts` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) SubmitMemoryEvaluationVerdicts(ctx context.Context, space string, id string, params *SubmitMemoryEvaluationVerdictsParams, body SubmitMemoryEvaluationVerdictsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewSubmitMemoryEvaluationVerdictsRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -82593,6 +85338,11 @@ func (c *Client) SubmitMemoryEvaluationVerdicts(ctx context.Context, space strin
 
 // GetMemoryEvidence performs a GET /memory/v1/spaces/{space}/evidence/{id} (the `GetMemoryEvidence` operationId) request.
 func (c *Client) GetMemoryEvidence(ctx context.Context, space string, id string, params *GetMemoryEvidenceParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryEvidenceRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82607,6 +85357,11 @@ func (c *Client) GetMemoryEvidence(ctx context.Context, space string, id string,
 // ExplainMemoryResourceWithBody performs a POST /memory/v1/spaces/{space}/explain (the `ExplainMemoryResource` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ExplainMemoryResourceWithBody(ctx context.Context, space string, params *ExplainMemoryResourceParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExplainMemoryResourceRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82621,6 +85376,11 @@ func (c *Client) ExplainMemoryResourceWithBody(ctx context.Context, space string
 // ExplainMemoryResource performs a POST /memory/v1/spaces/{space}/explain (the `ExplainMemoryResource` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ExplainMemoryResource(ctx context.Context, space string, params *ExplainMemoryResourceParams, body ExplainMemoryResourceJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExplainMemoryResourceRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82635,6 +85395,11 @@ func (c *Client) ExplainMemoryResource(ctx context.Context, space string, params
 // ForgetMemoryWithBody performs a POST /memory/v1/spaces/{space}/forget (the `ForgetMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ForgetMemoryWithBody(ctx context.Context, space string, params *ForgetMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewForgetMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82649,6 +85414,11 @@ func (c *Client) ForgetMemoryWithBody(ctx context.Context, space string, params 
 // ForgetMemory performs a POST /memory/v1/spaces/{space}/forget (the `ForgetMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ForgetMemory(ctx context.Context, space string, params *ForgetMemoryParams, body ForgetMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewForgetMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82663,6 +85433,11 @@ func (c *Client) ForgetMemory(ctx context.Context, space string, params *ForgetM
 // ForkMemoryLineageWithBody performs a POST /memory/v1/spaces/{space}/forks (the `ForkMemoryLineage` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ForkMemoryLineageWithBody(ctx context.Context, space string, params *ForkMemoryLineageParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewForkMemoryLineageRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82677,6 +85452,11 @@ func (c *Client) ForkMemoryLineageWithBody(ctx context.Context, space string, pa
 // ForkMemoryLineage performs a POST /memory/v1/spaces/{space}/forks (the `ForkMemoryLineage` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ForkMemoryLineage(ctx context.Context, space string, params *ForkMemoryLineageParams, body ForkMemoryLineageJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewForkMemoryLineageRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82690,6 +85470,11 @@ func (c *Client) ForkMemoryLineage(ctx context.Context, space string, params *Fo
 
 // GetMemoryLineage performs a GET /memory/v1/spaces/{space}/lineage (the `GetMemoryLineage` operationId) request.
 func (c *Client) GetMemoryLineage(ctx context.Context, space string, params *GetMemoryLineageParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryLineageRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82703,6 +85488,11 @@ func (c *Client) GetMemoryLineage(ctx context.Context, space string, params *Get
 
 // MaintainMemorySpace performs a POST /memory/v1/spaces/{space}/maintenance (the `MaintainMemorySpace` operationId) request.
 func (c *Client) MaintainMemorySpace(ctx context.Context, space string, params *MaintainMemorySpaceParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewMaintainMemorySpaceRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82716,6 +85506,11 @@ func (c *Client) MaintainMemorySpace(ctx context.Context, space string, params *
 
 // ListMemories performs a GET /memory/v1/spaces/{space}/memories (the `ListMemories` operationId) request.
 func (c *Client) ListMemories(ctx context.Context, space string, params *ListMemoriesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListMemoriesRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -82729,6 +85524,11 @@ func (c *Client) ListMemories(ctx context.Context, space string, params *ListMem
 
 // GetMemory performs a GET /memory/v1/spaces/{space}/memories/{id} (the `GetMemory` operationId) request.
 func (c *Client) GetMemory(ctx context.Context, space string, id string, params *GetMemoryParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82743,6 +85543,11 @@ func (c *Client) GetMemory(ctx context.Context, space string, id string, params 
 // ExplainMemoryWithBody performs a POST /memory/v1/spaces/{space}/memories/{id}/explain (the `ExplainMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ExplainMemoryWithBody(ctx context.Context, space string, id string, params *ExplainMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExplainMemoryRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82757,6 +85562,11 @@ func (c *Client) ExplainMemoryWithBody(ctx context.Context, space string, id str
 // ExplainMemory performs a POST /memory/v1/spaces/{space}/memories/{id}/explain (the `ExplainMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ExplainMemory(ctx context.Context, space string, id string, params *ExplainMemoryParams, body ExplainMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewExplainMemoryRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -82770,6 +85580,11 @@ func (c *Client) ExplainMemory(ctx context.Context, space string, id string, par
 
 // GetMemoryHistory performs a GET /memory/v1/spaces/{space}/memories/{id}/history (the `GetMemoryHistory` operationId) request.
 func (c *Client) GetMemoryHistory(ctx context.Context, space string, id string, params *GetMemoryHistoryParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryHistoryRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82784,6 +85599,11 @@ func (c *Client) GetMemoryHistory(ctx context.Context, space string, id string, 
 // GetMemorySupersessionCandidatesWithBody performs a POST /memory/v1/spaces/{space}/memories/{id}/supersession-candidates (the `GetMemorySupersessionCandidates` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) GetMemorySupersessionCandidatesWithBody(ctx context.Context, space string, id string, params *GetMemorySupersessionCandidatesParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemorySupersessionCandidatesRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82798,6 +85618,11 @@ func (c *Client) GetMemorySupersessionCandidatesWithBody(ctx context.Context, sp
 // GetMemorySupersessionCandidates performs a POST /memory/v1/spaces/{space}/memories/{id}/supersession-candidates (the `GetMemorySupersessionCandidates` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) GetMemorySupersessionCandidates(ctx context.Context, space string, id string, params *GetMemorySupersessionCandidatesParams, body GetMemorySupersessionCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemorySupersessionCandidatesRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -82811,6 +85636,11 @@ func (c *Client) GetMemorySupersessionCandidates(ctx context.Context, space stri
 
 // GetMemoryUsage performs a GET /memory/v1/spaces/{space}/memories/{id}/usage (the `GetMemoryUsage` operationId) request.
 func (c *Client) GetMemoryUsage(ctx context.Context, space string, id string, params *GetMemoryUsageParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryUsageRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82825,6 +85655,11 @@ func (c *Client) GetMemoryUsage(ctx context.Context, space string, id string, pa
 // ObserveMemoryWithBody performs a POST /memory/v1/spaces/{space}/observations (the `ObserveMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ObserveMemoryWithBody(ctx context.Context, space string, params *ObserveMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewObserveMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82839,6 +85674,11 @@ func (c *Client) ObserveMemoryWithBody(ctx context.Context, space string, params
 // ObserveMemory performs a POST /memory/v1/spaces/{space}/observations (the `ObserveMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ObserveMemory(ctx context.Context, space string, params *ObserveMemoryParams, body ObserveMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewObserveMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82852,6 +85692,11 @@ func (c *Client) ObserveMemory(ctx context.Context, space string, params *Observ
 
 // GetMemoryOperation performs a GET /memory/v1/spaces/{space}/operations/{id} (the `GetMemoryOperation` operationId) request.
 func (c *Client) GetMemoryOperation(ctx context.Context, space string, id string, params *GetMemoryOperationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryOperationRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82865,6 +85710,11 @@ func (c *Client) GetMemoryOperation(ctx context.Context, space string, id string
 
 // AdvanceMemoryOperation performs a POST /memory/v1/spaces/{space}/operations/{id} (the `AdvanceMemoryOperation` operationId) request.
 func (c *Client) AdvanceMemoryOperation(ctx context.Context, space string, id string, params *AdvanceMemoryOperationParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewAdvanceMemoryOperationRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -82879,6 +85729,11 @@ func (c *Client) AdvanceMemoryOperation(ctx context.Context, space string, id st
 // RecordMemoryOutcomeWithBody performs a POST /memory/v1/spaces/{space}/outcomes (the `RecordMemoryOutcome` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) RecordMemoryOutcomeWithBody(ctx context.Context, space string, params *RecordMemoryOutcomeParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRecordMemoryOutcomeRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82893,6 +85748,11 @@ func (c *Client) RecordMemoryOutcomeWithBody(ctx context.Context, space string, 
 // RecordMemoryOutcome performs a POST /memory/v1/spaces/{space}/outcomes (the `RecordMemoryOutcome` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) RecordMemoryOutcome(ctx context.Context, space string, params *RecordMemoryOutcomeParams, body RecordMemoryOutcomeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRecordMemoryOutcomeRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82907,6 +85767,11 @@ func (c *Client) RecordMemoryOutcome(ctx context.Context, space string, params *
 // PinMemoryWithBody performs a POST /memory/v1/spaces/{space}/pins (the `PinMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) PinMemoryWithBody(ctx context.Context, space string, params *PinMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPinMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82921,6 +85786,11 @@ func (c *Client) PinMemoryWithBody(ctx context.Context, space string, params *Pi
 // PinMemory performs a POST /memory/v1/spaces/{space}/pins (the `PinMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) PinMemory(ctx context.Context, space string, params *PinMemoryParams, body PinMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPinMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82935,6 +85805,11 @@ func (c *Client) PinMemory(ctx context.Context, space string, params *PinMemoryP
 // RecallMemoryWithBody performs a POST /memory/v1/spaces/{space}/recall (the `RecallMemory` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) RecallMemoryWithBody(ctx context.Context, space string, params *RecallMemoryParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRecallMemoryRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82949,6 +85824,11 @@ func (c *Client) RecallMemoryWithBody(ctx context.Context, space string, params 
 // RecallMemory performs a POST /memory/v1/spaces/{space}/recall (the `RecallMemory` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) RecallMemory(ctx context.Context, space string, params *RecallMemoryParams, body RecallMemoryJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRecallMemoryRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82963,6 +85843,11 @@ func (c *Client) RecallMemory(ctx context.Context, space string, params *RecallM
 // ProposeMemoryRelationshipWithBody performs a POST /memory/v1/spaces/{space}/relationship-proposals (the `ProposeMemoryRelationship` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ProposeMemoryRelationshipWithBody(ctx context.Context, space string, params *ProposeMemoryRelationshipParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeMemoryRelationshipRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -82977,6 +85862,11 @@ func (c *Client) ProposeMemoryRelationshipWithBody(ctx context.Context, space st
 // ProposeMemoryRelationship performs a POST /memory/v1/spaces/{space}/relationship-proposals (the `ProposeMemoryRelationship` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ProposeMemoryRelationship(ctx context.Context, space string, params *ProposeMemoryRelationshipParams, body ProposeMemoryRelationshipJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeMemoryRelationshipRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -82990,6 +85880,11 @@ func (c *Client) ProposeMemoryRelationship(ctx context.Context, space string, pa
 
 // GetMemoryRelationshipProposal performs a GET /memory/v1/spaces/{space}/relationship-proposals/{id} (the `GetMemoryRelationshipProposal` operationId) request.
 func (c *Client) GetMemoryRelationshipProposal(ctx context.Context, space string, id string, params *GetMemoryRelationshipProposalParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemoryRelationshipProposalRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -83004,6 +85899,11 @@ func (c *Client) GetMemoryRelationshipProposal(ctx context.Context, space string
 // ReviewMemoryRelationshipProposalWithBody performs a POST /memory/v1/spaces/{space}/relationship-proposals/{id}/verdict (the `ReviewMemoryRelationshipProposal` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ReviewMemoryRelationshipProposalWithBody(ctx context.Context, space string, id string, params *ReviewMemoryRelationshipProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewMemoryRelationshipProposalRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -83018,6 +85918,11 @@ func (c *Client) ReviewMemoryRelationshipProposalWithBody(ctx context.Context, s
 // ReviewMemoryRelationshipProposal performs a POST /memory/v1/spaces/{space}/relationship-proposals/{id}/verdict (the `ReviewMemoryRelationshipProposal` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ReviewMemoryRelationshipProposal(ctx context.Context, space string, id string, params *ReviewMemoryRelationshipProposalParams, body ReviewMemoryRelationshipProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewMemoryRelationshipProposalRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -83032,6 +85937,11 @@ func (c *Client) ReviewMemoryRelationshipProposal(ctx context.Context, space str
 // RevertMemoryLineageWithBody performs a POST /memory/v1/spaces/{space}/reverts (the `RevertMemoryLineage` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) RevertMemoryLineageWithBody(ctx context.Context, space string, params *RevertMemoryLineageParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRevertMemoryLineageRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -83046,6 +85956,11 @@ func (c *Client) RevertMemoryLineageWithBody(ctx context.Context, space string, 
 // RevertMemoryLineage performs a POST /memory/v1/spaces/{space}/reverts (the `RevertMemoryLineage` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) RevertMemoryLineage(ctx context.Context, space string, params *RevertMemoryLineageParams, body RevertMemoryLineageJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewRevertMemoryLineageRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -83059,6 +85974,11 @@ func (c *Client) RevertMemoryLineage(ctx context.Context, space string, params *
 
 // ListMemorySupersessionProposals performs a GET /memory/v1/spaces/{space}/supersession-proposals (the `ListMemorySupersessionProposals` operationId) request.
 func (c *Client) ListMemorySupersessionProposals(ctx context.Context, space string, params *ListMemorySupersessionProposalsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListMemorySupersessionProposalsRequest(c.Server, space, params)
 	if err != nil {
 		return nil, err
@@ -83073,6 +85993,11 @@ func (c *Client) ListMemorySupersessionProposals(ctx context.Context, space stri
 // ProposeMemorySupersessionWithBody performs a POST /memory/v1/spaces/{space}/supersession-proposals (the `ProposeMemorySupersession` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ProposeMemorySupersessionWithBody(ctx context.Context, space string, params *ProposeMemorySupersessionParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeMemorySupersessionRequestWithBody(c.Server, space, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -83087,6 +86012,11 @@ func (c *Client) ProposeMemorySupersessionWithBody(ctx context.Context, space st
 // ProposeMemorySupersession performs a POST /memory/v1/spaces/{space}/supersession-proposals (the `ProposeMemorySupersession` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ProposeMemorySupersession(ctx context.Context, space string, params *ProposeMemorySupersessionParams, body ProposeMemorySupersessionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewProposeMemorySupersessionRequest(c.Server, space, params, body)
 	if err != nil {
 		return nil, err
@@ -83100,6 +86030,11 @@ func (c *Client) ProposeMemorySupersession(ctx context.Context, space string, pa
 
 // GetMemorySupersessionProposal performs a GET /memory/v1/spaces/{space}/supersession-proposals/{id} (the `GetMemorySupersessionProposal` operationId) request.
 func (c *Client) GetMemorySupersessionProposal(ctx context.Context, space string, id string, params *GetMemorySupersessionProposalParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewGetMemorySupersessionProposalRequest(c.Server, space, id, params)
 	if err != nil {
 		return nil, err
@@ -83114,6 +86049,11 @@ func (c *Client) GetMemorySupersessionProposal(ctx context.Context, space string
 // ReviewMemorySupersessionProposalWithBody performs a POST /memory/v1/spaces/{space}/supersession-proposals/{id}/verdict (the `ReviewMemorySupersessionProposal` operationId) request,
 // with any type of body and a specified content type.
 func (c *Client) ReviewMemorySupersessionProposalWithBody(ctx context.Context, space string, id string, params *ReviewMemorySupersessionProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewMemorySupersessionProposalRequestWithBody(c.Server, space, id, params, contentType, body)
 	if err != nil {
 		return nil, err
@@ -83128,6 +86068,11 @@ func (c *Client) ReviewMemorySupersessionProposalWithBody(ctx context.Context, s
 // ReviewMemorySupersessionProposal performs a POST /memory/v1/spaces/{space}/supersession-proposals/{id}/verdict (the `ReviewMemorySupersessionProposal` operationId) request.
 // Takes a body of the `application/json` content type.
 func (c *Client) ReviewMemorySupersessionProposal(ctx context.Context, space string, id string, params *ReviewMemorySupersessionProposalParams, body ReviewMemorySupersessionProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewReviewMemorySupersessionProposalRequest(c.Server, space, id, params, body)
 	if err != nil {
 		return nil, err
@@ -83147,6 +86092,11 @@ func (c *Client) ReviewMemorySupersessionProposal(ctx context.Context, space str
 //
 // Corresponds with GET /ml/v1/models (the `ListPredictors` operationId).
 func (c *Client) ListPredictors(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListPredictorsRequest(c.Server)
 	if err != nil {
 		return nil, err
@@ -83169,6 +86119,11 @@ func (c *Client) ListPredictors(ctx context.Context, reqEditors ...RequestEditor
 //
 // Corresponds with POST /ml/v1/predict (the `Predict` operationId).
 func (c *Client) PredictWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPredictRequestWithBody(c.Server, contentType, body)
 	if err != nil {
 		return nil, err
@@ -83191,6 +86146,11 @@ func (c *Client) PredictWithBody(ctx context.Context, contentType string, body i
 //
 // Corresponds with POST /ml/v1/predict (the `Predict` operationId).
 func (c *Client) Predict(ctx context.Context, body PredictJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewPredictRequest(c.Server, body)
 	if err != nil {
 		return nil, err
@@ -83206,6 +86166,11 @@ func (c *Client) Predict(ctx context.Context, body PredictJSONRequestBody, reqEd
 //
 // Corresponds with GET /ml/v1/predictors (the `ListGatewayPredictors` operationId).
 func (c *Client) ListGatewayPredictors(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	ctx, abandon, err := PrepareRequest(ctx, c.Client)
+	if err != nil {
+		return nil, err
+	}
+	defer abandon()
 	req, err := NewListGatewayPredictorsRequest(c.Server)
 	if err != nil {
 		return nil, err

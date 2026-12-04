@@ -19,6 +19,7 @@
 const std = @import("std");
 pub const backend = @import("backend.zig");
 const values = @import("values.zig");
+const WorkContext = @import("antfly_local_sources").sql_numeric_value.Context;
 const formatting = @import("formatting.zig");
 const commands = @import("session_commands.zig");
 const replication_commands = backend.replication_commands;
@@ -416,25 +417,33 @@ pub const Session = struct {
             self.replication_administration = false;
             const status_before_frame = self.status;
             const dispatched = if (received != null) self.dispatch(tag, payload) else error.OutOfMemory;
-            dispatched catch |err| {
+            dispatched catch |failure| {
                 self.cleanupCredit(true);
-                if (self.replication_failed) return err;
+                if (self.replication_failed) return failure;
                 if (self.replication_copy_active) {
                     // Cancelled reads may have consumed a partial frontend
                     // frame. Close after the error, never resume SQL framing
                     // from an unknown byte boundary or acknowledge delivery.
-                    if (err != error.Canceled and err != error.EndOfStream) {
-                        self.sendError(sqlstate(err), @errorName(err)) catch {};
+                    if (failure != error.Canceled and failure != error.EndOfStream) {
+                        self.sendError(sqlstate(failure), @errorName(failure)) catch {};
                         self.writer.flush() catch {};
                     }
-                    return err;
+                    return failure;
                 }
-                const completion_code: []const u8 = if (self.diagnostic.code) |*code| code else sqlstate(err);
+                const completion_code: []const u8 = if (self.diagnostic.code) |*code| code else sqlstate(failure);
                 if (std.mem.eql(u8, completion_code, "40003") and !self.mutation_ack_pending and !self.replication_administration) {
                     self.completion_safe = false;
                     self.addCompletion(if (self.diagnostic.transaction_id) |*id| id else null, null);
                 }
-                if (err == error.Canceled) return err;
+                const err = if (failure == error.Canceled) canceled: {
+                    // The listener marks the connection finished before it cancels
+                    // this task, even if a callback consumes the cancellation.
+                    // A backend can also cancel work while the socket is healthy.
+                    if (self.timer == null) return failure;
+                    try self.checkConnection();
+                    try self.io.checkCancel();
+                    break :canceled error.QueryCanceled;
+                } else failure;
                 const copied_sync = self.copy_sync_received;
                 self.copy_sync_received = false;
                 self.skip_until_sync = tag != 'Q' and !copied_sync;
@@ -2237,7 +2246,7 @@ pub const Session = struct {
             if (!columnsEqual(description.columns, result.columns) or !std.mem.startsWith(u8, result.command_tag, "SELECT") or
                 result.mutation_outcome != null or result.ddl_receipt_json != null or result.catalog_receipt_json != null or result.continuation != null or
                 result.transaction_status != self.status or !same_session or result.rowCount() > self.limits.result_rows) return error.InvalidResult;
-            spool.?.store.append(result, self.limits.cursor_rows) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
+            spool.?.store.appendChecked(result, self.limits.cursor_rows, &req) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
         }
         const owned_statement = try arena.allocator().dupe(u8, statement);
         const session_id = try arena.allocator().dupe(u8, self.session_id orelse "");
@@ -2320,7 +2329,9 @@ pub const Session = struct {
     fn cursorRow(self: *Session, bytes: *std.Io.Writer.Allocating, columns: []const backend.Column, formats: []const u16, spool: *Spool, row: usize) !void {
         bytes.writer.end = 0;
         try bytes.writer.writeInt(u16, @intCast(columns.len), .big);
-        for (columns, 0..) |column, i| try self.appendDataCell(bytes, self.alloc, column, formatAt(formats, i), try spool.cell(row, i), columns.len - i);
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(self.alloc);
+        for (columns, 0..) |column, i| try self.appendDataCell(bytes, &work, column, formatAt(formats, i), try spool.cell(row, i), columns.len - i);
         if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
         try self.message('D', bytes.written());
         self.trimRowBuffer(bytes);
@@ -2372,7 +2383,7 @@ pub const Session = struct {
                 if (page.result.rowCount() == 0 and !page.exhausted) return error.InvalidResult;
                 if (page.result.sql_nulls) |flags| if (flags.len != page.result.rowCount()) return error.InvalidResult;
                 if (output.capture) |capture| {
-                    capture.rows.?.store.append(page.result, self.limits.cursor_rows) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
+                    capture.rows.?.store.appendChecked(page.result, self.limits.cursor_rows, &req) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
                     capture.count += page.result.rowCount();
                 } else if (!fetch.move) {
                     if (!pulled and output.describe) try self.rowDescription(cursor.description.columns, formats);
@@ -2435,7 +2446,7 @@ pub const Session = struct {
                 try req.check();
                 if (page.result.mutation_outcome != null or page.result.continuation != null or page.result.session_id != null or page.result.rowCount() > wanted or !columnsEqual(cursor.description.columns, page.result.columns)) return error.InvalidResult;
                 if (page.result.rowCount() == 0 and !page.exhausted) return error.InvalidResult;
-                spool.append(page.result, self.limits.cursor_rows) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
+                spool.appendChecked(page.result, self.limits.cursor_rows, &req) catch |err| return if (err == error.OutOfMemory) error.ProgramLimitExceeded else err;
                 cursor.exhausted = page.exhausted;
             }
             if (cursor.exhausted) stream.detach.?(stream.context);
@@ -3218,11 +3229,12 @@ pub const Session = struct {
             bytes.* = std.Io.Writer.Allocating.init(self.alloc);
         }
     }
-    fn encodeDataRow(self: *Session, bytes: *std.Io.Writer.Allocating, columns: []const backend.Column, formats: []const u16, row: []const std.json.Value, null_flags: ?[]const bool) !void {
+    fn encodeDataRow(self: *Session, bytes: *std.Io.Writer.Allocating, work: *WorkContext, columns: []const backend.Column, formats: []const u16, row: []const std.json.Value, null_flags: ?[]const bool) !void {
         if (row.len != columns.len) return error.InvalidResult;
         if (null_flags) |flags| if (flags.len != row.len) return error.InvalidResult;
         bytes.writer.writeInt(u16, @intCast(row.len), .big) catch return error.OutOfMemory;
         for (row, columns, 0..) |value, column, index| {
+            try work.pollCheckpoint(1);
             const payload_limit = self.limits.frame_bytes -| 4;
             const remaining_headers = (row.len - index) * 4;
             if (bytes.written().len > payload_limit or remaining_headers > payload_limit - bytes.written().len) return error.ProgramLimitExceeded;
@@ -3235,14 +3247,15 @@ pub const Session = struct {
             }
             const position = bytes.written().len;
             bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
-            values.encodeColumnInto(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+            values.encodeColumnWithContext(self.alloc, &bytes.writer, column, formatAt(formats, index), value, cell_limit, work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
             const length = bytes.written().len - position - 4;
             if (length > self.limits.frame_bytes -| 4 or length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
             std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
         }
         if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
     }
-    fn appendDataCell(self: *Session, bytes: *std.Io.Writer.Allocating, scratch: std.mem.Allocator, column: backend.Column, format: u16, value: backend.Cell, remaining_columns: usize) !void {
+    fn appendDataCell(self: *Session, bytes: *std.Io.Writer.Allocating, work: *WorkContext, column: backend.Column, format: u16, value: backend.Cell, remaining_columns: usize) !void {
+        try work.pollCheckpoint(1);
         const payload_limit = self.limits.frame_bytes -| 4;
         const remaining_headers = std.math.mul(usize, remaining_columns, 4) catch return error.ProgramLimitExceeded;
         if (bytes.written().len > payload_limit or remaining_headers > payload_limit - bytes.written().len) return error.ProgramLimitExceeded;
@@ -3254,7 +3267,7 @@ pub const Session = struct {
         }
         const position = bytes.written().len;
         bytes.writer.writeInt(i32, 0, .big) catch return error.OutOfMemory;
-        values.encodeCellInto(scratch, &bytes.writer, column, format, value, cell_limit) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+        values.encodeCellWithContext(work.alloc, &bytes.writer, column, format, value, cell_limit, work) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
         const length = bytes.written().len - position - 4;
         if (length > std.math.maxInt(i32)) return error.ProgramLimitExceeded;
         std.mem.writeInt(i32, bytes.writer.buffer[position..][0..4], @intCast(length), .big);
@@ -3298,13 +3311,15 @@ pub const Session = struct {
         defer bytes.deinit();
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(scratch.allocator());
         for (0..cells.count) |row| {
             if (!scratch.reset(.{ .retain_with_limit = 64 * 1024 })) _ = scratch.reset(.free_all);
             bytes.writer.end = 0;
             bytes.writer.writeInt(u16, @intCast(result.columns.len), .big) catch return error.OutOfMemory;
             for (result.columns, 0..) |column, index| {
                 const value = try result.cell(scratch.allocator(), row, index);
-                try self.appendDataCell(&bytes, scratch.allocator(), column, formatAt(formats, index), value, result.columns.len - index);
+                try self.appendDataCell(&bytes, &work, column, formatAt(formats, index), value, result.columns.len - index);
             }
             if (bytes.written().len > self.limits.frame_bytes -| 4) return error.ProgramLimitExceeded;
             try self.message('D', bytes.written());
@@ -3316,9 +3331,11 @@ pub const Session = struct {
         if (flags) |bits| if (bits.len != rows.len) return error.InvalidResult;
         var bytes = std.Io.Writer.Allocating.init(self.alloc);
         defer bytes.deinit();
+        const req = self.request("", &.{}, &.{});
+        var work = req.workContext(self.alloc);
         for (rows, 0..) |row, index| {
             bytes.writer.end = 0;
-            try self.encodeDataRow(&bytes, columns, formats, row, if (flags) |bits| bits[index] else null);
+            try self.encodeDataRow(&bytes, &work, columns, formats, row, if (flags) |bits| bits[index] else null);
             try self.message('D', bytes.written());
             self.trimRowBuffer(&bytes);
         }

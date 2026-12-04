@@ -20,8 +20,11 @@ From the repo root, with the e2e dependencies and psycopg installed:
 """
 
 import argparse
+import base64
+import http.client
 import json
 import math
+import select
 import socket
 import struct
 import subprocess
@@ -30,6 +33,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import conftest as harness
 import psycopg
@@ -150,6 +154,85 @@ def drain_slow_portal(wire, reader, delay):
         raise ValueError("resumed portal returned incorrect remaining rows")
 
 
+class HttpPressure:
+    """Keep verified HTTP peers and unfinished request bodies live across levels."""
+
+    def __init__(self, stack, server, args):
+        target = urlsplit(server.api_url)
+        self.path = target.path.rstrip("/") + "/sql"
+        auth = base64.b64encode(
+            f"admin:{harness.AUTH_BOOTSTRAP_PASSWORD}".encode()
+        ).decode()
+        self.headers = {
+            "Authorization": f"Basic {auth}",
+            "Content-Type": "application/json",
+        }
+        self.peers = []
+        for _ in range(args.http_peers):
+            peer = http.client.HTTPConnection(target.hostname, target.port, timeout=15)
+            stack.callback(peer.close)
+            peer.request(
+                "POST",
+                self.path,
+                json.dumps({"statement": "SELECT 'density-peer'"}),
+                self.headers,
+            )
+            reply = peer.getresponse()
+            payload = reply.read()
+            if (
+                reply.status != 200
+                or json.loads(payload)["rows"] != [["density-peer"]]
+                or peer.sock is None
+            ):
+                raise RuntimeError(
+                    f"HTTP SQL setup returned {reply.status}, body={payload[:300]!r}, connected={peer.sock is not None}"
+                )
+            self.peers.append((peer, peer.sock))
+        self.uploads = []
+        for _ in range(args.slow_uploads):
+            peer = http.client.HTTPConnection(target.hostname, target.port, timeout=15)
+            stack.callback(peer.close)
+            peer.request(
+                "POST",
+                self.path,
+                b"{",
+                {**self.headers, "Content-Length": str(args.upload_bytes)},
+            )
+            self.uploads.append(peer)
+
+    def start_read(self):
+        peer, connected = self.peers[0]
+        peer.request(
+            "POST",
+            self.path,
+            json.dumps({"statement": "SELECT id, body FROM density_rows ORDER BY id"}),
+            self.headers,
+        )
+        reply = peer.getresponse()
+        if reply.status != 200 or peer.sock is not connected:
+            raise RuntimeError("HTTP reader lost its retained connection")
+        return reply
+
+    def verify(self):
+        for peer, connected in self.peers:
+            peer.request(
+                "POST",
+                self.path,
+                json.dumps({"statement": "SELECT 'density-peer'"}),
+                self.headers,
+            )
+            reply = peer.getresponse()
+            if (
+                reply.status != 200
+                or json.load(reply)["rows"] != [["density-peer"]]
+                or peer.sock is not connected
+            ):
+                raise RuntimeError("retained HTTP peer failed under load")
+        # An unfinished peer must still be waiting for the rest of its body.
+        if any(select.select([peer.sock], [], [], 0)[0] for peer in self.uploads):
+            raise RuntimeError("an unfinished upload was answered or closed early")
+
+
 def measure(server, args, report):
     pid = server.proc.pid
     memory = logical_process_reader(pid)
@@ -210,6 +293,8 @@ def measure(server, args, report):
                         if attempt == 4:
                             raise
                         time.sleep(0.05 * 2**attempt)
+            cursor.execute("CREATE TABLE density_writes (id TEXT PRIMARY KEY)")
+            pressure = HttpPressure(clients, server, args)
             wire = clients.enter_context(
                 socket.fromfd(portal.fileno(), socket.AF_INET, socket.SOCK_STREAM)
             )
@@ -241,6 +326,7 @@ def measure(server, args, report):
                         raise ValueError("incorrect held cursor prefix")
                     cursor.execute("COMMIT")
                     open_portal(wire, reader)
+                    http_reader = pressure.start_read()
                     retained_sample = retained_snapshot(
                         server, wire, count + len(active) + 2
                     )
@@ -255,6 +341,13 @@ def measure(server, args, report):
                     slow = workers.submit(
                         drain_slow_portal, wire, reader, args.reader_delay_ms / 1000
                     )
+                    write_start = time.perf_counter()
+                    cursor.execute(
+                        f"INSERT INTO density_writes VALUES ('level-{count}') RETURNING id"
+                    )
+                    if cursor.fetchall() != [(f"level-{count}",)]:
+                        raise ValueError("foreground write lost its acknowledgement")
+                    write_ms = (time.perf_counter() - write_start) * 1000
                 health = []
                 for _ in range(args.queries):
                     start = time.perf_counter()
@@ -270,6 +363,17 @@ def measure(server, args, report):
                     "health": distribution(health),
                 }
                 if args.mixed:
+                    level["foreground_write_ms"] = write_ms
+                    with http_reader:
+                        rows = json.load(http_reader)["rows"]
+                    if rows != [
+                        [f"{i:02}", PORTAL_BODY.decode()] for i in range(DENSITY_ROWS)
+                    ]:
+                        raise ValueError("delayed HTTP reader lost rows")
+                    pressure.verify()
+                    level.update(
+                        http_peers=args.http_peers, unfinished_uploads=args.slow_uploads
+                    )
                     slow.result()
                     cursor.execute("FETCH ALL FROM held")
                     if cursor.fetchall() != [
@@ -334,6 +438,24 @@ def main():
         action="store_true",
         help="Hold a cursor across commit and delay a suspended portal reader while offering SQL at a fixed rate",
     )
+    parser.add_argument(
+        "--http-peers",
+        type=int,
+        default=32,
+        help="Persistent HTTP connections in the mixed workload",
+    )
+    parser.add_argument(
+        "--slow-uploads",
+        type=int,
+        default=8,
+        help="Unfinished HTTP request bodies in the mixed workload",
+    )
+    parser.add_argument(
+        "--upload-bytes",
+        type=int,
+        default=4 << 20,
+        help="Declared size of each unfinished upload",
+    )
     parser.add_argument("--offer-interval-ms", type=float, default=5)
     parser.add_argument("--reader-delay-ms", type=float, default=75)
     args = parser.parse_args()
@@ -342,6 +464,10 @@ def main():
         for x in (args.offer_interval_ms, args.reader_delay_ms)
     ):
         parser.error("offer interval and reader delay must be finite and positive")
+    if args.http_peers < 1 or args.slow_uploads < 0 or args.upload_bytes < 2:
+        parser.error(
+            "mixed workload needs a reader, nonnegative uploads, and at least two declared bytes"
+        )
     if args.idle != sorted(set(args.idle)) or min(args.idle) < 0:
         parser.error("--idle must contain increasing nonnegative counts")
     if min(args.active, args.slots, args.queries) < 1 or args.recovery_seconds < 0:
