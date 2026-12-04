@@ -298,3 +298,9 @@ A PyTorch CUDA diagnostic ran the original BF16 gate/up and down weights with re
 | Layer 5, decoder | 13.889 / 9.602 | 0.004172 |
 
 Batching changed individual BF16 results. Decoder relative L2 against the per-expert run was 0.001628 at layer 0 and 0.001404 at layer 5. Whole-model generation and reference checks are required before adopting this schedule.
+
+### Locating the invoice vision error
+
+The pinned CPU and CUDA vision towers captured the patch linear output, positioned patch embeddings and all 27 encoder layer outputs for the invoice. The native comparison sampled every 127th flattened coefficient from the 2,430 valid patch rows (22,043 values per stage). Against the CUDA BF16 reference, default native error at layer 23 was 0.018307 and rose to 0.064609 at layer 26. The complete projected image measured 0.088870. Adding BF16 rounding around intermediate operations reduced the discrepancy at the patch projection but increased final invoice error to 0.090752. It reduced forward video error from 0.104672 to 0.097009. The native runtime retains its existing precision policy.
+
+A second diagnostic supplied each of layers 22–26 with the corresponding exact CUDA checkpoint input. In the final layer, relative L2 was 0.008775 after attention, 0.006328 after the MLP and 0.005478 across the complete layer output. The final projected invoice then measured 0.007149, below 0.03. This localizes most of the measured discrepancy to the accumulated encoder states before the last layer. Ordinary generation still produces its own encoder states. [Per-stage diagnostics and precision variants](diffusiongemma-invoice-vision-stages.csv)
