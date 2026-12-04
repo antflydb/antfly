@@ -80,6 +80,21 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
             self.assertEqual(result["token_ids"], [1, 2, 3])
             self.assertEqual(result["prefill_chunk"], 7)
+            first, last = result["prefill_frames_by_stage"]
+            for stage in (first, last):
+                self.assertEqual(
+                    [(f["position"], f["rows"]) for f in stage], [(7, 7), (9, 2)]
+                )
+                self.assertLessEqual(
+                    stage[0]["header_seconds"], stage[1]["header_seconds"]
+                )
+            for frame in first:
+                self.assertLessEqual(
+                    frame["header_seconds"], frame["relay_finished_seconds"]
+                )
+            # The delayed acknowledgement follows the second upstream header.
+            self.assertLess(first[1]["header_seconds"], last[0]["header_seconds"])
+            self.assertLessEqual(last[-1]["header_seconds"], result["prefill_seconds"])
             stages = result["decode_stage_and_transport_seconds"]
             self.assertEqual(len(stages), 2)
             self.assertTrue(all(value > 0 for value in stages))

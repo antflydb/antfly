@@ -53,19 +53,27 @@ async def send(proc, data):
 
 
 async def relay_stage(
-    workers, idx, width, prompt_len, chunk, tokens, stage_seconds, boundaries
+    workers, idx, width, prompt_len, chunk, tokens, stage_seconds, boundaries, ready
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
     position = 0
     generated = []
     first_token = None
+    prefill_frames = []
     while position < prompt_len + tokens - 1:
         rows = min(chunk, prompt_len - position) if position < prompt_len else 1
         position += rows
         header = await proc.stdout.readexactly(8)
         if header != struct.pack("<2I", position, rows):
             raise ValueError(f"stage {idx} returned an invalid KV position")
+        if position <= prompt_len:
+            frame = {
+                "position": position,
+                "rows": rows,
+                "header_seconds": time.monotonic() - ready,
+            }
+            prefill_frames.append(frame)
         if following is not None:
             remaining = rows * width * 4
             while remaining:
@@ -78,6 +86,8 @@ async def relay_stage(
                 await send(following, header + data)
                 header = b""
                 remaining -= size
+            if position <= prompt_len:
+                frame["relay_finished_seconds"] = time.monotonic() - ready
         elif position >= prompt_len:
             token = await proc.stdout.readexactly(4)
             arrived = time.monotonic()
@@ -90,7 +100,7 @@ async def relay_stage(
             boundaries[idx] = arrived
             if len(generated) < tokens and len(workers) > 1:
                 await send(workers[0], token)
-    return generated, first_token
+    return generated, first_token, prefill_frames
 
 
 async def benchmark(args):
@@ -187,6 +197,7 @@ async def benchmark(args):
                     tokens,
                     stage_seconds,
                     boundaries,
+                    ready,
                 )
             )
             for idx in range(len(workers))
@@ -197,7 +208,7 @@ async def benchmark(args):
             for link in links:
                 link.cancel()
             await asyncio.gather(*links, return_exceptions=True)
-        generated, first_token = results[-1]
+        generated, first_token, _ = results[-1]
         finished = boundaries[-1]
         for proc in workers:
             proc.stdin.close()
@@ -213,6 +224,7 @@ async def benchmark(args):
             "verify_seconds": verified - started,
             "startup_seconds": ready - verified,
             "prefill_seconds": first_token - ready,
+            "prefill_frames_by_stage": [frames for _, _, frames in results],
             "decode_seconds": finished - first_token,
             "decode_stage_and_transport_seconds": stage_seconds,
             "decode_tok_s": (tokens - 1) / (finished - first_token)
