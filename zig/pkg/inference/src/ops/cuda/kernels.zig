@@ -2708,6 +2708,7 @@ pub const KernelModule = struct {
     gqa_attention_decode_score_prework_consume_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_decode_score_prework_tiled64_hd256_f32: driver_mod.CUfunction = null,
     paged_score_f16_hd256_warp_per_key: driver_mod.CUfunction = null,
+    paged_value_f16_warp_prefix: driver_mod.CUfunction = null,
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
     paged_value_serial_hd512_cap5120: driver_mod.CUfunction = null,
@@ -3013,6 +3014,7 @@ pub const KernelModule = struct {
     rms_channel_source_finish_bf16_values_f32: driver_mod.CUfunction = null,
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "paged_value_f16_warp_prefix")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
@@ -10753,7 +10755,13 @@ pub const KernelModule = struct {
         const score_tiles: usize = if (warp_score != null) (selection.score_capacity + 7) / 8 else plan.lowering.kv_splits;
         const score_grid_x = try toU32(try checkedTensorElements(r.num_heads, score_tiles));
         const score_threads: u32 = if (warp_score != null) 256 else plan.launch.threads_per_block;
-        const consume_grid_x = try toU32(r.num_heads);
+        const warp_value = if (warp_score != null and consumer == .serial and r.value_format == 2)
+            self.paged_value_f16_warp_prefix
+        else
+            null;
+        const consume_threads: u32 = if (warp_value != null) 128 else consume_launch.threads_per_block;
+        const column_tiles = if (warp_value != null) r.head_dim / consume_threads else 1;
+        const consume_grid_x = try toU32(try checkedTensorElements(r.num_heads, column_tiles));
         const consume_grid_y: u32 = switch (consumer) {
             .serial => 1,
             .tiled64 => try toU32(r.head_dim / consume_launch.output_cols_per_block),
@@ -10791,8 +10799,8 @@ pub const KernelModule = struct {
                 score_threads,
                 consume_grid_x,
                 consume_grid_y,
-                consume_launch.threads_per_block,
-                if (selection.route == .paged_f16_hd512_cap5120) (2 * @as(u32, selection.score_capacity) + 2) * @sizeOf(f32) else consume_launch.static_shared_memory_bytes,
+                consume_threads,
+                if (warp_value != null) 0 else if (selection.route == .paged_f16_hd512_cap5120) (2 * @as(u32, selection.score_capacity) + 2) * @sizeOf(f32) else consume_launch.static_shared_memory_bytes,
             });
         }
         try ctx.makeCurrent();
@@ -10818,14 +10826,14 @@ pub const KernelModule = struct {
                 (r.head_dim == 512 and r.num_kv_heads == 2 and r.sliding_window == 0));
         const consumer_shared_bytes = if (parallel_coefficients) (1024 + 32) * @sizeOf(u32) else consume_launch.dynamic_shared_memory_bytes;
         try ctx.launchKernel(
-            consume,
+            warp_value orelse consume,
             consume_grid_x,
             consume_grid_y,
             1,
-            consume_launch.threads_per_block,
+            consume_threads,
             1,
             1,
-            consumer_shared_bytes,
+            if (warp_value != null) 0 else consumer_shared_bytes,
             ctx.stream,
             &consume_params,
             null,
