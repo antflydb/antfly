@@ -24,15 +24,20 @@ function catalog() {
         if (options.params.path.namespaceName === "app" && !options.params.query?.cursor) {
           data = [];
           cursor = "next";
-        } else data = [{ name: "items" }];
-      } else
-        data = {
-          schema: {
-            document_schemas: {
-              row: { schema: { required: ["value"], properties: { value: { type: "string" } } } },
+        } else
+          data = [
+            {
+              name: "items",
+              schema: {
+                document_schemas: {
+                  row: {
+                    schema: { required: ["value"], properties: { value: { type: "string" } } },
+                  },
+                },
+              },
             },
-          },
-        };
+          ];
+      } else throw new Error(`Unexpected catalog request: ${path}`);
       return {
         data,
         response: new Response(null, { headers: cursor ? { "X-Antfly-Next-Cursor": cursor } : {} }),

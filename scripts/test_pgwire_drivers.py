@@ -553,7 +553,10 @@ def run_clients(url, drivers, http_url=None):
     }
     for driver in drivers:
         for cwd, command in commands[driver]:
-            subprocess.run(command, cwd=cwd, env=env, check=True, timeout=300)
+            # The Kysely suite has separate deadlines for CRUD, streaming,
+            # introspection, and migration phases and their worker processes.
+            timeout = 900 if command == ["node", "kysely.mjs"] else 300
+            subprocess.run(command, cwd=cwd, env=env, check=True, timeout=timeout)
 
 
 def main():

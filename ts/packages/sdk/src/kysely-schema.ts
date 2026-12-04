@@ -46,7 +46,7 @@ export function createAntflyIntrospector(
       const result: TableMetadata[] = [];
       const namespaces = selected ?? (await schemas()).map((schema) => schema.name);
       for (const namespace of namespaces) {
-        const tables: { name: string }[] = [];
+        const tables: Table[] = [];
         if (!client.api) tables.push(...(await client.tables.list()));
         else {
           let cursor: string | undefined;
@@ -78,21 +78,8 @@ export function createAntflyIntrospector(
               entry.name === MIGRATION_CLAIMS_TABLE)
           )
             continue;
-          let table: Table | undefined;
-          if (!client.api) table = await client.tables.get(entry.name);
-          else {
-            const { data, response } = await client.api.GET(
-              "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}",
-              {
-                params: {
-                  path: { databaseName: database, namespaceName: namespace, tableName: entry.name },
-                },
-              }
-            );
-            if (!response.ok)
-              throw new Error(`Failed to get namespace table (HTTP ${response.status})`);
-            table = data;
-          }
+          // Scoped catalog pages already include the full table definition.
+          const table = client.api ? entry : await client.tables.get(entry.name);
           if (!table) throw new Error(`Missing Antfly metadata for ${JSON.stringify(entry.name)}`);
           const schema = table.migration?.read_schema ?? table.schema;
           const documents = Object.values(schema?.document_schemas ?? {}).map(
