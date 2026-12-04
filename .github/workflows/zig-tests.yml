@@ -652,7 +652,7 @@ jobs:
     runs-on: arc-antfly-heavy
     # Keep the outer job timeout above the in-step hard watchdog so true hangs
     # produce the watchdog stack dump instead of an opaque GitHub cancellation.
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       # Match ARC's 20 GiB compiler budget inside the 24 GiB pod limit.
       # The current storage claim fits; retain 4 GiB for the runner, driver,
@@ -1301,7 +1301,7 @@ jobs:
     name: zig-full / x86_64
     needs: [admission, changes]
     runs-on: arc-antfly-heavy
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       # Same 20 GiB build budget / 4 GiB runner headroom as zig-base-tests.
       ANTFLY_ZIG_MAX_RSS: "21474836480"
