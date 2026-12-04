@@ -24,8 +24,8 @@ pub const canvas_length = 256;
 pub const Tokens = [canvas_length]u32;
 pub const Entropies = [canvas_length]f32;
 
-/// Compute categorical statistics for one position. Reuse one vocabulary row
-/// of scratch for the entire canvas. Keep the full self-conditioning tensor
+/// Compute categorical statistics for one position. The weights slice may
+/// alias the logits row. Keep the full self-conditioning tensor
 /// in BF16, as the next decoder pass reads the processed logits at that dtype.
 pub const Position = struct {
     argmax: u32,
@@ -238,7 +238,6 @@ pub const TextRequest = struct {
     vision: ?model.VisionPrompt = null,
     cache: []model.EncoderLayerCache,
     rng: std.Random.DefaultPrng,
-    row_scratch: []f32,
     signal: []u16,
     has_signal: bool = false,
     sink: Sink,
@@ -248,16 +247,13 @@ pub const TextRequest = struct {
         const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
         errdefer allocator.free(cache);
         @memset(cache, .{});
-        const row = try allocator.alloc(f32, weights.cfg.vocab_size);
-        errdefer allocator.free(row);
         const signal = try allocator.alloc(u16, try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
-        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .row_scratch = row, .signal = signal, .sink = sink };
+        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .sink = sink };
     }
 
     pub fn deinit(self: *TextRequest) void {
         for (self.cache) |*entry| entry.deinit(self.cb);
         self.allocator.free(self.cache);
-        self.allocator.free(self.row_scratch);
         self.allocator.free(self.signal);
     }
 
@@ -293,20 +289,87 @@ pub const TextRequest = struct {
         defer self.cb.free(logits);
         const data = try self.cb.toFloat32(logits, self.allocator);
         defer self.allocator.free(data);
-        const vocab = self.row_scratch.len;
+        const vocab: usize = self.weights.cfg.vocab_size;
         if (data.len != self.signal.len) return error.InvalidShape;
-        for (0..canvas_length) |i| {
-            try self.check();
-            const range = i * vocab;
-            const pos = try Position.fromLogits(data[range..][0..vocab], temperature_value, self.rng.random().float(f32), self.row_scratch, self.signal[range..][0..vocab]);
-            pass.entropy[i] = pos.entropy;
-            pass.argmax[i] = pos.argmax;
-            pass.sampled[i] = pos.sampled;
-            pass.noise[i] = self.rng.random().uintLessThan(u32, self.weights.cfg.vocab_size);
+        var uniforms: [canvas_length]f32 = undefined;
+        for (&uniforms, &pass.noise) |*uniform, *noise| {
+            uniform.* = self.rng.random().float(f32);
+            noise.* = self.rng.random().uintLessThan(u32, self.weights.cfg.vocab_size);
         }
+        try sampleCanvas(data, self.signal, vocab, temperature_value, &uniforms, pass, self.sink.control);
         self.has_signal = true;
     }
 };
+
+/// Sample disjoint position ranges. Only the calling thread checks the
+/// request control, whose callback can borrow thread-local serving state.
+fn sampleCanvas(
+    logits: []f32,
+    signal: []u16,
+    vocab: usize,
+    temperature_value: f32,
+    uniforms: *const [canvas_length]f32,
+    pass: *Pass,
+    control: ?*const @import("../execution_control.zig").InferenceExecutionControl,
+) !void {
+    const workers = if (@import("builtin").single_threaded) 1 else 8;
+    const rows_per_worker = canvas_length / workers;
+    const Worker = struct {
+        logits: []f32,
+        signal: []u16,
+        uniforms: []const f32,
+        entropy: []f32,
+        argmax: []u32,
+        sampled: []u32,
+        temperature: f32,
+        width: usize,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This(), request_control: @TypeOf(control)) void {
+            self.sample(request_control) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn sample(self: *@This(), request_control: @TypeOf(control)) !void {
+            for (self.uniforms, 0..) |uniform, i| {
+                if (request_control) |c| try c.check();
+                const offset = i * self.width;
+                const row = self.logits[offset..][0..self.width];
+                const pos = try Position.fromLogits(row, self.temperature, uniform, row, self.signal[offset..][0..self.width]);
+                self.entropy[i] = pos.entropy;
+                self.argmax[i] = pos.argmax;
+                self.sampled[i] = pos.sampled;
+            }
+        }
+    };
+    var jobs: [workers]Worker = undefined;
+    var threads: [workers - 1]?std.Thread = @splat(null);
+    for (&jobs, 0..) |*job, index| {
+        const start = index * rows_per_worker;
+        const stop = start + rows_per_worker;
+        job.* = .{
+            .logits = logits[start * vocab .. stop * vocab],
+            .signal = signal[start * vocab .. stop * vocab],
+            .uniforms = uniforms[start..stop],
+            .entropy = pass.entropy[start..stop],
+            .argmax = pass.argmax[start..stop],
+            .sampled = pass.sampled[start..stop],
+            .temperature = temperature_value,
+            .width = vocab,
+        };
+        if (comptime workers > 1) {
+            if (index < threads.len) {
+                threads[index] = std.Thread.spawn(.{}, Worker.run, .{ job, null }) catch null;
+                if (threads[index] != null) continue;
+            }
+        }
+        job.run(control);
+    }
+    for (threads) |thread| if (thread) |t| t.join();
+    if (control) |c| try c.check();
+    for (jobs) |job| if (job.failure) |err| return err;
+}
 
 /// The request owns its encoder cache and conditioning scratch until return.
 /// encodePrompt may include projected media. Only encodeBlock extends that
@@ -459,4 +522,35 @@ test "canvas sampling keeps scaled BF16 conditioning and samples the categorical
     try std.testing.expectEqual(2, result.sampled);
     try std.testing.expectApproxEqAbs(@as(f32, 0.88538155), result.entropy, 1e-6);
     try std.testing.expectEqualSlices(u16, &.{ 0, 0x4000, 0x4000 }, &signal);
+
+    var owned_row = logits;
+    var in_place_signal: [3]u16 = undefined;
+    const in_place = try Position.fromLogits(&owned_row, 0.5, 0.75, &owned_row, &in_place_signal);
+    try std.testing.expectEqual(result, in_place);
+    try std.testing.expectEqualSlices(f32, &scratch, &owned_row);
+    try std.testing.expectEqualSlices(u16, &signal, &in_place_signal);
+}
+
+test "canvas sampling partitions preserve every serial decision and conditioning score" {
+    const width = 5;
+    var logits: [canvas_length * width]f32 = undefined;
+    var signal: [logits.len]u16 = undefined;
+    var uniforms: [canvas_length]f32 = undefined;
+    var pass: Pass = undefined;
+    for (&logits, 0..) |*value, i| value.* = @floatFromInt(@as(i32, @intCast(i % 13)) - 6);
+    for (&uniforms, 0..) |*uniform, i| uniform.* = @as(f32, @floatFromInt(i)) / canvas_length;
+    var copy = logits;
+    try sampleCanvas(&copy, &signal, width, 0.75, &uniforms, &pass, null);
+    for (uniforms, 0..) |uniform, i| {
+        var scratch: [width]f32 = undefined;
+        var expected_signal: [width]u16 = undefined;
+        const offset = i * width;
+        const pos = try Position.fromLogits(logits[offset..][0..width], 0.75, uniform, &scratch, &expected_signal);
+        try std.testing.expectEqual(pos.argmax, pass.argmax[i]);
+        try std.testing.expectEqual(pos.sampled, pass.sampled[i]);
+        try std.testing.expectEqual(pos.entropy, pass.entropy[i]);
+        try std.testing.expectEqualSlices(u16, &expected_signal, signal[offset..][0..width]);
+    }
+    logits[width] = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidLogits, sampleCanvas(&logits, &signal, width, 0.75, &uniforms, &pass, null));
 }

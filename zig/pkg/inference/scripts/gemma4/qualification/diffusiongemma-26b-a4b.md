@@ -424,3 +424,10 @@ Build the standalone checker with `nvcc -O3 -std=c++17 -arch=sm_121 check_diffus
 ### Sampling the resident CUDA canvas on device
 
 On Glowworm, keeping the rounded conditioning scores on the GPU and returning only the 256 position outcomes cut median loaded latency for Paris from 5.100 to 4.500 s and for the two-block LSM response from 78.437 to 68.751 s. Each prompt ran twice per configuration in alternating order (device, host, host, device). All eight runs reproduced the frozen native outputs, including all 512 LSM IDs over 27 refinement passes. These measurements compare two experimental native configurations and exclude checkpoint loading. The independent first-pass reference tolerance remains open. [Per-launch timing, process RSS and output digests](diffusion-cuda-device-sampling.csv)
+
+
+### Native host sampling for CUDA and Metal
+
+The shared block decoder now samples eight disjoint ranges of the 256-position canvas. The calling thread produces each uniform and noise ID in its original order. Each worker reuses its owned logits rows for the categorical distribution. This removes one 1 MiB host scratch allocation per request at this vocabulary size. The calling thread retains cancellation checks and joins all workers before publishing any results.
+
+On the local M4 Max CPU, the full first-pass checkpoint logits (256 × 262,144 F32 values) took a median 171.174 ms in the original serial sampler and 25.726 ms in the production sampling routine across four runs each. Every argmax, sampled ID, entropy bit and BF16 conditioning value matched across all eight launches. The timer covers host sampling after logits are available, with temperature 0.75 and deterministic position quantiles. The earlier Glowworm loaded-request trials measured the same eight-way sampling strategy in the experimental resident path. [M4 Max canvas checks](diffusion-metal-host-canvas.csv) · [Glowworm loaded requests](diffusion-cuda-parallel-sampling.csv)
