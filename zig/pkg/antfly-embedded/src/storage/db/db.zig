@@ -42462,8 +42462,8 @@ pub const DB = struct {
     /// lock, and after each merge, so no pass starts past it.
     pub fn drainScheduledTextMergesWithin(self: *DB, wait: derived_executor_mod.VisibilityWait) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        // A runtime without an Io still drains: it waits for the lock, and
-        // yields between passes, without timed slices.
+        // The browser can make progress inline, but cannot wait for work
+        // outside this call to release a lock or publish a newer snapshot.
         const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io();
         while (true) {
             try wait.check();
@@ -42480,6 +42480,7 @@ pub const DB = struct {
                 while (try self.core.index_manager.runTextMergeSchedulerWithin(1, budget) != 0) {}
             }
             if (!self.core.index_manager.textTipRefreshPending()) return;
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             if (io) |runtime_io| try runtime_io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
         }
     }
@@ -42502,6 +42503,7 @@ pub const DB = struct {
         try self.enforcePortableRuntimeGate();
         while (!self.core.tryLockApplyExclusive()) {
             try wait.check();
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             const io = maybe_io orelse {
                 std.Thread.yield() catch {};
                 continue;
@@ -42530,6 +42532,7 @@ pub const DB = struct {
                 try wait.check();
                 return held;
             }
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             if (maybe_io) |io| try io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
         }
     }

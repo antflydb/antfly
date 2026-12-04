@@ -5574,7 +5574,7 @@ pub const PersistentIndex = struct {
             }
 
             fn of(node: *std.DoublyLinkedList.Node) *SegmentVersions {
-                return @fieldParentPtr("node", node);
+                return @alignCast(@fieldParentPtr("node", node));
             }
 
             fn destroy(self: *SegmentVersions, alloc: Allocator) void {

@@ -27481,7 +27481,7 @@ fn renderRuntimePdfWindow(
         )) orelse max_inflight_bytes;
         try requests.append(alloc, .{
             .codecs = batch_policy.pdf_codecs,
-            .codec_hint = if (batch_policy.pdf_codecs == .adaptive and hints != null) &hints.?[(hint_base +% (unit.page_number orelse 1)) % hints.?.len] else null,
+            .codec_hint = if (batch_policy.pdf_codecs == .adaptive and hints != null) &hints.?[@intCast((hint_base +% (unit.page_number orelse 1)) % hints.?.len)] else null,
             .page_number = unit.page_number orelse 1,
             .requested_dpi = config.ocr_render_dpi,
             .sampling = config.ocr_render_sampling,
@@ -32329,7 +32329,17 @@ const PreparedGraphPublication = struct {
     flight: PublicationFlights.Flight,
 };
 
+/// The browser has only the local publication path. Do not mistake an ordered
+/// store for local authority when it requires the hosted publication owner.
+fn freestandingOrderedUnavailable(runtime: *EnrichmentRuntime) !bool {
+    var read = try runtime.store.beginProbe();
+    defer read.abort();
+    if (try ordered_publication.authority(&read) != null) return error.OnlineMergeArtifactTailsUnsupported;
+    return false;
+}
+
 fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, expected_asset: GraphAssetExpectation, failure_scope: ?*FailureScope) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const owner = logicalRequestFingerprint(request);
     // A prior dispatch owns the replay cut until its outcome is visible.
     // Avoid planning and encoding the same graph effects while it applies.
@@ -35440,6 +35450,7 @@ const OrderedDenseTextBatch = struct {
     fn flush(self: *@This(), runtime: *EnrichmentRuntime, provider: embedder_mod.DenseEmbedder, consumers: []const []const u8) !void {
         if (self.items.items.len == 0) return;
         defer self.clear();
+        if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
         // Every item's request already waits on publication. Items past the
         // dispatch bound are collected again once earlier ones are accepted,
         // instead of running the provider for output that cannot be sent.
@@ -35625,6 +35636,7 @@ const OrderedDenseTextBatch = struct {
 };
 
 fn processOrderedChunkVectorWithAllocator(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const budget = resource_manager_mod.BudgetedAllocator.fromAllocator(alloc);
     const before = if (budget) |tracked| tracked.denialGeneration() else 0;
     return processOrderedChunkVectorTracked(runtime, alloc, request, dense, sparse, consumers, null) catch |err| {
@@ -35642,6 +35654,7 @@ fn processOrderedChunkVectorWithAllocator(runtime: *EnrichmentRuntime, alloc: Al
 }
 
 fn processOrderedChunkVectorTracked(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8, shared: ?*OrderedDenseTextBatch) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const owner = logicalRequestFingerprint(request);
     const submission: ProducerPublicationOptions = .{
         .budget_error = error.PublicationEncoderAdmissionDenied,
@@ -35655,6 +35668,7 @@ fn processOrderedChunkVectorTracked(runtime: *EnrichmentRuntime, alloc: Allocato
 }
 
 fn publicationAdmissionOutcome(runtime: *EnrichmentRuntime, owner: ?u64) anyerror {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.ResourceTemporarilyUnavailable;
     // An admission ticket lets the scanner continue to the next source.
     // An unresolved dispatch still owns this cut, including across passes.
     const pending = runtime.publication_flights.reconcileAdmissionDenial(runtime, owner) catch |err| return err;
@@ -36855,6 +36869,7 @@ const ProducerPublication = union(enum) {
 };
 
 fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifact_producer_context.zig").Token, publication: ProducerPublication, failure_scope: ?*FailureScope, options: ProducerPublicationOptions) !void {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.ArtifactCatalogDrift;
     const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
     // Use the replay allocator that already accounts for the inputs and
     // payloads. The codec measures the full wire buffer before allocating.
@@ -36898,6 +36913,10 @@ fn producerEncodingOutcome(runtime: *EnrichmentRuntime, alloc: Allocator, denial
 }
 
 fn captureProducerInput(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, logical_input: []const u8) !?producer_input.Token {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) {
+        _ = try freestandingOrderedUnavailable(runtime);
+        return null;
+    }
     var token = capture: {
         if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
         defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
@@ -36925,7 +36944,8 @@ fn baseVectorFlightOwner(token: *const producer_input.Token) u64 {
     return std.hash.Wyhash.hash(0, &ordered_publication.receiptKey(token.command(&.{}), token.source));
 }
 
-fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_input.Token) !bool {
+fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_input.Token) anyerror!bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     {
         var read = try runtime.store.beginProbe();
         defer read.abort();
@@ -36936,7 +36956,8 @@ fn producerInputAccepted(runtime: *EnrichmentRuntime, token: *const producer_inp
     return true;
 }
 
-fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, key: []const u8, payload: ?[]const u8) !void {
+fn enqueueProducerArtifact(runtime: *EnrichmentRuntime, token: *const producer_input.Token, key: []const u8, payload: ?[]const u8) anyerror!void {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     {
         const fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime));
         var read = try runtime.store.beginProbe();
@@ -37690,7 +37711,7 @@ fn processChunkedDenseWindow(
     }
     if (deferred_retry_error) |err| {
         try flushGeneratedReplayWindowWithIdentity(runtime, window, scope.completedFingerprint());
-        if (isRetryableEnrichmentError(err) and !isEnrichmentControlError(err)) {
+        if (EnrichmentRuntime != UnsupportedEnrichmentRuntime and isRetryableEnrichmentError(err) and !isEnrichmentControlError(err)) {
             for (requests) |request| {
                 if (try runtime.publication_flights.reconcile(runtime, logicalRequestFingerprint(request))) return error.ArtifactPublicationPending;
             }
@@ -38504,6 +38525,7 @@ const PdfEmbeddingWindowPrefetch = struct {
 /// Returns false only for the legacy authority. Ordered producers never fall
 /// back to owner-local artifact writes when inventory or admission is pending.
 fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, cache: *std.ArrayListUnmanaged(WorkerChunkCacheEntry), prepared_sources: ?*PreparedDocumentSourceCache) !bool {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return freestandingOrderedUnavailable(runtime);
     const inventory = @import("../artifact_chunk_manifest.zig");
     const Captured = struct {
         token: @import("../artifact_producer_context.zig").Token,
@@ -38753,6 +38775,7 @@ fn driveOrderedChunkInventory(runtime: *EnrichmentRuntime, request: enrichment_t
 }
 
 fn driveOrderedChunkInventoryScoped(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, unit: ?[]const u8) !void {
+    if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.OnlineMergeArtifactTailsUnsupported;
     // Reconstruction hashes the physical stream. Logical cursor wrappers may
     // hydrate an unrelated vector on lookahead and pollute the query cache.
     const store = runtime.artifact_store orelse return error.OnlineMergeArtifactTailsUnsupported;
