@@ -351,37 +351,39 @@ fn nonEmptySegmentCount(segments: []const []const u8) usize {
     return count;
 }
 
-fn writeRequestBodyH2Blocking(
-    h2: *H2Connection,
-    writer: anytype,
-    stream_id: u31,
-    request: *const Request,
-) !void {
-    if (request.body) |body| return h2.writeDataBlocking(writer, stream_id, body, true);
+fn writeRequestBodyH2(h2: *H2Connection, writer: anytype, stream_id: u31, request: *const Request, pump: anytype) !void {
+    if (request.body) |body| return h2.writeDataWithCredit(writer, stream_id, body, true, pump);
     const segments = request.body_segments orelse return;
     var remaining = nonEmptySegmentCount(segments);
     for (segments) |segment| {
         if (segment.len == 0) continue;
         remaining -= 1;
-        try h2.writeDataBlocking(writer, stream_id, segment, remaining == 0);
+        try h2.writeDataWithCredit(writer, stream_id, segment, remaining == 0, pump);
     }
 }
 
-fn writeRequestBodyH2(
-    h2: *H2Connection,
-    writer: anytype,
-    stream_id: u31,
-    request: *const Request,
-) !void {
-    if (request.body) |body| return h2.writeData(writer, stream_id, body, true);
-    const segments = request.body_segments orelse return;
-    var remaining = nonEmptySegmentCount(segments);
-    for (segments) |segment| {
-        if (segment.len == 0) continue;
-        remaining -= 1;
-        try h2.writeData(writer, stream_id, segment, remaining == 0);
+const InlineH2Pump = struct {
+    entry: *H2PoolEntry,
+    read_ms: u64,
+    write_ms: u64,
+
+    pub fn readForCredit(self: @This(), h2: *H2Connection, writer: anytype, deadline: Io.Timeout) !void {
+        const socket = &self.entry.socket;
+        if (deadline.toDurationFromNow(h2.io)) |duration| {
+            if (duration.raw.toNanoseconds() <= 0) return error.Timeout;
+            const remaining_ms: u64 = @intCast(@max(1, duration.raw.toMilliseconds()));
+            socket.setRequestDeadline(requestDeadlineMs(h2.io, remaining_ms));
+        }
+        defer socket.setRequestDeadline(null);
+        _ = if (self.entry.is_tls)
+            try h2.processOneFrame(try self.entry.session.getReader(), writer)
+        else
+            try h2.processOneFrame(socket, writer);
+        // A deadline-bound read or control write may have set native socket options.
+        try socket.setRecvTimeout(self.read_ms);
+        try socket.setSendTimeout(self.write_ms);
     }
-}
+};
 
 fn requestCookiesEnabled(config: ClientConfig, options: RequestOptions) bool {
     return options.cookies_enabled orelse config.cookies_enabled;
@@ -588,8 +590,8 @@ test "filtered HTTP1 connections advertise close when pools are bypassed" {
     try std.testing.expect(!shouldSendConnectionClose(.{}));
 }
 
-/// Stack-owned state used to interrupt a single HTTP/1 request.  HTTP/2 is
-/// deliberately excluded: its socket is shared by many streams.
+/// Interrupts an exclusive socket directly. On multiplexed HTTP/2 connections
+/// it resets only the published request stream.
 const RequestInterrupt = struct {
     mutex: Io.Mutex = Io.Mutex.init,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -648,10 +650,6 @@ const RequestInterrupt = struct {
             self.h2_entry = null;
             self.h2_stream_id = null;
         }
-        // Inline H2 fallback uses a short socket timeout solely to wake a
-        // silent read after cancellation; restore normal blocking I/O before
-        // this shared connection can serve another request.
-        if (!entry.recv_running) entry.socket.setRecvTimeout(0) catch {};
     }
 
     fn cancelH2Locked(_: *RequestInterrupt, entry: *H2PoolEntry, stream_id: u31, io: Io) void {
@@ -683,7 +681,6 @@ const RequestInterrupt = struct {
 
         // A body blocked on flow control can now observe stream_error.
         h2.notifySendCredit(io);
-        if (!entry.recv_running) entry.socket.setRecvTimeout(1) catch {};
     }
 
     fn cancel(self: *RequestInterrupt, io: Io) void {
@@ -939,12 +936,7 @@ pub const Interceptor = struct {
     context: ?*anyopaque = null,
 };
 
-/// A pooled HTTP/2 connection: socket + optional TLS + H2Connection state.
-/// Heap-allocated for pointer stability (TlsSession stores internal pointers).
-/// When fiber support is available, a background receive-loop fiber pumps
-/// frames continuously, enabling true stream multiplexing on one connection.
-// An abandoned stream borrows its mailbox until the write lock is handed
-// back. Interrupt the socket to unblock a stalled lock owner or reset write.
+/// Flushes encrypted records at frame boundaries before waiting for a peer.
 const H2TlsWriter = struct {
     session: *TlsSession,
 
@@ -985,6 +977,8 @@ fn startH2CleanupWatch(entry: *H2PoolEntry, io: Io) ?Io.Future(void) {
     };
 }
 
+/// Heap-allocated for socket and TLS pointer stability. A background reader
+/// multiplexes streams when available, otherwise one lease pumps frames inline.
 const H2PoolEntry = struct {
     owns_slot: bool = false,
     cleanup_timeout_ms: u32 = 1000,
@@ -2386,6 +2380,7 @@ pub const Client = struct {
                     => {},
                     else => entry.broken.store(true, .release),
                 }
+                if (interrupt.isCancellationRequested()) return error.Cancelled;
                 return normalizeH2ResponseError(err);
             };
             // Mark broken if peer sent GOAWAY — next request gets a fresh connection.
@@ -3155,7 +3150,7 @@ pub const Client = struct {
             return err;
         };
         const stream_id = stream.id;
-        defer interrupt.clearH2(entry, stream_id, self.io);
+        defer if (entry.recv_running) interrupt.clearH2(entry, stream_id, self.io);
         errdefer {
             h2.write_mutex.lockUncancelable(self.io);
             defer h2.write_mutex.unlock(self.io);
@@ -3193,46 +3188,33 @@ pub const Client = struct {
                 defer h2.write_mutex.unlock(self.io);
                 if (entry.is_tls) {
                     const w: H2TlsWriter = .{ .session = &entry.session };
-                    try writeRequestBodyH2Blocking(h2, w, stream_id, req);
+                    try writeRequestBodyH2(h2, w, stream_id, req, null);
                 } else {
-                    try writeRequestBodyH2Blocking(h2, &entry.socket, stream_id, req);
+                    try writeRequestBodyH2(h2, &entry.socket, stream_id, req, null);
                 }
             }
 
             // Wait for the receive loop to deliver the response.
             try stream.completion_event.wait(self.io);
         } else {
-            // Fallback mode: pump frames inline (no fiber support).
-            if (interrupt.isCancellationRequested()) return error.Cancelled;
-            {
-                h2.write_mutex.lockUncancelable(self.io);
-                defer h2.write_mutex.unlock(self.io);
-                try self.sendH2RequestHead(entry, req, stream_id, deadline_ms);
+            // The inline owner has the sole lease and is the only frame reader.
+            // Interrupt the socket directly so cancellation never mutates its
+            // stream map or writes TLS frames concurrently with that reader.
+            try interrupt.publish(&entry.socket, self.io);
+            defer {
+                interrupt.clear(&entry.socket, self.io);
+                if (interrupt.isCancellationRequested()) entry.broken.store(true, .release);
             }
+            try self.sendH2RequestHead(entry, req, stream_id, deadline_ms);
+            const pump: InlineH2Pump = .{ .entry = entry, .read_ms = self.config.timeouts.read_ms, .write_ms = self.config.timeouts.write_ms };
+            try entry.socket.setRecvTimeout(pump.read_ms);
             if (entry.is_tls) {
-                const r = try entry.session.getReader();
-                const w: H2TlsWriter = .{ .session = &entry.session };
-                interrupt.publishH2(entry, stream_id, self.io);
-                if (has_body) {
-                    h2.write_mutex.lockUncancelable(self.io);
-                    defer h2.write_mutex.unlock(self.io);
-                    try writeRequestBodyH2(h2, w, stream_id, req);
-                }
-                h2.awaitStreamComplete(r, w, stream_id) catch |err| {
-                    if (interrupt.isCancellationRequested()) return error.Cancelled;
-                    return err;
-                };
+                const writer: H2TlsWriter = .{ .session = &entry.session };
+                if (has_body) try writeRequestBodyH2(h2, writer, stream_id, req, pump);
+                try h2.awaitStreamComplete(try entry.session.getReader(), writer, stream_id);
             } else {
-                interrupt.publishH2(entry, stream_id, self.io);
-                if (has_body) {
-                    h2.write_mutex.lockUncancelable(self.io);
-                    defer h2.write_mutex.unlock(self.io);
-                    try writeRequestBodyH2(h2, &entry.socket, stream_id, req);
-                }
-                h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id) catch |err| {
-                    if (interrupt.isCancellationRequested()) return error.Cancelled;
-                    return err;
-                };
+                if (has_body) try writeRequestBodyH2(h2, &entry.socket, stream_id, req, pump);
+                try h2.awaitStreamComplete(&entry.socket, &entry.socket, stream_id);
             }
         }
 
@@ -3490,9 +3472,9 @@ pub const Client = struct {
             headers_sent = true;
             if (entry.is_tls) {
                 const w: H2TlsWriter = .{ .session = &entry.session };
-                if (has_body) try writeRequestBodyH2Blocking(h2, w, stream_id, req);
+                if (has_body) try writeRequestBodyH2(h2, w, stream_id, req, null);
             } else {
-                if (has_body) try writeRequestBodyH2Blocking(h2, &entry.socket, stream_id, req);
+                if (has_body) try writeRequestBodyH2(h2, &entry.socket, stream_id, req, null);
             }
         }
 
@@ -8359,4 +8341,59 @@ test "H2 ping timeout interrupts but leaves the socket descriptor with its owner
     try std.testing.expect(entry.broken.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), Probe.closes);
     try std.testing.expectEqual(@as(usize, 1), Probe.shutdowns);
+}
+
+test "exclusive inline H2 uploads pump peer credit and cancellation retires a silent socket" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var listener = try socket_mod.TcpListener.init(.{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } }, io);
+    defer listener.deinit();
+    var socket = try Socket.connect(listener.getLocalAddress(), io);
+    defer socket.close();
+    var peer = try listener.accept();
+    defer peer.socket.close();
+    try peer.socket.setRecvTimeout(2_000);
+    var entry: H2PoolEntry = .{ .socket = socket, .is_tls = false, .io = io, .session = undefined, .h2 = H2Connection.initClient(a, io) };
+    defer entry.h2.deinit();
+    try entry.h2.applyPeerSettings(&.{ 0, 4, 0, 0, 0, 2 });
+    entry.h2.stream_manager.connection_send_window = 3;
+    var server = H2Connection.initServer(a, io);
+    defer server.deinit();
+    var client = Client.initWithConfig(a, io, .{ .force_http2 = true, .timeouts = .{ .read_ms = 2_000 } });
+    defer client.deinit();
+    try client.h2_conns.put(a, "http:fixture:80", &entry);
+    defer _ = client.h2_conns.remove("http:fixture:80");
+    var interrupt: RequestInterrupt = .{};
+    var post = try Request.init(a, .POST, "http://fixture/upload");
+    defer post.deinit();
+    try post.setBorrowedBody("abcde");
+    try server.sendWindowUpdate(&peer.socket, 0, 2);
+    try server.sendWindowUpdate(&peer.socket, 1, 3);
+    try server.writeFrame(&peer.socket, .headers, H2Connection.FLAG_END_HEADERS | H2Connection.FLAG_END_STREAM, 1, &.{0x88});
+    var response = try client.executeRequestOnce(&post, null, null, &interrupt);
+    defer response.deinit();
+    const Peer = struct {
+        fn expectFrame(h2: *H2Connection, wire: *Socket, kind: @import("../protocol/http.zig").Http2FrameType, body: ?[]const u8) !void {
+            var frame = try h2.readFrame(wire);
+            defer frame.deinit(h2.allocator);
+            try std.testing.expectEqual(kind, frame.header.frame_type);
+            if (body) |bytes| try std.testing.expectEqualSlices(u8, bytes, frame.payload);
+        }
+        fn cancelAfterHeaders(h2: *H2Connection, wire: *Socket, stop: *RequestInterrupt) !void {
+            try expectFrame(h2, wire, .headers, null);
+            stop.cancel(h2.io);
+        }
+    };
+    try Peer.expectFrame(&server, &peer.socket, .headers, null);
+    try Peer.expectFrame(&server, &peer.socket, .data, "ab");
+    try Peer.expectFrame(&server, &peer.socket, .data, "cde");
+    try std.testing.expect(!entry.broken.load(.acquire));
+    var get = try Request.init(a, .GET, "http://fixture/silent");
+    defer get.deinit();
+    var cancel = try io.concurrent(Peer.cancelAfterHeaders, .{ &server, &peer.socket, &interrupt });
+    defer cancel.cancel(io) catch {};
+    try std.testing.expectError(error.Cancelled, client.executeRequestOnce(&get, null, null, &interrupt));
+    try cancel.await(io);
+    try std.testing.expect(entry.broken.load(.acquire));
+    try std.testing.expect(interrupt.socket == null and interrupt.h2_entry == null);
 }

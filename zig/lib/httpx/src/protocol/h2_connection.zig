@@ -374,18 +374,23 @@ pub const H2Connection = struct {
         if (end_stream) stream.sendEndStream();
     }
 
+    pub fn notifySendCredit(self: *Self, io: Io) void {
+        _ = self.send_window_generation.fetchAdd(1, .release);
+        io.futexWake(u32, &self.send_window_generation.raw, std.math.maxInt(u32));
+    }
+
     /// Sends DATA frame(s) with flow-control back-pressure. Unlike `writeData`,
     /// this method blocks (yields the fiber) when the send window is exhausted,
     /// waiting for WINDOW_UPDATE frames from the peer.
     ///
     /// **Caller must hold `write_mutex`**. The mutex is temporarily released
     /// while waiting for window space so the receive loop can process frames.
-    pub fn notifySendCredit(self: *Self, io: Io) void {
-        _ = self.send_window_generation.fetchAdd(1, .release);
-        io.futexWake(u32, &self.send_window_generation.raw, std.math.maxInt(u32));
+    pub fn writeDataBlocking(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool) !void {
+        return self.writeDataWithCredit(writer, stream_id, data, end_stream, null);
     }
 
-    pub fn writeDataBlocking(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool) !void {
+    /// An exclusive inline connection can pump the peer for credit itself.
+    pub fn writeDataWithCredit(self: *Self, writer: anytype, stream_id: u31, data: []const u8, end_stream: bool, pump: anytype) !void {
         var offset: usize = 0;
         var stall_deadline: ?Io.Timeout = null;
         while (offset < data.len) {
@@ -404,6 +409,10 @@ pub const H2Connection = struct {
                 if (stall_deadline == null) stall_deadline = self.send_window_timeout.toDeadline(self.io);
                 if (stall_deadline.?.toDurationFromNow(self.io)) |duration| {
                     if (duration.raw.toNanoseconds() <= 0) return error.Timeout;
+                }
+                if (comptime @TypeOf(pump) != @TypeOf(null)) {
+                    try pump.readForCredit(self, writer, stall_deadline.?);
+                    continue;
                 }
                 const generation = self.send_window_generation.load(.acquire);
                 self.write_mutex.unlock(self.io);
