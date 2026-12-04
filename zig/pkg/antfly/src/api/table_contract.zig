@@ -879,7 +879,7 @@ fn validatePublicCreatedShape(value: std.json.Value, shape: public_index_contrac
                 if (entry.value_ptr.* == .null) continue;
                 if (!public_index_contract.createdFieldValueMatches(shape, entry.key_ptr.*, entry.value_ptr.*))
                     return error.InvalidCreateIndexRequest;
-                if (shape == .execution_policy and entry.value_ptr.integer <= 0)
+                if (shape == .execution_policy and entry.value_ptr.* == .integer and entry.value_ptr.integer <= 0)
                     return error.InvalidCreateIndexRequest;
                 const child_shape = public_index_contract.createdObjectShapeForChild(shape, entry.key_ptr.*);
                 if (child_shape != .unrestricted) try validatePublicCreatedShape(entry.value_ptr.*, child_shape);
@@ -2223,6 +2223,20 @@ test "table contract rejects invalid inline artifact enrichments before admissio
             "{\"type\":\"full_text\",\"enrichments\":[{\"name\":\"units\",\"kind\":\"asset\",\"field\":\"url\",\"producer_json\":\"{\"}]}",
         ),
     );
+}
+
+test "table contract distinguishes page review permission from positive execution limits" {
+    const alloc = std.testing.allocator;
+    inline for (.{ "true", "false" }) |value| {
+        const config = try parseArtifactEnrichmentRequest(alloc, "pages", "{\"kind\":\"asset\",\"field\":\"url\",\"execution\":{\"accept_page_reviews\":" ++ value ++ ",\"batch_items\":2}}");
+        defer alloc.free(config);
+        try std.testing.expect(std.mem.indexOf(u8, config, "\"accept_page_reviews\":" ++ value) != null);
+    }
+    inline for (.{
+        "{\"accept_page_reviews\":1}", "{\"batch_items\":false}", "{\"batch_items\":0}",
+    }) |invalid| {
+        try std.testing.expectError(error.InvalidArtifactEnrichmentRequest, parseArtifactEnrichmentRequest(alloc, "pages", "{\"kind\":\"asset\",\"field\":\"url\",\"execution\":" ++ invalid ++ "}"));
+    }
 }
 
 test "table contract normalizes public artifact enrichment request" {
