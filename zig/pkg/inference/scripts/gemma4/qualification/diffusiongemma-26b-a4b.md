@@ -459,3 +459,15 @@ On the M4 Max, the original BF16 runtime twice committed token 1 on the first re
 Streamed expert projections now bypass the Metal prepared linear slot pool. An isolated run and a repeat both retained 239 prepared slots and produced token 1 on both requests. Forcing all prepared linears to F32 also restored agreement but occupied 1,024 slots. The scoped production change passed the full-checkpoint cancellation test in 183.05 s. Cancellation followed one 256-token callback. The retry reused the loaded weights, honored a one-token limit and emitted the original first token. Cache lengths on both requests remained at the prompt length.
 
 On the frozen 11-token prompt and 256-position canvas, the scoped change matched 165 reference argmax IDs versus 112 previously. Full-logit relative L2 improved from 0.283810 to 0.215644. The independent 0.03 numerical gate still fails.
+
+### Public Metal CLI with image and video input
+
+The public macOS binary built on Stinkbug ran locally on the 36 GiB M4 Max. Using the BF16 decoder, matching projector and default refinement policy, `antfly inference generate` read invoice 12345 and named red, yellow, green and blue in forward and reverse playback order. Each input's complete prompt and output token sequence matched its independently collected public CUDA receipt. The invoice committed one block at EOS after two passes. Both videos committed one block at EOS after three passes.
+
+| Input | First visible text (s) | Request after preparation (s) | Total (s) | Peak physical footprint (GiB) |
+|---|---:|---:|---:|---:|
+| Invoice | 172.009 | 143.779 | 172.010 | 28.245 |
+| Forward video | 218.834 | 200.393 | 218.835 | 28.213 |
+| Reverse video | 282.365 | 263.988 | 282.366 | 28.273 |
+
+Each input ran once, with CPU compilation on the host. The separately rebuilt retry-corrected CLI requires its own measurement. [Public Metal timings and token digests](diffusiongemma-public-metal.csv)
