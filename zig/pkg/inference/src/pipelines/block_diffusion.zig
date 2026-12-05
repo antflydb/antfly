@@ -250,6 +250,14 @@ pub const CheckpointMemory = struct {
     }
 };
 
+pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+    reserveCudaBf16Attention(estimate, cfg);
+    if (cfg.num_experts_per_tok == 8 and model.cudaReferenceExpertMixEnabled()) {
+        const rows = @max(estimate.prompt_tokens, canvas_length);
+        estimate.host_metadata_bytes +|= rows *| @as(usize, cfg.hidden_size) *| 8 *| @sizeOf(f32);
+    }
+}
+
 pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
     if (!model.cudaBf16AttentionEnabled()) return;
     var dim: usize = 0;
@@ -267,7 +275,7 @@ pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig")
 pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
     const checkpoint = try CheckpointMemory.inspect(store, backend);
     var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output);
-    if (backend == .cuda) reserveCudaBf16Attention(&request, cfg);
+    if (backend == .cuda) reserveCudaReferenceWorkspace(&request, cfg);
     request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
     request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
     return .{ .host_weights = checkpoint.host_weights, .backend_weights = checkpoint.backend_weights, .request = request };

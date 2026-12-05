@@ -221,6 +221,34 @@ const ExpertMatrix = struct {
     }
 };
 
+pub fn cudaReferenceExpertMixEnabled() bool {
+    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_EXPERT_MIX");
+}
+
+fn sumCudaExpertRanks(contributions: []const f32, result: []f32, rows: usize, width: usize) void {
+    @setFloatMode(.strict);
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    for (0..rows) |row| {
+        const lanes = contributions[row * 8 * width ..][0 .. 8 * width];
+        for (result[row * width ..][0..width], 0..) |*dest, col| {
+            // CUDA reduces the strided top-eight dimension in four partials.
+            var sum = lanes[col] + lanes[4 * width + col];
+            inline for (1..4) |rank| sum += lanes[rank * width + col] + lanes[(rank + 4) * width + col];
+            dest.* = round(sum);
+        }
+    }
+}
+
+test "DiffusionGemma CUDA grouped expert ranks preserve BF16 midpoint" {
+    // Actual FP32 products, decoder layer zero, canvas row zero, column 1144.
+    const words = [_]i32{ -1130580059, 1012734266, -1163454987, -1133709336, 1007521762, 1011638806, -1140140274, 1007618084 };
+    var values: [8]f32 = undefined;
+    for (words, 0..) |word, i| values[i] = @bitCast(word);
+    var result: [1]f32 = undefined;
+    sumCudaExpertRanks(&values, &result, 1, 1);
+    try std.testing.expectEqual(@as(u32, 46683) << 16, @as(u32, @bitCast(result[0])));
+}
+
 pub const RoutedExperts = struct {
     gate_up: ExpertMatrix,
     down: ExpertMatrix,
@@ -290,7 +318,8 @@ pub const RoutedExperts = struct {
         defer cb.free(normalized);
         const input = try cb.toFloat32(normalized, allocator);
         defer allocator.free(input);
-        const ranked = if (mps_reference.active()) try allocator.alloc(f32, try std.math.mul(usize, count, width)) else null;
+        const cuda_mix = cb.kind() == .cuda and routes.top_k == 8 and cudaReferenceExpertMixEnabled();
+        const ranked = if (mps_reference.active() or cuda_mix) try allocator.alloc(f32, try std.math.mul(usize, count, width)) else null;
         defer if (ranked) |buffer| allocator.free(buffer);
         const result = try allocator.alloc(f32, input.len);
         defer allocator.free(result);
@@ -323,7 +352,9 @@ pub const RoutedExperts = struct {
                 i += 1;
             }
         }
-        if (ranked) |buffer| mps_reference.sumRanked(buffer, result, routes.rows, width, routes.top_k);
+        if (ranked) |buffer| {
+            if (cuda_mix) sumCudaExpertRanks(buffer, result, routes.rows, width) else mps_reference.sumRanked(buffer, result, routes.rows, width, routes.top_k);
+        }
         const sum = try cb.fromFloat32Shape(result, &.{ @intCast(routes.rows), @intCast(width) });
         defer cb.free(sum);
         const post = try mps_reference.rmsNorm(cb, sum, self.post_norm, width, self.epsilon);
