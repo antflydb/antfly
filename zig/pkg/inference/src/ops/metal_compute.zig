@@ -2089,6 +2089,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (false) null else {},
     provider_impl: *ProviderImpl,
     owned_native_provider: bool = false,
+    upload_f32_inputs: bool = false,
     // The cached provider owns mutable command encoders, prepared slots and
     // frame resources. Its lease covers execution and teardown, not just lazy
     // creation. Fused model batches share this lane; other stores remain free.
@@ -10112,7 +10113,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (uploadFloat32InputsToDevice() and shouldUploadFloat32ShapeToMetal(data.len, shape))
+        if ((self.upload_f32_inputs or uploadFloat32InputsToDevice()) and shouldUploadFloat32ShapeToMetal(data.len, shape))
             if (try self.uploadFloat32(data, shape)) |ct| return ct;
         const owned = try self.allocator.alloc(f32, data.len);
         @memcpy(owned, data);

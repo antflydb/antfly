@@ -151,6 +151,14 @@ w.flush()
                     "stop",
                     "猫",
                 ),
+                (
+                    "streamed-stage-kv",
+                    9,
+                    ["--streamed-stage", "1", "6144", "--a4b-device-kv-stage", "1"],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
                 ("image", 9, ["--image", str(model)], [0, 1, 2], "stop", "猫"),
                 ("video", 9, ["--video", str(model)], [0, 1, 2], "stop", "猫"),
                 ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
@@ -180,7 +188,7 @@ w.flush()
                     self.assertEqual(result["finish_reason"], reason)
                     self.assertEqual(
                         result["text_device_kv_stages"],
-                        [1] if name == "stage-kv" else [],
+                        [1] if "--a4b-device-kv-stage" in extra else [],
                     )
                     self.assertIn("token_ids:", proc.stderr)
 
@@ -201,24 +209,6 @@ w.flush()
                 )
                 self.assertNotEqual(rejected.returncode, 0)
                 self.assertIn("finite positive number", rejected.stderr)
-
-            rejected = subprocess.run(
-                [
-                    *command,
-                    "--streamed-stage",
-                    "1",
-                    "6144",
-                    "--a4b-device-kv-stage",
-                    "1",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn(
-                "stage 1 streams weights and requires host KV", rejected.stderr
-            )
 
     def test_two_stages_return_tokens_only_after_prefill(self):
         with tempfile.TemporaryDirectory() as tmp:

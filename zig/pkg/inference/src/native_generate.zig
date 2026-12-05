@@ -316,7 +316,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
     const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
-    if (opts.stage_text_device_kv and (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or stage_media or opts.a4b_residency_mode != .resident)) return error.InvalidArguments;
+    if (opts.stage_text_device_kv and (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or stage_media)) return error.InvalidArguments;
     if (opts.stage_forwarded_prompt and (!stage_media or opts.pipeline_stage.?[0] == 0)) return error.InvalidArguments;
     if (opts.pipeline_stage != null and (opts.backend != .metal or opts.mode != .eager or opts.max_tokens < 1 or
         opts.temperature != 0 or !opts.ignore_eos or (stage_media and opts.raw_prompt) or opts.draft_model != null or
@@ -956,6 +956,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try cb.provisionKvDeviceWriteHook(&kv_storage);
         if (opts.stage_text_device_kv) {
             if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
+            if (comptime build_options.enable_metal) {
+                if (opts.a4b_residency_mode == .streamed) {
+                    // Streamed layers can otherwise enter single-row decode with host
+                    // activations while the preceding prompt KV lives on Metal.
+                    const metal: *@import("ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+                    metal.upload_f32_inputs = true;
+                }
+            }
             std.log.info("a4b_stage_device_kv: layers={d}:{d}", .{ opts.pipeline_stage.?[0], opts.pipeline_stage.?[1] });
         }
     }

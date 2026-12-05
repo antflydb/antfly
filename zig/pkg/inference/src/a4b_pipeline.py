@@ -229,11 +229,6 @@ async def benchmark(args):
                 "streamed stage needs a unique zero-based index and positive MiB budget"
             )
         streamed[index] = budget
-    for index in device_kv_stages:
-        if index in streamed:
-            raise ValueError(
-                f"stage {index} streams weights and requires host KV; omit --a4b-device-kv-stage {index}"
-            )
     known_hosts = getattr(args, "worker_known_hosts", None)
     text_mode = getattr(args, "generate_text", False)
     workers = []
