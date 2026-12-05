@@ -18,6 +18,9 @@
 
 import hashlib
 import json
+import os
+import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -28,6 +31,64 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class GrepPackagingTests(unittest.TestCase):
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("bash", "curl", "shasum", "install")),
+        "manual install example requires POSIX release tools",
+    )
+    def test_manual_install_checks_the_selected_archive_before_installing(self):
+        guide = (ROOT / "docs/guides/grepaf.mdx").read_text()
+        [command] = [
+            block
+            for block in re.findall(r"```bash\n(.*?)\n```", guide, re.S)
+            if "SHA256SUMS" in block
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            version = "1.2.3"
+            release = root / "grepaf" / f"v{version}"
+            release.mkdir(parents=True)
+            binary = root / "grepaf-fixture"
+            binary.write_text("#!/bin/sh\nexit 0\n")
+            archive = release / f"grepaf_{version}_Darwin_arm64.tar.gz"
+            subprocess.run(
+                [
+                    "python3",
+                    ROOT / "scripts/packaging/package_grep_release.py",
+                    "--binary",
+                    binary,
+                    "--output",
+                    archive,
+                ],
+                check=True,
+            )
+            command = command.replace(
+                "https://github.com/antflydb/antfly/releases/download", root.as_uri()
+            )
+            self.assertNotIn("https://", command)
+            checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+            for case, entry, valid in (
+                ("mismatch", f"{'0' * 64}  {archive.name}", False),
+                ("missing", f"{checksum}  other.tar.gz", False),
+                ("match", f"{checksum}  {archive.name}", True),
+            ):
+                with self.subTest(case=case):
+                    home = root / case
+                    tmp = home / "tmp"
+                    tmp.mkdir(parents=True)
+                    (release / "SHA256SUMS").write_text(entry + "\n")
+                    result = subprocess.run(
+                        ["bash", "-c", command],
+                        input=version + "\n",
+                        text=True,
+                        capture_output=True,
+                        cwd=home,
+                        env={**os.environ, "HOME": str(home), "TMPDIR": str(tmp)},
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+                    self.assertEqual((home / ".local/bin/grepaf").exists(), valid)
+                    self.assertEqual(list(tmp.iterdir()), [])
+
     def test_archive_assets_hashes_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -74,7 +74,8 @@ To install by hand on Apple silicon, choose a published `grepaf/v…` tag from t
   awk -v name="$ARCHIVE" '$2 == name' SHA256SUMS | shasum -a 256 --check
   tar -xzf "$ARCHIVE"
   ./install.sh --prefix "$HOME/.local"
-) && grepaf --version
+  "$HOME/.local/bin/grepaf" --version
+)
 ```
 
 On Linux, use the `Linux_x86_64` or `Linux_arm64` archive suffix (add `_gnu` for the glibc build) and verify with `sha256sum --check`.
