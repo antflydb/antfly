@@ -237,7 +237,7 @@ def command(args, engine, kind, n, timing):
             "--scratch-budget-mb",
             "16384",
             "--prefill-chunk-size",
-            "2048",
+            str(getattr(args, "prefill_chunk_size", None) or 2048),
             "--a4b-scratch-reserve-mb",
             "512",
         ]
@@ -418,6 +418,11 @@ def main():
         "--residency", choices=("resident", "streamed"), default="resident"
     )
     parser.add_argument("--memory-mb", type=int, required=True)
+    parser.add_argument(
+        "--prefill-chunk-size",
+        type=int,
+        help="Native prefill chunk size for the 24-frame comparison (default: 2048)",
+    )
     parser.add_argument("--backend-mb", type=int)
     parser.add_argument("--combined-mb", type=int)
     parser.add_argument(
@@ -451,6 +456,12 @@ def main():
     )
     args = parser.parse_args()
     long_video = args.gb10_24_frame_video or args.metal_24_frame_video
+    if args.prefill_chunk_size is not None and (
+        not long_video or args.prefill_chunk_size < 1
+    ):
+        parser.error(
+            "--prefill-chunk-size requires a 24-frame fixture and a positive count"
+        )
     if args.backend_mb is None:
         args.backend_mb = 57344 if args.gb10_24_frame_video else 20480
     if args.combined_mb is None:
