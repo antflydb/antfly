@@ -199,10 +199,18 @@ class ZigValidationScopeTests(unittest.TestCase):
         jobs = dict(
             re.findall(r"\n  ([\w-]+):\n(.*?)(?=\n  [\w-]+:\n|\Z)", workflow, re.DOTALL)
         )
-        for job, flavor, full in (
-            ("e2e-base-build", "base", False),
-            ("e2e-base-build", "base", True),
-            ("e2e-full-build", "full", True),
+        selector = textwrap.dedent(
+            jobs["grep-qualification"]
+            .split("name: Identify the standalone grep package", 1)[1]
+            .split("run: |\n", 1)[1]
+            .split("\n      - ", 1)[0]
+        )
+        for job, flavor, full, cli in (
+            ("e2e-base-build", "base", False, "antfly-grep"),
+            ("e2e-base-build", "base", False, "grepaf"),
+            ("e2e-base-build", "base", True, "grepaf"),
+            ("e2e-full-build", "full", True, "antfly-grep"),
+            ("e2e-full-build", "full", True, "grepaf"),
         ):
             with self.subTest(job=job, full=full), tempfile.TemporaryDirectory() as tmp:
                 self.assertIn('ANTFLY_CI_ZIG_STRIP: "true"', jobs[job])
@@ -219,7 +227,20 @@ class ZigValidationScopeTests(unittest.TestCase):
                     else run.strip()
                 )
                 root = Path(tmp)
-                expected = {"zig-out/bin/antfly", "zig-out/bin/antfly-grep"}
+                self.assertIn("- *grep_package", jobs[job])
+                manifest = root / "zig/pkg" / cli / "compatibility.json"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text("{}")
+                github_env = root / "env"
+                subprocess.run(
+                    ["bash", "-eu", "-c", selector],
+                    cwd=root,
+                    env={**os.environ, "GITHUB_ENV": str(github_env)},
+                    check=True,
+                )
+                key, name = github_env.read_text().strip().split("=")
+                self.assertEqual((key, name), ("CI_GREP_CLI", cli))
+                expected = {"zig-out/bin/antfly", f"zig-out/bin/{cli}"}
                 if full:
                     expected.add("zig-out/bin/antfly-inference-http-server")
                 # Ordinary base packaging must also work when the optimized
@@ -237,6 +258,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                         **os.environ,
                         "RUNNER_TEMP": tmp,
                         "FULL_VALIDATION": str(full).lower(),
+                        key: name,
                         # Match Linux tar without macOS AppleDouble metadata.
                         "COPYFILE_DISABLE": "1",
                     },
@@ -354,7 +376,7 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertIn("needs: [admission, changes]", grep)
         self.assertIn("DIFFERENTIAL_CASES: ${{ matrix.cases }}", grep)
         self.assertIn('--cases "$DIFFERENTIAL_CASES"', grep)
-        self.assertIn("grep grep-test", grep)
+        self.assertIn("install grep-test grep-fixture-build", grep)
         self.assertIn("test_grep_packaging.py", grep)
         benchmarks = grep.split(
             "      - name: Benchmark native CPU and cache configurations\n", 1
