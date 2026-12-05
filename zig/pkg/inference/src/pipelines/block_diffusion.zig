@@ -258,6 +258,13 @@ pub const CheckpointMemory = struct {
 };
 
 pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+    if (model.cudaGroupedExpertTransfers()) {
+        const rows = @max(estimate.prompt_tokens, canvas_length);
+        const routes = rows *| cfg.num_experts_per_tok;
+        const row_bytes = @as(usize, cfg.hidden_size) *| @sizeOf(f32);
+        estimate.scratch_bytes +|= (routes *| 2 +| rows) *| row_bytes +| routes *| @sizeOf(i64);
+        estimate.host_metadata_bytes +|= routes *| (row_bytes +| @sizeOf(i64));
+    }
     reserveCudaBf16Attention(estimate, cfg);
     if (model.arithmetic.cudaEnabled()) {
         // The output embedding is the largest projection. cuBLAS needs packed

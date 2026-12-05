@@ -175,6 +175,10 @@ pub fn cudaResidentBf16ExpertSources() bool {
     return @import("build_options").enable_cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE");
 }
 
+pub fn cudaGroupedExpertTransfers() bool {
+    return cudaResidentBf16ExpertSources() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS");
+}
+
 const ExpertMatrix = struct {
     resident: ?CT = null,
     bytes: []const u8,
@@ -362,6 +366,32 @@ pub const RoutedExperts = struct {
         return gatedGeluProjection(cb, input, gate, up, down, rows, width, inner);
     }
 
+    fn projectGroupedRows(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, normalized: CT, indices: []const usize, ends: []const usize, top_k: usize, control: ?*const Control) ![]f32 {
+        const width = self.down.rows;
+        const rows = try allocator.alloc(i64, indices.len);
+        defer allocator.free(rows);
+        for (rows, indices) |*row, position| row.* = @intCast(position / top_k);
+        const rounded = try roundBf16(cb, normalized);
+        defer cb.free(rounded);
+        const gathered = try cb.embeddingLookup(rounded, rows, rows.len, width);
+        defer cb.free(gathered);
+        const outputs = (try cb.allocUninitF32Shape(&.{ @intCast(rows.len), @intCast(width) })) orelse return error.UnsupportedBackendOp;
+        defer cb.free(outputs);
+        var first: usize = 0;
+        for (ends, 0..) |end, expert| {
+            if (first == end) continue;
+            if (control) |c| try c.check();
+            const count = end - first;
+            const input = try cb.sliceRows2D(allocator, gathered, first, count, width);
+            defer cb.free(input);
+            const output = try self.projectExpert(cb, allocator, input, expert, count);
+            defer cb.free(output);
+            if (!try cb.copyRows2D(allocator, outputs, first, output, 0, count, width)) return error.UnsupportedBackendOp;
+            first = end;
+        }
+        return cb.toFloat32(outputs, allocator);
+    }
+
     pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection, control: ?*const Control) !CT {
         const width = self.down.rows;
         const shape = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
@@ -390,16 +420,23 @@ pub const RoutedExperts = struct {
         }
         const normalized = try arithmetic.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
         defer cb.free(normalized);
-        const input = try cb.toFloat32(normalized, allocator);
-        defer allocator.free(input);
+        const grouped = if (self.down.resident != null and self.gate_up.resident != null and cudaGroupedExpertTransfers())
+            try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control)
+        else
+            null;
+        defer if (grouped) |values| allocator.free(values);
+        const input = if (grouped == null) try cb.toFloat32(normalized, allocator) else null;
+        defer if (input) |values| allocator.free(values);
         const cuda_mix = cb.kind() == .cuda and routes.top_k == 8 and cudaReferenceExpertMixEnabled();
         const ranked = if (mps_reference.active() or cuda_mix) try allocator.alloc(f32, try std.math.mul(usize, count, width)) else null;
         defer if (ranked) |buffer| allocator.free(buffer);
-        const result = try allocator.alloc(f32, input.len);
+        const result = try allocator.alloc(f32, try std.math.mul(usize, routes.rows, width));
         defer allocator.free(result);
         @memset(result, 0);
         const round = @import("antfly_tile").fexpr.roundBf16Value;
-        for (input) |*value| value.* = round(value.*);
+        if (input) |values| {
+            for (values) |*value| value.* = round(value.*);
+        }
         var begin: usize = 0;
         for (ends, 0..) |end, expert| {
             const positions = indices[begin..end];
@@ -407,17 +444,19 @@ pub const RoutedExperts = struct {
             const selected = positions.len;
             if (selected == 0) continue;
             if (control) |c| try c.check();
-            const batch = try allocator.alloc(f32, try std.math.mul(usize, selected, width));
-            defer allocator.free(batch);
-            for (positions, 0..) |r, i| {
-                @memcpy(batch[i * width ..][0..width], input[r / routes.top_k * width ..][0..width]);
-            }
-            const gathered = try cb.fromFloat32Shape(batch, &.{ @intCast(selected), @intCast(width) });
-            defer cb.free(gathered);
-            const output = try self.projectExpert(cb, allocator, gathered, expert, selected);
-            defer cb.free(output);
-            const values = try cb.toFloat32(output, allocator);
-            defer allocator.free(values);
+            const values = if (grouped) |all| all[(end - selected) * width .. end * width] else values: {
+                const batch = try allocator.alloc(f32, try std.math.mul(usize, selected, width));
+                defer allocator.free(batch);
+                for (positions, 0..) |r, i| {
+                    @memcpy(batch[i * width ..][0..width], input.?[r / routes.top_k * width ..][0..width]);
+                }
+                const gathered = try cb.fromFloat32Shape(batch, &.{ @intCast(selected), @intCast(width) });
+                defer cb.free(gathered);
+                const output = try self.projectExpert(cb, allocator, gathered, expert, selected);
+                defer cb.free(output);
+                break :values try cb.toFloat32(output, allocator);
+            };
+            defer if (grouped == null) allocator.free(values);
             for (positions, 0..) |r, i| {
                 const weight = routes.route_weights[r];
                 if (ranked) |buffer| {
