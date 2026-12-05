@@ -14124,6 +14124,7 @@ test "current catalog acquisition replaces a replay-only owner with the same des
 
 test "pending exclusive storage owner lease blocks new readers until drain" {
     var entry: ProvisionedKernelOwnerSource.Entry = undefined;
+    entry.catalog_drain_pending = false;
     entry.active_users = 1;
     entry.exclusive_pending = false;
     entry.exclusive_active = false;
@@ -14148,6 +14149,7 @@ test "pending exclusive storage owner lease blocks new readers until drain" {
 
 test "background storage owner lease inspection yields without gating readers" {
     var entry: ProvisionedKernelOwnerSource.Entry = undefined;
+    entry.catalog_drain_pending = false;
     entry.active_users = 1;
     entry.exclusive_pending = false;
     entry.exclusive_active = false;
@@ -14247,9 +14249,9 @@ test "transient storage owner retirement drains borrowers and permits foreground
 
 test "storage repair lease downgrade admits readers while fencing configuration" {
     const Source = ProvisionedKernelOwnerSource;
-    var source: Source = undefined;
-    source.mutex = .unlocked;
+    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     var entry: Source.Entry = undefined;
+    entry.catalog_drain_pending = false;
     entry.active_users = 1;
     entry.exclusive_active = true;
     entry.exclusive_pending = false;
