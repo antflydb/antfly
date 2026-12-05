@@ -4281,7 +4281,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.apply_control_started.load(.acquire)) self.apply_control_wake.set(self.apply_control_io.?);
             return;
         }
-        lock(&self.mutex);
+        lock(&self.mutex.state);
+        // Dropping an ordinary pin only updates the entry under the state lock.
+        // Keep our pin while waiting for lifecycle admission if its release
+        // would instead start physical teardown during another group's open.
+        if (self.mutex.opening_group != null and entry.active_users == 1 and
+            (entry.retired or entry.catalog_drain_pending or (entry.transient_retirement_pending and !entry.resident)))
+        {
+            self.mutex.unlock();
+            lock(&self.mutex);
+        }
         defer self.mutex.unlock();
         std.debug.assert(entry.active_users > 0);
         if (exclusive) {
