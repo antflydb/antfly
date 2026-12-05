@@ -2066,6 +2066,7 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_mm_sg_unrolled_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_tail_pipeline;
+    id<MTLComputePipelineState> q4_0_grouped_projection_pipeline;
     id<MTLComputePipelineState> q4_0_small_batch_r2_pipeline;
     id<MTLComputePipelineState> q4_0_small_batch_r4_pipeline;
     id<MTLComputePipelineState> q4_0_small_batch_r8_pipeline;
@@ -10437,6 +10438,35 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_aligned_tail) "\n"
            "    termite_q4_0_matrix_aligned_impl<1u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+           "}\n"
+           "struct q4_0_grouped_plane {\n"
+           "    termite_metal_linear_params linear;\n"
+           "    uint first_row;\n"
+           "    uint expert;\n"
+           "};\n"
+           "\n"
+           "kernel void q4_0_f32_grouped_projection_32x64(\n"
+           "    device const float *input [[buffer(0)]],\n"
+           "    device const uchar *weights [[buffer(1)]],\n"
+           "    device float *output [[buffer(2)]],\n"
+           "    constant q4_0_grouped_plane *planes [[buffer(3)]],\n"
+           "    device const uint2 *tiles [[buffer(4)]],\n"
+           "    constant uint &expert_bytes [[buffer(5)]],\n"
+           "    threadgroup char *scratch [[threadgroup(0)]],\n"
+           "    ushort thread_id [[thread_index_in_threadgroup]],\n"
+           "    ushort simd_group [[simdgroup_index_in_threadgroup]],\n"
+           "    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint2 tile = tiles[group.y];\n"
+           "    constant q4_0_grouped_plane &plane = planes[tile.x];\n"
+           "    input += ulong(plane.first_row) * plane.linear.in_dim;\n"
+           "    output += ulong(plane.first_row) * plane.linear.out_dim;\n"
+           "    weights += ulong(plane.expert) * expert_bytes;\n"
+           "    const uint3 position(group.x, tile.y, 0);\n"
+           "    if ((plane.linear.rows & 31u) != 0) {\n"
+           "        termite_q4_0_matrix_aligned_impl<1>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position);\n"
+           "    } else {\n"
+           "        termite_q4_0_matrix_aligned_impl<0>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position);\n"
+           "    }\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_mm_sg.1 family
            "inline void termite_q4_0_pair_activation_mm_m32_n64_impl(device const float *input, device const uchar *weight_gate, device const uchar *weight_up, device float *output, constant termite_metal_linear_params &p, constant termite_metal_apply_activation_params &ap, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg, bool tail) {\n"
@@ -36499,6 +36529,10 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             runtime->q4_0_mm_sg_aligned_pipeline != nil
                 ? termite_metal_make_pipeline(device, library, @"termite_q4_0_linear_mm_sg_aligned_tail")
                 : nil;
+        if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
+            termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GROUPED_Q4_PROJECTION"))) {
+            runtime->q4_0_grouped_projection_pipeline = termite_metal_make_pipeline(device, library, @"q4_0_f32_grouped_projection_32x64");
+        }
         runtime->q4_0_small_batch_r2_specialized_pipeline = nil;
         runtime->q4_0_small_batch_r3_specialized_pipeline = nil;
         if (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED")) &&
@@ -36909,6 +36943,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->q4_0_mm_sg_unrolled_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_tail_pipeline = nil;
+    runtime->q4_0_grouped_projection_pipeline = nil;
     runtime->q4_0_small_batch_r2_pipeline = nil;
     runtime->q4_0_small_batch_r4_pipeline = nil;
     runtime->q4_0_small_batch_r8_pipeline = nil;
@@ -49096,6 +49131,86 @@ static bool termite_metal_batch_resident_experts(
             "TERMITE_METAL_ENABLE_A4B_BATCH_RESIDENT_EXPERTS", "TERMITE_METAL_DISABLE_A4B_BATCH_RESIDENT_EXPERTS");
 }
 
+typedef struct {
+    termite_metal_linear_params linear;
+    uint32_t first_row;
+    uint32_t expert;
+} antfly_q4_grouped_plane;
+
+typedef struct {
+    uint32_t plane;
+    uint32_t row_tile;
+} antfly_q4_grouped_tile;
+
+_Static_assert(sizeof(antfly_q4_grouped_plane) == 32 && sizeof(antfly_q4_grouped_tile) == 8, "grouped Q4 projection ABI");
+
+static id<MTLBuffer> antfly_metal_q4_grouped_directory(
+    termite_metal_decode_runtime *runtime, const uint32_t *ids, size_t rows,
+    size_t experts, size_t in_dim, size_t out_dim, size_t input_offset, size_t *tile_count
+) {
+    *tile_count = 0;
+    if (runtime->q4_0_grouped_projection_pipeline == nil || !runtime->grouped_flash_prefill || experts != 128 || rows > 896u * 8u ||
+        input_offset % 16 != 0 || !((in_dim == 2816 && out_dim == 704) || (in_dim == 704 && out_dim == 2816))) return nil;
+    // One stable entry per expert. The directory covers only the matrix runs;
+    // runs of at most eight rows keep their ID projection.
+    antfly_q4_grouped_plane planes[128] = {};
+    antfly_q4_grouped_tile tiles[896u * 8u / 32u + 128u];
+    size_t n = 0;
+    for (size_t first = 0; first < rows;) {
+        const uint32_t expert = ids[first];
+        if (expert >= experts || (first > 0 && expert <= ids[first - 1])) return nil;
+        size_t end = first + 1;
+        while (end < rows && ids[end] == expert) ++end;
+        const size_t count = end - first;
+        if (count >= 9) {
+            planes[expert] = (antfly_q4_grouped_plane){
+                .linear = {.rows = (uint32_t)count, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim, .row_blocks = (uint32_t)(in_dim / 32)},
+                .first_row = (uint32_t)first, .expert = expert,
+            };
+            for (uint32_t t = 0; t < (count + 31) / 32; ++t) tiles[n++] = (antfly_q4_grouped_tile){expert, t};
+        }
+        first = end;
+    }
+    if (n == 0) return nil;
+    id<MTLBuffer> directory = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(planes) + n * sizeof(tiles[0])
+        options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+    if (directory.contents == NULL) return nil;
+    memcpy(directory.contents, planes, sizeof(planes));
+    memcpy((uint8_t *)directory.contents + sizeof(planes), tiles, n * sizeof(tiles[0]));
+    *tile_count = n;
+    return directory;
+}
+
+static int antfly_metal_encode_q4_grouped_projection(
+    termite_metal_decode_runtime *runtime, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> directory,
+    size_t tile_count, size_t rows, size_t in_dim, size_t out_dim, id<MTLBuffer> input, size_t input_offset,
+    id<MTLBuffer> weights, size_t base, size_t expert_bytes, size_t row_bytes,
+    id<MTLBuffer> output, size_t output_offset
+) {
+    // The dispatch binds the enrolled parent once. Validate the complete bank
+    // and the requested projection within each expert before publishing offsets.
+    if (expert_bytes > UINT32_MAX || base > weights.length || expert_bytes > (weights.length - base) / 128u ||
+        row_bytes > expert_bytes || out_dim * (in_dim / 32u) * 18u > expert_bytes - row_bytes) return -15;
+    termite_metal_planned_encoder_range accesses[4];
+    if (termite_metal_planned_range_make(input, input_offset, rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) ||
+        termite_metal_planned_range_make(weights, base, 128u * expert_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) ||
+        termite_metal_planned_range_make(output, output_offset, rows * out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], -15) ||
+        termite_metal_planned_range_make(directory, 0, directory.length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -15) ||
+        termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, -15)) return -15;
+    antfly_metal_set_compute_pipeline(encoder, runtime->q4_0_grouped_projection_pipeline);
+    const uint32_t stride = (uint32_t)expert_bytes;
+    termite_metal_bind_five_buffers_only(encoder, input, input_offset, weights, base + row_bytes, output, output_offset,
+        directory, 0, directory, 128u * sizeof(antfly_q4_grouped_plane));
+    [encoder setBytes:&stride length:sizeof(stride) atIndex:5];
+    [encoder setThreadgroupMemoryLength:8192 atIndex:0];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(out_dim / 64u, tile_count, 1), MTLSizeMake(128, 1, 1));
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_TRACE_GROUPED_Q4_PROJECTION"))) {
+        fprintf(stderr, "metal_grouped_q4_projection: rows=%zu in=%zu out=%zu weight_row_bytes=%zu tiles=%zu\n",
+            rows, in_dim, out_dim, row_bytes, tile_count);
+    }
+    return 0;
+}
+
 static int termite_metal_encode_expert_q4_0_matmul(
     termite_metal_decode_runtime *runtime, id<MTLComputeCommandEncoder> encoder,
     id<MTLBuffer> input, size_t input_offset, id<MTLBuffer> weight, size_t weight_offset,
@@ -49188,6 +49303,13 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot] != 0 &&
                 termite_metal_resident_expert_ranges_enabled(runtime);
+            size_t grouped_tiles = 0;
+            id<MTLBuffer> directory = use_resident_range && command_buffer.retainedReferences && row_stride == (in_dim / 32u) * 18u ? antfly_metal_q4_grouped_directory(
+                runtime, expert_ids, rows, expert_count, in_dim, out_dim, input_offset, &grouped_tiles) : nil;
+            if (directory != nil && antfly_metal_encode_q4_grouped_projection(
+                runtime, encoder, directory, grouped_tiles, rows, in_dim, out_dim, input_buffer, input_offset,
+                weight_buffer, runtime->quant_linear_weight_offsets[slot], expert_bytes, row_offset * row_stride,
+                output_buffer, output_offset) != 0) return -15;
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49195,6 +49317,10 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 size_t run_end = run_start + 1;
                 while (run_end < rows && expert_ids[run_end] == expert) run_end += 1;
                 const size_t run_rows = run_end - run_start;
+                if (directory != nil && run_rows >= 9) {
+                    run_start = run_end;
+                    continue;
+                }
                 const size_t expert_relative = (size_t)expert * expert_bytes;
                 const size_t weight_base_offset = runtime->quant_linear_weight_offsets[slot];
                 if (expert_relative > SIZE_MAX - weight_base_offset) return -15;
@@ -49363,6 +49489,18 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                 (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot_a] != 0 && runtime->mapped_moe_residency_slots_added[slot_b] != 0 &&
                 termite_metal_resident_expert_ranges_enabled(runtime);
+            size_t grouped_tiles = 0;
+            id<MTLBuffer> directory = use_resident_range && command_buffer.retainedReferences && expert_count_a == expert_count_b &&
+                row_stride_a == (in_dim / 32u) * 18u && row_stride_b == row_stride_a ? antfly_metal_q4_grouped_directory(
+                runtime, expert_ids, rows, expert_count_a, in_dim, out_dim, input_offset, &grouped_tiles) : nil;
+            if (directory != nil) {
+                if (antfly_metal_encode_q4_grouped_projection(runtime, encoder, directory, grouped_tiles, rows, in_dim, out_dim,
+                    input_buffer, input_offset, weight_a_buffer, weight_a_offset, expert_bytes_a, row_offset_a * row_stride_a,
+                    output_a_buffer, output_a_offset) != 0 ||
+                    antfly_metal_encode_q4_grouped_projection(runtime, encoder, directory, grouped_tiles, rows, in_dim, out_dim,
+                    input_buffer, input_offset, weight_b_buffer, weight_b_offset, expert_bytes_b, row_offset_b * row_stride_b,
+                    output_b_buffer, output_b_offset) != 0) return -15;
+            }
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49372,6 +49510,10 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                 size_t run_end = run_start + 1;
                 while (run_end < rows && expert_ids[run_end] == expert) run_end += 1;
                 const size_t run_rows = run_end - run_start;
+                if (directory != nil && run_rows >= 9) {
+                    run_start = run_end;
+                    continue;
+                }
                 const size_t relative_a = (size_t)expert * expert_bytes_a;
                 const size_t relative_b = (size_t)expert * expert_bytes_b;
                 if (relative_a > SIZE_MAX - weight_a_offset || relative_b > SIZE_MAX - weight_b_offset) return -15;
