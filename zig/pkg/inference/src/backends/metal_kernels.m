@@ -42604,6 +42604,22 @@ bool antfly_metal_residual_layer_norm_available(termite_metal_decode_runtime *ru
 }
 
 static id<MTLBuffer> termite_metal_decode_runtime_zero_bias_buffer(termite_metal_decode_runtime *runtime, size_t out_dim);
+
+static bool antfly_metal_bias_is_positive_zero(const float *bias, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (bias[i] != 0.0f || signbit(bias[i])) return false;
+    }
+    return true;
+}
+
+static id<MTLBuffer> antfly_metal_snapshot_linear_bias(termite_metal_decode_runtime *runtime,
+                                                       const float *bias, size_t out_dim, size_t bytes) {
+    if (antfly_metal_bias_is_positive_zero(bias, out_dim)) {
+        id<MTLBuffer> cached = termite_metal_decode_runtime_zero_bias_buffer(runtime, out_dim);
+        if (cached != nil) return cached;
+    }
+    return termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bytes);
+}
 static bool termite_metal_decode_runtime_linear_bias_is_zero(termite_metal_decode_runtime *runtime, size_t slot, size_t out_dim);
 
 static int termite_metal_decode_runtime_prepare_linear_storage(
@@ -42658,9 +42674,8 @@ static int termite_metal_decode_runtime_prepare_linear_storage(
                 : termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, weight, weight_bytes);
             if (weight_buffer == nil) return -4;
         }
-        bool zero_bias = true;
-        // Generated bias-free projections use the same positive-zero cache without a host staging array.
-        for (size_t i = 0; bias != NULL && i < out_dim && zero_bias; ++i) zero_bias = bias[i] == 0.0f && !signbit(bias[i]);
+        // A null bias here denotes a generated bias-free projection.
+        const bool zero_bias = bias == NULL || antfly_metal_bias_is_positive_zero(bias, out_dim);
         id<MTLBuffer> bias_buffer = zero_bias
             ? termite_metal_decode_runtime_zero_bias_buffer(runtime, out_dim)
             : use_shared
@@ -42877,7 +42892,7 @@ int termite_metal_decode_runtime_prepare_linear_bf16(
     size_t in_dim,
     size_t out_dim
 ) {
-    if (runtime == NULL || weight == NULL || bias == NULL) return -1;
+    if (runtime == NULL || bias == NULL || weight == NULL || bias == NULL) return -1;
     if (runtime->device == nil || runtime->queue == nil || runtime->library == nil) return -2;
     if (slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim == 0) return -3;
     const size_t expected_weight_bytes = in_dim * out_dim * sizeof(uint16_t);
@@ -42885,7 +42900,7 @@ int termite_metal_decode_runtime_prepare_linear_bf16(
     @autoreleasepool {
         const size_t bias_bytes = out_dim * sizeof(float);
         id<MTLBuffer> weight_buffer = termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, weight, expected_weight_bytes);
-        id<MTLBuffer> bias_buffer = termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bias_bytes);
+        id<MTLBuffer> bias_buffer = antfly_metal_snapshot_linear_bias(runtime, bias, out_dim, bias_bytes);
         if (weight_buffer == nil || bias_buffer == nil) return -5;
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
@@ -42942,10 +42957,7 @@ static int antfly_metal_prepare_borrowed_bf16_linear(
         // reference. A fresh private copy would commit and wait on its own
         // blit for every slot; the shared buffer also lets dense paths skip
         // their bias pass.
-        bool zero_bias = true;
-        for (size_t i = 0; i < out_dim && zero_bias; i++) zero_bias = bias[i] == 0.0f && !signbit(bias[i]);
-        id<MTLBuffer> bias_buffer = zero_bias ? termite_metal_decode_runtime_zero_bias_buffer(runtime, out_dim) : nil;
-        if (bias_buffer == nil) bias_buffer = termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bias_bytes);
+        id<MTLBuffer> bias_buffer = antfly_metal_snapshot_linear_bias(runtime, bias, out_dim, bias_bytes);
         if (bias_buffer == nil) return -6;
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
