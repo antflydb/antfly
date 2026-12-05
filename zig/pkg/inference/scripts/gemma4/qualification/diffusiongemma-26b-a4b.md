@@ -796,6 +796,10 @@ With `ANTFLY_DIFFUSIONGEMMA_CUDA_BF16_ATTENTION=1`, the native CUDA adapter repe
 
 The same native executable also ran the whole BF16 checkpoint twice on the 11-token prompt and its original random 256-token canvas, with autonomous routing each time. The ordinary configuration had a first-pass relative L2 of 0.260621 and 159/256 matching argmaxes. Selecting the exact batched products in isolation gave 0.356832 and 159/256. The full-checkpoint gate remains 0.03. The measured mode is opt-in. [Native and direct cuBLAS receipts](diffusiongemma-cuda-batched-attention.json)
 
+### Combined public CUDA CLI
+
+The combined public CUDA package (SHA-256 `3b741c3f6ea4efd8cc3df157a3b3a2614666eec3d8d3c6ca377cd573574dcce9`) streamed the BF16 LSM answer through `antfly inference generate` in two finalized 256-token blocks over 36 refinements. First committed text took 281.804 s, the process exited at 546.996 s, and peak process RSS was 5.904 GB. Both block hashes matched the previous public executable. A separate request returned Paris at EOS in two refinements, with first visible text at 42.129 s. The same binary also reproduced 512 frozen ordinary Gemma 4 Q4_0 text IDs and both 24-frame temporal color orders. These single launches exercised the ordinary CUDA diffusion arithmetic. [Combined binary, generation timings, IDs and block digests](a4b-diffusiongemma-combined-public-cuda.json)
+
 ### CUDA attention probability reduction
 
 The native CUDA attention softmax can use the existing persistent row kernel for up to 1,024 keys. Set `ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX=1` to select it. The kernel matched all 1,936 encoder and 1,093,632 decoder probabilities in the frozen layer-zero input after BF16 publication. A device replay that substituted the fast exponential or fast division differed on 28 or 5 decoder entries respectively. To run the frozen check, use the two attention fixture files and the focused test above with both CUDA attention options enabled.
