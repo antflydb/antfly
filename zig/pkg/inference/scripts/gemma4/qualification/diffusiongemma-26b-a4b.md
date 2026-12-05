@@ -958,3 +958,11 @@ E denotes the arithmetic in combined public revision `04756c5a7d`. Registered ro
 The combined public CUDA CLI at revision `04756c5a7d` generated the correct invoice number, 12345, and the correct four colors in both playback orders with source arithmetic enabled. All prompt and committed output IDs matched the frozen public regression cases. The cold CLI took 149.142 s for the invoice, 93.030 s for forward video and 131.158 s for reverse video, with four, three and five passes respectively. The CLI's seed-17 initial canvas differs from the canonical focused fixture. Against a separate original CUDA checkpoint capture with the CLI's exact 287 invoice prompt IDs and 256 canvas IDs, first-logit relative L2 was 0.258377 and all 256 argmaxes matched.
 
 On the 45-token LSM-tree prompt, the same public CUDA executable with source arithmetic took 630.194 s from process launch to exit. It committed 256 tokens at 286.087 s and completed two blocks in 31 refinement passes. Refinement consumed 596.023 s. Compared with the ordinary public trajectory, ten leading IDs and 46 of 512 positions matched. Peak process RSS was 6,069,202,944 bytes and excludes device allocations. [Two-block timing, output hashes and stream observations](diffusiongemma-unified-public-cuda-source-two-block.json)
+
+| Combined public input | Ordinary L2 · argmaxes | Source L2 · argmaxes | Ordinary end-to-end (s) | Source end-to-end (s) |
+|---|---:|---:|---:|---:|
+| Invoice | 0.280593 · 256 | 0.258377 · 256 | 45.819 | 149.142 |
+| Forward video | 0.287418 · 250 | 0.244776 · 251 | 68.035 | 93.030 |
+| Reverse video | 0.257478 · 249 | 0.336037 · 250 | 61.639 | 131.158 |
+
+The first-pass comparison used the exact public prompt and seed-17 canvas dumped by each invocation. All six generated correct complete answers and matched the frozen committed IDs. The ordinary forward-video run initially reached its automatic memory limit before inference. Both ordinary video controls used a 16 GiB explicit scratch budget with live memory admission. Each timing is one cold request.

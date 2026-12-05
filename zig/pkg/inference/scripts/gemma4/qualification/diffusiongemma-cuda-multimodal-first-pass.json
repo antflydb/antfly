@@ -137,6 +137,65 @@
           "different_visibility": 0
         }
       },
+      "public_default": {
+        "output": "The invoice number is 12345.",
+        "answer_pass": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          43189,
+          1548,
+          563,
+          236743,
+          236770,
+          236778,
+          236800,
+          236812,
+          236810,
+          236761
+        ],
+        "output_sha256_le_u32": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+        "prompt_sha256_le_u32": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+        "output_ids_match_frozen_public": true,
+        "prompt_ids_match_frozen_public": true,
+        "prompt_ids_match_fixture": true,
+        "dumped_prompt_matches_printed_prompt": true,
+        "initial_canvas_matches_focused_fixture": false,
+        "elapsed_s": 46.45,
+        "peak_process_rss_kib": 6874444,
+        "timing": {
+          "peak_process_rss_bytes": 7039430656,
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 287,
+          "output_tokens": 15,
+          "committed_blocks": 1,
+          "decoder_passes": 2,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 18892795089,
+          "media_projection_ns": 3495362815,
+          "prompt_prefill_ns": 9757097937,
+          "refinement_ns": 17168604359,
+          "committed_block_encode_ns": 0,
+          "request_ns": 26925804104,
+          "total_ns": 45818599193,
+          "first_commit_ns": 45818526985,
+          "first_visible_ns": 45818589001
+        },
+        "first_logits_sha256": "b58c6a09cd70ff1f968bbbc332c77c8f71b13469a74274d05ac274546b3032bd",
+        "first_logits_vs_exact_public_input_cuda_oracle": {
+          "count": 67108864,
+          "argmax_matches": 256,
+          "relative_l2": 0.2805929292653091,
+          "different_words": 66653082,
+          "max_abs": 7.666851758956909,
+          "passed": false,
+          "reference_logits_sha256_le_f32": "4528e643c82cdbdde77349fa4fc6bd430c617d3391030b5e01495013cbb96a0d",
+          "reference_fixture_sha256": "f92e75606e9c1f298a26aea5da8a3c415e6ff9ccd9366c51c8414b656f1ab7ce"
+        }
+      },
       "public_source_arithmetic": {
         "output": "The invoice number is 12345.",
         "answer_pass": true,
@@ -298,6 +357,78 @@
           "different_visibility": 0
         }
       },
+      "public_default": {
+        "output": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "answer_pass": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          2390,
+          7913,
+          528,
+          1900,
+          659,
+          236787,
+          108,
+          236770,
+          236761,
+          4855,
+          107,
+          236778,
+          236761,
+          24369,
+          107,
+          236800,
+          236761,
+          7086,
+          107,
+          236812,
+          236761,
+          9595
+        ],
+        "output_sha256_le_u32": "549215e4d64ad6ee3e460a90fac1429b0c918df9bc9ee8f0cd8b5646d2cce563",
+        "prompt_sha256_le_u32": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+        "output_ids_match_frozen_public": true,
+        "prompt_ids_match_frozen_public": true,
+        "prompt_ids_match_fixture": true,
+        "dumped_prompt_matches_printed_prompt": true,
+        "initial_canvas_matches_focused_fixture": false,
+        "elapsed_s": 68.62,
+        "peak_process_rss_kib": 6876124,
+        "timing": {
+          "peak_process_rss_bytes": 7041150976,
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 307,
+          "output_tokens": 27,
+          "committed_blocks": 1,
+          "decoder_passes": 3,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 15809187162,
+          "media_projection_ns": 4065158370,
+          "prompt_prefill_ns": 20977983367,
+          "refinement_ns": 31247919692,
+          "committed_block_encode_ns": 0,
+          "request_ns": 52226300238,
+          "total_ns": 68035487400,
+          "first_commit_ns": 68035410953,
+          "first_visible_ns": 68035475545
+        },
+        "first_logits_sha256": "5ec5e9299175c826d4d5764d22e92d270ab9818e4736853121b8062724d05053",
+        "first_logits_vs_exact_public_input_cuda_oracle": {
+          "count": 67108864,
+          "argmax_matches": 250,
+          "relative_l2": 0.287417659752148,
+          "different_words": 66642754,
+          "max_abs": 12.847225904464722,
+          "passed": false,
+          "reference_logits_sha256_le_f32": "9a4a04d06258a00cd519852813d6dca948ea36f6833767821156c675e1967ff0",
+          "reference_fixture_sha256": "451a7e06ebd0b22a2075c0ab4a81dfd4f1a10009ff9d31f2f2f28ccb6af216f9"
+        },
+        "explicit_scratch_budget_mib": 16384
+      },
       "public_source_arithmetic": {
         "output": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
         "answer_pass": true,
@@ -357,7 +488,17 @@
           "first_commit_ns": 93030255946,
           "first_visible_ns": 93030325290
         },
-        "first_logits_sha256": "ec5695d2bf9705afb810e5511d0082033e5d9af4bb0a649ab8e93e1cbb5de153"
+        "first_logits_sha256": "ec5695d2bf9705afb810e5511d0082033e5d9af4bb0a649ab8e93e1cbb5de153",
+        "first_logits_vs_exact_public_input_cuda_oracle": {
+          "count": 67108864,
+          "argmax_matches": 251,
+          "relative_l2": 0.24477610094794153,
+          "different_words": 66501586,
+          "max_abs": 11.777527332305908,
+          "passed": false,
+          "reference_logits_sha256_le_f32": "9a4a04d06258a00cd519852813d6dca948ea36f6833767821156c675e1967ff0",
+          "reference_fixture_sha256": "451a7e06ebd0b22a2075c0ab4a81dfd4f1a10009ff9d31f2f2f28ccb6af216f9"
+        }
       }
     },
     "reverse": {
@@ -461,6 +602,78 @@
           "different_visibility": 0
         }
       },
+      "public_default": {
+        "output": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+        "answer_pass": true,
+        "output_ids": [
+          100,
+          45518,
+          107,
+          101,
+          818,
+          2390,
+          7913,
+          528,
+          1900,
+          659,
+          236787,
+          108,
+          236770,
+          236761,
+          9595,
+          107,
+          236778,
+          236761,
+          7086,
+          107,
+          236800,
+          236761,
+          24369,
+          107,
+          236812,
+          236761,
+          4855
+        ],
+        "output_sha256_le_u32": "fa7c3aed1f7ce9ff1c6c87504a6bd1aea9aef63db91158f385d3c0af01bc3d6a",
+        "prompt_sha256_le_u32": "a28dc574d6a5353c68b643fdfb0a61aa9c82c1b59b64cd99e489f8599533526d",
+        "output_ids_match_frozen_public": true,
+        "prompt_ids_match_frozen_public": true,
+        "prompt_ids_match_fixture": true,
+        "dumped_prompt_matches_printed_prompt": true,
+        "initial_canvas_matches_focused_fixture": false,
+        "elapsed_s": 62.22,
+        "peak_process_rss_kib": 6880956,
+        "timing": {
+          "peak_process_rss_bytes": 7046098944,
+          "architecture": "diffusion-gemma",
+          "prompt_tokens": 307,
+          "output_tokens": 27,
+          "committed_blocks": 1,
+          "decoder_passes": 3,
+          "finish_reason": "eos",
+          "load_and_prompt_ns": 18932045206,
+          "media_projection_ns": 3702921885,
+          "prompt_prefill_ns": 11393869390,
+          "refinement_ns": 31313418674,
+          "committed_block_encode_ns": 0,
+          "request_ns": 42707435328,
+          "total_ns": 61639480534,
+          "first_commit_ns": 61639398838,
+          "first_visible_ns": 61639464118
+        },
+        "first_logits_sha256": "a2448b809b56b1b35b07cb1ca074c6580d5810fffb4873e8a9449bd81ad07333",
+        "first_logits_vs_exact_public_input_cuda_oracle": {
+          "count": 67108864,
+          "argmax_matches": 249,
+          "relative_l2": 0.2574784622317625,
+          "different_words": 66522905,
+          "max_abs": 14.530991077423096,
+          "passed": false,
+          "reference_logits_sha256_le_f32": "6c68a75e79bf3cad00481ac9881eb7dec64310a93a2e3af25dedd45c0f6d6e15",
+          "reference_fixture_sha256": "894017f5aed8acae78d8d7d0cd068f50c87b36ccb01eadfa435e73a3bf07dd99"
+        },
+        "explicit_scratch_budget_mib": 16384
+      },
       "public_source_arithmetic": {
         "output": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
         "answer_pass": true,
@@ -520,7 +733,17 @@
           "first_commit_ns": 131157846168,
           "first_visible_ns": 131157913480
         },
-        "first_logits_sha256": "b3b75021eef6ecde8709116eddd3148d706b61138403034e95b7bcb7bf3364e4"
+        "first_logits_sha256": "b3b75021eef6ecde8709116eddd3148d706b61138403034e95b7bcb7bf3364e4",
+        "first_logits_vs_exact_public_input_cuda_oracle": {
+          "count": 67108864,
+          "argmax_matches": 250,
+          "relative_l2": 0.3360368705841339,
+          "different_words": 66629080,
+          "max_abs": 17.75607204437256,
+          "passed": false,
+          "reference_logits_sha256_le_f32": "6c68a75e79bf3cad00481ac9881eb7dec64310a93a2e3af25dedd45c0f6d6e15",
+          "reference_fixture_sha256": "894017f5aed8acae78d8d7d0cd068f50c87b36ccb01eadfa435e73a3bf07dd99"
+        }
       }
     }
   },
@@ -665,6 +888,12 @@
     "reference": 0.0224609375
   },
   "combined_public_source_revision": "04756c5a7d",
+  "public_default_forward_initial_admission": {
+    "error": "MemoryBudgetExceeded",
+    "elapsed_s": 0.73,
+    "peak_process_rss_kib": 469304,
+    "explicit_scratch": false
+  },
   "registered_rotary_revision": "f8a361ec05",
   "registered_rotary_native_executable_sha256": "a472e293aa9cd87eb1baee40cab20baddbcafcdd14f5290e6e56a68d9297128e",
   "rotary_audit": {
