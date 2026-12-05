@@ -2383,7 +2383,7 @@ fn projectFixtureImage(cb: *const ops.ComputeBackend, allocator: std.mem.Allocat
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(64 << 20));
     defer allocator.free(bytes);
     const vision = @import("gemma4_projector.zig");
-    const store = try vision.ProjectorStore.open(allocator, projector);
+    const store = try vision.ProjectorStore.openDiffusion(allocator, projector);
     defer store.close();
     return vision.encodeProjectedImagesWithResample(cb, allocator, store, &.{bytes}, .torchvision_bicubic);
 }
@@ -2420,7 +2420,7 @@ fn projectFixtureVideo(cb: *const ops.ComputeBackend) !@import("gemma4_projector
     const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_VIDEO_CLIP") orelse return error.MissingCheckpoint;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, allocator, .limited(256 << 20));
     defer allocator.free(bytes);
-    const store = try @import("gemma4_projector.zig").ProjectorStore.open(allocator, projector);
+    const store = try @import("gemma4_projector.zig").ProjectorStore.openDiffusion(allocator, projector);
     defer store.close();
     return @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, bytes);
 }

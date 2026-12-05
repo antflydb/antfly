@@ -24882,6 +24882,7 @@ const SourceRmsGeometry = struct {
 
     fn resolve(value: Shape, multiprocessors: i32, threads_per_sm: u32) !SourceRmsGeometry {
         switch (value.width) {
+            72, 1152 => if (value.reference_layout != .contiguous) return error.UnsupportedSourceArithmeticGeometry,
             64, 256, 512, 768, 1024, 1536, 2816 => {},
             else => return error.UnsupportedSourceArithmeticGeometry,
         }
@@ -34067,7 +34068,9 @@ fn preprocessRgbPatchesUncached(self: *CudaCompute, rgb: []const u8, resident: ?
 fn spatialPoolPrepareOp(ctx: *anyopaque, input_ct: CT, bias_ct: ?CT, scale_ct: ?CT, params: ops.SpatialPoolParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (params.publication == .bf16_mean_scaled) {
-        if (!self.visionExecutionAvailable() or sourceScalarStorageOp(ctx, .linear) != .bf16) return null;
+        // Source pooling uses the initialized cuBLAS handle and shared spatial
+        // kernels. It is also used by a GGUF projector outside the indexed tower.
+        if (self.ctx.info.compute_major < 8 or sourceScalarStorageOp(ctx, .linear) != .bf16) return null;
     } else if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2_policy.spatial_pool) return null;
     const input = tensorFromCt(input_ct);
     try params.validate();

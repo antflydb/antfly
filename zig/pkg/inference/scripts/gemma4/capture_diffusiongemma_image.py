@@ -17,8 +17,10 @@
 """Capture DiffusionGemma's original CPU BF16 image embeddings for native parity checks."""
 
 import argparse
+import contextlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 from safetensors import safe_open
@@ -59,17 +61,86 @@ def load_vision(checkpoint, device="cpu"):
     return config, vision.to(device), projector.to(device)
 
 
-def capture(checkpoint, image_path, output, device="cpu"):
+@contextlib.contextmanager
+def capture_stages(vision, positions, output):
+    """Capture valid patch rows with the native test's sample stride."""
+    if output is None:
+        yield
+        return
+
+    from transformers.models.gemma4 import modeling_gemma4
+
+    valid = (positions >= 0).all(-1).reshape(-1, positions.size(-2))
+    stages = {}
+
+    def save(name, tensor):
+        rows = tensor.reshape(*valid.shape, -1)[valid]
+        stages[name] = rows.flatten()[::127].float().cpu().contiguous()
+
+    with contextlib.ExitStack() as hooks:
+
+        def observe(module, name, input_value=False):
+            if input_value:
+                handle = module.register_forward_pre_hook(
+                    lambda _, args: save(name, args[0])
+                )
+            else:
+                handle = module.register_forward_hook(
+                    lambda _, args, result: save(name, result)
+                )
+            hooks.callback(handle.remove)
+
+        observe(vision.patch_embedder.input_proj, "linear")
+        first = vision.encoder.layers[0]
+        attn = first.self_attn
+        observe(first.input_layernorm, "positioned", input_value=True)
+        observe(first.input_layernorm, "layer0_attn_norm")
+        for name in ("q", "k", "v"):
+            observe(getattr(attn, f"{name}_proj"), f"layer0_attn_{name}_linear")
+            observe(getattr(attn, f"{name}_norm"), f"layer0_attn_{name}_normalized")
+        observe(attn.o_proj, "layer0_attention_mixed", input_value=True)
+        observe(attn.o_proj, "layer0_attn_out")
+        observe(
+            first.pre_feedforward_layernorm, "layer0_attn_residual", input_value=True
+        )
+        observe(first.pre_feedforward_layernorm, "layer0_ffn_norm")
+        observe(first.mlp.gate_proj, "layer0_ffn_gate")
+        observe(first.mlp.up_proj, "layer0_ffn_up")
+        observe(first.mlp.down_proj, "layer0_ffn_gated", input_value=True)
+        observe(first.mlp.down_proj, "layer0_ffn_out")
+        for index, layer in enumerate(vision.encoder.layers):
+            observe(layer, f"layer_{index}")
+
+        rotate = modeling_gemma4.apply_multidimensional_rope
+        operands = iter(("layer0_attn_q_operand", "layer0_attn_k_operand"))
+
+        def capture_rotary(*args, **kwargs):
+            result = rotate(*args, **kwargs)
+            key = next(operands, None)
+            if key is not None:
+                save(key, result)
+            return result
+
+        hooks.enter_context(
+            patch.object(modeling_gemma4, "apply_multidimensional_rope", capture_rotary)
+        )
+        yield
+    stages["layer0_attn_v_operand"] = stages["layer0_attn_v_normalized"].clone()
+    save_file(stages, output)
+
+
+def capture(checkpoint, image_path, output, device="cpu", stages=None):
     config, vision, projector = load_vision(checkpoint, device)
     processor = AutoProcessor.from_pretrained(
         checkpoint, local_files_only=True
     ).image_processor
     with Image.open(image_path) as image:
         inputs = processor(images=[image.convert("RGB")], return_tensors="pt")
-    with torch.inference_mode():
+    positions = inputs["image_position_ids"].to(device)
+    with torch.inference_mode(), capture_stages(vision, positions, stages):
         vision_rows = vision(
             pixel_values=inputs["pixel_values"].to(device=device, dtype=torch.bfloat16),
-            pixel_position_ids=inputs["image_position_ids"].to(device),
+            pixel_position_ids=positions,
         ).last_hidden_state
         rows = projector(vision_rows).reshape(-1, config.text_config.hidden_size)
     save_file({"embeddings": rows.float().cpu().contiguous()}, output)
@@ -84,5 +155,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--device", default="cpu", help="PyTorch device for the BF16 vision tower"
     )
+    parser.add_argument(
+        "--stages",
+        type=Path,
+        help="Save sampled vision activations for native CUDA source comparison",
+    )
     args = parser.parse_args()
-    capture(args.checkpoint, args.image, args.output, args.device)
+    capture(args.checkpoint, args.image, args.output, args.device, args.stages)

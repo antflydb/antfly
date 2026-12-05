@@ -26,10 +26,10 @@ import torch
 from transformers import AutoProcessor
 from transformers.video_utils import VideoMetadata
 
-from capture_diffusiongemma_image import load_vision
+from capture_diffusiongemma_image import capture_stages, load_vision
 
 
-def capture(checkpoint, paths, fps, prompt, output, device="cpu"):
+def capture(checkpoint, paths, fps, prompt, output, device="cpu", stages=None):
     config, vision, projector = load_vision(checkpoint, device)
     processor = AutoProcessor.from_pretrained(checkpoint, local_files_only=True)
     frames = []
@@ -62,12 +62,13 @@ def capture(checkpoint, paths, fps, prompt, output, device="cpu"):
         do_sample_frames=False,
         return_tensors="pt",
     )
-    with torch.inference_mode():
+    positions = inputs["video_position_ids"].to(device)
+    with torch.inference_mode(), capture_stages(vision, positions, stages):
         features = vision(
             pixel_values=inputs["pixel_values_videos"].to(
                 device=device, dtype=torch.bfloat16
             ),
-            pixel_position_ids=inputs["video_position_ids"].to(device),
+            pixel_position_ids=positions,
         ).last_hidden_state
         rows = projector(features).reshape(-1, config.text_config.hidden_size)
     save_file(
@@ -88,9 +89,18 @@ if __name__ == "__main__":
     parser.add_argument(
         "--device", default="cpu", help="PyTorch device for the BF16 vision tower"
     )
+    parser.add_argument(
+        "--stages", type=Path, help="Save sampled valid frame activations"
+    )
     args = parser.parse_args()
     if not np.isfinite(args.fps) or args.fps <= 0:
         parser.error("fps must be finite and positive")
     capture(
-        args.checkpoint, args.frames, args.fps, args.prompt, args.output, args.device
+        args.checkpoint,
+        args.frames,
+        args.fps,
+        args.prompt,
+        args.output,
+        args.device,
+        args.stages,
     )

@@ -8290,7 +8290,7 @@ const DiffusionMediaInputs = struct {
     workspace_bytes: usize = 0,
 
     fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8) !void {
-        self.projector = try Projector.ProjectorStore.open(allocator, path);
+        self.projector = try Projector.ProjectorStore.openDiffusion(allocator, path);
         const store = self.projector.?.gguf;
         const sizes = try @import("pipelines/diffusion_media.zig").projectorMemory(self.projector.?);
         self.host_bytes = sizes.host;

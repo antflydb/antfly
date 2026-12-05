@@ -611,6 +611,7 @@ pub const PortableVideoFrames = struct {
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, frames: usize) !PortableVideoFrames {
         var result = try initMetadata(cb, allocator, &projector.gguf.parsed, frames);
         result.weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
+        if (cb.kind() == .cuda and projector.diffusion_source) result.resample = .torchvision_bicubic;
         return result;
     }
 
@@ -639,6 +640,12 @@ pub const PortableVideoFrames = struct {
     /// non-square pixels without an intermediate stretched raster.
     pub fn prepare(self: *PortableVideoFrames, slot: usize, frame: image.ImageU8, presentation_width: u32, presentation_height: u32) !void {
         if (slot >= self.prepared.len or self.prepared[slot] != null) return error.InvalidVideoFrame;
+        if (@import("builtin").is_test) if (platform.env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_VIDEO_FRAMES")) |directory| {
+            try frame.validate();
+            const path = try std.fmt.allocPrint(self.allocator, "{s}/frame-{d}-{d}x{d}-{d}-{d}.u8", .{ directory, slot, frame.width, frame.height, frame.channels(), try frame.rowStride() });
+            defer self.allocator.free(path);
+            try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = frame.data });
+        };
         const g = portableFrameGeometry(self.cfg, frame, presentation_width, presentation_height);
         const pixels = try antfly_image.processing.preprocessWithResizeCache(self.allocator, frame, @intCast(g.width), @intCast(g.height), self.cfg.image_mean, self.cfg.image_std, 1.0 / 255.0, self.resample, &self.resize);
         self.prepared[slot] = .{ .allocator = self.allocator, .geometry = g, .pixels = pixels };
@@ -880,6 +887,7 @@ pub const ProjectorStore = struct {
     path: []u8,
     gguf: *tensor_store_mod.GgufStore,
     owns_gguf: bool = true,
+    diffusion_source: bool = false,
     /// Scalar clamp bounds per linear prefix, resolved on first use.
     clamp_specs: std.StringHashMapUnmanaged(ClampSpec) = .empty,
     clamp_mutex: std.atomic.Mutex = .unlocked,
@@ -889,6 +897,12 @@ pub const ProjectorStore = struct {
         errdefer gguf.tensorStore().deinit();
         const self = try borrow(allocator, path, gguf);
         self.owns_gguf = true;
+        return self;
+    }
+
+    pub fn openDiffusion(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
+        const self = try open(allocator, path);
+        self.diffusion_source = @import("diffusion_gemma_arithmetic.zig").cudaEnabled();
         return self;
     }
 
@@ -944,6 +958,10 @@ const ProjectorWeights = struct {
 
     fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, gguf: *tensor_store_mod.GgufStore, owner: ?*ProjectorStore) ProjectorWeights {
         return .{ .cb = cb, .allocator = allocator, .gguf = gguf, .owner = owner };
+    }
+
+    fn diffusionSource(self: *const ProjectorWeights) bool {
+        return self.cb.kind() == .cuda and self.owner != null and self.owner.?.diffusion_source;
     }
 
     fn source(self: *const ProjectorWeights) ProjectorWeightSource {
@@ -4514,16 +4532,32 @@ fn prepareCudaImageHidden(cb: *const ComputeBackend, a: std.mem.Allocator, store
     return patchEmbedBatchTensor(cb, a, store, cfg, prepared.pixels, geometry, 1);
 }
 
+/// Sample the same flattened coordinates as the full-checkpoint vision fixture.
+fn diffusionVisionTestStage(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, name: []const u8, value: CT) !void {
+    if (!@import("builtin").is_test or store.owner == null) return;
+    const directory = platform.env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_VISION_STAGES") orelse return;
+    const path = try std.fmt.allocPrint(a, "{s}/{s}.f32", .{ directory, name });
+    defer a.free(path);
+    const full = try cb.toFloat32(value, a);
+    defer a.free(full);
+    const sample = try a.alloc(f32, std.math.divCeil(usize, full.len, 127) catch unreachable);
+    defer a.free(sample);
+    for (sample, 0..) |*v, i| v.* = full[127 * i];
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(sample) });
+}
+
 fn encodeVisionHiddenResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !ResidentImage {
     var hidden = input;
     var hidden_live = true;
     errdefer if (hidden_live) cb.free(hidden);
+    try diffusionVisionTestStage(cb, allocator, store, "linear", hidden);
     {
         const next = try addPositionEmbeddingsBatchTensor(cb, allocator, store, cfg, hidden, geometry, batch);
         cb.free(hidden);
         hidden = next;
     }
 
+    try diffusionVisionTestStage(cb, allocator, store, "positioned", hidden);
     hidden_live = false;
     return encodePositionedBatchResident(cb, allocator, store, cfg, hidden, geometry, batch);
 }
@@ -4601,6 +4635,10 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
                     if (store.gguf == null) try cb.releaseFrameActivationViews();
                 }
             }
+            if (@import("builtin").is_test) {
+                var stage_buf: [24]u8 = undefined;
+                try diffusionVisionTestStage(cb, allocator, store, try std.fmt.bufPrint(&stage_buf, "layer_{d}", .{layer}), hidden);
+            }
             store.releaseCompletedNativeLayer();
             if (store.gguf == null) {
                 var name_buf: [128]u8 = undefined;
@@ -4612,7 +4650,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     var projector_frame = try beginVisionBoundary(cb, store, cfg);
     defer projector_frame.deinit();
     // Preserve the source GEMM's physical reduction extent until pooling.
-    const source_bf16 = sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear));
+    const source_bf16 = store.diffusionSource() or (sourcePixelStorage(cb.kind(), cfg) == .bf16 and sourceSpatialPoolSelected(cb.kind(), cfg, try cb.sourceScalarStorage(.linear)));
     if (@import("build_options").enable_cuda and !source_bf16) if (source_sequence) |physical| {
         const logical = geometry.grid_x * geometry.grid_y;
         const compact = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.sourceImageRows(cb, hidden, batch, physical, logical, logical, cfg.vision_hidden, 0);
@@ -7380,6 +7418,27 @@ fn patchEmbedBatchTensor(
     geometry: Geometry,
     batch: usize,
 ) !CT {
+    if (store.diffusionSource()) {
+        if (comptime @import("build_options").enable_cuda)
+            try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+        const rows = batch * geometry.grid_x * geometry.grid_y;
+        const width = cfg.patch_size * cfg.patch_size * 3;
+        const pixels = try hfPatchRows(allocator, pixel_values, cfg, geometry, batch, .bf16);
+        defer allocator.free(pixels);
+        const patches = try deviceResidentFromFloat32(cb, pixels, &.{ @intCast(rows), @intCast(width) });
+        defer cb.free(patches);
+        // The GGUF stores the source linear as an [out, C, Y, X] convolution.
+        // Restore [out, Y, X, C] before the BF16 GEMM so K matches the checkpoint.
+        const raw = try store.cachedWeightCt("v.patch_embd.weight");
+        const shape = [_]i64{ @intCast(cfg.vision_hidden), 3, @intCast(cfg.patch_size), @intCast(cfg.patch_size) };
+        const chw = try cb.primReshape(raw, &shape);
+        defer cb.free(chw);
+        const hwc = try cb.primTranspose(chw, &.{ 0, 2, 3, 1 }, &shape);
+        defer cb.free(hwc);
+        const weight = try cb.primReshape(hwc, &.{ @intCast(cfg.vision_hidden), @intCast(width) });
+        defer cb.free(weight);
+        return @import("diffusion_gemma_arithmetic.zig").linear(cb, patches, weight, rows, width, cfg.vision_hidden);
+    }
     if (store.gguf == null) {
         // HF's patch linear flattens [patch_y, patch_x, channel]. GGUF's
         // convolution uses [channel, patch_y, patch_x]; preserve the source
@@ -7725,6 +7784,14 @@ fn visionNorm(cb: *const ComputeBackend, cfg: Config, store: *ProjectorWeights, 
     if (visionFollowup(cb, store, cfg)) {
         if (residual) |res| if (try cb.rmsNormResidual(input, weight, res, cfg.vision_hidden, cfg.layer_norm_eps, 1, 1)) |out| return out;
     }
+    if (store.diffusionSource()) {
+        const normed = try @import("diffusion_gemma_arithmetic.zig").rmsNorm(cb, input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
+        if (residual) |res| {
+            defer cb.free(normed);
+            return publishSourceStoredTensor(cb, .bf16, try cb.add(res, normed));
+        }
+        return normed;
+    }
     const normalized = try cb.rmsNorm(input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
     if (residual) |res| {
         defer cb.free(normalized);
@@ -7756,19 +7823,24 @@ fn encoderBlockBatch(
 
     const normed1 = try visionNorm(cb, cfg, store, input, null, layer * 4);
     defer cb.free(normed1);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_attn_norm", normed1);
 
     try profile.phase(cb, "attention_pre_norm");
     const attn = try selfAttentionBatch(cb, allocator, store, cfg, normed1, geometry, layer, &buf, batch, &profile);
     defer cb.free(attn);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_attn_out", attn);
     const res1 = try visionNorm(cb, cfg, store, attn, input, layer * 4 + 1);
     errdefer cb.free(res1);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_attn_residual", res1);
 
     const normed2 = try visionNorm(cb, cfg, store, res1, null, layer * 4 + 2);
     defer cb.free(normed2);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_ffn_norm", normed2);
 
     try profile.phase(cb, "attention_post_norm_residual");
     const ffn = try feedForward(cb, allocator, store, cfg, normed2, total, layer, &buf);
     defer cb.free(ffn);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_ffn_out", ffn);
     try profile.phase(cb, "ffn");
     const res2 = try visionNorm(cb, cfg, store, ffn, res1, layer * 4 + 3);
     errdefer cb.free(res2);
@@ -7800,6 +7872,35 @@ fn selfAttentionBatch(
     const total = batch * sequence;
     const head_dim = cfg.vision_hidden / cfg.head_count;
 
+    if (store.diffusionSource()) {
+        const source = @import("diffusion_gemma_vision.zig");
+        var projected: [3]CT = undefined;
+        var count: usize = 0;
+        defer for (projected[0..count]) |t| cb.free(t);
+        for ([_][]const u8{ "attn_q", "attn_k", "attn_v" }, 0..) |name, index| {
+            const raw = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.{s}", .{ layer, name }), total, cfg.vision_hidden, cfg.vision_hidden);
+            defer cb.free(raw);
+            if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer0_{s}_linear", .{name}), raw);
+            const weight = if (index < 2) try store.cachedWeightCt(try fmt(buf, "v.blk.{d}.{s}_norm.weight", .{ layer, name })) else null;
+            const normed = try source.normalizeHeads(cb, raw, weight, total, cfg.head_count, head_dim, cfg.layer_norm_eps);
+            if (@import("builtin").is_test and layer == 0) {
+                diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer0_{s}_normalized", .{name}), normed) catch |err| {
+                    cb.free(normed);
+                    return err;
+                };
+            }
+            projected[count] = if (index < 2) rotated: {
+                defer cb.free(normed);
+                break :rotated try source.rotate(cb, allocator, normed, geometry.grid_x, geometry.grid_y, batch, cfg.head_count, head_dim, cfg.rope_theta);
+            } else normed;
+            count += 1;
+            if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, try fmt(buf, "layer0_{s}_operand", .{name}), projected[count - 1]);
+        }
+        const mixed = try source.attend(cb, allocator, projected[0], projected[1], projected[2], batch, sequence, cfg.maxPatchCount(), cfg.head_count, head_dim);
+        defer cb.free(mixed);
+        if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_attention_mixed", mixed);
+        return linearNoBiasMaybeClipped(cb, allocator, store, mixed, try fmt(buf, "v.blk.{d}.attn_out", .{layer}), total, cfg.vision_hidden, cfg.vision_hidden);
+    }
     // EmbeddingGemma2 vision linears have no clipping or biases. The backend
     // may cache one admitted packed QKV projection for this immutable model.
     const direct_heads = if (visionFollowup(cb, store, cfg) and cb.vtable.embeddingVisionQKV != null) blk: {
@@ -8032,16 +8133,23 @@ fn feedForward(
     }
     const gate = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_gate", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
     defer cb.free(gate);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_ffn_gate", gate);
 
     const up = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_up", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
     defer cb.free(up);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_ffn_up", up);
 
-    const gated = (try cb.activationMultiply(gate, up, .gelu)) orelse blk: {
+    const gated = if (store.diffusionSource()) source: {
+        const activated = try publishSourceStoredTensor(cb, .bf16, try cb.geluNew(gate));
+        defer cb.free(activated);
+        break :source try publishSourceStoredTensor(cb, .bf16, try cb.multiply(activated, up));
+    } else (try cb.activationMultiply(gate, up, .gelu)) orelse blk: {
         const activated = try cb.gelu(gate);
         defer cb.free(activated);
         break :blk try cb.multiply(activated, up);
     };
     defer cb.free(gated);
+    if (@import("builtin").is_test and layer == 0) try diffusionVisionTestStage(cb, allocator, store, "layer0_ffn_gated", gated);
 
     return linearNoBiasMaybeClipped(cb, allocator, store, gated, try fmt(buf, "v.blk.{d}.ffn_down", .{layer}), total, cfg.intermediate_size, cfg.vision_hidden);
 }
@@ -8070,6 +8178,23 @@ fn addPositionEmbeddingsTensor(cb: *const ComputeBackend, allocator: std.mem.All
 }
 
 fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !CT {
+    if (store.diffusionSource()) {
+        const g = geometry;
+        const rows = g.grid_x * g.grid_y;
+        const offsets = try allocator.alloc(f32, rows * cfg.vision_hidden);
+        defer allocator.free(offsets);
+        @memset(offsets, 0);
+        try addPositionEmbeddingsInPlace(allocator, store, cfg, offsets, g);
+        for (offsets) |*v| v.* = @import("antfly_tile").fexpr.roundBf16Value(v.*);
+        const t = try deviceResidentFromFloat32(cb, offsets, &.{ @intCast(rows), @intCast(cfg.vision_hidden) });
+        defer cb.free(t);
+        const shape = [_]i64{ @intCast(batch), @intCast(rows), @intCast(cfg.vision_hidden) };
+        const repeated = try cb.primBroadcastInDim(t, &shape, &.{ 1, 2 }, shape[1..]);
+        defer cb.free(repeated);
+        const flat = try cb.primReshape(repeated, &.{ @intCast(batch * rows), @intCast(cfg.vision_hidden) });
+        defer cb.free(flat);
+        return publishSourceStoredTensor(cb, .bf16, try cb.add(input, flat));
+    }
     if (cb.kind() == .metal and store.gguf == null and cfg.embedding_gemma2_f32_attention) {
         const table = try store.weightCt("v.position_embd.weight");
         defer cb.free(table);
@@ -8537,6 +8662,19 @@ fn linearNoBiasMaybeClippedInternal(
 ) !CT {
     const weight_name = try std.fmt.allocPrint(allocator, "{s}.weight", .{prefix});
     defer allocator.free(weight_name);
+    if (store.diffusionSource()) {
+        const spec = (try store.owner.?.clampSpec(prefix)) orelse return error.UnsupportedDiffusionVisionBounds;
+        const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
+        return (try cb.tryBf16SourceOperation(&.{ .linear = .{
+            .input = input,
+            .weight = weight,
+            .rows = rows,
+            .width = in_dim,
+            .columns = out_dim,
+            .input_bounds = .{ .min = spec.input_min, .max = spec.input_max },
+            .epilogue = .{ .bounds = .{ .min = spec.output_min, .max = spec.output_max } },
+        } })) orelse error.SourceArithmeticUnavailable;
+    }
     if (!audioHostOps().clamp) {
         const scalar_spec = if (store.owner) |owner| try owner.clampSpec(prefix) else if (store.huggingface and cb.kind() == .cuda) resident: {
             switch (try loadResidentScalarClampSpec(cb, prefix)) {

@@ -94,7 +94,7 @@ test "DiffusionGemma resident video checks the real projector and MP4 before inf
     const vision = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.SkipZigTest;
     const clip_path = env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
-    const source = try projector_mod.ProjectorStore.open(a, vision);
+    const source = try projector_mod.ProjectorStore.openDiffusion(a, vision);
     defer source.close();
     source.gguf.tensorStore().preserveFileCacheOnDeinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
@@ -131,7 +131,7 @@ test "DiffusionGemma resident Metal projects the real video clip from its separa
     var device = try Runtime(.metal).initDevice(a);
     defer device.deinit(a);
     const cb = device.computeBackend();
-    const source = try projector_mod.ProjectorStore.open(a, vision);
+    const source = try projector_mod.ProjectorStore.openDiffusion(a, vision);
     defer source.close();
     source.gguf.tensorStore().preserveFileCacheOnDeinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
@@ -181,7 +181,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.device = try initDevice(a);
             errdefer self.deinitDevice();
             if (manifest.gguf_projector_path) |vision| {
-                self.projector = try projector_mod.ProjectorStore.open(a, vision);
+                self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
             }
             errdefer if (self.projector) |source| source.close();
