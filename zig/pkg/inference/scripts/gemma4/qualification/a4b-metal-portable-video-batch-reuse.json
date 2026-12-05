@@ -1,0 +1,327 @@
+{
+  "source_revision": "a3b43fe7af",
+  "device": "Apple M4 Max",
+  "backend": "metal",
+  "setting": "ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES",
+  "focused_binary_sha256": "4984a6888602f3f9752c9fb93f2d8eb7e7fcb46e5f282486e6fdf6e27a1fb433",
+  "projector_sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+  "projection_timing_scope": "Encoded video bytes to full projected FP32 CPU readback; one request per process",
+  "cases": {
+    "repeat": {
+      "clip_sha256": "8796391887e6baa100b8dbcf98f2e972f494abf10998992da6d71696b2751598",
+      "projection": {
+        "sha256": "5b13b39a5fcb8fceefee5d543ce2141cb19e0b469d64bb054d5bc68a4da15653",
+        "hidden": 2816,
+        "rows": 1512,
+        "frames": 24,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000,
+          4000000,
+          5000000,
+          6000000,
+          7000000,
+          8000000,
+          9000000,
+          10000000,
+          11000000,
+          12000000,
+          13000000,
+          14000000,
+          15000000,
+          16000000,
+          17000000,
+          18000000,
+          19000000,
+          20000000,
+          21000000,
+          22000000,
+          23000000
+        ],
+        "rows_per_frame": [
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 7364671000,
+          "footprint": 2760985000
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1174905000,
+          "footprint": 2646149496
+        },
+        {
+          "rep": 1,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1157754000,
+          "footprint": 2646247824
+        },
+        {
+          "rep": 1,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 5008336000,
+          "footprint": 2761181608
+        },
+        {
+          "rep": 2,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4896563000,
+          "footprint": 2753202576
+        },
+        {
+          "rep": 2,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1136542000,
+          "footprint": 2646165880
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 5.008336,
+        "reuse": 1.157754
+      }
+    },
+    "distinct": {
+      "clip_sha256": "50fcfa15492a47dc4938b5f2fab84abcb4e7f7fa262c7fda9d41097f98657d55",
+      "projection": {
+        "sha256": "c6d92de14a60704f163c351cecb98956835a4e4658b4dd51cfec0b0ba3ea211e",
+        "hidden": 2816,
+        "rows": 1512,
+        "frames": 24,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000,
+          4000000,
+          5000000,
+          6000000,
+          7000000,
+          8000000,
+          9000000,
+          10000000,
+          11000000,
+          12000000,
+          13000000,
+          14000000,
+          15000000,
+          16000000,
+          17000000,
+          18000000,
+          19000000,
+          20000000,
+          21000000,
+          22000000,
+          23000000
+        ],
+        "rows_per_frame": [
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4997745000,
+          "footprint": 2782988736
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4927919000,
+          "footprint": 2772306320
+        },
+        {
+          "rep": 1,
+          "reuse": true,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4913404000,
+          "footprint": 2715355560
+        },
+        {
+          "rep": 1,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4962528000,
+          "footprint": 2734623144
+        },
+        {
+          "rep": 2,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4909803000,
+          "footprint": 2772470160
+        },
+        {
+          "rep": 2,
+          "reuse": true,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4957061000,
+          "footprint": 2715142544
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 4.962528,
+        "reuse": 4.927919
+      }
+    },
+    "forward": {
+      "clip_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "projection": {
+        "sha256": "3fc0804089508466d1a2750ac7cafd71e588f5e29527d31afe2ee7ad79983278",
+        "hidden": 2816,
+        "rows": 256,
+        "frames": 4,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000
+        ],
+        "rows_per_frame": [
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1093068000,
+          "footprint": 2614577480
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1101514000,
+          "footprint": 2614528376
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 1.093068,
+        "reuse": 1.101514
+      }
+    },
+    "reverse": {
+      "clip_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "projection": {
+        "sha256": "5dba299085fd7ba4b2802a6e7ac9b877e47b197df52ffa9b2c0d953f9d29f7a8",
+        "hidden": 2816,
+        "rows": 256,
+        "frames": 4,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000
+        ],
+        "rows_per_frame": [
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1091155000,
+          "footprint": 2614724960
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1093674000,
+          "footprint": 2614544760
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 1.091155,
+        "reuse": 1.093674
+      }
+    }
+  }
+}
