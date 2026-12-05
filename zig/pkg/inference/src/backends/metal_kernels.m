@@ -48946,6 +48946,11 @@ static id<MTLBuffer> termite_metal_make_shared_subbuffer(
     return result;
 }
 
+static bool termite_metal_resident_expert_ranges_enabled(const termite_metal_decode_runtime *runtime) {
+    const char *override = getenv("ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES");
+    return override == NULL ? runtime->grouped_flash_prefill : termite_metal_env_flag_enabled(override);
+}
+
 // Long grouped prefill visits most experts. When the original allocation
 // is resident, binding its byte range avoids creating an alias per expert.
 static id<MTLBuffer> termite_metal_grouped_expert_view(
@@ -49182,7 +49187,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
                 (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot] != 0 &&
-                termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES"));
+                termite_metal_resident_expert_ranges_enabled(runtime);
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49357,7 +49362,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
                 (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot_a] != 0 && runtime->mapped_moe_residency_slots_added[slot_b] != 0 &&
-                termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES"));
+                termite_metal_resident_expert_ranges_enabled(runtime);
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
