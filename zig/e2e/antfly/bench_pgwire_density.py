@@ -46,6 +46,7 @@ from test_pgwire_transactions import _wait_for_pool
 
 PORTAL_BODY = b"x" * 16384
 DENSITY_ROWS = 32
+PRESSURE_STATEMENT_TIMEOUT_MS = 100
 
 
 def thread_count(pid):
@@ -360,6 +361,7 @@ def complete_under_pressure(workers, held, peer, active, args):
         rollback_ms = workers.submit(timed_command, rollback, "ROLLBACK")
         commit_ms = timed_command(held, "COMMIT")
         return {
+            "arrival_statement_timeout_ms": PRESSURE_STATEMENT_TIMEOUT_MS,
             "commit_ms": commit_ms,
             "peer_rollback_ms": rollback_ms.result(),
             "arrivals": arrivals.result(),
@@ -444,6 +446,13 @@ def measure(server, args, report):
                     }
                     report["connection_failure"].update(sample())
                     break
+                if args.completion_pressure:
+                    # Only the arrivals used to prove saturation get a short deadline.
+                    for client in active:
+                        with psycopg.ClientCursor(client) as offered:
+                            offered.execute(
+                                f"SET statement_timeout = {PRESSURE_STATEMENT_TIMEOUT_MS}"
+                            )
                 if args.mixed:
                     cursor.execute("BEGIN")
                     cursor.execute(
@@ -456,6 +465,9 @@ def measure(server, args, report):
                         completion = complete_under_pressure(
                             workers, cursor, portal, active, args
                         )
+                        for client in active:
+                            with psycopg.ClientCursor(client) as offered:
+                                offered.execute("RESET statement_timeout")
                     else:
                         cursor.execute("COMMIT")
                     open_portal(wire, reader)
@@ -669,9 +681,6 @@ def main():
             "max_connections": max(max_connections, args.slots),
             "max_transactions": args.slots,
             **({"idle_transaction_timeout_ms": 3000} if args.mixed else {}),
-            **(
-                {"transaction_wait_timeout_ms": 100} if args.completion_pressure else {}
-            ),
         },
     )
     report = {
