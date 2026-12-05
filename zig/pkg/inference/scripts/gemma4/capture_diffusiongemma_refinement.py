@@ -226,6 +226,73 @@ def capture_layer_modules(layers, text_config, directory, layer_index=None):
 
 
 @contextmanager
+def capture_first_expert_sums(directory):
+    if directory is None:
+        yield
+        return
+
+    import torch
+    from safetensors.torch import save_file
+    from transformers.integrations import moe
+    from transformers.models.diffusion_gemma import modeling_diffusion_gemma as model
+
+    directory.mkdir(parents=True, exist_ok=True)
+    grouped_linear = moe._grouped_linear
+    captured = set()
+
+    def wrap(layer_type, side):
+        forward = layer_type.forward
+
+        def record(layer, *args, **kwargs):
+            if layer.self_attn.layer_idx != 0 or side in captured:
+                return forward(layer, *args, **kwargs)
+            down = None
+
+            def linear(hidden, weights, *extra, **options):
+                nonlocal down
+                down = grouped_linear(hidden, weights, *extra, **options)
+                return down
+
+            def save(module, inputs, output):
+                _, ids, weights = inputs
+                if down is None or down.shape != (ids.numel(), output.shape[-1]):
+                    raise ValueError("expected a grouped expert down projection")
+                # Transformers sorts the flattened expert IDs before grouped_mm.
+                # Restore token/rank order before preserving its weighted FP32 rows.
+                permutation = torch.sort(ids.flatten()).indices
+                ungrouped = down[permutation.argsort()].reshape(*ids.shape, -1)
+                products = ungrouped * weights.unsqueeze(-1)
+                save_file(
+                    {
+                        "products": products.float().cpu().contiguous(),
+                        "sum": output.float().cpu().contiguous(),
+                    },
+                    str(directory / f"{side}.safetensors"),
+                )
+                captured.add(side)
+
+            with (
+                patch.object(moe, "_grouped_linear", linear),
+                layer.experts.register_forward_hook(save),
+            ):
+                return forward(layer, *args, **kwargs)
+
+        return record
+
+    with ExitStack() as stack:
+        for layer_type, side in (
+            (model.DiffusionGemmaEncoderTextLayer, "encoder"),
+            (model.DiffusionGemmaDecoderTextLayer, "decoder"),
+        ):
+            stack.enter_context(
+                patch.object(layer_type, "forward", wrap(layer_type, side))
+            )
+        yield
+    if captured != {"encoder", "decoder"}:
+        raise ValueError("missing first-layer expert sum")
+
+
+@contextmanager
 def capture_router_tables(network, directory):
     if directory is None:
         yield
@@ -310,6 +377,11 @@ def main():
         help="Capture this layer in both stacks (default: first sliding and full layers)",
     )
     parser.add_argument(
+        "--expert-sum-output-dir",
+        type=Path,
+        help="Save ordered FP32 weighted expert contributions and the grouped BF16 sum for each first layer",
+    )
+    parser.add_argument(
         "--router-output-dir",
         type=Path,
         help="Save first-pass router probabilities, selected experts and scaled weights for every layer",
@@ -369,6 +441,7 @@ def main():
                 model, args.layer_output_dir, args.layer_output_index
             ),
             capture_router_tables(model, args.router_output_dir),
+            capture_first_expert_sums(args.expert_sum_output_dir),
             capture_decoder_attention(args.attention_output_dir),
             capture_decoder_projections(args.projection_output_dir),
         ):

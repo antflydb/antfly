@@ -249,6 +249,31 @@ test "DiffusionGemma CUDA grouped expert ranks preserve BF16 midpoint" {
     try std.testing.expectEqual(@as(u32, 46683) << 16, @as(u32, @bitCast(result[0])));
 }
 
+test "DiffusionGemma CUDA grouped expert sums against the reference capture" {
+    const dir = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_EXPERT_SUMS") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "encoder", "decoder" }) |side| {
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ dir, side });
+        defer a.free(path);
+        var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(a, path);
+        defer reader.deinit();
+        var products = try reader.readTensor("products");
+        defer products.deinit();
+        var sum = try reader.readTensor("sum");
+        defer sum.deinit();
+        try std.testing.expectEqual(3, products.shape.len);
+        try std.testing.expectEqual(8, products.shape[1]);
+        try std.testing.expectEqual(2, sum.shape.len);
+        try std.testing.expectEqual(sum.shape[0], products.shape[0]);
+        try std.testing.expectEqual(sum.shape[1], products.shape[2]);
+        const expected = sum.asFloat32();
+        const actual = try a.alloc(f32, expected.len);
+        defer a.free(actual);
+        sumCudaExpertRanks(products.asFloat32(), actual, @intCast(sum.shape[0]), @intCast(sum.shape[1]));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+    }
+}
+
 pub const RoutedExperts = struct {
     gate_up: ExpertMatrix,
     down: ExpertMatrix,

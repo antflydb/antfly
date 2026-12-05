@@ -845,3 +845,17 @@ ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF="$MODEL" ANTFLY_DIFFUSIONGEMMA_ROUTER_TABLES="$T
   zig build test-inference-focused -Dpjrt=false -Doptimize=fast \
   '-Dtest-filter=CUDA reference router weights against captured probabilities'
 ```
+
+### CUDA grouped expert accumulation
+
+The pinned CUDA grouped-expert implementation multiplies each expert's BF16 output by its FP32 routing weight and reduces eight ranks to a BF16 result. At hidden width 2,816 it computes four FP32 partials from ranks (0, 4), (1, 5), (2, 6) and (3, 7), then adds those partials from left to right. With the actual Transformers CUDA products the native implementation reproduced every published BF16 word, including the sign of zero, across 30,976 encoder and 720,896 decoder values at layer zero. A sequential rank sum disagreed on 2 and 35 words respectively.
+
+Set `ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_EXPERT_MIX=1` for the native CUDA path. It preserves rank order while expert weights are loaded by expert index. Both standalone generation and resident serving reserve `max(prompt positions, 256) × hidden width × 8 × 4` additional host bytes. This is 22 MiB for 256 positions at the checkpoint's hidden width.
+
+To reproduce the comparison, add `--expert-sum-output-dir "$SUMS"` to the CUDA reference capture. From `zig/pkg/inference`, the following CPU test replays the captured FP32 products and compares the exact output bytes.
+
+```sh
+ANTFLY_DIFFUSIONGEMMA_EXPERT_SUMS="$SUMS" \
+  zig build test-inference-focused -Dpjrt=false -Doptimize=fast \
+  '-Dtest-filter=CUDA grouped expert sums against the reference capture'
+```
