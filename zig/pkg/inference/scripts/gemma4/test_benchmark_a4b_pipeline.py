@@ -136,6 +136,14 @@ w.flush()
             for name, limit, extra, ids, reason, response in [
                 ("normal", 9, [], [0, 1, 2], "stop", "猫"),
                 (
+                    "deadline",
+                    9,
+                    ["--a4b-timeout-seconds", "10"],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
+                (
                     "stage-kv",
                     9,
                     ["--a4b-device-kv-stage", "1"],
@@ -175,6 +183,24 @@ w.flush()
                         [1] if name == "stage-kv" else [],
                     )
                     self.assertIn("token_ids:", proc.stderr)
+
+            expired = subprocess.run(
+                [*command, "--a4b-timeout-seconds", "0.000001"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(expired.returncode, 0)
+            self.assertIn("TimeoutError", expired.stderr)
+            for invalid in ("0", "-1", "nan", "inf"):
+                rejected = subprocess.run(
+                    [*command, "--a4b-timeout-seconds", invalid],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn("finite positive number", rejected.stderr)
 
             rejected = subprocess.run(
                 [

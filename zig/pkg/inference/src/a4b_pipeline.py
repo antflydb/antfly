@@ -19,6 +19,7 @@
 import argparse
 import asyncio
 import json
+import math
 from pathlib import Path
 import shlex
 import shutil
@@ -507,7 +508,10 @@ def delegate(args):
     code = source.encode() if source is not None else Path(__file__).read_bytes()
     with tempfile.TemporaryFile() as response:
         completed = subprocess.run(
-            command, input=code, stdout=response, timeout=args.timeout + 30
+            command,
+            input=code,
+            stdout=response,
+            timeout=None if args.timeout is None else args.timeout + 30,
         )
         response.seek(0)
         with zipfile.ZipFile(response) as receipt:
@@ -597,7 +601,7 @@ def main():
         action="store_true",
         help="Keep the 29-layer image or video suffix KV on Metal",
     )
-    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--timeout", type=float)
     parser.add_argument(
         "--share-media-prompt",
         action="store_true",
@@ -619,6 +623,12 @@ def main():
     parser.add_argument("--prompt", required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
+    if args.timeout is None and not args.generate_text:
+        args.timeout = 600.0
+    if args.timeout is not None and (
+        not math.isfinite(args.timeout) or args.timeout <= 0
+    ):
+        parser.error("the request timeout must be a finite positive number of seconds")
     if args.prefill_chunk_size is not None and args.prefill_chunk_size < 1:
         parser.error("--prefill-chunk-size must be positive")
     if args.share_media_prompt and not (args.image or args.video):
@@ -699,6 +709,11 @@ def public_generate(argv):
         default="3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
     )
     parser.add_argument("--a4b-out-dir", type=Path)
+    parser.add_argument(
+        "--a4b-timeout-seconds",
+        type=float,
+        help="Maximum duration of the distributed request in seconds",
+    )
     parser.add_argument("--json-timing", type=Path)
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0)
@@ -749,6 +764,8 @@ def public_generate(argv):
         "--budget-mb",
         str(opts.a4b_memory_budget_mb),
     ]
+    if opts.a4b_timeout_seconds is not None:
+        run.extend(["--timeout", str(opts.a4b_timeout_seconds)])
     for host, binary, model, end in opts.a4b_worker:
         run.extend(
             ["--worker", host, binary, opts.model if model == "-" else model, end]
