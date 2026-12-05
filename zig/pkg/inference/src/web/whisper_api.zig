@@ -32,6 +32,7 @@ pub fn load(
         config.decoder_attention_heads == 0 or config.d_model % config.decoder_attention_heads != 0)
         return error.InvalidWhisperConfig;
     var compute = wasm_compute.WasmCompute.init(allocator);
+    compute.resident_dense_gpu = compute.use_gpu;
     errdefer {
         var cb = compute.computeBackend();
         cb.deinit();
@@ -123,6 +124,83 @@ pub fn decode(
     if (result.len != count) return error.InvalidOutputShape;
     @memcpy(out[0..count], result);
     return count;
+}
+
+// The raw encode/decode ABI above remains available to tensor consumers.
+// Transcription owns one cache per request instead of round-tripping encoder
+// state and recomputing the full decoder prefix on every generated token.
+pub fn createRequest(
+    allocator: std.mem.Allocator,
+    runtime: *web_runtime.Runtime,
+    model_handle: u32,
+    mel_features: []const f32,
+    time_steps: u32,
+) !u32 {
+    const model = try runtime.getModel(model_handle);
+    const config = switch (model.config) {
+        .whisper => |cfg| cfg,
+        else => return error.UnsupportedModelType,
+    };
+    if (model.whisper_request != null) return error.WhisperRequestBusy;
+    if (runtime.next_whisper_request == 0) return error.RequestHandleExhausted;
+    const enc_seq = time_steps / 2 + time_steps % 2;
+    if (enc_seq == 0 or enc_seq > config.max_source_positions or
+        mel_features.len != try elements(1, time_steps, config.num_mel_bins)) return error.InvalidInputShape;
+
+    const cb = model.compute.computeBackend();
+    const mel = try cb.fromFloat32(mel_features);
+    defer cb.free(mel);
+    const encoded = try whisper_arch.encoderForwardTensor(&cb, allocator, config, mel, 1, time_steps);
+    defer cb.free(encoded);
+    const cache = try whisper_arch.DecodeCache.init(&cb, allocator, config, encoded, enc_seq);
+    const id = runtime.next_whisper_request;
+    runtime.next_whisper_request +%= 1;
+    model.whisper_request = .{ .id = id, .cache = cache };
+    return id;
+}
+
+pub fn stepRequest(
+    allocator: std.mem.Allocator,
+    model: *web_runtime.Model,
+    request_id: u32,
+    decoder_ids: []const i64,
+    out: []f32,
+) !u32 {
+    const request = if (model.whisper_request) |*value| value else return error.InvalidWhisperRequest;
+    if (request.id != request_id) return error.InvalidWhisperRequest;
+    const config = model.config.whisper;
+    // Reject caller errors before touching any layer's K/V. The first call
+    // prefills the prompt; continuation accepts only the newly selected token.
+    if (out.len < config.vocab_size) return error.OutputBufferTooSmall;
+    if (decoder_ids.len == 0 or (request.cache.positions != 0 and decoder_ids.len != 1)) return error.InvalidInputShape;
+    if (decoder_ids.len > config.max_target_positions - request.cache.positions) return error.SequenceTooLong;
+    for (decoder_ids) |id| {
+        if (id < 0 or id >= config.vocab_size) return error.InvalidTokenId;
+    }
+
+    const cb = model.compute.computeBackend();
+    const result = whisper_arch.decoderStepCachedLogits(&cb, allocator, config, decoder_ids, &request.cache) catch |err| {
+        // A failed numerical step may have written some layers. It cannot
+        // safely resume, even when the committed position has not advanced.
+        freeRequest(model, request_id);
+        return err;
+    };
+    defer allocator.free(result);
+    if (result.len != config.vocab_size) {
+        freeRequest(model, request_id);
+        return error.InvalidOutputShape;
+    }
+    @memcpy(out[0..config.vocab_size], result);
+    return config.vocab_size;
+}
+
+pub fn freeRequest(model: *web_runtime.Model, request_id: u32) void {
+    if (model.whisper_request) |*request| {
+        if (request.id != request_id) return;
+        const cb = model.compute.computeBackend();
+        request.cache.deinit(&cb);
+        model.whisper_request = null;
+    }
 }
 
 fn elements(batch: u32, sequence: u32, width: u32) !u32 {

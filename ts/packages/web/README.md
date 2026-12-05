@@ -260,6 +260,21 @@ pnpm --filter @antfly/web exec playwright install chromium
 EXTRACTION_GPU=1 pnpm --filter @antfly/web test:browser
 ```
 
+To measure warmed Whisper WebGPU latency, set `WHISPER_MODEL` to a local
+checkpoint directory after building the package and both WASM profiles. From
+`ts/packages/web`, run:
+
+```sh
+WHISPER_BENCH_RUNS=5 node --test --test-name-pattern='warm Whisper' test/browser/whisper-runtime.test.mjs
+```
+
+The benchmark checks the transcript each time. It reports the first call
+separately, then wall time for each warm public API call (audio decode through
+text, excluding model load). The realtime factor is audio duration divided by
+wall time. To measure a different recording, set `WHISPER_BENCH_WAV` to its
+absolute path and `WHISPER_BENCH_WORDS` to space-separated expected words.
+Set `WHISPER_BENCH_BACKEND=wasm` to measure the CPU worker instead of WebGPU.
+
 These GPU tests currently request Chromium's Metal WebGPU backend on macOS.
 They fail rather than count CPU fallback as successful GPU execution, except
 where the test explicitly verifies a supported fallback. Hardware, full model

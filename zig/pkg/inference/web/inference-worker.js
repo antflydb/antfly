@@ -180,6 +180,7 @@ function getGpuImports(memoryFn) {
     },
     gpu_matmul_transb_f16: (a, b, out, m, n, k) => gpuAsync({ cmd: 'matmul_transb_f16', a, b, out, m, n, k }),
     gpu_modern_op: (input, indices, out, len, mode, dim, stride, offset, seq, theta) => gpuAsync({ cmd: 'modern_op', input, indices, out, len, mode, dim, stride, offset, seq, theta }),
+    gpu_conv1d_im2col: (input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor) => gpuAsync({ cmd: 'conv1d_im2col', input, out, len, channels, time, kernel, stride, padding, outTime, timeMajor }),
     gpu_attention_local: (q, k, v, mask, out, batch, seqLen, numHeads, headDim, window) => gpuAsync({ cmd: 'attention_local', q, k, v, mask, out, batch, seqLen, numHeads, headDim, window }),
 
     gpu_add: (a, b, out, len) => {
@@ -628,6 +629,7 @@ self.onmessage = async (e) => {
             gpu_attention_local: () => {},
             gpu_matmul_transb_f16: () => {},
             gpu_modern_op: () => {},
+            gpu_conv1d_im2col: () => {},
             gpu_deberta_disentangled_attention: () => {},
             gpu_causal_attention: () => {},
             gpu_gqa_causal_attention: () => {},

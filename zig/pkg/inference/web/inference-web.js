@@ -993,10 +993,15 @@ export class InferenceWeb {
 
   // --- Whisper API ---
 
+  _directWhisper() {
+    this._getAbi();
+    if (this.gpu) throw new Error('WebGPU transcription requires worker mode for synchronous readback; use a worker or initialize without a GPU');
+    return this._whisper;
+  }
+
   loadWhisperBundle(files, precision, onProgress) {
     if (this._worker) return this._workerCall('whisper-load', { files, precision }, [], { onProgress }).then(r => r.model);
-    this._getAbi();
-    return this._whisper.load(files, precision, onProgress);
+    return this._directWhisper().load(files, precision, onProgress);
   }
 
   unloadWhisperBundle() {
@@ -1022,8 +1027,7 @@ export class InferenceWeb {
     const modelBytes = source instanceof Blob || source instanceof Uint8Array || source instanceof ArrayBuffer
       ? source : await this._readBinarySource(source);
     if (this._worker) return this._workerCall('load-model-whisper', { modelBytes, config }).then(r => r.handle);
-    this._getAbi();
-    return this._whisper.loadModel(modelBytes, config);
+    return this._directWhisper().loadModel(modelBytes, config);
   }
 
   // Returns [batch, ceil(timeSteps / 2), d_model] encoder hidden states.
@@ -3647,6 +3651,7 @@ function _gpuStubs() {
     gpu_attention_local: () => {},
     gpu_matmul_transb_f16: () => {},
     gpu_modern_op: () => {},
+    gpu_conv1d_im2col: () => {},
     gpu_deberta_disentangled_attention: () => {},
     gpu_causal_attention: () => {},
     gpu_gqa_causal_attention: () => {},

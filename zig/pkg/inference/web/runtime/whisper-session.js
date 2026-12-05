@@ -3,7 +3,7 @@ import { inspectBundle } from './extraction-bundle.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-export const WHISPER_ABI_VERSION = 2;
+export const WHISPER_ABI_VERSION = 3;
 
 function checkedElements(...dims) {
   const count = dims.reduce((n, dim) => n * dim, 1);
@@ -60,7 +60,8 @@ export class WhisperSession {
 
   async loadModel(source, config) {
     const abi = this.abi;
-    if (abi.exports.whisper_abi_version?.() !== WHISPER_ABI_VERSION) {
+    if (abi.exports.whisper_abi_version?.() !== WHISPER_ABI_VERSION ||
+        !['whisper_request_create', 'whisper_request_step', 'whisper_request_free'].every(name => typeof abi.exports[name] === 'function')) {
       throw Object.assign(new Error('Whisper WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
     }
     const metadata = configObject(config);
@@ -154,44 +155,40 @@ export class WhisperSession {
     }
     const start = performance.now();
     const text = withBuffers(abi, alloc => {
-      const encSeq = config.max_source_positions;
-      const hiddenCount = checkedElements(encSeq, config.d_model);
-      const hidden = alloc(hiddenCount * 4);
-      withBuffers(abi, temp => {
-        const pcm = temp(samples.byteLength, Float32Array, samples);
-        const mel = temp(abi.invoke('audio_whisper_mel_size') * 4);
-        const meta = temp(8);
-        const melCount = abi.invoke('audio_whisper_mel_interleaved', [pcm, abi.size(samples.length), sampleRate, channels, mel, meta]);
-        const [bins, frames] = abi.view(Uint32Array, meta, 2);
-        if (bins !== config.num_mel_bins || Math.ceil(frames / 2) !== encSeq) {
-          throw new Error('Whisper mel dimensions do not match the checkpoint');
+      let request = 0;
+      try {
+        request = withBuffers(abi, temp => {
+          const pcm = temp(samples.byteLength, Float32Array, samples);
+          const mel = temp(abi.invoke('audio_whisper_mel_size') * 4);
+          const meta = temp(8);
+          const melCount = abi.invoke('audio_whisper_mel_interleaved', [pcm, abi.size(samples.length), sampleRate, channels, mel, meta]);
+          const [bins, frames] = abi.view(Uint32Array, meta, 2);
+          if (bins !== config.num_mel_bins || Math.ceil(frames / 2) !== config.max_source_positions) {
+            throw new Error('Whisper mel dimensions do not match the checkpoint');
+          }
+          return abi.invoke('whisper_request_create', [model, mel, abi.size(melCount), frames]);
+        });
+        const tokens = alloc(controls.prefix.length * 8, BigInt64Array, int64(controls.prefix));
+        const logits = alloc(checkedElements(config.vocab_size) * 4);
+        const outputIds = [];
+        for (let step = 0; step < budget; step++) {
+          const rows = step === 0 ? controls.prefix.length : 1;
+          const written = abi.invoke('whisper_request_step', [model, request, tokens, abi.size(rows), logits, abi.size(config.vocab_size)]);
+          const token = selectWhisperToken(abi.view(Float32Array, logits, written), config.vocab_size, controls, step === 0);
+          if (token === null) break;
+          outputIds.push(token);
+          if (step + 1 < budget) abi.view(BigInt64Array, tokens, 1)[0] = BigInt(token);
         }
-        abi.invoke('whisper_encode', [model, mel, abi.size(melCount), 1, frames, hidden, abi.size(hiddenCount)]);
-      });
-      const mask = alloc(encSeq * 8);
-      abi.view(BigInt64Array, mask, encSeq).fill(1n);
-      const maxRows = controls.prefix.length + budget - 1;
-      const tokens = alloc(maxRows * 8);
-      abi.writeArray(BigInt64Array, tokens, int64(controls.prefix));
-      const logitCapacity = checkedElements(maxRows, config.vocab_size);
-      const logits = alloc(logitCapacity * 4);
-      const outputIds = [];
-      for (let step = 0; step < budget; step++) {
-        const rows = controls.prefix.length + step;
-        const written = abi.invoke('whisper_decode', [model, tokens, abi.size(rows), hidden, abi.size(hiddenCount),
-          mask, abi.size(encSeq), 1, rows, encSeq, logits, abi.size(logitCapacity)]);
-        const token = selectWhisperToken(abi.view(Float32Array, logits, written), config.vocab_size, controls, step === 0);
-        if (token === null) break;
-        outputIds.push(token);
-        if (step + 1 < budget) abi.view(BigInt64Array, tokens, maxRows)[rows] = BigInt(token);
+        if (outputIds.length === 0) return '';
+        const ids = Int32Array.from(outputIds);
+        const lenPtr = alloc(4);
+        const ptr = abi.invoke('decode_tokens', [tok, alloc(ids.byteLength, Int32Array, ids), abi.size(ids.length), lenPtr]);
+        const len = abi.view(Uint32Array, lenPtr, 1)[0];
+        try { return decoder.decode(abi.view(Uint8Array, ptr, len)).trim(); }
+        finally { abi.free(ptr, len); }
+      } finally {
+        if (request && !abi.invalidated) abi.invoke('whisper_request_free', [model, request]);
       }
-      if (outputIds.length === 0) return '';
-      const ids = Int32Array.from(outputIds);
-      const lenPtr = alloc(4);
-      const ptr = abi.invoke('decode_tokens', [tok, alloc(ids.byteLength, Int32Array, ids), abi.size(ids.length), lenPtr]);
-      const len = abi.view(Uint32Array, lenPtr, 1)[0];
-      try { return decoder.decode(abi.view(Uint8Array, ptr, len)).trim(); }
-      finally { abi.free(ptr, len); }
     });
     return { value: { text }, elapsedMs: performance.now() - start, wasmBytes: abi.exports.memory.buffer.byteLength };
   }

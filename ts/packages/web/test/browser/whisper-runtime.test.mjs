@@ -16,13 +16,13 @@ function assertTranscript(text) {
   for (const word of requiredWords) assert(words.has(word), `Missing ${word} in transcript: ${text}`);
 }
 
-async function withWhisperPage(run) {
+async function withWhisperPage(run, fixture = speechFixture) {
   const directory = resolve(WHISPER_MODEL);
   for (const name of modelFiles) await access(join(directory, name));
   const server = await startRuntimeServer(async (path, _req, res, headers) => {
     if (path !== fixturePath) return false;
     res.writeHead(200, { ...headers, "Content-Type": "audio/wav" });
-    res.end(await readFile(speechFixture));
+    res.end(await readFile(fixture));
     return true;
   });
   let browser;
@@ -153,4 +153,63 @@ test("low-level direct runtime transcribes the same fixed speech fixture", {
     }, fixturePath);
     assertTranscript(text);
   });
+});
+
+test("direct WebGPU rejects Whisper before it can read a stale host tensor", {
+  skip: !WHISPER_MODEL && "Set WHISPER_MODEL to an openai/whisper-tiny bundle",
+}, async () => {
+  await withWhisperPage(async (page) => {
+    const message = await page.evaluate(async () => {
+      const { InferenceWeb } = await import("/inference/inference-web.js");
+      const { WebGPUOps } = await import("/inference/webgpu-ops.js");
+      const gpu = new WebGPUOps(), runtime = new InferenceWeb();
+      try {
+        if (!await gpu.init()) throw Error(gpu.lastInitError);
+        await runtime.init("/inference/antfly-extraction-webgpu.wasm", { gpu, worker: false, wasmMemoryModel: "wasm32" });
+        const files = new Map([...document.querySelector("input").files].map(f => [f.name, f]));
+        try { await runtime.loadWhisperBundle(files); } catch (e) { return e.message; }
+      } finally { runtime.destroy(); gpu.destroy(); }
+    });
+    assert.match(message ?? "", /WebGPU transcription requires worker mode/);
+  });
+});
+
+// Opt-in: time the public call, including browser audio decode, not model load.
+test("warm Whisper transcription latency", {
+  skip: !process.env.WHISPER_BENCH_RUNS,
+  timeout: 300_000,
+}, async () => {
+  const runs = Number(process.env.WHISPER_BENCH_RUNS);
+  assert(Number.isSafeInteger(runs) && runs >= 2);
+  const backend = process.env.WHISPER_BENCH_BACKEND ?? "webgpu";
+  assert(["wasm", "webgpu"].includes(backend));
+  const expected = process.env.WHISPER_BENCH_WORDS?.toLowerCase().split(/\s+/) ?? requiredWords;
+  await withWhisperPage(async (page) => {
+    const result = await page.evaluate(async ({ runs, fixturePath, backend }) => {
+      const { Inference } = await import("/client/inference.js");
+      const files = new Map([...document.querySelector("input").files].map((f) => [f.name, f]));
+      const audio = await (await fetch(fixturePath)).arrayBuffer();
+      const ctx = new OfflineAudioContext(1, 1, 16000);
+      const seconds = (await ctx.decodeAudioData(audio.slice(0))).duration;
+      const client = await Inference.create({ assets: "/inference/" });
+      try {
+        const model = await client.loadModel(files, { backend });
+        if (model.backend !== backend) throw Error(`Benchmark requires ${backend}`);
+        const timings = [];
+        for (let index = 0; index <= runs; index++) {
+          const start = performance.now();
+          const { value: { text } } = await client.transcribe({ audio });
+          timings.push({ ms: performance.now() - start, text });
+        }
+        return { seconds, timings };
+      } finally { client.dispose(); }
+    }, { runs, fixturePath, backend });
+    for (const { text } of result.timings) {
+      const words = new Set(text.toLowerCase().match(/\p{L}+/gu));
+      for (const word of expected) assert(words.has(word), `Missing ${word}: ${text}`);
+    }
+    const [cold, ...warm] = result.timings;
+    console.log(JSON.stringify({ backend, audioSeconds: result.seconds, firstMs: cold.ms, warmMs: warm.map(t => t.ms),
+      minWarmRealtime: result.seconds * 1000 / Math.max(...warm.map(t => t.ms)), text: cold.text }));
+  }, process.env.WHISPER_BENCH_WAV);
 });

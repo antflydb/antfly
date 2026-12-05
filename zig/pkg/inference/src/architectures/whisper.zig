@@ -359,7 +359,7 @@ fn convViaIm2col(
     var selected_slot: ?usize = null;
     if (availability) |enabled| {
         if (!enabled) return null;
-        selected_slot = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = bias, .in_dim = in_channels * kernel_size, .out_dim = out_channels })) orelse return null;
+        selected_slot = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = bias, .in_dim = in_channels * kernel_size, .out_dim = out_channels });
     }
     const cols = try cb.conv1dIm2col(input, batch, in_channels, time_steps, kernel_size, stride, padding, time_major) orelse {
         if (certified) return error.PreparedConvolutionCapabilityChanged;
@@ -371,13 +371,15 @@ fn convViaIm2col(
     // The conv weight `[out, in, kernel]` is already the row-major
     // `[out, in * kernel]` matrix the linear slot wants; the slot
     // preparation relabels it.
-    const slot = if (selected_slot) |ready| ready else (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels })) orelse {
-        if (trace) std.debug.print("whisper_metal_conv: no linear slot in={d} out={d}\n", .{ in_dim, out_channels });
-        return null;
-    };
-    const out = try cb.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = cols, .in_dim = in_dim, .out_dim = out_channels });
+    const slot: ?usize = if (selected_slot != null) selected_slot else try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels });
+    // Portable providers use their ordinary dense projection rather than a
+    // prepared native slot. Keep the unfolded rows resident through the stem.
+    const out: ?CT = if (slot) |ready|
+        try cb.decoderRuntimeApplyLinear(&.{ .slot = ready, .input = cols, .in_dim = in_dim, .out_dim = out_channels })
+    else
+        try cb.linear(cols, weight, bias, batch * ((time_steps + 2 * padding - kernel_size) / stride + 1), in_dim, out_channels);
     if (out == null and certified) return error.PreparedConvolutionCapabilityChanged;
-    if (out == null and trace) std.debug.print("whisper_metal_conv: linear declined slot={d} in={d} out={d}\n", .{ slot, in_dim, out_channels });
+    if (out == null and trace) std.debug.print("whisper_metal_conv: linear declined in={d} out={d}\n", .{ in_dim, out_channels });
     return out;
 }
 

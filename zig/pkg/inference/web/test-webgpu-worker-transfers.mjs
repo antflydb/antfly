@@ -134,7 +134,10 @@ function hostBridge() {
       if (state.failure === 'allocation') throw new Error('allocation failure');
       const staging = {
         size, bytes: new Uint8Array(size), unmapped: 0, destroyed: 0,
-        async mapAsync() { if (state.failure === 'map') throw new Error('map failure'); },
+        async mapAsync() {
+          if (state.failure === 'map') throw new Error('map failure');
+          if (state.wait) await state.wait;
+        },
         getMappedRange() {
           if (state.failure === 'read') throw new Error('read failure');
           return this.bytes.buffer;
@@ -160,10 +163,9 @@ function hostBridge() {
       };
     },
     queue: {
-      submit(commands) { for (const command of commands) command(); },
-      async onSubmittedWorkDone() {
+      submit(commands) {
         if (state.failure === 'queue') throw new Error('queue failure');
-        if (state.wait) await state.wait;
+        for (const command of commands) command();
       },
     },
   };

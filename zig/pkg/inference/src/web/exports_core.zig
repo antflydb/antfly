@@ -48,7 +48,7 @@ export fn inference_error_kind() u32 {
 }
 
 export fn whisper_abi_version() u32 {
-    return 2;
+    return 3;
 }
 
 export fn init() void {}
@@ -578,6 +578,46 @@ export fn whisper_decode(
         enc_seq,
         web_host.sliceMut(f32, out_ptr, out_capacity),
     ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_create(
+    model_handle: u32,
+    mel_ptr: [*]const f32,
+    mel_len: web_host.HostLen,
+    time_steps: u32,
+) u32 {
+    diagnostics.clear();
+    return web_whisper.createRequest(
+        ctx.allocator,
+        &ctx.runtime,
+        model_handle,
+        web_host.sliceConst(f32, mel_ptr, mel_len),
+        time_steps,
+    ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_step(
+    model_handle: u32,
+    request_id: u32,
+    dec_ids_ptr: [*]const i64,
+    dec_ids_len: web_host.HostLen,
+    out_ptr: [*]f32,
+    out_capacity: web_host.HostLen,
+) u32 {
+    diagnostics.clear();
+    const model = ctx.getModel(model_handle) catch |err| return fail(u32, err);
+    return web_whisper.stepRequest(
+        ctx.allocator,
+        model,
+        request_id,
+        web_host.sliceConst(i64, dec_ids_ptr, dec_ids_len),
+        web_host.sliceMut(f32, out_ptr, out_capacity),
+    ) catch |err| return fail(u32, err);
+}
+
+export fn whisper_request_free(model_handle: u32, request_id: u32) void {
+    const model = ctx.getModel(model_handle) catch return;
+    web_whisper.freeRequest(model, request_id);
 }
 
 export fn load_model_clap(

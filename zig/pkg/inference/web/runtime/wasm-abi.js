@@ -20,6 +20,7 @@ const FALLIBLE_EXPORTS = new Set([
   'load_tokenizer', 'load_tokenizer_gguf', 'gguf_chat_template', 'tokenize', 'tokenize_pair', 'tokenize_raw',
   'decode_tokens', 'render_chat_prompt', 'rerank', 'gliner', 'load_model_clip', 'clip_embed_text',
   'clip_embed_image', 'preprocess_image', 'load_model_whisper', 'whisper_encode', 'whisper_decode',
+  'whisper_request_create', 'whisper_request_step',
   'load_model_clap', 'clap_embed_text', 'clap_embed_audio', 'load_model_florence', 'florence_encode',
   'florence_encode_text', 'florence_decode', 'load_model_gpt', 'create_model_gpt', 'register_weight',
   'register_weight_gguf', 'register_weight_gguf_owned', 'register_weight_gguf_gpu', 'load_model_gpt_gguf',

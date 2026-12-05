@@ -1754,8 +1754,7 @@
         inferenceReady = false;
         let gpuOps = null;
         let webgpuNote = null;
-        let workerMode = false;
-        if (navigator.gpu) {
+        if (navigator.gpu && workerModeSupported()) {
           try {
             const { WebGPUOps } = await import(`./webgpu-ops.js?v=${MODULE_CACHE_BUST}`);
             gpuOps = new WebGPUOps();
@@ -1768,19 +1767,10 @@
             gpuOps = null;
           }
         } else {
-          webgpuNote = 'navigator.gpu is unavailable in this browser context';
+          webgpuNote = navigator.gpu ? 'worker mode unavailable without cross-origin isolation (COOP/COEP)' : 'navigator.gpu is unavailable in this browser context';
         }
 
-        if (gpuOps) {
-          if (workerModeSupported()) {
-            workerMode = true;
-          } else {
-            webgpuNote = webgpuNote
-              ? `${webgpuNote}; worker mode unavailable without cross-origin isolation (COOP/COEP)`
-              : 'worker mode unavailable without cross-origin isolation (COOP/COEP)';
-          }
-        }
-
+        const workerMode = gpuOps !== null;
         await inferenceRuntime.init(undefined, {
           gpu: gpuOps,
           worker: workerMode,

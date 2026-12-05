@@ -49,6 +49,11 @@ fn modern_op(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 2u: { output[i] = max(input[i], 0.0); }
         case 3u: { output[i] = input[(i / p.dim) * p.stride + p.offset + i % p.dim]; }
         case 4u: { output[i] = input[indices[i / p.dim] * p.dim + i % p.dim]; }
+        case 5u: { // Transpose the last two contiguous axes of each batch.
+            let plane = p.dim * p.stride;
+            let local = i % plane;
+            output[i] = input[(i / plane) * plane + (local % p.stride) * p.dim + local / p.stride];
+        }
         default: { output[i] = input[i]; }
     }
 }
