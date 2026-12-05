@@ -41,8 +41,8 @@ from create_reproducible_tar import create_archive  # noqa: E402
 def identity():
     return {
         "schema_version": 1,
-        "product": "antfly-grep",
-        "tag": "antfly-grep/v0.1.0-rc.1",
+        "product": "grepaf",
+        "tag": "grepaf/v0.1.0-rc.1",
         "version": "0.1.0-rc.1",
         "source_commit": "a" * 40,
         "source_ref_head": "a" * 40,
@@ -56,13 +56,13 @@ def identity():
 def package_fixture(root, target, doc=None):
     doc = doc or identity()
     suffix = next(p[3] for p in release.PLATFORMS if p[2] == target)
-    binary = root / "fixture-bin/antfly-grep"
+    binary = root / "fixture-bin/grepaf"
     binary.parent.mkdir(parents=True, exist_ok=True)
     binary.write_text(
         f"#!{sys.executable}\n"
         "import pathlib,sys\n"
         f"version = {doc['version']!r}\n"
-        "if '--version' in sys.argv: print('antfly-grep '+version)\n"
+        "if '--version' in sys.argv: print('grepaf '+version)\n"
         "elif '--help' in sys.argv: print('fixture help')\n"
         "else:\n"
         "    pattern=sys.argv[-2]\n"
@@ -81,11 +81,11 @@ def package_fixture(root, target, doc=None):
         target=target,
         commit=doc["source_commit"],
     )
-    shutil.copy2(ROOT / "zig/pkg/antfly-grep/install.sh", stage / "install.sh")
+    shutil.copy2(ROOT / "zig/pkg/grepaf/install.sh", stage / "install.sh")
     (stage / "install.sh").chmod(0o755)
     shutil.copy2(ROOT / "LICENSES/Apache-2.0.txt", stage / "LICENSE")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", stage / "THIRD_PARTY_NOTICES.md")
-    shutil.copy2(ROOT / "zig/pkg/antfly-grep/README.md", stage / "README.md")
+    shutil.copy2(ROOT / "zig/pkg/grepaf/README.md", stage / "README.md")
     (stage / "LICENSES").mkdir()
     shutil.copy2(ROOT / "LICENSES/Apache-2.0.txt", stage / "LICENSES/Apache-2.0.txt")
     output = root / "payload" / release.filename(doc["version"], suffix)
@@ -184,17 +184,18 @@ class ReleaseServer:
 class GrepReleaseTests(unittest.TestCase):
     def test_version_namespace_is_independent_and_canonical(self):
         for tag, expected in (
-            ("antfly-grep/v1.2.3", "1.2.3"),
-            ("antfly-grep/v0.1.0-rc.5", "0.1.0-rc.5"),
-            ("antfly-grep/v1.0.0-beta.1", "1.0.0-beta.1"),
+            ("grepaf/v1.2.3", "1.2.3"),
+            ("grepaf/v0.1.0-rc.5", "0.1.0-rc.5"),
+            ("grepaf/v1.0.0-beta.1", "1.0.0-beta.1"),
         ):
             self.assertEqual(release.version(tag), expected)
         for tag in (
             "v1.2.3",
-            "antfly-grep/v01.2.3",
-            "antfly-grep/v1.0.0-rc01",
-            "antfly-grep/v1.0.0-rc.01",
-            "antfly-grep/v1.0.0/evil",
+            "antfly-grep/v1.2.3",
+            "grepaf/v01.2.3",
+            "grepaf/v1.0.0-rc01",
+            "grepaf/v1.0.0-rc.01",
+            "grepaf/v1.0.0/evil",
             "other/v1.0.0",
         ):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
@@ -227,14 +228,14 @@ class GrepReleaseTests(unittest.TestCase):
                 root = Path(temp)
                 target = release.PLATFORMS[0][2]
                 archive, stage = package_fixture(root, target)
-                meta_path = stage / "share/antfly-grep/build.json"
+                meta_path = stage / "share/grepaf/build.json"
                 meta = json.loads(meta_path.read_text())
                 if damage in {"version", "target", "source"}:
                     key = "source_commit" if damage == "source" else damage
                     meta[key] = "different"
                     meta_path.write_text(json.dumps(meta))
                 elif damage == "binary":
-                    (stage / "antfly-grep").write_text("changed")
+                    (stage / "grepaf").write_text("changed")
                 elif damage == "installer":
                     (stage / "install.sh").unlink()
                 elif damage == "libantfly":
@@ -289,7 +290,7 @@ class GrepReleaseTests(unittest.TestCase):
     def test_published_assets_are_create_or_verify_and_never_latest(self):
         for doc in (
             identity(),
-            {**identity(), "tag": "antfly-grep/v0.1.0", "version": "0.1.0"},
+            {**identity(), "tag": "grepaf/v0.1.0", "version": "0.1.0"},
         ):
             with tempfile.TemporaryDirectory() as temp:
                 directory = complete_payload(Path(temp), doc)
@@ -554,7 +555,7 @@ class GrepReleaseTests(unittest.TestCase):
 
     def test_workflows_keep_tag_code_read_only_and_publish_after_qualification(self):
         request = (ROOT / ".github/workflows/grep-release-request.yml").read_text()
-        self.assertIn('- "antfly-grep/v*"', request)
+        self.assertIn('- "grepaf/v*"', request)
         self.assertNotIn("contents: write", request)
         self.assertNotIn("actions/checkout", request)
         workflow = (ROOT / ".github/workflows/grep-release.yml").read_text()
@@ -576,9 +577,7 @@ class GrepReleaseTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.sha }}", publish)
         self.assertEqual(len(release.matrix()["include"]), 5)
         docs = (ROOT / ".github/workflows/trigger-docs-build.yml").read_text()
-        self.assertIn(
-            "!startsWith(github.event.release.tag_name, 'antfly-grep/')", docs
-        )
+        self.assertIn("!startsWith(github.event.release.tag_name, 'grepaf/')", docs)
 
 
 class GrepReleaseGitTests(unittest.TestCase):
@@ -613,7 +612,7 @@ class GrepReleaseGitTests(unittest.TestCase):
         self.event = {
             "repository": {"full_name": "antflydb/antfly"},
             "workflow_run": {
-                "name": "Grep release request",
+                "name": "grepaf release request",
                 "path": release.REQUEST_WORKFLOW,
                 "event": "push",
                 "conclusion": "success",

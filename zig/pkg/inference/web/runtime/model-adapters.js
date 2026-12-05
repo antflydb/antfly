@@ -18,6 +18,17 @@
 
 const limits = Object.freeze({ maxInputs: 1, maxTextBytes: 256 * 1024, maxRequestBytes: 512 * 1024, maxSchemaBytes: 64 * 1024 });
 const trainedKinds = Object.freeze(['choice', 'score', 'predicate']);
+function whisperReason(config) {
+  if (config.activation_function !== undefined && config.activation_function !== 'gelu')
+    return 'Whisper browser transcription requires GELU activation.';
+  if (config.scale_embedding === true) return 'Scaled Whisper token embeddings are unsupported.';
+  for (const key of ['d_model', 'encoder_layers', 'decoder_layers', 'encoder_attention_heads', 'decoder_attention_heads', 'encoder_ffn_dim', 'decoder_ffn_dim', 'vocab_size', 'max_target_positions'])
+    if (!Number.isSafeInteger(config[key]) || config[key] <= 0 || config[key] > 0xffffffff) return `Unsupported Whisper config.json: ${key} must be a positive unsigned 32-bit integer.`;
+  if (config.num_mel_bins !== 80 || config.max_source_positions !== 1500)
+    return 'Whisper browser transcription requires num_mel_bins=80 and max_source_positions=1500 (one 30-second window).';
+  if (config.d_model % config.encoder_attention_heads || config.d_model % config.decoder_attention_heads)
+    return 'Unsupported Whisper config.json: d_model must be divisible by both attention head counts.';
+}
 const adapters = [
   {
     id: 'glide', family: () => 'glide', architecture: 'modernbert',
@@ -53,6 +64,12 @@ const adapters = [
       ? 'This legacy span encoder geometry has no browser weight adapter yet.' : undefined,
   },
   {
+    id: 'whisper', family: () => 'whisper', architecture: 'whisper',
+    matches: c => c.model_type === 'whisper',
+    tasks: ['transcribe'], capabilities: ['transcription'], kinds: [],
+    unavailable: whisperReason,
+  },
+  {
     id: 'embedding_similarity', family: () => 'embedding', architecture: 'embedding',
     matches: (c, _e, m) => ['embedding_gemma2', 'embedding_gemma2_text'].includes(c.model_type) || m?.capabilities?.includes('embedding_similarity'),
     tasks: ['embed', 'decide'], capabilities: ['embedding_similarity'], kinds: ['choice', 'multi_choice'],
@@ -79,14 +96,15 @@ export function resolveAdapter(config, encoderConfig = config, manifest) {
     declaredCapabilities = [...new Set([...declaredCapabilities.filter(c => !['classification', 'extraction', 'typed_decisions'].includes(c)), 'embedding_similarity'])];
   }
   // Retrieval embeddings share the encoder that embedding-similarity decisions use.
-  const tasks = adapter.tasks.filter(t => declaredTasks.includes(t) && (t === 'embed'
-    ? declaredCapabilities.includes('embedding_similarity')
+  const tasks = adapter.tasks.filter(t => declaredTasks.includes(t) && (t === 'transcribe'
+    ? declaredCapabilities.includes('transcription')
+    : t === 'embed' ? declaredCapabilities.includes('embedding_similarity')
     : t === 'decide'
     ? declaredCapabilities.includes(adapter.id === 'embedding_similarity' ? 'embedding_similarity' : 'typed_decisions')
     : adapter.capabilities.some(c => !['typed_decisions', 'embedding_similarity'].includes(c) && declaredCapabilities.includes(c))));
   const capabilities = adapter.capabilities.filter(c => declaredCapabilities.includes(c) && (c === 'embedding_similarity'
     ? tasks.includes('decide') || tasks.includes('embed')
-    : tasks.includes(c === 'typed_decisions' ? 'decide' : 'extract')));
+    : tasks.includes(c === 'transcription' ? 'transcribe' : c === 'typed_decisions' ? 'decide' : 'extract')));
   return {
     adapter: adapter.id, family: adapter.family(config), architecture: adapter.architecture,
     tasks: [...declaredTasks], capabilities: [...declaredCapabilities],
@@ -95,12 +113,17 @@ export function resolveAdapter(config, encoderConfig = config, manifest) {
   };
 }
 export async function inspectModel(input, precision, signal) {
-  const { normalizeFiles, readJson, readModelManifest } = await import('./extraction-bundle.js');
+  const { normalizeFiles, readJson, readModelManifest, inspectWhisperBundle } = await import('./extraction-bundle.js');
   const files = normalizeFiles(input);
   const upstreamLaya = !files.has('config.json') && files.has('rl_agent_config.json');
   let config = await readJson(files, upstreamLaya ? 'encoder/config.json' : 'config.json');
   if (upstreamLaya) config = { ...config, laya: await readJson(files, 'rl_agent_config.json') };
   if (files.has('decision_config.json')) config = { ...config, glideDecision: await readJson(files, 'decision_config.json') };
+  if (config.model_type === 'whisper') {
+    const descriptor = resolveAdapter(config, config, await readModelManifest(files));
+    if (descriptor.availability.available) await inspectWhisperBundle(files, config, precision, signal, descriptor);
+    return descriptor;
+  }
   const manifest = await readModelManifest(files);
   const encoder = config.glideDecision || config.laya || ['embedding_gemma2', 'embedding_gemma2_text'].includes(config.model_type) || manifest?.capabilities?.includes('embedding_similarity') ? config : await readJson(files, 'encoder_config/config.json');
   const result = resolveAdapter(config, encoder, manifest);

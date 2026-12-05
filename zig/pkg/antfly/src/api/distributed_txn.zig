@@ -2780,6 +2780,15 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 if (table.trigger_receipts.len != 0) {
                     if (participant.trigger_receipts.len != 0) return error.InvalidSqlTriggerManifest;
                     participant.trigger_receipts = try @import("antfly_local_sources").sql_catalog.trigger_handoff.forParticipantWithStatements(alloc, table.trigger_receipts, participant.writes.items, participant.deletes.items, statement_group != null and statement_group.? == participant.group_id);
+                    if (participant.trigger_receipts.len == 0 and table.normalized_graph_rows and table.graph_preparation != null and
+                        (participant.graph_writes.items.len != 0 or participant.graph_deletes.items.len != 0))
+                    {
+                        // This owner may have only graph intents while all row
+                        // effects (and their receipts) routed to another range.
+                        const captured = try alloc.dupe(@TypeOf(table.trigger_receipts[0]), table.trigger_receipts[0..1]);
+                        captured[0].processed.rows = &.{};
+                        participant.trigger_receipts = captured;
+                    }
                     if (participant.trigger_receipts.len != 0) {
                         var minter = table.trigger_minter orelse return error.SqlTriggerContextRequired;
                         // Only this trusted fanout can narrow the already

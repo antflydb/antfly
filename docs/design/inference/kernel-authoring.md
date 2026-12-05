@@ -31,10 +31,11 @@ The agent-facing rules are in `zig/pkg/inference/src/ops/AGENTS.md`.
 | Range/segment training attention | `range_attention_reference.zig`, `segment_training_attention.zig`, Metal segment fragments | Mask/control layout, replay/dropout, orientation, tile geometry and gradient ownership |
 | Relative training attention | `kernels/relative_attention_training.cuh`, `relative_attention_tensor_*` and the GPU training renderer | Relative terms, bucket layout, deterministic replay and distinct tensor-core schedules |
 | Causal relative GQA with sinks | `kernels/causal_relative_gqa.cuh`, `prototypes/causal_relative_gqa_training.cu` | Window and distance semantics shared with paged inference, F32 normalizers, query/key ownership and ordered warp reduction, single-tile BF16 weight and context publication with per-query-head value gradients |
+| Metal sequence training and adjoints | `src/tile/families/native/metal/sequence_training.metal`, `src/finetune/sequence_metal_tape.zig` | Row-major matrices with explicit transpose flags, FP32 cotangent accumulation, BF16 stores, full-sequence causal grouped attention with sinks and relative bias, stable route IDs, and the serving NVFP4/MXFP8 weight decoder |
 | Frozen residual mix and head normalization adjoints | `prototypes/residual_block_mix_bf16.cu`, `prototypes/head_norm_bf16.cu` | Scaled and normalized source values, softmax and controller-gate cotangents, interleaved RMS pairs, clipping branches, F32 gradient publication and frozen BF16 scales |
-| Frozen block-scaled expert training | `kernels/block_scaled_weight_decode_bf16.cuh`, `kernels/routed_swiglu.cuh`, `prototypes/routed_block_scaled_projection.cu` | Bounded BF16 weight expansion, NVFP4/MXFP8 scale ordering, gate/up row order, fixed top-k IDs, and router and expert input adjoints |
+| Frozen block-scaled expert training | `kernels/block_scaled_weight_decode_bf16.cuh`, `kernels/routed_swiglu.cuh`, `prototypes/routed_block_scaled_projection.cu`, `src/tile/families/native/metal/routed_block_scaled_projection.metal` | Bounded BF16 weight expansion, NVFP4/MXFP8 scale ordering, gate/up row order, fixed top-k IDs, and router and expert input adjoints |
 | Fused FP32 AdamW | `prototypes/adamw_f32.cu` | FP32 weights, moments, bias corrections and decoupled weight decay for native adapter updates |
-| Softcapped sparse cross-entropy | `prototypes/softcapped_cross_entropy_f32.cu` | F32 log-sum-exp, vocabulary target indexing, mean reduction and tanh VJP |
+| Softcapped sparse cross-entropy | `prototypes/softcapped_cross_entropy_f32.cu`, `src/tile/families/native/metal/elementwise_direct.metal` | F32 log-sum-exp, vocabulary target indexing, mean reduction and tanh VJP |
 | Dense attention physical storage | `src/ops/kernel_geometry.zig` (`DenseAttentionLayout`) | Token-major 2D and head-major 3D/4D contracts; reject mixed layouts and preserve backend compatibility defaults |
 | CPU online attention rows | `linalg.attention.updateOnlineRow` | Conditional/scalar/SIMD maxima, empty-tile handling, rescale guards, vector width and statistic read/store order |
 | CPU causal query tiles | `linalg.attention.flashCausalAttentionHostInto` | Original tile sizes, packed strides, alignment and reduction order; explicit scratch and destination; ordinary empty shapes retain compatibility |
@@ -205,6 +206,13 @@ or padding its row count can select a different reduction even with identical
 values and accumulation dtype. Qualify these transformations on identical
 inputs before treating them as interchangeable. Graph reuse must preserve the
 selected numerical schedule as well as physical buffer capacity.
+
+Inkling Mini's packed projections select a short-row reduction by expert
+occupancy. Dense projections use the logical causal row count during paged
+decode and checkpoint recomputation. Test both sides of a schedule boundary
+with cancellation-sensitive operands. For attention-residual mixing, test the
+FP32 mixed value and its normalized BF16 output. The second cast can hide a
+change in source normalization, softmax or weighted accumulation.
 
 Treat BF16 stores between operations as explicit numerical boundaries, including
 preprocessing and normalization. Widening a stored BF16 value to F32 does not

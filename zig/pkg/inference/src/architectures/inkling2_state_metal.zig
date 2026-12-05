@@ -192,7 +192,7 @@ pub const State = struct {
     };
 
     /// Stencil used by both hidden residual streams within a decoder visit.
-    pub fn convolveResidual(self: *const State, append: *const kv.Append, width: u32, input: *const Tensor, weight: *const Tensor, history: ResidualHistory, output: *Tensor) !void {
+    pub fn convolveResidual(self: *const State, append: *const kv.Append, width: u32, input: *const Tensor, weight: *const Tensor, history: ResidualHistory, ordered: bool, output: *Tensor) !void {
         if (!append.active or append.sequence != &self.sequence) return error.KvAppendMissing;
         const rows = std.math.cast(u32, append.next_tokens - self.sequence.committed_tokens) orelse return error.InvalidShape;
         const convolution: metal.CausalDepthwise4Bf16 = .{
@@ -200,6 +200,7 @@ pub const State = struct {
             .channels = width,
             .valid_history = @intCast(@min(3, self.sequence.committed_tokens)),
             .output_scale = 1.0 / @sqrt(@as(f32, 5.0)),
+            .output_divisor = if (ordered) @sqrt(@as(f32, 5.0)) else 0,
             .clip = 0,
             .epsilon = 1,
             .normalize = false,

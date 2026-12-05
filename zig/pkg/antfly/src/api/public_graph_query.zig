@@ -29,23 +29,11 @@ pub fn rejectInternalDocIdentityFields(alloc: std.mem.Allocator, body: []const u
     try query_contract.validatePublicQueryEnvelopeValueAlloc(alloc, parsed.value);
 }
 
-/// Parse the canonical graph-query surface used by serverless runtimes. Legacy
-/// compatibility belongs exclusively to the stateful Antfly ingress adapter.
+/// Parse the public graph-query operations.
 pub fn parseCanonicalGraphQueriesAlloc(
     alloc: std.mem.Allocator,
     request: anytype,
 ) ![]const db_mod.types.NamedGraphQuery {
-    const Request = @TypeOf(request);
-    if (comptime @hasField(Request, "graph_searches")) {
-        if (request.graph_searches != null) return error.UnsupportedQueryRequest;
-    }
-    if (comptime @hasField(Request, "expand_strategy")) {
-        // Canonical graph results may contain table-qualified identities, while
-        // the retrieval hit envelope is scoped to the queried table. Reject the
-        // legacy retrieval merge control instead of erasing that provenance.
-        if (request.graph_queries != null and request.expand_strategy != null)
-            return error.InvalidQueryRequest;
-    }
     const query_count = if (request.graph_queries) |queries| queries.map.count() else 0;
     if (request.graph_queries != null and query_count == 0) return error.InvalidQueryRequest;
     if (query_count > graph_query_mod.max_named_queries) return error.InvalidQueryRequest;
@@ -85,23 +73,6 @@ test "canonical graph query parser distinguishes omission from an explicit empty
     try std.testing.expectError(
         error.InvalidQueryRequest,
         parseCanonicalGraphQueriesAlloc(alloc, empty.value),
-    );
-}
-
-test "canonical graph queries reject the legacy expand strategy" {
-    const alloc = std.testing.allocator;
-    var parsed = try ant_json.parseFromSlice(
-        metadata_openapi.QueryRequest,
-        alloc,
-        \\{"graph_queries":{"walk":{"index":"graph","traverse":{"start":{"keys":["doc:a"]}}}},"expand_strategy":"union"}
-    ,
-        .{},
-    );
-    defer parsed.deinit();
-
-    try std.testing.expectError(
-        error.InvalidQueryRequest,
-        parseCanonicalGraphQueriesAlloc(alloc, parsed.value),
     );
 }
 
@@ -491,19 +462,6 @@ test "parse supported graph queries alloc clones edge types and keys" {
     );
 }
 
-test "canonical graph parser rejects deprecated graph searches" {
-    const alloc = std.testing.allocator;
-    var parsed = try ant_json.parseFromSlice(metadata_openapi.QueryRequest, alloc,
-        \\{"graph_searches":{"neighbors":{"type":"neighbors","index_name":"graph_idx","start_nodes":{"keys":["doc-a"]},"params":{"edge_types":["cites"],"max_results":7}}}}
-    , .{});
-    defer parsed.deinit();
-
-    try std.testing.expectError(
-        error.UnsupportedQueryRequest,
-        parseCanonicalGraphQueriesAlloc(alloc, parsed.value),
-    );
-}
-
 test "graph operation names cannot shadow reserved result namespaces" {
     const alloc = std.testing.allocator;
     var parsed = try ant_json.parseFromSlice(metadata_openapi.QueryRequest, alloc,
@@ -539,19 +497,6 @@ test "canonical graph edge filters and document projections are explicit" {
     , .{});
     defer path_fields.deinit();
     try std.testing.expectError(error.InvalidQueryRequest, parseCanonicalGraphQueriesAlloc(alloc, path_fields.value));
-}
-
-test "canonical graph parser rejects canonical and legacy fields together" {
-    const alloc = std.testing.allocator;
-    var parsed = try ant_json.parseFromSlice(metadata_openapi.QueryRequest, alloc,
-        \\{
-        \\  "graph_queries":{"canonical":{"index":"graph_idx","traverse":{"start":{"keys":["doc-a"]}}}},
-        \\  "graph_searches":{"legacy":{"type":"neighbors","index_name":"graph_idx","start_nodes":{"keys":["doc-a"]}}}
-        \\}
-    , .{});
-    defer parsed.deinit();
-
-    try std.testing.expectError(error.UnsupportedQueryRequest, parseCanonicalGraphQueriesAlloc(alloc, parsed.value));
 }
 
 test "parse supported graph queries reject unbounded traversal limits" {

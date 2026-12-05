@@ -42,6 +42,7 @@ import { AlertTriangle, Eye, EyeOff, KeyRound, Plus, Trash2 } from "lucide-react
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { NoSecretsState } from "@/components/branded-empty-state";
 import { useApiConfig } from "../hooks/use-api-config";
+import { useAuth } from "../hooks/use-auth";
 
 interface SecretEntry {
   key: string;
@@ -78,6 +79,7 @@ function statusBadge(status: SecretEntry["status"]) {
 }
 
 export function SecretsPage() {
+  const { credentials } = useAuth();
   const { apiUrl } = useApiConfig();
   const [secrets, setSecrets] = useState<SecretEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -94,22 +96,16 @@ export function SecretsPage() {
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [secretToDelete, setSecretToDelete] = useState<string | null>(null);
 
-  // Build auth headers from stored credentials
+  // Use the active endpoint session for secret management.
   const authHeaders = useMemo(() => {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
     };
-    const stored = localStorage.getItem("antfly_auth");
-    if (stored) {
-      try {
-        const { username, password } = JSON.parse(stored);
-        headers.Authorization = `Basic ${btoa(`${username}:${password}`)}`;
-      } catch {
-        // ignore
-      }
+    if (credentials) {
+      headers.Authorization = `Basic ${btoa(`${credentials.username}:${credentials.password}`)}`;
     }
     return headers;
-  }, []);
+  }, [credentials]);
 
   // Fetch secrets list
   const fetchSecrets = useCallback(async () => {

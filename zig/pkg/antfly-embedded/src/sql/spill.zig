@@ -370,13 +370,18 @@ pub const Manager = struct {
         }
     }
     fn allocate(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return allocateMode(false, raw, len, alignment, ra) catch null;
+    }
+
+    pub fn allocateMode(comptime checked: bool, raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) @import("memory_budget.zig").AllocationError![*]u8 {
         const self: *Manager = @ptrCast(@alignCast(raw));
         prepareAllocator(self.allocator(), len);
         @import("memory_budget.zig").AllocationGuard.enter(&self.allocation_mutex);
         defer @import("memory_budget.zig").AllocationGuard.leave();
         self.allocationLock();
         defer self.allocation_mutex.unlock();
-        return self.alloc.rawAlloc(len, alignment, ra);
+        if (checked) return @import("memory_budget.zig").rawAllocChecked(self.alloc, len, alignment, ra);
+        return self.alloc.rawAlloc(len, alignment, ra) orelse error.OutOfMemory;
     }
     fn resizeAllocation(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
         const self: *Manager = @ptrCast(@alignCast(raw));
@@ -530,12 +535,13 @@ pub const Manager = struct {
         // below this boundary can exist without a directory or pattern owner.
         if (self.dir == null and self.pattern_file == null and self.patterns.items.len == 0) {
             self.patterns.deinit(self.allocator());
+            self.patterns = .empty;
             return;
         }
         const protection = self.io.swapCancelProtection(.blocked);
         defer _ = self.io.swapCancelProtection(protection);
         for (self.patterns.items) |pattern| pattern.close(pattern.ptr);
-        self.patterns.deinit(self.alloc);
+        self.patterns.deinit(self.allocator());
         self.patterns = .empty;
         if (self.pattern_file) |file| {
             file.close();
@@ -5278,7 +5284,7 @@ pub const Sort = struct {
     pub fn init(a: Allocator, manager: *Manager, orders: []const operators.Order, memory_bytes: usize) Sort {
         _ = a;
         const backing = manager.allocator();
-        return .{ .manager = manager, .a = backing, .orders = orders, .memory_bytes = memory_bytes, .arena = std.heap.ArenaAllocator.init(backing), .values = .init(backing), .keys = .init(backing) };
+        return .{ .manager = manager, .a = backing, .orders = orders, .memory_bytes = memory_bytes, .arena = std.heap.ArenaAllocator.init(backing), .values = .initControlled(backing, .{ .ptr = manager.context, .check = manager.checkpoint }), .keys = .initControlled(backing, .{ .ptr = manager.context, .check = manager.checkpoint }) };
     }
     pub fn deinit(self: *Sort) void {
         for (self.deferred_references[self.deferred_index..self.deferred_count]) |lease| lease.?.release();
@@ -5520,8 +5526,8 @@ pub const Sort = struct {
         }
         self.values.deinit();
         self.keys.deinit();
-        self.values = .init(self.a);
-        self.keys = .init(self.a);
+        self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+        self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
         self.rows.clearAndFree(self.a);
         _ = self.arena.reset(.free_all);
         self.estimated = 0;
@@ -5830,8 +5836,8 @@ pub const Sort = struct {
                 self.parallel_runs_started += 1;
                 self.arena = .init(self.a);
                 self.rows = .empty;
-                self.values = .init(self.a);
-                self.keys = .init(self.a);
+                self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+                self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
                 self.estimated = 0;
                 return;
             }
@@ -5847,8 +5853,8 @@ pub const Sort = struct {
         _ = self.arena.reset(.free_all);
         self.values.deinit();
         self.keys.deinit();
-        self.values = .init(self.a);
-        self.keys = .init(self.a);
+        self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+        self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
         self.rows.clearAndFree(self.a);
         self.estimated = 0;
         transferred = true;
@@ -11204,4 +11210,15 @@ test "SQL document read failures survive columnar spill without entering persist
         try std.testing.expectError(error.SqlNumericOutOfRange, held.demand());
         try std.testing.expectEqualStrings("ok", (try block.cell(1, 0)).value.string);
     }
+}
+
+test "SQL memory-only spill manager can retire twice with reserved pattern capacity" {
+    var unused: u8 = 0;
+    var manager = initSearchSpill(std.testing.allocator, undefined, &unused, struct {
+        fn check(_: *anyopaque) !void {}
+    }.check);
+    try manager.patterns.ensureTotalCapacity(manager.allocator(), 4);
+    manager.deinit();
+    try std.testing.expectEqual(@as(usize, 0), manager.patterns.capacity);
+    manager.deinit();
 }

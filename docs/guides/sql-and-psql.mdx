@@ -72,6 +72,29 @@ ANTFLY_BOOTSTRAP_ADMIN_PASSWORD="$ANTFLY_ADMIN_PASSWORD" antfly standalone --con
 
 Startup fails if the port is taken, if auth is not configured, or if `bind_host` is not a loopback address and the config lacks `"externally_protected_transport": true`. The listener has no native TLS, so that flag is your statement that a TLS proxy or an authenticated private network sits in front of it. Setting it does not add TLS. When running several nodes on one host, give each its own `bind_port`.
 
+#### Built-in transaction pooling
+
+Each enabled pgwire listener accepts up to `max_connections` authenticated clients (default 32). By default, those clients share eight SQL transaction slots. With one slot, a client can keep its connection open after `COMMIT` while the next client runs. Session settings and named prepared statements stay with their client. A transaction paused between statements, including one awaiting `ROLLBACK` after an error, keeps its slot. In the extended protocol, `Sync` finishes an implicit transaction.
+
+Tune these fields under `pgwire`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_transactions` | 8 | Concurrent SQL slots on this listener, capped by `max_connections`. |
+| `max_session_bytes` | 268435456 | Shared budget for session structures from startup onward, read/write buffers and allocator-managed protocol and backend response state. Includes cleanup headroom. |
+| `max_retained_bytes` | 134217728 | Portion of the shared budget available to prepared statements, portals and cursor storage. |
+| `max_transaction_waiters` | 32 | Maximum queued clients. Set to 0 to reject immediately when all slots are busy. |
+| `transaction_wait_timeout_ms` | 5000 | Maximum queue time in milliseconds, also bounded by the statement timeout. |
+| `idle_transaction_timeout_ms` | 60000 | Disconnect a client paused in an open or failed transaction, including an implicit extended-query cycle holding a slot before `Sync`, after this many milliseconds. Cleanup releases its slot. The ordinary 60-second connection idle limit also applies. |
+
+A full queue returns SQLSTATE `53300`. A queue timeout returns `57014`. Both errors identify the pgwire listener transaction limit. The health listener’s `/metrics` endpoint exposes `antfly_pgwire_connected_clients`, `antfly_pgwire_transaction_slots_in_use`, `antfly_pgwire_open_transactions`, and `antfly_pgwire_transaction_waiters` alongside the configured limits and rejection and timeout counters.
+
+A client can set a shorter SQL `statement_timeout`. A cooperative backend returns `57014` and the client can submit another query on the same connection (after `ROLLBACK` inside a failed transaction). The listener keeps a separate execution deadline for a backend or socket that stalls.
+
+Read `antfly_pgwire_session_bytes` for total charged bytes and `antfly_pgwire_retained_bytes` for its retained subset. Worker stacks, kernel socket memory and storage-engine caches have independent lifetimes. The listener reserves up to 64 KiB for protocol cleanup when it admits each connection. It returns that reservation after disconnect cleanup finishes. Closing statements or portals and ending transactions releases memory for other clients. `antfly_pgwire_transaction_wait_nanoseconds_total` divided by `antfly_pgwire_transaction_waits_total` over the same interval gives mean queue residence. The `antfly_pgwire_expired_*_total` counters distinguish startup, execution, idle and idle-transaction watchdogs.
+
+The limits apply to each Antfly pgwire listener across its databases and users. Multiple application instances, including serverless clients, share the slots on the listener they connect to. With several Antfly listeners, each enforces its own limit. In a native serverless SQL deployment, clients connect to the pgwire-enabled API gateway. Query workers retain their own task limits, and adding a gateway adds another listener pool. Underlying engines retain their query and write admission limits. Logical replication connections count toward the connection limit and use their replication owner's stream limits.
+
 ### 2. Connect and Create a Table
 
 Connect with `psql`. Use `sslmode=disable`: the listener answers TLS negotiation with "no", so `sslmode=require` fails.
@@ -91,7 +114,7 @@ INSERT INTO orders (id, customer, total) VALUES ('o-1', 'acme', 1500)
   RETURNING id, total;
 ```
 
-Run the window query from [The Result](#the-result) to see the ranks. psql backslash commands such as `\d` query PostgreSQL system catalogs that Antfly does not serve; use `antfly schema --table orders` to inspect a table.
+Run the window query from [The Result](#the-result) to see the ranks. Use `antfly schema --table orders` to inspect a table. Antfly serves a subset of PostgreSQL system catalogs over pgwire.
 
 ### 3. Use Transactions and Prepared Statements
 
@@ -266,7 +289,7 @@ Pgwire is a stateful connection. It streams large reads page by page with backpr
 
 HTTP is a request per statement. It rides the same port, auth, and TLS termination as the rest of the API, and is the easier choice from serverless functions, scripts, and agents. It materializes each result up to the 4,096-row admission cap, and a transaction is a `session_id` you carry between requests.
 
-Either way, the wire protocol is not a promise of full PostgreSQL compatibility. Tools that depend on `pg_catalog`, advisory locks, extensions, or transactional DDL need the Antfly-specific path (the Kysely dialect replaces catalog introspection and migration locking for this reason). An ambiguous commit returns SQLSTATE `40003` with a transaction receipt and `retryable: false`; reconcile it by transaction ID instead of replaying the write.
+Either way, the wire protocol is not a promise of full PostgreSQL compatibility. Kysely reads table and column metadata through `pg_catalog`. The Antfly dialect supplies migration locking and declares which DDL operations can run inside transactions. An ambiguous commit returns SQLSTATE `40003` with a transaction receipt and `retryable: false`; reconcile it by transaction ID instead of replaying the write.
 
 ## Prepared completion for HTTP transactions
 

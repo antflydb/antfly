@@ -124,7 +124,8 @@ fn waitGraphReady(ctx: *fixture.Context) !void {
             incarnation: []const u8 = "",
             target_revision: ?u64 = null,
             published_revision: ?u64 = null,
-            readiness: struct { state: []const u8, queryable: bool, complete: bool, incarnation: []const u8 = "" },
+            readiness_state: []const u8,
+            milestones: struct { queryable: struct { reached: bool }, complete: struct { reached: bool } },
         },
     };
     while (platform.time.monotonicNs() < deadline) {
@@ -137,11 +138,11 @@ fn waitGraphReady(ctx: *fixture.Context) !void {
             const index = parsed.value;
             try std.testing.expectEqualStrings("g", index.config.name);
             try std.testing.expectEqualStrings("graph", index.config.type);
-            if (std.mem.eql(u8, index.status.readiness.state, "failed")) return error.DynamicDocumentGraphBuildFailed;
-            if (index.status.readiness.complete and index.status.readiness.queryable and std.mem.eql(u8, index.status.readiness.state, "ready")) {
+            if (std.mem.eql(u8, index.status.readiness_state, "failed")) return error.DynamicDocumentGraphBuildFailed;
+            if (index.status.milestones.complete.reached and index.status.milestones.queryable.reached and std.mem.eql(u8, index.status.readiness_state, "ready")) {
                 // Missing runtime observations legitimately omit these facts
                 // while pending; a claimed ready index must prove all of them.
-                if (index.status.incarnation.len == 0 or !std.mem.eql(u8, index.status.incarnation, index.status.readiness.incarnation)) return error.DynamicDocumentIndexIncarnationMissing;
+                if (index.status.incarnation.len == 0) return error.DynamicDocumentIndexIncarnationMissing;
                 const target = index.status.target_revision orelse return error.DynamicDocumentIndexFrontierMissing;
                 const published = index.status.published_revision orelse return error.DynamicDocumentIndexFrontierMissing;
                 if (published < target) return error.DynamicDocumentIndexPublicationIncomplete;

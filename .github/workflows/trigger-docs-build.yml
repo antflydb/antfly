@@ -25,7 +25,7 @@ env:
 
 jobs:
   trigger:
-    if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'antfly-grep/')
+    if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'grepaf/')
     runs-on: ubuntu-latest
     outputs:
       sync_request: ${{ steps.request.outputs.sync_request }}

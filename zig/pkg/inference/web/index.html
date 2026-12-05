@@ -473,6 +473,7 @@
     const warningsEl = document.getElementById('warnings');
 
     let modelHandle = null;
+    let whisperLoaded = false;
     let projectorHandle = null;
     let projectorKind = null;
     let tokenizerHandle = null;
@@ -532,7 +533,11 @@
       for (const [label, value] of entries) {
         const el = document.createElement('div');
         el.className = 'metric';
-        el.innerHTML = `<strong>${label}</strong><div>${value}</div>`;
+        const metricLabel = document.createElement('strong');
+        metricLabel.textContent = label;
+        const metricValue = document.createElement('div');
+        metricValue.textContent = value;
+        el.append(metricLabel, metricValue);
         modelMetricsEl.appendChild(el);
       }
     }
@@ -609,8 +614,8 @@
 
     function refreshPromptMode() {
       const state = computePromptModeState({
-        modelLoaded: modelHandle != null,
-        tokenizerLoaded: tokenizerHandle != null,
+        modelLoaded: modelHandle != null || whisperLoaded,
+        tokenizerLoaded: tokenizerHandle != null || whisperLoaded,
         modelConfig,
         task: loadedModelTask,
         chatTemplate,
@@ -973,7 +978,7 @@
 
             setStatus('Loading tokenizer from local Hugging Face bundle…');
             const tokenizerJson = await readTextDescriptor(discoveredModel.tokenizerFile);
-            tokenizerHandle = await inferenceRuntime.loadTokenizer(tokenizerJson);
+            if (loadedModelTask !== 'transcribe') tokenizerHandle = await inferenceRuntime.loadTokenizer(tokenizerJson);
             if (loadedModelTask === 'extract') {
               extractionTokenIds = extractGlinerSpecialTokenIds(tokenizerJson);
             }
@@ -1029,7 +1034,16 @@
               });
             } else if (loadedModelTask === 'transcribe') {
               setStatus('Loading Whisper SafeTensors from local bundle…');
-              modelHandle = await inferenceRuntime.loadWhisperModel(localModelSource, modelConfig);
+              const modelFile = fileLike ?? await fetch(localModelSource).then(response => {
+                if (!response.ok) throw new Error(`Failed to fetch Whisper weights: HTTP ${response.status}`);
+                return response.blob();
+              });
+              await inferenceRuntime.loadWhisperBundle(new Map([
+                ['config.json', new Blob([JSON.stringify(modelConfig)])],
+                ['tokenizer.json', new Blob([tokenizerJson])],
+                ['model.safetensors', modelFile],
+              ]));
+              whisperLoaded = true;
               setProgress(1, 1);
             } else if (loadedModelTask === 'extract') {
               setStatus('Loading GLiNER SafeTensors from local bundle…');
@@ -1166,6 +1180,10 @@
     }
 
     async function unloadModel({ silent = false } = {}) {
+      if (whisperLoaded) {
+        whisperLoaded = false;
+        await inferenceRuntime.unloadWhisperBundle();
+      }
       if (projectorHandle != null) {
         inferenceRuntime.unloadProjector(projectorHandle);
         projectorHandle = null;
@@ -1204,7 +1222,7 @@
     }
 
     async function generate() {
-      if (!modelHandle || !tokenizerHandle || !modelConfig || generationRunning) return;
+      if ((!whisperLoaded && (!modelHandle || !tokenizerHandle)) || !modelConfig || generationRunning) return;
       if (!inferenceReady) {
         setStatus('Antfly Inference Web is not initialized.');
         return;
@@ -1369,72 +1387,14 @@
           if (!audioFile) {
             throw new Error('Select an audio clip to transcribe.');
           }
-          setStatus(`Preprocessing audio ${audioFile.name} for Whisper…`);
-          const mel = await inferenceRuntime.preprocessWhisperAudio(audioFile);
-          const nMels = Number(mel.nMels);
-          const timeSteps = Number(mel.nFrames);
-          if (!Number.isFinite(nMels) || !Number.isFinite(timeSteps) || nMels <= 0 || timeSteps <= 0) {
-            throw new Error('Whisper audio preprocessing returned invalid dimensions');
-          }
-
-          setStatus(`Encoding ${timeSteps} Whisper mel frames…`);
-          promptMetaEl.textContent = `Audio frames: ${timeSteps}. Running Whisper encoder-decoder transcription in direct mode.`;
-          const start = performance.now();
-          const encoderHidden = await Promise.resolve(inferenceRuntime.whisperEncode(modelHandle, mel.data, 1, timeSteps));
-          const dModel = Number(modelConfig.d_model ?? modelConfig.hidden_size ?? 0);
-          if (!Number.isFinite(dModel) || dModel <= 0) {
-            throw new Error('Whisper config does not expose a valid d_model');
-          }
-          const encSeq = Math.floor(encoderHidden.length / dModel);
-          if (!Number.isFinite(encSeq) || encSeq <= 0) {
-            throw new Error('Whisper encoder returned an unexpected hidden-state shape');
-          }
-          const encoderMask = new Array(encSeq).fill(1);
-          const maxTokens = Math.max(1, Number(maxTokensInput.value) || 96);
-          const decoderStartTokenId = firstTokenId(modelConfig.decoder_start_token_id) ?? firstTokenId(modelConfig.bos_token_id) ?? firstTokenId(modelConfig.pad_token_id) ?? 0;
-          const eosTokenId = firstTokenId(modelConfig.eos_token_id) ?? 1;
-          const vocabSize = Number(modelConfig.vocab_size);
-          if (!Number.isFinite(vocabSize) || vocabSize <= 0) {
-            throw new Error('Whisper config does not expose a valid vocab_size');
-          }
-
-          const tokens = [decoderStartTokenId];
-          const generatedIds = [];
-          for (let step = 0; step < maxTokens; step++) {
-            const logits = await Promise.resolve(inferenceRuntime.whisperDecode(
-              modelHandle,
-              tokens,
-              encoderHidden,
-              encoderMask,
-              1,
-              tokens.length,
-              encSeq,
-            ));
-            const lastTokenOffset = (tokens.length - 1) * vocabSize;
-            let nextToken = 0;
-            let maxLogit = logits[lastTokenOffset];
-            for (let i = 1; i < vocabSize; i++) {
-              const value = logits[lastTokenOffset + i];
-              if (value > maxLogit) {
-                maxLogit = value;
-                nextToken = i;
-              }
-            }
-            if (nextToken === eosTokenId) break;
-            tokens.push(nextToken);
-            generatedIds.push(nextToken);
-            outputEl.textContent = generatedIds.length > 0
-              ? inferenceRuntime.decodeTokens(tokenizerHandle, generatedIds)
-              : '[No text generated yet]';
-            setStatus(`Transcribing… ${step + 1}/${maxTokens} tokens`);
-          }
-
-          const elapsed = performance.now() - start;
-          const finalText = generatedIds.length > 0 ? inferenceRuntime.decodeTokens(tokenizerHandle, generatedIds) : '';
-          outputEl.textContent = finalText || '[No text generated before EOS]';
-          setStatus(
-            `Transcribed ${generatedIds.length} tokens from ${audioFile.name} in ${elapsed.toFixed(0)}ms (${generatedIds.length > 0 ? (elapsed / generatedIds.length).toFixed(1) : '0.0'} ms/token).`
-          );
+          const maxTokens = maxTokensInput.value.trim();
+          setStatus(`Transcribing ${audioFile.name} with Whisper…`);
+          const { value, elapsedMs } = await inferenceRuntime.transcribe({
+            audio: audioFile,
+            max_tokens: maxTokens === '' ? undefined : Number(maxTokens),
+          });
+          outputEl.textContent = value.text || '[No text generated before EOS]';
+          setStatus(`Transcribed ${audioFile.name} in ${elapsedMs.toFixed(0)}ms.`);
           return;
         }
 
@@ -1785,7 +1745,7 @@
         setStatus(`Generation failed: ${err.message}`);
       } finally {
         generationRunning = false;
-        generateBtn.disabled = modelHandle == null || tokenizerHandle == null;
+        generateBtn.disabled = !whisperLoaded && (modelHandle == null || tokenizerHandle == null);
       }
     }
 
@@ -1794,8 +1754,7 @@
         inferenceReady = false;
         let gpuOps = null;
         let webgpuNote = null;
-        let workerMode = false;
-        if (navigator.gpu) {
+        if (navigator.gpu && workerModeSupported()) {
           try {
             const { WebGPUOps } = await import(`./webgpu-ops.js?v=${MODULE_CACHE_BUST}`);
             gpuOps = new WebGPUOps();
@@ -1808,19 +1767,10 @@
             gpuOps = null;
           }
         } else {
-          webgpuNote = 'navigator.gpu is unavailable in this browser context';
+          webgpuNote = navigator.gpu ? 'worker mode unavailable without cross-origin isolation (COOP/COEP)' : 'navigator.gpu is unavailable in this browser context';
         }
 
-        if (gpuOps) {
-          if (workerModeSupported()) {
-            workerMode = true;
-          } else {
-            webgpuNote = webgpuNote
-              ? `${webgpuNote}; worker mode unavailable without cross-origin isolation (COOP/COEP)`
-              : 'worker mode unavailable without cross-origin isolation (COOP/COEP)';
-          }
-        }
-
+        const workerMode = gpuOps !== null;
         await inferenceRuntime.init(undefined, {
           gpu: gpuOps,
           worker: workerMode,

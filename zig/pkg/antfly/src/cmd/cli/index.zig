@@ -643,24 +643,20 @@ fn summarizeStats(stats: anytype) IndexSummary {
         stats.doc_count
     else
         indexed;
-    const readiness = if (@hasField(Stats, "readiness")) stats.readiness else null;
+    const readiness_state: ?antfly_client.types.IndexReadinessState = if (@hasField(Stats, "readiness_state")) stats.readiness_state else null;
     const milestones: ?antfly_client.types.IndexMilestones = if (@hasField(Stats, "milestones")) stats.milestones else null;
     const activity = if (@hasField(Stats, "activity")) stats.activity.valueOrNull() else null;
     const publication = if (@hasField(Stats, "publication")) stats.publication else null;
     const repair = if (@hasField(Stats, "repair")) stats.repair else null;
-    const state = if (readiness) |value| @tagName(value.state) else legacy_state;
+    const state = if (readiness_state) |value| @tagName(value) else legacy_state;
     const complete = if (milestones) |value|
         value.complete.reached
-    else if (readiness) |value|
-        value.complete
     else
         !readiness_pending and !coverage_incomplete and (std.mem.eql(u8, state, "ready") or
             (reported_state == null and rebuilding == false and error_text == null and !config_mismatch));
-    const queryable = if (milestones) |value| value.queryable.reached else if (readiness) |value| value.queryable else complete;
-    const failed = (if (@hasField(Stats, "relational_index")) stats.relational_index.state == .failed else false) or if (milestones) |value|
+    const queryable = if (milestones) |value| value.queryable.reached else complete;
+    const failed = readiness_state == .failed or (if (@hasField(Stats, "relational_index")) stats.relational_index.state == .failed else false) or if (milestones) |value|
         containsBlocker(value.queryable.blockers, "failure") or containsBlocker(value.complete.blockers, "failure")
-    else if (readiness) |value|
-        value.state == .failed
     else
         error_text != null or std.mem.eql(u8, state, "failed") or std.mem.eql(u8, state, "degraded");
     return .{
@@ -692,15 +688,10 @@ fn summarizeStats(stats: anytype) IndexSummary {
         .queryable = queryable,
         .failed = failed,
         .milestones_known = milestones != null,
-        .pending_reasons = if (readiness) |value| value.pending_reasons else &.{},
+        .pending_reasons = if (@hasField(Stats, "pending_reasons")) stats.pending_reasons orelse &.{} else &.{},
         .queryable_blockers = if (milestones) |value| value.queryable.blockers else &.{},
         .complete_blockers = if (milestones) |value| value.complete.blockers else &.{},
-        .incarnation = if (@hasField(Stats, "incarnation"))
-            if (stats.incarnation != null) stats.incarnation else if (readiness) |value| value.incarnation else null
-        else if (readiness) |value|
-            value.incarnation
-        else
-            null,
+        .incarnation = if (@hasField(Stats, "incarnation")) stats.incarnation else null,
         .activity_epoch = if (activity) |value| value.epoch else null,
         .activity_phase = if (activity) |value| @tagName(value.phase) else null,
         .chunks_created = if (activity) |value| value.chunks_created else null,
@@ -1863,13 +1854,13 @@ test "index wait prefers authoritative readiness contract" {
         .index_type = .embeddings,
         .rebuilding = false,
         .backfill_state = "ready",
-        .readiness = .{
-            .state = .pending,
-            .queryable = false,
-            .complete = false,
-            .incarnation = "g-000000000000002a",
-            .pending_reasons = &.{.publication},
+        .readiness_state = .pending,
+        .milestones = .{
+            .queryable = .{ .reached = false, .blockers = &.{"publication"} },
+            .complete = .{ .reached = false, .blockers = &.{"publication"} },
         },
+        .incarnation = "g-000000000000002a",
+        .pending_reasons = &.{.publication},
     });
     try std.testing.expectEqualStrings("pending", summary.state);
     try std.testing.expect(!summary.complete);
@@ -1880,13 +1871,13 @@ test "index wait prefers authoritative readiness contract" {
         .rebuilding = true,
         .backfill_state = "running",
         .searchable_vectors = 1,
-        .readiness = .{
-            .state = .queryable_partial,
-            .queryable = true,
-            .complete = false,
-            .incarnation = "g-000000000000002a",
-            .pending_reasons = &.{ .coverage, .publication },
+        .readiness_state = .queryable_partial,
+        .milestones = .{
+            .queryable = .{ .reached = true, .blockers = &.{} },
+            .complete = .{ .reached = false, .blockers = &.{"publication"} },
         },
+        .incarnation = "g-000000000000002a",
+        .pending_reasons = &.{ .coverage, .publication },
     });
     try std.testing.expectEqualStrings("queryable_partial", summary.state);
     try std.testing.expect(summary.queryable);
@@ -1902,15 +1893,15 @@ test "index wait prefers authoritative readiness contract" {
         .rebuilding = false,
         .backfill_state = "ready",
         .searchable_vectors = 1,
-        .readiness = .{
-            .state = .ready,
-            .queryable = true,
-            .complete = false,
-            .incarnation = "g-000000000000002a",
-            .pending_reasons = &.{.coverage},
+        .readiness_state = .ready,
+        .milestones = .{
+            .queryable = .{ .reached = true, .blockers = &.{} },
+            .complete = .{ .reached = false, .blockers = &.{"publication"} },
         },
+        .incarnation = "g-000000000000002a",
+        .pending_reasons = &.{.coverage},
     });
-    try std.testing.expectEqualStrings("ready", summary.state);
+    try std.testing.expectEqualStrings("queryable_partial", summary.state);
     try std.testing.expect(summary.queryable);
     try std.testing.expect(!summary.complete);
     try std.testing.expectEqual(WaitDisposition.waiting, waitDisposition(summary, .complete));
@@ -1921,13 +1912,13 @@ test "index wait prefers authoritative readiness contract" {
         .rebuilding = true,
         .backfill_state = "running",
         .dense_publish_pending = true,
-        .readiness = .{
-            .state = .ready,
-            .queryable = true,
-            .complete = true,
-            .incarnation = "g-000000000000002a",
-            .pending_reasons = &.{},
+        .readiness_state = .ready,
+        .milestones = .{
+            .queryable = .{ .reached = true, .blockers = &.{} },
+            .complete = .{ .reached = true, .blockers = &.{} },
         },
+        .incarnation = "g-000000000000002a",
+        .pending_reasons = &.{},
     });
     try std.testing.expectEqualStrings("ready", summary.state);
     try std.testing.expect(summary.complete);
@@ -1944,15 +1935,15 @@ test "index wait prefers authoritative readiness contract" {
             .blocks_complete = true,
             .reason = "activation_manifest_missing",
         },
-        .readiness = .{
-            .state = .failed,
-            .queryable = false,
-            .complete = false,
-            .incarnation = "g-000000000000002a",
-            .target_revision = 11,
-            .published_revision = 11,
-            .pending_reasons = &.{.repair},
+        .readiness_state = .failed,
+        .milestones = .{
+            .queryable = .{ .reached = false, .blockers = &.{"failure"} },
+            .complete = .{ .reached = false, .blockers = &.{"failure"} },
         },
+        .incarnation = "g-000000000000002a",
+        .target_revision = 11,
+        .published_revision = 11,
+        .pending_reasons = &.{.repair},
     });
     try std.testing.expectEqualStrings("failed", summary.state);
     try std.testing.expect(!summary.complete);
@@ -1971,7 +1962,7 @@ test "index wait prefers authoritative readiness contract" {
     var failure_writer = std.Io.Writer.fixed(&failure_buffer);
     try writeIndexFailureDiagnostic(&failure_writer, "dense", .{ .searchable_artifacts = 1 }, summary);
     try std.testing.expectEqualStrings(
-        "embeddings index dense failed while waiting until searchable-artifacts=1: state=failed source_coverage=- incarnation=g-000000000000002a error=load failed repair_state=failed action_required=true blocks_queryable=true blocks_complete=true repair_reason=activation_manifest_missing pending_reasons=[repair] queryable_blockers=[]; run index list --output json for full diagnostics",
+        "embeddings index dense failed while waiting until searchable-artifacts=1: state=failed source_coverage=- incarnation=g-000000000000002a error=load failed repair_state=failed action_required=true blocks_queryable=true blocks_complete=true repair_reason=activation_manifest_missing pending_reasons=[repair] queryable_blockers=[failure]; run index list --output json for full diagnostics",
         failure_writer.buffered(),
     );
 
@@ -1987,15 +1978,15 @@ test "index wait prefers authoritative readiness contract" {
             .blocks_complete = true,
             .reason = "activation_manifest_missing",
         },
-        .readiness = .{
-            .state = .failed,
-            .queryable = true,
-            .complete = false,
-            .incarnation = "g-000000000000002a",
-            .target_revision = 11,
-            .published_revision = 11,
-            .pending_reasons = &.{.repair},
+        .readiness_state = .failed,
+        .milestones = .{
+            .queryable = .{ .reached = true, .blockers = &.{} },
+            .complete = .{ .reached = false, .blockers = &.{"failure"} },
         },
+        .incarnation = "g-000000000000002a",
+        .target_revision = 11,
+        .published_revision = 11,
+        .pending_reasons = &.{.repair},
     });
     try std.testing.expect(retained_failure.failed);
     try std.testing.expect(retained_failure.queryable);

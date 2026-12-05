@@ -411,8 +411,8 @@ test "completion frozen plan artifacts retain complete owned inputs and reject s
             defer value.deinit();
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Failure.encode, .{&plan});
-    try std.testing.checkAllAllocationFailures(a, Failure.restore, .{ raw, digest });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Failure.encode, .{&plan});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Failure.restore, .{ raw, digest });
     @memset(raw, 0);
     var owned_request = try restored.prepare(a, 1);
     defer owned_request.deinit(a);

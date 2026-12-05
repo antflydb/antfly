@@ -5916,25 +5916,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .trimmed_len = quality.trimmed_len,
                     .non_whitespace_chars = quality.non_whitespace_chars,
                 } else null,
-                .native_text_diagnostics = if (unit.native_text_diagnostics) |diagnostics| .{
-                    .policy = @tagName(diagnostics.policy),
-                    .extraction_complete = diagnostics.extraction_complete,
-                    .semantic_coverage = @tagName(diagnostics.semantic_coverage),
-                    .actual_text_replacements = diagnostics.actual_text_replacements,
-                    .outside_page_runs = diagnostics.outside_page_runs,
-                    .invisible_runs = diagnostics.invisible_runs,
-                    .unaligned_runs = diagnostics.unaligned_runs,
-                    .unsupported_ordering_runs = diagnostics.unsupported_ordering_runs,
-                    .source_run_count = diagnostics.source_run_count,
-                    .emitted_run_count = diagnostics.emitted_run_count,
-                    .outside_page_spans = diagnostics.outside_page_spans,
-                    .invisible_spans = diagnostics.invisible_spans,
-                    .unpositioned_spans = diagnostics.unpositioned_spans,
-                    .actual_text_incomplete = diagnostics.actual_text_incomplete,
-                    .outline_fallback = diagnostics.outline_fallback,
-                    .has_nontext_visual = diagnostics.has_nontext_visual,
-                    .has_unrendered_annotations = diagnostics.has_unrendered_annotations,
-                } else null,
+                .native_text_diagnostics = chunk_artifact_mod.NativeTextDiagnosticsProvenance.from(unit.native_text_diagnostics),
                 .ocr_used = unit.ocr_used,
                 .ocr_attempted = unit.ocr_attempted,
                 .ocr_render_dpi = unit.ocr_render_dpi,
@@ -8901,16 +8883,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (seed.units) |page| {
                     const number = page.page_number.?;
                     if (number > page_count) return error.ArtifactSeedNotAccepted;
-                    if (page.page_bbox) |expected| {
+                    if (page.page_bbox != null or page.review != null) {
                         const id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{number});
                         defer alloc.free(id);
                         const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(alloc, request.doc_key, artifact_name, id);
                         defer alloc.free(unit_key);
                         const bytes = (try S.ownerField(db, "core").*.getStoreValue(alloc, unit_key)) orelse return error.ArtifactSeedNotAccepted;
                         defer alloc.free(bytes);
-                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
+                        const page_header = try std.json.parseFromSlice(struct { provenance: struct { page_bbox: ?[4]f64 = null, page_rotation: ?i32 = null, extraction_status: ?[]const u8 = null, source_sha256: ?[]const u8 = null } }, alloc, bytes, .{ .ignore_unknown_fields = true });
                         defer page_header.deinit();
-                        if (!std.mem.eql(f64, &expected, &(page_header.value.provenance.page_bbox orelse return error.ArtifactSeedNotAccepted))) return error.ArtifactSeedNotAccepted;
+                        const header = page_header.value.provenance;
+                        const bounds = header.page_bbox orelse return error.ArtifactSeedNotAccepted;
+                        if (page.review) |review| {
+                            if (!std.mem.eql(u8, header.extraction_status orelse "", "failed_ocr")) return error.ArtifactSeedNotAccepted;
+                            for (review.fragments) |fragment| {
+                                _ = @import("enrichment/pdf_page_review.zig").pageBox(fragment.bbox, bounds, header.page_rotation orelse 0) orelse return error.ArtifactSeedNotAccepted;
+                            }
+                            if (header.source_sha256) |digest| {
+                                if (!std.mem.eql(u8, digest, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if (config.checksum_algorithm != null and config.checksum.len != 0) {
+                                if (!std.ascii.eqlIgnoreCase(config.checksum, review.pdf_sha256)) return error.ArtifactSeedNotAccepted;
+                            } else if (metadata_fingerprint != null and !std.mem.startsWith(u8, source_url, "data:")) {
+                                // A legacy metadata-only fingerprint cannot bind retained page
+                                // geometry to the bytes currently served at a mutable URL.
+                                return error.ArtifactSeedNotAccepted;
+                            }
+                        }
+                        if (page.page_bbox) |expected| if (!std.mem.eql(f64, &expected, &bounds)) return error.ArtifactSeedNotAccepted;
                     }
                 }
                 const key = try artifact_seed_chunks.repairKeyAlloc(alloc, request.doc_key, artifact_name);

@@ -5,6 +5,7 @@
 
 import type { components, operations } from "./public-api.js";
 import type { components as QueryComponents } from "./query.js";
+import type { RequestAdmission, RequestAdmissionOptions } from "./request-admission.js";
 
 export type GraphQueryRequest = Omit<
   components["schemas"]["GraphQueryRequest"],
@@ -96,8 +97,7 @@ export type QueryResult = components["schemas"]["QueryResult"];
 export type QueryHit = components["schemas"]["QueryHit"];
 export type QueryHitsTotal = components["schemas"]["QueryHitsTotal"];
 export type QueryResponses = components["schemas"]["QueryResponses"];
-/** Stateful transport response; legacy graph values appear only for old graph_searches clients. */
-export type StatefulQueryResponses = components["schemas"]["StatefulQueryResponses"];
+/** Responses from the stateful query endpoint. */
 
 export interface QueryHitsTotalFormatOptions {
   locale?: Intl.LocalesArgument;
@@ -367,23 +367,12 @@ export type GraphShortestPathQuery = components["schemas"]["GraphShortestPathQue
 export type GraphKShortestPaths = components["schemas"]["GraphKShortestPaths"];
 export type GraphKShortestPathsQuery = components["schemas"]["GraphKShortestPathsQuery"];
 export type GraphQuery = components["schemas"]["GraphQuery"];
-/** @deprecated Use GraphQuery through QueryRequest.graph_queries. */
-export type LegacyGraphQuery = components["schemas"]["LegacyGraphQuery"];
-/** @deprecated Compatibility type for LegacyGraphQuery. */
-export type GraphQueryType = components["schemas"]["GraphQueryType"];
-/** @deprecated Compatibility type for LegacyGraphQuery. */
-export type GraphQueryParams = components["schemas"]["GraphQueryParams"];
-/** @deprecated Compatibility type for LegacyGraphQuery. */
-export type PatternStep = components["schemas"]["PatternStep"];
-/** @deprecated Compatibility type for legacy graph result matches. */
-export type PatternMatch = components["schemas"]["PatternMatch"];
 export type GraphResult = components["schemas"]["GraphResult"];
 export type GraphBindingsResult = components["schemas"]["GraphBindingsResult"];
 export type GraphAggregatesResult = components["schemas"]["GraphAggregatesResult"];
 export type GraphNodesResult = components["schemas"]["GraphNodesResult"];
 export type GraphPathResult = components["schemas"]["GraphPathResult"];
 export type GraphPathsResult = components["schemas"]["GraphPathsResult"];
-export type LegacyGraphSearchResult = components["schemas"]["LegacyGraphSearchResult"];
 export type GraphAggregateValue = components["schemas"]["GraphAggregateValue"];
 export type GraphResultStats = components["schemas"]["GraphResultStats"];
 export type GraphExactResultStats = components["schemas"]["GraphExactResultStats"];
@@ -403,7 +392,6 @@ export type GraphRowCountAggregate = components["schemas"]["GraphRowCountAggrega
 export type GraphRowCountTarget = components["schemas"]["GraphRowCountTarget"];
 export type GraphAliasCountAggregate = components["schemas"]["GraphAliasCountAggregate"];
 export type GraphWhereExpression = components["schemas"]["GraphWhereExpression"];
-export type PathWeightMode = components["schemas"]["PathWeightMode"];
 
 // User and permission types
 export type User = components["schemas"]["User"];
@@ -605,6 +593,8 @@ export type AntflyAuth =
 
 // Configuration types for the client
 export interface AntflyConfig {
+  /** Bounded local admission; pass an owner to share capacity across clients. */
+  requestAdmission?: RequestAdmission | RequestAdmissionOptions;
   baseUrl: string;
   headers?: Record<string, string>;
   auth?: AntflyAuth;
@@ -714,7 +704,7 @@ export interface RunResearchJobOptions {
   maxPhasesPerAdvance?: number;
   /** Called with the latest job snapshot after start and after every advance or poll. */
   onJob?: (job: ResearchJob) => void;
-  /** Aborts the polling loop. Does not cancel the durable job itself. */
+  /** Aborts queued/in-flight calls and polling waits. Does not cancel the durable job itself. */
   signal?: AbortSignal;
 }
 

@@ -356,7 +356,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const schema_contract_tests = b.addTest(.{
         .root_module = schema_contract_mod,
         .use_llvm = @import("../../../build_support/embedded/source_owner.zig").llvmBackend(target.result),
-        .filters = selectTestFilters(b, &.{ "relational contract schema parsing uses bounded stack", "relational contract property child traversal", "created nested response allowlists cover generated schemas", "api http public sort capability gate", "logical field public capability ownership" }),
+        .filters = selectTestFilters(b, &.{ "relational contract schema parsing uses bounded stack", "relational contract property child traversal", "created nested response allowlists cover generated schemas", "api http public sort capability gate", "logical field public capability ownership", "schema patch preserves and clears stored v0.3 TTL" }),
     });
     const parser_source = schema_contract_mod.import_table.get("antfly_local_sources").?;
     const parser_selection = b.addOptions();
@@ -2765,7 +2765,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "retrieval agent generation requires a canonical generator when the step is present",
         "retrieval agent authenticated row filter conjoins generated filter",
         "query builder infers graph multi hop pattern from intent",
-        "query builder maps canonical graph queries and ignores legacy expansion",
+        "query builder maps canonical graph queries",
         "retrieval root scan pushes row inclusion and exclusion predicates into one filter",
         "retrieval contains filter treats wildcard operators as literals",
         "api query contract graph evaluation preserves base hit paging and shard windows",
@@ -2912,15 +2912,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "remote canonical graph result stats and aggregate exactness fail closed",
         "api query contract preserves algebraic graph path provenance",
         "api query contract owns the admitted graph wire for exact proxying",
-        "api query contract preserves opaque legacy graph operation names",
-        "graph wire envelope capture normalizes nulls and escaped dialect names",
-        "graph wire envelope validates dialect and exact operation set once",
+
+        "graph wire envelope validates canonical and removed fields",
+        "graph wire envelope validates exact operation set once",
         "graph wire envelope preserves allocator failures",
-        "graph response format uses admitted metadata and fails closed on plan drift",
-        "deprecated graph search preserves its response envelope",
-        "admitted graph dialect drives the owned deprecation signal",
+        "graph response encoding checks admitted operations for plan drift",
+
         "canonical graph contract rejects modes without exact public execution",
-        "generated stateful graph result union decodes pre-discriminator legacy responses",
+
         "api query contract preflight summarizes query lanes and result refs",
         "parse supported graph queries accepts pattern requests",
         "graph node filters reject analyzer-backed text clauses",
@@ -3115,8 +3114,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx schema patch merges at the authority and accepts version zero ETag",
         "httpx relational row query mutation endpoints enforce exact versions and schema epochs",
         "httpx SQL",
-        "api.sql_execution",
-        "api.sql_pgwire",
+        "api.sql.execution.execution.",
+        "api.sql.transport.pgwire.",
         "SQL schema cache",
         "SQL catalog",
         "SQL policy DDL",
@@ -3569,6 +3568,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_lite_native_tests = addFilteredTestRunArtifact(b, lite_native_tests);
     const lite_native_test_step = b.step("lite-native-test", "Run Lite native backend tests");
     lite_native_test_step.dependOn(&run_lite_native_tests.step);
+    const storage_contention_bench = b.addTest(.{
+        .root_module = lite_native_test_mod,
+        .filters = &.{"storage contention benchmark"},
+    });
+    b.step("storage-contention-benchmark", "Measure storage contention, retained SQL widening, lake renewals and HTTP response deadlines")
+        .dependOn(&b.addRunArtifact(storage_contention_bench).step);
     const backup_preflight_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
         .filters = &.{ "backup preflight", "canonical JSON", "lite restore staging", "storage.backup_bundle_io.", "storage.backup_bundle." },
@@ -3750,10 +3755,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const recall_test_step = b.step("antfly-storage-vectorindex-recall-test", "Run HBC vector recall quality tests");
 
+    // Managed Raft snapshot tests and full-cluster VOPR both call the real
+    // storage owner. Isolate their provider links from ordinary unit tests.
+    var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
+    const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
+    @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
     const raft_unit_default_filters = [_][]const u8{ "raft.", "trace files preserve overlapping producers" };
     const raft_unit_tests = b.addTest(.{
         .name = "raft-unit-tests",
-        .root_module = antfly_test_mod,
+        .root_module = full_cluster_vopr_consumer_mod,
         .max_rss = @import("runtime_memory.zig").testCompileMaxRss("raft-unit-tests", b.graph.host.result, target.result, optimize, if (target.result.os.tag == .macos) 12 * 1024 * 1024 * 1024 else 0),
         .filters = selectTestFilters(b, &raft_unit_default_filters),
     });
@@ -4306,7 +4316,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     serverless_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const serverless_runtime_tests = b.addTest(.{
         .root_module = serverless_runtime_test_mod,
-        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher" }),
+        .filters = selectTestFilters(b, &.{ "managed runtime", "background publisher", "serverless named producers" }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_serverless_runtime_tests = addFilteredTestRunArtifact(b, serverless_runtime_tests);
@@ -4456,6 +4466,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // empty local-owner selection or importing a second copy of the engine.
     const run_ordered_rank_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, ordered_tree_tests, &.{"rank cursors"});
     filtered_topk_step.dependOn(&run_ordered_rank_tests.step);
+    const lake_renewal_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/lake_renewal_benchmark.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, lake_renewal_mod, true, true);
+    const remote_renewals = b.addRunArtifact(b.addTest(.{
+        .root_module = lake_renewal_mod,
+        .filters = &.{"remote lake renewal benchmark"},
+    }));
+    remote_renewals.has_side_effects = true;
+    b.step("remote-lake-renewal-benchmark", "Measure lake renewals against ANTFLY_LAKE_BENCH_URI").dependOn(&remote_renewals.step);
     const lake_refinement_bench_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/lake_refinement_bench_root.zig"),
         .target = target,
@@ -5458,20 +5480,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("transaction-runtime-regression-test", "Check transaction identity, recovery clocks, and safe stateless retries").dependOn(&addCuratedTestRunArtifact(b, transaction_runtime_regressions, transaction_runtime_filters).step);
-    // This whole "full cluster"/"production cluster" VOPR family boots the
-    // real metadata and data-plane harness, which reaches the production
-    // storage owner through storage.kernel_owner_client the same way the
-    // server does; VoprIo only swaps the simulated transport underneath it.
-    // Give the family its own clone of antfly_test_mod (not the shared
-    // module every other unit test compiles against) so only these compiles
-    // pull in the storage-kernel/enrichment-compute/inference provider
-    // archives as a link prerequisite. The clone must be recursive (not just
-    // the top-level module): antfly_test_mod reaches usermgr_storage_test_mod,
-    // which imports antfly_test_mod back as "antfly_root", so a shallow clone
-    // would make pkg/antfly/src/root.zig the root of two live modules at once.
-    var full_cluster_vopr_consumer_mod_copies: std.AutoHashMap(*std.Build.Module, *std.Build.Module) = .init(b.allocator);
-    const full_cluster_vopr_consumer_mod = @import("../../../build_support/antfly/test_partitions.zig").cloneModule(b, antfly_test_mod, &full_cluster_vopr_consumer_mod_copies);
-    @import("../../../build_support/embedded/source_owner.zig").adopt(full_cluster_vopr_consumer_mod);
     const vopr_runtime_regression_tests = b.addTest(.{
         .root_module = full_cluster_vopr_consumer_mod,
         .filters = &.{
@@ -6793,6 +6801,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "catalog.domain.",
             "standalone runtime local generator accepts media url data uris",
             "standalone runtime local dense embed preserves borrowed binary media",
+            "standalone inference response cancellation retires host ownership",
+            "standalone provider adapters carry caller progress and document storage",
             "standalone encoded reader ABI round trips borrowed payloads",
             "standalone raster reader ABI preserves borrowed strided pages and identity",
             "standalone runtime local generator preflights mixed resident media exactly",
@@ -6813,7 +6823,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "parse cli accepts HA primary sync policy flags",
             "promoted HA primary retains exact predecessor startup provenance",
             "parse cli accepts HA standby runtime flags",
-            "deprecated --ha-* flags remain aliases for --hot-standby-* flags",
+
             "standalone HA standby replication flags require upstream and slot",
             "standalone HA string classifier distinguishes missing padded and valid values",
             "standalone HA runtime rejects ambiguous role flags",
@@ -6907,7 +6917,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = lib_standalone_runtime_test_mod,
         .filters = &.{"standalone native index owner catalog calls preserve authority and capability barriers"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
-        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
+        .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else if (target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) 14 else 7) * 1024 * 1024 * 1024,
     });
     if (options.antfly_imports.shared_inference_core)
         @import("../../../build_support/embedded/source_owner.zig").registerLocalProvider(native_schema_submission_tests.executable.root_module, options.native_inference);
@@ -7374,11 +7384,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .optimize = optimize,
     }) });
     const run_committed_frame_tests = b.addRunArtifact(committed_frame_tests);
-    const source_admission_codec_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_admission.zig"),
-        .target = target,
-        .optimize = optimize,
-    }) });
+    const source_admission_codec_tests = b.addTest(.{
+        .root_module = docstore_test_mod,
+        .filters = &.{"source admission"},
+    });
     const run_source_admission_codec_tests = b.addRunArtifact(source_admission_codec_tests);
     b.step("source-admission-codec-test", "Verify bounded durable source receipts and pending replay fencing").dependOn(&run_source_admission_codec_tests.step);
     unit_test_step.dependOn(&run_source_admission_codec_tests.step);
@@ -7745,7 +7754,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     antfly_imports.configureEmbedded(b, tables_test_module, true);
     const tabular_tests = b.addTest(.{
         .root_module = tables_test_module,
-        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair" },
+        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5", "page repair", "partial PDF review", "partial generation grounds", "recovery model requires immutable reader pins" },
     });
     b.step("antfly-document-tables-test", "Verify native structured tables and authenticated unit publication")
         .dependOn(&b.addRunArtifact(tabular_tests).step);
@@ -8052,7 +8061,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed graph adjacency cache surrenders optional memory",
         "distributed graph adjacency cache reclaims backing budgets and declines opaque owners",
         "distributed graph adjacency cache parent reclamation respects pins and coordinator accounting",
-        "api query contract legacy graph node filters use retrieval validation",
+
         "api query contract graph permission filters stop denied roots and intermediates",
         "public graph metric borrowed wire",
         "public index contract exposes runtime status metadata",
@@ -8273,6 +8282,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native datetime sort",
             "text doc values sort",
             "text field sort",
+            "text ordered query rejects unresolved stored pattern filters",
             "match_all native",
             "schema keyword doc values",
             "schema numeric",
@@ -8613,20 +8623,20 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-graph-replacement-producer-test", "Verify replacement producer replay, bounded pages and upstream dependencies")
         .dependOn(&addFilteredTestRunArtifact(b, graph_producer_tests).step);
-    const v02_upgrade_tests = b.addTest(.{
+    const storage_fixture_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "schema v02", "schema format-only", "schema epochs", "portable backup", "portable AFB2", "native v02", "native generation manifest", "db v02", "same-version publication", "db restore repair does not complete before regenerated chunk embeddings" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_marker_tests = b.addTest(.{
+    const storage_marker_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{"ensureCompatible"},
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const v02_upgrade_step = b.step("antfly-v02-upgrade-test", "Verify released v0.2.1+ schema/backup fixtures and directory admission");
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_upgrade_tests).step);
-    v02_upgrade_step.dependOn(&addFilteredTestRunArtifact(b, v02_marker_tests).step);
-    lib_storage_test_step.dependOn(v02_upgrade_step);
+    const storage_fixture_step = b.step("antfly-storage-format-fixtures-test", "Verify persisted schema and backup readers and data directory admission");
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_fixture_tests).step);
+    storage_fixture_step.dependOn(&addFilteredTestRunArtifact(b, storage_marker_tests).step);
+    lib_storage_test_step.dependOn(storage_fixture_step);
 
     const relational_index_lifecycle_tests = b.addTest(.{
         .root_module = db_test_mod,
@@ -8813,7 +8823,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const local_maintenance_tests = b.addTest(.{
         .name = "local-maintenance-contract-tests",
         .root_module = antfly_test_mod,
-        .filters = &.{ "storage.source_authority.", "storage.db.promotion_runtime.", "storage.db.artifact_publication_transport.", "storage.db.artifact_producer_scheduler.", "storage.db.publication_outbox_recovery.", "storage.db.document_child_range_manifest.", "storage.db.document_child_range_effects.", "storage.db.document_child_range_outbox.", "storage.db.quarantine_recovery.", "storage.db.independent_maintenance.", "storage.db.index_repair_scheduler.", "storage.db.graph_cleanup_owner.", "storage.db.native_projection_owner.", "storage.db.runtime_restart_owner.", "storage.db.cleanup_job_owner.", "storage.db.query_visibility.", "storage.db.source_pin_cleanup_owner.", "storage.db.applied_sequence_coalescer.", "storage.db.bulk_ingest_session.", "storage.db.target_advance_tracker.", "storage.db.schema_reconcile_owner.", "storage.db.dense_catch_up_session_owner.", "storage.db.enrichment_runtime_owner.", "storage.db.coalesced_job_admission.", "storage.db.dense_publication_admission.", "storage.db.local_runtime_owner.", "storage.db.embedding_activity_cache.", "storage.db.managed_admission_owner.", "storage.db.result_collectors.", "storage.db.materialized_sources.", "storage.db.graph_restore_materialization.", "storage.db.status_projection.", "storage.db.document_collectors.", "storage.db.graph_field_plan.", "storage.db.owned_keys.", "storage.db.read_projection.", "storage.db.replay_vector_collectors.", "storage.db.publication_recovery_owner.", "ownership init releases", "generator config ownership" },
+        .filters = &.{ "storage.source_authority.", "storage.db.promotion_runtime.", "storage.db.artifact_publication_transport.", "storage.db.artifact_producer_scheduler.", "storage.db.publication_outbox_recovery.", "storage.db.document_child_range_manifest.", "storage.db.document_child_range_effects.", "storage.db.document_child_range_outbox.", "storage.db.quarantine_recovery.", "storage.db.independent_maintenance.", "storage.db.native_query_warming.", "storage.db.index_repair_scheduler.", "storage.db.graph_cleanup_owner.", "storage.db.native_projection_owner.", "storage.db.runtime_restart_owner.", "storage.db.cleanup_job_owner.", "storage.db.query_visibility.", "storage.db.source_pin_cleanup_owner.", "storage.db.applied_sequence_coalescer.", "storage.db.bulk_ingest_session.", "storage.db.target_advance_tracker.", "storage.db.schema_reconcile_owner.", "storage.db.dense_catch_up_session_owner.", "storage.db.enrichment_runtime_owner.", "storage.db.coalesced_job_admission.", "storage.db.dense_publication_admission.", "storage.db.local_runtime_owner.", "storage.db.embedding_activity_cache.", "storage.db.managed_admission_owner.", "storage.db.result_collectors.", "storage.db.materialized_sources.", "storage.db.graph_restore_materialization.", "storage.db.status_projection.", "storage.db.document_collectors.", "storage.db.graph_field_plan.", "storage.db.owned_keys.", "storage.db.read_projection.", "storage.db.replay_vector_collectors.", "storage.db.publication_recovery_owner.", "ownership init releases", "generator config ownership" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_local_maintenance_tests = addCuratedTestRunArtifact(b, local_maintenance_tests, local_maintenance_tests.filters);

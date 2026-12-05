@@ -18,6 +18,36 @@
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod request_admission;
+#[cfg(not(target_arch = "wasm32"))]
+pub use request_admission::{
+    ClientCapacityError, RequestAdmission, RequestAdmissionConfig, RequestAdmissionStats,
+    client_capacity_error,
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Client {
+    /// Share a bounded request owner with this handle. Existing clones retain
+    /// their previous owner; clones created afterward share the supplied owner.
+    pub fn with_request_admission(mut self, admission: RequestAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub fn request_admission(&self) -> Option<&RequestAdmission> {
+        self.admission.as_ref()
+    }
+
+    /// Reject new and queued requests across every handle sharing this owner.
+    /// Active response bodies retain capacity until EOF, failure or drop.
+    pub fn close(&self) {
+        if let Some(owner) = &self.admission {
+            owner.close();
+        }
+    }
+}
+
 pub const MAX_ARTIFACT_SOURCES: usize = 64;
 
 #[test]
@@ -613,6 +643,16 @@ pub fn new_client(base_url: &str, http_client: reqwest::Client) -> Client {
     Client::new_with_client(&normalize_base_url(base_url), http_client)
 }
 
+fn owned_http_client_builder() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    #[cfg(not(target_arch = "wasm32"))]
+    let builder = builder
+        .pool_max_idle_per_host(RequestAdmissionConfig::default().max_active)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never());
+    builder
+}
+
 pub fn new_client_with_token(
     base_url: &str,
     token: &str,
@@ -622,7 +662,7 @@ pub fn new_client_with_token(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
-    let http_client = reqwest::Client::builder()
+    let http_client = owned_http_client_builder()
         .default_headers(headers)
         .build()?;
     Ok(new_client(base_url, http_client))
@@ -661,51 +701,13 @@ pub fn validate_create_index_request_relationships(
         }
         Some("embeddings") => {
             if has_sources {
-                for field in [
-                    "external",
-                    "field",
-                    "template",
-                    "chunker",
-                    "embedding_name",
-                    "source_artifact_name",
-                ] {
+                for field in ["external", "field", "template", "chunker"] {
                     if relationship_field_active(object, field) {
                         return Err(IndexConfigError(format!(
                             "index sources cannot be combined with {field}"
                         )));
                     }
                 }
-            }
-            if relationship_field_active(object, "source_artifact_name")
-                && !relationship_field_active(object, "embedding_name")
-            {
-                return Err(IndexConfigError(
-                    "embedding source_artifact_name requires a non-empty embedding_name".into(),
-                ));
-            }
-            if let (Some(embedding_name), Some(source_artifact_name), Some(enrichments)) = (
-                object
-                    .get("embedding_name")
-                    .and_then(serde_json::Value::as_str),
-                object
-                    .get("source_artifact_name")
-                    .and_then(serde_json::Value::as_str),
-                object
-                    .get("enrichments")
-                    .and_then(serde_json::Value::as_array),
-            ) && enrichments.iter().any(|candidate| {
-                candidate.get("kind").and_then(serde_json::Value::as_str) == Some("embedding")
-                    && candidate.get("name").and_then(serde_json::Value::as_str)
-                        == Some(embedding_name)
-                    && candidate
-                        .get("source_artifact_name")
-                        .and_then(serde_json::Value::as_str)
-                        != Some(source_artifact_name)
-            }) {
-                return Err(IndexConfigError(
-                    "embedding source_artifact_name must match the authoritative embedding enrichment"
-                        .into(),
-                ));
             }
         }
         _ => {}
@@ -767,7 +769,6 @@ impl Default for types::CreateEmbeddingsIndexRequest {
             dimension: None,
             distance_metric: None,
             embedder: None,
-            embedding_name: None,
             enrichments: Vec::new(),
             execution: None,
             external: false,
@@ -781,7 +782,6 @@ impl Default for types::CreateEmbeddingsIndexRequest {
             publication_policy: Some(types::IndexPublicationPolicy::Progressive),
             quantization_bits: None,
             quantization_refine: None,
-            source_artifact_name: None,
             sources: None,
             sparse: false,
             template: None,
@@ -808,7 +808,6 @@ impl Default for types::CreateGraphIndexRequest {
             summarizer: None,
             template: None,
             ttl: None,
-            ttl_duration: None,
             type_: types::CreateGraphIndexRequestType::Graph,
             version: 0,
         }
@@ -947,8 +946,7 @@ mod tests {
         GraphTemplateOrNumber, antfly_embedder, artifact_embedding_index_config,
         artifact_full_text_index_config, artifact_full_text_index_config_for_sources,
         artifact_full_text_index_config_with_options, graph_index_sources, normalize_base_url,
-        types, validate_create_index_request_relationships,
-        validate_create_table_request_relationships,
+        types, validate_create_table_request_relationships,
     };
 
     #[test]
@@ -1162,52 +1160,12 @@ mod tests {
     }
 
     #[test]
-    fn create_index_relationship_validator_rejects_orphaned_source_artifact() {
-        let invalid: types::CreateIndexRequest = types::CreateEmbeddingsIndexRequest {
-            source_artifact_name: Some("chunks_v1".parse().expect("valid artifact name")),
-            ..Default::default()
-        }
-        .into();
-        let error = validate_create_index_request_relationships(&invalid)
-            .expect_err("source artifact must require embedding name");
-        assert!(error.to_string().contains("embedding_name"));
-
-        let valid: types::CreateIndexRequest = types::CreateEmbeddingsIndexRequest {
-            embedding_name: Some("dense_v1".parse().expect("valid embedding name")),
-            source_artifact_name: Some("chunks_v1".parse().expect("valid artifact name")),
-            ..Default::default()
-        }
-        .into();
-        validate_create_index_request_relationships(&valid)
-            .expect("released v0.2 singular form remains valid");
-
-        let mismatch: types::CreateIndexRequest = serde_json::from_value(serde_json::json!({
-            "type": "embeddings",
-            "embedding_name": "dense_v1",
-            "source_artifact_name": "wrong_chunks_v1",
-            "enrichments": [{
-                "name": "dense_v1",
-                "kind": "embedding",
-                "source_artifact_name": "chunks_v1"
-            }]
-        }))
-        .expect("deserialize mismatched request fixture");
-        let error = validate_create_index_request_relationships(&mismatch)
-            .expect_err("inline enrichment mismatch must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("authoritative embedding enrichment")
-        );
-    }
-
-    #[test]
     fn create_table_relationship_validator_scopes_inline_index_errors() {
         let request: types::CreateTableRequest = serde_json::from_value(serde_json::json!({
             "indexes": {
                 "semantic": {
                     "type": "embeddings",
-                    "source_artifact_name": "document_chunks_v1"
+                    "sources": [{"artifact": "dense"}], "field": "text"
                 }
             }
         }))
@@ -1216,7 +1174,7 @@ mod tests {
         let error = validate_create_table_request_relationships(&request)
             .expect_err("inline index must be validated before transport");
         assert!(error.to_string().contains("semantic"));
-        assert!(error.to_string().contains("embedding_name"));
+        assert!(error.to_string().contains("field"));
     }
 
     #[test]

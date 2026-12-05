@@ -3151,7 +3151,7 @@ fn Engine(comptime Context: type) type {
                     // that lane before admitting build payloads, not after OOM.
                     const retained = self.engine.context.limits.retained_bytes;
                     const build_bytes = if (!shared and self.engine.context.spill != null) retained - retained / 4 else retained;
-                    self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill });
+                    self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                     if (!shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
                     var scratch = std.heap.ArenaAllocator.init(self.engine.context.alloc);
                     defer scratch.deinit();
@@ -3677,7 +3677,7 @@ fn Engine(comptime Context: type) type {
                             if (operation.membership != null) {
                                 self.membership_index = try operators.TupleMembership.create(self.engine.context.alloc, operation.right_keys.len, .{ .rows = self.engine.context.limits.scan_rows, .bytes = self.engine.context.limits.retained_bytes / 16, .work = self.engine.context.limits.scan_rows *| 64 }, .{ .ptr = self.engine, .call = Iterator.membershipCheckpoint });
                             } else if (!join.factor_only) {
-                                self.join_hash = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = self.engine.context.limits.retained_bytes / 16, .spill = self.engine.context.spill });
+                                self.join_hash = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = self.engine.context.limits.retained_bytes / 16, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
                             }
                             var page_arena = std.heap.ArenaAllocator.init(self.engine.context.alloc);
                             defer page_arena.deinit();
@@ -3937,9 +3937,15 @@ fn Engine(comptime Context: type) type {
                 return self.ordinal == 0 and self.pending_failure == null and self.iterator.pages == 0 and
                     !self.iterator.apply_mode and self.iterator.recursive_id == null;
             }
+            fn hasWeightProducer(self: *const Adapter) bool {
+                for (self.engine.cursors) |cursor| {
+                    if (cursor.enable_weights != null or cursor.enable_aggregate_weights != null) return true;
+                }
+                return false;
+            }
             fn enableWeights(ptr: *anyopaque, multiplicity: catalog.Multiplicity) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or !self.hasWeightProducer()) return false;
                 const a = self.engine.context.arena;
                 const fields = self.requested_fields orelse blk: {
                     const names = try a.alloc([]const u8, self.iterator.node.columns.len);
@@ -3958,7 +3964,7 @@ fn Engine(comptime Context: type) type {
             }
             fn enableGroups(ptr: *anyopaque, requests: []const catalog.AggregateWeight, orders: []const @import("cypher").runtime.NodeCursor.GroupOrder, grouped: *operators.Grouped) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or self.engine.cursors.len == 0) return false;
                 const plan = (try @import("weighted_relation.zig").Plan.initWithParameters(self.engine.context.arena, self.iterator.node, requests, self.engine.cursors, self.engine.context.parameters)) orelse return false;
                 if (plan.terminal != .scan) return false;
                 for (plan.physical) |request| if (request.observer == null) return false;
@@ -3968,7 +3974,7 @@ fn Engine(comptime Context: type) type {
             }
             fn enableAggregateWeights(ptr: *anyopaque, requests: []const catalog.AggregateWeight) !bool {
                 const self: *Adapter = @ptrCast(@alignCast(ptr));
-                if (!self.untouched()) return false;
+                if (!self.untouched() or !self.hasWeightProducer()) return false;
                 const plan = (try @import("weighted_relation.zig").Plan.initWithParameters(self.engine.context.arena, self.iterator.node, requests, self.engine.cursors, self.engine.context.parameters)) orelse return false;
                 const reader = try WeightedReader.create(self.engine, plan);
                 if (!reader.compressed) {

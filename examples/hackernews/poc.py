@@ -371,12 +371,11 @@ def wait_for_index(
         status = read_status()
         observed["last_status"] = status
         detail = status.get("status", {})
-        readiness = detail.get("readiness", {})
         if now() >= deadline:
             raise RuntimeError(
                 "Index not queryable within the build deadline: " + json.dumps(status)
             )
-        if readiness.get("queryable"):
+        if detail.get("milestones", {}).get("queryable", {}).get("reached"):
             return status
         code = detail.get("error")
         # Older engines label these coordinator-retryable failures failed.
@@ -408,9 +407,9 @@ def wait_for_index(
             "SendFailed",
             "StorageReadTemporarilyUnavailable",
         }
-        if readiness.get("state") == "failed" and not retryable:
+        if detail.get("readiness_state") == "failed" and not retryable:
             raise RuntimeError("Index construction failed: " + json.dumps(status))
-        if retryable and readiness.get("state") in {"failed", "pending"}:
+        if retryable and detail.get("readiness_state") in {"failed", "pending"}:
             # Preserve diagnostics from corrected engines too, where pending
             # status accurately reports recovery instead of terminating it.
             elapsed = round(now() - started, 2)
@@ -1140,9 +1139,9 @@ def main():
             metadata_status[column] = call(
                 "GET", "/tables/hn_archive_poc/indexes/" + column + "_idx"
             )
-            assert metadata_status[column]["status"]["readiness"]["queryable"], (
-                metadata_status[column]
-            )
+            assert metadata_status[column]["status"]["milestones"]["queryable"][
+                "reached"
+            ], metadata_status[column]
         phase = "row_count"
         publication_io = publication_profile(
             publication_metrics_before,
@@ -1177,7 +1176,7 @@ def main():
             start()
         if not args.disable_navigation_warming:
             readiness = call("GET", "/tables/hn_archive_poc/indexes/body_text")
-            assert readiness["status"]["readiness"]["queryable"], readiness
+            assert readiness["status"]["milestones"]["queryable"]["reached"], readiness
         if args.disable_navigation_warming and not args.immediate_first_query:
             baseline_metrics = lake_metrics()
             assert (

@@ -88,8 +88,8 @@ for the hosted onboarding flow, scale limits, and qualification requirements.
 antfly-source sync --config sources.json \
   --state-dir /var/lib/antfly-sources --catalog-out ./catalog.json
 
-export ANTFLY_GREP_TABLE_TOKEN="$ANTFLY_READ_KEY"
-antfly-grep --source-catalog ./catalog.json --source manuals 'retry budget'
+export GREPAF_TABLE_TOKEN="$ANTFLY_READ_KEY"
+grepaf --source-catalog ./catalog.json --source manuals 'retry budget'
 ```
 
 ### Coverage reports and quarantine
@@ -267,7 +267,7 @@ runner also retains a private mirror in its state directory for recovery.
 
 ```sh
 antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources
-antfly-grep --source-endpoint https://antfly.example/db/v1 \
+grepaf --source-endpoint https://antfly.example/db/v1 \
   --source manuals 'retry budget'
 ```
 
@@ -363,7 +363,7 @@ Colony preserves its job manifests, attempt fences, and ownership ledger, retiri
 legacy rows only after their replacement is query-visible. Source IDs must remain
 stable, and overlapping writers for the same source must be serialized (the
 standalone state lock or Colony's job admission). Distinct sources can sync
-independently. `antfly-grep` continues to use the catalog and ordinary queries;
+independently. `grepaf` continues to use the catalog and ordinary queries;
 it does not schedule ingestion.
 
 
@@ -449,13 +449,13 @@ or authorized-user tokens without scope proof cannot authorize cached Drive data
 ## Local native end-to-end qualification
 
 The regular Go suite uses HTTP protocol fixtures. To exercise the real database,
-first build `antfly` and `antfly-grep` from the same checkout, start a dedicated
+first build `antfly` and `grepaf` from the same checkout, start a dedicated
 loopback-only standalone, and pass its API to the opt-in test:
 
 ```sh
 # From zig/, using the repository's supported compiler and worktree caches:
 make build
-zig build grep -Dgrep-only=true
+zig build grepaf -Dgrep-only=true
 # Start in a separate terminal; keep all server state inside this worktree.
 source_e2e_dir="$PWD/../.cache/source-e2e"
 mkdir -p "$source_e2e_dir"
@@ -471,7 +471,7 @@ EOF
 
 # From go/pkg/sources/:
 ANTFLY_SOURCES_E2E_URL=http://127.0.0.1:18080/db/v1 \
-ANTFLY_GREP_TEST_BINARY="$PWD/../../../zig/zig-out/bin/antfly-grep" \
+GREPAF_TEST_BINARY="$PWD/../../../zig/zig-out/bin/grepaf" \
 GOWORK=off GOEXPERIMENT=simd go test -v -run '^TestLocalAntflySourcePipeline$' -timeout 20m
 ```
 
@@ -761,7 +761,7 @@ versioned URL. For URL-based media embeddings use
 `template: "{{remoteMedia url=content.resource.uri}}"`. Model-aware chunking consumes the
 `content.resource` source-reference object through a JSON-producing source template.
 Do not configure the literal field name `content.resource.uri` as a field selector.
-Text-only consumers such as `antfly-grep` should continue selecting text sources.
+Text-only consumers such as `grepaf` should continue selecting text sources.
 Publication readiness proves the canonical row is query-visible; downstream
 embedding/extraction completion is observed through Antfly's normal index status.
 
@@ -773,7 +773,7 @@ A PDF extraction producer for the canonical media envelope uses:
   "kind": "asset",
   "template": "{{content.resource.uri}}",
   "content_type": "application/json",
-  "producer_json": "{\"type\":\"document_extraction\",\"config\":{}}"
+  "producer": {"type":"document_extraction","config":{}}
 }
 ```
 
@@ -1078,7 +1078,7 @@ its own error details. Successful sources are kept and can converge on rerun.
 
 ## Native source records and searchable artifacts
 
-Source runs now publish the consumer-independent [v3 envelope](../../../zig/pkg/antfly-grep/schema/document-v3.json):
+Source runs now publish the consumer-independent [v3 envelope](../../../zig/pkg/grepaf/schema/document-v3.json):
 
 ```json
 {
@@ -1163,7 +1163,7 @@ No automatic deletion of old Grepstein projection tables or buckets occurs.
 Build the local server and grep in the worktree, then run:
 
 ```sh
-(cd zig && zig build antfly grep -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
+(cd zig && zig build antfly grepaf -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
 bash scripts/smoke_native_sources.sh
 ```
 
@@ -1189,7 +1189,7 @@ checkpoint identities fail before content publication.
 See [Source search streams and native processing](../../../docs/design/source-search-streams.md)
 for search_version=2, semantic-only media, complete query compatibility, external
 vector admission, generic artifact discovery, standalone processing/search commands,
-Colony integration and the model-free local fixture. Legacy TextStream declarations
+Colony integration and the model-free local fixture. Version 1 stream declarations
 remain supported; processing configuration does not change acquisition identity.
 
 ## Source knowledge

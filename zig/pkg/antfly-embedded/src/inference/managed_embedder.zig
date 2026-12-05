@@ -4290,7 +4290,7 @@ fn embeddingEnrichmentExpectedDimensions(value: std.json.Value) !u32 {
 fn resolveArtifactBackedEmbeddingDimensions(
     index_value: std.json.Value,
     catalog_root: std.json.Value,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
 ) !u32 {
     var resolved: ?u32 = null;
     var source_count: usize = 0;
@@ -4406,9 +4406,7 @@ fn semanticProducerComparisonConfigJsonAlloc(
         task_encoding: ?[]const u8 = null,
         input_type: ?[]const u8 = null,
         truncate: ?[]const u8 = null,
-        query_input_type: ?[]const u8 = null,
-        document_input_type: ?[]const u8 = null,
-        query_instruction: ?[]const u8 = null,
+        retrieval: ?embeddings_openapi.EmbeddingRetrievalConfig = null,
         model_identity: ?[]const u8 = null,
     };
     const optionalString = struct {
@@ -4426,6 +4424,11 @@ fn semanticProducerComparisonConfigJsonAlloc(
     // location from the comparison process's environment.
     const pinned_region = try optionalString(object, "region");
     const vertex = std.mem.eql(u8, provider.string, "vertex");
+    const retrieval: embeddings_openapi.EmbeddingRetrievalConfig = .{
+        .query_input_type = try optionalString(object, "query_input_type"),
+        .document_input_type = try optionalString(object, "document_input_type"),
+        .query_instruction = try optionalString(object, "query_instruction"),
+    };
     return try std.json.Stringify.valueAlloc(alloc, SemanticExecutionConfig{
         .provider = provider.string,
         .model = model.string,
@@ -4437,9 +4440,7 @@ fn semanticProducerComparisonConfigJsonAlloc(
         .task_encoding = try optionalString(object, "task_encoding"),
         .input_type = try optionalString(object, "input_type"),
         .truncate = try optionalString(object, "truncate"),
-        .query_input_type = try optionalString(object, "query_input_type"),
-        .document_input_type = try optionalString(object, "document_input_type"),
-        .query_instruction = try optionalString(object, "query_instruction"),
+        .retrieval = if (retrieval.query_input_type != null or retrieval.document_input_type != null or retrieval.query_instruction != null) retrieval else null,
         .model_identity = try optionalString(object, "model_identity"),
     }, .{ .emit_null_optional_fields = false });
 }
@@ -4453,7 +4454,7 @@ fn buildArtifactManagedEmbeddingEntryFromProducerValue(
     alloc: std.mem.Allocator,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     producer: std.json.Value,
     options: InitOptions,
 ) !ArtifactManagedEmbeddingEntry {
@@ -4488,7 +4489,7 @@ fn buildArtifactManagedEmbeddingEntry(
     root: std.json.Value,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     options: InitOptions,
 ) !ArtifactManagedEmbeddingEntry {
     var enrichment: ?std.json.Value = null;
@@ -4556,7 +4557,7 @@ fn validateEmbeddingEnrichmentProducerValue(
     // encode dense/sparse shape. The complete consumer validation supplies the
     // actual shape later; one dimension is sufficient for parse-only checks.
     const sparse = producer_sparse orelse false;
-    const cfg: indexes_openapi.EmbeddingsIndexConfig = .{
+    const cfg: EmbeddingRecipe = .{
         .dimension = if (sparse) null else enrichment_dims orelse 1,
         .sparse = sparse,
         .embedding_name = enrichment_name,
@@ -5262,7 +5263,7 @@ fn registerArtifactManagedEmbeddingLookup(
     root: std.json.Value,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     options: InitOptions,
     entries: *std.ArrayListUnmanaged(ManagedEmbeddingEntry),
 ) !void {
@@ -5622,7 +5623,7 @@ const ScopedEmbeddingHttp = struct {
 fn buildManagedEmbeddingEntry(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     options: InitOptions,
     dimensions: u32,
@@ -6037,7 +6038,7 @@ fn isAntflyProvider(provider: ProviderKind) bool {
     return provider == .antfly;
 }
 
-fn resolveDeclaredEmbeddingDimensions(cfg: indexes_openapi.EmbeddingsIndexConfig) !?u32 {
+fn resolveDeclaredEmbeddingDimensions(cfg: EmbeddingRecipe) !?u32 {
     if (cfg.dimension) |dimension| {
         return std.math.cast(u32, dimension) orelse error.InvalidCreateTableRequest;
     }
@@ -6060,7 +6061,7 @@ fn resolveDeclaredEmbeddingDimensions(cfg: indexes_openapi.EmbeddingsIndexConfig
     return null;
 }
 
-fn resolveDeclaredEmbeddingDimensionsRequired(cfg: indexes_openapi.EmbeddingsIndexConfig) !u32 {
+fn resolveDeclaredEmbeddingDimensionsRequired(cfg: EmbeddingRecipe) !u32 {
     return (try resolveDeclaredEmbeddingDimensions(cfg)) orelse error.InvalidCreateTableRequest;
 }
 
@@ -6091,7 +6092,7 @@ pub fn denseModelCapabilities(
 fn resolveEmbeddingDimensionsForManagedConfig(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     options: InitOptions,
 ) !u32 {
@@ -6108,7 +6109,7 @@ fn resolveEmbeddingDimensionsForManagedConfig(
 fn resolveEmbeddingDimensionsForManagedConfigWithSemanticBinding(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
     semantic_binding: ?CatalogSemanticExecutionBinding,
@@ -6130,7 +6131,7 @@ fn resolveEmbeddingDimensionsForManagedConfigWithSemanticBinding(
 fn resolveEmbeddingDimensionsForManagedConfigWithValidation(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
     validation: DimensionProbeValidation,
@@ -6153,7 +6154,7 @@ fn resolveEmbeddingDimensionsForManagedConfigWithValidation(
 fn validateSparseEmbeddingForManagedConfig(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
 ) !void {
@@ -6184,7 +6185,7 @@ fn validateSparseEmbeddingOnce(alloc: std.mem.Allocator, entry: *const ManagedEm
 
 fn resolveEmbeddingDimensionsForEntry(
     alloc: std.mem.Allocator,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     entry: *const ManagedEmbeddingEntry,
     probe_retry_budget_ns: ?u64,
 ) !u32 {
@@ -6435,11 +6436,21 @@ fn inferEmbeddingDimensionsFromEntry(
     return std.math.cast(u32, vector.len) orelse error.InvalidCreateTableRequest;
 }
 
+// Existing catalogs can contain the v0.3 single-artifact recipe.
+const EmbeddingRecipe = blk: {
+    const current = @typeInfo(indexes_openapi.EmbeddingsIndexConfig).@"struct";
+    const stored = @typeInfo(struct {
+        embedding_name: ?[]const u8 = null,
+        source_artifact_name: ?[]const u8 = null,
+    }).@"struct";
+    break :blk @Struct(.auto, null, current.field_names ++ stored.field_names, current.field_types ++ stored.field_types, current.field_attrs ++ stored.field_attrs);
+};
+
 fn parseEmbeddingsIndexConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
-) !std.json.Parsed(indexes_openapi.EmbeddingsIndexConfig) {
-    return try std.json.parseFromValue(indexes_openapi.EmbeddingsIndexConfig, alloc, value, .{
+) !std.json.Parsed(EmbeddingRecipe) {
+    return try std.json.parseFromValue(EmbeddingRecipe, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -6463,12 +6474,29 @@ fn parseEmbedderConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !embeddings_types.Config {
+    if (value != .object) return error.InvalidEmbedderConfig;
     const parsed = try std.json.parseFromValue(embeddings_openapi.EmbedderConfig, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
     defer parsed.deinit();
-    return try embeddings_types.configFromOpenApi(alloc, parsed.value);
+    var config = parsed.value;
+    // Released recipes stored the role settings at the root. Preserve the
+    // exact strings when reconstructing their semantic identity.
+    var retrieval = config.retrieval orelse embeddings_openapi.EmbeddingRetrievalConfig{};
+    inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
+        if (value.object.get(field)) |old| {
+            if (old != .null) {
+                if (old != .string) return error.InvalidEmbedderConfig;
+                if (@field(retrieval, field)) |nested| {
+                    if (!std.mem.eql(u8, nested, old.string)) return error.InvalidEmbedderConfig;
+                }
+                @field(retrieval, field) = old.string;
+            }
+        }
+    }
+    config.retrieval = retrieval;
+    return try embeddings_types.configFromOpenApi(alloc, config);
 }
 
 fn resolveEmbedderRequestsPerMinute(value: std.json.Value, provider: ProviderKind) !u32 {
@@ -8280,6 +8308,23 @@ pub fn testEmbeddingTaskRouting() !void {
     try std.testing.expectEqualStrings("search_query", config.query_input_type);
     try std.testing.expectEqualStrings("search_document", config.document_input_type);
     try std.testing.expectEqualStrings("", config.query_instruction);
+
+    // A released inline config and its canonical replacement describe the
+    // same vector space and must reproduce the same stored identity bytes.
+    const old_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"embeddings","dimension":16,"field":"body","embedder":{"provider":"cohere","model":"embed-v4.0","query_input_type":"search_query","document_input_type":"search_document"}}
+    , .{});
+    defer old_index.deinit();
+    const new_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"embeddings","dimension":16,"field":"body","embedder":{"provider":"cohere","model":"embed-v4.0","retrieval":{"query_input_type":"search_query","document_input_type":"search_document"}}}
+    , .{});
+    defer new_index.deinit();
+    const old_identity = try embeddingSemanticProducerJsonAlloc(std.testing.allocator, old_index.value);
+    defer std.testing.allocator.free(old_identity);
+    const new_identity = try embeddingSemanticProducerJsonAlloc(std.testing.allocator, new_index.value);
+    defer std.testing.allocator.free(new_identity);
+    try std.testing.expect(std.mem.indexOf(u8, old_identity, "\"query_input_type\":\"search_query\"") != null);
+    try std.testing.expectEqualStrings(old_identity, new_identity);
 
     var antfly_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF","retrieval":{"query_instruction":"retrieve passages"}}
@@ -13081,7 +13126,7 @@ test "managed embedder Cloudflare configuration survives every allocation failur
 
 test "managed embedder Cloudflare index declarations retain fixed dimensions" {
     for ([_]bool{ true, false }) |alias| {
-        const config = indexes_openapi.EmbeddingsIndexConfig{ .embedder = .{ .cloudflare_embedder_config = .{
+        const config = EmbeddingRecipe{ .embedder = .{ .cloudflare_embedder_config = .{
             .provider = "cloudflare",
             .account_id = "account",
             .model = "@cf/baai/bge-base-en-v1.5",

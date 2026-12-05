@@ -20,6 +20,7 @@
 // that dispatches to the matching profile shim for direct uses.
 
 const std = @import("std");
+pub const panic = @import("web/diagnostics.zig").panic;
 const web_profile = @import("web/profile.zig");
 const exports_profile = if (web_profile.is_wasm64)
     @import("web/exports_wasm64.zig")

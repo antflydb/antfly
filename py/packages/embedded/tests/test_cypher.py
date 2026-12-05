@@ -829,6 +829,7 @@ def test_artifact_assertions_preserve_ownership_and_producer_identity(require_na
                     "sync_level": "full_index",
                 }
             )
+            table.run_until_idle()
         relationships = database.cypher_json("g", {"query": "MATCH ()-[r:LINK]->() RETURN r"})["rows"]
         assert len(relationships) == 3
         assert {row[0]["value"]["ownership"] for row in relationships} == {"artifact"}

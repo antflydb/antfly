@@ -1,0 +1,95 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from functools import partial
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+
+def test_open_loop_counts_offers_independently_of_replies():
+    psycopg = pytest.importorskip("psycopg")
+    from bench_pgwire_density import run_open_loop
+
+    class DeferredWorker:
+        # Hold the worker until the producer has finished. This makes queue
+        # overflow and the exact number of replies independent of wall time.
+        def submit(self, fn, client):
+            return SimpleNamespace(result=partial(fn, client))
+
+    class Client:
+        calls = 0
+
+        def execute(self, sql):
+            assert sql == "SELECT 1"
+            self.calls += 1
+            if self.calls == 2:
+                raise psycopg.errors.TooManyConnections()
+            return SimpleNamespace(fetchone=lambda: (1,))
+
+    result = run_open_loop(DeferredWorker(), [Client()], 5, 0.01, 2)
+    assert result["offered"] == 5
+    assert result["started"] == result["peak_queued"] == 2
+    assert result["completed"] == result["refused"] == 1
+    assert result["refused_by_sqlstate"] == {"53300": 1}
+    assert result["dropped"] == 3
+    assert result["client_queue"]["count"] == result["start_to_reply"]["count"] == 2
+    assert result["offer_to_completion"]["count"] == 1
+
+
+@pytest.mark.parametrize("keep_query_in_flight", [False, True])
+def test_completion_requires_overlapping_queries(monkeypatch, keep_query_in_flight):
+    psycopg = pytest.importorskip("psycopg")
+    from bench_pgwire_density import complete_under_pressure
+
+    monkeypatch.setattr(psycopg, "ClientCursor", nullcontext)
+    in_flight, committed, rolled_back = Event(), Event(), Event()
+
+    def refuse(sql):
+        assert sql == "SELECT 1"
+        if keep_query_in_flight:
+            assert in_flight.wait(5)
+        raise psycopg.errors.TooManyConnections()
+
+    def query(sql):
+        assert sql == "SELECT 1"
+        in_flight.set()
+        assert committed.wait(5) and rolled_back.wait(5)
+        return SimpleNamespace(fetchone=lambda: (1,))
+
+    held = SimpleNamespace(
+        execute=lambda sql: committed.set() if sql == "COMMIT" else None
+    )
+    peer = SimpleNamespace(
+        execute=lambda sql: rolled_back.set() if sql == "ROLLBACK" else None
+    )
+    clients = [SimpleNamespace(execute=refuse)]
+    if keep_query_in_flight:
+        clients.append(SimpleNamespace(execute=query))
+    args = SimpleNamespace(queries=1, offer_interval_ms=1, offer_queue=2)
+    with ThreadPoolExecutor(len(clients) + 2) as workers:
+        if not keep_query_in_flight:
+            with pytest.raises(
+                RuntimeError, match="overlapping both COMMIT and ROLLBACK"
+            ):
+                complete_under_pressure(workers, held, peer, clients, args)
+            return
+        result = complete_under_pressure(workers, held, peer, clients, args)
+    assert result["commit_overlapping_queries"] == 1
+    assert result["peer_rollback_overlapping_queries"] == 1
+    assert result["arrivals"]["completed"] == result["arrivals"]["refused"] == 1

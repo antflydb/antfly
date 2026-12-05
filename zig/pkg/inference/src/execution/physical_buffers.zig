@@ -3742,7 +3742,7 @@ pub const Frame = struct {
             }
             self.assigned[index] = try selected.prepareAssigned(.{ .allocator = self.pool.allocator, .invocation = &invocation, .output = assigned.slot });
             if (cb.kind() == .cuda and selected.vtable.prepare_assigned != null and self.assigned[index] == null) return error.UnsupportedDenseSchedule;
-            if (self.assigned[index] == null and self.native_program_call_indices.len != 0) {
+            if (@import("build_options").enable_native and self.assigned[index] == null and self.native_program_call_indices.len != 0) {
                 var program_invocation = invocation;
                 const stored_kernel = &self.pool.kernels[index].?;
                 program_invocation.operator_plan = if (stored_kernel.operator_plan) |*plan| plan else null;

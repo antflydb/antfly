@@ -701,11 +701,11 @@ fn artifactFlag(raw: []const u8) ?ArtifactFlag {
         .{ "--target-root", .target_root },
         .{ "--capture-root", .capture_root },
         .{ "--slot-activation-receipt", .slot_activation_receipt },
-        .{ "--ha-cluster-id", .hot_standby_cluster_id },
-        .{ "--ha-shard-id", .hot_standby_shard_id },
-        .{ "--ha-table-id", .hot_standby_table_id },
-        .{ "--ha-timeline-id", .hot_standby_timeline_id },
-        .{ "--ha-epoch", .hot_standby_epoch },
+        .{ "--cluster-id", .hot_standby_cluster_id },
+        .{ "--shard-id", .hot_standby_shard_id },
+        .{ "--table-id", .hot_standby_table_id },
+        .{ "--timeline-id", .hot_standby_timeline_id },
+        .{ "--epoch", .hot_standby_epoch },
         .{ "--minimum-checkpoint-lsn", .minimum_checkpoint_lsn },
         .{ "--topology-id", .topology_id },
         .{ "--topology-generation", .topology_generation },
@@ -1786,8 +1786,7 @@ fn flagMatches(arg: []const u8, spellings: []const []const u8) bool {
 
 /// Local options come first; the first token that is not a recognized local
 /// option starts the admin command. A literal `--` is accepted and skipped for
-/// compatibility with older scripts but is not required. The `--ha-*` spellings
-/// are compatibility aliases for the unprefixed flags.
+/// compatibility with older scripts.
 fn parseLocalArgs(alloc: std.mem.Allocator, argv: []const []const u8) !ParsedArgs {
     var options = LocalOptions{};
     var command_start: usize = 0;
@@ -1797,13 +1796,13 @@ fn parseLocalArgs(alloc: std.mem.Allocator, argv: []const []const u8) !ParsedArg
         if (std.mem.eql(u8, arg, "--")) {
             command_start += 1;
             break;
-        } else if (flagMatches(arg, &.{ "--admin-url", "--ha-url" })) {
+        } else if (std.mem.eql(u8, arg, "--admin-url")) {
             command_start += 1;
             options.remote_url = try validateHotStandbyAdminURL(try value(argv, &command_start, arg));
-        } else if (flagMatches(arg, &.{ "--admin-token-env", "--ha-token-env" })) {
+        } else if (std.mem.eql(u8, arg, "--admin-token-env")) {
             command_start += 1;
             options.remote_token_env = try validateHotStandbyAdminTokenEnvName(try value(argv, &command_start, arg));
-        } else if (flagMatches(arg, &.{ "--admin-token", "--admin-token-file", "--ha-token", "--ha-token-file", "--token" })) {
+        } else if (flagMatches(arg, &.{ "--admin-token", "--admin-token-file", "--token" })) {
             return error.HAAdminRawTokenFlagUnsupported;
         } else if (std.mem.eql(u8, arg, "--data-dir")) {
             command_start += 1;
@@ -1835,19 +1834,19 @@ fn parseLocalArgs(alloc: std.mem.Allocator, argv: []const []const u8) !ParsedArg
         } else if (std.mem.eql(u8, arg, "--former-primary-log")) {
             command_start += 1;
             options.former_primary_log = try validateHotStandbyPath(try value(argv, &command_start, arg), .former_primary_log);
-        } else if (flagMatches(arg, &.{ "--cluster-id", "--ha-cluster-id" })) {
+        } else if (std.mem.eql(u8, arg, "--cluster-id")) {
             command_start += 1;
             options.identity.cluster_id = try parseU64(try value(argv, &command_start, arg));
-        } else if (flagMatches(arg, &.{ "--shard-id", "--ha-shard-id" })) {
+        } else if (std.mem.eql(u8, arg, "--shard-id")) {
             command_start += 1;
             options.identity.shard_id = try parseU64(try value(argv, &command_start, arg));
-        } else if (flagMatches(arg, &.{ "--table-id", "--ha-table-id" })) {
+        } else if (std.mem.eql(u8, arg, "--table-id")) {
             command_start += 1;
             options.identity.table_id = try parseU64(try value(argv, &command_start, arg));
-        } else if (flagMatches(arg, &.{ "--timeline-id", "--ha-timeline-id" })) {
+        } else if (std.mem.eql(u8, arg, "--timeline-id")) {
             command_start += 1;
             options.identity.timeline_id = try parseU64(try value(argv, &command_start, arg));
-        } else if (flagMatches(arg, &.{ "--epoch", "--ha-epoch" })) {
+        } else if (std.mem.eql(u8, arg, "--epoch")) {
             command_start += 1;
             options.identity.epoch = try parseU64(try value(argv, &command_start, arg));
         } else {
@@ -1867,7 +1866,7 @@ fn parseLocalArgs(alloc: std.mem.Allocator, argv: []const []const u8) !ParsedArg
 /// and falls back to `legacy_data_dir_layout` when the canonical files for
 /// that role are absent. The Kubernetes operator still provisions the
 /// legacy `ha/` tree this release; `antfly standalone` accepts explicit
-/// paths through its `--ha-*` flags regardless of which tree they live in.
+/// paths through its `--*` flags regardless of which tree they live in.
 pub const data_dir_layout = struct {
     pub const primary_log = "standby/primary.wal";
     pub const primary_slots = "standby/slots";
@@ -2050,33 +2049,20 @@ const process_env = EnvLookup{ .getFn = processEnvGet };
 
 pub const default_admin_url_env = "ANTFLY_STANDBY_ADMIN_URL";
 pub const default_admin_token_env = "ANTFLY_STANDBY_ADMIN_TOKEN";
-/// Deprecated spellings, still honored as a fallback for one minor release.
-pub const legacy_admin_url_env = "ANTFLY_HA_ADMIN_URL";
-pub const legacy_admin_token_env = "ANTFLY_HA_ADMIN_TOKEN";
-
 fn nonEmptyEnv(env: EnvLookup, name: [:0]const u8) ?[]const u8 {
     const raw = env.get(name) orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     return if (trimmed.len > 0) trimmed else null;
 }
 
-/// Fills in the admin URL from `ANTFLY_STANDBY_ADMIN_URL` (falling back to
-/// the deprecated `ANTFLY_HA_ADMIN_URL`) when no target was given, and the
-/// token environment variable name from whichever of
-/// `ANTFLY_STANDBY_ADMIN_TOKEN` / `ANTFLY_HA_ADMIN_TOKEN` is set when a
-/// remote target is in use. Local handles and `--data-dir` always win over
-/// the environment, so a configured default URL never turns a local-file
-/// command into an HTTP call.
 fn applyEnvironmentDefaults(options: *LocalOptions, env: EnvLookup) !void {
     if (options.remote_url == null and options.data_dir == null and !options.hasLocalHandles()) {
-        const raw = nonEmptyEnv(env, default_admin_url_env) orelse nonEmptyEnv(env, legacy_admin_url_env);
+        const raw = nonEmptyEnv(env, default_admin_url_env);
         if (raw) |trimmed| options.remote_url = try validateHotStandbyAdminURL(trimmed);
     }
     if (options.remote_url != null and options.remote_token_env == null) {
         if (nonEmptyEnv(env, default_admin_token_env) != null) {
             options.remote_token_env = default_admin_token_env;
-        } else if (nonEmptyEnv(env, legacy_admin_token_env) != null) {
-            options.remote_token_env = legacy_admin_token_env;
         }
     }
 }
@@ -2204,8 +2190,6 @@ fn printUsage(argv0: []const u8) void {
         \\usage: {s} standby [target options] <command> [command options]
         \\
         \\Manage hot-standby replication for a standalone Antfly node.
-        \\`antfly ha` is a deprecated alias for this command and will be
-        \\removed in a future minor release.
         \\
         \\Target (pick one):
         \\  --data-dir DIR            Open the node's local HA state under DIR/standby/
@@ -2216,16 +2200,15 @@ fn printUsage(argv0: []const u8) void {
         \\                            Paths and identity are read from the files
         \\                            that exist.
         \\  --admin-url URL           Send the command to a running node's HA admin
-        \\                            endpoint. Defaults to $ANTFLY_STANDBY_ADMIN_URL,
-        \\                            falling back to $ANTFLY_HA_ADMIN_URL.
+        \\                            endpoint. Defaults to $ANTFLY_STANDBY_ADMIN_URL.
         \\  --admin-token-env NAME    Environment variable holding the admin bearer
         \\                            token. Defaults to ANTFLY_STANDBY_ADMIN_TOKEN
-        \\                            (falling back to ANTFLY_HA_ADMIN_TOKEN) when
-        \\                            one of those variables is set. Raw token
+        \\                            when
+        \\                            set. Raw token
         \\                            flags are refused.
         \\  --config PATH             Read the server config file's `hot_standby`
-        \\                            section (the deprecated `ha` section is still
-        \\                            read): `hot_standby.admin.url` makes the
+        \\                            section.
+        \\                            `hot_standby.admin.url` makes the
         \\                            command remote, else its paths and identity
         \\                            become local handles.
         \\
@@ -2237,8 +2220,6 @@ fn printUsage(argv0: []const u8) void {
         \\                            Identity of the local logs; only needed when
         \\                            it cannot be read from the files themselves.
         \\
-        \\The --ha-* spellings (--ha-url, --ha-token-env, --ha-cluster-id, ...) are
-        \\accepted for compatibility. A literal "--" before the command is optional.
         \\
         \\commands:
         \\  status primary|standby    Replication status of this node
@@ -2297,11 +2278,11 @@ test "standby cmd parses local handles before admin command" {
         "--primary-log",     "/tmp/p.wal",
         "--primary-slots",   "/tmp/slots.wal",
         "--primary-node-id", "primary-a",
-        "--ha-cluster-id",   "10",
-        "--ha-shard-id",     "20",
-        "--ha-table-id",     "30",
-        "--ha-timeline-id",  "1",
-        "--ha-epoch",        "2",
+        "--cluster-id",      "10",
+        "--shard-id",        "20",
+        "--table-id",        "30",
+        "--timeline-id",     "1",
+        "--epoch",           "2",
         "--",                "--table",
         "slot",              "list",
     });
@@ -2322,12 +2303,12 @@ test "standby cmd parses local handles before admin command" {
 test "standby cmd local handles default shard and table identity to whole instance" {
     const alloc = std.testing.allocator;
     var parsed = try parseLocalArgs(alloc, &.{
-        "--primary-log",    "/tmp/p.wal",
-        "--primary-slots",  "/tmp/slots.wal",
-        "--ha-cluster-id",  "10",
-        "--ha-timeline-id", "1",
-        "--ha-epoch",       "2",
-        "--",               "slot",
+        "--primary-log",   "/tmp/p.wal",
+        "--primary-slots", "/tmp/slots.wal",
+        "--cluster-id",    "10",
+        "--timeline-id",   "1",
+        "--epoch",         "2",
+        "--",              "slot",
         "list",
     });
     defer parsed.deinit(alloc);
@@ -2363,15 +2344,15 @@ test "standby cmd artifact parses offline seed activation target and identity" {
         "/target/.antfly-ha/staging",
         "--target-root",
         "/target",
-        "--ha-cluster-id",
+        "--cluster-id",
         "100",
-        "--ha-shard-id",
+        "--shard-id",
         "0",
-        "--ha-table-id",
+        "--table-id",
         "0",
-        "--ha-timeline-id",
+        "--timeline-id",
         "4",
-        "--ha-epoch",
+        "--epoch",
         "6",
         "--minimum-checkpoint-lsn",
         "10",
@@ -2433,11 +2414,11 @@ test "standby cmd artifact accepts portable publish and restore topology pvc bin
     var restore_argv = std.ArrayListUnmanaged([]const u8).empty;
     defer restore_argv.deinit(alloc);
     try restore_argv.appendSlice(alloc, &.{
-        "restore",         "--location",     "s3://ha-seeds/topology-a",
-        "--generation",    "seed-9",         "--slot",
-        "standby-a",       "--staging-root", "/target/staging",
-        "--ha-cluster-id", "1",              "--ha-timeline-id",
-        "1",               "--ha-epoch",     "1",
+        "restore",      "--location",     "s3://ha-seeds/topology-a",
+        "--generation", "seed-9",         "--slot",
+        "standby-a",    "--staging-root", "/target/staging",
+        "--cluster-id", "1",              "--timeline-id",
+        "1",            "--epoch",        "1",
     });
     try restore_argv.appendSlice(alloc, &binding_args);
     var restore = try parseArtifactArgs(alloc, restore_argv.items);
@@ -2625,15 +2606,15 @@ test "standby cmd artifact rejects duplicate single-valued flags" {
 test "standby cmd parses remote admin URL before command" {
     const alloc = std.testing.allocator;
     var parsed = try parseLocalArgs(alloc, &.{
-        "--ha-url",       "http://127.0.0.1:8081",
-        "--ha-token-env", "ANTFLY_HA_ADMIN_TOKEN",
-        "--",             "--table",
-        "status",         "primary",
+        "--admin-url",       "http://127.0.0.1:8081",
+        "--admin-token-env", "ANTFLY_STANDBY_ADMIN_TOKEN",
+        "--",                "--table",
+        "status",            "primary",
     });
     defer parsed.deinit(alloc);
 
     try std.testing.expectEqualStrings("http://127.0.0.1:8081", parsed.options.remote_url.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", parsed.options.remote_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", parsed.options.remote_token_env.?);
     try std.testing.expectEqual(@as(usize, 3), parsed.command_args.len);
     try std.testing.expectEqualStrings("--table", parsed.command_args[0]);
     try std.testing.expectEqualStrings("status", parsed.command_args[1]);
@@ -2644,8 +2625,8 @@ test "standby cmd validates remote bearer token env name" {
     const alloc = std.testing.allocator;
 
     try std.testing.expect((try resolveRemoteBearerToken(alloc, .{})) == null);
-    try std.testing.expectError(error.HAAdminTokenEnvMissing, parseLocalArgs(alloc, &.{ "--ha-url", "http://127.0.0.1:8081", "--ha-token-env", " \t ", "--", "status", "primary" }));
-    try std.testing.expectError(error.HAAdminTokenEnvInvalid, parseLocalArgs(alloc, &.{ "--ha-url", "http://127.0.0.1:8081", "--ha-token-env", " ANTFLY_HA_ADMIN_TOKEN", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminTokenEnvMissing, parseLocalArgs(alloc, &.{ "--admin-url", "http://127.0.0.1:8081", "--admin-token-env", " \t ", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminTokenEnvInvalid, parseLocalArgs(alloc, &.{ "--admin-url", "http://127.0.0.1:8081", "--admin-token-env", " ANTFLY_STANDBY_ADMIN_TOKEN", "--", "status", "primary" }));
     try std.testing.expectError(error.HAAdminTokenEnvInvalid, resolveRemoteBearerToken(alloc, .{
         .remote_token_env = "bad-token-env",
     }));
@@ -2653,7 +2634,7 @@ test "standby cmd validates remote bearer token env name" {
         .remote_token_env = "9TOKEN",
     }));
     try std.testing.expectError(error.HAAdminTokenMissing, resolveRemoteBearerToken(alloc, .{
-        .remote_token_env = "ANTFLY_HA_ADMIN_TOKEN_SHOULD_NOT_EXIST",
+        .remote_token_env = "ANTFLY_STANDBY_ADMIN_TOKEN_SHOULD_NOT_EXIST",
     }));
 }
 
@@ -2669,11 +2650,11 @@ test "standby cmd classifies HA strings before field-specific validation" {
 test "standby cmd rejects padded or invalid HA local option strings" {
     const alloc = std.testing.allocator;
 
-    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--ha-url", " http://127.0.0.1:8081", "--", "status", "primary" }));
-    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--ha-url", "http://127.0.0.1:8081/\tadmin", "--", "status", "primary" }));
-    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--ha-url", "http://127.0.0.1:8081/a b", "--", "status", "primary" }));
-    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--ha-url", "not-a-url", "--", "status", "primary" }));
-    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--ha-url", "ftp://127.0.0.1:8081", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--admin-url", " http://127.0.0.1:8081", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--admin-url", "http://127.0.0.1:8081/\tadmin", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--admin-url", "http://127.0.0.1:8081/a b", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--admin-url", "not-a-url", "--", "status", "primary" }));
+    try std.testing.expectError(error.HAAdminURLInvalid, parseLocalArgs(alloc, &.{ "--admin-url", "ftp://127.0.0.1:8081", "--", "status", "primary" }));
     try std.testing.expectError(error.HAPrimaryLogInvalid, parseLocalArgs(alloc, &.{ "--primary-log", " p.wal", "--", "slot", "list" }));
     try std.testing.expectError(error.HAPrimaryLogInvalid, parseLocalArgs(alloc, &.{ "--primary-log", "p.wal", "--", "slot", "list" }));
     try std.testing.expectError(error.HAPrimarySlotsInvalid, parseLocalArgs(alloc, &.{ "--primary-slots", "slots//wal", "--", "slot", "list" }));
@@ -2689,21 +2670,21 @@ test "standby cmd rejects raw bearer token argv flags" {
     const alloc = std.testing.allocator;
 
     try std.testing.expectError(error.HAAdminRawTokenFlagUnsupported, parseLocalArgs(alloc, &.{
-        "--ha-url",   "http://127.0.0.1:8081",
-        "--ha-token", "secret-token",
-        "--",         "status",
+        "--admin-url",   "http://127.0.0.1:8081",
+        "--admin-token", "secret-token",
+        "--",            "status",
         "primary",
     }));
     try std.testing.expectError(error.HAAdminRawTokenFlagUnsupported, parseLocalArgs(alloc, &.{
-        "--ha-url", "http://127.0.0.1:8081",
-        "--token",  "secret-token",
-        "--",       "status",
+        "--admin-url", "http://127.0.0.1:8081",
+        "--token",     "secret-token",
+        "--",          "status",
         "primary",
     }));
     try std.testing.expectError(error.HAAdminRawTokenFlagUnsupported, parseLocalArgs(alloc, &.{
-        "--ha-url",        "http://127.0.0.1:8081",
-        "--ha-token-file", "/run/secrets/ha-token",
-        "--",              "status",
+        "--admin-url",        "http://127.0.0.1:8081",
+        "--admin-token-file", "/run/secrets/ha-token",
+        "--",                 "status",
         "primary",
     }));
 }
@@ -3245,31 +3226,31 @@ test "standby cmd streams local primary WAL into durable standby state" {
     defer paths.deinit(alloc);
 
     try runArgv(alloc, std.testing.io, &.{
-        "--primary-log",    paths.primary_log,
-        "--primary-slots",  paths.primary_slots,
-        "--ha-cluster-id",  "10",
-        "--ha-shard-id",    "20",
-        "--ha-table-id",    "30",
-        "--ha-timeline-id", "1",
-        "--ha-epoch",       "2",
-        "--",               "--table",
-        "slot",             "create",
-        "standby-cli",      "--initial-lsn",
+        "--primary-log",   paths.primary_log,
+        "--primary-slots", paths.primary_slots,
+        "--cluster-id",    "10",
+        "--shard-id",      "20",
+        "--table-id",      "30",
+        "--timeline-id",   "1",
+        "--epoch",         "2",
+        "--",              "--table",
+        "slot",            "create",
+        "standby-cli",     "--initial-lsn",
         "0",
     });
 
     try runArgv(alloc, std.testing.io, &.{
-        "--primary-log",    paths.primary_log,
-        "--primary-slots",  paths.primary_slots,
-        "--ha-cluster-id",  "10",
-        "--ha-shard-id",    "20",
-        "--ha-table-id",    "30",
-        "--ha-timeline-id", "1",
-        "--ha-epoch",       "2",
-        "--",               "--table",
-        "commit",           "append",
-        "--payload",        "one",
-        "--sync-mode",      "async",
+        "--primary-log",   paths.primary_log,
+        "--primary-slots", paths.primary_slots,
+        "--cluster-id",    "10",
+        "--shard-id",      "20",
+        "--table-id",      "30",
+        "--timeline-id",   "1",
+        "--epoch",         "2",
+        "--",              "--table",
+        "commit",          "append",
+        "--payload",       "one",
+        "--sync-mode",     "async",
     });
 
     try runArgv(alloc, std.testing.io, &.{
@@ -3277,11 +3258,11 @@ test "standby cmd streams local primary WAL into durable standby state" {
         "--primary-slots",    paths.primary_slots,
         "--standby-log",      paths.standby_log,
         "--standby-progress", paths.standby_progress,
-        "--ha-cluster-id",    "10",
-        "--ha-shard-id",      "20",
-        "--ha-table-id",      "30",
-        "--ha-timeline-id",   "1",
-        "--ha-epoch",         "2",
+        "--cluster-id",       "10",
+        "--shard-id",         "20",
+        "--table-id",         "30",
+        "--timeline-id",      "1",
+        "--epoch",            "2",
         "--",                 "--table",
         "stream",             "once",
         "--slot",             "standby-cli",
@@ -3312,12 +3293,12 @@ test "standby cmd accepts unprefixed target and identity flag spellings" {
 
     var remote = try parseLocalArgs(alloc, &.{
         "--admin-url",       "http://127.0.0.1:8081",
-        "--admin-token-env", "ANTFLY_HA_ADMIN_TOKEN",
+        "--admin-token-env", "ANTFLY_STANDBY_ADMIN_TOKEN",
         "status",            "primary",
     });
     defer remote.deinit(alloc);
     try std.testing.expectEqualStrings("http://127.0.0.1:8081", remote.options.remote_url.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", remote.options.remote_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", remote.options.remote_token_env.?);
     try std.testing.expectEqual(@as(usize, 2), remote.command_args.len);
     try std.testing.expectEqualStrings("status", remote.command_args[0]);
 
@@ -3391,8 +3372,6 @@ test "standby cmd parses and validates the data dir target" {
 const TestEnv = struct {
     url: ?[]const u8 = null,
     token: ?[]const u8 = null,
-    legacy_url: ?[]const u8 = null,
-    legacy_token: ?[]const u8 = null,
 
     fn lookup(self: *const TestEnv) EnvLookup {
         return .{ .ctx = @ptrCast(self), .getFn = get };
@@ -3402,8 +3381,6 @@ const TestEnv = struct {
         const self: *const TestEnv = @ptrCast(@alignCast(ctx.?));
         if (std.mem.eql(u8, name, default_admin_url_env)) return self.url;
         if (std.mem.eql(u8, name, default_admin_token_env)) return self.token;
-        if (std.mem.eql(u8, name, legacy_admin_url_env)) return self.legacy_url;
-        if (std.mem.eql(u8, name, legacy_admin_token_env)) return self.legacy_token;
         return null;
     }
 };
@@ -3439,25 +3416,6 @@ test "standby cmd defaults admin url and token env from the environment" {
     const bad_url = TestEnv{ .url = "not-a-url" };
     var invalid = LocalOptions{};
     try std.testing.expectError(error.HAAdminURLInvalid, applyEnvironmentDefaults(&invalid, bad_url.lookup()));
-
-    // The deprecated ANTFLY_HA_* names still work when the new names are unset.
-    const legacy_only = TestEnv{ .legacy_url = "http://127.0.0.1:9090", .legacy_token = "legacy-secret" };
-    var legacy = LocalOptions{};
-    try applyEnvironmentDefaults(&legacy, legacy_only.lookup());
-    try std.testing.expectEqualStrings("http://127.0.0.1:9090", legacy.remote_url.?);
-    try std.testing.expectEqualStrings(legacy_admin_token_env, legacy.remote_token_env.?);
-
-    // The new ANTFLY_STANDBY_* names win when both spellings are present.
-    const both = TestEnv{
-        .url = "http://127.0.0.1:8081",
-        .token = "secret",
-        .legacy_url = "http://127.0.0.1:9090",
-        .legacy_token = "legacy-secret",
-    };
-    var preferred = LocalOptions{};
-    try applyEnvironmentDefaults(&preferred, both.lookup());
-    try std.testing.expectEqualStrings("http://127.0.0.1:8081", preferred.remote_url.?);
-    try std.testing.expectEqualStrings(default_admin_token_env, preferred.remote_token_env.?);
 }
 
 test "standby cmd applies the config file ha section as a target" {
@@ -3471,11 +3429,11 @@ test "standby cmd applies the config file ha section as a target" {
     defer std.Io.Dir.cwd().deleteFile(io, remote_path) catch {};
     defer std.Io.Dir.cwd().deleteFile(io, local_path) catch {};
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = remote_path, .data =
-        \\{"ha":{"admin":{"url":"http://127.0.0.1:8081","token_env":"ANTFLY_HA_ADMIN_TOKEN"},
+        \\{"hot_standby":{"admin":{"url":"http://127.0.0.1:8081","token_env":"ANTFLY_STANDBY_ADMIN_TOKEN"},
         \\ "primary":{"log":"/var/lib/antfly/standby/primary.wal","slots":"/var/lib/antfly/standby/slots"}}}
     });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = local_path, .data =
-        \\{"ha":{"identity":{"cluster_id":10,"shard_id":20,"table_id":30,"timeline_id":1,"epoch":2},
+        \\{"hot_standby":{"identity":{"cluster_id":10,"shard_id":20,"table_id":30,"timeline_id":1,"epoch":2},
         \\ "primary":{"log":"/var/lib/antfly/standby/primary.wal","slots":"/var/lib/antfly/standby/slots","node_id":"primary-a"},
         \\ "fence_wal":"/var/lib/antfly/standby/fence.wal"}}
     });
@@ -3486,7 +3444,7 @@ test "standby cmd applies the config file ha section as a target" {
         var cfg = (try applyConfigDefaults(alloc, io, &options)).?;
         defer cfg.deinit();
         try std.testing.expectEqualStrings("http://127.0.0.1:8081", options.remote_url.?);
-        try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", options.remote_token_env.?);
+        try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", options.remote_token_env.?);
         try std.testing.expect(!options.hasLocalHandles());
     }
     // Without admin.url the section's paths and identity become local handles.
@@ -3509,7 +3467,7 @@ test "standby cmd applies the config file ha section as a target" {
         var cfg = (try applyConfigDefaults(alloc, io, &options)).?;
         defer cfg.deinit();
         try std.testing.expectEqualStrings("http://10.0.0.5:8081", options.remote_url.?);
-        try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", options.remote_token_env.?);
+        try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", options.remote_token_env.?);
     }
     {
         var options = LocalOptions{ .config_path = remote_path, .data_dir = "/var/lib/antfly" };

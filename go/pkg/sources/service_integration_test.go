@@ -73,7 +73,7 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 	publisher := &Publisher{Endpoint: endpoint, Client: &http.Client{Transport: smokeDiagnosticTransport{t}}}
 	asset := map[string]any{
 		"name": "document_units_v1", "kind": "asset", "template": "{{content.resource.uri}}", "content_type": "application/json",
-		"producer_json": `{"type":"document_extraction","config":{}}`,
+		"producer": json.RawMessage(`{"type":"document_extraction","config":{}}`),
 	}
 	chunks := map[string]any{"name": "document_chunks_v1", "kind": "chunk", "source_artifact_name": "document_units_v1", "field": "text", "chunk_size": 512, "chunk_overlap": 0}
 	_, err = publisher.call(t.Context(), "POST", tablePath(table), map[string]any{
@@ -147,20 +147,22 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 		}
 		return json.Unmarshal(raw, &result) == nil && len(result.Responses) > 0 && len(result.Responses[0].Hits.Hits) > 0
 	}, 60*time.Second, 250*time.Millisecond)
-	if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+	if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 		require.Eventually(t, func() bool {
 			raw, err := publisher.call(t.Context(), "GET", tablePath(table)+"/indexes/source_units", nil)
 			if err != nil {
 				return false
 			}
 			var status struct {
-				Status struct{ Readiness struct{ Complete bool } }
+				Status struct {
+					Milestones struct{ Complete struct{ Reached bool } }
+				}
 			}
-			return json.Unmarshal(raw, &status) == nil && status.Status.Readiness.Complete
+			return json.Unmarshal(raw, &status) == nil && status.Status.Milestones.Complete.Reached
 		}, 90*time.Second, 250*time.Millisecond)
 		config := map[string]any{"version": 1, "endpoint": endpoint, "page_size": 1, "principals": []string{"user:self"}, "tables": []any{map[string]any{
 			"name": "native-pdfs", "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)),
-			"streams": []TextStream{{Name: "pages", Artifact: "document_units_v1", Index: "source_units", Field: "text", Purpose: "extraction", Default: true, Boundary: "unit", LocationField: "provenance"}},
+			"streams": []SearchStream{{Name: "pages", Artifact: "document_units_v1", Index: "source_units", Field: "text", Purpose: "extraction", Default: true, Boundary: "unit", LocationField: "provenance"}},
 		}}}
 		file := filepath.Join(t.TempDir(), "grep.json")
 		require.NoError(t, writeJSON(file, config, 1<<20))

@@ -2020,7 +2020,7 @@ pub const IndexManager = struct {
         // index pending; the scheduler skips it until this monotonic time.
         // An inline publication that finishes clears it, so a deferred
         // refresh is retried as soon as the view can advance.
-        merge_retry_after_ns: std.atomic.Value(u64) = .init(0),
+        merge_retry_after_ns: platform.atomic.Value(u64) = .init(0),
         merge_refresh_failures: std.atomic.Value(u32) = .init(0),
         // The view is behind the tip: a merge was refused there and its
         // refresh did not run. The next plan refreshes first, and the index
@@ -2029,8 +2029,8 @@ pub const IndexManager = struct {
         // Requests and coverage are generations: a refused merge adds a
         // request, and a refresh covers the requests made before it read the
         // tip. A request made while a refresh prepares stays pending.
-        tip_refresh_requested: std.atomic.Value(u64) = .init(0),
-        tip_refresh_covered: std.atomic.Value(u64) = .init(0),
+        tip_refresh_requested: platform.atomic.Value(u64) = .init(0),
+        tip_refresh_covered: platform.atomic.Value(u64) = .init(0),
 
         // A merge's byte reservation is sized from a point-in-time estimate,
         // but deletion deltas that commit while the merge builds also compete
@@ -3833,36 +3833,57 @@ pub const IndexManager = struct {
         }
     }
 
-    pub fn lockManagedIndexApply(self: *IndexManager, index_ref: ManagedIndexRef) !ManagedIndexApplyGuard {
-        self.catalog_mutex.lockShared();
-        errdefer self.catalog_mutex.unlockShared();
-        const mutex = switch (index_ref.kind) {
+    const ApplyTarget = struct { name: []const u8, kind: ?types.IndexKind };
+
+    fn applyMutexAssumeCatalog(self: *IndexManager, target: ApplyTarget) !*std.atomic.Mutex {
+        const kind = target.kind orelse {
+            if (self.denseIndex(target.name)) |entry| return entry.apply_mutex;
+            if (self.sparseIndex(target.name)) |entry| return entry.apply_mutex;
+            return error.IndexNotFound;
+        };
+        return switch (kind) {
             .full_text => blk: {
-                const entry = self.textIndexEntry(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.textIndexEntry(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .dense_vector => blk: {
-                const entry = self.denseIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.denseIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .sparse_vector => blk: {
-                const entry = self.sparseIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.sparseIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .graph => blk: {
-                const entry = self.graphIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.graphIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
             .algebraic => blk: {
-                const entry = self.algebraicIndex(index_ref.name) orelse return error.IndexNotFound;
+                const entry = self.algebraicIndex(target.name) orelse return error.IndexNotFound;
                 break :blk entry.apply_mutex;
             },
         };
-        self.lockAtomicWithBackoff(mutex);
-        return .{
-            .manager = self,
-            .mutex = mutex,
-        };
+    }
+
+    fn lockIndexApply(self: *IndexManager, target: ApplyTarget) !ManagedIndexApplyGuard {
+        while (true) {
+            self.catalog_mutex.lockShared();
+            const mutex = self.applyMutexAssumeCatalog(target) catch |cause| {
+                self.catalog_mutex.unlockShared();
+                return cause;
+            };
+            if (mutex.tryLock()) return .{ .manager = self, .mutex = mutex };
+            // A waiter must not pin the catalog generation needed by a
+            // structural writer. Never retain the mutex pointer across unlock.
+            self.catalog_mutex.unlockShared();
+            self.checkpointIo().sleep(.fromNanoseconds(1), .awake) catch {};
+        }
+    }
+
+    /// The caller keeps the name alive through acquisition. Both the catalog
+    /// entry and apply mutex are resolved anew after each physical wait.
+    pub fn lockManagedIndexApply(self: *IndexManager, index_ref: ManagedIndexRef) !ManagedIndexApplyGuard {
+        return self.lockIndexApply(.{ .name = index_ref.name, .kind = index_ref.kind });
     }
 
     pub const ManagedIndexApplyPlan = struct {
@@ -3891,19 +3912,7 @@ pub const IndexManager = struct {
     }
 
     pub fn lockVectorIndexApply(self: *IndexManager, index_name: []const u8) !ManagedIndexApplyGuard {
-        self.catalog_mutex.lockShared();
-        errdefer self.catalog_mutex.unlockShared();
-        const mutex = if (self.denseIndex(index_name)) |entry|
-            entry.apply_mutex
-        else if (self.sparseIndex(index_name)) |entry|
-            entry.apply_mutex
-        else
-            return error.IndexNotFound;
-        self.lockAtomicWithBackoff(mutex);
-        return .{
-            .manager = self,
-            .mutex = mutex,
-        };
+        return self.lockIndexApply(.{ .name = index_name, .kind = null });
     }
 
     // Keep publication, cleanup, and pointer validation on the same adapter
@@ -22707,6 +22716,7 @@ pub const IndexManager = struct {
             const snap = entry.persistent.acquireSnapshot();
             stats.active_indexes += 1;
             stats.active_segments +|= snap.segments.len;
+            for (snap.segments) |segment| stats.active_level0_segments += @intFromBool(persistent_mod.isL0SegmentId(segment.id));
             stats.max_active_segments_per_index = @max(stats.max_active_segments_per_index, snap.segments.len);
             if (entry.compaction_pending.load(.acquire)) {
                 stats.pending_indexes += 1;
@@ -22770,6 +22780,7 @@ pub const IndexManager = struct {
         defer snap.release();
         stats.active_indexes = 1;
         stats.active_segments = snap.segments.len;
+        for (snap.segments) |segment| stats.active_level0_segments += @intFromBool(persistent_mod.isL0SegmentId(segment.id));
         stats.max_active_segments_per_index = snap.segments.len;
         if (entry.compaction_pending.load(.acquire)) {
             stats.pending_indexes = 1;
@@ -38727,7 +38738,7 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     const policy = try enrichment_types.parseExecutionPolicyJson(alloc, execution_json);
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
-        .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        .max_encoded_bytes_per_attachment = if (policy.max_encoded_bytes_per_attachment) |value| @as(u64, value) else null,
         .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,
@@ -40587,7 +40598,7 @@ fn parseGraphShorthandAsset(alloc: Allocator, root: std.json.Value) !?enrichment
         if (value != .string) return error.InvalidIndexConfig;
         break :blk value.string;
     } else "";
-    const producer_json = if (artifact.object.get("producer_json")) |value|
+    const producer_json = if (artifact.object.get("producer") orelse artifact.object.get("producer_json")) |value|
         try std.json.Stringify.valueAlloc(alloc, value, .{})
     else
         "";
@@ -59317,4 +59328,77 @@ test "resolver backfill descriptors retain staged routing and revisions within p
     }
     try std.testing.expect(!selected[0].sharesRoutingDomain(selected[1]));
     try std.testing.expectEqualStrings("next_graph", selected[1].replacement_index);
+}
+
+fn managedApplyTestManager() IndexManager {
+    var manager: IndexManager = undefined;
+    manager.io = std.testing.io;
+    manager.catalog_mutex = .{ .io = std.testing.io };
+    manager.text_indexes = .empty;
+    manager.dense_indexes = .empty;
+    manager.sparse_indexes = .empty;
+    manager.graph_indexes = .empty;
+    manager.algebraic_indexes = .empty;
+    return manager;
+}
+
+test "controlled managed index default apply wait permits catalog replacement" {
+    if (builtin.single_threaded or is_hostless) return error.SkipZigTest;
+    const io = std.testing.io;
+    var manager = managedApplyTestManager();
+    var old: std.atomic.Mutex = .unlocked;
+    var replacement: std.atomic.Mutex = .unlocked;
+    var entries: [1]IndexManager.TextIndex = undefined;
+    entries[0].config.name = "idx";
+    entries[0].apply_mutex = &old;
+    manager.text_indexes.items = &entries;
+    manager.text_indexes.capacity = 1;
+    const F = struct {
+        manager: *IndexManager,
+        io: std.Io,
+        picked: ?*std.atomic.Mutex = null,
+        failure: ?anyerror = null,
+        done: std.Io.Event = .unset,
+        fn run(self: *@This()) void {
+            var guard = self.manager.lockManagedIndexApply(.{ .name = "idx", .kind = .full_text }) catch |cause| {
+                self.failure = cause;
+                self.done.set(self.io);
+                return;
+            };
+            self.picked = guard.mutex;
+            guard.unlock();
+            self.done.set(self.io);
+        }
+    };
+    try std.testing.expect(old.tryLock());
+    var old_held = true;
+    defer if (old_held) old.unlock();
+    var f: F = .{ .manager = &manager, .io = io };
+    var future = try io.concurrent(F.run, .{&f});
+    defer {
+        if (old_held) {
+            old.unlock();
+            old_held = false;
+        }
+        future.await(io);
+    }
+    const test_deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    // Two catalog acquisitions prove the waiter has retried the busy apply
+    // mutex, rather than merely being delayed before entering the method.
+    while (manager.catalog_mutex.shared_lock_calls.load(.acquire) < 2) {
+        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, test_deadline)) return error.TestUnexpectedResult;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    while (!manager.catalog_mutex.tryLockExclusive()) {
+        if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, test_deadline)) return error.TestUnexpectedResult;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    entries[0].apply_mutex = &replacement;
+    manager.catalog_mutex.unlockExclusive();
+    try f.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try std.testing.expect(f.failure == null);
+    try std.testing.expect(f.picked.? == &replacement);
+    // The original apply owner has not released; progress required a fresh
+    // catalog lookup and must never wait on its retired mutex pointer.
+    try std.testing.expect(old_held);
 }

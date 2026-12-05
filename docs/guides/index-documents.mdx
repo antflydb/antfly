@@ -88,7 +88,7 @@ curl -fsS -X PUT http://127.0.0.1:8080/db/v1/tables/scans/artifacts/document_uni
     "kind": "asset",
     "field": "url",
     "content_type": "application/json",
-    "producer_json": "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"lightonai/LightOnOCR-3-0.8B\"}}}}"
+    "producer": {"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"lightonai/LightOnOCR-3-0.8B"}}}}
   }'
 ```
 
@@ -188,6 +188,23 @@ cross-page replacements and object-reference (`OBJR`) content are reported as
 partial coverage rather than assigned invented page text or geometry.
 Optional null metadata behaves like an omitted value; an empty `/ActualText`
 string intentionally deletes the covered source text.
+`native_text_diagnostics.glyph_mappings` counts encoded characters on the page,
+including text in forms and hidden OCR layers, before layout filtering.
+`direct` counts characters resolved through a ToUnicode map. `fallback`
+counts single-byte characters decoded through an alternate encoding or glyph
+name. `unresolved` counts missing or unusable mappings. Trusted `/ActualText`
+owns the covered glyphs, including intentionally empty replacements, so those
+glyphs are excluded. A null value means this observation is unavailable,
+including for older units, incomplete extraction, and text whose font or
+character code boundaries cannot be identified. These counts help explain
+loss of searchable text. The OCR routing policy continues to use its existing
+quality checks.
+
+A true `native_text_diagnostics.startxref_corrected` records a bounded repair of
+the final classic cross-reference pointer. The reader verified the final trailer,
+catalog and page tree. Check the individual page's extraction status and coverage
+to determine which text was available. Older units can omit this diagnostic.
+
 `semantic_coverage` is `partial` when unresolved coverage is known, `unknown`
 when extraction is incomplete, or `text_only` otherwise; it never certifies
 headings, tables, chart interpretation, or complete visual understanding.

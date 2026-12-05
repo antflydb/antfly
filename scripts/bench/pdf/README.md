@@ -216,3 +216,33 @@ retains the aggregate allocator cap, and retries scratch-pressure failures with
 bounded serial work. Its correctness, actual concurrency, replay reuse and
 quality-matched timings are recorded in
 [the render qualification report](RESULTS-2026-09-08-RENDER.md).
+
+## Cross-reference qualification
+
+Generate four versions of a single-page document with
+`python3 scripts/bench/pdf/xref_fixtures.py /tmp/antfly-xrefs`. The live resource
+selects the form that paints `CURRENT`. The incremental file retains the old
+`OBSOLETE` form bytes and frees its object in the latest revision.
+The native regression compares extracted text and rendered PNGs across all four.
+The API regression checks published text, glyph diagnostics, full-text hits and
+`grepaf` matches, including a complete no-match for the obsolete term.
+To check the independent baseline, run PDFBox 3.0.5 with
+`java -jar pdfbox-app-3.0.5.jar export:text -i <fixture> -o <text-file>`.
+
+Build the isolated benchmark with `cd zig && zig build lib-pdf-bench`.
+From the repository root on macOS, measure each input in a fresh process:
+
+```sh
+for n in 1024 2048 4096 8192 16384 32768; do
+  python3 scripts/bench/pdf/xref_fixtures.py /tmp/antfly-xrefs --extra-objects "$n"
+  /usr/bin/time -l zig/zig-out/bin/lib-pdf-bench xref-open /tmp/antfly-xrefs/xref-stream.pdf 100
+done
+```
+
+On Linux, use `/usr/bin/time -v`. The timer covers reader initialization
+with the bytes already in memory. Peak RSS covers the entire benchmark process,
+including the input, allocator, and executable. IDs are spaced 512 apart.
+
+The [page extraction qualification](PAGE-EXTRACTION.md) measures full-document
+lookup cost and exercises mixed-page OCR routing, tagged reading order,
+embedded CMap inheritance, Apache reference extraction and searchable repair.

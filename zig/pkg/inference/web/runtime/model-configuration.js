@@ -69,14 +69,13 @@ export async function configurationReason(files, config, encoderConfig, precisio
     metadata.processor_config = JSON.stringify(await readJson(files, 'processor_config.json'));
   }
   const bytes = new TextEncoder().encode(JSON.stringify(metadata));
-  const ptr = abi.alloc(bytes.length);
-  if (!ptr) throw new Error('WASM memory budget exceeded');
+  const ptr = abi.invoke('wasm_alloc', [abi.size(bytes.length)]);
   try {
     abi.copyBytesIn(ptr, bytes);
-    if (wasm.extraction_create(ptr, abi.size(bytes.length))) return undefined;
-    return new TextDecoder().decode(abi.view(Uint8Array, wasm.extraction_error_ptr(), Number(wasm.extraction_error_len())));
+    if (abi.exports.extraction_create(ptr, abi.size(bytes.length))) return undefined;
+    return abi.diagnostic();
   } finally {
-    wasm.extraction_unload();
+    if (!abi.invalidated) abi.invoke('extraction_unload');
     abi.free(ptr, bytes.length);
   }
 }

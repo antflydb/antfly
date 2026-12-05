@@ -64,7 +64,7 @@ const selectTestFilters = antfly_tests_build.selectTestFilters;
 pub fn build(b: *std.Build) void {
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
         defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
-        @import("pkg/antfly-grep/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
+        @import("pkg/grepaf/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
         return;
     }
     if (b.option(bool, "embedded-only", "Compose only the Apache embedded products") orelse false) {
@@ -161,7 +161,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const usermgr_mod = shared.usermgr_mod;
     const fst_mod = shared.fst_mod;
     const regex_mod = shared.regex_mod;
-    @import("pkg/antfly-grep/build.zig").addConfigured(b, target, optimize, @import("pkg/antfly-grep/build.zig").releaseVersion(b), strip);
+    @import("pkg/grepaf/build.zig").addConfigured(b, target, optimize, @import("pkg/grepaf/build.zig").releaseVersion(b), strip);
     const jsonschema_mod = shared.jsonschema_mod;
     const toon_mod = shared.toon_mod;
     const mcp_mod = shared.mcp_mod;
@@ -456,7 +456,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     });
     const run_httpx_transport_regression_tests = b.addRunArtifact(httpx_transport_regression_tests);
 
-    const group_source_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/group_sources.zig"), .target = target, .optimize = optimize }) });
+    const group_source_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/group_sources_test_root.zig"), .target = target, .optimize = optimize }) });
     group_source_tests.root_module.addImport("antfly-json", json_mod);
     const run_group_source_tests = b.addRunArtifact(group_source_tests);
     b.step("group-sources-test", "Run durable grouped-source membership and fencing tests").dependOn(&run_group_source_tests.step);

@@ -48,6 +48,7 @@ pub fn isInteractiveGeneratePath(path: []const u8) bool {
         if (!std.mem.startsWith(u8, path, prefix)) continue;
         const suffix = path[prefix.len..];
         if (std.mem.eql(u8, suffix, "/decisions") or
+            std.mem.eql(u8, suffix, "/decide") or
             std.mem.eql(u8, suffix, "/generate") or
             std.mem.eql(u8, suffix, "/generate/batch") or
             std.mem.eql(u8, suffix, "/chat/completions") or
@@ -61,6 +62,7 @@ pub const EmbeddedInferenceProviderLifetime = struct {
     const count_mask: usize = closed_bit - 1;
 
     handle: *anyopaque,
+    test_dispatch: if (builtin.is_test) ?*const fn (*const inference_bridge.ProviderInvokeContext) anyerror else void = if (builtin.is_test) null else {},
     // Owns the resource-budget capability `createEmbeddedInferenceNode`
     // configures on `handle`; released by `destroyEmbeddedInferenceNode`
     // after the node itself is torn down. Production construction either
@@ -689,6 +691,7 @@ pub fn invokeInferenceProviderWithBinaryContext(
         else
             .{},
     };
+    if (comptime builtin.is_test) if (lifetime.test_dispatch) |dispatch| return dispatch(&context);
     if (comptime inline_inference_codegen) {
         try inference_host.impl.linkedInferenceInvokeProvider(&context);
     } else {
@@ -897,12 +900,17 @@ fn invokeLocalInferenceRoute(
             return inference_bridge.errorFromStatus(status);
         }
     }
-    try lifetime.check();
-    const owned_response = response_handle orelse return error.InferenceRuntimeResponseMissing;
+    const owned_response = response_handle orelse {
+        try lifetime.check();
+        return error.InferenceRuntimeResponseMissing;
+    };
     defer if (comptime inline_inference_codegen)
         inference_host.impl.linkedInferenceDestroyHttpResponse(owned_response)
     else
         functions.?.destroy_http_response(owned_response);
+    // The host has transferred ownership. Retire its response even if the
+    // original cancellation/deadline fence rejects publication to the caller.
+    try lifetime.check();
 
     var response: inference_connection_abi.InvokeResponse = .{
         .status = response_view.status,
@@ -986,7 +994,7 @@ pub fn inferenceProviderEmbedDenseTextsWithContext(
     context: inference.managed_embedder.EmbeddingRequestContext,
 ) anyerror![][]f32 {
     try context.check();
-    return try invokeInferenceProviderControlled([][]f32, alloc, handle, .embed_dense_texts_with_context, .{
+    return try invokeInferenceProvider([][]f32, alloc, handle, .embed_dense_texts_with_context, .{
         .model = model,
         .texts = texts,
         .task_type = context.task_type.canonical(),
@@ -994,7 +1002,7 @@ pub fn inferenceProviderEmbedDenseTextsWithContext(
         .model_revision = context.model_revision,
         .dimensions = context.dimensions,
         .instruction = context.instruction,
-    }, context.request.deadline_ns, context.request.cancellation orelse .none);
+    }, context.request);
 }
 
 pub fn inferenceProviderEmbedSparseTexts(
@@ -1048,7 +1056,7 @@ pub fn inferenceProviderEmbedDenseParts(
 
 pub fn inferenceProviderEmbedDensePartsWithContext(handle: *anyopaque, alloc: std.mem.Allocator, model: []const u8, parts: []const template.ContentPart, context: inference.managed_embedder.EmbeddingRequestContext) anyerror![][]f32 {
     try context.check();
-    return embedDensePartsMode(handle, alloc, parts, .embed_dense_parts_with_context, embedding_wire.Options.fromEmbeddingContext(model, context, false), context.request.deadline_ns, context.request.cancellation orelse .none);
+    return embedDensePartsMode(handle, alloc, parts, .embed_dense_parts_with_context, embedding_wire.Options.fromEmbeddingContext(model, context, false), context.request);
 }
 
 pub fn inferenceProviderEmbedDensePartsBorrowed(
@@ -1064,15 +1072,15 @@ pub fn inferenceProviderEmbedDensePartsBorrowed(
     deadline_ns: ?u64,
     cancellation: CancellationToken,
 ) ![][]f32 {
-    return embedDensePartsMode(handle, alloc, parts, operation, .{ .model = model, .task_type = task_type, .instruction = instruction, .model_identity = model_identity, .dimensions = dimensions }, deadline_ns, cancellation);
+    return embedDensePartsMode(handle, alloc, parts, operation, .{ .model = model, .task_type = task_type, .instruction = instruction, .model_identity = model_identity, .dimensions = dimensions }, requestContextFromControls(deadline_ns, cancellation));
 }
 
 pub fn inferenceProviderEmbedDenseGroupWithContext(handle: *anyopaque, alloc: std.mem.Allocator, model: []const u8, parts: []const template.ContentPart, context: inference.managed_embedder.EmbeddingRequestContext) anyerror![][]f32 {
     try context.check();
-    return embedDensePartsMode(handle, alloc, parts, .embed_dense_parts_with_context, embedding_wire.Options.fromEmbeddingContext(model, context, true), context.request.deadline_ns, context.request.cancellation orelse .none);
+    return embedDensePartsMode(handle, alloc, parts, .embed_dense_parts_with_context, embedding_wire.Options.fromEmbeddingContext(model, context, true), context.request);
 }
 
-fn embedDensePartsMode(handle: *anyopaque, alloc: std.mem.Allocator, parts: []const template.ContentPart, operation: inference_bridge.ProviderOperation, options: embedding_wire.Options, deadline_ns: ?u64, cancellation: CancellationToken) ![][]f32 {
+fn embedDensePartsMode(handle: *anyopaque, alloc: std.mem.Allocator, parts: []const template.ContentPart, operation: inference_bridge.ProviderOperation, options: embedding_wire.Options, request_context: ?inference.RequestContext) ![][]f32 {
     const wire_parts = try alloc.alloc(template.ContentPart, parts.len);
     defer alloc.free(wire_parts);
     const payload_storage = try alloc.alloc(inference_bridge.ProviderBinaryPayload, parts.len);
@@ -1092,16 +1100,15 @@ fn embedDensePartsMode(handle: *anyopaque, alloc: std.mem.Allocator, parts: []co
         },
         else => wire_part.* = part,
     };
-    return try invokeInferenceProviderWithBinaryControlled(
+    return try invokeInferenceProviderWithBinaryContext(
         [][]f32,
         alloc,
         handle,
         operation,
         embedding_wire.Request(template.ContentPart).init(options, wire_parts, payload_count),
-        deadline_ns,
+        request_context,
         payload_storage[0..payload_count],
         ref_storage[0..payload_count],
-        cancellation,
     );
 }
 
@@ -1164,7 +1171,7 @@ pub fn inferenceProviderRerankDocumentsWithContext(
             item_index += 1;
         }
     }
-    const result = try invokeInferenceProviderWithBinaryControlled(
+    const result = try invokeInferenceProviderWithBinaryContext(
         []f32,
         alloc,
         handle,
@@ -1175,10 +1182,9 @@ pub fn inferenceProviderRerankDocumentsWithContext(
             .documents = wire_documents,
             .attachment_count = payload_count,
         },
-        context.deadline_ns,
+        context,
         payload_storage[0..payload_count],
         ref_storage[0..payload_count],
-        context.cancellation orelse .none,
     );
     errdefer alloc.free(result);
     try context.check();
@@ -1194,11 +1200,11 @@ pub fn inferenceProviderRerankTextsWithContext(
     context: inference.RequestContext,
 ) anyerror![]f32 {
     try context.check();
-    const result = try invokeInferenceProviderControlled([]f32, alloc, handle, .rerank_texts, .{
+    const result = try invokeInferenceProvider([]f32, alloc, handle, .rerank_texts, .{
         .model = model,
         .query = query,
         .documents = documents,
-    }, context.deadline_ns, context.cancellation orelse .none);
+    }, context);
     errdefer alloc.free(result);
     try context.check();
     return result;
@@ -1475,7 +1481,7 @@ pub fn inferenceProviderChunkInputWithContext(
     context: inference.execution_context.RequestContext,
 ) anyerror![]inference_chunker.Chunk {
     try context.check();
-    const result = try inferenceProviderChunkInputControlled(handle, alloc, model, input, config, context.deadline_ns, context.cancellation orelse .none);
+    const result = try inferenceProviderChunkContext([]inference_chunker.Chunk, handle, alloc, model, input, config, context);
     errdefer inference_chunker.types.freeChunks(alloc, result);
     try context.check();
     return result;
@@ -1490,7 +1496,7 @@ pub fn inferenceProviderChunkInputControlled(
     deadline_ns: ?u64,
     cancellation: CancellationToken,
 ) anyerror![]inference_chunker.Chunk {
-    return inferenceProviderChunkControlled([]inference_chunker.Chunk, handle, alloc, model, input, config, deadline_ns, cancellation);
+    return inferenceProviderChunkContext([]inference_chunker.Chunk, handle, alloc, model, input, config, requestContextFromControls(deadline_ns, cancellation));
 }
 
 pub fn inferenceProviderChunkPageWithContext(
@@ -1502,36 +1508,35 @@ pub fn inferenceProviderChunkPageWithContext(
     context: inference.execution_context.RequestContext,
 ) anyerror!inference_chunker.types.ChunkPage {
     try context.check();
-    var result = try inferenceProviderChunkControlled(inference_chunker.types.ChunkPage, handle, alloc, model, input, config, context.deadline_ns, context.cancellation orelse .none);
+    var result = try inferenceProviderChunkContext(inference_chunker.types.ChunkPage, handle, alloc, model, input, config, context);
     errdefer result.deinit(alloc);
     try context.check();
     return result;
 }
 
-fn inferenceProviderChunkControlled(
+fn inferenceProviderChunkContext(
     comptime Result: type,
     handle: *anyopaque,
     alloc: std.mem.Allocator,
     model: []const u8,
     input: inference_chunker.Input,
     config: chunking_types.Config,
-    deadline_ns: ?u64,
-    cancellation: CancellationToken,
+    request_context: ?inference.RequestContext,
 ) anyerror!Result {
     return switch (input) {
-        .text, .source => try invokeInferenceProviderControlled(Result, alloc, handle, .chunk_input, .{
+        .text, .source => try invokeInferenceProvider(Result, alloc, handle, .chunk_input, .{
             .model = model,
             .input = input,
             .config = config,
             .attachment_count = @as(usize, 0),
-        }, deadline_ns, cancellation),
+        }, request_context),
         .binary => |binary| blk: {
             const payloads = [_]inference_bridge.ProviderBinaryPayload{.{
                 .bytes = inference_bridge.String.init(binary.data),
                 .content_type = inference_bridge.String.init(binary.mime_type),
             }};
             const refs = [_]inference_bridge.ProviderAttachmentRef{.{ .attachment_index = 0, .item_index = 0 }};
-            break :blk try invokeInferenceProviderWithBinaryControlled(
+            break :blk try invokeInferenceProviderWithBinaryContext(
                 Result,
                 alloc,
                 handle,
@@ -1542,10 +1547,9 @@ fn inferenceProviderChunkControlled(
                     .config = config,
                     .attachment_count = @as(usize, 1),
                 },
-                deadline_ns,
+                request_context,
                 &payloads,
                 &refs,
-                cancellation,
             );
         },
     };
@@ -1832,7 +1836,7 @@ pub fn inferenceProviderEmbedDenseRasters(
     if (rasters.len == 0) return try alloc.alloc([]f32, 0);
     var borrowed = try rasterProviderPayloadsAlloc(alloc, rasters);
     defer borrowed.deinit(alloc);
-    const vectors = try invokeInferenceProviderWithBinaryControlled(
+    const vectors = try invokeInferenceProviderWithBinaryContext(
         [][]f32,
         alloc,
         handle,
@@ -1844,10 +1848,9 @@ pub fn inferenceProviderEmbedDenseRasters(
             .raster_count = rasters.len,
             .rasters = borrowed.metadata,
         },
-        context.request.deadline_ns,
+        context.request,
         borrowed.payloads,
         borrowed.refs,
-        context.request.cancellation orelse .none,
     );
     errdefer {
         for (vectors) |vector| alloc.free(vector);

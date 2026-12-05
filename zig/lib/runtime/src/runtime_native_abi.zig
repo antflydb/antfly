@@ -24,7 +24,8 @@ const builtin = @import("builtin");
 
 // Token-byte decoding, routing budgets and combined SQL identities require
 // matching native handles before any callback layout is interpreted.
-pub const abi_version: u32 = 13;
+// The immutable state header and DB maintenance owners have new lifetime metadata.
+pub const abi_version: u32 = 14;
 pub const zig_compiler_id: u64 = stableId(builtin.zig_version_string);
 
 pub const TypeContract = extern struct {

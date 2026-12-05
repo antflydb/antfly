@@ -191,6 +191,24 @@ pub const Context = struct {
         if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return true;
         return if (self.cancellation) |token| token.isCancelled() else false;
     }
+    pub fn sha256(self: Context, bytes: []const u8) ![32]u8 {
+        if (self.cancellation == null and self.deadline_ns == null and self.checkpoint == null and self.additional_checkpoint == null) {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+            return digest;
+        }
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            try self.ensureActive();
+            const len = @min(@as(usize, 256 * 1024), bytes.len - offset);
+            hash.update(bytes[offset..][0..len]);
+            offset += len;
+        }
+        const digest = hash.finalResult();
+        try self.ensureActive();
+        return digest;
+    }
     pub fn ensureActive(self: Context) !void {
         // The scoped deadline remains precise when an in-flight transport
         // adapter reports that same expiration through a boolean callback.
@@ -215,13 +233,25 @@ pub const Store = struct {
     fn from(raw: *anyopaque) *Store {
         return @ptrCast(@alignCast(raw));
     }
-    fn canceled(raw: *const anyopaque) bool {
-        const self: *const Store = @ptrCast(@alignCast(raw));
-        return self.context.isCancelled();
-    }
-    fn token(self: *Store) storage.CancellationToken {
-        return .{ .ptr = self, .is_cancelled_fn = canceled };
-    }
+    const Cancellation = struct {
+        store: *Store,
+        caller: ?storage.CancellationToken,
+
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.store.context.isCancelled() or
+                (if (self.caller) |caller| caller.isCancelled() else false);
+        }
+
+        fn token(self: *const @This()) storage.CancellationToken {
+            return .{ .ptr = self, .is_cancelled_fn = canceled };
+        }
+
+        fn check(self: *const @This()) !void {
+            try self.store.ensureActive();
+            if (self.caller) |caller| try caller.check();
+        }
+    };
     fn deinit(_: Allocator, _: *anyopaque) void {}
     fn makeBucket(_: *anyopaque, _: []const u8, _: storage.BucketOptions) !void {
         return error.ExternalLakeReadOnly;
@@ -234,40 +264,31 @@ pub const Store = struct {
     }
     fn bucketExists(raw: *anyopaque, bucket: []const u8, options: storage.BucketOptions) !bool {
         const self = from(raw);
-        try self.ensureActive();
+        const combined: Cancellation = .{ .store = self, .caller = options.cancellation };
+        try combined.check();
         var opts = options;
-        opts.cancellation = self.token();
+        opts.cancellation = combined.token();
         const result = self.base.bucketExistsWithOptions(bucket, opts) catch |err| {
-            try self.ensureActive();
+            try combined.check();
             return err;
         };
-        try self.ensureActive();
+        try combined.check();
         return result;
     }
     fn getObject(raw: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, options: storage.GetOptions) !storage.GetResult {
         const self = from(raw);
-        try self.ensureActive();
+        const combined: Cancellation = .{ .store = self, .caller = options.cancellation };
+        try combined.check();
         var opts = options;
-        const Combined = struct {
-            store: *Store,
-            parent: ?storage.CancellationToken,
-            fn canceled(raw_token: *const anyopaque) bool {
-                const value: *const @This() = @ptrCast(@alignCast(raw_token));
-                if (value.store.context.isCancelled()) return true;
-                return if (value.parent) |parent| parent.isCancelled() else false;
-            }
-        };
-        const combined: Combined = .{ .store = self, .parent = options.cancellation };
-        opts.cancellation = .{ .ptr = &combined, .is_cancelled_fn = Combined.canceled };
-        try opts.cancellation.?.check();
+        opts.cancellation = combined.token();
         var base = self.base;
         base.allocator = alloc;
         var result = base.getObject(bucket, key, opts) catch |err| {
-            try self.ensureActive();
+            try combined.check();
             return err;
         };
         errdefer result.deinit(alloc);
-        try self.ensureActive();
+        try combined.check();
         return result;
     }
     fn statObject(raw: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8) !storage.ObjectMetadata {
@@ -275,17 +296,18 @@ pub const Store = struct {
     }
     fn statObjectWithOptions(raw: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, options: @import("objectstore").StatOptions) !storage.ObjectMetadata {
         const self = from(raw);
-        try self.ensureActive();
+        const combined: Cancellation = .{ .store = self, .caller = options.cancellation };
+        try combined.check();
         var opts = options;
-        opts.cancellation = self.token();
+        opts.cancellation = combined.token();
         var base = self.base;
         base.allocator = alloc;
         var result = base.statObjectWithOptions(bucket, key, opts) catch |err| {
-            try self.ensureActive();
+            try combined.check();
             return err;
         };
         errdefer result.deinit(alloc);
-        try self.ensureActive();
+        try combined.check();
         return result;
     }
     fn attributes(raw: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8) !storage.ObjectAttributes {
@@ -300,17 +322,18 @@ pub const Store = struct {
     }
     fn listObjects(raw: *anyopaque, alloc: Allocator, bucket: []const u8, options: storage.ListOptions) !storage.ListResult {
         const self = from(raw);
-        try self.ensureActive();
+        const combined: Cancellation = .{ .store = self, .caller = options.cancellation };
+        try combined.check();
         var opts = options;
-        opts.cancellation = self.token();
+        opts.cancellation = combined.token();
         var base = self.base;
         base.allocator = alloc;
         var result = base.listObjects(bucket, opts) catch |err| {
-            try self.ensureActive();
+            try combined.check();
             return err;
         };
         errdefer result.deinit(alloc);
-        try self.ensureActive();
+        try combined.check();
         return result;
     }
 };
@@ -403,7 +426,8 @@ test "external lake read ahead transport polling never invokes fallible lease ch
     const context: Context = .{ .checkpoint = .{ .ptr = &calls, .check = Hook.check } };
     try std.testing.expect(!context.isCancelled());
     var store: Store = .{ .base = memory.client(), .context = context, .extra_checkpoint = .{ .ptr = &calls, .check = Hook.check } };
-    try std.testing.expect(!Store.canceled(&store));
+    const combined: Store.Cancellation = .{ .store = &store, .caller = null };
+    try std.testing.expect(!combined.token().isCancelled());
     try std.testing.expectEqual(@as(usize, 0), calls);
     try store.ensureActive();
     try std.testing.expectEqual(@as(usize, 2), calls);
@@ -412,4 +436,60 @@ test "external lake read ahead transport polling never invokes fallible lease ch
     try std.testing.expect(expired.isCancelled());
     try std.testing.expectError(error.DeadlineExceeded, expired.ensureActive());
     try std.testing.expectEqual(@as(usize, 2), calls);
+}
+
+test "external lake metadata honors caller cancellation separately from the query" {
+    const a = std.testing.allocator;
+    var memory = storage.MemoryObjectStorage.init(a);
+    defer memory.deinit();
+    const Transport = struct {
+        signal: *std.atomic.Value(bool),
+        saw_cancel: bool = false,
+
+        fn poll(raw: *anyopaque, token: ?storage.CancellationToken) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.signal.store(true, .release);
+            self.saw_cancel = token.?.isCancelled();
+        }
+        fn bucket(raw: *anyopaque, _: []const u8, opts: storage.BucketOptions) !bool {
+            poll(raw, opts.cancellation);
+            return true;
+        }
+        fn stat(raw: *anyopaque, _: Allocator, _: []const u8, _: []const u8, opts: @import("objectstore").StatOptions) !storage.ObjectMetadata {
+            poll(raw, opts.cancellation);
+            return error.ObjectNotFound;
+        }
+        fn list(raw: *anyopaque, _: Allocator, _: []const u8, opts: storage.ListOptions) !storage.ListResult {
+            poll(raw, opts.cancellation);
+            return error.ObjectNotFound;
+        }
+    };
+    var query_signal = std.atomic.Value(bool).init(false);
+    var caller_signal = std.atomic.Value(bool).init(false);
+    const caller = storage.CancellationToken.fromAtomic(&caller_signal);
+    var base = memory.client();
+    var vtable = base.vtable.*;
+    vtable.bucket_exists = Transport.bucket;
+    vtable.stat_object_with_options = Transport.stat;
+    vtable.list_objects = Transport.list;
+    base.vtable = &vtable;
+    var transport: Transport = .{ .signal = &caller_signal };
+    base.ptr = &transport;
+    var store: Store = .{ .base = base, .context = .{ .cancellation = storage.CancellationToken.fromAtomic(&query_signal) } };
+    var client = store.client(a);
+    for ([_]*std.atomic.Value(bool){ &caller_signal, &query_signal }) |signal| {
+        transport.signal = signal;
+        for (0..3) |method| {
+            transport.saw_cancel = false;
+            switch (method) {
+                0 => try std.testing.expectError(error.Canceled, client.bucketExistsWithOptions("bucket", .{ .cancellation = caller })),
+                1 => try std.testing.expectError(error.Canceled, client.statObjectWithOptions("bucket", "part", .{ .cancellation = caller })),
+                else => try std.testing.expectError(error.Canceled, client.listObjects("bucket", .{ .cancellation = caller })),
+            }
+            try std.testing.expect(transport.saw_cancel);
+            signal.store(false, .release);
+        }
+    }
+    store.base = memory.client();
+    _ = try client.bucketExistsWithOptions("bucket", .{ .cancellation = caller });
 }

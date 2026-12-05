@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from typing import Any, TypeVar
 
 from attrs import define as _attrs_define
-from attrs import field as _attrs_field
 
 from ..models.query_strategy import QueryStrategy
 from ..models.semantic_query_mode import SemanticQueryMode
@@ -19,8 +18,6 @@ class ClassificationStepConfig:
     selects the optimal retrieval strategy, and generates semantic transformations.
 
         Attributes:
-            enabled (bool | Unset): Compatibility switch. The step is enabled when this object is present; omit the step to
-                disable it.
             with_reasoning (bool | Unset): Include pre-retrieval reasoning explaining query analysis and strategy selection
                 Default: False.
             force_strategy (QueryStrategy | Unset): Strategy for query transformation and retrieval:
@@ -34,15 +31,11 @@ class ClassificationStepConfig:
                 optimization)
     """
 
-    enabled: bool | Unset = UNSET
     with_reasoning: bool | Unset = False
     force_strategy: QueryStrategy | Unset = UNSET
     force_semantic_mode: SemanticQueryMode | Unset = UNSET
-    additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        enabled = self.enabled
-
         with_reasoning = self.with_reasoning
 
         force_strategy: str | Unset = UNSET
@@ -54,10 +47,8 @@ class ClassificationStepConfig:
             force_semantic_mode = self.force_semantic_mode.value
 
         field_dict: dict[str, Any] = {}
-        field_dict.update(self.additional_properties)
+
         field_dict.update({})
-        if enabled is not UNSET:
-            field_dict["enabled"] = enabled
         if with_reasoning is not UNSET:
             field_dict["with_reasoning"] = with_reasoning
         if force_strategy is not UNSET:
@@ -70,8 +61,6 @@ class ClassificationStepConfig:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         d = dict(src_dict)
-        enabled = d.pop("enabled", UNSET)
-
         with_reasoning = d.pop("with_reasoning", UNSET)
 
         _force_strategy = d.pop("force_strategy", UNSET)
@@ -89,27 +78,9 @@ class ClassificationStepConfig:
             force_semantic_mode = SemanticQueryMode(_force_semantic_mode)
 
         classification_step_config = cls(
-            enabled=enabled,
             with_reasoning=with_reasoning,
             force_strategy=force_strategy,
             force_semantic_mode=force_semantic_mode,
         )
 
-        classification_step_config.additional_properties = d
         return classification_step_config
-
-    @property
-    def additional_keys(self) -> list[str]:
-        return list(self.additional_properties.keys())
-
-    def __getitem__(self, key: str) -> Any:
-        return self.additional_properties[key]
-
-    def __setitem__(self, key: str, value: Any) -> None:
-        self.additional_properties[key] = value
-
-    def __delitem__(self, key: str) -> None:
-        del self.additional_properties[key]
-
-    def __contains__(self, key: str) -> bool:
-        return key in self.additional_properties

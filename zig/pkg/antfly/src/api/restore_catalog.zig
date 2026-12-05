@@ -293,7 +293,7 @@ pub const ValidationPort = struct {
             const Owned = struct {
                 alloc: std.mem.Allocator,
                 reader: read_adapters.ProvisionedTableReadSource,
-                writer: write_adapters.ProvisionedTableWriteSource,
+                writer: write_adapters.ProvisionedTableWriteSource.RestoreValidationWriter,
                 fn release(raw: *anyopaque) void {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.alloc.destroy(self);
@@ -302,11 +302,10 @@ pub const ValidationPort = struct {
             const reader: *read_adapters.ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
             const writer: *write_adapters.ProvisionedTableWriteSource = @ptrCast(@alignCast(secondary.?));
             const owned = try catalog.alloc.create(Owned);
-            owned.* = .{ .alloc = catalog.alloc, .reader = reader.*, .writer = writer.* };
             catalog.io = reader.catalog.io;
             catalog.native_boot_source = reader.catalog;
+            owned.* = .{ .alloc = catalog.alloc, .reader = reader.*, .writer = .{ .owner = writer, .catalog = catalog.source() } };
             owned.reader.catalog = catalog.source();
-            owned.writer.catalog = catalog.source();
             return .{ .reader = owned.reader.source(), .writer = owned.writer.source(), .owner = owned, .release = Owned.release };
         }
     };

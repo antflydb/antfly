@@ -1121,7 +1121,10 @@ def owner_link_fault(request, monkeypatch):
                                 "content-encoding",
                                 "transfer-encoding",
                             }:
-                                self.send_header(key, value)
+                                name = key.replace("\r", "").replace("\n", "")
+                                field = value.replace("\r", "").replace("\n", "")
+                                if name == key and field == value:
+                                    self.send_header(name, field)
                         self.send_header("Content-Length", str(len(response.content)))
                         if index < 3:
                             self.send_header("Connection", "close")

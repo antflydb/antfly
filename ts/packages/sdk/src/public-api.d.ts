@@ -2448,7 +2448,7 @@ export interface paths {
          * Register or replace an artifact enrichment
          * @description Registers a table-level generated artifact definition. Reusing the same
          *     artifact name replaces the existing mapping.
-         *     Omitting all producer fields (producer, producer_json and transcriber)
+         *     Omitting all producer fields (producer and transcriber)
          *     on an existing same-kind artifact retains its admitted producer. Supplying
          *     any one of these fields explicitly replaces the producer; mutually
          *     exclusive spellings cannot be combined. Execution-policy updates persist
@@ -6074,6 +6074,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ai/v1/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Answer named decision questions (imperative alias)
+         * @description Alias for POST /decisions with the same request and response.
+         */
+        post: operations["decideAlias"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ai/v1/extract": {
         parameters: {
             query?: never;
@@ -7921,11 +7941,6 @@ export interface components {
             reprocessed?: number;
             /** Format: uint64 */
             failed?: number;
-            /**
-             * @deprecated
-             * @description Reserved internal checkpoint; omitted from public scan status.
-             */
-            next_key?: string | null;
             /** Format: uint64 */
             skipped?: number;
             last_error?: string | null;
@@ -7934,11 +7949,6 @@ export interface components {
             retry_after_millis?: number;
             /** Format: int64 */
             updated_at_millis?: number;
-            /**
-             * @deprecated
-             * @description Reserved internal checkpoint; omitted from public scan status.
-             */
-            verification_cursor?: string | null;
             /** Format: uint64 */
             verification_current?: number;
             /** Format: uint64 */
@@ -8736,8 +8746,6 @@ export interface components {
         QueryDependencyError: {
             /** @enum {string} */
             code: "embedding_index_not_found" | "query_embedding_input_too_large" | "query_embedding_overloaded" | "query_embedding_rate_limited" | "query_embedding_upstream_failure" | "reranker_rate_limited" | "reranker_upstream_failure" | "decision_limit_exceeded" | "invalid_decision_evaluation" | "value_verification_requires_scan" | "value_verification_limit_exceeded" | "decision_provider_unavailable" | "decision_rate_limited" | "decision_upstream_failure" | "query_timeout";
-            /** @description Legacy alias of code. Use code for programmatic handling. */
-            error: string;
             message: string;
             retryable: boolean;
         };
@@ -9319,27 +9327,6 @@ export interface components {
              *     ```
              */
             inputs?: ("text" | "image" | "audio")[];
-            /**
-             * @deprecated
-             * @description Deprecated compatibility form of
-             *     `retrieval.query_input_type`. New configurations should use the
-             *     nested `retrieval` object.
-             */
-            query_input_type?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility form of
-             *     `retrieval.document_input_type`. New configurations should use
-             *     the nested `retrieval` object.
-             */
-            document_input_type?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility form of
-             *     `retrieval.query_instruction`. New configurations should use the
-             *     nested `retrieval` object.
-             */
-            query_instruction?: string;
             retrieval?: components["schemas"]["EmbeddingRetrievalConfig"];
         };
         /**
@@ -12111,7 +12098,7 @@ export interface components {
          *     the reader that produced the replacement text.
          */
         ExtractionUnitSeed: {
-            text: string;
+            text?: string;
             /** @description Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit). */
             unit_type?: string;
             page_number?: number;
@@ -12129,6 +12116,19 @@ export interface components {
             reader_model?: string;
             /** @description Required only for page repair. Caller-asserted immutable reader revision. */
             reader_revision?: string;
+            review?: components["schemas"]["PdfPageFragmentReview"];
+        };
+        /** @description A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text. */
+        PdfPageFragmentReview: {
+            pdf_sha256: string;
+            reviewer: string;
+            fragments: components["schemas"]["PdfPageReviewFragment"][];
+        };
+        PdfPageReviewFragment: {
+            /** @description One legible line. Combined review text including separators is limited to 64 KiB. */
+            text: string;
+            /** @description Normalized left, top, right and bottom on the displayed, composited page. */
+            bbox: number[];
         };
         /**
          * @description Geometry of a span of unit text on its page. `span` holds UTF-8 byte
@@ -14539,105 +14539,6 @@ export interface components {
             /** @description Latest checkpointed result, including research_state. */
             result?: components["schemas"]["ResearchAgentResult"];
         };
-        /**
-         * @deprecated
-         * @description DEPRECATED: Use RetrievalAgentSteps instead.
-         *     Configuration for the answer agent's pipeline steps.
-         */
-        AnswerAgentSteps: {
-            /** @description Configuration for query classification and transformation. */
-            classification?: components["schemas"]["ClassificationStepConfig"];
-            /**
-             * @description DEPRECATED: Use steps.generation on RetrievalAgentRequest instead.
-             *     Configuration for answer generation from retrieved documents.
-             */
-            answer?: components["schemas"]["GenerationStepConfig"];
-            /** @description Configuration for generating follow-up questions. */
-            followup?: components["schemas"]["FollowupStepConfig"];
-            /** @description Configuration for confidence assessment. */
-            confidence?: components["schemas"]["ConfidenceStepConfig"];
-        };
-        /**
-         * @deprecated
-         * @description DEPRECATED: Use RetrievalAgentRequest instead.
-         *     Request for the answer agent. Accepts the old request format and
-         *     internally delegates to the retrieval agent.
-         */
-        AnswerAgentRequest: {
-            /** @description User's natural language query */
-            query: string;
-            /** @description Queries to execute. Each query specifies its own table. */
-            queries: components["schemas"]["QueryRequest"][];
-            /**
-             * @description DEPRECATED: Use stream on RetrievalAgentRequest instead.
-             *     Enable SSE streaming vs JSON response.
-             * @default true
-             */
-            with_streaming?: boolean;
-            /** @description Generator for LLM calls */
-            generator?: components["schemas"]["GeneratorConfig"];
-            /** @description Chain of generators */
-            chain?: components["schemas"]["ChainLink"][];
-            /** @description Domain-specific knowledge for the agent */
-            agent_knowledge?: string;
-            /** @description Maximum tokens for document context */
-            max_context_tokens?: number;
-            /**
-             * @description Tokens to reserve for overhead
-             * @default 4000
-             */
-            reserve_tokens?: number;
-            /** @description Step configuration */
-            steps?: components["schemas"]["AnswerAgentSteps"];
-            /**
-             * @description DEPRECATED: Use steps.eval on RetrievalAgentRequest instead.
-             *     Evaluation configuration (moved to steps.eval in new API).
-             */
-            eval?: components["schemas"]["EvalConfig"];
-            /**
-             * @description DEPRECATED: Omit steps.generation on RetrievalAgentRequest instead.
-             *     If true, skip the generation step.
-             * @default false
-             */
-            without_generation?: boolean;
-        };
-        /**
-         * @deprecated
-         * @description DEPRECATED: Use RetrievalAgentResult instead.
-         *     Result from the answer agent.
-         */
-        AnswerAgentResult: {
-            /**
-             * @description DEPRECATED: Use generation on RetrievalAgentResult instead.
-             *     Generated answer in markdown format.
-             */
-            answer?: string;
-            /**
-             * Format: float
-             * @description DEPRECATED: Use generation_confidence on RetrievalAgentResult instead.
-             *     Confidence in the generated answer.
-             */
-            answer_confidence?: number;
-            /**
-             * Format: float
-             * @description Relevance of retrieved documents to the query
-             */
-            context_relevance?: number;
-            /**
-             * @description DEPRECATED: Use classification on RetrievalAgentResult instead.
-             *     Query classification and transformation result.
-             */
-            classification_transformation?: components["schemas"]["ClassificationTransformationResult"];
-            /**
-             * @description DEPRECATED: Use hits on RetrievalAgentResult instead.
-             *     Query results grouped by table.
-             */
-            query_results?: components["schemas"]["QueryResult"][];
-            /** @description Suggested follow-up questions */
-            followup_questions?: string[];
-            /** @description Evaluation results */
-            eval_result?: components["schemas"]["EvalResult"];
-        };
         Embedding: number[] | {
             indices: number[];
             values: number[];
@@ -14762,8 +14663,7 @@ export interface components {
          *     size predictable. The presence of this object selects the canonical contract:
          *     without `group_by` or `children`, including when the object is empty, direct index
          *     matches are returned. `ancestors` only controls projected context and never changes result
-         *     cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-         *     source-grouped result shape.
+         *     cardinality. Omitting `hierarchy` also returns direct index matches.
          */
         QueryHierarchy: {
             group_by?: components["schemas"]["HierarchyGroupBy"];
@@ -15455,33 +15355,6 @@ export interface components {
                 [key: string]: components["schemas"]["ForeignSource"];
             };
         };
-        /** @description Stateful Antfly query request. Canonical clients use graph_queries; deprecated graph_searches is retained only at the stateful public transport boundary for the v0.2 transition window. */
-        StatefulQueryRequest: components["schemas"]["QueryRequest"] & {
-            /**
-             * @deprecated
-             * @description Deprecated compatibility alias for the v0.2 graph query contract.
-             *     Use `graph_queries`; requests containing both fields are rejected.
-             *     Legacy operation names remain opaque and byte-for-byte compatible;
-             *     canonical GraphIdentifier rules apply only to `graph_queries`.
-             *     The request-wide limit of 64 operations also applies here to bound
-             *     execution work during the compatibility window.
-             */
-            graph_searches?: {
-                [key: string]: components["schemas"]["LegacyGraphQuery"];
-            };
-            /**
-             * @deprecated
-             * @description Deprecated compatibility behavior for `graph_searches`. Canonical
-             *     `graph_queries` return independently typed, potentially table-qualified
-             *     identities and cannot be combined with this field.
-             *
-             *     Strategy for merging legacy graph results with search results:
-             *     - union: Include nodes from both search and graph results
-             *     - intersection: Only include nodes appearing in both
-             * @enum {string}
-             */
-            expand_strategy?: "union" | "intersection";
-        };
         ComposedTableSource: {
             /** @description Literal native table name. Each source is independently authorized. */
             table: string;
@@ -15606,7 +15479,7 @@ export interface components {
             overlay?: components["schemas"]["ComposedSourceOverlay"];
         };
         /** @description A stateful global query. Specify a table target or a composed source. */
-        GlobalStatefulQueryRequest: components["schemas"]["StatefulQueryRequest"] & {
+        GlobalStatefulQueryRequest: components["schemas"]["QueryRequest"] & {
             /** @description Name of the table to query; mutually exclusive with source. */
             table?: string;
             source?: components["schemas"]["ComposedQuerySource"];
@@ -16228,11 +16101,6 @@ export interface components {
             position?: string;
             /** @description Composite source hierarchy revision to which the position and cursor are bound. */
             revision?: string;
-            /**
-             * @deprecated
-             * @description Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
-             */
-            chunks?: components["schemas"]["HierarchyMatchHit"][];
         };
         /** @description Optional score provenance for ranking features that changed the final hit score. */
         QueryScoreDetails: {
@@ -16372,8 +16240,6 @@ export interface components {
              *     group includes nested matches. Standard fields include `level`,
              *     `parent_doc_key`, optional `parent_unit_id`, `artifact` or `matched_artifact`, `matches`, and
              *     `ancestors` with response-local or requested DB-backed source/unit context when available.
-             *     V0.2-compatible implicit rollup requests continue to use the deprecated
-             *     `chunks` field instead of `matches`.
              */
             hierarchy?: components["schemas"]["QueryHitHierarchy"];
             /**
@@ -16469,11 +16335,7 @@ export interface components {
         QueryResponses: {
             responses?: components["schemas"]["QueryResult"][];
         };
-        /** @description Responses from the stateful compatibility transport. Canonical requests still produce canonical graph result variants; deprecated graph_searches may produce LegacyGraphSearchResult values during the transition window. */
-        StatefulQueryResponses: {
-            responses?: components["schemas"]["StatefulQueryResult"][];
-        };
-        /** @description Fields shared by canonical and stateful query result envelopes. */
+        /** @description Fields returned by a query operation. */
         QueryResultBase: {
             /** @description Concrete index names selected for this query before embedding and execution. */
             resolved_indexes?: string[];
@@ -16528,10 +16390,6 @@ export interface components {
         /** @description Result of a canonical query operation. */
         QueryResult: components["schemas"]["QueryResultBase"] & {
             graph_results?: components["schemas"]["GraphQueryResults"];
-        };
-        /** @description Result emitted by the stateful compatibility transport. */
-        StatefulQueryResult: components["schemas"]["QueryResultBase"] & {
-            graph_results?: components["schemas"]["StatefulGraphQueryResults"];
         };
         /**
          * @description Status of a completed linear merge page. Successful responses are atomic
@@ -16801,72 +16659,6 @@ export interface components {
             edges?: components["schemas"]["Edge"][];
             /** @description Total number of edges returned */
             count?: number;
-        };
-        TraverseResponse: {
-            results?: components["schemas"]["TraversalResult"][];
-            /** @description Total number of results */
-            count?: number;
-        };
-        /**
-         * @description Algorithm for path finding:
-         *     - min_hops: Shortest path by hop count (breadth-first search, ignores weights)
-         *     - max_weight: Path with maximum product of edge weights (strongest connection chain)
-         *     - min_weight: Path with minimum sum of edge weights (lowest cost route)
-         * @default min_hops
-         * @enum {string}
-         */
-        PathFindWeightMode: "min_hops" | "max_weight" | "min_weight";
-        PathFindRequest: {
-            /** @description Source node key (base64-encoded) */
-            source: string;
-            /** @description Target node key (base64-encoded) */
-            target: string;
-            /** @description Filter by specific edge types */
-            edge_types?: string[];
-            /** @default 10 */
-            max_depth?: number;
-            weight_mode?: components["schemas"]["PathFindWeightMode"];
-            /** @default 1 */
-            k?: number;
-            /** Format: double */
-            min_weight?: number;
-            /** Format: double */
-            max_weight?: number;
-            direction?: components["schemas"]["EdgeDirection"];
-        };
-        PathFindResult: {
-            paths?: components["schemas"]["Path"][];
-            source?: string;
-            target?: string;
-            weight_mode?: components["schemas"]["PathFindWeightMode"];
-            paths_found?: number;
-            /** Format: double */
-            search_time_ms?: number;
-        };
-        Path: {
-            /** @description Ordered list of node keys (base64-encoded) */
-            nodes?: string[];
-            edges?: components["schemas"]["PathEdge"][];
-            /**
-             * Format: double
-             * @description Sum of raw edge weights along the path. Path ordering still follows the selected weight mode.
-             */
-            total_weight?: number;
-            length?: number;
-        };
-        PathEdge: {
-            /** @description Application relationship ID. Absent on legacy tuple relationships. IDs are scoped to this graph index, owning document, and endpoint/type tuple. */
-            edge_id?: string;
-            /** @description Owning fact document key in the graph index table when it differs from the logical source. The document is the authority for replay and deletion. */
-            owner_document?: string;
-            source?: string;
-            target?: string;
-            type?: string;
-            /** Format: double */
-            weight?: number;
-            metadata?: {
-                [key: string]: unknown;
-            };
         };
         ForeignSource: {
             /**
@@ -19285,6 +19077,10 @@ export interface components {
             prompt?: string;
             render?: components["schemas"]["DocumentExtractionRenderConfig"];
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
+            /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
+            recovery_model?: string;
+            /** @description Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication. */
+            recovery_generator?: components["schemas"]["AntflyGeneratorConfig"];
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {
@@ -19817,13 +19613,8 @@ export interface components {
             chunk_size?: number;
             /** @description Chunk overlap for chunk enrichments. */
             chunk_overlap?: number;
-            /** @description Chunker configuration for chunk enrichments. Cannot be combined with chunker_json. */
+            /** @description Chunker configuration for chunk enrichments. */
             chunker?: components["schemas"]["ChunkerConfig"];
-            /**
-             * @deprecated
-             * @description Legacy serialized chunker configuration for chunk enrichments. Cannot be combined with chunker.
-             */
-            chunker_json?: string;
             /**
              * @description When true on a chunk or asset enrichment, route generated text into the table's default full-text index.
              * @default false
@@ -19831,13 +19622,8 @@ export interface components {
             full_text_index?: boolean;
             /** @description Produced asset content type for asset enrichments. */
             content_type?: string;
-            /** @description Write-only producer configuration. Cannot be combined with producer_json or transcriber. Decision producers use type=decision and config={version, decider, questions}. A named-embedder similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with the specification for deterministic replay instead of resolving mutable node configuration. Credentials use secret references or environment defaults. Outputs include answers, usage, resolved model, specification hash, version, and source fingerprint. Change version or specification to rebuild through the enrichment lifecycle. */
+            /** @description Write-only producer configuration. Cannot be combined with transcriber. Decision producers use type=decision and config={version, decider, questions}. A named-embedder similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with the specification for deterministic replay instead of resolving mutable node configuration. Credentials use secret references or environment defaults. Outputs include answers, usage, resolved model, specification hash, version, and source fingerprint. Change version or specification to rebuild through the enrichment lifecycle. */
             producer?: components["schemas"]["EnrichmentProducerConfig"];
-            /**
-             * @deprecated
-             * @description Write-only serialized producer configuration. For managed embedding enrichments Antfly stores a canonical semantic producer identity here; credentials and execution policy are excluded.
-             */
-            producer_json?: string;
             /** @description Optional bounded sample of the document's graph neighbors appended to the producer input. Only valid on asset enrichments whose producer consumes rendered prompt text (generator, extractor, or decision); producers that treat the source as a media locator (copy, reader, transcriber, document_extraction) reject it. Only same-shard graph state is sampled; a graph index without local state for a document yields empty neighbors at runtime while the graph index reference itself is validated at admission. */
             neighbor_context?: components["schemas"]["EnrichmentNeighborContextConfig"];
             /** @description Named cross-document context consumed by this asset producer, rendered as a canonical `{"context":{<name>:...}}` block appended to the producer input and folded into its skip state. Changes to consumed inputs (projected fields, query membership, insertion of a first match, deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild the artifact; unrelated rows and unconsumed fields do not. Only valid on asset enrichments whose producer consumes prompt text. Supported by embedded runtimes (single-table and multi-table Lite) and by distributed tables, where context sources are declared through the artifact enrichment endpoint (not inline at table creation) and admission resolves table names and rejects cross-table generated-input cycles. Context reads execute as the declaring principal: it must be able to read every source table, and its row filter on each is conjoined into query sources (filters, traversals, and ranked queries) at declaration (document sources, ranked graph operations, and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the enrichment to re-capture changed policies. */
@@ -19848,7 +19634,7 @@ export interface components {
             refresh?: components["schemas"]["EnrichmentRefreshConfig"];
             /** @description Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity. */
             execution?: components["schemas"]["ExecutionPolicy"];
-            /** @description Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer_json; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json. */
+            /** @description Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json. */
             transcriber?: components["schemas"]["TranscriberEnrichmentConfig"];
         };
         /** @description Textual artifact stream consumed by a full-text index, with an optional source-local projection. */
@@ -20066,15 +19852,8 @@ export interface components {
             dimension?: number;
             /** @description Field to extract embeddings from (managed indexes only; not allowed when external=true) */
             field?: string;
-            /** @description Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments. */
+            /** @description Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments. */
             sources?: components["schemas"]["ArtifactIndexSource"][];
-            /** @description Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments. */
-            embedding_name?: string;
-            /**
-             * @deprecated
-             * @description Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-             */
-            source_artifact_name?: string;
             /**
              * @description Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
              * @example Hello, {{#if (eq Name "John")}}Johnathan{{else}}{{Name}}{{/if}}! You are {{Age}} years old.
@@ -20238,15 +20017,8 @@ export interface components {
             source: components["schemas"]["GraphArtifactProducerSourceConfig"];
             content_type?: string;
             execution?: components["schemas"]["ExecutionPolicy"];
-            /** @description Write-only producer configuration. Cannot be combined with producer_json. */
+            /** @description Write-only producer configuration. */
             producer?: components["schemas"]["EnrichmentProducerConfig"];
-            /**
-             * @deprecated
-             * @description Write-only producer configuration; it may contain credentials and is never returned.
-             */
-            producer_json?: {
-                [key: string]: unknown;
-            };
         };
         /** @description Algebraic law used to combine bounded graph traversal provenance. */
         GraphBoundedTraversalConfig: {
@@ -20480,12 +20252,10 @@ export interface components {
             labels?: string[];
             /** @default true */
             type_must_match?: boolean;
-            /** @description Typed matcher scorer. Cannot be combined with scorer_json. */
+            /** @description Typed matcher scorer. */
             scorer?: components["schemas"]["GraphResolverScorerConfig"];
             adjudicate?: components["schemas"]["GraphResolverAdjudicationConfig"];
             suppress?: components["schemas"]["GraphResolverSuppressionConfig"];
-            /** @deprecated */
-            scorer_json?: string;
             /** @enum {string} */
             candidate_search?: "" | "exact_key" | "prefix" | "ann";
             /** @description Optional canonical key namespace ending in /. Prefix and ANN blocking apply it before candidate limits. Redirects and final decisions must remain in this prefix and the configured target table. Empty preserves unrestricted native matching. */
@@ -20516,8 +20286,6 @@ export interface components {
         GraphIndexConfig: {
             /** @description Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation. */
             ttl?: components["schemas"]["GraphTtlConfig"];
-            /** @description Compatibility alias for ttl.duration. Do not specify together with ttl. */
-            ttl_duration?: string;
             /** @description Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name. */
             metrics?: {
                 [key: string]: components["schemas"]["GraphMetricConfig"];
@@ -21536,16 +21304,6 @@ export interface components {
              */
             ttl?: components["schemas"]["TtlConfig"] | null;
             /**
-             * @deprecated
-             * @description Deprecated compatibility alias for `ttl.field`. Cannot be combined with `ttl`.
-             */
-            ttl_field?: string;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility alias for `ttl.duration`. Cannot be combined with `ttl`.
-             */
-            ttl_duration?: string;
-            /**
              * @description Rules for mapping dynamically detected fields. When a document contains fields
              *     that don't have explicit mappings and dynamic mapping is enabled, templates are
              *     evaluated in order to determine how those fields should be indexed.
@@ -21572,8 +21330,6 @@ export interface components {
             chunk_size?: number;
             chunk_overlap?: number;
             chunker?: components["schemas"]["ChunkerConfig"];
-            /** @deprecated */
-            chunker_json?: string;
             /** @default false */
             full_text_index?: boolean;
             content_type?: string;
@@ -21726,6 +21482,7 @@ export interface components {
         };
         /** @description Credential-free normalized graph configuration returned after creation. */
         CreatedGraphIndexConfig: {
+            ttl?: components["schemas"]["GraphTtlConfig"];
             metrics?: {
                 [key: string]: components["schemas"]["GraphMetricConfig"];
             };
@@ -21822,29 +21579,6 @@ export interface components {
             /** @description Stable, machine-readable blockers or failure reasons for this source. Empty when state is ready. */
             pending_reasons: components["schemas"]["IndexSourceReadinessReason"][];
         };
-        IndexReadinessStatus: {
-            state: components["schemas"]["IndexReadinessState"];
-            /** @description Whether the current index runtime can safely answer queries. Full-text extraction gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable or incompatible serving state still does. */
-            queryable: boolean;
-            /** @description Whether the desired incarnation has complete coverage and publication at the captured target according to its configured policies and producer revision fences. Later writes can reopen completion. This observation is not a coverage certificate for an arbitrary retained query snapshot. */
-            complete: boolean;
-            /** @description Opaque identity for the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
-            incarnation?: string;
-            /**
-             * Format: uint64
-             * @description Highest captured source/replay revision required by this readiness observation.
-             */
-            target_revision?: number;
-            /**
-             * Format: uint64
-             * @description Highest revision published to the query-visible index represented by this observation.
-             */
-            published_revision?: number;
-            /** @description Stable, machine-readable blockers or failure reasons. Empty when state is ready. */
-            pending_reasons: components["schemas"]["IndexReadinessReason"][];
-            /** @description Operational readiness for each configured artifact stream. Present only for artifact-backed indexes, in configuration order. */
-            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
-        };
         IndexMilestoneStatus: {
             /** @description Whether this milestone is satisfied by the observed index incarnation. */
             reached: boolean;
@@ -21877,11 +21611,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "full_text";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and revision fields.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -22301,11 +22034,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "embeddings";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and the explicit status dimensions.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -22592,11 +22324,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "graph";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and revision fields.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -22750,11 +22481,10 @@ export interface components {
              * @enum {string}
              */
             index_type: "algebraic";
-            /**
-             * @deprecated
-             * @description Deprecated compatibility projection. Use milestones and revision fields.
-             */
-            readiness?: components["schemas"]["IndexReadinessStatus"];
+            readiness_state?: components["schemas"]["IndexReadinessState"];
+            pending_reasons?: components["schemas"]["IndexReadinessReason"][];
+            /** @description Per-artifact readiness observations in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
             /** @description Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
             incarnation?: string;
             /** Format: uint64 */
@@ -23639,11 +23369,6 @@ export interface components {
          */
         ClassificationStepConfig: {
             /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
-            /**
              * @description Include pre-retrieval reasoning explaining query analysis and strategy selection
              * @default false
              */
@@ -23700,11 +23425,6 @@ export interface components {
          *     response from retrieved documents using the reasoning as context.
          */
         GenerationStepConfig: {
-            /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
             /** @description Canonical generator configuration for this step. When omitted, the top-level request generator is used. */
             generator?: components["schemas"]["GeneratorConfig"];
             /** @description Chain of generators to try in order. Mutually exclusive with 'generator'. */
@@ -23723,11 +23443,6 @@ export interface components {
          */
         FollowupStepConfig: {
             /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
-            /**
              * @description Number of follow-up questions to generate
              * @default 3
              */
@@ -23737,13 +23452,7 @@ export interface components {
          * @description Configuration for confidence assessment. Evaluates answer quality and
          *     resource relevance. Can use a model calibrated for scoring tasks.
          */
-        ConfidenceStepConfig: {
-            /**
-             * @deprecated
-             * @description Compatibility switch. The step is enabled when this object is present; omit the step to disable it.
-             */
-            enabled?: boolean;
-        };
+        ConfidenceStepConfig: Record<string, never>;
         /**
          * @description Available evaluator types:
          *
@@ -24503,11 +24212,6 @@ export interface components {
             model?: string;
             /** @description Maximum number of globally highest-ranked retrieval candidates to send to the reranker. In distributed deployments each shard retrieves at most this many candidates, the coordinator retains the global window, and the provider is called once. Defaults to offset plus the effective final result limit and, when supplied explicitly, must be at least that page boundary. Candidates outside this window are not returned, but hits.total continues to describe the underlying retrieval match count. The ceiling bounds retrieval fan-out, memory, provider latency, and external API cost. The effective window must be at most 1000, and providers may impose a lower ceiling; Vertex currently accepts at most 200. Antfly rejects invalid or provider-specific windows before retrieval fan-out. */
             candidate_count?: number;
-            /**
-             * @deprecated
-             * @description Deprecated compatibility override for QueryRequest.limit. When present, this is the final page size after reranking and offset is applied after scoring. Prefer QueryRequest.limit. Cannot exceed candidate_count when both are present or the selected provider's candidate ceiling; Vertex currently accepts at most 200.
-             */
-            top_n?: number;
         } & (components["schemas"]["CloudflareRerankerConfig"] | components["schemas"]["AntflyRerankerConfig"] | components["schemas"]["CohereRerankerConfig"] | components["schemas"]["VertexRerankerConfig"]);
         /** @description Reads a published graph metric. Score-bearing graph metric queries on multi-shard tables require a globally coordinated metric snapshot and otherwise return graph_metric_global_materialization_required instead of merging mathematically incompatible shard-local scores. */
         GraphMetricQuery: {
@@ -25051,136 +24755,6 @@ export interface components {
              */
             std_dev_threshold?: number;
         };
-        /**
-         * @description Deprecated discriminator used by LegacyGraphQuery.
-         * @enum {string}
-         */
-        GraphQueryType: "traverse" | "neighbors" | "shortest_path" | "k_shortest_paths" | "pattern";
-        /** @description Deprecated free-form graph filter accepted by the v0.2 compatibility contract. */
-        LegacyGraphDocumentQuery: {
-            [key: string]: unknown;
-        };
-        /** @description Admission predicate applied to every start, target and intermediate node before returning or expanding it, for all graph operations. Denied nodes cannot occur in result paths or expose descendants through traversal. */
-        NodeFilter: {
-            /** @description Antfly query to filter nodes (same syntax as search filter_query) */
-            filter_query?: components["schemas"]["LegacyGraphDocumentQuery"];
-            /** @description Filter by key prefix */
-            filter_prefix?: string;
-        };
-        /**
-         * @deprecated
-         * @description Deprecated v0.2 graph selector. Unqualified target keys match any reachable table.
-         */
-        LegacyGraphNodeSelector: {
-            /** @description Legacy list of node keys. Target keys match any reachable table. */
-            keys?: string[];
-            /** @description Exact node identities. Omitted table means the query table. */
-            identities?: components["schemas"]["GraphPathEndpoint"][];
-            /**
-             * @description Reference to search results to use as nodes:
-             *     - "$full_text_results" - use full-text search results
-             *     - "$embeddings_results" - use merged vector search results
-             *     - "$fused_results" - use fused retrieval results
-             *     - "$graph_results.<query-name>" - use a prior graph query result
-             */
-            result_ref?: string;
-            /** @description Maximum number of nodes to select from result_ref; invalid with keys or identities. */
-            limit?: number;
-            /** @description Filter which nodes to use as start/target */
-            node_filter?: components["schemas"]["NodeFilter"];
-        };
-        /**
-         * @description Path weighting algorithm for pathfinding:
-         *     - min_hops: Minimize number of edges
-         *     - min_weight: Minimize sum of finite non-negative edge weights
-         *     - max_weight: Maximize product of finite edge weights in [0,1]
-         * @enum {string}
-         */
-        PathWeightMode: "min_hops" | "min_weight" | "max_weight";
-        /**
-         * @deprecated
-         * @description Deprecated graph_searches traversal and path parameters.
-         */
-        GraphQueryParams: {
-            edge_filter?: components["schemas"]["GraphRelationshipFilter"];
-            /** @description At most 64 unique edge types totaling at most 64 KiB. */
-            edge_types?: components["schemas"]["GraphEdgeType"][];
-            direction?: components["schemas"]["EdgeDirection"];
-            max_depth?: number;
-            /** Format: double */
-            min_weight?: number;
-            /** Format: double */
-            max_weight?: number;
-            /** @description Global result-entry limit shared by all starts; root-specific path entries each consume one slot. */
-            max_results?: number;
-            /** @description Deduplicate nodes per root when include_paths is true, otherwise across all starts. */
-            deduplicate_nodes?: boolean;
-            /** @description Preserve independent paths per start; the first path node identifies the root. max_depth is measured from each root. */
-            include_paths?: boolean;
-            weight_mode?: components["schemas"]["PathWeightMode"];
-            k?: number;
-            node_filter?: components["schemas"]["NodeFilter"];
-            algorithm?: string;
-            algorithm_params?: {
-                [key: string]: unknown;
-            };
-        };
-        /**
-         * @deprecated
-         * @description Deprecated linear graph_searches pattern edge.
-         */
-        PatternEdgeStep: {
-            edge_filter?: components["schemas"]["GraphRelationshipFilter"];
-            /** @description Empty or omitted matches every edge type; otherwise at most 64 unique types totaling at most 64 KiB. */
-            types?: components["schemas"]["GraphEdgeType"][];
-            direction?: components["schemas"]["EdgeDirection"];
-            /** @default 1 */
-            min_hops?: number;
-            /** @default 1 */
-            max_hops?: number;
-            /** Format: double */
-            min_weight?: number;
-            /** Format: double */
-            max_weight?: number;
-        };
-        /**
-         * @deprecated
-         * @description Deprecated linear graph_searches pattern step.
-         */
-        PatternStep: {
-            alias?: string;
-            node_filter?: components["schemas"]["NodeFilter"];
-            edge?: components["schemas"]["PatternEdgeStep"];
-        };
-        /**
-         * @deprecated
-         * @description Deprecated graph_searches request. Use the operation-keyed GraphQuery DSL.
-         */
-        LegacyGraphQuery: {
-            type: components["schemas"]["GraphQueryType"];
-            index_name: string;
-            start_nodes?: components["schemas"]["LegacyGraphNodeSelector"];
-            target_nodes?: components["schemas"]["LegacyGraphNodeSelector"];
-            params?: components["schemas"]["GraphQueryParams"];
-            pattern?: components["schemas"]["PatternStep"][];
-            return_aliases?: string[];
-            include_documents?: boolean;
-            include_edges?: boolean;
-            fields?: string[];
-            /** @description Graph metric names to project onto legacy graph_searches result nodes. */
-            metrics?: string[];
-            /** @description Sort legacy graph_searches result nodes by graph metric score. */
-            order_by?: components["schemas"]["GraphMetricOrder"][];
-            /** @description Filter legacy graph_searches result nodes by graph metric score. */
-            where_metric?: components["schemas"]["GraphMetricFilter"][];
-            /**
-             * @description Freshness required for projected, ordered, and filtered graph metrics.
-             * @enum {string}
-             */
-            metric_freshness?: "published" | "fresh";
-            /** @description Include graph metric status metadata in the legacy graph_searches result. */
-            include_metric_status?: boolean;
-        };
         GraphMetricScore: {
             node: string;
             /** Format: double */
@@ -25370,95 +24944,6 @@ export interface components {
         GraphQueryResults: {
             [key: string]: components["schemas"]["GraphResult"];
         };
-        /**
-         * @deprecated
-         * @description Deprecated graph_searches node response with an unqualified string path.
-         */
-        LegacyGraphResultNode: {
-            /** @description Document key */
-            key: string;
-            /** @description Owning table for a cross-table node; omitted for nodes in the queried table */
-            table?: string;
-            /** @description Distance from start node */
-            depth?: number;
-            /**
-             * Format: double
-             * @description Weighted distance
-             */
-            distance?: number;
-            /** @description Full document (if include_documents=true) */
-            document?: {
-                [key: string]: unknown;
-            };
-            /** @description Deprecated unqualified keys in the path from the start node to this node */
-            path?: string[];
-            /** @description Edges in path from start to this node */
-            path_edges?: components["schemas"]["PathEdge"][];
-            /** @description Algebraic provenance labels folded into this result, when requested by an algebraic graph executor */
-            provenance?: string[];
-            /** @description Parsed evidence envelope for provenance labels and edge metadata */
-            evidence?: {
-                [key: string]: unknown;
-            };
-            /** @description Connected edges when supplied by the graph executor. */
-            edges?: components["schemas"]["Edge"][];
-        };
-        /**
-         * @deprecated
-         * @description Deprecated graph_searches pattern response row.
-         */
-        PatternMatch: {
-            _computed?: {
-                [key: string]: unknown;
-            };
-            bindings?: {
-                [key: string]: components["schemas"]["LegacyGraphResultNode"];
-            };
-            path?: components["schemas"]["PathEdge"][];
-        };
-        /**
-         * @deprecated
-         * @description Deprecated graph_searches response envelope.
-         */
-        LegacyGraphSearchResult: {
-            /**
-             * @description Optional transition discriminator accepted by current SDKs. Servers omit it for graph_searches during the v0.2 compatibility release so strict previously generated clients continue to decode the original response shape.
-             * @enum {string}
-             */
-            kind?: "legacy";
-            /** @deprecated */
-            type: components["schemas"]["GraphQueryType"];
-            /** @description Result nodes. Optional for compatibility with v0.2 responses. */
-            nodes?: components["schemas"]["LegacyGraphResultNode"][];
-            /** @description Result paths. Optional for compatibility with v0.2 responses. */
-            paths?: components["schemas"]["Path"][];
-            /**
-             * @deprecated
-             * @description Deprecated graph_searches pattern results; use rows for graph_queries.
-             */
-            matches?: components["schemas"]["PatternMatch"][];
-            /**
-             * @deprecated
-             * @description Deprecated graph_searches result count; use stats or a named count aggregate.
-             */
-            total: number;
-            /**
-             * Format: int64
-             * @deprecated
-             * @description Whole-query execution time in milliseconds; optional for compatibility with v0.2 responses. Use the parent query result's took field.
-             */
-            took?: number;
-            /** @description Graph metric status metadata keyed by metric name. */
-            metric_status?: {
-                [key: string]: components["schemas"]["GraphMetricStatus"];
-            };
-        };
-        /** @description Graph result emitted by the stateful compatibility transport. Canonical graph_queries produce GraphResult; deprecated graph_searches may produce LegacyGraphSearchResult during the compatibility window. */
-        StatefulGraphResult: components["schemas"]["GraphResult"] | components["schemas"]["LegacyGraphSearchResult"];
-        /** @description Stateful graph results keyed by operation name. Legacy values are possible only when the corresponding request used graph_searches. */
-        StatefulGraphQueryResults: {
-            [key: string]: components["schemas"]["StatefulGraphResult"];
-        };
         /** @description An index mutation conflict. When `error` is `metadata_mutation_outcome_unknown`, the mutation may already have committed and callers must observe index state before deciding whether to issue another mutation. */
         IndexMutationConflictError: {
             /** @enum {string} */
@@ -25487,6 +24972,29 @@ export interface components {
             context?: Record<string, never>[];
             /** @description IDs of retrieved documents (for retrieval metrics) */
             retrieved_ids?: string[];
+        };
+        IndexReadinessStatus: {
+            state: components["schemas"]["IndexReadinessState"];
+            /** @description Whether the current index runtime can safely answer queries. Full-text extraction gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable or incompatible serving state still does. */
+            queryable: boolean;
+            /** @description Whether the desired incarnation has complete coverage and publication at the captured target according to its configured policies and producer revision fences. Later writes can reopen completion. This observation is not a coverage certificate for an arbitrary retained query snapshot. */
+            complete: boolean;
+            /** @description Opaque identity for the desired index incarnation. Clients may compare it for equality but must not interpret its contents. */
+            incarnation?: string;
+            /**
+             * Format: uint64
+             * @description Highest captured source/replay revision required by this readiness observation.
+             */
+            target_revision?: number;
+            /**
+             * Format: uint64
+             * @description Highest revision published to the query-visible index represented by this observation.
+             */
+            published_revision?: number;
+            /** @description Stable, machine-readable blockers or failure reasons. Empty when state is ready. */
+            pending_reasons: components["schemas"]["IndexReadinessReason"][];
+            /** @description Operational readiness for each configured artifact stream. Present only for artifact-backed indexes, in configuration order. */
+            sources?: components["schemas"]["IndexSourceReadinessStatus"][];
         };
         IndexAlias: {
             index: string;
@@ -26207,12 +25715,6 @@ export interface components {
             /** @description Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support. */
             instruction?: string;
             /**
-             * @deprecated
-             * @description Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-             * @enum {string}
-             */
-            input_type?: "search_query" | "search_document" | "query" | "document" | "classification" | "clustering";
-            /**
              * @description Controls how dense embedding requests report per-input failures.
              *     `fail_fast` preserves OpenAI-compatible all-or-error behavior.
              *     `per_item` returns successful embeddings in `data` and indexed
@@ -26390,7 +25892,7 @@ export interface components {
             query: string;
             /**
              * @description Documents to rerank. Each entry is a string or an array of text and image
-             *     content parts. Exactly one of `documents` and `prompts` is required.
+             *     content parts. An empty array is invalid.
              * @example [
              *       "Introduction to machine learning...",
              *       [
@@ -26407,14 +25909,7 @@ export interface components {
              *       ]
              *     ]
              */
-            documents?: components["schemas"]["ChatMessageContent"][];
-            /**
-             * @deprecated
-             * @description Deprecated text-only form of `documents`. Accepted so older clients keep
-             *     working; send `documents` instead. Exactly one of `documents` and `prompts`
-             *     is required.
-             */
-            prompts?: string[];
+            documents: components["schemas"]["ChatMessageContent"][];
         };
         InferenceRerankResponse: {
             /**
@@ -26621,6 +26116,11 @@ export interface components {
             confidence?: number;
             /** @description Semantic label from layout analysis (e.g., text, title, table) */
             label?: string;
+            /**
+             * @description Coordinate convention reported by the reader for this region of the supplied image.
+             * @enum {string}
+             */
+            coordinate_space?: "unknown" | "image_pixels_top_left";
         };
         InferenceDocumentTableCell: {
             row: number;
@@ -27236,6 +26736,8 @@ export interface components {
             tool_calls?: components["schemas"]["ToolCall"][];
             /** @description ID of the tool call this message is responding to (only for role=tool) */
             tool_call_id?: string;
+            /** @description Reasoning from an earlier assistant turn, when replaying Qwen4 chat history. */
+            reasoning_content?: string;
         };
         /** @description Options that apply only to streamed generation responses. */
         InferenceGenerateStreamOptions: {
@@ -27417,6 +26919,8 @@ export interface components {
             compiled_target?: "partitioned" | "whole-model";
             /** @description Controls how the model uses tools */
             tool_choice?: components["schemas"]["InferenceToolChoice"];
+            /** @description Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort. */
+            reasoning_effort?: string | number;
         };
         InferenceGenerateResponseFormat: {
             /**
@@ -34094,25 +33598,6 @@ export interface components {
              */
             memory_budget_mb?: number;
         };
-        /**
-         * @description Logging verbosity level
-         * @default info
-         * @example info
-         * @enum {string}
-         */
-        Level: "debug" | "info" | "warn" | "error";
-        /**
-         * @description Logging output format style. 'terminal' for colorized console, 'json' for structured JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-         * @default terminal
-         * @example terminal
-         * @enum {string}
-         */
-        Style: "terminal" | "json" | "logfmt" | "noop";
-        /** @description Logging configuration for Antfly inference services */
-        Config: {
-            level?: components["schemas"]["Level"];
-            style?: components["schemas"]["Style"];
-        };
         RuntimeConfig: {
             /**
              * @description Encoded HTTP inference body ceiling in MiB, independent of decoded-media resource policy.
@@ -34206,34 +33691,9 @@ export interface components {
              * @example 3
              */
             max_loaded_models?: number;
-            /**
-             * @deprecated
-             * @description Legacy compatibility field. The current Zig inference runtime does not
-             *     create per-model pipeline pools from this setting; configuring it has no effect.
-             */
-            pool_size?: number;
             /** @description Native generator prompt KV cache settings. */
             prompt_cache?: components["schemas"]["PromptCacheConfig"];
             kernel_jit?: components["schemas"]["KernelJitConfig"];
-            /**
-             * @deprecated
-             * @description Legacy compatibility field. The current Zig inference runtime selects a
-             *     backend from model metadata, explicit preload settings, and compiled capabilities;
-             *     configuring this list has no effect.
-             */
-            backend_priority?: string[];
-            /**
-             * @deprecated
-             * @description Legacy Go-runtime queue setting. The current Zig runtime does not retain
-             *     excess inference requests in memory and ignores this field.
-             */
-            max_queue_size?: number;
-            /**
-             * @deprecated
-             * @description Legacy Go-runtime queue/request timeout. The current Zig runtime ignores
-             *     this field; its HTTP listener applies a separate fixed transport timeout.
-             */
-            request_timeout?: string;
             /**
              * @description Models to preload and warm at startup. Generators run a tiny generation
              *     request so native/Metal weights, KV setup, and kernels use the same
@@ -34254,12 +33714,6 @@ export interface components {
              */
             preload?: components["schemas"]["ModelRef"][];
             /**
-             * @deprecated
-             * @description Legacy compatibility field. The current Zig runtime uses explicit host,
-             *     backend, combined, KV, and scratch budgets instead and ignores this field.
-             */
-            max_memory_mb?: number;
-            /**
              * @description Per-model loading strategy overrides. Maps model names to their loading strategy.
              *     Models not in this map load on demand. keep_alive controls their idle
              *     eviction; setting it to "0" disables idle eviction but does not preload or pin them.
@@ -34277,22 +33731,6 @@ export interface components {
             model_strategies?: {
                 [key: string]: "eager" | "lazy" | "bounded";
             };
-            /**
-             * @deprecated
-             * @description Legacy compatibility field controlling whether dashboards show model
-             *     download commands. It defaults to true for standalone deployments;
-             *     managed deployments historically set it to false. Download-command
-             *     availability is a build-time setting in the current Zig runtime, so
-             *     configuring this field has no effect.
-             * @default true
-             */
-            allow_downloads?: boolean;
-            /**
-             * @deprecated
-             * @description Legacy inference-local logging field. The current unified Zig runtime
-             *     ignores it; configure the top-level `log` object instead.
-             */
-            log?: components["schemas"]["Config"];
         };
         InferenceServerConfig: {
             resources?: components["schemas"]["ResourcesConfig"];
@@ -34535,15 +33973,6 @@ export interface components {
             };
             content: {
                 "application/json": components["schemas"]["QueryUnprocessableError"];
-            };
-        };
-        /** @description Deprecated response component retained for generated-client source compatibility; query endpoints now use QueryConflict */
-        HierarchyCursorStale: {
-            headers: {
-                [name: string]: unknown;
-            };
-            content: {
-                "application/json": components["schemas"]["HierarchyCursorStaleError"];
             };
         };
         /** @description The retained query snapshot is unavailable, the pinned hierarchy or table topology changed, or a requested source artifact failed publication */
@@ -37529,17 +36958,10 @@ export interface operations {
             /** @description Query successful */
             200: {
                 headers: {
-                    /**
-                     * @description RFC 9745 structured deprecation date. Stateful Antfly emits
-                     *     this header when a successful request used the deprecated
-                     *     `graph_searches` field; canonical requests and canonical-only
-                     *     serverless surfaces omit it.
-                     */
-                    Deprecation?: string;
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StatefulQueryResponses"];
+                    "application/json": components["schemas"]["QueryResponses"];
                 };
             };
             /** @description Invalid query request */
@@ -38036,7 +37458,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["StatefulQueryRequest"];
+                "application/json": components["schemas"]["QueryRequest"];
                 "application/x-ndjson": string;
             };
         };
@@ -38044,17 +37466,10 @@ export interface operations {
             /** @description Query successful */
             200: {
                 headers: {
-                    /**
-                     * @description RFC 9745 structured deprecation date. Stateful Antfly emits
-                     *     this header when a successful request used the deprecated
-                     *     `graph_searches` field; canonical requests and canonical-only
-                     *     serverless surfaces omit it.
-                     */
-                    Deprecation?: string;
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["StatefulQueryResponses"];
+                    "application/json": components["schemas"]["QueryResponses"];
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -41281,7 +40696,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["StatefulQueryRequest"];
+                "application/json": components["schemas"]["QueryRequest"];
                 "application/x-ndjson": string;
             };
         };
@@ -48439,6 +47854,68 @@ export interface operations {
         };
     };
     decide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Named decision answers, diagnostics and aggregate token usage */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceDecideResponse"];
+                };
+            };
+            /** @description Invalid question or unsupported decision model */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Authentication is enabled and valid credentials were not supplied */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Model not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description State, schema, or output exceeds an executor limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Inference service unavailable. The unified Antfly server also returns this status when authentication is enabled but its backend is not ready. */
+            503: components["responses"]["TransientCapacity"];
+        };
+    };
+    decideAlias: {
         parameters: {
             query?: never;
             header?: never;

@@ -656,6 +656,7 @@ fn appendTokenIds(
         .arrow_text => try ids.appendToken(.ARROW_TEXT),
         .path_arrow_json => try ids.appendToken(.PATH_ARROW_JSON),
         .path_arrow_text => try ids.appendToken(.PATH_ARROW_TEXT),
+        .custom_operator => try ids.appendToken(.CUSTOM_OPERATOR),
         .regex_match => try ids.appendToken(.REGEX_MATCH),
         .regex_imatch => try ids.appendToken(.REGEX_IMATCH),
         .regex_not_match => try ids.appendToken(.REGEX_NOT_MATCH),
@@ -1600,4 +1601,9 @@ test "generated GRAPH_TABLE grammar preserves unreserved identifiers and table a
     };
     for (corpus) |sql| try parseSqlAlloc(std.testing.allocator, sql);
     try std.testing.expectError(error.UnexpectedToken, parseSqlAlloc(std.testing.allocator, "SELECT * FROM GRAPH_TABLE(knowledge MATCH (a IS Document) WRONG (a.id))"));
+}
+
+test "generated grammar accepts custom operators in expressions and declarations" {
+    try parseSqlAlloc(std.testing.allocator, "SELECT a <=> b FROM docs");
+    try parseSqlAlloc(std.testing.allocator, "DROP OPERATOR <=> (integer, integer)");
 }

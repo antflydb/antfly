@@ -49,5 +49,7 @@ export async function verifyWasm(path, expectedAbi) {
   const instance = new WebAssembly.Instance(module, imports);
   if (instance.exports.extraction_abi_version?.() !== expectedAbi)
     throw new Error(`Extraction WASM ABI mismatch: ${path}`);
+  if (instance.exports.whisper_abi_version?.() !== 3)
+    throw new Error(`Whisper WASM ABI mismatch: ${path}`);
   return bytes;
 }

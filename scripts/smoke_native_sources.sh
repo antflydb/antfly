@@ -18,21 +18,25 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 server="$repo/zig/zig-out/bin/antfly"
-grep_binary="$repo/zig/zig-out/bin/antfly-grep"
+grep_binary="$repo/zig/zig-out/bin/grepaf"
 port=${ANTFLY_SOURCE_SMOKE_PORT:-14389}
 [[ "$port" =~ ^[0-9]+$ ]] || { echo 'Invalid smoke port' >&2; exit 2; }
 [[ -x "$server" && -x "$grep_binary" ]] || {
-  echo 'Build antfly and antfly-grep in zig/zig-out first.' >&2; exit 2;
+  echo 'Build antfly and grepaf in zig/zig-out first.' >&2; exit 2;
 }
-if lsof -tiTCP:"$port" -sTCP:LISTEN >/dev/null; then
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
   echo "Smoke port $port is already in use" >&2; exit 2
 fi
 state=$(mktemp -d "${TMPDIR:-/tmp}/antfly-native-sources.XXXXXX")
 server_pid=
 cleanup() {
+  local status=$?
   if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
+  fi
+  if (( status != 0 )) && [[ -f "$state/server.log" ]]; then
+    tail -n 100 "$state/server.log" >&2
   fi
   if [[ ${ANTFLY_SOURCE_SMOKE_KEEP_STATE:-0} == 1 ]]; then
     echo "Smoke state and server log: $state"
@@ -58,15 +62,15 @@ esac
 server_pid=$!
 ready=0
 for ((attempt=0; attempt<120; attempt++)); do
-  kill -0 "$server_pid" 2>/dev/null || { cat "$state/server.log" >&2; exit 1; }
+  kill -0 "$server_pid" 2>/dev/null || exit 1
   if curl -fsS "http://127.0.0.1:$port/db/v1/tables" >/dev/null 2>&1; then ready=1; break; fi
   sleep 0.25
 done
-[[ "$ready" == 1 ]] || { cat "$state/server.log" >&2; exit 1; }
+[[ "$ready" == 1 ]] || exit 1
 export ANTFLY_SOURCE_TEST_ENDPOINT="http://127.0.0.1:$port/db/v1"
 export ANTFLY_SOURCES_E2E_URL="$ANTFLY_SOURCE_TEST_ENDPOINT"
 export ANTFLY_SOURCES_E2E_RECORDS=${ANTFLY_SOURCES_E2E_RECORDS:-10}
-export ANTFLY_GREP_TEST_BINARY="$grep_binary"
+export GREPAF_TEST_BINARY="$grep_binary"
 export ANTFLY_SOURCE_TEST_VIDEO="$repo/zig/lib/media/testdata/video-audio.mp4"
 cd "$repo/go/pkg/sources"
 GOWORK=off GOEXPERIMENT=simd go test . \

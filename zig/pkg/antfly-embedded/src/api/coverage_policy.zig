@@ -73,6 +73,51 @@ pub fn parse(value: std.json.Value) !Policy {
     return error.InvalidCoveragePolicy;
 }
 
+pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.UseNestedEmbeddingRetrieval => "put query_input_type, document_input_type and query_instruction under embedder.retrieval",
+        error.UseTypedProducer => "replace producer_json with a producer object",
+        error.UseTypedChunker => "replace chunker_json with a chunker object",
+        error.UseEmbeddingSources => "use sources on the index and source_artifact_name on the embedding enrichment",
+        error.UseGraphTtl => "replace ttl_duration with ttl.duration",
+        error.UseTypedScorer => "replace scorer_json with a scorer object",
+        else => null,
+    };
+}
+
+pub fn validateRecipeFields(value: std.json.Value) !void {
+    if (value != .object) return;
+    if (value.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+    if (value.object.get("producer")) |producer| if (producer == .object) {
+        if (value.object.get("kind")) |kind| {
+            if (kind == .string and std.mem.eql(u8, kind.string, "embedding")) try validateEmbedderRetrieval(producer);
+        }
+        if (producer.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+    };
+    if (value.object.contains("producer_json")) return error.UseTypedProducer;
+    if (value.object.contains("chunker_json")) return error.UseTypedChunker;
+    if (value.object.contains("scorer_json")) return error.UseTypedScorer;
+}
+
+fn validateEmbedderRetrieval(value: std.json.Value) !void {
+    if (value != .object) return;
+    inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
+        if (value.object.contains(field)) return error.UseNestedEmbeddingRetrieval;
+    }
+}
+
+pub fn validateIndexRecipeFields(value: std.json.Value) !void {
+    if (value != .object) return;
+    if (value.object.contains("embedding_name") or value.object.contains("source_artifact_name")) return error.UseEmbeddingSources;
+    if (value.object.contains("ttl_duration")) return error.UseGraphTtl;
+    try validateRecipeFields(value);
+    if (value.object.get("artifact")) |artifact| try validateRecipeFields(artifact);
+    for ([_][]const u8{ "enrichments", "resolvers" }) |key| {
+        const entries = value.object.get(key) orelse continue;
+        if (entries == .array) for (entries.array.items) |entry| try validateRecipeFields(entry);
+    }
+}
+
 pub fn validateIndexConfig(value: std.json.Value) !void {
     return try validateIndexConfigWithPrivateFields(value, false);
 }

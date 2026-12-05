@@ -16,92 +16,55 @@
 package admin
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/admin/oapi"
+	"github.com/antflydb/antfly/go/pkg/sdk/admission"
 )
 
 const (
-	AdminV1Path                       = "/admin/v1"
-	HAPath                            = AdminV1Path + "/ha"
-	HAPrimaryStatusPath               = HAPath + "/primary/status"
-	HAWatchdogProofPath               = HAPath + "/watchdog-proof"
-	HAStandbyStatusPath               = HAPath + "/standby/status"
-	HACommitCheckPath                 = HAPath + "/commit/check"
-	HACommitAppendPath                = HAPath + "/commit/append"
-	HAReadCheckPath                   = HAPath + "/read/check"
-	HAWriteCheckPath                  = HAPath + "/write/check"
-	HAOwnerJobCheckPath               = HAPath + "/owner-jobs/check"
-	HAReplicationSlotsPath            = HAPath + "/replication-slots"
-	HAReplicationSlotPathPrefix       = HAReplicationSlotsPath + "/"
-	HAReplicationSlotPausePathSuffix  = "/pause"
-	HAReplicationSlotResumePathSuffix = "/resume"
-	HABaseBackupsPath                 = HAPath + "/base-backups"
-	HABaseBackupsFinishPath           = HABaseBackupsPath + "/finish"
-	HABaseBackupsCapturePath          = HABaseBackupsPath + "/capture"
-	HABaseBackupsActivatePath         = HABaseBackupsPath + "/activate"
-	HASeedLifecycleReceiptsPath       = HAPath + "/seed-lifecycle/receipts"
-	HAStandbyBootstrapPath            = HAPath + "/standby/bootstrap"
-	HAStandbyUpstreamPath             = HAPath + "/standby/upstream"
-	HAFencePath                       = HAPath + "/fence"
-	HAFenceCurrentPath                = HAFencePath + "/current"
-	HAPromotionPath                   = HAPath + "/promotion"
-	HAPromotionAssessPath             = HAPath + "/promotion/assess"
-	HAPromotionCurrentFencePath       = HAPath + "/promotion/current-fence"
-	HARejoinAssessPath                = HAPath + "/rejoin/assess"
-	HARejoinRewindPath                = HAPath + "/rejoin/rewind"
-	HARejoinReseedPath                = HAPath + "/rejoin/reseed"
-
+	AdminV1Path               = "/admin/v1"
 	maxStandbyIdentifierBytes = 128
 )
 
-// Canonical (post-deprecation-window) admin route prefix and paths for
-// hot-standby endpoints. The server serves both these and the legacy
-// /admin/v1/ha paths above as aliases of one another for one minor; see
-// PathStyle. The Standby*Path constants intentionally mirror the legacy
-// suffixes verbatim; the standby-role routes drop the segment that the new
-// prefix already spells (`/standby/status`, not `/standby/standby/status`),
-// which come from sub-resources named "standby" nested under the renamed
-// top-level "standby" prefix), since that is what the OpenAPI spec defines.
 const (
-	StandbyPath                      = AdminV1Path + "/standby"
-	StandbyPrimaryStatusPath         = StandbyPath + "/primary/status"
-	StandbyWatchdogProofPath         = StandbyPath + "/watchdog-proof"
-	StandbyStatusPath                = StandbyPath + "/status"
-	StandbyCommitCheckPath           = StandbyPath + "/commit/check"
-	StandbyCommitAppendPath          = StandbyPath + "/commit/append"
-	StandbyReadCheckPath             = StandbyPath + "/read/check"
-	StandbyWriteCheckPath            = StandbyPath + "/write/check"
-	StandbyOwnerJobCheckPath         = StandbyPath + "/owner-jobs/check"
-	StandbyReplicationSlotsPath      = StandbyPath + "/replication-slots"
-	StandbyReplicationSlotPathPrefix = StandbyReplicationSlotsPath + "/"
-	StandbyBaseBackupsPath           = StandbyPath + "/base-backups"
-	StandbyBaseBackupsFinishPath     = StandbyBaseBackupsPath + "/finish"
-	StandbyBaseBackupsCapturePath    = StandbyBaseBackupsPath + "/capture"
-	StandbyBaseBackupsActivatePath   = StandbyBaseBackupsPath + "/activate"
-	StandbySeedLifecycleReceiptsPath = StandbyPath + "/seed-lifecycle/receipts"
-	StandbyBootstrapPath             = StandbyPath + "/bootstrap"
-	StandbyUpstreamPath              = StandbyPath + "/upstream"
-	StandbyFencePath                 = StandbyPath + "/fence"
-	StandbyFenceCurrentPath          = StandbyFencePath + "/current"
-	StandbyPromotionPath             = StandbyPath + "/promotion"
-	StandbyPromotionAssessPath       = StandbyPath + "/promotion/assess"
-	StandbyPromotionCurrentFencePath = StandbyPath + "/promotion/current-fence"
-	StandbyRejoinAssessPath          = StandbyPath + "/rejoin/assess"
-	StandbyRejoinRewindPath          = StandbyPath + "/rejoin/rewind"
-	StandbyRejoinReseedPath          = StandbyPath + "/rejoin/reseed"
+	StandbyPath                            = AdminV1Path + "/standby"
+	StandbyPrimaryStatusPath               = StandbyPath + "/primary/status"
+	StandbyWatchdogProofPath               = StandbyPath + "/watchdog-proof"
+	StandbyStatusPath                      = StandbyPath + "/status"
+	StandbyCommitCheckPath                 = StandbyPath + "/commit/check"
+	StandbyCommitAppendPath                = StandbyPath + "/commit/append"
+	StandbyReadCheckPath                   = StandbyPath + "/read/check"
+	StandbyWriteCheckPath                  = StandbyPath + "/write/check"
+	StandbyOwnerJobCheckPath               = StandbyPath + "/owner-jobs/check"
+	StandbyReplicationSlotsPath            = StandbyPath + "/replication-slots"
+	StandbyReplicationSlotPathPrefix       = StandbyReplicationSlotsPath + "/"
+	StandbyReplicationSlotPausePathSuffix  = "/pause"
+	StandbyReplicationSlotResumePathSuffix = "/resume"
+	StandbyBaseBackupsPath                 = StandbyPath + "/base-backups"
+	StandbyBaseBackupsFinishPath           = StandbyBaseBackupsPath + "/finish"
+	StandbyBaseBackupsCapturePath          = StandbyBaseBackupsPath + "/capture"
+	StandbyBaseBackupsActivatePath         = StandbyBaseBackupsPath + "/activate"
+	StandbySeedLifecycleReceiptsPath       = StandbyPath + "/seed-lifecycle/receipts"
+	StandbyBootstrapPath                   = StandbyPath + "/bootstrap"
+	StandbyUpstreamPath                    = StandbyPath + "/upstream"
+	StandbyFencePath                       = StandbyPath + "/fence"
+	StandbyFenceCurrentPath                = StandbyFencePath + "/current"
+	StandbyPromotionPath                   = StandbyPath + "/promotion"
+	StandbyPromotionAssessPath             = StandbyPath + "/promotion/assess"
+	StandbyPromotionCurrentFencePath       = StandbyPath + "/promotion/current-fence"
+	StandbyRejoinAssessPath                = StandbyPath + "/rejoin/assess"
+	StandbyRejoinRewindPath                = StandbyPath + "/rejoin/rewind"
+	StandbyRejoinReseedPath                = StandbyPath + "/rejoin/reseed"
 )
 
 const adminV1Path = AdminV1Path
@@ -372,262 +335,25 @@ const (
 	OwnerJobCheckRoleStandby = oapi.OwnerJobCheckRequestRoleStandby
 )
 
-// PathStyle selects which admin route prefix a StandbyClient sends requests
-// to: the legacy /admin/v1/ha prefix or the canonical /admin/v1/standby
-// prefix. The server accepts both for one minor after the rename.
-type PathStyle int
-
-const (
-	// PathStyleLegacy sends requests to /admin/v1/ha/... . This is the
-	// zero value and the default for this release; PathStyleAuto is the
-	// recommended setting and the one the Kubernetes operator uses.
-	PathStyleLegacy PathStyle = iota
-	// PathStyleCanonical sends requests to /admin/v1/standby/... .
-	PathStyleCanonical
-	// PathStyleAuto negotiates: it sends the canonical /admin/v1/standby/...
-	// path first and, on a 404 that looks like an unrouted path rather than
-	// a missing resource, retries the legacy /admin/v1/ha/... spelling once.
-	// Whichever spelling answers is remembered for the client and, keyed by
-	// base URL, for later clients in the same process, so a short-lived
-	// client (one per reconcile, say) does not pay the probe every time. A
-	// remembered spelling is re-probed only when it starts returning
-	// unrouted 404s, which covers a server rollback.
-	PathStyleAuto
-)
-
-// negotiatedPathStyles remembers, per normalized admin base URL, which
-// spelling a server answered under PathStyleAuto.
-var negotiatedPathStyles sync.Map
-
-// ResetNegotiatedPathStyles forgets every spelling remembered by
-// PathStyleAuto. Intended for tests that reuse a base URL across servers.
-func ResetNegotiatedPathStyles() {
-	negotiatedPathStyles.Range(func(key, _ any) bool {
-		negotiatedPathStyles.Delete(key)
-		return true
-	})
-}
-
-// pathNegotiator holds a client's PathStyleAuto state.
-type pathNegotiator struct {
-	mu       sync.Mutex
-	cacheKey string
-	style    PathStyle
-	pinned   bool
-}
-
-func newPathNegotiator(cacheKey string) *pathNegotiator {
-	n := &pathNegotiator{cacheKey: cacheKey, style: PathStyleCanonical}
-	if cached, ok := negotiatedPathStyles.Load(cacheKey); ok {
-		n.style = cached.(PathStyle)
-		n.pinned = true
-	}
-	return n
-}
-
-func (n *pathNegotiator) current() (PathStyle, bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.style, n.pinned
-}
-
-func (n *pathNegotiator) pin(style PathStyle) {
-	n.mu.Lock()
-	n.style = style
-	n.pinned = true
-	n.mu.Unlock()
-	negotiatedPathStyles.Store(n.cacheKey, style)
-}
-
-// pathNegotiatingDoer wraps the HTTP doer the generated client uses and
-// implements PathStyleAuto. The generated client always builds canonical
-// paths; this doer rewrites and retries them as the negotiation dictates.
-type pathNegotiatingDoer struct {
-	inner  oapi.HttpRequestDoer
-	client *StandbyClient
-}
-
-func (d *pathNegotiatingDoer) Do(req *http.Request) (*http.Response, error) {
-	c := d.client
-	if c == nil || c.pathStyle != PathStyleAuto || req == nil || req.URL == nil {
-		return d.inner.Do(req)
-	}
-	legacyPath, ok := legacyAdminRequestPath(req.URL.Path)
-	if !ok {
-		return d.inner.Do(req)
-	}
-	canonicalPath := req.URL.Path
-	pathFor := func(style PathStyle) string {
-		if style == PathStyleLegacy {
-			return legacyPath
-		}
-		return canonicalPath
-	}
-
-	first, pinned := c.negotiator.current()
-	firstReq := req
-	if first == PathStyleLegacy {
-		firstReq = requestWithPath(req, legacyPath)
-	}
-	resp, err := d.inner.Do(firstReq)
-	if err != nil {
-		return resp, err
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		if !pinned {
-			c.negotiator.pin(first)
-		}
-		return resp, nil
-	}
-
-	// A 404 means either the spelling is unknown to this server or the
-	// resource is genuinely absent. Once a spelling is pinned, only an
-	// unrouted-looking body triggers a re-probe, so a real SlotNotFound
-	// does not cost an extra round trip.
-	body, restored := peekBody(resp)
-	if !restored || (pinned && !looksUnrouted(body)) {
-		return resp, nil
-	}
-	other := PathStyleLegacy
-	if first == PathStyleLegacy {
-		other = PathStyleCanonical
-	}
-	retryReq, ok := replayableRequestWithPath(req, pathFor(other))
-	if !ok {
-		return resp, nil
-	}
-	retryResp, retryErr := d.inner.Do(retryReq)
-	if retryErr != nil || retryResp.StatusCode == http.StatusNotFound {
-		if retryResp != nil && retryResp.Body != nil {
-			_ = retryResp.Body.Close()
-		}
-		return resp, nil
-	}
-	_ = resp.Body.Close()
-	c.negotiator.pin(other)
-	return retryResp, nil
-}
-
-// requestWithPath returns a shallow clone of req addressed at path. The body
-// is shared, so the clone must be the only one sent.
-func requestWithPath(req *http.Request, path string) *http.Request {
-	clone := req.Clone(req.Context())
-	clone.URL.Path = path
-	if clone.URL.RawPath != "" {
-		clone.URL.RawPath = path
-	}
-	return clone
-}
-
-// replayableRequestWithPath is requestWithPath for a request whose body may
-// already have been consumed; it reports false when the body cannot be
-// replayed.
-func replayableRequestWithPath(req *http.Request, path string) (*http.Request, bool) {
-	clone := requestWithPath(req, path)
-	if req.Body == nil || req.Body == http.NoBody {
-		return clone, true
-	}
-	if req.GetBody == nil {
-		return nil, false
-	}
-	body, err := req.GetBody()
-	if err != nil {
-		return nil, false
-	}
-	clone.Body = body
-	return clone, true
-}
-
-// peekBody reads a response body so it can be inspected and then restores it
-// for the caller.
-func peekBody(resp *http.Response) ([]byte, bool) {
-	if resp.Body == nil {
-		return nil, true
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	_ = resp.Body.Close()
-	if err != nil {
-		resp.Body = io.NopCloser(bytes.NewReader(body))
-		return body, false
-	}
-	resp.Body = io.NopCloser(bytes.NewReader(body))
-	return body, true
-}
-
-// looksUnrouted reports whether a 404 body reads like a router miss rather
-// than a typed resource error such as SlotNotFound.
-func looksUnrouted(body []byte) bool {
-	text := strings.ToLower(strings.TrimSpace(string(body)))
-	return text == "" || strings.Contains(text, "not found") || strings.HasPrefix(text, "404")
-}
-
-// StandbyClient is a typed client for the stable /admin/v1/standby API
-// (still /admin/v1/ha by default this release; see PathStyle).
+// StandbyClient uses the standby admin routes.
 type StandbyClient struct {
 	client     *oapi.ClientWithResponses
+	admission  *admission.Client
 	editors    []oapi.RequestEditorFn
 	authEditor oapi.RequestEditorFn
-	pathStyle  PathStyle
-	negotiator *pathNegotiator
 }
 
 // rebuildEditors recomputes the request editor chain from the client's
-// current auth and path-style configuration. It must be called whenever
-// either changes.
+// current authentication configuration.
 func (c *StandbyClient) rebuildEditors() {
 	editors := []oapi.RequestEditorFn{acceptJSONEditor}
 	if c.authEditor != nil {
 		editors = append(editors, c.authEditor)
 	}
-	if c.pathStyle == PathStyleLegacy {
-		editors = append(editors, legacyPathStyleEditor)
-	}
 	c.editors = editors
 }
 
-// legacyPathStyleEditor rewrites the canonical /admin/v1/standby/... request
-// path the generated client builds (from the current OpenAPI spec) back to
-// the legacy /admin/v1/ha/... path the server also still accepts. Removed
-// once PathStyleLegacy is removed.
-func legacyPathStyleEditor(_ context.Context, req *http.Request) error {
-	if req == nil || req.URL == nil {
-		return nil
-	}
-	if newPath, ok := legacyAdminRequestPath(req.URL.Path); ok {
-		req.URL.Path = newPath
-	}
-	if req.URL.RawPath != "" {
-		if newRawPath, ok := legacyAdminRequestPath(req.URL.RawPath); ok {
-			req.URL.RawPath = newRawPath
-		}
-	}
-	return nil
-}
-
-// legacyAdminRequestPath maps a canonical /admin/v1/standby/... request path
-// onto its legacy /admin/v1/ha/... spelling. It reports false for paths
-// outside the standby admin surface.
-func legacyAdminRequestPath(path string) (string, bool) {
-	// Standby-role routes dropped their redundant segment with the new
-	// prefix, so they are not a plain prefix swap.
-	switch path {
-	case StandbyStatusPath:
-		return HAStandbyStatusPath, true
-	case StandbyBootstrapPath:
-		return HAStandbyBootstrapPath, true
-	case StandbyUpstreamPath:
-		return HAStandbyUpstreamPath, true
-	}
-	if path == StandbyPath {
-		return HAPath, true
-	}
-	if strings.HasPrefix(path, StandbyPath+"/") {
-		return HAPath + strings.TrimPrefix(path, StandbyPath), true
-	}
-	return path, false
-}
-
-// StandbyOperation identifies a stable /admin/v1/ha method and full admin path.
+// StandbyOperation identifies a stable /admin/v1/standby method and full admin path.
 // Operator status and automation should use these values rather than carrying a
 // separate route table outside the admin SDK wrapper.
 type StandbyOperation struct {
@@ -2541,94 +2267,40 @@ func StandbyUpstreamComplete(upstream StandbyUpstream) bool {
 	return validStandbyIdentifier(upstream.SlotName) && validHTTPURL(upstream.UpstreamUrl)
 }
 
-// Deprecated: use StandbyPrimaryStatusOperation. Removed after 0.4.
-func HAPrimaryStatusOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodGet, Path: HAPrimaryStatusPath}
-}
-
 func StandbyPrimaryStatusOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodGet, Path: StandbyPrimaryStatusPath}
-}
-
-// Deprecated: use StandbyStatusOperation. Removed after 0.4.
-func HAStandbyStatusOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodGet, Path: HAStandbyStatusPath}
 }
 
 func StandbyStatusOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodGet, Path: StandbyStatusPath}
 }
 
-// Deprecated: use StandbyCheckCommitOperation. Removed after 0.4.
-func HACheckCommitOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HACommitCheckPath}
-}
-
 func StandbyCheckCommitOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyCommitCheckPath}
-}
-
-// Deprecated: use StandbyAppendCommitOperation. Removed after 0.4.
-func HAAppendCommitOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HACommitAppendPath}
 }
 
 func StandbyAppendCommitOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyCommitAppendPath}
 }
 
-// Deprecated: use StandbyCheckReadOperation. Removed after 0.4.
-func HACheckReadOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAReadCheckPath}
-}
-
 func StandbyCheckReadOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyReadCheckPath}
-}
-
-// Deprecated: use StandbyCheckWriteOperation. Removed after 0.4.
-func HACheckWriteOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAWriteCheckPath}
 }
 
 func StandbyCheckWriteOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyWriteCheckPath}
 }
 
-// Deprecated: use StandbyCheckOwnerJobOperation. Removed after 0.4.
-func HACheckOwnerJobOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAOwnerJobCheckPath}
-}
-
 func StandbyCheckOwnerJobOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyOwnerJobCheckPath}
-}
-
-// Deprecated: use StandbyListReplicationSlotsOperation. Removed after 0.4.
-func HAListReplicationSlotsOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodGet, Path: HAReplicationSlotsPath}
 }
 
 func StandbyListReplicationSlotsOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodGet, Path: StandbyReplicationSlotsPath}
 }
 
-// Deprecated: use StandbyCreateReplicationSlotOperation. Removed after 0.4.
-func HACreateReplicationSlotOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAReplicationSlotsPath}
-}
-
 func StandbyCreateReplicationSlotOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyReplicationSlotsPath}
-}
-
-// Deprecated: use StandbyDropReplicationSlotOperation. Removed after 0.4.
-func HADropReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
-	path, ok := HAReplicationSlotPath(slotName)
-	if !ok {
-		return StandbyOperation{}, false
-	}
-	return StandbyOperation{Method: http.MethodDelete, Path: path}, true
 }
 
 func StandbyDropReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
@@ -2639,30 +2311,12 @@ func StandbyDropReplicationSlotOperation(slotName string) (StandbyOperation, boo
 	return StandbyOperation{Method: http.MethodDelete, Path: path}, true
 }
 
-// Deprecated: use StandbyPauseReplicationSlotOperation. Removed after 0.4.
-func HAPauseReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
-	path, ok := HAReplicationSlotPath(slotName)
-	if !ok {
-		return StandbyOperation{}, false
-	}
-	return StandbyOperation{Method: http.MethodPut, Path: path + HAReplicationSlotPausePathSuffix}, true
-}
-
 func StandbyPauseReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
 	path, ok := StandbyReplicationSlotPath(slotName)
 	if !ok {
 		return StandbyOperation{}, false
 	}
-	return StandbyOperation{Method: http.MethodPut, Path: path + HAReplicationSlotPausePathSuffix}, true
-}
-
-// Deprecated: use StandbyResumeReplicationSlotOperation. Removed after 0.4.
-func HAResumeReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
-	path, ok := HAReplicationSlotPath(slotName)
-	if !ok {
-		return StandbyOperation{}, false
-	}
-	return StandbyOperation{Method: http.MethodPut, Path: path + HAReplicationSlotResumePathSuffix}, true
+	return StandbyOperation{Method: http.MethodPut, Path: path + StandbyReplicationSlotPausePathSuffix}, true
 }
 
 func StandbyResumeReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
@@ -2670,141 +2324,63 @@ func StandbyResumeReplicationSlotOperation(slotName string) (StandbyOperation, b
 	if !ok {
 		return StandbyOperation{}, false
 	}
-	return StandbyOperation{Method: http.MethodPut, Path: path + HAReplicationSlotResumePathSuffix}, true
-}
-
-// Deprecated: use StandbyBeginBaseBackupOperation. Removed after 0.4.
-func HABeginBaseBackupOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsPath}
+	return StandbyOperation{Method: http.MethodPut, Path: path + StandbyReplicationSlotResumePathSuffix}, true
 }
 
 func StandbyBeginBaseBackupOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsPath}
 }
 
-// Deprecated: use StandbyFinishBaseBackupOperation. Removed after 0.4.
-func HAFinishBaseBackupOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsFinishPath}
-}
-
 func StandbyFinishBaseBackupOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsFinishPath}
-}
-
-// Deprecated: use StandbySeedCaptureOperation. Removed after 0.4.
-func HASeedCaptureOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsCapturePath}
 }
 
 func StandbySeedCaptureOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsCapturePath}
 }
 
-// Deprecated: use StandbyActivateSeededSlotOperation. Removed after 0.4.
-func HAActivateSeededSlotOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsActivatePath}
-}
-
 func StandbyActivateSeededSlotOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsActivatePath}
-}
-
-// Deprecated: use StandbyBootstrapStandbyOperation. Removed after 0.4.
-func HABootstrapStandbyOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAStandbyBootstrapPath}
 }
 
 func StandbyBootstrapStandbyOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyBootstrapPath}
 }
 
-// Deprecated: use StandbySetStandbyUpstreamOperation. Removed after 0.4.
-func HASetStandbyUpstreamOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAStandbyUpstreamPath}
-}
-
 func StandbySetStandbyUpstreamOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyUpstreamPath}
-}
-
-// Deprecated: use StandbyAcquireFenceOperation. Removed after 0.4.
-func HAAcquireFenceOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAFencePath}
 }
 
 func StandbyAcquireFenceOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyFencePath}
 }
 
-// Deprecated: use StandbyCurrentFenceOperation. Removed after 0.4.
-func HACurrentFenceOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodGet, Path: HAFenceCurrentPath}
-}
-
 func StandbyCurrentFenceOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodGet, Path: StandbyFenceCurrentPath}
-}
-
-// Deprecated: use StandbyAssessPromotionOperation. Removed after 0.4.
-func HAAssessPromotionOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAPromotionAssessPath}
 }
 
 func StandbyAssessPromotionOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyPromotionAssessPath}
 }
 
-// Deprecated: use StandbyPromoteWithCurrentFenceOperation. Removed after 0.4.
-func HAPromoteWithCurrentFenceOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAPromotionCurrentFencePath}
-}
-
 func StandbyPromoteWithCurrentFenceOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyPromotionCurrentFencePath}
-}
-
-// Deprecated: use StandbyPromoteOperation. Removed after 0.4.
-func HAPromoteOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HAPromotionPath}
 }
 
 func StandbyPromoteOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyPromotionPath}
 }
 
-// Deprecated: use StandbyAssessRejoinOperation. Removed after 0.4.
-func HAAssessRejoinOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HARejoinAssessPath}
-}
-
 func StandbyAssessRejoinOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyRejoinAssessPath}
-}
-
-// Deprecated: use StandbyRewindRejoinOperation. Removed after 0.4.
-func HARewindRejoinOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HARejoinRewindPath}
 }
 
 func StandbyRewindRejoinOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyRejoinRewindPath}
 }
 
-// Deprecated: use StandbyReseedRejoinOperation. Removed after 0.4.
-func HAReseedRejoinOperation() StandbyOperation {
-	return StandbyOperation{Method: http.MethodPost, Path: HARejoinReseedPath}
-}
-
 func StandbyReseedRejoinOperation() StandbyOperation {
 	return StandbyOperation{Method: http.MethodPost, Path: StandbyRejoinReseedPath}
-}
-
-// Deprecated: use StandbyReplicationSlotPath. Removed after 0.4.
-func HAReplicationSlotPath(slotName string) (string, bool) {
-	if !validStandbyIdentifier(slotName) {
-		return "", false
-	}
-	return HAReplicationSlotPathPrefix + url.PathEscape(slotName), true
 }
 
 func StandbyReplicationSlotPath(slotName string) (string, bool) {
@@ -3034,30 +2610,55 @@ func StandbyIsRetryable(err error) bool {
 }
 
 // NewStandbyClient creates a typed HA admin client. The base URL may be the Antfly
-// server root, an explicit /admin/v1 admin API root, or the /admin/v1/ha HA
+// server root, an explicit /admin/v1 admin API root, or the /admin/v1/standby HA
 // root advertised to operators.
 func NewStandbyClient(baseURL string, httpClient *http.Client) (*StandbyClient, error) {
-	var doer oapi.HttpRequestDoer = http.DefaultClient
-	if httpClient != nil {
-		doer = httpClient
-	}
-	return newStandbyClientWithDoer(baseURL, doer)
+	return NewStandbyClientWithAdmission(baseURL, httpClient, nil)
 }
 
-func newStandbyClientWithDoer(baseURL string, doer oapi.HttpRequestDoer) (*StandbyClient, error) {
+// NewStandbyClientWithAdmission bounds complete standby HTTP operations,
+// including response decoding. A nil policy leaves local bounds
+// disabled unless the supplied client already owns an admission policy.
+func NewStandbyClientWithAdmission(baseURL string, doer HTTPRequestDoer, policy *admission.Config) (*StandbyClient, error) {
 	normalizedBaseURL, err := normalizeAdminBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
-	negotiating := &pathNegotiatingDoer{inner: doer}
-	client, err := oapi.NewClientWithResponses(normalizedBaseURL, oapi.WithHTTPClient(negotiating))
+	standard, isStandard := doer.(*http.Client)
+	owned := doer == nil || (isStandard && standard == nil)
+	if owned && policy == nil {
+		// Retain the default client's timeout and transport for long-running standby calls.
+		client := *http.DefaultClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		doer = &client
+	}
+	bounded, err := admission.Optional(doer, policy)
 	if err != nil {
 		return nil, err
 	}
-	c := &StandbyClient{client: client, pathStyle: PathStyleLegacy, negotiator: newPathNegotiator(normalizedBaseURL)}
-	negotiating.client = c
+	client, err := oapi.NewClientWithResponses(normalizedBaseURL, oapi.WithHTTPClient(bounded))
+	if err != nil {
+		if owned {
+			_ = bounded.Close()
+		}
+		return nil, err
+	}
+	c := &StandbyClient{client: client, admission: bounded}
 	c.rebuildEditors()
 	return c, nil
+}
+
+func newStandbyClientWithDoer(baseURL string, doer oapi.HttpRequestDoer) (*StandbyClient, error) {
+	return NewStandbyClientWithAdmission(baseURL, doer, nil)
+}
+
+// Close stops admission and wakes waiters. A shared admission owner closes for
+// every user; the caller retains ownership of any supplied HTTP transport.
+func (c *StandbyClient) Close() error {
+	if c == nil {
+		return nil
+	}
+	return c.admission.Close()
 }
 
 // WithToken configures bearer-token authentication for standby admin requests.
@@ -3073,32 +2674,6 @@ func (c *StandbyClient) WithToken(token string) *StandbyClient {
 	}
 	c.rebuildEditors()
 	return c
-}
-
-// WithPathStyle selects whether the client sends requests to the legacy
-// /admin/v1/ha prefix (PathStyleLegacy, the default this release), the
-// canonical /admin/v1/standby prefix (PathStyleCanonical), or negotiates
-// per server (PathStyleAuto, recommended).
-func (c *StandbyClient) WithPathStyle(style PathStyle) *StandbyClient {
-	c.pathStyle = style
-	c.rebuildEditors()
-	return c
-}
-
-// NegotiatedPathStyle reports the admin path style this client has confirmed
-// for its target. Under PathStyleAuto, the second return value is false
-// until a request has actually succeeded (or a previous client in this
-// process already pinned an answer for the same base URL), and the first
-// return value is meaningless until then. Under an explicit PathStyleLegacy
-// or PathStyleCanonical, this simply reports that fixed style with pinned
-// set to false, since no negotiation ever occurs: callers that need to treat
-// a successful explicit-style request as proof should key off the client's
-// configured style directly rather than this accessor.
-func (c *StandbyClient) NegotiatedPathStyle() (PathStyle, bool) {
-	if c == nil || c.negotiator == nil || c.pathStyle != PathStyleAuto {
-		return PathStyleLegacy, false
-	}
-	return c.negotiator.current()
 }
 
 func acceptJSONEditor(_ context.Context, req *http.Request) error {
@@ -3122,9 +2697,6 @@ func normalizeAdminBaseURL(baseURL string) (string, error) {
 		return "", fmt.Errorf("invalid HA admin base URL %q", baseURL)
 	}
 	trimmed := strings.TrimRight(baseURL, "/")
-	if strings.HasSuffix(trimmed, HAPath) {
-		return strings.TrimSuffix(trimmed, HAPath) + adminV1Path, nil
-	}
 	if strings.HasSuffix(trimmed, StandbyPath) {
 		return strings.TrimSuffix(trimmed, StandbyPath) + adminV1Path, nil
 	}
@@ -3871,309 +3443,132 @@ func (c *StandbyClient) ReseedRejoin(ctx context.Context, body RejoinAssessReque
 	return standbyResponseValue(c.ReseedRejoinResponse(ctx, body))
 }
 
-// -----------------------------------------------------------------
-// Deprecated aliases.
-//
-// The identifiers below are pre-rename HA* names for the Standby*
-// canonical names defined above. They exist only so that code built
-// against the pre-rename API (notably hosted Kubernetes automation, which keeps
-// calling the legacy /admin/v1/ha paths via PathStyleLegacy for this
-// release) keeps compiling unchanged. All are removed after 0.4.
-// -----------------------------------------------------------------
+// Deprecated: use StandbyPrimaryStatusOperation. Removed after 0.4.
+func HAPrimaryStatusOperation() StandbyOperation {
+	return StandbyPrimaryStatusOperation()
+}
 
-type (
-	HAAPIError                         = StandbyAPIError                         // Deprecated: use StandbyAPIError.
-	HAActionReceipt                    = StandbyActionReceipt                    // Deprecated: use StandbyActionReceipt.
-	HAActionReceiptActionKind          = StandbyActionReceiptActionKind          // Deprecated: use StandbyActionReceiptActionKind.
-	HAActionReceiptState               = StandbyActionReceiptState               // Deprecated: use StandbyActionReceiptState.
-	HABaseBackupBeginResponse          = StandbyBaseBackupBeginResponse          // Deprecated: use StandbyBaseBackupBeginResponse.
-	HABaseBackupFinishResponse         = StandbyBaseBackupFinishResponse         // Deprecated: use StandbyBaseBackupFinishResponse.
-	HAClient                           = StandbyClient                           // Deprecated: use StandbyClient.
-	HACommitAppendResponse             = StandbyCommitAppendResponse             // Deprecated: use StandbyCommitAppendResponse.
-	HACommitCheckResponse              = StandbyCommitCheckResponse              // Deprecated: use StandbyCommitCheckResponse.
-	HACommitGate                       = StandbyCommitGate                       // Deprecated: use StandbyCommitGate.
-	HACommitGateAction                 = StandbyCommitGateAction                 // Deprecated: use StandbyCommitGateAction.
-	HACurrentFenceResponse             = StandbyCurrentFenceResponse             // Deprecated: use StandbyCurrentFenceResponse.
-	HADurabilityDecision               = StandbyDurabilityDecision               // Deprecated: use StandbyDurabilityDecision.
-	HADurabilityDecisionMode           = StandbyDurabilityDecisionMode           // Deprecated: use StandbyDurabilityDecisionMode.
-	HADurabilityDecisionSelection      = StandbyDurabilityDecisionSelection      // Deprecated: use StandbyDurabilityDecisionSelection.
-	HADurabilityDecisionStatus         = StandbyDurabilityDecisionStatus         // Deprecated: use StandbyDurabilityDecisionStatus.
-	HAFenceReceipt                     = StandbyFenceReceipt                     // Deprecated: use StandbyFenceReceipt.
-	HAFenceResponse                    = StandbyFenceResponse                    // Deprecated: use StandbyFenceResponse.
-	HAIdentity                         = StandbyIdentity                         // Deprecated: use StandbyIdentity.
-	HALeaseWatchdogProof               = StandbyLeaseWatchdogProof               // Deprecated: use StandbyLeaseWatchdogProof.
-	HAOperation                        = StandbyOperation                        // Deprecated: use StandbyOperation.
-	HAOwnerJobCheckResponse            = StandbyOwnerJobCheckResponse            // Deprecated: use StandbyOwnerJobCheckResponse.
-	HAOwnerJobDecision                 = StandbyOwnerJobDecision                 // Deprecated: use StandbyOwnerJobDecision.
-	HAOwnerJobDecisionAction           = StandbyOwnerJobDecisionAction           // Deprecated: use StandbyOwnerJobDecisionAction.
-	HAOwnerJobDecisionKind             = StandbyOwnerJobDecisionKind             // Deprecated: use StandbyOwnerJobDecisionKind.
-	HAOwnerJobDecisionRole             = StandbyOwnerJobDecisionRole             // Deprecated: use StandbyOwnerJobDecisionRole.
-	HAPrimarySnapshot                  = StandbyPrimarySnapshot                  // Deprecated: use StandbyPrimarySnapshot.
-	HAPrimarySnapshotRole              = StandbyPrimarySnapshotRole              // Deprecated: use StandbyPrimarySnapshotRole.
-	HAPrimaryStatusParams              = StandbyPrimaryStatusParams              // Deprecated: use StandbyPrimaryStatusParams.
-	HAPrimaryStatusParamsSyncFail      = StandbyPrimaryStatusParamsSyncFail      // Deprecated: use StandbyPrimaryStatusParamsSyncFail.
-	HAPrimaryStatusParamsSyncMode      = StandbyPrimaryStatusParamsSyncMode      // Deprecated: use StandbyPrimaryStatusParamsSyncMode.
-	HAPrimaryStatusParamsSyncSelection = StandbyPrimaryStatusParamsSyncSelection // Deprecated: use StandbyPrimaryStatusParamsSyncSelection.
-	HAPrimaryStatusResponse            = StandbyPrimaryStatusResponse            // Deprecated: use StandbyPrimaryStatusResponse.
-	HAPromotionAssessResponse          = StandbyPromotionAssessResponse          // Deprecated: use StandbyPromotionAssessResponse.
-	HAPromotionAssessment              = StandbyPromotionAssessment              // Deprecated: use StandbyPromotionAssessment.
-	HAPromotionAssessmentMode          = StandbyPromotionAssessmentMode          // Deprecated: use StandbyPromotionAssessmentMode.
-	HAPromotionHandoff                 = StandbyPromotionHandoff                 // Deprecated: use StandbyPromotionHandoff.
-	HAPromotionResponse                = StandbyPromotionResponse                // Deprecated: use StandbyPromotionResponse.
-	HAPromotionResult                  = StandbyPromotionResult                  // Deprecated: use StandbyPromotionResult.
-	HAReadCheckResponse                = StandbyReadCheckResponse                // Deprecated: use StandbyReadCheckResponse.
-	HAReadDecision                     = StandbyReadDecision                     // Deprecated: use StandbyReadDecision.
-	HAReadDecisionAction               = StandbyReadDecisionAction               // Deprecated: use StandbyReadDecisionAction.
-	HAReadDecisionConsistency          = StandbyReadDecisionConsistency          // Deprecated: use StandbyReadDecisionConsistency.
-	HAReceiptExpectation               = StandbyReceiptExpectation               // Deprecated: use StandbyReceiptExpectation.
-	HARejoinAssessResponse             = StandbyRejoinAssessResponse             // Deprecated: use StandbyRejoinAssessResponse.
-	HARejoinAssessment                 = StandbyRejoinAssessment                 // Deprecated: use StandbyRejoinAssessment.
-	HARejoinAssessmentAction           = StandbyRejoinAssessmentAction           // Deprecated: use StandbyRejoinAssessmentAction.
-	HARejoinAssessmentReason           = StandbyRejoinAssessmentReason           // Deprecated: use StandbyRejoinAssessmentReason.
-	HARejoinReseedResult               = StandbyRejoinReseedResult               // Deprecated: use StandbyRejoinReseedResult.
-	HARejoinRewindResult               = StandbyRejoinRewindResult               // Deprecated: use StandbyRejoinRewindResult.
-	HAReplicationSlot                  = StandbyReplicationSlot                  // Deprecated: use StandbyReplicationSlot.
-	HAReplicationSlotAction            = StandbyReplicationSlotAction            // Deprecated: use StandbyReplicationSlotAction.
-	HAReplicationSlotActionResponse    = StandbyReplicationSlotActionResponse    // Deprecated: use StandbyReplicationSlotActionResponse.
-	HAReplicationSlotListResponse      = StandbyReplicationSlotListResponse      // Deprecated: use StandbyReplicationSlotListResponse.
-	HAResponse[T any]                  = StandbyResponse[T]                      // Deprecated: use StandbyResponse.
-	HAResponseValidationError          = StandbyResponseValidationError          // Deprecated: use StandbyResponseValidationError.
-	HARetentionSnapshot                = StandbyRetentionSnapshot                // Deprecated: use StandbyRetentionSnapshot.
-	HARuntimeLifecycleObservation      = StandbyRuntimeLifecycleObservation      // Deprecated: use StandbyRuntimeLifecycleObservation.
-	HASeedArtifactCaptureResponse      = StandbySeedArtifactCaptureResponse      // Deprecated: use StandbySeedArtifactCaptureResponse.
-	HASeedLifecycleReceiptEvent        = StandbySeedLifecycleReceiptEvent        // Deprecated: use StandbySeedLifecycleReceiptEvent.
-	HASeedLifecycleReceiptInventory    = StandbySeedLifecycleReceiptInventory    // Deprecated: use StandbySeedLifecycleReceiptInventory.
-	HASeedLifecycleReceiptKind         = StandbySeedLifecycleReceiptKind         // Deprecated: use StandbySeedLifecycleReceiptKind.
-	HASeedLifecycleReceiptParams       = StandbySeedLifecycleReceiptParams       // Deprecated: use StandbySeedLifecycleReceiptParams.
-	HASeededSlotActivateResponse       = StandbySeededSlotActivateResponse       // Deprecated: use StandbySeededSlotActivateResponse.
-	HASlotSnapshot                     = StandbySlotSnapshot                     // Deprecated: use StandbySlotSnapshot.
-	HASlotSnapshotStatus               = StandbySlotSnapshotStatus               // Deprecated: use StandbySlotSnapshotStatus.
-	HAStandbyBootstrapResponse         = StandbyBootstrapResponse                // Deprecated: use StandbyBootstrapResponse.
-	HAStandbySnapshot                  = StandbySnapshot                         // Deprecated: use StandbySnapshot.
-	HAStandbySnapshotRole              = StandbySnapshotRole                     // Deprecated: use StandbySnapshotRole.
-	HAStandbyStatusParams              = StandbyStatusParams                     // Deprecated: use StandbyStatusParams.
-	HAStandbyStatusResponse            = StandbyStatusResponse                   // Deprecated: use StandbyStatusResponse.
-	HAStandbyUpstream                  = StandbyUpstream                         // Deprecated: use StandbyUpstream.
-	HAStandbyUpstreamResponse          = StandbyUpstreamResponse                 // Deprecated: use StandbyUpstreamResponse.
-	HASyncPolicy                       = StandbySyncPolicy                       // Deprecated: use StandbySyncPolicy.
-	HASyncPolicyFailurePolicy          = StandbySyncPolicyFailurePolicy          // Deprecated: use StandbySyncPolicyFailurePolicy.
-	HASyncPolicyMode                   = StandbySyncPolicyMode                   // Deprecated: use StandbySyncPolicyMode.
-	HASyncPolicySelection              = StandbySyncPolicySelection              // Deprecated: use StandbySyncPolicySelection.
-	HAWatchdogProofResponse            = StandbyWatchdogProofResponse            // Deprecated: use StandbyWatchdogProofResponse.
-	HAWriteCheckResponse               = StandbyWriteCheckResponse               // Deprecated: use StandbyWriteCheckResponse.
-	HAWriteDecision                    = StandbyWriteDecision                    // Deprecated: use StandbyWriteDecision.
-	HAWriteDecisionAction              = StandbyWriteDecisionAction              // Deprecated: use StandbyWriteDecisionAction.
-	HAWriteDecisionRole                = StandbyWriteDecisionRole                // Deprecated: use StandbyWriteDecisionRole.
-	ParsedHAPrimaryStatus              = ParsedStandbyPrimaryStatus              // Deprecated: use ParsedStandbyPrimaryStatus.
-	ParsedHAStandbyStatus              = ParsedStandbyStatus                     // Deprecated: use ParsedStandbyStatus.
-)
+// Deprecated: use StandbyStatusOperation. Removed after 0.4.
+func HAStandbyStatusOperation() StandbyOperation {
+	return StandbyStatusOperation()
+}
 
-const (
-	HAActionKindBaseBackupBegin                 = StandbyActionKindBaseBackupBegin                 // Deprecated: use StandbyActionKindBaseBackupBegin.
-	HAActionKindBaseBackupFinish                = StandbyActionKindBaseBackupFinish                // Deprecated: use StandbyActionKindBaseBackupFinish.
-	HAActionKindFenceAcquire                    = StandbyActionKindFenceAcquire                    // Deprecated: use StandbyActionKindFenceAcquire.
-	HAActionKindPromotion                       = StandbyActionKindPromotion                       // Deprecated: use StandbyActionKindPromotion.
-	HAActionKindPromotionAssess                 = StandbyActionKindPromotionAssess                 // Deprecated: use StandbyActionKindPromotionAssess.
-	HAActionKindRejoinAssess                    = StandbyActionKindRejoinAssess                    // Deprecated: use StandbyActionKindRejoinAssess.
-	HAActionKindRejoinReseed                    = StandbyActionKindRejoinReseed                    // Deprecated: use StandbyActionKindRejoinReseed.
-	HAActionKindRejoinRewind                    = StandbyActionKindRejoinRewind                    // Deprecated: use StandbyActionKindRejoinRewind.
-	HAActionKindReplicationSlotCreate           = StandbyActionKindReplicationSlotCreate           // Deprecated: use StandbyActionKindReplicationSlotCreate.
-	HAActionKindReplicationSlotDrop             = StandbyActionKindReplicationSlotDrop             // Deprecated: use StandbyActionKindReplicationSlotDrop.
-	HAActionKindReplicationSlotPause            = StandbyActionKindReplicationSlotPause            // Deprecated: use StandbyActionKindReplicationSlotPause.
-	HAActionKindReplicationSlotResume           = StandbyActionKindReplicationSlotResume           // Deprecated: use StandbyActionKindReplicationSlotResume.
-	HAActionKindSeedCapture                     = StandbyActionKindSeedCapture                     // Deprecated: use StandbyActionKindSeedCapture.
-	HAActionKindSeededSlotActivate              = StandbyActionKindSeededSlotActivate              // Deprecated: use StandbyActionKindSeededSlotActivate.
-	HAActionKindStandbyBootstrap                = StandbyActionKindStandbyBootstrap                // Deprecated: use StandbyActionKindStandbyBootstrap.
-	HAActionKindStandbyUpstream                 = StandbyActionKindStandbyUpstream                 // Deprecated: use StandbyActionKindStandbyUpstream.
-	HAActionStateAlreadyApplied                 = StandbyActionStateAlreadyApplied                 // Deprecated: use StandbyActionStateAlreadyApplied.
-	HAActionStateApplied                        = StandbyActionStateApplied                        // Deprecated: use StandbyActionStateApplied.
-	HAActionStateAssessed                       = StandbyActionStateAssessed                       // Deprecated: use StandbyActionStateAssessed.
-	HACommitGateActionAcknowledge               = StandbyCommitGateActionAcknowledge               // Deprecated: use StandbyCommitGateActionAcknowledge.
-	HACommitGateActionAcknowledgeDegraded       = StandbyCommitGateActionAcknowledgeDegraded       // Deprecated: use StandbyCommitGateActionAcknowledgeDegraded.
-	HACommitGateActionReject                    = StandbyCommitGateActionReject                    // Deprecated: use StandbyCommitGateActionReject.
-	HACommitGateActionWaitForStandby            = StandbyCommitGateActionWaitForStandby            // Deprecated: use StandbyCommitGateActionWaitForStandby.
-	HADurabilityModeAsync                       = StandbyDurabilityModeAsync                       // Deprecated: use StandbyDurabilityModeAsync.
-	HADurabilityModeRemoteApply                 = StandbyDurabilityModeRemoteApply                 // Deprecated: use StandbyDurabilityModeRemoteApply.
-	HADurabilityModeRemoteWrite                 = StandbyDurabilityModeRemoteWrite                 // Deprecated: use StandbyDurabilityModeRemoteWrite.
-	HADurabilitySelectionAll                    = StandbyDurabilitySelectionAll                    // Deprecated: use StandbyDurabilitySelectionAll.
-	HADurabilitySelectionAny                    = StandbyDurabilitySelectionAny                    // Deprecated: use StandbyDurabilitySelectionAny.
-	HADurabilitySelectionFirst                  = StandbyDurabilitySelectionFirst                  // Deprecated: use StandbyDurabilitySelectionFirst.
-	HADurabilityStatusDegradedToAsync           = StandbyDurabilityStatusDegradedToAsync           // Deprecated: use StandbyDurabilityStatusDegradedToAsync.
-	HADurabilityStatusFailClosed                = StandbyDurabilityStatusFailClosed                // Deprecated: use StandbyDurabilityStatusFailClosed.
-	HADurabilityStatusSatisfied                 = StandbyDurabilityStatusSatisfied                 // Deprecated: use StandbyDurabilityStatusSatisfied.
-	HADurabilityStatusWouldBlock                = StandbyDurabilityStatusWouldBlock                // Deprecated: use StandbyDurabilityStatusWouldBlock.
-	HAOwnerJobDecisionActionDisableOnStandby    = StandbyOwnerJobDecisionActionDisableOnStandby    // Deprecated: use StandbyOwnerJobDecisionActionDisableOnStandby.
-	HAOwnerJobDecisionActionOpenPromotedPrimary = StandbyOwnerJobDecisionActionOpenPromotedPrimary // Deprecated: use StandbyOwnerJobDecisionActionOpenPromotedPrimary.
-	HAOwnerJobDecisionActionRun                 = StandbyOwnerJobDecisionActionRun                 // Deprecated: use StandbyOwnerJobDecisionActionRun.
-	HAOwnerJobDecisionKindCompactionPublish     = StandbyOwnerJobDecisionKindCompactionPublish     // Deprecated: use StandbyOwnerJobDecisionKindCompactionPublish.
-	HAOwnerJobDecisionKindDerivedEffectWriter   = StandbyOwnerJobDecisionKindDerivedEffectWriter   // Deprecated: use StandbyOwnerJobDecisionKindDerivedEffectWriter.
-	HAOwnerJobDecisionKindEnrichmentWriter      = StandbyOwnerJobDecisionKindEnrichmentWriter      // Deprecated: use StandbyOwnerJobDecisionKindEnrichmentWriter.
-	HAOwnerJobDecisionKindRetentionAdvance      = StandbyOwnerJobDecisionKindRetentionAdvance      // Deprecated: use StandbyOwnerJobDecisionKindRetentionAdvance.
-	HAOwnerJobDecisionRolePrimary               = StandbyOwnerJobDecisionRolePrimary               // Deprecated: use StandbyOwnerJobDecisionRolePrimary.
-	HAOwnerJobDecisionRolePromotedStandby       = StandbyOwnerJobDecisionRolePromotedStandby       // Deprecated: use StandbyOwnerJobDecisionRolePromotedStandby.
-	HAOwnerJobDecisionRoleStandby               = StandbyOwnerJobDecisionRoleStandby               // Deprecated: use StandbyOwnerJobDecisionRoleStandby.
-	HAPrimarySnapshotRolePrimary                = StandbyPrimarySnapshotRolePrimary                // Deprecated: use StandbyPrimarySnapshotRolePrimary.
-	HAPrimaryStatusSyncFailureBlock             = StandbyPrimaryStatusSyncFailureBlock             // Deprecated: use StandbyPrimaryStatusSyncFailureBlock.
-	HAPrimaryStatusSyncFailureDegradeToAsync    = StandbyPrimaryStatusSyncFailureDegradeToAsync    // Deprecated: use StandbyPrimaryStatusSyncFailureDegradeToAsync.
-	HAPrimaryStatusSyncFailureFailClosed        = StandbyPrimaryStatusSyncFailureFailClosed        // Deprecated: use StandbyPrimaryStatusSyncFailureFailClosed.
-	HAPrimaryStatusSyncModeAsync                = StandbyPrimaryStatusSyncModeAsync                // Deprecated: use StandbyPrimaryStatusSyncModeAsync.
-	HAPrimaryStatusSyncModeRemoteApply          = StandbyPrimaryStatusSyncModeRemoteApply          // Deprecated: use StandbyPrimaryStatusSyncModeRemoteApply.
-	HAPrimaryStatusSyncModeRemoteWrite          = StandbyPrimaryStatusSyncModeRemoteWrite          // Deprecated: use StandbyPrimaryStatusSyncModeRemoteWrite.
-	HAPrimaryStatusSyncSelectionAll             = StandbyPrimaryStatusSyncSelectionAll             // Deprecated: use StandbyPrimaryStatusSyncSelectionAll.
-	HAPrimaryStatusSyncSelectionAny             = StandbyPrimaryStatusSyncSelectionAny             // Deprecated: use StandbyPrimaryStatusSyncSelectionAny.
-	HAPrimaryStatusSyncSelectionFirst           = StandbyPrimaryStatusSyncSelectionFirst           // Deprecated: use StandbyPrimaryStatusSyncSelectionFirst.
-	HAPromotionModeBlocked                      = StandbyPromotionModeBlocked                      // Deprecated: use StandbyPromotionModeBlocked.
-	HAPromotionModeForced                       = StandbyPromotionModeForced                       // Deprecated: use StandbyPromotionModeForced.
-	HAPromotionModeLossy                        = StandbyPromotionModeLossy                        // Deprecated: use StandbyPromotionModeLossy.
-	HAPromotionModeSafe                         = StandbyPromotionModeSafe                         // Deprecated: use StandbyPromotionModeSafe.
-	HAReadDecisionActionRouteToPrimary          = StandbyReadDecisionActionRouteToPrimary          // Deprecated: use StandbyReadDecisionActionRouteToPrimary.
-	HAReadDecisionActionServeStandby            = StandbyReadDecisionActionServeStandby            // Deprecated: use StandbyReadDecisionActionServeStandby.
-	HAReadDecisionActionWaitForApply            = StandbyReadDecisionActionWaitForApply            // Deprecated: use StandbyReadDecisionActionWaitForApply.
-	HAReadDecisionActionWaitForMetadata         = StandbyReadDecisionActionWaitForMetadata         // Deprecated: use StandbyReadDecisionActionWaitForMetadata.
-	HAReadDecisionConsistencyAtLeastLSN         = StandbyReadDecisionConsistencyAtLeastLSN         // Deprecated: use StandbyReadDecisionConsistencyAtLeastLSN.
-	HAReadDecisionConsistencyPrimary            = StandbyReadDecisionConsistencyPrimary            // Deprecated: use StandbyReadDecisionConsistencyPrimary.
-	HAReadDecisionConsistencyStaleOK            = StandbyReadDecisionConsistencyStaleOK            // Deprecated: use StandbyReadDecisionConsistencyStaleOK.
-	HARejoinActionAlreadyCurrent                = StandbyRejoinActionAlreadyCurrent                // Deprecated: use StandbyRejoinActionAlreadyCurrent.
-	HARejoinActionRejectUnfenced                = StandbyRejoinActionRejectUnfenced                // Deprecated: use StandbyRejoinActionRejectUnfenced.
-	HARejoinActionReseed                        = StandbyRejoinActionReseed                        // Deprecated: use StandbyRejoinActionReseed.
-	HARejoinActionRewind                        = StandbyRejoinActionRewind                        // Deprecated: use StandbyRejoinActionRewind.
-	HARejoinReasonCurrentTimeline               = StandbyRejoinReasonCurrentTimeline               // Deprecated: use StandbyRejoinReasonCurrentTimeline.
-	HARejoinReasonIncompatibleTimeline          = StandbyRejoinReasonIncompatibleTimeline          // Deprecated: use StandbyRejoinReasonIncompatibleTimeline.
-	HARejoinReasonLocalLSNBeforeFork            = StandbyRejoinReasonLocalLSNBeforeFork            // Deprecated: use StandbyRejoinReasonLocalLSNBeforeFork.
-	HARejoinReasonNoFence                       = StandbyRejoinReasonNoFence                       // Deprecated: use StandbyRejoinReasonNoFence.
-	HARejoinReasonParentTimelineRetained        = StandbyRejoinReasonParentTimelineRetained        // Deprecated: use StandbyRejoinReasonParentTimelineRetained.
-	HARejoinReasonParentTimelineWALExpired      = StandbyRejoinReasonParentTimelineWALExpired      // Deprecated: use StandbyRejoinReasonParentTimelineWALExpired.
-	HARejoinReasonWrongCluster                  = StandbyRejoinReasonWrongCluster                  // Deprecated: use StandbyRejoinReasonWrongCluster.
-	HARejoinReasonWrongOldPrimary               = StandbyRejoinReasonWrongOldPrimary               // Deprecated: use StandbyRejoinReasonWrongOldPrimary.
-	HARejoinReasonWrongShard                    = StandbyRejoinReasonWrongShard                    // Deprecated: use StandbyRejoinReasonWrongShard.
-	HARejoinReasonWrongTable                    = StandbyRejoinReasonWrongTable                    // Deprecated: use StandbyRejoinReasonWrongTable.
-	HAReplicationSlotActionCreate               = StandbyReplicationSlotActionCreate               // Deprecated: use StandbyReplicationSlotActionCreate.
-	HAReplicationSlotActionDrop                 = StandbyReplicationSlotActionDrop                 // Deprecated: use StandbyReplicationSlotActionDrop.
-	HAReplicationSlotActionPause                = StandbyReplicationSlotActionPause                // Deprecated: use StandbyReplicationSlotActionPause.
-	HAReplicationSlotActionResume               = StandbyReplicationSlotActionResume               // Deprecated: use StandbyReplicationSlotActionResume.
-	HASeedLifecycleReceiptKindActivation        = StandbySeedLifecycleReceiptKindActivation        // Deprecated: use StandbySeedLifecycleReceiptKindActivation.
-	HASeedLifecycleReceiptKindCapture           = StandbySeedLifecycleReceiptKindCapture           // Deprecated: use StandbySeedLifecycleReceiptKindCapture.
-	HASlotSnapshotStatusHealthy                 = StandbySlotSnapshotStatusHealthy                 // Deprecated: use StandbySlotSnapshotStatusHealthy.
-	HASlotSnapshotStatusLagging                 = StandbySlotSnapshotStatusLagging                 // Deprecated: use StandbySlotSnapshotStatusLagging.
-	HASlotSnapshotStatusReseedRequired          = StandbySlotSnapshotStatusReseedRequired          // Deprecated: use StandbySlotSnapshotStatusReseedRequired.
-	HAStandbySnapshotRoleStandby                = StandbySnapshotRoleStandby                       // Deprecated: use StandbySnapshotRoleStandby.
-	HASyncPolicyFailureBlock                    = StandbySyncPolicyFailureBlock                    // Deprecated: use StandbySyncPolicyFailureBlock.
-	HASyncPolicyFailureDegradeToAsync           = StandbySyncPolicyFailureDegradeToAsync           // Deprecated: use StandbySyncPolicyFailureDegradeToAsync.
-	HASyncPolicyFailureFailClosed               = StandbySyncPolicyFailureFailClosed               // Deprecated: use StandbySyncPolicyFailureFailClosed.
-	HASyncPolicyModeAsync                       = StandbySyncPolicyModeAsync                       // Deprecated: use StandbySyncPolicyModeAsync.
-	HASyncPolicyModeRemoteApply                 = StandbySyncPolicyModeRemoteApply                 // Deprecated: use StandbySyncPolicyModeRemoteApply.
-	HASyncPolicyModeRemoteWrite                 = StandbySyncPolicyModeRemoteWrite                 // Deprecated: use StandbySyncPolicyModeRemoteWrite.
-	HASyncPolicySelectionAll                    = StandbySyncPolicySelectionAll                    // Deprecated: use StandbySyncPolicySelectionAll.
-	HASyncPolicySelectionAny                    = StandbySyncPolicySelectionAny                    // Deprecated: use StandbySyncPolicySelectionAny.
-	HASyncPolicySelectionFirst                  = StandbySyncPolicySelectionFirst                  // Deprecated: use StandbySyncPolicySelectionFirst.
-	HAWriteDecisionActionAllowWrite             = StandbyWriteDecisionActionAllowWrite             // Deprecated: use StandbyWriteDecisionActionAllowWrite.
-	HAWriteDecisionActionOpenPromotedPrimary    = StandbyWriteDecisionActionOpenPromotedPrimary    // Deprecated: use StandbyWriteDecisionActionOpenPromotedPrimary.
-	HAWriteDecisionActionRejectFencedPrimary    = StandbyWriteDecisionActionRejectFencedPrimary    // Deprecated: use StandbyWriteDecisionActionRejectFencedPrimary.
-	HAWriteDecisionActionRejectReadOnly         = StandbyWriteDecisionActionRejectReadOnly         // Deprecated: use StandbyWriteDecisionActionRejectReadOnly.
-	HAWriteDecisionRoleFencedPrimary            = StandbyWriteDecisionRoleFencedPrimary            // Deprecated: use StandbyWriteDecisionRoleFencedPrimary.
-	HAWriteDecisionRolePrimary                  = StandbyWriteDecisionRolePrimary                  // Deprecated: use StandbyWriteDecisionRolePrimary.
-	HAWriteDecisionRolePromotedStandby          = StandbyWriteDecisionRolePromotedStandby          // Deprecated: use StandbyWriteDecisionRolePromotedStandby.
-	HAWriteDecisionRoleStandby                  = StandbyWriteDecisionRoleStandby                  // Deprecated: use StandbyWriteDecisionRoleStandby.
-)
+// Deprecated: use StandbyCheckCommitOperation. Removed after 0.4.
+func HACheckCommitOperation() StandbyOperation {
+	return StandbyCheckCommitOperation()
+}
 
-// Deprecated function aliases. Each var holds the corresponding
-// Standby-named function above; signatures are unchanged.
-var (
-	HAActionReceiptPresent                          = StandbyActionReceiptPresent                          // Deprecated: use StandbyActionReceiptPresent.
-	HABaseBackupBeginReceiptExpectation             = StandbyBaseBackupBeginReceiptExpectation             // Deprecated: use StandbyBaseBackupBeginReceiptExpectation.
-	HABaseBackupFinishReceiptExpectation            = StandbyBaseBackupFinishReceiptExpectation            // Deprecated: use StandbyBaseBackupFinishReceiptExpectation.
-	HACommitGateActionValid                         = StandbyCommitGateActionValid                         // Deprecated: use StandbyCommitGateActionValid.
-	HACommitGateComplete                            = StandbyCommitGateComplete                            // Deprecated: use StandbyCommitGateComplete.
-	HADurabilityDecisionComplete                    = StandbyDurabilityDecisionComplete                    // Deprecated: use StandbyDurabilityDecisionComplete.
-	HADurabilityDecisionEmpty                       = StandbyDurabilityDecisionEmpty                       // Deprecated: use StandbyDurabilityDecisionEmpty.
-	HADurabilityDecisionModeValid                   = StandbyDurabilityDecisionModeValid                   // Deprecated: use StandbyDurabilityDecisionModeValid.
-	HADurabilityDecisionSelectionValid              = StandbyDurabilityDecisionSelectionValid              // Deprecated: use StandbyDurabilityDecisionSelectionValid.
-	HADurabilityDecisionStatusValid                 = StandbyDurabilityDecisionStatusValid                 // Deprecated: use StandbyDurabilityDecisionStatusValid.
-	HAFenceAcquireReceiptExpectation                = StandbyFenceAcquireReceiptExpectation                // Deprecated: use StandbyFenceAcquireReceiptExpectation.
-	HAFenceReceiptComplete                          = StandbyFenceReceiptComplete                          // Deprecated: use StandbyFenceReceiptComplete.
-	HAFenceReceiptEmpty                             = StandbyFenceReceiptEmpty                             // Deprecated: use StandbyFenceReceiptEmpty.
-	HAIdentityComplete                              = StandbyIdentityComplete                              // Deprecated: use StandbyIdentityComplete.
-	HAIsConflict                                    = StandbyIsConflict                                    // Deprecated: use StandbyIsConflict.
-	HAIsRetryable                                   = StandbyIsRetryable                                   // Deprecated: use StandbyIsRetryable.
-	HAIsUnauthorized                                = StandbyIsUnauthorized                                // Deprecated: use StandbyIsUnauthorized.
-	HAOwnerJobDecisionActionValid                   = StandbyOwnerJobDecisionActionValid                   // Deprecated: use StandbyOwnerJobDecisionActionValid.
-	HAOwnerJobDecisionComplete                      = StandbyOwnerJobDecisionComplete                      // Deprecated: use StandbyOwnerJobDecisionComplete.
-	HAOwnerJobDecisionKindValid                     = StandbyOwnerJobDecisionKindValid                     // Deprecated: use StandbyOwnerJobDecisionKindValid.
-	HAOwnerJobDecisionRoleValid                     = StandbyOwnerJobDecisionRoleValid                     // Deprecated: use StandbyOwnerJobDecisionRoleValid.
-	HAPromotionAssessReceiptExpectation             = StandbyPromotionAssessReceiptExpectation             // Deprecated: use StandbyPromotionAssessReceiptExpectation.
-	HAPromotionAssessmentComplete                   = StandbyPromotionAssessmentComplete                   // Deprecated: use StandbyPromotionAssessmentComplete.
-	HAPromotionHandoffCompleteOrEmpty               = StandbyPromotionHandoffCompleteOrEmpty               // Deprecated: use StandbyPromotionHandoffCompleteOrEmpty.
-	HAPromotionHandoffEmpty                         = StandbyPromotionHandoffEmpty                         // Deprecated: use StandbyPromotionHandoffEmpty.
-	HAPromotionReceiptExpectation                   = StandbyPromotionReceiptExpectation                   // Deprecated: use StandbyPromotionReceiptExpectation.
-	HAPromotionResultComplete                       = StandbyPromotionResultComplete                       // Deprecated: use StandbyPromotionResultComplete.
-	HAReadDecisionActionValid                       = StandbyReadDecisionActionValid                       // Deprecated: use StandbyReadDecisionActionValid.
-	HAReadDecisionComplete                          = StandbyReadDecisionComplete                          // Deprecated: use StandbyReadDecisionComplete.
-	HAReadDecisionConsistencyValid                  = StandbyReadDecisionConsistencyValid                  // Deprecated: use StandbyReadDecisionConsistencyValid.
-	HAReceiptMatches                                = StandbyReceiptMatches                                // Deprecated: use StandbyReceiptMatches.
-	HAReceiptMatchesNode                            = StandbyReceiptMatchesNode                            // Deprecated: use StandbyReceiptMatchesNode.
-	HAReceiptNodeMatches                            = StandbyReceiptNodeMatches                            // Deprecated: use StandbyReceiptNodeMatches.
-	HARejoinAssessReceiptExpectation                = StandbyRejoinAssessReceiptExpectation                // Deprecated: use StandbyRejoinAssessReceiptExpectation.
-	HARejoinAssessmentActionValid                   = StandbyRejoinAssessmentActionValid                   // Deprecated: use StandbyRejoinAssessmentActionValid.
-	HARejoinAssessmentComplete                      = StandbyRejoinAssessmentComplete                      // Deprecated: use StandbyRejoinAssessmentComplete.
-	HARejoinAssessmentReasonValid                   = StandbyRejoinAssessmentReasonValid                   // Deprecated: use StandbyRejoinAssessmentReasonValid.
-	HARejoinReseedComplete                          = StandbyRejoinReseedComplete                          // Deprecated: use StandbyRejoinReseedComplete.
-	HARejoinReseedReceiptExpectation                = StandbyRejoinReseedReceiptExpectation                // Deprecated: use StandbyRejoinReseedReceiptExpectation.
-	HARejoinRewindComplete                          = StandbyRejoinRewindComplete                          // Deprecated: use StandbyRejoinRewindComplete.
-	HARejoinRewindReceiptExpectation                = StandbyRejoinRewindReceiptExpectation                // Deprecated: use StandbyRejoinRewindReceiptExpectation.
-	HAReplicationSlotComplete                       = StandbyReplicationSlotComplete                       // Deprecated: use StandbyReplicationSlotComplete.
-	HAReplicationSlotCreateReceiptExpectation       = StandbyReplicationSlotCreateReceiptExpectation       // Deprecated: use StandbyReplicationSlotCreateReceiptExpectation.
-	HAReplicationSlotDropReceiptExpectation         = StandbyReplicationSlotDropReceiptExpectation         // Deprecated: use StandbyReplicationSlotDropReceiptExpectation.
-	HAReplicationSlotPauseReceiptExpectation        = StandbyReplicationSlotPauseReceiptExpectation        // Deprecated: use StandbyReplicationSlotPauseReceiptExpectation.
-	HAReplicationSlotResumeReceiptExpectation       = StandbyReplicationSlotResumeReceiptExpectation       // Deprecated: use StandbyReplicationSlotResumeReceiptExpectation.
-	HASeedCaptureReceiptExpectation                 = StandbySeedCaptureReceiptExpectation                 // Deprecated: use StandbySeedCaptureReceiptExpectation.
-	HASeededSlotActivateReceiptExpectation          = StandbySeededSlotActivateReceiptExpectation          // Deprecated: use StandbySeededSlotActivateReceiptExpectation.
-	HASlotSnapshotStatusValid                       = StandbySlotSnapshotStatusValid                       // Deprecated: use StandbySlotSnapshotStatusValid.
-	HAStandbyBootstrapReceiptExpectation            = StandbyBootstrapReceiptExpectation                   // Deprecated: use StandbyBootstrapReceiptExpectation.
-	HAStandbyUpstreamComplete                       = StandbyUpstreamComplete                              // Deprecated: use StandbyUpstreamComplete.
-	HAStandbyUpstreamReceiptExpectation             = StandbyUpstreamReceiptExpectation                    // Deprecated: use StandbyUpstreamReceiptExpectation.
-	HAStatusCode                                    = StandbyStatusCode                                    // Deprecated: use StandbyStatusCode.
-	HAWriteDecisionActionValid                      = StandbyWriteDecisionActionValid                      // Deprecated: use StandbyWriteDecisionActionValid.
-	HAWriteDecisionComplete                         = StandbyWriteDecisionComplete                         // Deprecated: use StandbyWriteDecisionComplete.
-	HAWriteDecisionRoleValid                        = StandbyWriteDecisionRoleValid                        // Deprecated: use StandbyWriteDecisionRoleValid.
-	NewHAClient                                     = NewStandbyClient                                     // Deprecated: use NewStandbyClient.
-	ParseHAPrimaryStatus                            = ParseStandbyPrimaryStatus                            // Deprecated: use ParseStandbyPrimaryStatus.
-	ParseHAStandbyStatus                            = ParseStandbyStatus                                   // Deprecated: use ParseStandbyStatus.
-	ValidateHABaseBackupBeginResponse               = ValidateStandbyBaseBackupBeginResponse               // Deprecated: use ValidateStandbyBaseBackupBeginResponse.
-	ValidateHABaseBackupBeginResponseEvidence       = ValidateStandbyBaseBackupBeginResponseEvidence       // Deprecated: use ValidateStandbyBaseBackupBeginResponseEvidence.
-	ValidateHABaseBackupFinishResponse              = ValidateStandbyBaseBackupFinishResponse              // Deprecated: use ValidateStandbyBaseBackupFinishResponse.
-	ValidateHABaseBackupFinishResponseEvidence      = ValidateStandbyBaseBackupFinishResponseEvidence      // Deprecated: use ValidateStandbyBaseBackupFinishResponseEvidence.
-	ValidateHACommitAppendResponse                  = ValidateStandbyCommitAppendResponse                  // Deprecated: use ValidateStandbyCommitAppendResponse.
-	ValidateHACommitCheckResponse                   = ValidateStandbyCommitCheckResponse                   // Deprecated: use ValidateStandbyCommitCheckResponse.
-	ValidateHACurrentFenceResponse                  = ValidateStandbyCurrentFenceResponse                  // Deprecated: use ValidateStandbyCurrentFenceResponse.
-	ValidateHACurrentFenceResponseEvidence          = ValidateStandbyCurrentFenceResponseEvidence          // Deprecated: use ValidateStandbyCurrentFenceResponseEvidence.
-	ValidateHAFenceResponse                         = ValidateStandbyFenceResponse                         // Deprecated: use ValidateStandbyFenceResponse.
-	ValidateHAFenceResponseEvidence                 = ValidateStandbyFenceResponseEvidence                 // Deprecated: use ValidateStandbyFenceResponseEvidence.
-	ValidateHAOwnerJobCheckResponse                 = ValidateStandbyOwnerJobCheckResponse                 // Deprecated: use ValidateStandbyOwnerJobCheckResponse.
-	ValidateHAPrimaryStatusResponse                 = ValidateStandbyPrimaryStatusResponse                 // Deprecated: use ValidateStandbyPrimaryStatusResponse.
-	ValidateHAPrimaryStatusResponseEvidence         = ValidateStandbyPrimaryStatusResponseEvidence         // Deprecated: use ValidateStandbyPrimaryStatusResponseEvidence.
-	ValidateHAPromotionAssessResponse               = ValidateStandbyPromotionAssessResponse               // Deprecated: use ValidateStandbyPromotionAssessResponse.
-	ValidateHAPromotionAssessResponseEvidence       = ValidateStandbyPromotionAssessResponseEvidence       // Deprecated: use ValidateStandbyPromotionAssessResponseEvidence.
-	ValidateHAPromotionResponse                     = ValidateStandbyPromotionResponse                     // Deprecated: use ValidateStandbyPromotionResponse.
-	ValidateHAPromotionResponseEvidence             = ValidateStandbyPromotionResponseEvidence             // Deprecated: use ValidateStandbyPromotionResponseEvidence.
-	ValidateHAReadCheckResponse                     = ValidateStandbyReadCheckResponse                     // Deprecated: use ValidateStandbyReadCheckResponse.
-	ValidateHARejoinAssessResponse                  = ValidateStandbyRejoinAssessResponse                  // Deprecated: use ValidateStandbyRejoinAssessResponse.
-	ValidateHARejoinAssessResponseEvidence          = ValidateStandbyRejoinAssessResponseEvidence          // Deprecated: use ValidateStandbyRejoinAssessResponseEvidence.
-	ValidateHAReplicationSlotActionResponse         = ValidateStandbyReplicationSlotActionResponse         // Deprecated: use ValidateStandbyReplicationSlotActionResponse.
-	ValidateHAReplicationSlotActionResponseEvidence = ValidateStandbyReplicationSlotActionResponseEvidence // Deprecated: use ValidateStandbyReplicationSlotActionResponseEvidence.
-	ValidateHAReplicationSlotListResponse           = ValidateStandbyReplicationSlotListResponse           // Deprecated: use ValidateStandbyReplicationSlotListResponse.
-	ValidateHAReplicationSlotListResponseEvidence   = ValidateStandbyReplicationSlotListResponseEvidence   // Deprecated: use ValidateStandbyReplicationSlotListResponseEvidence.
-	ValidateHASeedArtifactCaptureResponse           = ValidateStandbySeedArtifactCaptureResponse           // Deprecated: use ValidateStandbySeedArtifactCaptureResponse.
-	ValidateHASeedArtifactCaptureResponseEvidence   = ValidateStandbySeedArtifactCaptureResponseEvidence   // Deprecated: use ValidateStandbySeedArtifactCaptureResponseEvidence.
-	ValidateHASeedLifecycleReceiptInventory         = ValidateStandbySeedLifecycleReceiptInventory         // Deprecated: use ValidateStandbySeedLifecycleReceiptInventory.
-	ValidateHASeedLifecycleReceiptInventoryEvidence = ValidateStandbySeedLifecycleReceiptInventoryEvidence // Deprecated: use ValidateStandbySeedLifecycleReceiptInventoryEvidence.
-	ValidateHASeededSlotActivateResponse            = ValidateStandbySeededSlotActivateResponse            // Deprecated: use ValidateStandbySeededSlotActivateResponse.
-	ValidateHASeededSlotActivateResponseEvidence    = ValidateStandbySeededSlotActivateResponseEvidence    // Deprecated: use ValidateStandbySeededSlotActivateResponseEvidence.
-	ValidateHAStandbyBootstrapResponse              = ValidateStandbyBootstrapResponse                     // Deprecated: use ValidateStandbyBootstrapResponse.
-	ValidateHAStandbyBootstrapResponseEvidence      = ValidateStandbyBootstrapResponseEvidence             // Deprecated: use ValidateStandbyBootstrapResponseEvidence.
-	ValidateHAStandbyStatusResponse                 = ValidateStandbyStatusResponse                        // Deprecated: use ValidateStandbyStatusResponse.
-	ValidateHAStandbyStatusResponseEvidence         = ValidateStandbyStatusResponseEvidence                // Deprecated: use ValidateStandbyStatusResponseEvidence.
-	ValidateHAStandbyUpstreamResponse               = ValidateStandbyUpstreamResponse                      // Deprecated: use ValidateStandbyUpstreamResponse.
-	ValidateHAStandbyUpstreamResponseEvidence       = ValidateStandbyUpstreamResponseEvidence              // Deprecated: use ValidateStandbyUpstreamResponseEvidence.
-	ValidateHAWatchdogProofResponse                 = ValidateStandbyWatchdogProofResponse                 // Deprecated: use ValidateStandbyWatchdogProofResponse.
-	ValidateHAWriteCheckResponse                    = ValidateStandbyWriteCheckResponse                    // Deprecated: use ValidateStandbyWriteCheckResponse.
-)
+// Deprecated: use StandbyAppendCommitOperation. Removed after 0.4.
+func HAAppendCommitOperation() StandbyOperation {
+	return StandbyAppendCommitOperation()
+}
+
+// Deprecated: use StandbyCheckReadOperation. Removed after 0.4.
+func HACheckReadOperation() StandbyOperation {
+	return StandbyCheckReadOperation()
+}
+
+// Deprecated: use StandbyCheckWriteOperation. Removed after 0.4.
+func HACheckWriteOperation() StandbyOperation {
+	return StandbyCheckWriteOperation()
+}
+
+// Deprecated: use StandbyCheckOwnerJobOperation. Removed after 0.4.
+func HACheckOwnerJobOperation() StandbyOperation {
+	return StandbyCheckOwnerJobOperation()
+}
+
+// Deprecated: use StandbyListReplicationSlotsOperation. Removed after 0.4.
+func HAListReplicationSlotsOperation() StandbyOperation {
+	return StandbyListReplicationSlotsOperation()
+}
+
+// Deprecated: use StandbyCreateReplicationSlotOperation. Removed after 0.4.
+func HACreateReplicationSlotOperation() StandbyOperation {
+	return StandbyCreateReplicationSlotOperation()
+}
+
+// Deprecated: use StandbyDropReplicationSlotOperation. Removed after 0.4.
+func HADropReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
+	return StandbyDropReplicationSlotOperation(slotName)
+}
+
+// Deprecated: use StandbyPauseReplicationSlotOperation. Removed after 0.4.
+func HAPauseReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
+	return StandbyPauseReplicationSlotOperation(slotName)
+}
+
+// Deprecated: use StandbyResumeReplicationSlotOperation. Removed after 0.4.
+func HAResumeReplicationSlotOperation(slotName string) (StandbyOperation, bool) {
+	return StandbyResumeReplicationSlotOperation(slotName)
+}
+
+// Deprecated: use StandbyBeginBaseBackupOperation. Removed after 0.4.
+func HABeginBaseBackupOperation() StandbyOperation {
+	return StandbyBeginBaseBackupOperation()
+}
+
+// Deprecated: use StandbyFinishBaseBackupOperation. Removed after 0.4.
+func HAFinishBaseBackupOperation() StandbyOperation {
+	return StandbyFinishBaseBackupOperation()
+}
+
+// Deprecated: use StandbySeedCaptureOperation. Removed after 0.4.
+func HASeedCaptureOperation() StandbyOperation {
+	return StandbySeedCaptureOperation()
+}
+
+// Deprecated: use StandbyActivateSeededSlotOperation. Removed after 0.4.
+func HAActivateSeededSlotOperation() StandbyOperation {
+	return StandbyActivateSeededSlotOperation()
+}
+
+// Deprecated: use StandbyBootstrapStandbyOperation. Removed after 0.4.
+func HABootstrapStandbyOperation() StandbyOperation {
+	return StandbyBootstrapStandbyOperation()
+}
+
+// Deprecated: use StandbySetStandbyUpstreamOperation. Removed after 0.4.
+func HASetStandbyUpstreamOperation() StandbyOperation {
+	return StandbySetStandbyUpstreamOperation()
+}
+
+// Deprecated: use StandbyAcquireFenceOperation. Removed after 0.4.
+func HAAcquireFenceOperation() StandbyOperation {
+	return StandbyAcquireFenceOperation()
+}
+
+// Deprecated: use StandbyCurrentFenceOperation. Removed after 0.4.
+func HACurrentFenceOperation() StandbyOperation {
+	return StandbyCurrentFenceOperation()
+}
+
+// Deprecated: use StandbyAssessPromotionOperation. Removed after 0.4.
+func HAAssessPromotionOperation() StandbyOperation {
+	return StandbyAssessPromotionOperation()
+}
+
+// Deprecated: use StandbyPromoteWithCurrentFenceOperation. Removed after 0.4.
+func HAPromoteWithCurrentFenceOperation() StandbyOperation {
+	return StandbyPromoteWithCurrentFenceOperation()
+}
+
+// Deprecated: use StandbyPromoteOperation. Removed after 0.4.
+func HAPromoteOperation() StandbyOperation {
+	return StandbyPromoteOperation()
+}
+
+// Deprecated: use StandbyAssessRejoinOperation. Removed after 0.4.
+func HAAssessRejoinOperation() StandbyOperation {
+	return StandbyAssessRejoinOperation()
+}
+
+// Deprecated: use StandbyRewindRejoinOperation. Removed after 0.4.
+func HARewindRejoinOperation() StandbyOperation {
+	return StandbyRewindRejoinOperation()
+}
+
+// Deprecated: use StandbyReseedRejoinOperation. Removed after 0.4.
+func HAReseedRejoinOperation() StandbyOperation {
+	return StandbyReseedRejoinOperation()
+}

@@ -47,6 +47,8 @@
 #include <os/lock.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "metal_pipeline_catalog.h"
 #include <crt_externs.h>
 
@@ -1795,17 +1797,20 @@ typedef struct {
 typedef struct termite_metal_decode_runtime {
     uint16_t pipeline_quant_formats;
     bool prefer_dense_mps_linear;
-    id<MTLComputePipelineState> routed_epilogue_pipelines[3];
+    id<MTLComputePipelineState> routed_epilogue_pipelines[5];
     id<MTLComputePipelineState> routed_group_build_pipeline;
-    id<MTLComputePipelineState> routed_projection_by_format[3][3];
+    id<MTLComputePipelineState> routed_projection_by_format[4][3];
+    id<MTLComputePipelineState> ordered_routed_matrix_by_format[3];
     id<MTLComputePipelineState> routed_group_projection_nvfp4_repeat8_pipeline;
-    id<MTLComputePipelineState> routed_group_build16_pipeline, routed_group_projection_mma16_pipeline;
+    id<MTLComputePipelineState> routed_group_build16_pipeline;
     id<MTLComputePipelineState> routed_group_projection_mma16_nvfp4_vector_pipeline;
     id<MTLComputePipelineState> routed_group_projection_mma16_q8_vector_pipeline;
     id<MTLComputePipelineState> routed_projection_nvfp4_vector16_pipeline;
     id<MTLComputePipelineState> paged_relative_bf16_pipelines[8];
     id<MTLComputePipelineState> causal_paged_bf16_pipeline;
     id<MTLComputePipelineState> causal_depthwise4_bf16_pipeline;
+    id<MTLComputePipelineState> training_pipelines[15];
+    id<MTLComputePipelineState> softcapped_nll_vjp_pipeline;
     id<MTLComputePipelineState> dense_bf16_projection_pipeline;
     id<MTLComputePipelineState> dense_bf16_projection_reuse4_pipeline;
     id<MTLComputePipelineState> dense_bf16_projection_full4_pipeline;
@@ -1813,11 +1818,11 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> dense_bf16_projection_matrix32x32_pipeline;
     id<MTLComputePipelineState> patch_transformer_pipeline[8];
     id<MTLComputePipelineState> head_norm_bf16_pipeline;
-    id<MTLComputePipelineState> residual_mix_bf16_pipeline;
+    id<MTLComputePipelineState> residual_mix_bf16_pipelines[2];
     id<MTLComputePipelineState> residual_sum_bf16_pipeline;
-    id<MTLComputePipelineState> row_rms_bf16_pipeline;
-    id<MTLComputePipelineState> indexed_row_rms_bf16_pipeline;
-    id<MTLComputePipelineState> gated_residual_bf16_pipelines[2];
+    id<MTLComputePipelineState> row_rms_bf16_pipelines[2];
+    id<MTLComputePipelineState> indexed_row_rms_bf16_pipelines[2];
+    id<MTLComputePipelineState> gated_residual_bf16_pipelines[4];
     TermiteMetalMtpHeadWorkspace *mtp_head_workspace;
     id<MTLDevice> device;
     // Opt-in dense embedding workspace guard. Counts fresh allocations until
@@ -13016,8 +13021,9 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end residual.sum_bf16 family
            // tile-codegen:begin residual.mix_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct ResidualMixBf16Params {\n"
-           "    uint rows, width, sources, add_last, normalize, block_stride_rows, block_indices;\n"
+           "    uint rows, width, sources, add_last, normalize, block_stride_rows, block_indices, ordered_reductions;\n"
            "    float epsilon, norm_epsilon;\n"
+           "    uint query_count;\n"
            "};\n"
            "\n"
            "inline float antfly_residual_mix_reduce(float value, uint tid, threadgroup float *partial) {\n"
@@ -13032,6 +13038,148 @@ static NSString *termite_metal_shader_source(void) {
            "    return value;\n"
            "}\n"
            "\n"
+           "// At hidden width 2304 the eager reference splits a mean-square reduction\n"
+           "// over short contiguous segments, then reduces the segment sums by lane.\n"
+           "template<bool square>\n"
+           "inline float antfly_row_term(float value) { return square ? value * value : value; }\n"
+           "\n"
+           "template<bool square, typename Input>\n"
+           "inline float antfly_residual_row_sum_2304(Input values,\n"
+           "    uint rows, uint tid, threadgroup float *partials) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    const uint lane = tid % 32u;\n"
+           "    // A single output reduces eight adjacent elements per worker. Nine\n"
+           "    // SIMD groups cover the row before the final reduction of their sums.\n"
+           "    if (rows == 1u) {\n"
+           "        for (uint group = tid / 32u; group < 9u; group += 4u) {\n"
+           "            const uint start = (group * 32u + lane) * 8u;\n"
+           "            float sum = 0.0f;\n"
+           "            for (uint j = 0; j < 8u; ++j) {\n"
+           "                const float x = values[start + j];\n"
+           "                sum += antfly_row_term<square>(x);\n"
+           "            }\n"
+           "            sum = simd_sum(sum);\n"
+           "            if (!lane) partials[group] = sum;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float result = simd_sum(lane < 9u ? partials[lane] : 0.0f);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        return result;\n"
+           "    }\n"
+           "    // With at least 64 eight-row groups the whole reduction stays within\n"
+           "    // one SIMD group per row. Each lane has eight independent accumulators.\n"
+           "    if ((rows + 7u) / 8u >= 64u) {\n"
+           "        float chains[8] = {};\n"
+           "        for (uint i = lane * 8u; i < 2304u; i += 256u)\n"
+           "            for (uint j = 0; j < 8u; ++j)\n"
+           "                chains[j] += antfly_row_term<square>(float(values[i + j]));\n"
+           "        float sum = chains[0];\n"
+           "        for (uint j = 1; j < 8u; ++j) sum += chains[j];\n"
+           "        for (uint stride = 1; stride < 32u; stride *= 2u)\n"
+           "            sum += simd_shuffle_down(sum, stride);\n"
+           "        return simd_broadcast(sum, 0);\n"
+           "    }\n"
+           "    const uint requested = clamp((8192u + rows - 1u) / rows, 2u, 36u);\n"
+           "    const uint segment_width = (2304u + requested - 1u) / requested;\n"
+           "    const uint segments = (2304u + segment_width - 1u) / segment_width;\n"
+           "    for (uint segment = tid / 32u; segment < segments; segment += 4u) {\n"
+           "        const uint end = min((segment + 1u) * segment_width, 2304u);\n"
+           "        float chains[4] = {};\n"
+           "        uint i = segment * segment_width + lane;\n"
+           "        for (; i + 96u < end; i += 128u)\n"
+           "            for (uint j = 0; j < 4u; ++j)\n"
+           "                chains[j] += antfly_row_term<square>(float(values[i + j * 32u]));\n"
+           "        for (; i < end; i += 32u) chains[0] += antfly_row_term<square>(float(values[i]));\n"
+           "        float sum = (chains[0] + chains[1]) + (chains[2] + chains[3]);\n"
+           "        for (uint stride = 16u; stride; stride >>= 1u)\n"
+           "            sum += simd_shuffle_down(sum, stride);\n"
+           "        if (!lane) partials[segment] = sum;\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float sum = lane < segments ? partials[lane] : 0.0f;\n"
+           "    if (lane + 32u < segments) sum += partials[lane + 32u];\n"
+           "    for (uint stride = 1u; stride < 32u; stride *= 2u)\n"
+           "        sum += simd_shuffle_down(sum, stride);\n"
+           "    sum = simd_broadcast(sum, 0);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    return sum;\n"
+           "}\n"
+           "inline float antfly_residual_mean_square_2304(threadgroup const float *values,\n"
+           "    uint rows, uint tid, threadgroup float *partials) {\n"
+           "    return precise::divide(antfly_residual_row_sum_2304<true>(values, rows, tid, partials), 2304.0f);\n"
+           "}\n"
+           "// Each lane accumulates four adjacent normalized values with FMA before the\n"
+           "// adjacent-pair tree. Scaling the query before the dot changes FP32 results.\n"
+           "inline float antfly_residual_query_2304(threadgroup const float *values,\n"
+           "    device const float *query, float inverse, uint tid) {\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    const uint lane = tid % 32u;\n"
+           "    float total = 0.0f;\n"
+           "    for (uint k = lane * 4u; k < 2304u; k += 128u) {\n"
+           "        float group = 0.0f;\n"
+           "        for (uint j = 0; j < 4u; ++j)\n"
+           "            group = fma(values[k + j] * inverse, query[k + j], group);\n"
+           "        total += group;\n"
+           "    }\n"
+           "    for (uint stride = 1; stride < 32; stride *= 2u)\n"
+           "        total += simd_shuffle_down(total, stride);\n"
+           "    return simd_broadcast(total, 0) * (1.0f / 48.0f);\n"
+           "}\n"
+           "// Combine an online softmax maximum and its sum of exponentials. Rescale\n"
+           "// the lower maximum's sum before adding it, with separate FP32 rounding.\n"
+           "inline float2 antfly_residual_softmax_join(float2 a, float2 b) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    if (a.y == 0.0f) return b;\n"
+           "    if (b.y == 0.0f) return a;\n"
+           "    const float2 high = a.x >= b.x ? a : b;\n"
+           "    const float2 low = a.x >= b.x ? b : a;\n"
+           "    return float2(high.x, high.y + low.y * precise::exp(low.x - high.x));\n"
+           "}\n"
+           "inline void antfly_residual_ordered_2304(device const bfloat *blocks, device const bfloat *last,\n"
+           "    device const bfloat *add, device const float *query, device const bfloat *gamma,\n"
+           "    device uchar *output, constant ResidualMixBf16Params &p, uint tid,\n"
+           "    threadgroup float *values, threadgroup float *partials) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    float inv[8], logits[8], weight[8] = {};\n"
+           "    const device bfloat *inputs[8];\n"
+           "    float2 normalizers[4] = {};\n"
+           "    for (uint source = 0; source < p.sources; ++source) {\n"
+           "        const bool final = source + 1u == p.sources;\n"
+           "        inputs[source] = final ? last : blocks + ulong((p.block_indices >> (4u * source)) & 15u) * p.block_stride_rows * p.width;\n"
+           "        for (uint i = tid; i < 2304u; i += 128u)\n"
+           "            values[i] = float(inputs[source][i]) + (final && p.add_last ? float(add[i]) : 0.0f);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        inv[source] = precise::divide(1.0f, precise::sqrt(antfly_residual_mean_square_2304(values, p.rows * p.sources, tid, partials) + p.epsilon));\n"
+           "        logits[source] = antfly_residual_query_2304(values, query, inv[source], tid);\n"
+           "        normalizers[source % 4u] = antfly_residual_softmax_join(normalizers[source % 4u], float2(logits[source], 1.0f));\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    const float2 norm = antfly_residual_softmax_join(\n"
+           "        antfly_residual_softmax_join(normalizers[0], normalizers[2]),\n"
+           "        antfly_residual_softmax_join(normalizers[1], normalizers[3]));\n"
+           "    const float reciprocal = precise::divide(1.0f, norm.y);\n"
+           "    for (uint source = 0; source < p.sources; ++source)\n"
+           "        weight[source] = precise::exp(logits[source] - norm.x) * reciprocal;\n"
+           "    for (uint i = tid; i < 2304u; i += 128u) {\n"
+           "        float sums[4] = {};\n"
+           "        for (uint source = 0; source < p.sources; ++source) {\n"
+           "            const bool final = source + 1u == p.sources;\n"
+           "            const float x = float(inputs[source][i]) + (final && p.add_last ? float(add[i]) : 0.0f);\n"
+           "            sums[source % 4u] = fma(x * inv[source], weight[source], sums[source % 4u]);\n"
+           "        }\n"
+           "        const float mixed = (sums[0] + sums[2]) + (sums[1] + sums[3]);\n"
+           "        if (p.normalize) values[i] = mixed;\n"
+           "        else reinterpret_cast<device float *>(output)[i] = mixed;\n"
+           "    }\n"
+           "    if (!p.normalize) return;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const float inverse = precise::divide(1.0f, precise::sqrt(antfly_residual_mean_square_2304(values, p.rows, tid, partials) + p.norm_epsilon));\n"
+           "    for (uint i = tid; i < 2304u; i += 128u)\n"
+           "        reinterpret_cast<device bfloat *>(output)[i] = bfloat((values[i] * inverse) * float(gamma[i]));\n"
+           "}\n"
+           "\n"
            "kernel void antfly_residual_mix_bf16(\n"
            "    device const bfloat *blocks [[buffer(0)]],\n"
            "    device const bfloat *last [[buffer(1)]],\n"
@@ -13040,11 +13188,20 @@ static NSString *termite_metal_shader_source(void) {
            "    device const bfloat *gamma [[buffer(4)]],\n"
            "    device uchar *output [[buffer(5)]],\n"
            "    constant ResidualMixBf16Params &p [[buffer(6)]],\n"
-           "    uint row [[threadgroup_position_in_grid]],\n"
+           "    uint2 group [[threadgroup_position_in_grid]],\n"
            "    uint tid [[thread_index_in_threadgroup]]\n"
            ") {\n"
            "    threadgroup float partial[4], scores[8], weights[8], mixed[4096];\n"
+           "    const uint row = group.x;\n"
+           "    query += ulong(group.y) * p.width;\n"
+           "    output += ulong(group.y) * p.rows * p.width * (p.normalize ? 2u : 4u);\n"
            "    const ulong base = ulong(row) * p.width;\n"
+           "    threadgroup float segment_sums[36];\n"
+           "    if (p.ordered_reductions && p.width == 2304u && p.rows <= 128u) {\n"
+           "        antfly_residual_ordered_2304(blocks + base, last + base, p.add_last ? add + base : last + base,\n"
+           "            query, gamma, output + base * (p.normalize ? 2u : 4u), p, tid, mixed, segment_sums);\n"
+           "        return;\n"
+           "    }\n"
            "    const float scale = rsqrt(float(p.width));\n"
            "    for (uint source = 0; source < p.sources; ++source) {\n"
            "        const bool final = source + 1u == p.sources;\n"
@@ -13097,10 +13254,14 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end residual.mix_bf16 family
            // tile-codegen:begin normalization.row_rms_bf16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "struct RowRmsBf16Params { uint width, input_f32; float epsilon; };\n"
+           "struct RowRmsBf16Params { uint width, input_f32; float epsilon; uint ordered_rows; };\n"
            "\n"
-           "inline float antfly_row_rms_input(device const uchar *source, ulong index, bool f32) {\n"
-           "    return f32 ? reinterpret_cast<device const float *>(source)[index]\n"
+           "inline float antfly_row_rms_input(device const uchar *source, ulong index, uint format) {\n"
+           "    if (format == 2u) {\n"
+           "        const device uchar *block = source + index / 32u * 34u;\n"
+           "        return float(bfloat(float(*reinterpret_cast<device const half *>(block)) * float(as_type<char>(block[2u + index % 32u]))));\n"
+           "    }\n"
+           "    return format == 1u ? reinterpret_cast<device const float *>(source)[index]\n"
            "               : float(reinterpret_cast<device const bfloat *>(source)[index]);\n"
            "}\n"
            "\n"
@@ -13108,6 +13269,17 @@ static NSString *termite_metal_shader_source(void) {
            "    device const uchar *source, device const bfloat *gamma, device bfloat *output,\n"
            "    RowRmsBf16Params p, uint tid, threadgroup float *partial\n"
            ") {\n"
+           "    if (p.ordered_rows && p.width == 2304u && p.input_f32 != 2u) {\n"
+           "        const float sum = p.input_f32\n"
+           "            ? antfly_residual_row_sum_2304<true>(reinterpret_cast<device const float *>(source), p.ordered_rows, tid, partial)\n"
+           "            : antfly_residual_row_sum_2304<true>(reinterpret_cast<device const bfloat *>(source), p.ordered_rows, tid, partial);\n"
+           "        const float scale = precise::divide(1.0f, precise::sqrt(precise::divide(sum, 2304.0f) + p.epsilon));\n"
+           "        for (uint i = tid; i < p.width; i += 128u) {\n"
+           "            const float value = antfly_row_rms_input(source, i, p.input_f32);\n"
+           "            output[i] = bfloat((value * scale) * float(gamma[i]));\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
            "    float square = 0.0f;\n"
            "    for (uint i = tid; i < p.width; i += 128u) {\n"
            "        const float value = antfly_row_rms_input(source, i, p.input_f32);\n"
@@ -13129,13 +13301,13 @@ static NSString *termite_metal_shader_source(void) {
            "    uint tid [[thread_index_in_threadgroup]]\n"
            ") {\n"
            "    const ulong base = ulong(row) * p.width;\n"
-           "    threadgroup float partial[4];\n"
+           "    threadgroup float partial[36];\n"
            "    antfly_row_rms_round(source + base * (p.input_f32 ? 4u : 2u), gamma, output + base, p, tid, partial);\n"
            "}\n"
            "\n"
            // tile-codegen:end normalization.row_rms_bf16.0 family
            // tile-codegen:begin normalization.row_rms_bf16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "struct IndexedRowRmsBf16Params { uint width; float epsilon; uint ids[512]; };\n"
+           "struct IndexedRowRmsBf16Params { uint width; float epsilon; uint q8_0, ordered_rows, ids[512]; };\n"
            "\n"
            "kernel void antfly_indexed_row_rms_to_bf16(\n"
            "    device const uchar *source [[buffer(0)]],\n"
@@ -13145,14 +13317,14 @@ static NSString *termite_metal_shader_source(void) {
            "    uint row [[threadgroup_position_in_grid]],\n"
            "    uint tid [[thread_index_in_threadgroup]]\n"
            ") {\n"
-           "    const RowRmsBf16Params norm{p.width, 0u, p.epsilon};\n"
-           "    const ulong first = ulong(p.ids[row]) * p.width * 2u;\n"
-           "    threadgroup float partial[4];\n"
+           "    const RowRmsBf16Params norm{p.width, p.q8_0 ? 2u : 0u, p.epsilon, p.ordered_rows};\n"
+           "    const ulong first = ulong(p.ids[row]) * (p.q8_0 ? p.width / 32u * 34u : p.width * 2u);\n"
+           "    threadgroup float partial[36];\n"
            "    antfly_row_rms_round(source + first, gamma, output + ulong(row) * p.width, norm, tid, partial);\n"
            "}\n"
            // tile-codegen:end normalization.row_rms_bf16.1 family
            // tile-codegen:begin residual.gated_bf16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "struct GatedResidualParams { uint width; float epsilon; };\n"
+           "struct GatedResidualParams { uint width; float epsilon; uint rows, ordered; };\n"
            "\n"
            "kernel void antfly_normalize_pair_f32_to_bf16(\n"
            "    device const float *destination [[buffer(0)]],\n"
@@ -13163,6 +13335,20 @@ static NSString *termite_metal_shader_source(void) {
            "    uint tid [[thread_index_in_threadgroup]]\n"
            ") {\n"
            "    const ulong base = ulong(row) * p.width;\n"
+           "    threadgroup float row_values[2304], segments[36];\n"
+           "    if (p.ordered && p.width == 2304u && p.rows <= 128u) {\n"
+           "        for (uint source = 0; source < 2; ++source) {\n"
+           "            device const float *input = source == 0u ? destination : message;\n"
+           "            for (uint i = tid; i < 2304u; i += 128u) row_values[i] = input[base + i];\n"
+           "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            const float mean = antfly_residual_mean_square_2304(row_values, p.rows, tid, segments);\n"
+           "            const float inv = precise::divide(1.0f, precise::sqrt(mean + p.epsilon));\n"
+           "            for (uint i = tid; i < 2304u; i += 128u)\n"
+           "                pair[2u * base + source * 2304u + i] = bfloat(row_values[i] * inv);\n"
+           "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
            "    threadgroup float partial[4];\n"
            "    float d = 0.0f, m = 0.0f;\n"
            "    for (uint i = tid; i < p.width; i += 128u) {\n"
@@ -13180,7 +13366,7 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end residual.gated_bf16.0 family
            // tile-codegen:begin residual.gated_bf16.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "inline float antfly_gated_residual(float destination, float message, float gain, float forget) {\n"
-           "    return (1.0f - tanh(forget)) * destination + tanh(gain) * message;\n"
+           "    return (1.0f - precise::tanh(forget)) * destination + precise::tanh(gain) * message;\n"
            "}\n"
            "\n"
            "kernel void antfly_gated_residual_rms_f32_to_bf16(\n"
@@ -13194,16 +13380,33 @@ static NSString *termite_metal_shader_source(void) {
            "    uint tid [[thread_index_in_threadgroup]]\n"
            ") {\n"
            "    const ulong base = ulong(row) * p.width;\n"
+           "    threadgroup float row_values[2304], segments[36];\n"
+           "    if (p.ordered && p.width == 2304u && p.rows <= 128u) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        for (uint i = tid; i < 2304u; i += 128u) {\n"
+           "            const float gain = precise::tanh(gates[2u * base + i]);\n"
+           "            const float keep = 1.0f - precise::tanh(gates[2u * base + 2304u + i]);\n"
+           "            row_values[i] = keep * destination[base + i] + gain * message[base + i];\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float mean = antfly_residual_mean_square_2304(row_values, p.rows, tid, segments);\n"
+           "        const float inv = precise::divide(1.0f, precise::sqrt(mean + p.epsilon));\n"
+           "        for (uint i = tid; i < 2304u; i += 128u)\n"
+           "            output[base + i] = bfloat((row_values[i] * inv) * float(gamma[i]));\n"
+           "        return;\n"
+           "    }\n"
            "    threadgroup float partial[4];\n"
            "    float square = 0.0f;\n"
            "    for (uint i = tid; i < p.width; i += 128u) {\n"
            "        const float value = antfly_gated_residual(destination[base + i], message[base + i],\n"
            "            gates[2u * base + i], gates[2u * base + p.width + i]);\n"
+           "        if (p.width == 2304u) row_values[i] = value;\n"
            "        square = fma(value, value, square);\n"
            "    }\n"
            "    const float norm = rsqrt(antfly_residual_mix_reduce(square, tid, partial) / float(p.width) + p.epsilon);\n"
            "    for (uint i = tid; i < p.width; i += 128u) {\n"
-           "        const float value = antfly_gated_residual(destination[base + i], message[base + i],\n"
+           "        const float value = p.width == 2304u ? row_values[i] : antfly_gated_residual(destination[base + i], message[base + i],\n"
            "            gates[2u * base + i], gates[2u * base + p.width + i]);\n"
            "        output[base + i] = bfloat((value * norm) * float(gamma[i]));\n"
            "    }\n"
@@ -13211,9 +13414,58 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end residual.gated_bf16.1 family
            // tile-codegen:begin normalization.head_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct HeadNormBf16Params {\n"
-           "    uint rows, heads, dim, position, log_floor, weighted;\n"
+           "    uint rows, heads, dim, position, log_floor, weighted, ordered;\n"
            "    float clip, epsilon, log_alpha;\n"
            "};\n"
+           "\n"
+           "inline float antfly_ordered_head_factor(float4 x, uint dim, uint rows, float clip, float eps, uint lane) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    float sum = 0.0f;\n"
+           "    if (clip == 0.0f && dim == 128u && rows >= 512u) {\n"
+           "        // Eight lanes reduce four contiguous values at a time in the batched mean.\n"
+           "        for (uint group = 0; group < 4; ++group)\n"
+           "            for (uint i = 0; i < 4; ++i) {\n"
+           "                const float v = simd_shuffle(x[group], (lane % 8u) * 4u + i);\n"
+           "                sum += v * v;\n"
+           "            }\n"
+           "        for (uint stride = 4; stride; stride >>= 1u)\n"
+           "            sum += simd_shuffle_down(sum, stride);\n"
+           "    } else {\n"
+           "        for (uint i = 0; i < 4; ++i) sum += x[i] * x[i];\n"
+           "        for (uint stride = 1; stride < 32u; stride *= 2u)\n"
+           "            sum += simd_shuffle_down(sum, stride);\n"
+           "    }\n"
+           "    sum = simd_broadcast(sum, 0);\n"
+           "    if (clip > 0) return min(1.0f, precise::divide(1.0f, precise::sqrt(sum) + eps) * clip);\n"
+           "    return precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(dim)) + eps));\n"
+           "}\n"
+           "\n"
+           "// Static depthwise convolution returns channels-first storage. The following\n"
+           "// head normalization reduces a strided dimension even after the logical transpose.\n"
+           "inline float antfly_strided_head_factor(float4 x, float clip, float eps, uint lane) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    if (clip > 0.0f) {\n"
+           "        float4 sums = x * x;\n"
+           "        for (uint stride = 1; stride < 32u; stride *= 2u)\n"
+           "            sums += simd_shuffle_down(sums, stride);\n"
+           "        sums = simd_broadcast(sums, 0);\n"
+           "        const float norm = precise::sqrt((sums.x + sums.y) + (sums.z + sums.w));\n"
+           "        return min(1.0f, precise::divide(1.0f, norm + eps) * clip);\n"
+           "    }\n"
+           "    // The strided mean assigns eight adjacent squares to each logical\n"
+           "    // worker, then combines the sixteen partial sums in adjacent pairs.\n"
+           "    float sum = 0.0f;\n"
+           "    for (uint i = 0; i < 8; ++i) {\n"
+           "        const float4 sample = simd_shuffle(x, (lane % 4u) * 8u + i);\n"
+           "        const float v = sample[(lane % 16u) / 4u];\n"
+           "        sum += v * v;\n"
+           "    }\n"
+           "    for (uint stride = 1; stride < 16u; stride *= 2u)\n"
+           "        sum += simd_shuffle_down(sum, stride);\n"
+           "    return precise::divide(1.f, precise::sqrt(simd_broadcast(sum, 0) / 128.f + eps));\n"
+           "}\n"
            "\n"
            "kernel void antfly_head_norm_bf16_simd32(\n"
            "    device const bfloat *input [[buffer(0)]],\n"
@@ -13237,7 +13489,7 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint delta = 16u; delta != 0u; delta >>= 1u)\n"
            "        square += simd_shuffle_down(square, delta);\n"
            "    square = simd_broadcast(square, 0);\n"
-           "    const float factor = p.clip > 0.0f ? min(1.0f, p.clip / (sqrt(square) + p.epsilon))\n"
+           "    const float factor = p.ordered ? antfly_ordered_head_factor(values, p.dim, p.rows * p.heads, p.clip, p.epsilon, lane) : p.clip > 0.0f ? min(1.0f, p.clip / (sqrt(square) + p.epsilon))\n"
            "                                       : rsqrt(square / float(p.dim) + p.epsilon);\n"
            "    const uint absolute = p.position + row_head / p.heads + 1u;\n"
            "    const float tau = p.log_floor != 0u && absolute > p.log_floor\n"
@@ -13424,7 +13676,7 @@ static NSString *termite_metal_shader_source(void) {
            "struct DenseBf16ProjectionParams {\n"
            "    uint rows, input_width, output_width, f32_output, has_bias, plane_width;\n"
            "    float softcap;\n"
-           "    uint plane_count, plane_ends[6];\n"
+           "    uint plane_count, plane_ends[6], reduction_chunk, q8_0;\n"
            "};\n"
            "\n"
            "inline void antfly_dense_bf16_store(\n"
@@ -13447,7 +13699,7 @@ static NSString *termite_metal_shader_source(void) {
            "    }\n"
            "    const float value = p.has_bias ? dot + float(bias[column]) : dot;\n"
            "    if (p.f32_output)\n"
-           "        reinterpret_cast<device float *>(output)[index] = p.softcap > 0.0f ? tanh(value / p.softcap) * p.softcap : value;\n"
+           "        reinterpret_cast<device float *>(output)[index] = p.softcap > 0.0f ? precise::tanh(value / p.softcap) * p.softcap : value;\n"
            "    else\n"
            "        reinterpret_cast<device bfloat *>(output)[index] = bfloat(value);\n"
            "}\n"
@@ -13467,8 +13719,47 @@ static NSString *termite_metal_shader_source(void) {
            "    const ulong a = ulong(group.y) * p.input_width;\n"
            "    const ulong b = ulong(column) * p.input_width;\n"
            "    float product = 0.0f;\n"
-           "    for (uint k = lane; k < p.input_width; k += 32u)\n"
-           "        product = fma(float(input[a + k]), float(weight[b + k]), product);\n"
+           "    if (p.q8_0) {\n"
+           "        device const uchar *blocks = reinterpret_cast<device const uchar *>(weight) + b / 32u * 34u;\n"
+           "        if (p.q8_0 == 2u) {\n"
+           "            for (uint k = lane; k < p.input_width; k += 128u, blocks += 136u) {\n"
+           "                const float4 scales = float4(*reinterpret_cast<device const half4 *>(blocks));\n"
+           "                const char4 q = reinterpret_cast<device const char4 *>(blocks + 8u)[lane];\n"
+           "                const float4 v = float4(bfloat4(float4(q) * scales));\n"
+           "                product = fma(float(input[a+k]), v.x, product);\n"
+           "                product = fma(float(input[a+k+32u]), v.y, product);\n"
+           "                product = fma(float(input[a+k+64u]), v.z, product);\n"
+           "                product = fma(float(input[a+k+96u]), v.w, product);\n"
+           "            }\n"
+           "        } else for (uint k = lane; k < p.input_width; k += 32u, blocks += 34u) {\n"
+           "            const float scale = float(*reinterpret_cast<device const half *>(blocks));\n"
+           "            const float value = float(bfloat(scale * float(as_type<char>(blocks[2u + lane]))));\n"
+           "            product = fma(float(input[a + k]), value, product);\n"
+           "        }\n"
+           "        const float dot = simd_sum(product);\n"
+           "        if (!lane) antfly_dense_bf16_store(output, bias, p, group.y, column, dot);\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.reduction_chunk == 1u) {\n"
+           "        for (uint k = lane * 4u; k < p.input_width; k += 128u) {\n"
+           "            float block = 0.0f;\n"
+           "            for (uint j = 0u; j < 4u; ++j) block = fma(float(input[a+k+j]), float(weight[b+k+j]), block);\n"
+           "            product += block;\n"
+           "        }\n"
+           "        for (uint step = 1u; step < 32u; step *= 2u) product += simd_shuffle_down(product, step);\n"
+           "        if (!lane) antfly_dense_bf16_store(output, bias, p, group.y, column, product);\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.rows == 1u && !(p.input_width % 128u)) {\n"
+           "        for (uint k = lane; k < p.input_width; k += 128u) {\n"
+           "            #pragma unroll\n"
+           "            for (uint j = 0u; j < 128u; j += 32u)\n"
+           "                product = fma(float(input[a+k+j]), float(weight[b+k+j]), product);\n"
+           "        }\n"
+           "    } else {\n"
+           "        for (uint k = lane; k < p.input_width; k += 32u)\n"
+           "            product = fma(float(input[a + k]), float(weight[b + k]), product);\n"
+           "    }\n"
            "    const float dot = simd_sum(product);\n"
            "    if (lane == 0u) antfly_dense_bf16_store(output, bias, p, group.y, column, dot);\n"
            "}\n"
@@ -13543,7 +13834,7 @@ static NSString *termite_metal_shader_source(void) {
            "    antfly_dense_bf16_projection_four_rows<true>(input, weight, output, bias, p, group, warp, lane);\n"
            "}\n"
            "\n"
-           "template<uint depth, uint rows>\n"
+           "template<uint depth, uint rows, bool split_k = false, uint q8_0 = 0u>\n"
            "inline void antfly_dense_bf16_matrix_tile(\n"
            "    device const bfloat *input, device const bfloat *weight,\n"
            "    device uchar *output, device const bfloat *bias,\n"
@@ -13558,6 +13849,9 @@ static NSString *termite_metal_shader_source(void) {
            "    #pragma unroll\n"
            "    for (uint m = 0; m < row_tiles; ++m)\n"
            "        accumulators[m] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    simdgroup_float8x8 totals[row_tiles];\n"
+           "    if (split_k) for (uint m = 0; m < row_tiles; ++m) totals[m] = make_filled_simdgroup_matrix<float, 8>(0);\n"
+           "    uint chunk_end = p.reduction_chunk;\n"
            "    for (uint start = 0; start < p.input_width; start += depth) {\n"
            "        #pragma unroll\n"
            "        for (uint index = tid * 4u; index < rows * depth; index += 128u * 4u) {\n"
@@ -13570,8 +13864,22 @@ static NSString *termite_metal_shader_source(void) {
            "        for (uint index = tid * 4u; index < columns * depth; index += 128u * 4u) {\n"
            "            const uint c = column + index / depth;\n"
            "            const ulong offset = ulong(c) * p.input_width + start + index % depth;\n"
-           "            reinterpret_cast<threadgroup bfloat4 *>(weights)[index / 4u] =\n"
-           "                c < p.output_width ? *reinterpret_cast<const device bfloat4 *>(weight + offset) : bfloat4(0);\n"
+           "            bfloat4 values(0);\n"
+           "            if (c < p.output_width) {\n"
+           "                if (q8_0 == 2u) {\n"
+           "                    device const uchar *tile = reinterpret_cast<device const uchar *>(weight) + offset / 128u * 136u;\n"
+           "                    const uint block = (offset % 128u) / 32u;\n"
+           "                    const float scale = float(reinterpret_cast<device const half *>(tile)[block]);\n"
+           "                    device const char *q = reinterpret_cast<device const char *>(tile + 8u) + (offset % 32u) * 4u + block;\n"
+           "                    values = bfloat4(float4(q[0], q[4], q[8], q[12]) * scale);\n"
+           "                } else if (q8_0 == 1u) {\n"
+           "                    device const uchar *block = reinterpret_cast<device const uchar *>(weight) + offset / 32u * 34u;\n"
+           "                    const float scale = float(*reinterpret_cast<device const half *>(block));\n"
+           "                    const device char *q = reinterpret_cast<device const char *>(block + 2u + offset % 32u);\n"
+           "                    values = bfloat4(float4(q[0], q[1], q[2], q[3]) * scale);\n"
+           "                } else values = *reinterpret_cast<const device bfloat4 *>(weight + offset);\n"
+           "            }\n"
+           "            reinterpret_cast<threadgroup bfloat4 *>(weights)[index / 4u] = values;\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        #pragma unroll\n"
@@ -13585,8 +13893,17 @@ static NSString *termite_metal_shader_source(void) {
            "                simdgroup_multiply_accumulate(accumulators[m], left, right, accumulators[m]);\n"
            "            }\n"
            "        }\n"
+           "        if (split_k && (start + depth == chunk_end || start + depth == p.input_width)) {\n"
+           "            for (uint m = 0; m < row_tiles; ++m) {\n"
+           "                totals[m].thread_elements()[0] += accumulators[m].thread_elements()[0];\n"
+           "                totals[m].thread_elements()[1] += accumulators[m].thread_elements()[1];\n"
+           "                accumulators[m] = make_filled_simdgroup_matrix<float, 8>(0);\n"
+           "            }\n"
+           "            chunk_end += p.reduction_chunk;\n"
+           "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    }\n"
+           "    if (split_k) for (uint m = 0; m < row_tiles; ++m) accumulators[m] = totals[m];\n"
            "    #pragma unroll\n"
            "    for (uint m = 0; m < row_tiles; ++m)\n"
            "        simdgroup_store(accumulators[m], results + m * 8u * columns + warp * 8u, columns);\n"
@@ -13629,16 +13946,22 @@ static NSString *termite_metal_shader_source(void) {
            "    alignas(8) threadgroup bfloat activations[32 * 32];\n"
            "    alignas(8) threadgroup bfloat weights[32 * 32];\n"
            "    threadgroup float results[32 * 32];\n"
-           "    if (p.input_width == 16u)\n"
+           "    if (p.q8_0 == 2u)\n"
+           "        antfly_dense_bf16_matrix_tile<32u, 32u, false, 2u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);\n"
+           "    else if (p.q8_0 == 1u)\n"
+           "        antfly_dense_bf16_matrix_tile<32u, 32u, false, 1u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);\n"
+           "    else if (p.input_width == 16u)\n"
            "        antfly_dense_bf16_matrix_tile<16u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);\n"
+           "    else if (p.reduction_chunk > 1u)\n"
+           "        antfly_dense_bf16_matrix_tile<32u, 32u, true>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);\n"
            "    else\n"
            "        antfly_dense_bf16_matrix_tile<32u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);\n"
            "}\n"
            // tile-codegen:end projection.dense_bf16.4 family
            // tile-codegen:begin convolution.causal_depthwise4_bf16.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "struct CausalDepthwise4Bf16Params {\n"
-           "    uint channels, rows, valid_history, dynamic, normalize;\n"
-           "    float output_scale, clip, epsilon;\n"
+           "    uint channels, rows, valid_history, dynamic, normalize, ordered;\n"
+           "    float output_scale, clip, epsilon, output_divisor;\n"
            "};\n"
            "\n"
            "inline bfloat antfly_causal_depthwise4_sample(\n"
@@ -13685,7 +14008,8 @@ static NSString *termite_metal_shader_source(void) {
            "            sum = fma(sample, w, sum);\n"
            "        }\n"
            "        const ulong index = ulong(row) * p.channels + channel;\n"
-           "        rounded[i] = float(bfloat((sum + float(input[index])) * p.output_scale));\n"
+           "        const float residual = sum + float(input[index]);\n"
+           "        rounded[i] = float(bfloat(p.output_divisor > 0.0f ? precise::divide(residual, p.output_divisor) : residual * p.output_scale));\n"
            "        if (p.normalize) square = fma(rounded[i], rounded[i], square);\n"
            "        else output[index] = bfloat(rounded[i]);\n"
            "        if (row == 0) {\n"
@@ -13698,7 +14022,7 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint delta = 16u; delta != 0u; delta >>= 1u)\n"
            "        square += simd_shuffle_down(square, delta);\n"
            "    square = simd_broadcast(square, 0);\n"
-           "    const float factor = p.clip > 0.0f ? min(1.0f, p.clip / (sqrt(square) + p.epsilon))\n"
+           "    const float factor = p.ordered && !dynamic && p.rows > 1u && p.rows <= 128u && heads == 8u ? antfly_strided_head_factor(rounded, p.clip, p.epsilon, lane) : p.ordered ? antfly_ordered_head_factor(rounded, 128u, heads * p.rows, p.clip, p.epsilon, lane) : p.clip > 0.0f ? min(1.0f, p.clip / (sqrt(square) + p.epsilon))\n"
            "                                       : rsqrt(square / 128.0f + p.epsilon);\n"
            "    ulong target = ulong(row) * heads + head;\n"
            "    if (paged) {\n"
@@ -13766,6 +14090,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint start, visible_start, page_tokens, first_page, page_count, physical_pages;\n"
            "    uint q_heads, kv_heads, window, relative_extent, splits, q4, query_rows;\n"
            "    float score_scale;\n"
+           "    uint round_probabilities;\n"
            "};\n"
            "\n"
            "template <bool compressed>\n"
@@ -13788,7 +14113,7 @@ static NSString *termite_metal_shader_source(void) {
            "    const ulong base = row_head * 128u + lane;\n"
            "    for (uint i = 0; i < 4; ++i) {\n"
            "        const ulong index = base + i * 32u;\n"
-           "        output[index] = bfloat((numerator[i] / denominator) / (1.0f + exp(-float(gates[index]))));\n"
+           "        output[index] = bfloat((numerator[i] / denominator) / (1.0f + precise::exp(-float(gates[index]))));\n"
            "    }\n"
            "}\n"
            "\n"
@@ -13973,11 +14298,21 @@ static NSString *termite_metal_shader_source(void) {
            "    device const bfloat *sinks [[buffer(1)]],\n"
            "    device const bfloat *gates [[buffer(2)]],\n"
            "    device bfloat *output [[buffer(3)]],\n"
-           "    constant uint &splits [[buffer(4)]],\n"
+           "    constant uint2 &reduction [[buffer(4)]],\n"
            "    uint row_head [[threadgroup_position_in_grid]],\n"
            "    uint lane [[thread_index_in_simdgroup]]\n"
            ") {\n"
+           "    const uint splits = reduction.x;\n"
            "    const ulong partial = ulong(row_head) * splits * 130u;\n"
+           "    if (reduction.y) {\n"
+           "        float4 context = 0;\n"
+           "        for (uint split = 0; split < splits; ++split) {\n"
+           "            for (uint i = 0; i < 4; ++i) context[i] += partials[partial + split * 130u + i * 32u + lane];\n"
+           "        }\n"
+           "        for (uint i = 0; i < 4; ++i) context[i] = float(bfloat(context[i]));\n"
+           "        antfly_store_relative_attention(gates, output, row_head, lane, context, 1.0f);\n"
+           "        return;\n"
+           "    }\n"
            "    const float sink = float(sinks[row_head]);\n"
            "    float maximum = sink;\n"
            "    for (uint split = 0; split < splits; ++split)\n"
@@ -14078,6 +14413,182 @@ static NSString *termite_metal_shader_source(void) {
            "\n"
            // tile-codegen:end attention.paged_relative_bf16.6 family
            // tile-codegen:begin attention.paged_relative_bf16.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// Preserve the BF16 multiply boundary before the bias add. In fast math,\n"
+           "// bfloat(float(bfloat(x * scale)) + bias) can contract to one BF16 FMA.\n"
+           "inline float antfly_relative_scaled_bf16(float product, float scale) {\n"
+           "    const uint bits = as_type<uint>(product * scale);\n"
+           "    const uint rounded = (bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u;\n"
+           "    return as_type<float>(rounded);\n"
+           "}\n"
+           "\n"
+           "// BF16 eager attention normalizes scores in FP32, then rounds each\n"
+           "// probability before the value contraction. Normalization includes the sink.\n"
+           "template <bool compressed>\n"
+           "inline void antfly_paged_relative_gqa_rounded(\n"
+           "    device const bfloat *query, device const ushort *keys, device const ushort *values,\n"
+           "    device const bfloat *relative, device const uint *pages, device const bfloat *sinks,\n"
+           "    device const bfloat *gates, device bfloat *output, constant PagedRelativeGqaParams &p,\n"
+           "    uint2 group, uint lane, device float *partials\n"
+           ") {\n"
+           "    const uint head = group.x;\n"
+           "    const uint end = p.start + head / p.q_heads + 1;\n"
+           "    const uint begin = max(p.visible_start, p.window && end > p.window ? end - p.window : 0u);\n"
+           "    const uint keys_per_split = (end - begin + p.splits - 1u) / p.splits;\n"
+           "    const uint first = min(end, begin + group.y * keys_per_split);\n"
+           "    const uint limit = min(end, first + keys_per_split);\n"
+           "    const ulong partial = ulong(head) * p.splits * 130u;\n"
+           "    const ulong local_offset = partial + group.y * 130u;\n"
+           "    const uint kv_head = head % p.q_heads / (p.q_heads / p.kv_heads);\n"
+           "    const ulong index = ulong(head) * 128u + lane;\n"
+           "    float4 q;\n"
+           "    for (uint i = 0; i < 4; ++i) q[i] = float(query[index + i * 32u]);\n"
+           "    float maximum = float(sinks[head]), denominator = 1.0f;\n"
+           "    float4 context = 0;\n"
+           "    // Phase 2 writes independent split statistics. Phase 3 reads all\n"
+           "    // statistics but only replaces this split's disjoint context values.\n"
+           "    if (p.round_probabilities == 2u) {\n"
+           "        maximum = -INFINITY;\n"
+           "        denominator = 0;\n"
+           "    } else if (p.round_probabilities == 3u) {\n"
+           "        for (uint s = 0; s < p.splits; ++s) maximum = max(maximum, partials[partial + s * 130u + 128u]);\n"
+           "        denominator = exp(float(sinks[head]) - maximum);\n"
+           "        for (uint s = 0; s < p.splits; ++s) {\n"
+           "            const ulong base = partial + s * 130u;\n"
+           "            denominator += exp(partials[base + 128u] - maximum) * partials[base + 129u];\n"
+           "        }\n"
+           "    }\n"
+           "    for (uint pass = p.round_probabilities == 3u ? 1u : 0u; pass < (p.round_probabilities == 2u ? 1u : 2u); ++pass) {\n"
+           "        for (uint pos = first; pos < limit; ++pos) {\n"
+           "            const uint page_idx = pos / p.page_tokens - p.first_page;\n"
+           "            if (page_idx >= p.page_count) continue;\n"
+           "            const uint page = pages[page_idx];\n"
+           "            if (page >= p.physical_pages) continue;\n"
+           "            const ulong stored = (ulong(page) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;\n"
+           "            const float4 k = antfly_relative_kv_head<compressed>(keys, stored, lane);\n"
+           "            const float product = float(bfloat(simd_sum(dot(q, k))));\n"
+           "            const uint distance = end - 1u - pos;\n"
+           "            const float bias = distance < p.relative_extent ? float(relative[ulong(head) * p.relative_extent + distance]) : 0.0f;\n"
+           "            const float score = float(bfloat(antfly_relative_scaled_bf16(product, p.score_scale) + bias));\n"
+           "            if (!pass) {\n"
+           "                const float next = max(maximum, score);\n"
+           "                denominator = denominator * exp(maximum - next) + exp(score - next);\n"
+           "                maximum = next;\n"
+           "            } else {\n"
+           "                const float probability = float(bfloat(exp(score - maximum) / denominator));\n"
+           "                context = fma(float4(probability), antfly_relative_kv_head<compressed>(values, stored, lane), context);\n"
+           "            }\n"
+           "        }\n"
+           "    }\n"
+           "    if (p.round_probabilities == 2u) {\n"
+           "        if (lane == 0u) {\n"
+           "            partials[local_offset + 128u] = maximum;\n"
+           "            partials[local_offset + 129u] = denominator;\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.round_probabilities == 3u) {\n"
+           "        for (uint i = 0; i < 4; ++i) partials[local_offset + i * 32u + lane] = context[i];\n"
+           "        return;\n"
+           "    }\n"
+           "    for (uint i = 0; i < 4; ++i) context[i] = float(bfloat(context[i]));\n"
+           "    antfly_store_relative_attention(gates, output, head, lane, context, 1.0f);\n"
+           "}\n"
+           "\n"
+           "// A complete short prefix fits in one SIMD group. Evaluate each key's BF16\n"
+           "// matrix product in increasing feature order, then share the rounded score.\n"
+           "inline void antfly_paged_relative_short_bf16(\n"
+           "    device const bfloat *query, device const ushort *keys, device const ushort *values,\n"
+           "    device const bfloat *relative, device const uint *pages, device const bfloat *sinks,\n"
+           "    device const bfloat *gates, device bfloat *output, constant PagedRelativeGqaParams &p,\n"
+           "    uint head, uint lane, threadgroup float *scores\n"
+           ") {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    const uint length = p.start + p.query_rows;\n"
+           "    const uint end = p.start + head / p.q_heads + 1u;\n"
+           "    const uint begin = max(p.visible_start, p.window && end > p.window ? end - p.window : 0u);\n"
+           "    const uint kv_head = head % p.q_heads / (p.q_heads / p.kv_heads);\n"
+           "    const device bfloat *q = query + ulong(head) * 128u;\n"
+           "    const bool single = p.query_rows == 1u;\n"
+           "    // A single query uses four adjacent products per SIMD lane. A prefill\n"
+           "    // matrix accumulates each key's products in increasing feature order.\n"
+           "    for (uint pos = single ? 0u : lane; pos <= length; pos += single ? 1u : 32u) {\n"
+           "        float score = -INFINITY;\n"
+           "        if (pos == length) score = float(sinks[head]);\n"
+           "        else if (pos >= begin && pos < end) {\n"
+           "            const uint page_index = pos / p.page_tokens - p.first_page;\n"
+           "            if (page_index < p.page_count && pages[page_index] < p.physical_pages) {\n"
+           "                const ulong stored = (ulong(pages[page_index]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;\n"
+           "                const device bfloat *k = reinterpret_cast<device const bfloat *>(keys) + stored * 128u;\n"
+           "                float dot = 0;\n"
+           "                if (single) {\n"
+           "                    for (uint d = lane * 4u; d < lane * 4u + 4u; ++d)\n"
+           "                        dot = fma(float(q[d]), float(k[d]), dot);\n"
+           "                    for (uint stride = 1; stride < 32u; stride *= 2u)\n"
+           "                        dot += simd_shuffle_down(dot, stride);\n"
+           "                } else {\n"
+           "                    for (uint d = 0; d < 128u; ++d) dot = fma(float(q[d]), float(k[d]), dot);\n"
+           "                }\n"
+           "                const uint distance = end - pos - 1u;\n"
+           "                const float bias = distance < p.relative_extent ? float(relative[ulong(head) * p.relative_extent + distance]) : 0.0f;\n"
+           "                score = float(bfloat(antfly_relative_scaled_bf16(float(bfloat(dot)), p.score_scale) + bias));\n"
+           "            }\n"
+           "        }\n"
+           "        if (!single || lane == 0u) scores[pos] = score;\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float2 norm = {};\n"
+           "    const uint pack = length >= 32u ? 4u : 1u;\n"
+           "    // The vectorized 129-key softmax seeds lane zero with its scalar tail\n"
+           "    // before processing the 32 aligned float4 groups.\n"
+           "    const uint packed_end = length == 128u ? length : length + 1u;\n"
+           "    if (length == 128u && lane == 0u) norm = float2(scores[length], 1.0f);\n"
+           "    for (uint first = lane * pack; first < packed_end; first += 32u * pack)\n"
+           "        for (uint pos = first; pos < min(first + pack, packed_end); ++pos)\n"
+           "            if (isfinite(scores[pos])) norm = antfly_residual_softmax_join(norm, float2(scores[pos], 1.0f));\n"
+           "    for (uint step = 16; step; step >>= 1u)\n"
+           "        norm = antfly_residual_softmax_join(norm, simd_shuffle_down(norm, step));\n"
+           "    const float high = simd_broadcast(norm.x, 0);\n"
+           "    const float inverse = precise::divide(1.0f, simd_broadcast(norm.y, 0));\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint pos = lane; pos < end; pos += 32u)\n"
+           "        scores[pos] = float(bfloat(precise::exp(scores[pos] - high) * inverse));\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float4 context = 0;\n"
+           "    if (single) {\n"
+           "        // Reduce the 32 interleaved key chains in adjacent pairs. Keep only\n"
+           "        // one partial at each level while lanes load consecutive value channels.\n"
+           "        float4 partials[5];\n"
+           "        for (uint chain = 0; chain < 32u; ++chain) {\n"
+           "            float4 sum = 0;\n"
+           "            for (uint pos = chain; pos < end; pos += 32u) {\n"
+           "                if (pos < begin) continue;\n"
+           "                const uint page = pos / p.page_tokens - p.first_page;\n"
+           "                if (page >= p.page_count || pages[page] >= p.physical_pages) continue;\n"
+           "                const ulong stored = (ulong(pages[page]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;\n"
+           "                sum = fma(float4(scores[pos]), antfly_relative_kv_head<false>(values, stored, lane), sum);\n"
+           "            }\n"
+           "            uint level = 0;\n"
+           "            while ((chain >> level) & 1u) {\n"
+           "                sum = partials[level] + sum;\n"
+           "                ++level;\n"
+           "            }\n"
+           "            if (level == 5u) context = sum;\n"
+           "            else partials[level] = sum;\n"
+           "        }\n"
+           "    } else for (uint pos = begin; pos < end; ++pos) {\n"
+           "        const uint page_index = pos / p.page_tokens - p.first_page;\n"
+           "        if (page_index >= p.page_count || pages[page_index] >= p.physical_pages) continue;\n"
+           "        const ulong stored = (ulong(pages[page_index]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;\n"
+           "        context = fma(float4(scores[pos]), antfly_relative_kv_head<false>(values, stored, lane), context);\n"
+           "    }\n"
+           "    for (uint i = 0; i < 4; ++i) {\n"
+           "        const ulong index = ulong(head) * 128u + lane + i * 32u;\n"
+           "        const float gate = precise::divide(1.0f, 1.0f + precise::exp(-float(gates[index])));\n"
+           "        output[index] = bfloat(float(bfloat(context[i])) * gate);\n"
+           "    }\n"
+           "}\n"
+           "\n"
            "kernel void antfly_paged_relative_gqa_d128_direct(\n"
            "    device const bfloat *query [[buffer(0)]],\n"
            "    device const ushort *keys [[buffer(1)]],\n"
@@ -14091,6 +14602,17 @@ static NSString *termite_metal_shader_source(void) {
            "    uint2 group [[threadgroup_position_in_grid]],\n"
            "    uint lane [[thread_index_in_simdgroup]]\n"
            ") {\n"
+           "    threadgroup float scores[129];\n"
+           "    if (p.round_probabilities == 1u && !p.q4 && p.start + p.query_rows <= 128u) {\n"
+           "        antfly_paged_relative_short_bf16(query, keys, values, relative, page_ids, sinks, gates, output, p, group.x, lane, scores);\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.round_probabilities) {\n"
+           "        device float *parts = reinterpret_cast<device float *>(output);\n"
+           "        if (p.q4) antfly_paged_relative_gqa_rounded<true>(query, keys, values, relative, page_ids, sinks, gates, output, p, group, lane, parts);\n"
+           "        else antfly_paged_relative_gqa_rounded<false>(query, keys, values, relative, page_ids, sinks, gates, output, p, group, lane, parts);\n"
+           "        return;\n"
+           "    }\n"
            "    if (p.q4)\n"
            "        antfly_paged_relative_gqa_d128_partial<true, 1, 1, true>(query, keys, values, relative, page_ids, nullptr, p, group, lane, sinks, gates, output);\n"
            "    else\n"
@@ -14105,6 +14627,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint expert_count;\n"
            "    uint input_repeat;\n"
            "    uint format;\n"
+           "    uint short_dot_rows;\n"
            "};\n"
            "\n"
            "constant ushort antfly_routed_weight_format [[function_constant(1)]];\n"
@@ -14127,6 +14650,16 @@ static NSString *termite_metal_shader_source(void) {
            "    const uint magnitude = exponent == 0u ? as_type<uint>(float(mantissa) * 0.001953125f) : normal;\n"
            "    return as_type<float>(magnitude | ((bits & 128u) << 24u));\n"
            "}\n"
+           "\n"
+           "// Pack the four E4M3 exponent bits and three mantissa bits into IEEE half.\n"
+           "// Adjusting the exponent bias by eight also scales subnormals exactly.\n"
+           "inline float antfly_routed_decode_e4m3_half(uchar bits) {\n"
+           "    const ushort magnitude = ushort(bits & 127u);\n"
+           "    if (magnitude == 127u) return as_type<float>(0x7fc00000u);\n"
+           "    const ushort h = (magnitude << 7u) | (ushort(bits & 128u) << 8u);\n"
+           "    return float(as_type<half>(h)) * 256.0f;\n"
+           "}\n"
+           "\n"
            "\n"
            "inline float antfly_routed_decode_e8m0(uint bits) {\n"
            "    if (bits == 255u) return as_type<float>(0x7fc00000u);\n"
@@ -14196,6 +14729,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint experts;\n"
            "    uint count;\n"
            "    float scale;\n"
+           "    uint normalize_sigmoids;\n"
            "};\n"
            "\n"
            "inline float antfly_routed_log_sigmoid(float value) {\n"
@@ -14209,6 +14743,7 @@ static NSString *termite_metal_shader_source(void) {
            "    device float *weights [[buffer(3)]],\n"
            "    constant RoutedExpertSelectionParams &p [[buffer(4)]],\n"
            "    uint row [[threadgroup_position_in_grid]],\n"
+           "    uint grid [[threadgroups_per_grid]],\n"
            "    uint lane [[thread_index_in_simdgroup]]\n"
            ") {\n"
            "    float selected[8];\n"
@@ -14219,7 +14754,8 @@ static NSString *termite_metal_shader_source(void) {
            "        const uint index = tile * 32u + lane;\n"
            "        local_indices[tile] = index < p.experts ? index : 0xffffffffu;\n"
            "        const float value = index < p.experts ? logits[start + index] : -INFINITY;\n"
-           "        const float score = index < p.experts ? 1.0f / (1.0f + exp(-value)) + bias[index] : -INFINITY;\n"
+           "        const float probability = p.normalize_sigmoids ? precise::divide(1.0f, 1.0f + precise::exp(-value)) : 1.0f / (1.0f + exp(-value));\n"
+           "        const float score = index < p.experts ? probability + bias[index] : -INFINITY;\n"
            "        scores[tile] = isnan(score) ? -INFINITY : score;\n"
            "    }\n"
            "    for (uint rank = 0; rank < p.count; ++rank) {\n"
@@ -14235,11 +14771,28 @@ static NSString *termite_metal_shader_source(void) {
            "        const float row_best = simd_max(best);\n"
            "        const uint picked = simd_min(best == row_best ? best_index : 0xffffffffu);\n"
            "        const uint selected_index = picked < p.experts ? picked : 0u;\n"
-           "        selected[rank] = antfly_routed_log_sigmoid(logits[start + selected_index]);\n"
+           "        const float logit = logits[start + selected_index];\n"
+           "        selected[rank] = p.normalize_sigmoids ? precise::divide(1.0f, 1.0f + precise::exp(-logit)) : antfly_routed_log_sigmoid(logit);\n"
            "        if (lane == 0) indices[ulong(row) * p.count + rank] = selected_index;\n"
            "        for (uint tile = 0; tile < 8; ++tile) {\n"
            "            if (local_indices[tile] == picked) scores[tile] = -INFINITY;\n"
            "        }\n"
+           "    }\n"
+           "    if (p.normalize_sigmoids) {\n"
+           "        // The gathered scores form a contiguous eight-element row. Match the\n"
+           "        // reference's adjacent-pair sum, division, and final scaling.\n"
+           "        float sum = lane < p.count ? selected[lane] : 0.0f;\n"
+           "        if (grid == 1u) {\n"
+           "            sum = 0.0f;\n"
+           "            for (uint route = 0; route < p.count; ++route) sum += selected[route];\n"
+           "        } else {\n"
+           "            for (uint stride = 1; stride < 8u; stride *= 2u)\n"
+           "                sum += simd_shuffle_down(sum, stride);\n"
+           "        }\n"
+           "        const float denominator = simd_broadcast(sum, 0) + 1e-20f;\n"
+           "        if (lane < p.count)\n"
+           "            weights[ulong(row) * p.count + lane] = precise::divide(selected[lane], denominator) * p.scale;\n"
+           "        return;\n"
            "    }\n"
            "    const float value = lane < p.count ? selected[lane] : -INFINITY;\n"
            "    const float maximum = simd_max(value);\n"
@@ -14257,6 +14810,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint rows;\n"
            "    float gate_cap;\n"
            "    float up_cap;\n"
+           "    uint weight_after_projection;\n"
            "};\n"
            "\n"
            "kernel void antfly_routed_capped_gate_bf16(\n"
@@ -14270,9 +14824,10 @@ static NSString *termite_metal_shader_source(void) {
            "    const ulong offset = ulong(index.y) * p.width + index.x;\n"
            "    const float gate = float(pairs[offset * 2]);\n"
            "    const float up = float(pairs[offset * 2 + 1]);\n"
-           "    const float capped_gate = p.gate_cap * tanh(gate / p.gate_cap);\n"
-           "    const float capped_up = p.up_cap * tanh(up / p.up_cap);\n"
-           "    output[offset] = bfloat((capped_gate / (1.0f + exp(-gate))) * capped_up * route_weights[index.y]);\n"
+           "    const float capped_gate = p.gate_cap * precise::tanh(gate / p.gate_cap);\n"
+           "    const float capped_up = p.up_cap * precise::tanh(up / p.up_cap);\n"
+           "    const float sigmoid = 1.0f / (1.0f + precise::exp(-gate));\n"
+           "    output[offset] = bfloat((capped_gate * sigmoid) * capped_up * (p.weight_after_projection ? 1.0f : route_weights[index.y]));\n"
            "}\n"
            "\n"
            // tile-codegen:end expert.projection.block_scaled.2 family
@@ -14281,24 +14836,35 @@ static NSString *termite_metal_shader_source(void) {
            "    uint width;\n"
            "    uint rows;\n"
            "    uint count;\n"
+           "    uint weight_after_projection;\n"
            "};\n"
            "\n"
            "kernel void antfly_routed_reduce_bf16(\n"
            "    device const bfloat *input [[buffer(0)]],\n"
            "    device bfloat *output [[buffer(1)]],\n"
-           "    constant RoutedReduceParams &p [[buffer(2)]],\n"
+           "    device const float *weights [[buffer(2)]],\n"
+           "    constant RoutedReduceParams &p [[buffer(3)]],\n"
            "    uint2 index [[thread_position_in_grid]]\n"
            ") {\n"
            "    if (index.x >= p.width || index.y >= p.rows) return;\n"
            "    const ulong offset = ulong(index.y) * p.count * p.width + index.x;\n"
            "    float sum = 0.0f;\n"
-           "    for (uint route = 0; route < p.count; ++route) sum += float(input[offset + ulong(route) * p.width]);\n"
+           "    if (p.weight_after_projection) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        for (uint route = 0; route < p.count; ++route)\n"
+           "            sum += float(input[offset + ulong(route) * p.width]) * weights[index.y * p.count + route];\n"
+           "    } else {\n"
+           "        for (uint route = 0; route < p.count; ++route)\n"
+           "            sum += float(input[offset + ulong(route) * p.width]);\n"
+           "    }\n"
            "    output[ulong(index.y) * p.width + index.x] = bfloat(sum);\n"
            "}\n"
            "\n"
            "struct RoutedGroupParams {\n"
            "    uint rows;\n"
            "    uint experts;\n"
+           "    uint short_dot_rows;\n"
            "};\n"
            "\n"
            "template<uint group_rows>\n"
@@ -14314,21 +14880,30 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            "\n"
            "template<uint group_rows>\n"
-           "inline void antfly_build_routed_groups(device const uint *expert_ids, device uint *groups,\n"
+           "inline uint2 antfly_build_routed_groups(device const uint *expert_ids, device uint *groups,\n"
            "                                      constant RoutedGroupParams &p, uint expert) {\n"
-           "    if (expert > p.experts) return;\n"
+           "    if (expert > p.experts) return uint2(0, p.rows);\n"
            "    uint pending[group_rows];\n"
+           "    uint total = 0, first = p.rows;\n"
+           "    bool tiled = false;\n"
            "    uint count = 0;\n"
            "    for (uint route = 0u; route < p.rows; ++route) {\n"
            "        const uint id = expert_ids[route];\n"
            "        if (id != expert && !(expert == p.experts && id > p.experts)) continue;\n"
+           "        first = min(first, route);\n"
+           "        ++total;\n"
            "        pending[count++] = route;\n"
            "        if (count == group_rows) {\n"
            "            antfly_write_routed_group<group_rows>(groups, pending, count);\n"
+           "            tiled = true;\n"
            "            count = 0;\n"
            "        }\n"
            "    }\n"
            "    antfly_write_routed_group<group_rows>(groups, pending, count);\n"
+           "    // A tail of a full expert tile retains the full matrix reduction.\n"
+           "    if (group_rows == 16u && count > 0u && count < 16u)\n"
+           "        groups[ulong(pending[0]) * 17u + 16u] = uint(tiled);\n"
+           "    return uint2(total, first);\n"
            "}\n"
            "\n"
            // tile-codegen:end expert.projection.block_scaled.3 family
@@ -14512,17 +15087,41 @@ static NSString *termite_metal_shader_source(void) {
            "    device const uint *expert_ids [[buffer(0)]], device uint *groups [[buffer(1)]],\n"
            "    constant RoutedGroupParams &p [[buffer(2)]], uint expert [[thread_position_in_grid]]\n"
            ") {\n"
-           "    antfly_build_routed_groups<16u>(expert_ids, groups, p, expert);\n"
+           "    const uint2 entry = antfly_build_routed_groups<16u>(expert_ids, groups, p, expert);\n"
+           "    if (!p.short_dot_rows) return;\n"
+           "    // The reference contracts batches of eight experts padded to the longest\n"
+           "    // member. Stable occupancy order breaks ties by first routed position.\n"
+           "    threadgroup uint2 occupancy[256];\n"
+           "    occupancy[expert] = entry;\n"
+           "    if (expert == 0u && p.experts == 256u)\n"
+           "        antfly_build_routed_groups<16u>(expert_ids, groups, p, 256u);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (expert >= p.experts || !entry.x || entry.x > p.short_dot_rows) return;\n"
+           "    uint rank = 0, narrow = 0, live = 0;\n"
+           "    for (uint e = 0; e < p.experts; ++e) {\n"
+           "        const uint2 other = occupancy[e];\n"
+           "        if (!other.x) continue;\n"
+           "        ++live;\n"
+           "        narrow += uint(other.x <= p.short_dot_rows);\n"
+           "        rank += uint(other.x < entry.x || (other.x == entry.x && other.y < entry.y));\n"
+           "    }\n"
+           "    groups[ulong(entry.y) * 17u + 16u] = uint(min((rank / 8u + 1u) * 8u, live) > narrow);\n"
            "}\n"
            "\n"
+           "template<bool scaled_half = false>\n"
            "inline bfloat4 antfly_routed_nvfp4_quartet(uint packet, float scale, float outer) {\n"
-           "    bfloat4 decoded;\n"
-           "    #pragma unroll\n"
-           "    for (uint element = 0u; element < 4u; ++element) {\n"
-           "        const float value = antfly_routed_decode_e2m1(packet >> (4u * element));\n"
-           "        decoded[element] = bfloat((value * scale) * outer);\n"
+           "    const ushort4 bits = (ushort4(ushort(packet)) >> ushort4(0,4,8,12)) & 15u;\n"
+           "    if (scaled_half) {\n"
+           "        // E2M1 magnitudes shifted into half encode the value divided by 2^14.\n"
+           "        const ushort4 h = ((bits & 7u) << 9u) | ((bits & 8u) << 12u);\n"
+           "        return bfloat4((float4(as_type<half4>(h)) * (scale * 16384.0f)) * outer);\n"
            "    }\n"
-           "    return decoded;\n"
+           "    const ushort4 magnitude = bits & 7u;\n"
+           "    // E2M1 codes 2 through 7 map to half bits 0x3c00 through 0x4600 in steps of 0x200.\n"
+           "    const ushort4 regular = (magnitude + 28u) << 9u;\n"
+           "    const ushort4 nonzero = select(ushort4(0x3800u), regular, magnitude > 1u);\n"
+           "    const ushort4 half_bits = select(ushort4(0u), nonzero, magnitude != 0u) | ((bits & 8u) << 12u);\n"
+           "    return bfloat4((float4(as_type<half4>(half_bits)) * scale) * outer);\n"
            "}\n"
            "\n"
            "template<bool vector_nvfp4, uint tile_rows = 16u, bool vector_q8 = false>\n"
@@ -14547,25 +15146,74 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "        return;\n"
            "    }\n"
-           "    const bool fp4 = vector_nvfp4 || antfly_routed_format(p) == 0u;\n"
+           "    const bool fp4 = vector_nvfp4 || (!vector_q8 && antfly_routed_format(p) == 0u);\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const uint blocks = p.input_width / (fp4 ? 16u : 32u);\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
+           "    // For narrow expert batches each lane contracts four adjacent BF16\n"
+           "    // values, then merges its FP32 sum with adjacent lanes in a binary tree.\n"
+           "    // Decode each quartet once per output column across the routed rows.\n"
+           "    if (!vector_q8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 15u) && !entry[16]) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        const uint lane = tid % 32u;\n"
+           "        ulong source_row[15];\n"
+           "        for (uint r = 0; r < count; ++r) {\n"
+           "            const uint dest = count == 1u ? route : entry[1u + r];\n"
+           "            source_row[r] = ulong(dest / p.input_repeat) * p.input_width;\n"
+           "        }\n"
+           "        for (uint c = warp; c < 32u; c += 4u) {\n"
+           "            const ulong wr = ulong(expert) * p.output_width + column + c;\n"
+           "            const device uchar *packed = values + wr * packed_width;\n"
+           "            const device uchar *scale = scales + wr * blocks;\n"
+           "            float sums[15] = {};\n"
+           "            for (uint k = lane * 4u; k < p.input_width; k += 128u) {\n"
+           "                float4 w;\n"
+           "                if (vector_nvfp4) {\n"
+           "                    const uint packet = reinterpret_cast<const device ushort *>(packed)[k / 4u];\n"
+           "                    w = float4(antfly_routed_nvfp4_quartet(packet, antfly_routed_decode_e4m3(scale[k / 16u]), outer));\n"
+           "                } else {\n"
+           "                    for (uint j = 0; j < 4; ++j)\n"
+           "                        w[j] = float(antfly_routed_weight(packed, scale, k + j, antfly_routed_format(p), outer));\n"
+           "                }\n"
+           "                for (uint r = 0; r < count; ++r) {\n"
+           "                    const device bfloat *x = input + source_row[r] + k;\n"
+           "                    const float4 a = float4(x[0], x[1], x[2], x[3]);\n"
+           "                    float4 terms = a * w;\n"
+           "                    sums[r] += ((terms.x + terms.y) + terms.z) + terms.w;\n"
+           "                }\n"
+           "            }\n"
+           "            for (uint r = 0; r < count; ++r) {\n"
+           "                float value = sums[r];\n"
+           "                for (uint offset = 1u; offset < 32u; offset *= 2u)\n"
+           "                    value += simd_shuffle_down(value, offset);\n"
+           "                const uint dest = count == 1u ? route : entry[1u + r];\n"
+           "                if (!lane) output[ulong(dest) * p.output_width + column + c] = bfloat(value);\n"
+           "            }\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
            "    simdgroup_float8x8 accumulator[ROUTES / 8];\n"
            "    #pragma unroll\n"
            "    for (uint mr = 0u; mr < ROUTES / 8u; ++mr)\n"
            "        accumulator[mr] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    ulong input_offset[ROUTES / 2];\n"
+           "    // A vector projection has 64 aligned activations per routed row.\n"
+           "    // Cooperating lanes copy four consecutive values at a time.\n"
+           "    constexpr uint chunk = vector_nvfp4 || vector_q8 ? 4u : 1u;\n"
            "    #pragma unroll\n"
-           "    for (uint i = tid, n = 0u; i < ROUTES * 64u; i += 128u, ++n) {\n"
+           "    for (uint i = tid * chunk, n = 0u; i < ROUTES * 64u; i += 128u * chunk, ++n) {\n"
            "        const uint r = i / 64u;\n"
            "        const uint dest = count == 1u || r >= count ? route : entry[1u + r];\n"
            "        input_offset[n] = ulong(dest / p.input_repeat) * p.input_width + i % 64u;\n"
            "    }\n"
            "    for (uint start = 0; start < p.input_width; start += 64u) {\n"
            "        #pragma unroll\n"
-           "        for (uint i = tid, n = 0u; i < ROUTES * 64u; i += 128u, ++n) {\n"
-           "            activations[i] = i / 64u < count ? input[input_offset[n] + start] : bfloat(0);\n"
+           "        for (uint i = tid * chunk, n = 0u; i < ROUTES * 64u; i += 128u * chunk, ++n) {\n"
+           "            if (chunk == 4u) {\n"
+           "                reinterpret_cast<threadgroup bfloat4 *>(activations)[i / 4u] = i / 64u < count ?\n"
+           "                    *reinterpret_cast<const device bfloat4 *>(input + input_offset[n] + start) : bfloat4(0);\n"
+           "            } else activations[i] = i / 64u < count ? input[input_offset[n] + start] : bfloat(0);\n"
            "        }\n"
            "        if (vector_nvfp4) {\n"
            "            // A lane decodes one 16-value block and reuses the scale for each quartet.\n"
@@ -14650,7 +15298,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],\n"
            "    uint warp [[simdgroup_index_in_threadgroup]]\n"
            ") {\n"
-           "    threadgroup bfloat activations[16 * 64];\n"
+           "    alignas(8) threadgroup bfloat activations[16 * 64];\n"
            "    alignas(8) threadgroup bfloat weight_tile[32 * 64];\n"
            "    threadgroup float results[16 * 32];\n"
            "    const uint count = groups[ulong(group.y) * 17u];\n"
@@ -14673,13 +15321,17 @@ static NSString *termite_metal_shader_source(void) {
            "    uint2 group [[threadgroup_position_in_grid]], uint warp [[simdgroup_index_in_threadgroup]],\n"
            "    uint lane [[thread_index_in_simdgroup]]\n"
            ") {\n"
-           "    const uint col = group.x * 4u + warp;\n"
+           "    const uint col = group.x * 8u + warp * 2u;\n"
            "    const uint row = group.y;\n"
            "    const uint expert = expert_ids[row];\n"
            "    if (col >= p.output_width) return;\n"
            "    const ulong output_index = ulong(row) * p.output_width + col;\n"
+           "    const bool second = col + 1u < p.output_width;\n"
            "    if (expert >= p.expert_count) {\n"
-           "        if (lane == 0u) output[output_index] = bfloat(0.0f);\n"
+           "        if (lane == 0u) {\n"
+           "            output[output_index] = bfloat(0.0f);\n"
+           "            if (second) output[output_index + 1u] = bfloat(0.0f);\n"
+           "        }\n"
            "        return;\n"
            "    }\n"
            "    const ulong w_row = ulong(expert) * p.output_width + col;\n"
@@ -14688,18 +15340,29 @@ static NSString *termite_metal_shader_source(void) {
            "    const device bfloat4 *activation = reinterpret_cast<const device bfloat4 *>(input + ulong(row / p.input_repeat) * p.input_width);\n"
            "    const float outer = outer_amax[expert] / outer_denominator[0];\n"
            "    constexpr uint lane_width = 16u;\n"
-           "    float4 acc = 0.0f;\n"
+           "    const device ushort *weight2 = weight + (second ? p.input_width / 4u : 0u);\n"
+           "    const device uchar *scale2 = weight_scales + (second ? p.input_width / 16u : 0u);\n"
+           "    float4 acc = 0.0f, acc2 = 0.0f;\n"
            "    for (uint start = lane * lane_width; start < p.input_width; start += 32u * lane_width) {\n"
-           "        const float scale = antfly_routed_decode_e4m3(weight_scales[start / 16u]);\n"
+           "        const float scale = antfly_routed_decode_e4m3_half(weight_scales[start / 16u]);\n"
+           "        const float second_scale = antfly_routed_decode_e4m3_half(scale2[start / 16u]);\n"
+           "        const ushort4 packets = *reinterpret_cast<const device packed_ushort4 *>(weight + start / 4u);\n"
+           "        const ushort4 packets2 = *reinterpret_cast<const device packed_ushort4 *>(weight2 + start / 4u);\n"
            "        #pragma unroll\n"
            "        for (uint quartet = 0u; quartet < lane_width / 4u; ++quartet) {\n"
            "            const uint index = start / 4u + quartet;\n"
-           "            const bfloat4 decoded = antfly_routed_nvfp4_quartet(weight[index], scale, outer);\n"
-           "            acc = fma(float4(activation[index]), float4(decoded), acc);\n"
+           "            const bfloat4 decoded = antfly_routed_nvfp4_quartet<true>(packets[quartet], scale, outer);\n"
+           "            const float4 x = float4(activation[index]);\n"
+           "            acc = fma(x, float4(decoded), acc);\n"
+           "            acc2 = fma(x, float4(antfly_routed_nvfp4_quartet<true>(packets2[quartet], second_scale, outer)), acc2);\n"
            "        }\n"
            "    }\n"
            "    const float dot = simd_sum((acc.x + acc.y) + (acc.z + acc.w));\n"
-           "    if (lane == 0u) output[output_index] = bfloat(dot);\n"
+           "    const float dot2 = simd_sum((acc2.x + acc2.y) + (acc2.z + acc2.w));\n"
+           "    if (lane == 0u) {\n"
+           "        output[output_index] = bfloat(dot);\n"
+           "        if (second) output[output_index + 1u] = bfloat(dot2);\n"
+           "    }\n"
            "}\n"
            "\n"
            // tile-codegen:end expert.projection.block_scaled.11 family
@@ -14713,7 +15376,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],\n"
            "    uint warp [[simdgroup_index_in_threadgroup]]\n"
            ") {\n"
-           "    threadgroup bfloat activations[16 * 64];\n"
+           "    alignas(8) threadgroup bfloat activations[16 * 64];\n"
            "    alignas(8) threadgroup bfloat weight_tile[32 * 64];\n"
            "    threadgroup float results[16 * 32];\n"
            "    antfly_routed_matrix_projection<false, 16u, true>(input, values, scales, expert_ids, outer_amax, outer_denominator,\n"
@@ -18326,7 +18989,1046 @@ static NSString *termite_metal_shader_source(void) {
            "    const float bottom = values.z * (1.0f - wx) + values.w * wx;\n"
            "    output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));\n"
            "}\n"
+           "\n"
            // tile-codegen:end elementwise.direct.14 family
+           // tile-codegen:begin elementwise.direct.15 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct SoftcappedNllParams {\n"
+           "    uint rows, width;\n"
+           "    float cap;\n"
+           "};\n"
+           "\n"
+           "// A threadgroup owns one supervised vocabulary row. Store tanh once so\n"
+           "// the stable log-sum-exp and its adjoint use the same softcap rounding.\n"
+           "kernel void antfly_softcapped_sparse_nll_vjp_f32(\n"
+           "    device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],\n"
+           "    device float *gradient [[buffer(2)]], device float *loss [[buffer(3)]],\n"
+           "    constant SoftcappedNllParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],\n"
+           "    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\n"
+           "    uint warp [[simdgroup_index_in_threadgroup]]\n"
+           ") {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    threadgroup float partials[8];\n"
+           "    threadgroup uint maxima[8];\n"
+           "    threadgroup float stripes[64];\n"
+           "    const ulong start = ulong(row) * p.width;\n"
+           "    float high = -INFINITY;\n"
+           "    for (uint i = tid; i < p.width; i += 256u) {\n"
+           "        float t = precise::tanh(precise::divide(logits[start + i], p.cap));\n"
+           "        gradient[start + i] = t;\n"
+           "        high = max(high, p.cap * t);\n"
+           "    }\n"
+           "    high = simd_max(high);\n"
+           "    if (!lane) partials[warp] = high;\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    high = simd_max(lane < 8 ? partials[lane] : -INFINITY);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
+           "    float sum = 0;\n"
+           "    if (p.width == 200058u) {\n"
+           "        // The Inkling vocabulary reduction uses 1024-class tiles. Each lane\n"
+           "        // accumulates four independent columns before their horizontal sum.\n"
+           "        // Preserve both reduction trees when the largest probability is near 1.\n"
+           "        for (uint stripe = warp; stripe < 64u; stripe += 8u) {\n"
+           "            float mass = 0;\n"
+           "            for (uint base = stripe * 1024u; base < p.width; base += 64u * 1024u) {\n"
+           "                float4 columns = 0;\n"
+           "                const uint end = min(base + 1024u, p.width);\n"
+           "                uint group = base;\n"
+           "                for (; group + 128u <= end; group += 128u) {\n"
+           "                    const uint first = group + 4u * lane;\n"
+           "                    for (uint col = 0; col < 4u; ++col) {\n"
+           "                        const float shifted = p.cap * gradient[start + first + col] - high;\n"
+           "                        columns[col] += precise::exp(shifted);\n"
+           "                    }\n"
+           "                }\n"
+           "                // An incomplete vector group feeds scalar columns into the\n"
+           "                // first accumulator before the four per-lane sums are joined.\n"
+           "                for (uint i = group + lane; i < end; i += 32u)\n"
+           "                    columns.x += precise::exp(p.cap * gradient[start + i] - high);\n"
+           "                float tile = ((columns.x + columns.y) + columns.z) + columns.w;\n"
+           "                for (uint shift = 16u; shift; shift >>= 1u) tile += simd_shuffle_down(tile, shift);\n"
+           "                mass += tile;\n"
+           "            }\n"
+           "            if (!lane) stripes[stripe] = mass;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        float total = stripes[lane] + stripes[lane + 32u];\n"
+           "        for (uint shift = 16u; shift; shift >>= 1u) total += simd_shuffle_down(total, shift);\n"
+           "        sum = simd_broadcast_first(total);\n"
+           "    } else {\n"
+           "        // Accumulate the smaller masses before adding the maximal term(s).\n"
+           "        // Adding them directly to 1 loses the gradient of a near-certain target.\n"
+           "        uint count = 0;\n"
+           "        for (uint i = tid; i < p.width; i += 256u) {\n"
+           "            const float shifted = p.cap * gradient[start + i] - high;\n"
+           "            if (shifted == 0.0f) ++count;\n"
+           "            else sum += precise::exp(shifted);\n"
+           "        }\n"
+           "        sum = simd_sum(sum);\n"
+           "        count = simd_sum(count);\n"
+           "        if (!lane) {\n"
+           "            partials[warp] = sum;\n"
+           "            maxima[warp] = count;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
+           "        sum = simd_sum(lane < 8 ? partials[lane] : 0.0f) + float(simd_sum(lane < 8 ? maxima[lane] : 0u));\n"
+           "    }\n"
+           "    const float log_sum = precise::log(sum);\n"
+           "    const float seed = precise::divide(-1.0f, float(p.rows));\n"
+           "    const uint target = targets[row];\n"
+           "    if (!tid) loss[row] = target < p.width ? log_sum - (p.cap * gradient[start + target] - high) : NAN;\n"
+           "    threadgroup_barrier(mem_flags::mem_device);\n"
+           "    for (uint i = tid; i < p.width; i += 256u) {\n"
+           "        const float t = gradient[start + i];\n"
+           "        const float log_probability = (p.cap * t - high) - log_sum;\n"
+           "        const float upstream = (i == target ? seed : 0.0f) - precise::exp(log_probability) * seed;\n"
+           "        gradient[start + i] = precise::divide((upstream * p.cap) * (1.0f - t * t), p.cap);\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end elementwise.direct.15 family
+           // tile-codegen:begin sequence.training.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "struct TrainingShape {\n"
+           "    uint rows, width, depth, stride, offset, flags, heads, groups;\n"
+           "    float scale, epsilon, clip, alpha;\n"
+           "};\n"
+           "\n"
+           "// Separate BF16 publication from the FP32 addition. A fused multiply-add\n"
+           "// through the inner cast can otherwise change the result near a midpoint.\n"
+           "inline float antfly_training_publish_bf16(float x) {\n"
+           "    const uint bits = as_type<uint>(x);\n"
+           "    if ((bits & 0x7f800000u) == 0x7f800000u) return float(bfloat(x));\n"
+           "    return as_type<float>((bits + 0x7fffu + ((bits >> 16u) & 1u)) & 0xffff0000u);\n"
+           "}\n"
+           "\n"
+           "// A contiguous span within each row. Reverse copies add to the input cotangent.\n"
+           "kernel void antfly_training_copy_rows(device const uchar *src, device uchar *dst,\n"
+           "                                      constant TrainingShape &p, uint i [[thread_position_in_grid]]) {\n"
+           "    if (i >= p.rows * p.width)\n"
+           "        return;\n"
+           "    uint wide = (i / p.width) * p.stride + p.offset + i % p.width;\n"
+           "    uint a = (p.flags & 1) ? wide : i, b = (p.flags & 1) ? i : wide;\n"
+           "    float x = (p.flags & 2) ? float(((device const bfloat *)src)[a]) : ((device const float *)src)[a];\n"
+           "    if (p.clip > 0) x = p.clip * precise::tanh(x / p.clip);\n"
+           "    if (p.flags & 32u) x *= p.scale;\n"
+           "    if (p.flags & 4)\n"
+           "        ((device bfloat *)dst)[b] = bfloat(x);\n"
+           "    else if (p.flags & 16)\n"
+           "        ((device float *)dst)[b] = antfly_training_publish_bf16(((device float *)dst)[b] + antfly_training_publish_bf16(p.scale * x));\n"
+           "    else if (p.flags & 8)\n"
+           "        ((device float *)dst)[b] += p.scale * x;\n"
+           "    else\n"
+           "        ((device float *)dst)[b] = x;\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.0 family
+           // tile-codegen:begin sequence.training.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_training_fill_zero(device float *dst, constant TrainingShape &p,\n"
+           "                                      uint i [[thread_position_in_grid]]) {\n"
+           "    if (i < p.width)\n"
+           "        dst[i] = 0;\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.1 family
+           // tile-codegen:begin sequence.training.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// Row-major A[M,K] B[K,N]. Transposed physical operands retain their original\n"
+           "// leading dimension. Frozen BF16 matrices stay packed throughout reverse mode.\n"
+           "inline float antfly_training_matrix_output(float previous, float value, uint flags) {\n"
+           "    if (flags & 64u) return antfly_training_publish_bf16(previous + antfly_training_publish_bf16(value));\n"
+           "    return (flags & 16u) ? previous + value : value;\n"
+           "}\n"
+           "kernel void antfly_training_matrix_product(device const uchar *a, device const uchar *b,\n"
+           "                                           device float *c, constant TrainingShape &p,\n"
+           "                                           uint2 tile [[threadgroup_position_in_grid]],\n"
+           "                                           uint2 t [[thread_position_in_threadgroup]]) {\n"
+           "    if (p.flags & 512u) {\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        #pragma clang fp contract(off)\n"
+           "        const uint col = tile.x, row = tile.y, lane = t.x;\n"
+           "        if (p.depth == 3u && p.width == 8u) {\n"
+           "            if (lane == 0u) {\n"
+           "                float sum = 0;\n"
+           "                for (uint j = 3u; j > 0u; --j)\n"
+           "                    sum = fma(((device const float *)a)[ulong(j - 1u) * p.rows + row],\n"
+           "                              ((device const float *)b)[ulong(j - 1u) * p.width + col], sum);\n"
+           "                c[ulong(row) * p.width + col] += sum * p.scale;\n"
+           "            }\n"
+           "            return;\n"
+           "        }\n"
+           "        const uint chains = p.depth <= 32u || p.rows == 8u ? 16u : 32u;\n"
+           "        const uint block = p.depth <= 32u ? 1u : 4u;\n"
+           "        float sum = 0;\n"
+           "        if (lane < chains) for (uint start = lane * block; start < p.depth; start += chains * block) {\n"
+           "            float part = block == 1u ? sum : 0.0f;\n"
+           "            for (uint j = start; j < min(start + block, p.depth); ++j)\n"
+           "                part = fma(((device const float *)a)[ulong(j) * p.rows + row],\n"
+           "                           ((device const float *)b)[ulong(j) * p.width + col], part);\n"
+           "            sum = block == 1u ? part : sum + part;\n"
+           "        }\n"
+           "        if (chains == 16u) {\n"
+           "            for (uint step = 8; step; step >>= 1u) sum += simd_shuffle_down(sum, step);\n"
+           "        } else {\n"
+           "            for (uint step = 1; step < 32; step <<= 1u) sum += simd_shuffle_down(sum, step);\n"
+           "        }\n"
+           "        if (!lane) c[ulong(row) * p.width + col] += sum * p.scale;\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.flags & 1024u) {\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        const uint col = tile.x, row = tile.y, lane = t.x;\n"
+           "        float total = 0;\n"
+           "        for (uint group = 0; group < 16u; ++group) {\n"
+           "            float partial = 0;\n"
+           "            for (uint j = group * 32u + lane; j < p.depth; j += 512u) {\n"
+           "                partial = fma(((device const float *)a)[ulong(row) * p.depth + j],\n"
+           "                              ((device const float *)b)[ulong(j) * p.width + col], partial);\n"
+           "            }\n"
+           "            for (uint shift = 1u; shift < 32u; shift <<= 1u) partial += simd_shuffle_down(partial, shift);\n"
+           "            total += partial;\n"
+           "        }\n"
+           "        if (!lane) c[ulong(row) * p.width + col] += total * p.scale;\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.flags & 128u) {\n"
+           "        // A narrow FP32 projection uses a four-element dot per SIMD lane.\n"
+           "        const uint col = tile.x, row = tile.y, lane = t.x;\n"
+           "        float sum = 0.0f;\n"
+           "        for (uint base = lane * 4u; base + 3u < p.depth; base += 128u) {\n"
+           "            float part = 0.0f;\n"
+           "            for (uint j = 0; j < 4u; ++j) {\n"
+           "                const ulong ai = ulong(row) * p.depth + base + j;\n"
+           "                const float x = (p.flags & 4u) ? float(((device const bfloat *)a)[ai]) : ((device const float *)a)[ai];\n"
+           "                const ulong bi = (p.flags & 2u) ? ulong(col) * p.depth + base + j : ulong(base + j) * p.width + col;\n"
+           "                part = fma(x, ((device const float *)b)[bi], part);\n"
+           "            }\n"
+           "            sum += part;\n"
+           "        }\n"
+           "        for (uint step = 1; step < 32; step *= 2u) sum += simd_shuffle_down(sum, step);\n"
+           "        if (lane == 0) {\n"
+           "            // The unaligned FP32 vocabulary tail joins the reduced dot in reverse.\n"
+           "            for (uint j = p.depth; j > (p.depth & ~3u); --j) {\n"
+           "                const uint k = j - 1u;\n"
+           "                sum = fma(((device const float *)a)[ulong(row) * p.depth + k],\n"
+           "                          ((device const float *)b)[ulong(k) * p.width + col], sum);\n"
+           "            }\n"
+           "            const ulong i = ulong(row) * p.width + col;\n"
+           "            c[i] = (p.flags & 16u) ? c[i] + sum * p.scale : sum * p.scale;\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.flags & 32u) {\n"
+           "        // Four 8x8 matrices cover a 16x16 output tile. Both operands are\n"
+           "        // promoted to F32 before the matrix instruction, including BF16 base weights.\n"
+           "        threadgroup float xs[16 * 32], ws[32 * 16], result[16 * 16];\n"
+           "        uint tid = t.y * 16 + t.x, warp = tid / 32;\n"
+           "        uint r0 = tile.y * 16, c0 = tile.x * 16;\n"
+           "        simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        simdgroup_float8x8 total = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        uint chunk_end = p.offset;\n"
+           "        for (uint start = 0; start < p.depth; start += 32) {\n"
+           "            for (uint j = tid; j < 512; j += 128) {\n"
+           "                uint r = r0 + j / 32, k = start + j % 32;\n"
+           "                ulong ai = (p.flags & 1) ? ulong(k) * p.rows + r : ulong(r) * p.depth + k;\n"
+           "                xs[j] = r < p.rows && k < p.depth\n"
+           "                    ? ((p.flags & 4) ? float(((device const bfloat *)a)[ai]) : ((device const float *)a)[ai]) : 0;\n"
+           "                k = start + j / 16;\n"
+           "                uint ccol = c0 + j % 16;\n"
+           "                ulong bi = (p.flags & 2) ? ulong(ccol) * p.depth + k : ulong(k) * p.width + ccol;\n"
+           "                ws[j] = ccol < p.width && k < p.depth\n"
+           "                    ? ((p.flags & 8) ? float(((device const bfloat *)b)[bi]) : ((device const float *)b)[bi]) : 0;\n"
+           "            }\n"
+           "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            for (uint k = 0; k < 32; k += 8) {\n"
+           "                simdgroup_float8x8 l, r;\n"
+           "                simdgroup_load(l, xs + (warp / 2) * 8 * 32 + k, 32);\n"
+           "                simdgroup_load(r, ws + k * 16 + (warp % 2) * 8, 16);\n"
+           "                simdgroup_multiply_accumulate(acc, l, r, acc);\n"
+           "            }\n"
+           "            if (p.offset && (start + 32u == chunk_end || start + 32u >= p.depth)) {\n"
+           "                total.thread_elements()[0] += acc.thread_elements()[0];\n"
+           "                total.thread_elements()[1] += acc.thread_elements()[1];\n"
+           "                acc = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "                chunk_end += p.offset;\n"
+           "            }\n"
+           "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        }\n"
+           "        if (p.offset) acc = total;\n"
+           "        simdgroup_store(acc, result + (warp / 2) * 8 * 16 + (warp % 2) * 8, 16);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint j = tid; j < 256; j += 128) {\n"
+           "            uint r = r0 + j / 16, col = c0 + j % 16;\n"
+           "            if (r < p.rows && col < p.width) {\n"
+           "                ulong dest = ulong(r) * p.width + col;\n"
+           "                float value = result[j] * p.scale;\n"
+           "                c[dest] = antfly_training_matrix_output((p.flags & 16u) ? c[dest] : 0.0f, value, p.flags);\n"
+           "            }\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
+           "    threadgroup float left[16][16], right[16][16];\n"
+           "    uint row = tile.y * 16 + t.y, col = tile.x * 16 + t.x;\n"
+           "    float sum = 0;\n"
+           "    float chains[32] = {};\n"
+           "    for (uint k = 0; k < p.depth; k += 16) {\n"
+           "        uint ak = k + t.x, bk = k + t.y;\n"
+           "        ulong ai = (p.flags & 1) ? ulong(ak) * p.rows + row : ulong(row) * p.depth + ak;\n"
+           "        ulong bi = (p.flags & 2) ? ulong(col) * p.depth + bk : ulong(bk) * p.width + col;\n"
+           "        left[t.y][t.x] = (row < p.rows && ak < p.depth)\n"
+           "                             ? ((p.flags & 4) ? float(((device const bfloat *)a)[ai])\n"
+           "                                              : ((device const float *)a)[ai])\n"
+           "                             : 0;\n"
+           "        right[t.y][t.x] = (col < p.width && bk < p.depth)\n"
+           "                              ? ((p.flags & 8) ? float(((device const bfloat *)b)[bi])\n"
+           "                                               : ((device const float *)b)[bi])\n"
+           "                              : 0;\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint j = 0; j < 16; ++j) {\n"
+           "            if (p.flags & 256u) {\n"
+           "                const uint chain = p.offset == 32u ? ((k + j) & 31u) : j;\n"
+           "                chains[chain] = fma(left[t.y][j], right[j][t.x], chains[chain]);\n"
+           "            } else sum = fma(left[t.y][j], right[j][t.x], sum);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    if (p.flags & 256u) {\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        // Vocabulary-to-feature products accumulate interleaved lanes.\n"
+           "        if (p.offset == 32u) {\n"
+           "            for (uint stride = 1u; stride < 32u; stride *= 2u)\n"
+           "                for (uint j = 0; j < 32u; j += 2u * stride) chains[j] += chains[j + stride];\n"
+           "        } else {\n"
+           "            for (uint step = 8; step; step /= 2)\n"
+           "                for (uint j = 0; j < step; ++j) chains[j] += chains[j + step];\n"
+           "        }\n"
+           "        sum = chains[0];\n"
+           "    }\n"
+           "    if (row < p.rows && col < p.width) {\n"
+           "        ulong i = ulong(row) * p.width + col;\n"
+           "        c[i] = antfly_training_matrix_output((p.flags & 16u) ? c[i] : 0.0f, sum * p.scale, p.flags);\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.2 family
+           // tile-codegen:begin sequence.training.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// Elementwise forward and either input adjoint. Mode 0 adds, 1 multiplies,\n"
+           "// 2 multiplies by sigmoid(b), 3 multiplies by tanh(b), 4 by 1-tanh(b).\n"
+           "kernel void antfly_training_pairwise(device const float *a, device const float *b,\n"
+           "                                     device const float *dy, device float *out,\n"
+           "                                     constant TrainingShape &p, uint i [[thread_position_in_grid]]) {\n"
+           "    if (i >= p.width)\n"
+           "        return;\n"
+           "    float x = a[i], y = b[i], v, da, db;\n"
+           "    switch (p.flags) {\n"
+           "    case 0:\n"
+           "        v = x + y;\n"
+           "        da = 1;\n"
+           "        db = 1;\n"
+           "        break;\n"
+           "    case 1:\n"
+           "        v = x * y;\n"
+           "        da = y;\n"
+           "        db = x;\n"
+           "        break;\n"
+           "    case 2:\n"
+           "        da = 1 / (1 + precise::exp(-y));\n"
+           "        v = x * da;\n"
+           "        db = v * (1 - da);\n"
+           "        break;\n"
+           "    case 3:\n"
+           "        da = precise::tanh(y);\n"
+           "        v = x * da;\n"
+           "        db = x * (1 - da * da);\n"
+           "        break;\n"
+           "    case 4: {\n"
+           "        float h = precise::tanh(y);\n"
+           "        da = 1 - h;\n"
+           "        v = x * da;\n"
+           "        db = -x * (1 - h * h);\n"
+           "        break;\n"
+           "    }\n"
+           "    default:\n"
+           "        v = float(bfloat(x));\n"
+           "        da = 1;\n"
+           "        db = 0;\n"
+           "        break;\n"
+           "    }\n"
+           "    if (p.offset == 0)\n"
+           "        out[i] = v;\n"
+           "    else {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        float delta = (p.flags == 5 ? float(bfloat(dy[i])) : dy[i]) * (p.offset == 1 ? da : db);\n"
+           "        if (p.offset == 2 && p.flags == 2) delta = ((dy[i] * x) * (1.0f - da)) * da;\n"
+           "        if (p.offset == 2 && p.flags == 3) delta = (dy[i] * x) * (1.0f - da * da);\n"
+           "        if (p.offset == 2 && p.flags == 4) {\n"
+           "            const float gate = precise::tanh(y);\n"
+           "            delta = (-dy[i] * x) * (1.0f - gate * gate);\n"
+           "        }\n"
+           "        out[i] = p.stride ? antfly_training_publish_bf16(out[i] + antfly_training_publish_bf16(delta)) : out[i] + delta;\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.3 family
+           // tile-codegen:begin sequence.training.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "inline float antfly_ordered_head_sum(float4 x, uint dim, uint rows, bool mean_layout, uint lane) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    float sum = 0.0f;\n"
+           "    if (mean_layout && dim == 128u && rows >= 512u) {\n"
+           "        // Eight lanes reduce four contiguous values at a time in the batched mean.\n"
+           "        for (uint group = 0; group < 4; ++group)\n"
+           "            for (uint i = 0; i < 4; ++i) {\n"
+           "                const float v = simd_shuffle(x[group], (lane % 8u) * 4u + i);\n"
+           "                sum += v;\n"
+           "            }\n"
+           "        for (uint stride = 4; stride; stride >>= 1u)\n"
+           "            sum += simd_shuffle_down(sum, stride);\n"
+           "    } else {\n"
+           "        for (uint i = 0; i < 4; ++i) sum += x[i];\n"
+           "        for (uint stride = 1; stride < 32u; stride *= 2u)\n"
+           "            sum += simd_shuffle_down(sum, stride);\n"
+           "    }\n"
+           "    return simd_broadcast(sum, 0);\n"
+           "}\n"
+           "\n"
+           "inline float antfly_strided_head_sum(float4 x, bool mean_layout, uint lane) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    if (!mean_layout) {\n"
+           "        float4 sums = x;\n"
+           "        for (uint stride = 1; stride < 32u; stride *= 2u)\n"
+           "            sums += simd_shuffle_down(sums, stride);\n"
+           "        sums = simd_broadcast(sums, 0);\n"
+           "        return (sums.x + sums.y) + (sums.z + sums.w);\n"
+           "    }\n"
+           "    // The strided mean assigns eight adjacent squares to each logical\n"
+           "    // worker, then combines the sixteen partial sums in adjacent pairs.\n"
+           "    float sum = 0.0f;\n"
+           "    for (uint i = 0; i < 8; ++i) {\n"
+           "        const float4 sample = simd_shuffle(x, (lane % 4u) * 8u + i);\n"
+           "        const float v = sample[(lane % 16u) / 4u];\n"
+           "        sum += v;\n"
+           "    }\n"
+           "    for (uint stride = 1; stride < 16u; stride *= 2u)\n"
+           "        sum += simd_shuffle_down(sum, stride);\n"
+           "    return simd_broadcast(sum, 0);\n"
+           "}\n"
+           "\n"
+           "// Flags specify optional pre/post scales, clipping, and BF16 publication.\n"
+           "// Preserve derivatives through BF16 casts and accumulate shared visit inputs.\n"
+           "kernel void antfly_training_row_norm(device const float *x, device const bfloat *gamma,\n"
+           "                                     device const float *dy, device float *out,\n"
+           "                                     constant TrainingShape &p,\n"
+           "                                     uint row [[threadgroup_position_in_grid]],\n"
+           "                                     uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    if (p.width == 2304u && p.clip == 0.0f && !p.stride && p.heads == 1u) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        threadgroup float values[2304], partials[36];\n"
+           "        const ulong base = ulong(row) * 2304u;\n"
+           "        for (uint i = tid; i < 2304u; i += 128u) values[i] = x[base + i];\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float mean = antfly_residual_mean_square_2304(values, p.rows, tid, partials);\n"
+           "        const float inv = precise::divide(1.0f, precise::sqrt(mean + p.epsilon));\n"
+           "        if (!p.offset) {\n"
+           "            for (uint i = tid; i < 2304u; i += 128u) {\n"
+           "                float v = x[base + i] * inv;\n"
+           "                if (p.flags & 2u) v *= float(gamma[i]);\n"
+           "                out[base + i] = (p.flags & 4u) ? float(bfloat(v)) : v;\n"
+           "            }\n"
+           "            return;\n"
+           "        }\n"
+           "        for (uint i = tid; i < 2304u; i += 128u) {\n"
+           "            float g = (p.flags & 4u) ? float(bfloat(dy[base + i])) : dy[base + i];\n"
+           "            if (p.flags & 2u) g *= float(gamma[i]);\n"
+           "            values[i] = x[base + i] * g;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float dot = antfly_residual_row_sum_2304<false>(values, p.rows, tid, partials);\n"
+           "        const float dsquare = precise::divide(-0.5f * dot * precise::pow(inv, 3.0f), 2304.f);\n"
+           "        for (uint i = tid; i < 2304u; i += 128u) {\n"
+           "            float g = (p.flags & 4u) ? float(bfloat(dy[base + i])) : dy[base + i];\n"
+           "            if (p.flags & 2u) g *= float(gamma[i]);\n"
+           "            // A shared residual can already have a direct contribution.\n"
+           "            // Autograd adds the normalized-product branch before the branch\n"
+           "            // through the squared input.\n"
+           "            out[base + i] = (out[base + i] + g * inv) + (2.f * x[base + i]) * dsquare;\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
+           "    ulong base = ulong(row) * p.width, gb = ulong(row % p.heads) * p.width;\n"
+           "    float ss = 0, dot = 0;\n"
+           "    float4 head_values = 0.0f, head_grads = 0.0f;\n"
+           "    float tau = p.stride && row / p.heads + 1 > p.stride\n"
+           "                    ? 1 + p.alpha * log(float(row / p.heads + 1) / float(p.stride))\n"
+           "                    : 1;\n"
+           "    for (uint j = lane; j < p.width; j += 32) {\n"
+           "        float g = p.flags & 3 ? float(gamma[gb + j]) : 1;\n"
+           "        float h = x[base + j] * (p.flags & 1 ? g : 1);\n"
+           "        if (p.width <= 128u) head_values[j / 32u] = h;\n"
+           "        ss = fma(h, h, ss);\n"
+           "        if (p.offset) {\n"
+           "            float grad = (p.flags & 4 ? float(bfloat(dy[base + j])) : dy[base + j]) * tau;\n"
+           "            if ((p.flags & 4) && p.stride) grad = float(bfloat(grad));\n"
+           "            grad *= p.flags & 2 ? g : 1.0f;\n"
+           "            if (p.width <= 128u) head_grads[j / 32u] = grad;\n"
+           "            dot = fma(h, grad, dot);\n"
+           "        }\n"
+           "    }\n"
+           "    ss = simd_sum(ss);\n"
+           "    dot = simd_sum(dot);\n"
+           "    float len = sqrt(ss),\n"
+           "          inv = p.clip > 0 ? min(1.0f, p.clip / (len + p.epsilon)) : rsqrt(ss / p.width + p.epsilon);\n"
+           "    if (p.width == 128u || p.width == 16u) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        const bool strided = (p.flags & 8u) != 0;\n"
+           "        const float4 squares = head_values * head_values;\n"
+           "        ss = strided ? antfly_strided_head_sum(squares, p.clip == 0.0f, lane) :\n"
+           "            antfly_ordered_head_sum(squares, p.width, p.rows, p.clip == 0.0f, lane);\n"
+           "        len = precise::sqrt(ss);\n"
+           "        const float recip = precise::divide(1.0f, len + p.epsilon);\n"
+           "        inv = p.clip > 0.0f ? min(1.0f, recip * p.clip) :\n"
+           "            precise::divide(1.0f, precise::sqrt(precise::divide(ss, float(p.width)) + p.epsilon));\n"
+           "        if (p.offset) {\n"
+           "            const float4 products = head_values * head_grads;\n"
+           "            // Grouped attention returns its query, key and value gradients\n"
+           "            // in heads-first order. Relative-feature gradients are contiguous.\n"
+           "            dot = ((p.flags & 16u) && p.width == 128u) ? antfly_strided_head_sum(products, true, lane) :\n"
+           "                antfly_ordered_head_sum(products, p.width, p.rows, true, lane);\n"
+           "            const float grad_len = (recip * p.clip <= 1.0f) ? -(dot * p.clip) * (recip * recip) : 0.0f;\n"
+           "            const float grad_ss = precise::divide((-0.5f * dot) * precise::pow(inv, 3.0f), float(p.width));\n"
+           "            for (uint j = lane; j < p.width; j += 32) {\n"
+           "                const float h = head_values[j / 32u];\n"
+           "                float grad = head_grads[j / 32u] * inv;\n"
+           "                grad += p.clip > 0.0f ? ((len > 0.0f) ? precise::divide(h, len) * grad_len : 0.0f) : (2.0f * h) * grad_ss;\n"
+           "                out[base + j] += grad * ((p.flags & 1u) ? float(gamma[gb + j]) : 1.0f);\n"
+           "            }\n"
+           "            return;\n"
+           "        }\n"
+           "    }\n"
+           "    float d = p.clip > 0 ? (inv < 1 && len > 0 ? dot / ((len + p.epsilon) * len) : 0)\n"
+           "                         : dot * inv * inv / p.width;\n"
+           "    for (uint j = lane; j < p.width; j += 32) {\n"
+           "        float g = p.flags & 3 ? float(gamma[gb + j]) : 1;\n"
+           "        float h = x[base + j] * (p.flags & 1 ? g : 1);\n"
+           "        if (p.offset)\n"
+           "            out[base + j] +=\n"
+           "                inv * ((p.flags & 4 ? float(bfloat(dy[base + j])) : dy[base + j]) * (p.flags & 2 ? g : 1) * tau - h * d) * (p.flags & 1 ? g : 1);\n"
+           "        else {\n"
+           "            float v = h * inv * (p.flags & 2 ? g : 1);\n"
+           "            out[base + j] = p.flags & 4 ? float(bfloat(float(bfloat(v)) * tau)) : v * tau;\n"
+           "        }\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.4 family
+           // tile-codegen:begin sequence.training.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_training_softmax(device const float *x, device const float *dy, device float *out,\n"
+           "                                    constant TrainingShape &p, uint r [[threadgroup_position_in_grid]],\n"
+           "                                    uint l [[thread_index_in_simdgroup]]) {\n"
+           "    ulong base = ulong(r) * p.width;\n"
+           "    float m = -INFINITY, sum = 0;\n"
+           "    if (!p.flags && (p.width <= 32u || p.width == 129u)) {\n"
+           "        const uint pack = p.width == 129u ? 4u : 1u;\n"
+           "        const uint end = p.width == 129u ? 128u : p.width;\n"
+           "        float2 state = {};\n"
+           "        if (p.width == 129u && !l) state = float2(x[base + 128u], 1.0f);\n"
+           "        for (uint j = l * pack; j < min(l * pack + pack, end); ++j)\n"
+           "            if (isfinite(x[base + j])) state = antfly_residual_softmax_join(state, float2(x[base + j], 1.0f));\n"
+           "        for (uint step = 16; step; step >>= 1)\n"
+           "            state = antfly_residual_softmax_join(state, simd_shuffle_down(state, step));\n"
+           "        const float high = simd_broadcast(state.x, 0);\n"
+           "        const float inv = precise::divide(1.0f, simd_broadcast(state.y, 0));\n"
+           "        for (uint j = l; j < p.width; j += 32)\n"
+           "            out[base + j] = precise::exp(x[base + j] - high) * inv;\n"
+           "    } else if (!p.flags) {\n"
+           "        for (uint j = l; j < p.width; j += 32)\n"
+           "            m = max(m, x[base + j]);\n"
+           "        m = simd_max(m);\n"
+           "        for (uint j = l; j < p.width; j += 32)\n"
+           "            sum += exp(x[base + j] - m);\n"
+           "        sum = simd_sum(sum);\n"
+           "        for (uint j = l; j < p.width; j += 32)\n"
+           "            out[base + j] = exp(x[base + j] - m) / sum;\n"
+           "    } else {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        if (p.width <= 32u) {\n"
+           "            // Short rows reduce eight interleaved partials before the VJP.\n"
+           "            if (l < 8u) for (uint j = l; j < p.width; j += 8u)\n"
+           "                sum += x[base + j] * dy[base + j];\n"
+           "            for (uint stride = 4u; stride; stride >>= 1u)\n"
+           "                sum += simd_shuffle_down(sum, stride);\n"
+           "            sum = simd_broadcast(sum, 0);\n"
+           "        } else if (p.width == 129u && p.rows >= 512u) {\n"
+           "            // Each lane sums its token columns and the sink. Four adjacent\n"
+           "            // lanes merge serially, then eight quartets form a binary tree.\n"
+           "            for (uint j = l; j < p.width; j += 32u) sum += x[base + j] * dy[base + j];\n"
+           "            const uint first = l & ~3u;\n"
+           "            float quartet = simd_shuffle(sum, first) + simd_shuffle(sum, first + 1u);\n"
+           "            quartet += simd_shuffle(sum, first + 2u);\n"
+           "            quartet += simd_shuffle(sum, first + 3u);\n"
+           "            for (uint stride = 16u; stride >= 4u; stride >>= 1u) quartet += simd_shuffle_down(quartet, stride);\n"
+           "            sum = simd_broadcast(quartet, 0);\n"
+           "        } else {\n"
+           "            for (uint j = l; j < p.width; j += 32)\n"
+           "                sum += x[base + j] * dy[base + j];\n"
+           "            sum = simd_sum(sum);\n"
+           "        }\n"
+           "        for (uint j = l; j < p.width; j += 32)\n"
+           "            out[base + j] += x[base + j] * (dy[base + j] - sum);\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.5 family
+           // tile-codegen:begin sequence.training.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_training_weighted_rows(device const float *x, device const float *w,\n"
+           "                                          device const float *dy, device float *out,\n"
+           "                                          constant TrainingShape &p,\n"
+           "                                          uint i [[thread_position_in_grid]]) {\n"
+           "    if (p.flags == 4u) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        const uint n = p.rows * p.depth * p.width;\n"
+           "        if (i >= n) return;\n"
+           "        float key = 0.0f;\n"
+           "        for (uint j = 0; j < p.stride; ++j) {\n"
+           "            const uint q = p.stride == 3u ? 2u - j : j;\n"
+           "            const float ds = w[ulong(q) * p.rows * p.depth + i / p.width] * p.scale;\n"
+           "            key = fma(x[ulong(q) * p.width + i % p.width], ds, key);\n"
+           "        }\n"
+           "        const float even = dy[i] + dy[ulong(2) * n + i];\n"
+           "        const float odd = dy[n + i] + (p.stride == 4u ? dy[ulong(3) * n + i] : 0.0f);\n"
+           "        out[i] += key + (even + odd);\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.flags == 3) {\n"
+           "        const uint row = i / 32u, lane = i % 32u;\n"
+           "        if (row >= p.rows * p.depth) return;\n"
+           "        float sum = 0;\n"
+           "        for (uint k = lane * 4u; k < p.width; k += 128u) {\n"
+           "            float group = 0;\n"
+           "            for (uint j = 0; j < 4u; ++j)\n"
+           "                group = fma(dy[ulong(row / p.depth) * p.width + k + j], x[ulong(row) * p.width + k + j], group);\n"
+           "            sum += group;\n"
+           "        }\n"
+           "        for (uint step = 1; step < 32; step *= 2) sum += simd_shuffle_down(sum, step);\n"
+           "        if (!lane) out[row] += sum;\n"
+           "    } else if (p.flags == 2) {\n"
+           "        if (i >= p.rows * p.depth)\n"
+           "            return;\n"
+           "        float dot = 0;\n"
+           "        for (uint j = 0; j < p.width; ++j)\n"
+           "            dot = fma(dy[ulong(i / p.depth) * p.width + j], x[ulong(i) * p.width + j], dot);\n"
+           "        out[i] += dot;\n"
+           "    } else if (p.flags == 1) {\n"
+           "        if (i < p.rows * p.depth * p.width)\n"
+           "            out[i] += dy[ulong(i / (p.depth * p.width)) * p.width + i % p.width] * w[i / p.width];\n"
+           "    } else if (i < p.rows * p.width) {\n"
+           "        uint r = i / p.width;\n"
+           "        float sums[4] = {};\n"
+           "        for (uint s = 0; s < p.depth; ++s)\n"
+           "            sums[s % 4u] = fma(w[r * p.depth + s], x[(ulong(r) * p.depth + s) * p.width + i % p.width], sums[s % 4u]);\n"
+           "        out[i] = (sums[0] + sums[2]) + (sums[1] + sums[3]);\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.6 family
+           // tile-codegen:begin sequence.training.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_training_causal_taps(device const float *x, device const bfloat *w,\n"
+           "                                        device const float *taps, device const float *dy,\n"
+           "                                        device float *out, constant TrainingShape &p,\n"
+           "                                        uint i [[thread_position_in_grid]]) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    bool dyn = p.flags != 0;\n"
+           "    if (p.offset == 2) {\n"
+           "        if (i >= p.rows * p.heads * 4)\n"
+           "            return;\n"
+           "        uint r = i / (p.heads * 4), h = (i / 4) % p.heads, k = i % 4;\n"
+           "        if (r < k)\n"
+           "            return;\n"
+           "        // The tap broadcasts across channels. Pair the two channel halves\n"
+           "        // before the running sum of the separately rounded products.\n"
+           "        const uint channels = p.width / p.heads;\n"
+           "        const uint half_width = (channels + 1) / 2;\n"
+           "        const ulong gbase = ulong(r) * p.width + h * channels;\n"
+           "        const ulong xbase = ulong(r - k) * p.width + h * channels;\n"
+           "        float d = 0;\n"
+           "        for (uint j = 0; j < half_width; ++j) {\n"
+           "            float pair = precise::divide(float(bfloat(dy[gbase + j])), p.scale) * x[xbase + j];\n"
+           "            if (j + half_width < channels)\n"
+           "                pair += precise::divide(float(bfloat(dy[gbase + j + half_width])), p.scale) * x[xbase + j + half_width];\n"
+           "            d += pair;\n"
+           "        }\n"
+           "        out[i] += float(bfloat(d));\n"
+           "        return;\n"
+           "    }\n"
+           "    if (i >= p.rows * p.width)\n"
+           "        return;\n"
+           "    uint r = i / p.width, c = i % p.width, h = c / (p.width / p.heads);\n"
+           "    float v = 0;\n"
+           "    for (uint k = 0; k < 4; ++k) {\n"
+           "        uint lag = (p.offset || dyn) ? k : 3u - k;\n"
+           "        if (p.offset == 0 && lag > r)\n"
+           "            continue;\n"
+           "        if (p.offset && r + lag >= p.rows)\n"
+           "            continue;\n"
+           "        uint t = p.offset ? r + lag : r;\n"
+           "        uint tap = dyn ? lag : 3u - lag;\n"
+           "        float coeff = float(w[dyn ? tap * p.width + c : c * 4 + tap]) +\n"
+           "                      (dyn ? taps[(t * p.heads + h) * 4 + tap] : 0);\n"
+           "        float input = p.offset ? precise::divide(float(bfloat(dy[t * p.width + c])), p.scale) :\n"
+           "                                 x[(r - lag) * p.width + c];\n"
+           "        // The unfolded dynamic windows multiply before the overlapping\n"
+           "        // gradients sum. The static grouped convolution uses fused products.\n"
+           "        v = (dyn && p.offset) ? v + input * coeff : fma(input, coeff, v);\n"
+           "    }\n"
+           "    if (p.offset)\n"
+           "        out[i] += float(bfloat(v + precise::divide(float(bfloat(dy[i])), p.scale)));\n"
+           "    else\n"
+           "        out[i] = float(bfloat(precise::divide(v + x[i], p.scale)));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.7 family
+           // tile-codegen:begin sequence.training.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// The extra key column holds the learned sink. Relative scores beyond the\n"
+           "// basis extent contribute zero. Each backward lane owns its output element.\n"
+           "kernel void antfly_training_relative_gqa_scores(device const float *q, device const float *k,\n"
+           "                                                device const float *rel, device const float *sink,\n"
+           "                                                device const float *dy, device float *out,\n"
+           "                                                constant TrainingShape &p,\n"
+           "                                                uint i [[thread_position_in_grid]]) {\n"
+           "    uint R = p.rows, H = p.heads, G = p.groups, D = p.width, S = R + 1;\n"
+           "    if (!p.flags) {\n"
+           "        if (i >= R * H * S)\n"
+           "            return;\n"
+           "        uint rh = i / S, t = rh / H, h = rh % H, j = i % S;\n"
+           "        if (j == R) {\n"
+           "            out[i] = sink[rh];\n"
+           "            return;\n"
+           "        }\n"
+           "        if (j > t || (p.stride && t - j >= p.stride)) {\n"
+           "            out[i] = -INFINITY;\n"
+           "            return;\n"
+           "        }\n"
+           "        float dot = 0;\n"
+           "        for (uint d = 0; d < D; ++d)\n"
+           "            dot = fma(q[ulong(rh) * D + d], k[(ulong(j) * G + h / (H / G)) * D + d], dot);\n"
+           "        out[i] = float(bfloat(antfly_relative_scaled_bf16(float(bfloat(dot)), p.scale) + (t - j < p.depth ? rel[ulong(rh) * p.depth + t - j] : 0)));\n"
+           "    } else if (p.flags == 1) {\n"
+           "        if (i >= R * H * D)\n"
+           "            return;\n"
+           "        uint rh = i / D, t = rh / H, h = rh % H;\n"
+           "        float v = 0;\n"
+           "        for (uint j = (p.stride && t + 1 > p.stride ? t + 1 - p.stride : 0); j <= t; ++j)\n"
+           "            v = fma(antfly_relative_scaled_bf16(float(bfloat(dy[ulong(rh) * S + j])), p.scale), k[(ulong(j) * G + h / (H / G)) * D + i % D], v);\n"
+           "        out[i] += float(bfloat(v));\n"
+           "    } else if (p.flags == 2) {\n"
+           "        if (i >= R * G * D)\n"
+           "            return;\n"
+           "        uint j = i / (G * D), g = i / D % G;\n"
+           "        float v = 0;\n"
+           "        for (uint l = 0; l < H / G; ++l) {\n"
+           "            float head = 0;\n"
+           "            for (uint t = j; t < R && (!p.stride || t - j < p.stride); ++t) {\n"
+           "                uint rh = t * H + g * (H / G) + l;\n"
+           "                head = fma(antfly_relative_scaled_bf16(float(bfloat(dy[ulong(rh) * S + j])), p.scale), q[ulong(rh) * D + i % D], head);\n"
+           "            }\n"
+           "            v += float(bfloat(head));\n"
+           "        }\n"
+           "        out[i] += float(bfloat(v));\n"
+           "    } else if (p.flags == 3) {\n"
+           "        if (i >= R * H * p.depth)\n"
+           "            return;\n"
+           "        uint rh = i / p.depth, t = rh / H, d = i % p.depth;\n"
+           "        if (d <= t && (!p.stride || d < p.stride))\n"
+           "            out[i] += float(bfloat(dy[ulong(rh) * S + t - d]));\n"
+           "    } else if (i < R * H)\n"
+           "        out[i] += float(bfloat(dy[ulong(i) * S + R]));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.8 family
+           // tile-codegen:begin sequence.training.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_training_gqa_context(device const float *prob, device const float *value,\n"
+           "                                        device const float *dy, device float *out,\n"
+           "                                        constant TrainingShape &p, uint i [[thread_position_in_grid]]) {\n"
+           "    uint R = p.rows, H = p.heads, G = p.groups, D = p.width, S = R + 1;\n"
+           "    if (!p.flags) {\n"
+           "        if (i >= R * H * D)\n"
+           "            return;\n"
+           "        uint rh = i / D, t = rh / H, g = (rh % H) / (H / G);\n"
+           "        float v = 0;\n"
+           "        for (uint j = 0; j <= t; ++j)\n"
+           "            v = fma(prob[ulong(rh) * S + j], value[(ulong(j) * G + g) * D + i % D], v);\n"
+           "        out[i] = v;\n"
+           "    } else if (p.flags == 1) {\n"
+           "        if (i >= R * H * S)\n"
+           "            return;\n"
+           "        uint rh = i / S, j = i % S, g = (rh % H) / (H / G);\n"
+           "        if (j > rh / H)\n"
+           "            return;\n"
+           "        float v = 0;\n"
+           "        for (uint d = 0; d < D; ++d)\n"
+           "            v = fma(dy[ulong(rh) * D + d], value[(ulong(j) * G + g) * D + d], v);\n"
+           "        out[i] += v;\n"
+           "    } else {\n"
+           "        if (i >= R * G * D)\n"
+           "            return;\n"
+           "        uint j = i / (G * D), g = i / D % G;\n"
+           "        float v = 0;\n"
+           "        for (uint l = 0; l < H / G; ++l) {\n"
+           "            float head = 0;\n"
+           "            for (uint t = j; t < R; ++t) {\n"
+           "                uint rh = t * H + g * (H / G) + l;\n"
+           "                head = fma(prob[ulong(rh) * S + j], dy[ulong(rh) * D + i % D], head);\n"
+           "            }\n"
+           "            v += float(bfloat(head));\n"
+           "        }\n"
+           "        out[i] += float(bfloat(v));\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.9 family
+           // tile-codegen:begin sequence.training.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// The same weight decoder and outer-scale order as the resident BF16 forward.\n"
+           "// Repeat identifies routes that received the same upstream row.\n"
+           "kernel void antfly_routed_block_scaled_input_vjp_f32(device const float *dy, device const uchar *values,\n"
+           "                                                     device const uchar *scales, device const uint *ids,\n"
+           "                                                     device const float *amax, device const float *den,\n"
+           "                                                     device float *out, constant TrainingShape &p,\n"
+           "                                                     uint2 position [[thread_position_in_grid]],\n"
+           "                                                     uint2 tile [[threadgroup_position_in_grid]],\n"
+           "                                                     uint tid [[thread_index_in_threadgroup]],\n"
+           "                                                     uint warp [[simdgroup_index_in_threadgroup]]) {\n"
+           "    if (p.flags & 2u) {\n"
+           "        // The eight routes share one expert. Decode a weight tile once for\n"
+           "        // all eight cotangents, maintaining coalesced reads in stored order.\n"
+           "        threadgroup float xs[8 * 16], ws[16 * 32], result[8 * 32];\n"
+           "        const device uint *group = ids + ulong(tile.y) * 11u;\n"
+           "        const device uint *routes = group + 3;\n"
+           "        const uint expert = group[0], padded_rows = group[1], batch_size = group[2];\n"
+           "        const uint c0 = tile.x * 32u;\n"
+           "        const uint format = p.flags & 1u;\n"
+           "        const float outer_scale = format == 0 ? amax[expert] / den[0] : 1.0f;\n"
+           "        // Small batched products consume the stored (untransposed) weight.\n"
+           "        // The short output rows accumulate interleaved products. Medium\n"
+           "        // rows accumulate groups of four before reducing sixteen partials.\n"
+           "        const bool narrow = padded_rows && padded_rows < 8u;\n"
+           "        const bool quartet = padded_rows >= 8u && padded_rows <= (p.width == 1152u ? 15u : p.offset);\n"
+           "        if (narrow || quartet || (padded_rows >= 16u && padded_rows <= 19u && p.width == 1152u)) {\n"
+           "            #pragma clang fp contract(off)\n"
+           "            #pragma clang fp reassociate(off)\n"
+           "            const uint col = c0 + tid % 32u;\n"
+           "            if (col >= p.width) return;\n"
+           "            for (uint slot = tid / 32u; slot < 8u; slot += 4u) {\n"
+           "                const uint route = routes[slot];\n"
+           "                if (route >= p.rows) continue;\n"
+           "                const device float *input = dy + ulong(route / p.stride) * p.depth;\n"
+           "                float partial[64] = {}, segment = 0, total = 0;\n"
+           "                const uint batch_pow2 = 1u << (31u - clz(batch_size));\n"
+           "                uint chains = quartet ? 16u : (p.width == 1152u ? 64u : 32u) / batch_pow2;\n"
+           "                if (narrow && padded_rows >= 5u) chains = min(32u, chains);\n"
+           "                for (uint k = 0; k < p.depth; ++k) {\n"
+           "                    const ulong wr = ulong(expert) * p.depth + k;\n"
+           "                    const float weight = float(antfly_routed_weight(\n"
+           "                        values + wr * (p.width / (format == 0 ? 2u : 1u)),\n"
+           "                        scales + wr * (p.width / (format == 0 ? 16u : 32u)), col, format, outer_scale));\n"
+           "                    if (narrow) partial[k % chains] = fma(input[k], weight, partial[k % chains]);\n"
+           "                    else {\n"
+           "                        segment = fma(input[k], weight, segment);\n"
+           "                        if (quartet && (k & 3u) == 3u) { partial[(k / 4u) % chains] += segment; segment = 0; }\n"
+           "                        if (!quartet && (k + 1u) % 1152u == 0u) { total += segment; segment = 0; }\n"
+           "                    }\n"
+           "                }\n"
+           "                if (quartet || narrow) {\n"
+           "                    if (chains >= 32u) {\n"
+           "                        for (uint stride = 1u; stride < chains; stride *= 2u)\n"
+           "                            for (uint index = 0; index < chains; index += 2u * stride) partial[index] += partial[index + stride];\n"
+           "                    } else {\n"
+           "                        for (uint stride = chains / 2u; stride; stride /= 2u)\n"
+           "                            for (uint index = 0; index < stride; ++index) partial[index] += partial[index + stride];\n"
+           "                    }\n"
+           "                    total = partial[0];\n"
+           "                }\n"
+           "                out[ulong(route) * p.width + col] = (p.flags & 4u) ? float(bfloat(total)) : total;\n"
+           "            }\n"
+           "            return;\n"
+           "        }\n"
+           "        auto acc = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        for (uint start = 0; start < p.depth; start += 16u) {\n"
+           "            const uint route = routes[tid / 16u], k = start + tid % 16u;\n"
+           "            xs[tid] = route < p.rows && k < p.depth ? dy[ulong(route / p.stride) * p.depth + k] : 0.0f;\n"
+           "            for (uint j = tid; j < 512u; j += 128u) {\n"
+           "                const uint d = start + j / 32u, col = c0 + j % 32u;\n"
+           "                const ulong wr = ulong(expert) * p.depth + d;\n"
+           "                ws[j] = d < p.depth && col < p.width ? float(antfly_routed_weight(\n"
+           "                    values + wr * (p.width / (format == 0 ? 2u : 1u)),\n"
+           "                    scales + wr * (p.width / (format == 0 ? 16u : 32u)), col, format, outer_scale)) : 0.0f;\n"
+           "            }\n"
+           "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "            for (uint j = 0; j < 16u; j += 8u) {\n"
+           "                simdgroup_float8x8 l, r;\n"
+           "                simdgroup_load(l, xs + j, 16);\n"
+           "                simdgroup_load(r, ws + j * 32u + warp * 8u, 32);\n"
+           "                simdgroup_multiply_accumulate(acc, l, r, acc);\n"
+           "            }\n"
+           "            threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        }\n"
+           "        simdgroup_store(acc, result + warp * 8u, 32);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint j = tid; j < 256u; j += 128u) {\n"
+           "            const uint route = routes[j / 32u], col = c0 + j % 32u;\n"
+           "            if (route < p.rows && col < p.width) out[ulong(route) * p.width + col] = p.flags & 4u ? float(bfloat(result[j])) : result[j];\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
+           "    const uint i = position.x;\n"
+           "    if (i >= p.rows * p.width) return;\n"
+           "    uint route = i / p.width, c = i % p.width, e = ids[route];\n"
+           "    bool fp4 = (p.flags & 1u) == 0;\n"
+           "    float outer = fp4 ? amax[e] / den[0] : 1, v = 0;\n"
+           "    for (uint j = 0; j < p.depth; ++j) {\n"
+           "        ulong wr = ulong(e) * p.depth + j;\n"
+           "        bfloat w = antfly_routed_weight(values + wr * (p.width / (fp4 ? 2u : 1u)),\n"
+           "                                        scales + wr * (p.width / (fp4 ? 16u : 32u)), c, p.flags & 1u, outer);\n"
+           "        v = fma(float(w), dy[ulong(route / p.stride) * p.depth + j], v);\n"
+           "    }\n"
+           "    out[i] = p.flags & 4u ? float(bfloat(v)) : v;\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.10 family
+           // tile-codegen:begin sequence.training.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_routed_capped_gate_vjp(device const bfloat *pair, device const float *weights,\n"
+           "                                          device const float *dy, device float *out,\n"
+           "                                          constant TrainingShape &p,\n"
+           "                                          uint i [[thread_position_in_grid]], uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
+           "    if (p.flags == 5u) {\n"
+           "        threadgroup float values[2304], partials[36];\n"
+           "        const ulong route = ulong(row) * p.width, token = ulong(row / p.stride) * p.width;\n"
+           "        for (uint j = tid; j < p.width; j += 128u)\n"
+           "            values[j] = float(pair[route + j]) * float(bfloat(dy[token + j]));\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        const float sum = antfly_residual_row_sum_2304<false>(values, p.rows, tid, partials);\n"
+           "        if (!tid) out[row] = sum;\n"
+           "        return;\n"
+           "    }\n"
+           "    if (p.flags == 2) {\n"
+           "        if (i >= p.rows) return;\n"
+           "        float dot = 0;\n"
+           "        for (uint j = 0; j < p.width; ++j) dot = fma(float(pair[ulong(i)*p.width+j]), float(bfloat(dy[ulong(i/p.stride)*p.width+j])), dot);\n"
+           "        out[i] = dot;\n"
+           "        return;\n"
+           "    }\n"
+           "    if (i >= p.rows * p.width)\n"
+           "        return;\n"
+           "    // The down projection publishes BF16. Its cotangent is rounded after\n"
+           "    // weighting each route and before multiplying by the transposed weight.\n"
+           "    if (p.flags == 3) {\n"
+           "        const uint route = i / p.width;\n"
+           "        out[i] = float(bfloat(float(bfloat(dy[ulong(route / p.stride) * p.width + i % p.width])) * weights[route]));\n"
+           "        return;\n"
+           "    }\n"
+           "    float x = float(pair[2ul * i]), y = float(pair[2ul * i + 1]);\n"
+           "    float g = precise::tanh(x / p.clip), u = precise::tanh(y / p.alpha), s = 1 / (1 + precise::exp(-x)), a = p.clip * g * s;\n"
+           "    float d = p.flags == 4 ? dy[i] : dy[i] * weights[i / p.width];\n"
+           "    if (p.flags == 1)\n"
+           "        out[i] = dy[i] * a * (p.alpha * u);\n"
+           "    else {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        // The raw gate feeds both the sigmoid and the softcap. Preserve\n"
+           "        // each FP32 branch until their sum crosses the packed BF16 boundary.\n"
+           "        const float grad_a = d * (p.alpha * u);\n"
+           "        const float grad_sigmoid = (grad_a * (p.clip * g)) * (1.0f - s) * s;\n"
+           "        const float grad_tanh = ((grad_a * s) * p.clip) * (1.0f - g * g);\n"
+           "        const float dg = grad_sigmoid + grad_tanh / p.clip;\n"
+           "        const float du = (((d * a) * p.alpha) * (1.0f - u * u)) / p.alpha;\n"
+           "        out[2ul * i] = p.flags == 4 ? float(bfloat(dg)) : dg;\n"
+           "        out[2ul * i + 1] = p.flags == 4 ? float(bfloat(du)) : du;\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.11 family
+           // tile-codegen:begin sequence.training.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_selected_log_sigmoid_vjp(device const float *logits, device const uint *ids,\n"
+           "                                            device const float *weights, device const float *dw,\n"
+           "                                            device float *out, constant TrainingShape &p,\n"
+           "                                            uint i [[thread_position_in_grid]]) {\n"
+           "    if (i >= p.rows * p.width)\n"
+           "        return;\n"
+           "    uint t = i / p.width, e = i % p.width;\n"
+           "    if (p.flags && p.depth == 8u) {\n"
+           "        #pragma clang fp contract(off)\n"
+           "        #pragma clang fp reassociate(off)\n"
+           "        float scores[8], terms[8];\n"
+           "        int index = -1;\n"
+           "        for (uint j = 0; j < 8; ++j) {\n"
+           "            const uint id = ids[t * 8u + j];\n"
+           "            scores[j] = precise::divide(1.0f, 1.0f + precise::exp(-logits[t * p.width + id]));\n"
+           "            if (id == e) index = int(j);\n"
+           "        }\n"
+           "        if (index < 0) { out[i] = 0.0f; return; }\n"
+           "        const float denom = (((scores[0] + scores[1]) + (scores[2] + scores[3])) +\n"
+           "                             ((scores[4] + scores[5]) + (scores[6] + scores[7]))) + 1e-20f;\n"
+           "        for (uint j = 0; j < 8; ++j) {\n"
+           "            const float normalized = weights[t * 8u + j] / p.scale;\n"
+           "            terms[j] = (-dw[t * 8u + j] * p.scale) * precise::divide(normalized, denom);\n"
+           "        }\n"
+           "        const float grad_denom = ((terms[0] + terms[1]) + (terms[2] + terms[3])) +\n"
+           "                                 ((terms[4] + terms[5]) + (terms[6] + terms[7]));\n"
+           "        const float grad_score = precise::divide(dw[t * 8u + uint(index)] * p.scale, denom) + grad_denom;\n"
+           "        out[i] = (grad_score * (1.0f - scores[index])) * scores[index];\n"
+           "        return;\n"
+           "    }\n"
+           "    float avg = 0;\n"
+           "    int selected = -1;\n"
+           "    for (uint l = 0; l < p.depth; ++l) {\n"
+           "        uint j = t * p.depth + l;\n"
+           "        avg += dw[j] * weights[j] / p.scale;\n"
+           "        if (ids[j] == e)\n"
+           "            selected = int(j);\n"
+           "    }\n"
+           "    out[i] = selected < 0 ? 0 : weights[selected] * (dw[selected] - avg) / (1 + exp(logits[i]));\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.12 family
+           // tile-codegen:begin sequence.training.13 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_training_reduce_repeats(device const float *v, device float *out,\n"
+           "                                           constant TrainingShape &p,\n"
+           "                                           uint i [[thread_position_in_grid]]) {\n"
+           "    if (i >= p.rows * p.width)\n"
+           "        return;\n"
+           "    float s = 0;\n"
+           "    for (uint l = 0; l < p.depth; ++l)\n"
+           "        s += v[(ulong(i / p.width) * p.depth + l) * p.width + i % p.width];\n"
+           "    if (p.flags == 2)\n"
+           "        out[i] = antfly_training_publish_bf16(out[i] + antfly_training_publish_bf16(s));\n"
+           "    else if (p.flags)\n"
+           "        out[i] += s;\n"
+           "    else\n"
+           "        out[i] = s;\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end sequence.training.13 family
+           // tile-codegen:begin sequence.training.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_adam_interpolated_moments_f32(device float *weights, device float *gradient,\n"
+           "                                                 device float *first, device float *second,\n"
+           "                                                 constant TrainingShape &p,\n"
+           "                                                 uint i [[thread_position_in_grid]]) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    #pragma clang fp reassociate(off)\n"
+           "    if (i >= p.width) return;\n"
+           "    const float g = gradient[i];\n"
+           "    const float m = first[i] + (g - first[i]) * 0.1f;\n"
+           "    const float v = second[i] * 0.999f + (g * g) * 0.001f;\n"
+           "    const float denominator = precise::divide(precise::sqrt(v), p.alpha) + 1.0e-8f;\n"
+           "    weights[i] += p.scale * precise::divide(m, denominator);\n"
+           "    first[i] = m;\n"
+           "    second[i] = v;\n"
+           "    gradient[i] = 0.0f;\n"
+           "}\n"
+           // tile-codegen:end sequence.training.14 family
            // tile-codegen:begin sequence.transforms.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_embed_absolute_position(device const float *token_embedding [[buffer(0)]], device const float *position_embedding [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_embed_absolute_position_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.hidden_size) return;\n"
@@ -35453,19 +37155,21 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->token_capacity = 0;
     runtime->whisper_stats_partials_capacity = 0;
     runtime->mtp_head_workspace = nil;
-    for (size_t index = 0; index < 3; ++index) runtime->routed_epilogue_pipelines[index] = nil;
+    for (size_t index = 0; index < 5; ++index) runtime->routed_epilogue_pipelines[index] = nil;
     runtime->routed_group_build_pipeline = nil;
-    for (size_t layout = 0; layout < 3; ++layout)
+    for (size_t layout = 0; layout < 4; ++layout)
         for (size_t format = 0; format < 3; ++format) runtime->routed_projection_by_format[layout][format] = nil;
+    for (size_t format = 0; format < 3; ++format) runtime->ordered_routed_matrix_by_format[format] = nil;
     runtime->routed_group_projection_nvfp4_repeat8_pipeline = nil;
     runtime->routed_group_build16_pipeline = nil;
-    runtime->routed_group_projection_mma16_pipeline = nil;
     runtime->routed_group_projection_mma16_nvfp4_vector_pipeline = nil;
     runtime->routed_group_projection_mma16_q8_vector_pipeline = nil;
     runtime->routed_projection_nvfp4_vector16_pipeline = nil;
     for (size_t index = 0; index < 8; ++index) runtime->paged_relative_bf16_pipelines[index] = nil;
     runtime->causal_paged_bf16_pipeline = nil;
     runtime->causal_depthwise4_bf16_pipeline = nil;
+    for (size_t i = 0; i < sizeof(runtime->training_pipelines) / sizeof(runtime->training_pipelines[0]); ++i) runtime->training_pipelines[i] = nil;
+    runtime->softcapped_nll_vjp_pipeline = nil;
     runtime->dense_bf16_projection_pipeline = nil;
     runtime->dense_bf16_projection_reuse4_pipeline = nil;
     runtime->dense_bf16_projection_full4_pipeline = nil;
@@ -35473,11 +37177,11 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->dense_bf16_projection_matrix32x32_pipeline = nil;
     for (size_t i = 0; i < 8; ++i) runtime->patch_transformer_pipeline[i] = nil;
     runtime->head_norm_bf16_pipeline = nil;
-    runtime->residual_mix_bf16_pipeline = nil;
+    for (size_t index = 0; index < 2; ++index) runtime->residual_mix_bf16_pipelines[index] = nil;
     runtime->residual_sum_bf16_pipeline = nil;
-    runtime->row_rms_bf16_pipeline = nil;
-    runtime->indexed_row_rms_bf16_pipeline = nil;
-    for (size_t index = 0; index < 2; ++index) runtime->gated_residual_bf16_pipelines[index] = nil;
+    for (size_t index = 0; index < 2; ++index) runtime->row_rms_bf16_pipelines[index] = nil;
+    for (size_t index = 0; index < 2; ++index) runtime->indexed_row_rms_bf16_pipelines[index] = nil;
+    for (size_t index = 0; index < 4; ++index) runtime->gated_residual_bf16_pipelines[index] = nil;
     free(runtime);
     }
 }
@@ -38487,7 +40191,7 @@ int termite_metal_decode_runtime_embedding_head_prepare(termite_metal_decode_run
 
 typedef struct { void *handle; size_t offset, bytes; } antfly_metal_routed_buffer;
 typedef struct {
-    uint32_t rows, input_width, output_width, expert_count, input_repeat, format;
+    uint32_t rows, input_width, output_width, expert_count, input_repeat, format, short_dot_rows;
 } antfly_metal_routed_block_scaled_params;
 
 static int antfly_metal_encode_typed_stage(
@@ -38553,7 +40257,7 @@ static int antfly_metal_encode_typed_stage(
     }
 }
 
-typedef enum { ANTFLY_ROUTED_SINGLE, ANTFLY_ROUTED_GROUPED, ANTFLY_ROUTED_GROUPED_WIDE } antfly_routed_layout;
+typedef enum { ANTFLY_ROUTED_SINGLE, ANTFLY_ROUTED_GROUPED, ANTFLY_ROUTED_GROUPED_WIDE, ANTFLY_ROUTED_MATRIX16 } antfly_routed_layout;
 
 static int antfly_metal_encode_routed_projection(
     termite_metal_decode_runtime *runtime, antfly_routed_layout layout, const antfly_metal_routed_buffer *views,
@@ -38562,11 +40266,13 @@ static int antfly_metal_encode_routed_projection(
 ) {
     static NSString *const names[] = {
         @"antfly_routed_block_scaled_bf16", @"antfly_routed_block_scaled_bf16_grouped", @"antfly_routed_block_scaled_bf16_grouped_wide",
+        @"antfly_routed_block_scaled_bf16_mma16",
     };
     NSString *name = names[layout];
-    id<MTLComputePipelineState> __strong *slot = &runtime->routed_projection_by_format[layout][p->format];
-    if (!*slot) *slot = antfly_metal_make_u16_pipeline(runtime->device, runtime->library, name, 1, (uint16_t)p->format, name);
-    // The ordinary pipeline remains usable when specialization is unavailable.
+    const bool ordered = layout == ANTFLY_ROUTED_MATRIX16 && p->short_dot_rows && runtime->precise_library_safe;
+    id<MTLComputePipelineState> __strong *slot = ordered ? &runtime->ordered_routed_matrix_by_format[p->format] : &runtime->routed_projection_by_format[layout][p->format];
+    if (!*slot) *slot = antfly_metal_make_u16_pipeline(runtime->device, ordered ? runtime->precise_library : runtime->library, name, 1, (uint16_t)p->format, name);
+    if (!*slot) return -3;
     return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignments,
         layout == ANTFLY_ROUTED_SINGLE ? 7 : 8, 1u << 6, p, sizeof(*p), grid, threads);
 }
@@ -38574,6 +40280,7 @@ static int antfly_metal_encode_routed_projection(
 static int antfly_metal_encode_routed_stage(
     termite_metal_decode_runtime *runtime,
     size_t stage,
+    bool ordered,
     const antfly_metal_routed_buffer *views,
     const size_t *required,
     const size_t *alignments,
@@ -38589,7 +40296,11 @@ static int antfly_metal_encode_routed_stage(
         @"antfly_routed_capped_gate_bf16",
         @"antfly_routed_reduce_bf16",
     };
-    return antfly_metal_encode_typed_stage(runtime, names[stage - 1], &runtime->routed_epilogue_pipelines[stage - 1],
+    const size_t index = ordered && stage != 2 ? (stage == 1 ? 3 : 4) : stage - 1;
+    id<MTLComputePipelineState> __strong *slot = &runtime->routed_epilogue_pipelines[index];
+    if ((ordered || stage == 2) && !*slot && runtime->precise_library_safe)
+        *slot = termite_metal_make_pipeline(runtime->device, runtime->precise_library, names[stage - 1]);
+    return antfly_metal_encode_typed_stage(runtime, names[stage - 1], slot,
         views, required, alignments, view_count, write_mask, parameters, parameter_size, grid, threads);
 }
 
@@ -38600,7 +40311,7 @@ enum {
 };
 
 int antfly_metal_dispatch_routed_groups(
-    termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[2], uint32_t rows, uint32_t experts
+    termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[2], uint32_t rows, uint32_t experts, uint32_t short_dot_rows
 ) {
     if (!runtime || !views || !rows || rows > ANTFLY_METAL_ROUTED_GROUP_MAX_ROUTES || !experts || experts > 256) return -1;
     // Each request binds the exact group view for the chosen tile size.
@@ -38611,18 +40322,18 @@ int antfly_metal_dispatch_routed_groups(
         mma16 ? matrix_bytes : (size_t)rows * ANTFLY_METAL_ROUTED_GROUP_SCALAR_WORDS * sizeof(uint32_t),
     };
     const size_t alignment[2] = {4, 4};
-    const struct { uint32_t rows, experts; } shader = {rows, experts};
+    const struct { uint32_t rows, experts, short_dot_rows; } shader = {rows, experts, mma16 ? short_dot_rows : 0};
     const int status = antfly_metal_encode_typed_stage(runtime, mma16 ? @"antfly_routed_build_groups16" : @"antfly_routed_build_groups",
         mma16 ? &runtime->routed_group_build16_pipeline : &runtime->routed_group_build_pipeline,
         views, required, alignment, 2, 1u << 1,
-        &shader, sizeof(shader), MTLSizeMake((experts + 64u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
+        &shader, sizeof(shader), MTLSizeMake(shader.short_dot_rows ? 1 : (experts + 64u) / 64u, 1, 1), MTLSizeMake(shader.short_dot_rows ? 256 : 64, 1, 1));
     return status == -3 ? 1 : status;
 }
 
 int antfly_metal_dispatch_routed_block_scaled_bf16(
     termite_metal_decode_runtime *runtime,
     const antfly_metal_routed_buffer views[8],
-    const antfly_metal_routed_block_scaled_params *p
+    const antfly_metal_routed_block_scaled_params *p, bool prefer_vector
 ) {
     if (!runtime || !views || !p || !p->rows || !p->input_width || !p->output_width ||
         !p->expert_count || !p->input_repeat || p->rows % p->input_repeat || p->format > 2) return -1;
@@ -38650,7 +40361,7 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
             if (p->input_width % 64u == 0u && p->output_width % 32u == 0u) {
                 required[7] = views[7].bytes;
                 const MTLSize matrix_grid = MTLSizeMake(p->output_width / 32u, p->rows, 1);
-                if (fp4 && views[1].offset % sizeof(uint16_t) == 0u && runtime->precise_library_safe) {
+                if (fp4 && views[0].offset % 8u == 0u && views[1].offset % sizeof(uint16_t) == 0u && runtime->precise_library_safe) {
                     // Safe math keeps the intermediate FP32 product before the BF16 conversion.
                     NSString *name = @"antfly_routed_block_scaled_bf16_mma16_nvfp4_vector";
                     id<MTLComputePipelineState> __strong *pipeline = &runtime->routed_group_projection_mma16_nvfp4_vector_pipeline;
@@ -38661,15 +40372,14 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
                         if (vector_status != -3) return vector_status;
                     }
                 }
-                if (p->format == 2u && views[1].offset % 4u == 0u) {
+                if (p->format == 2u && views[0].offset % 8u == 0u && views[1].offset % 4u == 0u) {
                     const int vector_status = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_mma16_q8_vector",
                         &runtime->routed_group_projection_mma16_q8_vector_pipeline, views, required,
                         alignments, 8, 1u << 6, p, sizeof(*p), matrix_grid, threads);
                     if (vector_status != -3) return vector_status;
                 }
-                const int status = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_mma16",
-                    &runtime->routed_group_projection_mma16_pipeline, views, required, alignments, 8, 1u << 6,
-                    p, sizeof(*p), matrix_grid, threads);
+                const int status = antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_MATRIX16,
+                    views, required, alignments, p, matrix_grid, threads);
                 if (status != -3) return status;
             }
             return antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_SINGLE, views, required, alignments, p, grid, threads);
@@ -38693,13 +40403,13 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
     const MTLSize threads = MTLSizeMake(128, 1, 1);
     if (fp4 && p->rows <= 64u && views[0].offset % 8u == 0u &&
         views[1].offset % sizeof(uint16_t) == 0u && runtime->precise_library_safe &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_NVFP4_VECTOR_DECODE"))) {
+        termite_metal_env_bool_default("ANTFLY_METAL_NVFP4_VECTOR_DECODE", prefer_vector)) {
         NSString *name = @"antfly_routed_block_scaled_bf16_nvfp4_vector16";
         id<MTLComputePipelineState> __strong *pipeline = &runtime->routed_projection_nvfp4_vector16_pipeline;
         if (!*pipeline) *pipeline = termite_metal_make_pipeline(runtime->device, runtime->precise_library, name);
         if (*pipeline) {
             const int status = antfly_metal_encode_typed_stage(runtime, name, pipeline, views, required, alignments,
-                7, 1u << 6, p, sizeof(*p), grid, threads);
+                7, 1u << 6, p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 7u) / 8u, p->rows, 1), threads);
             if (status != -3) return status;
         }
     }
@@ -38709,6 +40419,7 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
 typedef struct {
     uint32_t rows, width, expert_count, top_k;
     float route_scale, gate_cap, up_cap;
+    uint32_t weight_after_projection;
 } antfly_metal_routed_epilogue_params;
 
 int antfly_metal_dispatch_routed_epilogue(
@@ -38729,8 +40440,8 @@ int antfly_metal_dispatch_routed_epilogue(
             !termite_metal_size_mul(routes, sizeof(uint32_t), &required[2]) ||
             !termite_metal_size_mul(routes, sizeof(float), &required[3])) return -1;
         const size_t alignments[4] = {4, 4, 4, 4};
-        const struct { uint32_t experts, count; float scale; } shader = {p->expert_count, p->top_k, p->route_scale};
-        return antfly_metal_encode_routed_stage(runtime, stage, views, required, alignments, 4, 12,
+        const struct { uint32_t experts, count; float scale; uint32_t normalize_sigmoids; } shader = {p->expert_count, p->top_k, p->route_scale, p->weight_after_projection};
+        return antfly_metal_encode_routed_stage(runtime, stage, p->weight_after_projection, views, required, alignments, 4, 12,
             &shader, sizeof(shader), MTLSizeMake(p->rows, 1, 1), MTLSizeMake(32, 1, 1));
     }
     size_t values, base_bytes;
@@ -38745,17 +40456,17 @@ int antfly_metal_dispatch_routed_epilogue(
             !termite_metal_size_mul(p->rows, sizeof(float), &weight_bytes)) return -1;
         const size_t required[3] = {pairs_bytes, weight_bytes, base_bytes};
         const size_t alignments[3] = {2, 4, 2};
-        const struct { uint32_t width, rows; float gate_cap, up_cap; } shader = {p->width, p->rows, p->gate_cap, p->up_cap};
-        return antfly_metal_encode_routed_stage(runtime, stage, views, required, alignments, 3, 4,
+        const struct { uint32_t width, rows; float gate_cap, up_cap; uint32_t weight_after_projection; } shader = {p->width, p->rows, p->gate_cap, p->up_cap, p->weight_after_projection};
+        return antfly_metal_encode_routed_stage(runtime, stage, p->weight_after_projection, views, required, alignments, 3, 4,
             &shader, sizeof(shader), grid, threads);
     }
     if (stage == 3) {
         size_t routed_bytes;
         if (!termite_metal_size_mul(base_bytes, p->top_k, &routed_bytes)) return -1;
-        const size_t required[2] = {routed_bytes, base_bytes};
-        const size_t alignments[2] = {2, 2};
-        const struct { uint32_t width, rows, count; } shader = {p->width, p->rows, p->top_k};
-        return antfly_metal_encode_routed_stage(runtime, stage, views, required, alignments, 2, 2,
+        const size_t required[3] = {routed_bytes, base_bytes, (size_t)p->rows * p->top_k * sizeof(float)};
+        const size_t alignments[3] = {2, 2, 4};
+        const struct { uint32_t width, rows, count, weight_after_projection; } shader = {p->width, p->rows, p->top_k, p->weight_after_projection};
+        return antfly_metal_encode_routed_stage(runtime, stage, p->weight_after_projection, views, required, alignments, 3, 2,
             &shader, sizeof(shader), grid, threads);
     }
     return -1;
@@ -38765,6 +40476,7 @@ typedef struct {
     uint32_t start, visible_start, page_tokens, first_page, page_count, physical_pages;
     uint32_t q_heads, kv_heads, window, relative_extent, splits, q4, query_rows;
     float score_scale;
+    uint32_t round_probabilities;
 } antfly_metal_paged_relative_bf16_params;
 
 int antfly_metal_dispatch_paged_relative_bf16(
@@ -38783,16 +40495,26 @@ int antfly_metal_dispatch_paged_relative_bf16(
         !termite_metal_size_mul(row_heads, (size_t)p->splits * 130 * 4, &scratch_bytes)) return -1;
     if (!p->query_rows || row_heads % p->q_heads || row_heads / p->q_heads != p->query_rows) return -1;
     const MTLSize threads = MTLSizeMake(32, 1, 1);
-    if (p->splits == 1u) {
+    if (p->splits == 1u || p->round_probabilities) {
         const antfly_metal_routed_buffer direct_views[8] = {
-            views[0], views[1], views[2], views[3], views[4], views[6], views[7], views[8],
+            views[0], views[1], views[2], views[3], views[4], views[6], views[7], p->splits == 1u ? views[8] : views[5],
         };
-        const size_t direct_bytes[8] = {q_bytes, kv_bytes, kv_bytes, relative_bytes, page_bytes, (size_t)row_heads * 2, q_bytes, q_bytes};
-        const size_t direct_alignments[8] = {2, 2, 2, 2, 4, 2, 2, 2};
+        const size_t direct_bytes[8] = {q_bytes, kv_bytes, kv_bytes, relative_bytes, page_bytes, (size_t)row_heads * 2, q_bytes, p->splits == 1u ? q_bytes : scratch_bytes};
+        const size_t direct_alignments[8] = {2, 2, 2, 2, 4, 2, 2, p->splits == 1u ? 2u : 4u};
+        if (p->splits > 1u) {
+            antfly_metal_paged_relative_bf16_params stage = *p;
+            for (stage.round_probabilities = 2u; stage.round_probabilities <= 3u; ++stage.round_probabilities) {
+                const int status = antfly_metal_encode_typed_stage(runtime, @"antfly_paged_relative_gqa_d128_direct",
+                    &runtime->paged_relative_bf16_pipelines[7], direct_views, direct_bytes, direct_alignments, 8, 1u << 7,
+                    &stage, sizeof(stage), MTLSizeMake(row_heads, p->splits, 1), threads);
+                if (status != 0) return status;
+            }
+            goto reduce;
+        }
         const int direct = antfly_metal_encode_typed_stage(runtime, @"antfly_paged_relative_gqa_d128_direct",
             &runtime->paged_relative_bf16_pipelines[7], direct_views, direct_bytes, direct_alignments, 8, 1u << 7,
             p, sizeof(*p), MTLSizeMake(row_heads, 1, 1), threads);
-        if (direct != -3 || !views[5].handle) return direct;
+        if (direct != -3 || !views[5].handle || p->round_probabilities) return direct;
     }
     const size_t partial_bytes[6] = {q_bytes, kv_bytes, kv_bytes, relative_bytes, page_bytes, scratch_bytes};
     const size_t partial_alignments[6] = {2, 2, 2, 2, 4, 4};
@@ -38822,12 +40544,14 @@ int antfly_metal_dispatch_paged_relative_bf16(
             p, sizeof(*p), MTLSizeMake(row_heads, p->splits, 1), threads);
     }
     if (status != 0) return status;
+reduce: ;
+    const uint32_t reduction[2] = {p->splits, p->round_probabilities};
     const antfly_metal_routed_buffer reduce_views[4] = {views[5], views[6], views[7], views[8]};
     const size_t reduce_bytes[4] = {scratch_bytes, (size_t)row_heads * 2, q_bytes, q_bytes};
     const size_t reduce_alignments[4] = {4, 2, 2, 2};
     return antfly_metal_encode_typed_stage(runtime, @"antfly_paged_relative_gqa_d128_bf16_reduce",
         &runtime->paged_relative_bf16_pipelines[1], reduce_views, reduce_bytes, reduce_alignments, 4, 1u << 3,
-        &p->splits, sizeof(p->splits), MTLSizeMake(row_heads, 1, 1), threads);
+        reduction, sizeof(reduction), MTLSizeMake(row_heads, 1, 1), threads);
 }
 
 typedef struct {
@@ -38835,8 +40559,8 @@ typedef struct {
 } antfly_metal_causal_paged_kv_params;
 
 typedef struct {
-    uint32_t channels, rows, valid_history, dynamic, normalize;
-    float output_scale, clip, epsilon;
+    uint32_t channels, rows, valid_history, dynamic, normalize, ordered;
+    float output_scale, clip, epsilon, output_divisor;
 } antfly_metal_causal_depthwise4_bf16_params;
 
 int antfly_metal_dispatch_causal_depthwise4_bf16(
@@ -38885,12 +40609,64 @@ int antfly_metal_dispatch_causal_depthwise4_bf16(
 typedef struct {
     uint32_t rows, input_width, output_width, f32_output, has_bias, plane_width;
     float softcap;
-    uint32_t plane_count, plane_ends[6];
+    uint32_t plane_count, plane_ends[6], reduction_chunk, q8_0;
 } antfly_metal_dense_bf16_projection_params;
+
+// The native training tape supplies contiguous views and a single destination.
+int antfly_metal_training_dispatch(termite_metal_decode_runtime *runtime, unsigned program,
+    const antfly_metal_routed_buffer *views, unsigned count, const void *params,
+    unsigned gx, unsigned gy, unsigned tx, unsigned ty) {
+    static NSString *const programs[] = {
+        @"antfly_training_copy_rows",
+        @"antfly_training_fill_zero",
+        @"antfly_training_matrix_product",
+        @"antfly_training_pairwise",
+        @"antfly_training_row_norm",
+        @"antfly_training_softmax",
+        @"antfly_training_weighted_rows",
+        @"antfly_training_causal_taps",
+        @"antfly_training_relative_gqa_scores",
+        @"antfly_training_gqa_context",
+        @"antfly_routed_block_scaled_input_vjp_f32",
+        @"antfly_routed_capped_gate_vjp",
+        @"antfly_selected_log_sigmoid_vjp",
+        @"antfly_training_reduce_repeats",
+        @"antfly_adam_interpolated_moments_f32",
+    };
+    if (!runtime || program >= sizeof(programs)/sizeof(*programs) || count == 0 || count > 8 ||
+        !gx || !gy || !tx || !ty) return -1;
+    size_t bytes[8], alignments[8];
+    for (unsigned i = 0; i < count; ++i) {
+        bytes[i] = views[i].bytes;
+        alignments[i] = 1;
+    }
+    if (program != 1 && !runtime->training_pipelines[program] && runtime->precise_library_safe)
+        runtime->training_pipelines[program] = termite_metal_make_pipeline(runtime->device, runtime->precise_library, programs[program]);
+    return antfly_metal_encode_typed_stage(runtime, programs[program], &runtime->training_pipelines[program],
+        views, bytes, alignments, count, program == 14 ? 0xfu : 1u << (count - 1), params, 48,
+        MTLSizeMake(gx, gy, 1), MTLSizeMake(tx, ty, 1));
+}
+
+int antfly_metal_dispatch_softcapped_nll_vjp_f32(
+    termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[4],
+    uint32_t rows, uint32_t width, float cap
+) {
+    if (!runtime || !views || !rows || !width || !isfinite(cap) || cap <= 0) return -1;
+    size_t bytes;
+    if (!termite_metal_size_mul(rows, (size_t)width * sizeof(float), &bytes)) return -1;
+    const size_t required[4] = {bytes, rows * sizeof(uint32_t), bytes, rows * sizeof(float)};
+    const size_t alignment[4] = {4, 4, 4, 4};
+    const struct { uint32_t rows, width; float cap; } params = {rows, width, cap};
+    if (!runtime->softcapped_nll_vjp_pipeline && runtime->precise_library_safe)
+        runtime->softcapped_nll_vjp_pipeline = termite_metal_make_pipeline(runtime->device, runtime->precise_library, @"antfly_softcapped_sparse_nll_vjp_f32");
+    return antfly_metal_encode_typed_stage(runtime, @"antfly_softcapped_sparse_nll_vjp_f32",
+        &runtime->softcapped_nll_vjp_pipeline, views, required, alignment, 4, 12u,
+        &params, sizeof(params), MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
+}
 
 int antfly_metal_dispatch_dense_bf16_projection(
     termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[4],
-    const antfly_metal_dense_bf16_projection_params *p
+    const antfly_metal_dense_bf16_projection_params *p, uint32_t ordered_dot, bool prefer_matrix
 ) {
     if (!runtime || !views || !p || !p->rows || !p->input_width || !p->output_width ||
         !isfinite(p->softcap) || p->softcap < 0 || (!p->f32_output && p->softcap != 0) ||
@@ -38902,26 +40678,34 @@ int antfly_metal_dispatch_dense_bf16_projection(
         end = p->plane_ends[plane];
     }
     if (p->plane_count && end != p->output_width) return -1;
+    if (p->q8_0 > 2u || (p->q8_0 == 2u && (p->input_width % 128u || views[1].offset % 8u))) return -1;
+    if (p->q8_0 && (p->input_width % 32u || ordered_dot)) return -1;
+    const size_t weight_row_bytes = p->q8_0 ? (size_t)p->input_width / 32u * 34u : (size_t)p->input_width * 2u;
     const size_t output_size = p->f32_output ? 4u : 2u;
     size_t required[4] = {0, 0, 0, p->has_bias ? (size_t)p->output_width * 2u : 0};
     if (!termite_metal_size_mul(p->rows, (size_t)p->input_width * 2u, &required[0]) ||
-        !termite_metal_size_mul(p->output_width, (size_t)p->input_width * 2u, &required[1]) ||
+        !termite_metal_size_mul(p->output_width, weight_row_bytes, &required[1]) ||
         !termite_metal_size_mul(p->rows, (size_t)p->output_width * output_size, &required[2])) return -1;
     const size_t alignment[4] = {2, 2, output_size, 2};
-    if (p->rows >= 64 && p->output_width >= 32 &&
+    if (p->reduction_chunk == 1u || (p->q8_0 && (p->rows < 8u || views[0].offset % 8u))) {
+        return antfly_metal_encode_typed_stage(runtime, @"antfly_dense_bf16_projection_simd4",
+            &runtime->dense_bf16_projection_pipeline, views, required, alignment, 4, 1u << 2,
+            p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 3u) / 4u, p->rows, 1), MTLSizeMake(128, 1, 1));
+    }
+    const bool matrix_enabled = termite_metal_env_bool_default("ANTFLY_METAL_DENSE_BF16_MATRIX", prefer_matrix);
+    if ((p->q8_0 || (ordered_dot && p->output_width >= 8) || (matrix_enabled && p->rows >= 32 && p->output_width >= 32)) &&
         (p->input_width == 16 || p->input_width % 32u == 0) &&
-        views[0].offset % 8u == 0 && views[1].offset % 8u == 0 &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DENSE_BF16_MATRIX"))) {
+        views[0].offset % 8u == 0 && (p->q8_0 || views[1].offset % 8u == 0)) {
         const int matrix = antfly_metal_encode_typed_stage(runtime, @"antfly_dense_bf16_projection_matrix32x32",
             &runtime->dense_bf16_projection_matrix32x32_pipeline, views, required, alignment, 4, 1u << 2,
             p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 31u) / 32u, ((size_t)p->rows + 31u) / 32u, 1),
             MTLSizeMake(128, 1, 1));
-        if (matrix != -3) return matrix;
+        if (matrix != -3 || p->q8_0) return matrix;
     }
     if (p->rows >= 128 && p->output_width >= 32 &&
         (p->input_width == 16 || p->input_width % 64u == 0) &&
         views[0].offset % 8u == 0 && views[1].offset % 8u == 0 &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DENSE_BF16_MATRIX"))) {
+        matrix_enabled) {
         const int matrix = antfly_metal_encode_typed_stage(runtime, @"antfly_dense_bf16_projection_matrix16x32",
             &runtime->dense_bf16_projection_matrix16x32_pipeline, views, required, alignment, 4, 1u << 2,
             p, sizeof(*p), MTLSizeMake(((size_t)p->output_width + 31u) / 32u, ((size_t)p->rows + 15u) / 16u, 1),
@@ -39016,7 +40800,7 @@ int antfly_metal_dispatch_patch_transformer(
 }
 
 typedef struct {
-    uint32_t rows, heads, dim, position, log_floor, weighted;
+    uint32_t rows, heads, dim, position, log_floor, weighted, ordered;
     float clip, epsilon, log_alpha;
 } antfly_metal_head_norm_bf16_params;
 
@@ -39039,8 +40823,9 @@ int antfly_metal_dispatch_head_norm_bf16(
 }
 
 typedef struct {
-    uint32_t rows, width, sources, add_last, normalize, block_stride_rows, block_indices;
+    uint32_t rows, width, sources, add_last, normalize, block_stride_rows, block_indices, ordered_reductions;
     float epsilon, norm_epsilon;
+    uint32_t query_count;
 } antfly_metal_residual_mix_bf16_params;
 
 int antfly_metal_dispatch_residual_mix_bf16(
@@ -39051,10 +40836,12 @@ int antfly_metal_dispatch_residual_mix_bf16(
         !p->sources || p->sources > 8 || p->block_stride_rows < p->rows || !isfinite(p->epsilon) || p->epsilon <= 0 ||
         (p->normalize && (!isfinite(p->norm_epsilon) || p->norm_epsilon <= 0))) return -1;
     const size_t row_bytes = (size_t)p->width * 2;
-    size_t bf16_bytes, stride_bytes, blocks = 0, output_bytes;
+    size_t bf16_bytes, stride_bytes, blocks = 0, output_bytes, query_bytes;
     if (!termite_metal_size_mul(row_bytes, p->rows, &bf16_bytes) ||
         !termite_metal_size_mul(row_bytes, p->block_stride_rows, &stride_bytes) ||
-        !termite_metal_size_mul(bf16_bytes, p->normalize ? 1 : 2, &output_bytes)) return -1;
+        !termite_metal_size_mul(bf16_bytes, p->normalize ? 1 : 2, &output_bytes) ||
+        !p->query_count || !termite_metal_size_mul(output_bytes, p->query_count, &output_bytes) ||
+        !termite_metal_size_mul((size_t)p->width * 4u, p->query_count, &query_bytes)) return -1;
     if (p->sources > 1) {
         uint32_t max_slot = 0;
         for (uint32_t source = 0; source + 1 < p->sources; ++source) {
@@ -39066,35 +40853,40 @@ int antfly_metal_dispatch_residual_mix_bf16(
         blocks += bf16_bytes;
     }
     const size_t required[6] = {blocks, bf16_bytes, p->add_last ? bf16_bytes : 0,
-        (size_t)p->width * 4, p->normalize ? row_bytes : 0, output_bytes};
+        query_bytes, p->normalize ? row_bytes : 0, output_bytes};
     const size_t alignment[6] = {2, 2, 2, 4, 2, p->normalize ? 2 : 4};
-    return antfly_metal_encode_typed_stage(runtime, @"antfly_residual_mix_bf16",
-        &runtime->residual_mix_bf16_pipeline, views, required, alignment, 6, 1u << 5,
-        p, sizeof(*p), MTLSizeMake(p->rows, 1, 1), MTLSizeMake(128, 1, 1));
+    NSString *name = @"antfly_residual_mix_bf16";
+    id<MTLComputePipelineState> __strong *slot = &runtime->residual_mix_bf16_pipelines[p->ordered_reductions != 0];
+    if (p->ordered_reductions && !*slot && runtime->precise_library_safe)
+        *slot = termite_metal_make_pipeline(runtime->device, runtime->precise_library, name);
+    return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignment, 6, 1u << 5,
+        p, sizeof(*p), MTLSizeMake(p->rows, p->query_count, 1), MTLSizeMake(128, 1, 1));
 }
 
 int antfly_metal_dispatch_gated_residual_bf16(
     termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[5],
-    uint32_t rows, uint32_t width, float epsilon, unsigned stage
+    uint32_t rows, uint32_t width, float epsilon, unsigned stage, uint32_t ordered
 ) {
     if (!runtime || !views || !rows || !width || stage > 1 || !isfinite(epsilon) || epsilon <= 0) return -1;
     size_t values, bytes;
     if (!termite_metal_size_mul(rows, width, &values) ||
         !termite_metal_size_mul(values, 8, &bytes)) return -1;
-    const struct { uint32_t width; float epsilon; } params = {width, epsilon};
+    const struct { uint32_t width; float epsilon; uint32_t rows, ordered; } params = {width, epsilon, rows, ordered};
     const MTLSize grid = MTLSizeMake(rows, 1, 1);
     const MTLSize threads = MTLSizeMake(128, 1, 1);
+    NSString *name = stage == 0 ? @"antfly_normalize_pair_f32_to_bf16" : @"antfly_gated_residual_rms_f32_to_bf16";
+    id<MTLComputePipelineState> __strong *slot = &runtime->gated_residual_bf16_pipelines[(ordered ? 2 : 0) + stage];
+    if (ordered && !*slot && runtime->precise_library_safe)
+        *slot = termite_metal_make_pipeline(runtime->device, runtime->precise_library, name);
     if (stage == 0) {
         const size_t required[3] = {bytes / 2, bytes / 2, bytes / 2};
         const size_t alignment[3] = {4, 4, 2};
-        return antfly_metal_encode_typed_stage(runtime, @"antfly_normalize_pair_f32_to_bf16",
-            &runtime->gated_residual_bf16_pipelines[0], views, required, alignment, 3, 1u << 2,
+        return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignment, 3, 1u << 2,
             &params, sizeof(params), grid, threads);
     }
     const size_t required[5] = {bytes / 2, bytes / 2, bytes, (size_t)width * 2, bytes / 4};
     const size_t alignment[5] = {4, 4, 4, 2, 2};
-    return antfly_metal_encode_typed_stage(runtime, @"antfly_gated_residual_rms_f32_to_bf16",
-        &runtime->gated_residual_bf16_pipelines[1], views, required, alignment, 5, 1u << 4,
+    return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignment, 5, 1u << 4,
         &params, sizeof(params), grid, threads);
 }
 
@@ -39116,7 +40908,7 @@ int antfly_metal_dispatch_residual_sum_bf16(
 
 int antfly_metal_dispatch_row_rms_bf16(
     termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[3],
-    uint32_t rows, uint32_t width, float epsilon, bool input_f32
+    uint32_t rows, uint32_t width, float epsilon, bool input_f32, bool ordered
 ) {
     if (!runtime || !views || !rows || !width || width > (1u << 20) || !isfinite(epsilon) || epsilon <= 0) return -1;
     const size_t input_size = input_f32 ? 4u : 2u;
@@ -39125,31 +40917,38 @@ int antfly_metal_dispatch_row_rms_bf16(
         !termite_metal_size_mul(values, input_size, &input_bytes)) return -1;
     const size_t required[3] = {input_bytes, (size_t)width * 2u, values * 2u};
     const size_t alignment[3] = {input_size, 2, 2};
-    const struct { uint32_t width, input_f32; float epsilon; } params = {width, input_f32 ? 1u : 0u, epsilon};
-    return antfly_metal_encode_typed_stage(runtime, @"antfly_row_rms_to_bf16",
-        &runtime->row_rms_bf16_pipeline, views, required, alignment, 3, 1u << 2,
+    const struct { uint32_t width, input_f32; float epsilon; uint32_t ordered_rows; } params = {width, input_f32 ? 1u : 0u, epsilon, ordered ? rows : 0};
+    NSString *name = @"antfly_row_rms_to_bf16";
+    id<MTLComputePipelineState> __strong *slot = &runtime->row_rms_bf16_pipelines[ordered];
+    if (ordered && !*slot && runtime->precise_library_safe)
+        *slot = termite_metal_make_pipeline(runtime->device, runtime->precise_library, name);
+    return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignment, 3, 1u << 2,
         &params, sizeof(params), MTLSizeMake(rows, 1, 1), MTLSizeMake(128, 1, 1));
 }
 
 int antfly_metal_dispatch_indexed_row_rms_bf16(
     termite_metal_decode_runtime *runtime, const antfly_metal_routed_buffer views[3],
-    const int32_t *ids, uint32_t rows, uint32_t width, uint32_t table_rows, float epsilon
+    const int32_t *ids, uint32_t rows, uint32_t width, uint32_t table_rows, float epsilon, bool q8_0, bool ordered
 ) {
     if (!runtime || !views || !ids || !rows || rows > 512u || !width || width > (1u << 20) ||
         !table_rows || !isfinite(epsilon) || epsilon <= 0) return -1;
-    struct { uint32_t width; float epsilon; int32_t ids[512]; } params = {width, epsilon, {0}};
+    if (q8_0 && width % 32u) return -1;
+    struct { uint32_t width; float epsilon; uint32_t q8_0, ordered_rows; int32_t ids[512]; } params = {width, epsilon, q8_0, ordered ? rows : 0, {0}};
     for (uint32_t i = 0; i < rows; ++i) {
         if (ids[i] < 0 || (uint32_t)ids[i] >= table_rows) return -1;
         params.ids[i] = ids[i];
     }
     size_t input_bytes, output_bytes;
     const size_t row_bytes = (size_t)width * 2u;
-    if (!termite_metal_size_mul(table_rows, row_bytes, &input_bytes) ||
+    if (!termite_metal_size_mul(table_rows, q8_0 ? (size_t)width / 32u * 34u : row_bytes, &input_bytes) ||
         !termite_metal_size_mul(rows, row_bytes, &output_bytes)) return -1;
     const size_t required[3] = {input_bytes, row_bytes, output_bytes};
     const size_t alignment[3] = {2, 2, 2};
-    return antfly_metal_encode_typed_stage(runtime, @"antfly_indexed_row_rms_to_bf16",
-        &runtime->indexed_row_rms_bf16_pipeline, views, required, alignment, 3, 1u << 2,
+    NSString *name = @"antfly_indexed_row_rms_to_bf16";
+    id<MTLComputePipelineState> __strong *slot = &runtime->indexed_row_rms_bf16_pipelines[ordered];
+    if (ordered && !*slot && runtime->precise_library_safe)
+        *slot = termite_metal_make_pipeline(runtime->device, runtime->precise_library, name);
+    return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignment, 3, 1u << 2,
         &params, sizeof(params), MTLSizeMake(rows, 1, 1), MTLSizeMake(128, 1, 1));
 }
 
@@ -73340,6 +75139,31 @@ static void *termite_metal_buffer_alloc_new(
 void *termite_metal_decode_runtime_device(termite_metal_decode_runtime *runtime) {
     return runtime == NULL ? NULL : (__bridge void *)runtime->device;
 }
+// A separate private file mapping belongs to the MTLBuffer. Command buffers
+// may retain it beyond the source reader, decoder, or optimizer lifetime.
+void *antfly_metal_map_file_buffer(termite_metal_decode_runtime *runtime, int fd,
+    size_t offset, size_t bytes, size_t *view_offset) {
+    struct stat st;
+    if (!runtime || !view_offset || !bytes || fstat(fd, &st) || st.st_size < 0 ||
+        offset > (size_t)st.st_size || bytes > (size_t)st.st_size - offset) return NULL;
+    const size_t page = (size_t)getpagesize();
+    const size_t prefix = offset % page;
+    if (bytes > SIZE_MAX - prefix - (page - 1)) return NULL;
+    const size_t mapped = (prefix + bytes + page - 1) / page * page;
+    void *base = mmap(NULL, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, (off_t)(offset - prefix));
+    if (base == MAP_FAILED) return NULL;
+    id<MTLBuffer> buffer = [runtime->device newBufferWithBytesNoCopy:base length:mapped
+        options:MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger length) {
+            munmap(ptr, length);
+        }];
+    if (!buffer) {
+        munmap(base, mapped);
+        return NULL;
+    }
+    *view_offset = prefix;
+    return (__bridge_retained void *)antfly_observe_metal_buffer(buffer, ANTFLY_BUFFER_ALIAS);
+}
+
 void *termite_metal_buffer_retain_external(termite_metal_decode_runtime *runtime, void *handle, size_t length) {
     if (runtime == NULL || handle == NULL || length == 0) return NULL;
     id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;

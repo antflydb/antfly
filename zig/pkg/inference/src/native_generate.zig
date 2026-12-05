@@ -7279,6 +7279,7 @@ pub const ServerGenerateSseWriter = struct {
     /// When set, streamed content deltas are also appended here so callers
     /// (chat) can retain the assistant reply for multi-turn history.
     capture: ?*std.ArrayListUnmanaged(u8) = null,
+    reasoning_capture: ?*std.ArrayListUnmanaged(u8) = null,
 
     pub fn deinit(self: *@This()) void {
         self.buffer.deinit(self.allocator);
@@ -7343,6 +7344,9 @@ pub const ServerGenerateSseWriter = struct {
         }
         if (parsed.value.usage.valueOrNull()) |usage| self.usage = usage;
         for (parsed.value.choices) |choice| {
+            if (self.reasoning_capture) |capture| {
+                if (choice.delta.reasoning_content.valueOrNull()) |text| try capture.appendSlice(self.allocator, text);
+            }
             if (choice.delta.content.valueOrNull()) |content| {
                 print("{s}", .{content});
                 if (self.capture) |capture| {

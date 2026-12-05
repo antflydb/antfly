@@ -1,0 +1,52 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] /Resources << /Font << /F1 4 0 R /Logical 6 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+5 0 obj
+<<  /Length 414 >>
+stream
+BT /Logical 12 Tf 30 650 Td <4d4b4e4c4f2041454344422050555453515652205720474649484a> Tj ET
+BT /F1 12 Tf 2 Tr 30 600 Td (Invoice) Tj ET
+BT /F1 12 Tf 240 600 Td (391.62) Tj ET
+/Span << /ActualText <FEFF00630061006600E9> >> BDC BT /F1 12 Tf 30 540 Td (cafe) Tj ET
+BT /F1 12 Tf 46 544 Td (') Tj ET
+ EMC
+/Span << /ActualText (TOTAL) >> BDC BT /F1 12 Tf 30 480 Td (TOTAL) Tj ET
+BT /F1 12 Tf 31 480 Td (TOTAL) Tj ET
+ EMC
+
+endstream
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica  /ToUnicode 7 0 R >>
+endobj
+7 0 obj
+<<  /Length 528 >>
+stream
+/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Logical def /CMapType 2 def 1 begincodespacerange <00> <ff> endcodespacerange 24 beginbfchar <41> <0028> <42> <0029> <43> <0031> <44> <0032> <45> <0041> <46> <0061> <47> <0063> <48> <0065> <49> <0066> <4a> <0301> <4b> <05d1> <4c> <05d9> <4d> <05e2> <4e> <05e8> <4f> <05ea> <50> <0627> <51> <0628> <52> <0629> <53> <0631> <54> <0639> <55> <0644> <56> <064a> <57> <d801dc37> <20> <0020> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000256 00000 n 
+0000000326 00000 n 
+0000000792 00000 n 
+0000000880 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+1460
+%%EOF

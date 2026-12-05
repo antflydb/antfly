@@ -1154,7 +1154,8 @@ pub const GarbagePage = struct {
             try rows.append(owned, .{ .key = key, .value = try owned.dupe(u8, row.value) });
             after = key;
         }
-        return .{ .arena = arena, .before = before, .rows = try rows.toOwnedSlice(owned) };
+        const owned_rows = try rows.toOwnedSlice(owned);
+        return .{ .arena = arena, .before = before, .rows = owned_rows };
     }
     pub fn deinit(self: *GarbagePage) void {
         self.arena.deinit();

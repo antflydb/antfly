@@ -19,6 +19,7 @@ const std = @import("std");
 const c = @import("pdf_native_contract");
 const pdf_values = c.pdf;
 const A = std.mem.Allocator;
+pub const isFatalTextExtractionError = pdf_values.isFatalTextExtractionError;
 pub const RenderedPageImage = pdf_values.RenderedPageImage;
 pub const RenderedPagePng = pdf_values.RenderedPagePng;
 pub const RenderedPageRaster = pdf_values.RenderedPageRaster;
@@ -58,7 +59,7 @@ pub const Backend = struct {
     fn extract(_: *const anyopaque, a: A, bytes: []const u8) ![]u8 {
         var doc = try reader.Reader.init(a, bytes);
         defer doc.deinit();
-        return doc.extractPlainTextAlloc();
+        return doc.extractCompleteTextAlloc();
     }
     fn renderFirst(_: *const anyopaque, a: A, bytes: []const u8) ![]u8 {
         return renderPagePngAlloc(a, bytes, 1, 72, 40_000_000);
@@ -79,6 +80,7 @@ pub const text_structure = @import("pdf_text_structure");
 pub const reader = struct {
     pub const TextExtractionPolicy = pdf_values.reader.TextExtractionPolicy;
     pub const SemanticTextSpan = pdf_values.reader.SemanticTextSpan;
+    pub const GlyphMappings = pdf_values.reader.GlyphMappings;
     pub const NativeTextDiagnostics = pdf_values.reader.NativeTextDiagnostics;
     pub const PageRenderRuns = pdf_values.reader.PageRenderRuns;
     pub const ShapeRun = pdf_values.reader.ShapeRun;
@@ -142,8 +144,17 @@ pub const reader = struct {
         pub fn extractPageTextAlloc(self: *Reader, page: usize) ![]u8 {
             return c.call("text", .{ self.handle, page });
         }
+        pub fn wasStartXrefCorrected(self: *Reader) !bool {
+            return c.call("wasStartXrefCorrected", .{self.handle});
+        }
         pub fn extractPlainTextAlloc(self: *Reader) ![]u8 {
             return c.call("plainText", .{self.handle});
+        }
+        pub fn extractCompleteTextAlloc(self: *Reader) ![]u8 {
+            return c.call("completeText", .{self.handle});
+        }
+        pub fn extractPlainTextReportAlloc(self: *Reader) !pdf_values.PlainTextReport {
+            return pdf_values.collectPlainText(self, .report);
         }
         pub fn emptyRuledGrid(self: *Reader, page: usize) !?pdf_values.EmptyRuledGrid {
             return c.call("emptyRuledGrid", .{ self.handle, page });

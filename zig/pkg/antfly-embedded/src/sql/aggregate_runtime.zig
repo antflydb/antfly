@@ -581,6 +581,20 @@ fn observerFilter(context: anytype, table: catalog.Table, bound: *const binding.
     }
     return observers.mapFilter(context.arena, filter, from, to);
 }
+/// Proof consumers borrow statement-owned columns. Only a physical path that
+/// differs from its SQL name needs a rewritten descriptor.
+fn physicalProofColumns(a: std.mem.Allocator, table: catalog.Table, columns: []const scalar.Column, program: scalar.Program) ![]const scalar.Column {
+    var mapped: ?[]scalar.Column = null;
+    for (program.required_columns) |ordinal| {
+        const name = columns[ordinal].name;
+        const path = (try table.column(name)).path;
+        if (std.mem.eql(u8, name, path)) continue;
+        if (mapped == null) mapped = try a.dupe(scalar.Column, columns);
+        mapped.?[ordinal].name = path;
+    }
+    return mapped orelse columns;
+}
+
 fn aggregateRequests(a: std.mem.Allocator, bound: *const binding.Bound, table: catalog.Table, conditions: []const catalog.Condition, parameters: []const Json, predicate_complete: bool, exact_filter: ?catalog.Scan.GraphFilter) ![]const catalog.AggregateWeight {
     const integers = try a.alloc(?i64, parameters.len);
     for (parameters, integers) |parameter, *integer| integer.* = if (parameter == .integer) parameter.integer else null;
@@ -623,8 +637,7 @@ fn aggregateRequests(a: std.mem.Allocator, bound: *const binding.Bound, table: c
         if (input) |slot| if (bound.input.projections[slot]) |program| {
             if (program.output_type.kind == .integer and program.statisticCandidate() and (spec.kind == .count or spec.kind == .sum or spec.kind == .avg or spec.kind == .min or spec.kind == .max) and (!spec.distinct or spec.kind == .count)) {
                 const consumer = try a.create(StatisticConsumer);
-                const columns = try a.dupe(scalar.Column, bound.input.columns);
-                for (program.required_columns) |ordinal| columns[ordinal].name = (try table.column(columns[ordinal].name)).path;
+                const columns = try physicalProofColumns(a, table, bound.input.columns, program);
                 consumer.* = .{ .program = program, .columns = columns, .integers = integers };
                 var statistic_stable: std.ArrayList([]const u8) = .empty;
                 var stable_keys = invariant.keyIterator();
@@ -650,8 +663,7 @@ fn aggregateRequests(a: std.mem.Allocator, bound: *const binding.Bound, table: c
                     var linear: ?@import("cypher").linear_bounds.Check = null;
                     {
                         const consumer = try a.create(LinearConsumer);
-                        const columns = try a.dupe(scalar.Column, bound.input.columns);
-                        for (program.required_columns) |ordinal| columns[ordinal].name = (try table.column(columns[ordinal].name)).path;
+                        const columns = try physicalProofColumns(a, table, bound.input.columns, program);
                         consumer.* = .{ .program = program, .columns = columns, .integers = integers, .scalars = scalars, .total_only = spec.kind == .min or spec.kind == .max };
                         linear = .{ .ptr = consumer, .validate = LinearConsumer.validate, .integers = integers, .scalars = scalars, .total_only = consumer.total_only, .numeric_required = !program.affineTogether() };
                     }
@@ -742,7 +754,7 @@ pub fn execute(context: anytype, statement: ast.Select) !@import("runtime.zig").
     if (limit == 0) return .{ .columns = context.binding.columns, .command_tag = "SELECT" };
     var scan: @TypeOf(context).ScanState = .{};
     defer scan.deinit();
-    var grouped = try operators.Grouped.create(context.alloc, bound.specs, .{ .groups = context.limits.scan_rows, .bytes = context.limits.retained_bytes / 2, .spill = context.spill });
+    var grouped = try operators.Grouped.create(context.alloc, bound.specs, .{ .groups = context.limits.scan_rows, .bytes = context.limits.retained_bytes / 2, .spill = context.spill, .widen_control = .{ .ptr = context.backend.ptr, .check = context.backend.vtable.checkpoint } });
     defer grouped.deinit();
     // Backends without an Io still support bounded in-memory execution. A
     // zero-byte manager rejects spill admission before touching the filesystem.

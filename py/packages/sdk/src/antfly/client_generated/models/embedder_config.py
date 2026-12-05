@@ -182,15 +182,6 @@ class EmbedderConfig:
                   "inputs": ["text", "image"]
                 }
                 ```
-            query_input_type (str | Unset): Deprecated compatibility form of
-                `retrieval.query_input_type`. New configurations should use the
-                nested `retrieval` object.
-            document_input_type (str | Unset): Deprecated compatibility form of
-                `retrieval.document_input_type`. New configurations should use
-                the nested `retrieval` object.
-            query_instruction (str | Unset): Deprecated compatibility form of
-                `retrieval.query_instruction`. New configurations should use the
-                nested `retrieval` object.
             retrieval (EmbeddingRetrievalConfig | Unset): Advanced retrieval-role overrides. Antfly assigns canonical task
                 intent
                 automatically: semantic-search inputs are `RETRIEVAL_QUERY`, while index
@@ -202,9 +193,6 @@ class EmbedderConfig:
     sparse: bool | Unset = UNSET
     rate_limit: RateLimitConfig | Unset = UNSET
     inputs: list[EmbedderConfigInputsItem] | Unset = UNSET
-    query_input_type: str | Unset = UNSET
-    document_input_type: str | Unset = UNSET
-    query_instruction: str | Unset = UNSET
     retrieval: EmbeddingRetrievalConfig | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -224,12 +212,6 @@ class EmbedderConfig:
                 inputs_item = inputs_item_data.value
                 inputs.append(inputs_item)
 
-        query_input_type = self.query_input_type
-
-        document_input_type = self.document_input_type
-
-        query_instruction = self.query_instruction
-
         retrieval: dict[str, Any] | Unset = UNSET
         if not isinstance(self.retrieval, Unset):
             retrieval = self.retrieval.to_dict()
@@ -247,12 +229,6 @@ class EmbedderConfig:
             field_dict["rate_limit"] = rate_limit
         if inputs is not UNSET:
             field_dict["inputs"] = inputs
-        if query_input_type is not UNSET:
-            field_dict["query_input_type"] = query_input_type
-        if document_input_type is not UNSET:
-            field_dict["document_input_type"] = document_input_type
-        if query_instruction is not UNSET:
-            field_dict["query_instruction"] = query_instruction
         if retrieval is not UNSET:
             field_dict["retrieval"] = retrieval
 
@@ -284,12 +260,6 @@ class EmbedderConfig:
 
                 inputs.append(inputs_item)
 
-        query_input_type = d.pop("query_input_type", UNSET)
-
-        document_input_type = d.pop("document_input_type", UNSET)
-
-        query_instruction = d.pop("query_instruction", UNSET)
-
         _retrieval = d.pop("retrieval", UNSET)
         retrieval: EmbeddingRetrievalConfig | Unset
         if isinstance(_retrieval, Unset):
@@ -302,9 +272,6 @@ class EmbedderConfig:
             sparse=sparse,
             rate_limit=rate_limit,
             inputs=inputs,
-            query_input_type=query_input_type,
-            document_input_type=document_input_type,
-            query_instruction=query_instruction,
             retrieval=retrieval,
         )
 

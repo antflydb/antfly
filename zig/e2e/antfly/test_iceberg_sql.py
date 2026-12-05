@@ -379,7 +379,7 @@ def test_real_iceberg_snapshots_schema_ids_partitions_deletes_and_restart(tmp_pa
             )
             assert response.ok, response.text + server.debug_logs()
             resource = response.json()
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -638,9 +638,9 @@ def test_indexed_metadata_conjunctions_preserve_sort_and_cursor_pages(
             sparse_resource = call("GET", "/tables/sort_pages/indexes/sparse_native")
             dense_resource = call("GET", "/tables/sort_pages/indexes/dense_native")
             if (
-                resource["status"]["readiness"]["queryable"]
-                and sparse_resource["status"]["readiness"]["queryable"]
-                and dense_resource["status"]["readiness"]["queryable"]
+                resource["status"]["milestones"]["queryable"]["reached"]
+                and sparse_resource["status"]["milestones"]["queryable"]["reached"]
+                and dense_resource["status"]["milestones"]["queryable"]["reached"]
             ):
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
@@ -1023,7 +1023,7 @@ def test_fragmented_text_hierarchy_preserves_boolean_scores_and_restart(
         deadline = time.monotonic() + 300
         while True:
             resource = call("GET", "/tables/fragmented/indexes/body_text")
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -1521,7 +1521,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
         deadline = time.monotonic() + 120
         while True:
             index = call("GET", "/tables/wal_windows/indexes/body_text")
-            if index["status"]["readiness"]["queryable"]:
+            if index["status"]["milestones"]["queryable"]["reached"]:
                 probe = call(
                     "POST",
                     "/tables/wal_windows/query",
@@ -2111,8 +2111,8 @@ def test_cold_indexed_iceberg_queries_use_publication_file_navigation(
         )
         deadline = time.monotonic() + 300
         while not call("GET", "/tables/cold_navigation/indexes/body_text")["status"][
-            "readiness"
-        ]["queryable"]:
+            "milestones"
+        ]["queryable"]["reached"]:
             assert time.monotonic() < deadline, server.debug_logs()
             time.sleep(0.1)
         for path in (root / "buckets/antfly/objects/metadata").glob("*.avro"):

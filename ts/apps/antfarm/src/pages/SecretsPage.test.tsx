@@ -6,6 +6,10 @@ vi.mock("../hooks/use-api-config", () => ({
   useApiConfig: () => ({ apiUrl: "http://localhost:8080" }),
 }));
 
+vi.mock("../hooks/use-auth", () => ({
+  useAuth: () => ({ credentials: null }),
+}));
+
 const entries = [
   { key: "native.token", status: "configured_file", source: "native", managed: true },
   { key: "external.token", status: "configured_file", source: "platform", managed: false },

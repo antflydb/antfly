@@ -1,0 +1,138 @@
+{
+  "pages": [
+    {
+      "id": "486",
+      "pdf": "486.pdf",
+      "image": "486-auto.png",
+      "native_text": "486-native.txt",
+      "sha256": "0792b6e364078d221c30f123d4ff5983ef2ecf7dee92022a34d201ad7c835ad3",
+      "body": [
+        "2021-00585 Item 3 Matchmaker Images.pdf",
+        "EFTA02730569"
+      ],
+      "numbers": [
+        "00585",
+        "EFTA02730569"
+      ],
+      "regions": [
+        [
+          129,
+          1334,
+          620,
+          1407
+        ],
+        [
+          1053,
+          1629,
+          1275,
+          1688
+        ]
+      ],
+      "observed_auto_route": "full",
+      "window_sha256": "8acd63b8c47d916973c15eda6c32b0a02036bc8b67a57e1083a848412cf7a9fa",
+      "window_page": 9
+    },
+    {
+      "id": "741",
+      "pdf": "741.pdf",
+      "image": "741-auto.png",
+      "native_text": "741-native.txt",
+      "sha256": "a2d26c4089e85df008503f854dfb2f30073eaf51a3cc8fca82ecfb31fc5dbb2d",
+      "body": [
+        "2021-00585 Item 3 Matchmaker Images.pdf",
+        "EFTA02730828"
+      ],
+      "numbers": [
+        "00585",
+        "EFTA02730828"
+      ],
+      "regions": [
+        [
+          129,
+          1334,
+          620,
+          1407
+        ],
+        [
+          1053,
+          1629,
+          1275,
+          1688
+        ]
+      ],
+      "observed_auto_route": "full",
+      "window_sha256": "79b9d8f183e309fcf59cfd86f10101e96788b1a03f513d614e030a484b210121",
+      "window_page": 13
+    },
+    {
+      "id": "mixed",
+      "pdf": "mixed.pdf",
+      "image": "mixed-auto.png",
+      "native_text": "mixed-native.txt",
+      "sha256": "e0a9b8fda5a45d38d97b5c0720d465afe6e064f7b42c13318aaabd95e4da28c7",
+      "body": [
+        "Ledger 1042.75",
+        "Orchard delivery 391.62"
+      ],
+      "numbers": [
+        "1042.75",
+        "391.62"
+      ],
+      "regions": [
+        [
+          52,
+          229,
+          989,
+          958
+        ]
+      ],
+      "observed_auto_route": "native"
+    },
+    {
+      "id": "hidden",
+      "pdf": "hidden.pdf",
+      "image": "hidden-auto.png",
+      "native_text": "hidden-native.txt",
+      "sha256": "e0a9b8fda5a45d38d97b5c0720d465afe6e064f7b42c13318aaabd95e4da28c7",
+      "body": [
+        "Ledger 1042.75",
+        "Orchard delivery 391.62"
+      ],
+      "numbers": [
+        "1042.75",
+        "391.62"
+      ],
+      "regions": [
+        [
+          52,
+          229,
+          989,
+          958
+        ]
+      ],
+      "observed_auto_route": "native"
+    },
+    {
+      "id": "decoration",
+      "pdf": "decoration.pdf",
+      "image": "decoration-auto.png",
+      "native_text": "decoration-native.txt",
+      "sha256": "09b710a1b1f5d435fac51950e118fd930462a802d4b4e7c69e383409b1254eb0",
+      "body": [
+        "Ledger 1042.75"
+      ],
+      "numbers": [
+        "1042.75"
+      ],
+      "regions": [
+        [
+          52,
+          229,
+          989,
+          958
+        ]
+      ],
+      "observed_auto_route": "native"
+    }
+  ]
+}

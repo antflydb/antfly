@@ -1,7 +1,7 @@
 # Grep document contract
 
 Native Zig source-document v1 validation and exact miss-accounting primitives,
-shared by antfly-grep and the query response owner. The library has no runtime
+shared by grepaf and the query response owner. The library has no runtime
 or build dependency beyond Zig's standard library.
 
 `Scan.validate` bounds request literals and field paths. `certify` validates a

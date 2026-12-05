@@ -80,7 +80,7 @@ class QueryDiagnosticTest(unittest.TestCase):
         self.assertFalse(ready({}))
         payload = {
             "status": {
-                "readiness": {"state": "ready"},
+                "readiness_state": "ready",
                 "backfill_active": False,
                 "dense_publish_pending": False,
                 "dense_vector_projection_pending": False,

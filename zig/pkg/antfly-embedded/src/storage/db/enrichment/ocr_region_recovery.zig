@@ -29,7 +29,54 @@ pub const Box = struct {
     }
 };
 
-pub const Plan = struct { boxes: [max_regions]Box = undefined, count: usize = 0 };
+pub const Plan = struct {
+    boxes: [max_regions]Box = undefined,
+    count: usize = 0,
+    require_text_per_band: bool = false,
+
+    /// A detector needs context around small marks beside table rules. Bound
+    /// each observation by the gap to its neighbors so no glyph is read twice
+    /// and the total sampled area cannot exceed one page.
+    pub fn readerContext(self: *const Plan, i: usize, width: u32, height: u32) Box {
+        const ink = self.boxes[i];
+        const row_top = if (i == 0) 0 else self.boxes[i - 1].bottom + (ink.top -| self.boxes[i - 1].bottom) / 2;
+        const row_bottom = if (i + 1 == self.count) height else ink.bottom + (self.boxes[i + 1].top -| ink.bottom) / 2;
+        const w = @min(width, @max(ink.right - ink.left, width / 3));
+        const h = @min(row_bottom - row_top, @max(ink.bottom - ink.top, height / 12));
+        const x = @min(width - w, ink.left -| ((w - (ink.right - ink.left)) / 2));
+        const y = @max(row_top, @min(row_bottom - h, ink.top -| ((h - (ink.bottom - ink.top)) / 2)));
+        return .{ .left = x, .right = x + w, .top = y, .bottom = y + h };
+    }
+
+    pub fn hasReferenceForBands(self: Plan, reference: []const u8) bool {
+        if (!self.require_text_per_band) return true;
+        var tokens = std.mem.tokenizeAny(u8, reference, &std.ascii.whitespace);
+        for (0..self.count) |_| _ = tokens.next() orelse return false;
+        return true;
+    }
+};
+
+/// Keep the outline of each band without retaining any page-sized scratch.
+fn addRow(bands: *Plan, left: u32, right: u32, y: u32, gap: u32, limit: u8) bool {
+    if (bands.count == 0 or y - bands.boxes[bands.count - 1].bottom >= gap) {
+        if (bands.count == limit) return false;
+        bands.boxes[bands.count] = .{ .left = left, .right = right, .top = y, .bottom = y + 1 };
+        bands.count += 1;
+    } else {
+        const box = &bands.boxes[bands.count - 1];
+        box.left = @min(box.left, left);
+        box.right = @max(box.right, right);
+        box.bottom = y + 1;
+    }
+    return true;
+}
+
+fn padBox(box: *Box, width: u32, height: u32, pad: u32) void {
+    box.left -|= pad;
+    box.top -|= pad;
+    box.right = @min(width, box.right +| pad);
+    box.bottom = @min(height, box.bottom +| pad);
+}
 
 /// Scan a validated RGBA raster a row at a time. Exact white and fully
 /// transparent pixels are the only pixels eligible for omission. Noise,
@@ -41,6 +88,9 @@ pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8,
     var result = Plan{};
     var marks: u64 = 0;
     const gap = @max(8, height / 32);
+    const dense_gap = @max(8, height / 64);
+    var separated = Plan{ .require_text_per_band = true };
+    var fits = true;
     for (0..height) |y| {
         if (y % 32 == 0) try owner.check();
         const row = rgba[y * stride ..][0..row_bytes];
@@ -54,20 +104,19 @@ pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8,
             right = @intCast(x + 1);
         }
         if (right == 0) continue;
-        if (result.count == 0 or y - result.boxes[result.count - 1].bottom >= gap) {
-            if (result.count == limit) return null;
-            result.boxes[result.count] = .{ .left = left, .right = right, .top = @intCast(y), .bottom = @intCast(y + 1) };
-            result.count += 1;
-        } else {
-            const box = &result.boxes[result.count - 1];
-            box.left = @min(box.left, left);
-            box.right = @max(box.right, right);
-            box.bottom = @intCast(y + 1);
-        }
+        if (!addRow(&result, left, right, @intCast(y), gap, limit)) return null;
+        if (fits) fits = addRow(&separated, left, right, @intCast(y), dense_gap, limit);
     }
     if (result.count == 0) return null;
     const page_area = @as(u64, width) * height;
-    if (marks > page_area / 3) return null;
+    if (marks > page_area / 3) {
+        // A photograph and a footer can be independent reader inputs. Only
+        // separate at fully blank rows. Keep the whole photograph, including
+        // writing inside it. Disjoint padded bands bound total input to one page.
+        if (!fits or separated.count < 2) return null;
+        for (separated.boxes[0..separated.count]) |*box| padBox(box, width, height, @min(16, dense_gap / 2));
+        return separated;
+    }
     // A ruled form can connect many text lines into one tall band. Partition
     // it at low-ink seams. Overlap protects glyphs at each seam. The final
     // transcript still has to match in order, including across overlaps.
@@ -106,10 +155,7 @@ pub fn plan(rgba: []const u8, width: u32, height: u32, stride: usize, limit: u8,
     const pad = @min(16, gap / 2);
     var pixels: u64 = 0;
     for (strips.boxes[0..strips.count]) |*box| {
-        box.left -|= pad;
-        box.top -|= pad;
-        box.right = @min(width, box.right +| pad);
-        box.bottom = @min(height, box.bottom +| pad);
+        padBox(box, width, height, pad);
         const area = @as(u64, box.right - box.left) * (box.bottom - box.top);
         if (area > page_area / 2) return null;
         pixels += area;
@@ -143,6 +189,62 @@ pub const Corroboration = struct {
         return self.matched and remaining.next() == null;
     }
 };
+
+/// A candidate can locate a retained phrase only when its complete words
+/// occur exactly once. UTF-8 offsets always index the original page text.
+pub fn uniqueSourceSpan(alloc: std.mem.Allocator, source: []const u8, candidate: []const u8) !?[2]u32 {
+    if (candidate.len == 0 or candidate.len > source.len or candidate.len > std.math.maxInt(u32)) return null;
+    // Reuse matched prefixes when a repeated phrase overlaps itself. Even
+    // matches inside long unbroken words must cost only one page scan.
+    var short: [128]u32 = undefined;
+    const prefix = if (candidate.len <= short.len) short[0..candidate.len] else try alloc.alloc(u32, candidate.len);
+    defer if (candidate.len > short.len) alloc.free(prefix);
+    prefix[0] = 0;
+    var matched: u32 = 0;
+    for (candidate[1..], 1..) |byte, i| {
+        while (matched > 0 and byte != candidate[matched]) matched = prefix[matched - 1];
+        if (byte == candidate[matched]) matched += 1;
+        prefix[i] = matched;
+    }
+    matched = 0;
+    var found: ?[2]u32 = null;
+    for (source, 0..) |byte, i| {
+        while (matched > 0 and byte != candidate[matched]) matched = prefix[matched - 1];
+        if (byte == candidate[matched]) matched += 1;
+        if (matched < candidate.len) continue;
+        matched = prefix[matched - 1];
+        const end = i + 1;
+        const start = end - candidate.len;
+        if (start != 0 and !std.ascii.isWhitespace(source[start - 1])) continue;
+        if (end != source.len and !std.ascii.isWhitespace(source[end])) continue;
+        if (found != null) return null;
+        const to = std.math.cast(u32, end) orelse return null;
+        found = .{ @intCast(start), to };
+    }
+    return found;
+}
+
+/// The same source bytes cannot belong to two disjoint locations.
+pub fn conflictsWithRegion(candidate: anytype, observed: @TypeOf(candidate)) bool {
+    if (candidate.span[1] <= observed.span[0] or observed.span[1] <= candidate.span[0]) return false;
+    const c = candidate.bbox;
+    const o = observed.bbox;
+    return c[2] <= o[0] or o[2] <= c[0] or c[3] <= o[1] or o[3] <= c[1];
+}
+
+test "partial generation grounds only unique complete words in retained text" {
+    const region: struct { span: [2]u32, bbox: [4]f64 } = .{ .span = .{ 2, 7 }, .bbox = .{ 0, 10, 20, 20 } };
+    try std.testing.expect(conflictsWithRegion(region, .{ .span = .{ 0, 8 }, .bbox = .{ 0, 50, 20, 60 } }));
+    try std.testing.expect(!conflictsWithRegion(region, .{ .span = .{ 7, 8 }, .bbox = .{ 0, 50, 20, 60 } }));
+    try std.testing.expect(!conflictsWithRegion(region, .{ .span = .{ 0, 8 }, .bbox = .{ 0, 9, 30, 21 } }));
+    try std.testing.expectEqual([2]u32{ 3, 8 }, (try uniqueSourceSpan(std.testing.allocator, "é label later", "label")).?);
+    for ([_][]const u8{ "echo", "pref", "guess", "" }) |candidate|
+        try std.testing.expect((try uniqueSourceSpan(std.testing.allocator, "echo echo prefix", candidate)) == null);
+    try std.testing.expect((try uniqueSourceSpan(std.testing.allocator, "a a a", "a a")) == null);
+    const repeated: [256]u8 = @splat('a');
+    const source = repeated ++ repeated ++ " " ++ repeated;
+    try std.testing.expectEqual([2]u32{ 513, 769 }, (try uniqueSourceSpan(std.testing.allocator, source, &repeated)).?);
+}
 
 fn corroborated(expected: []const u8, actual: []const u8) bool {
     var check = Corroboration.init(expected);
@@ -202,4 +304,43 @@ test "sparse ruled forms use bounded overlapping crops and require every referen
     try std.testing.expect(!reference.complete());
     try std.testing.expect(reference.accept("12") and reference.complete());
     try std.testing.expect(!reference.accept("extra"));
+}
+
+test "dense photograph and footer require separate complete bands within the reader budget" {
+    const Owner = struct {
+        pub fn check(_: @This()) !void {}
+    };
+    const width = 192;
+    const height = 512;
+    var rgba: [width * height * 4]u8 = @splat(255);
+    for (4..480) |y| for (0..width) |x| {
+        rgba[(y * width + x) * 4 + 1] = 32;
+    };
+    rgba[(489 * width + 178) * 4] = 0;
+    const p = (try plan(&rgba, width, height, width * 4, 2, Owner{})).?;
+    try std.testing.expectEqual(@as(usize, 2), p.count);
+    try std.testing.expect(!p.hasReferenceForBands("FOOTER"));
+    try std.testing.expect(p.hasReferenceForBands("LABEL FOOTER"));
+    try std.testing.expect(p.boxes[0].right == width and p.boxes[0].top <= 4 and p.boxes[0].bottom >= 480);
+    try std.testing.expect(p.boxes[1].left <= 178 and p.boxes[1].right > 178 and p.boxes[1].top <= 489 and p.boxes[1].bottom > 489);
+    try std.testing.expect(p.boxes[0].bottom <= p.boxes[1].top);
+    try std.testing.expect((try plan(&rgba, width, height, width * 4, 1, Owner{})) == null);
+    // A faint line across the gutter joins the two bands.
+    for (480..489) |y| rgba[(y * width + 12) * 4] = 254;
+    try std.testing.expect((try plan(&rgba, width, height, width * 4, 5, Owner{})) == null);
+}
+
+test "ruled reader context preserves each band and never includes neighboring text" {
+    var p = Plan{ .count = 3 };
+    p.boxes[0] = .{ .left = 9, .right = 17, .top = 0, .bottom = 6 };
+    p.boxes[1] = .{ .left = 40, .right = 80, .top = 14, .bottom = 29 };
+    p.boxes[2] = .{ .left = 888, .right = 900, .top = 880, .bottom = 900 };
+    var last: u32 = 0;
+    for (p.boxes[0..p.count], 0..) |ink, i| {
+        const c = p.readerContext(i, 900, 900);
+        try std.testing.expect(c.top >= last and c.top <= ink.top and c.bottom >= ink.bottom and c.bottom <= 900);
+        try std.testing.expect(c.left <= ink.left and c.right >= ink.right and c.right <= 900);
+        try std.testing.expectEqual(@as(u32, 300), c.right - c.left);
+        last = c.bottom;
+    }
 }

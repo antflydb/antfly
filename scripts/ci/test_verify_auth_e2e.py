@@ -157,7 +157,7 @@ class AuthArtifactInstallationTests(unittest.TestCase):
                         "antfly",
                         {
                             "zig-out/bin/antfly": b"server",
-                            "zig-out/bin/antfly-grep": b"grep",
+                            "zig-out/bin/grepaf": b"grep",
                         },
                     ),
                 ):

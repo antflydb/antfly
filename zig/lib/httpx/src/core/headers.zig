@@ -253,6 +253,7 @@ pub const Headers = struct {
     /// Creates a deep copy of the headers.
     pub fn clone(self: *const Self, allocator: Allocator) !Headers {
         var new_headers = Headers.init(allocator);
+        errdefer new_headers.deinit();
         for (self.entries.items) |entry| {
             try new_headers.append(entry.name, entry.value);
         }
@@ -565,4 +566,20 @@ test "Headers Connection close detection" {
 
     try headers.set("Connection", "close");
     try std.testing.expect(!headers.isKeepAlive(.HTTP_1_1));
+}
+
+test "header clone releases its initialized prefix on allocation failure" {
+    const Case = struct {
+        fn run(alloc: Allocator, source: *Headers) !void {
+            var copy = try source.clone(alloc);
+            defer copy.deinit();
+            try std.testing.expectEqualStrings("two", copy.get("second").?);
+        }
+    };
+    var source = Headers.init(std.testing.allocator);
+    defer source.deinit();
+    try source.append("first", "one");
+    try source.appendBorrowed("second", "two");
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{&source});
+    try std.testing.expectEqualStrings("one", source.get("first").?);
 }

@@ -631,9 +631,6 @@ fn parseSearchRequest(alloc: std.mem.Allocator, request: std.json.Value) !db_mod
     if (request.object.get("merge_config")) |merge_config| {
         result.merge_config = try parseMergeConfig(alloc, merge_config);
     }
-    if (request.object.get("expand_strategy")) |expand_strategy| {
-        result.expand_strategy = parseExpandStrategy(expand_strategy.string);
-    }
 
     if (request.object.get("query")) |query| {
         result.query = try parseLegacyQuery(alloc, query, result.limit);
@@ -955,11 +952,6 @@ fn parseWeightMode(kind: []const u8) antfly.paths.PathWeightMode {
 fn parseFusionStrategy(kind: []const u8) antfly.fusion.FusionStrategy {
     if (std.mem.eql(u8, kind, "rsf")) return .rsf;
     return .rrf;
-}
-
-fn parseExpandStrategy(kind: []const u8) antfly.graph_query.ExpandStrategy {
-    if (std.mem.eql(u8, kind, "intersection")) return .intersection;
-    return .@"union";
 }
 
 fn parseReturnMode(kind: []const u8) db_mod.types.ReturnMode {

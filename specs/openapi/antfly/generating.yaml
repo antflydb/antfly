@@ -157,15 +157,13 @@ components:
       $ref: "../shared/generating.yaml#/components/schemas/ChainLink"
 
     ClassificationStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: |
         Configuration for the classification step. This step analyzes the query,
         selects the optimal retrieval strategy, and generates semantic transformations.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: "Compatibility switch. The step is enabled when this object is present; omit the step to disable it."
         with_reasoning:
           type: boolean
           default: false
@@ -178,15 +176,13 @@ components:
           description: "Override semantic query mode selection."
 
     GenerationStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: |
         Configuration for the generation step. This step generates the final
         response from retrieved documents using the reasoning as context.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: "Compatibility switch. The step is enabled when this object is present; omit the step to disable it."
         generator:
           $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
           description: "Canonical generator configuration for this step. When omitted, the top-level request generator is used."
@@ -204,15 +200,13 @@ components:
           example: "Be concise and technical. Include code examples where relevant."
 
     FollowupStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: |
         Configuration for deterministic follow-up suggestions derived from the
         original query and the standard Antfly follow-up templates.
       properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: "Compatibility switch. The step is enabled when this object is present; omit the step to disable it."
         count:
           type: integer
           default: 3
@@ -221,15 +215,13 @@ components:
           description: "Number of follow-up questions to generate"
 
     ConfidenceStepConfig:
+      x-go-type-skip-optional-pointer: false
       type: object
+      additionalProperties: false
       description: |
         Configuration for confidence assessment. Evaluates answer quality and
         resource relevance. Can use a model calibrated for scoring tasks.
-      properties:
-        enabled:
-          type: boolean
-          deprecated: true
-          description: "Compatibility switch. The step is enabled when this object is present; omit the step to disable it."
+      properties: {}
 
     # Shared retrieval-agent message and tool types.
 

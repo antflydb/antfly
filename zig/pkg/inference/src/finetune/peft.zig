@@ -17,7 +17,7 @@ const std = @import("std");
 const compat = @import("../io/compat.zig");
 const c_file = @import("../util/c_file.zig");
 const safetensors = @import("../models/safetensors.zig");
-const weight_source = @import("../models/weight_source.zig");
+const dense_weight = @import("../models/dense_weight.zig");
 
 pub const trainable_token_adapter_config_file_name = "trainable_token_adapter_config.json";
 pub const trainable_token_adapter_checkpoint_file_name = "trainable_token_adapter.safetensors";
@@ -532,7 +532,7 @@ fn loadAdapterTensors(allocator: std.mem.Allocator, path: []const u8) ![]Adapter
         if (meta.dtype != .f32 and meta.dtype != .f16 and meta.dtype != .bf16) return error.UnsupportedAdapterDType;
         var raw = try reader.readTensor(name);
         defer raw.deinit();
-        var tensor = if (raw.dtype == .f32) raw else try weight_source.convertToF32(allocator, &raw);
+        var tensor = if (raw.dtype == .f32) raw else try dense_weight.convertToF32(allocator, &raw);
         defer if (raw.dtype != .f32) tensor.deinit();
 
         const values = try copyF32TensorData(allocator, tensor.data);
@@ -593,7 +593,7 @@ pub fn composeAdapterSafetensors(
             if (meta.dtype != .f32 and meta.dtype != .f16 and meta.dtype != .bf16) return error.UnsupportedAdapterDType;
             var raw = try reader.readTensor(name);
             defer raw.deinit();
-            var tensor = if (raw.dtype == .f32) raw else try weight_source.convertToF32(allocator, &raw);
+            var tensor = if (raw.dtype == .f32) raw else try dense_weight.convertToF32(allocator, &raw);
             defer if (raw.dtype != .f32) tensor.deinit();
 
             const values = try copyF32TensorData(allocator, tensor.data);

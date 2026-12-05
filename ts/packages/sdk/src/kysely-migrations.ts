@@ -72,11 +72,9 @@ export async function prepareKyselyMigrationTables<DB>(
 }
 
 /** Private bootstrap view: Kysely needs only its own table names before loading migrations. */
-export function createMigrationBootstrap<DB>(
-  full: DatabaseIntrospector,
-  connection: Kysely<DB>,
+export function createMigrationBootstrap(
   options: PrepareKyselyMigrationTablesOptions & Pick<MigratorProps, "provider">
-): { introspector: DatabaseIntrospector; provider: MigratorProps["provider"] } {
+) {
   let preflight = true;
   const namespace = options.migrationTableSchema ?? "public";
   const names = [
@@ -84,7 +82,10 @@ export function createMigrationBootstrap<DB>(
     options.migrationLockTableName ?? DEFAULT_MIGRATION_LOCK_TABLE,
   ];
   return {
-    introspector: {
+    introspector: (
+      connection: Kysely<unknown>,
+      full: DatabaseIntrospector
+    ): DatabaseIntrospector => ({
       getSchemas: () => full.getSchemas(),
       async getTables(metadataOptions) {
         if (!preflight) return full.getTables(metadataOptions);
@@ -104,7 +105,7 @@ export function createMigrationBootstrap<DB>(
         }
         return tables;
       },
-    },
+    }),
     provider: {
       async getMigrations() {
         // Restore the complete, fresh introspector before ANY application

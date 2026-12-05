@@ -43,6 +43,32 @@ test "compiled PDF native retained analysis and fork cache" {
     try std.testing.expectEqualStrings(text.text, child_text);
     try std.testing.expectError(error.PageOutOfRange, doc.extractPageTextAlloc(99));
 }
+test "compiled PDF native report preserves page errors and templates require complete text" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/pdf/testdata/page-quality/failed-middle.pdf", a, .limited(1024 * 1024));
+    defer a.free(bytes);
+    var doc = try pdf.reader.Reader.init(a, bytes);
+    defer doc.deinit();
+    var report = try doc.extractPlainTextReportAlloc();
+    defer report.deinit(a);
+    try std.testing.expectEqual(@as(usize, 3), report.pages.len);
+    try std.testing.expectEqual(error.NotAStream, report.pages[1].failure.?);
+    const last = report.pages[2];
+    try std.testing.expectEqual(@as(usize, 3), last.number);
+    try std.testing.expectEqualStrings("Searchable text from distinct page 3.\n", report.text[last.start..last.end]);
+    try std.testing.expectError(error.NotAStream, pdf.Backend.native().extractText(a, bytes));
+}
+
+test "compiled PDF native transfers glyph mapping diagnostics" {
+    const a = std.testing.allocator;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "lib/pdf/testdata/xref-incremental.pdf", a, .limited(1024 * 1024));
+    defer a.free(bytes);
+    var doc = try pdf.reader.Reader.init(a, bytes);
+    defer doc.deinit();
+    var page = try doc.extractPageTextAnalysisAlloc(1);
+    defer page.deinit(a);
+    try std.testing.expectEqual(pdf.reader.GlyphMappings{ .fallback = 7 }, page.diagnostics.glyph_mappings.?);
+}
 test "compiled PDF native batch PNG raster and prepared plans" {
     const a = std.testing.allocator;
     const bytes = try fixture(a);

@@ -121,7 +121,14 @@ pub const Runtime = struct {
         }
         var source = try checkpoint.Checkpoint.openFiles(a, manifest.config_path orelse return error.NoModelFileFound, manifest.inkling2_shard_path orelse return error.NoModelFileFound);
         defer source.deinit();
-        return loadCheckpoint(a, &source);
+        const session = try loadCheckpoint(a, &source);
+        errdefer session.close();
+        const self: *Runtime = @ptrCast(@alignCast(session.ptr));
+        if (manifest.inkling2_adapter_config_path) |config| {
+            try @import("inkling2_adapter_metal.zig").attachFiles(a, &self.model, config, manifest.inkling2_adapter_weights_path orelse return error.IncompleteInkling2Adapter);
+            self.resident_bytes = self.model.residentBytes() + if (self.vision) |*vision| vision.residentBytes() else 0;
+        }
+        return session;
     }
 
     pub fn loadCheckpoint(a: std.mem.Allocator, source: *const checkpoint.Checkpoint) !backends.Session {

@@ -4318,7 +4318,7 @@ test "server index status reports ready for converged plural-source dense artifa
             const encoded = try @import("../api/indexes.zig").encodeSingleIndexLookup(alloc, "dv_document_chunks", config, &local_statuses);
             defer alloc.free(encoded);
             try @import("antfly-json").testing.expectSubsetJsonText(alloc,
-                \\{"status":{"backfill_state":"ready","backfill_active":false,"backfill_progress":1.0,"rebuilding":false,"dense_publish_pending":false,"publication":{"complete":true},"coverage":{"complete":true,"healthy":true},"readiness":{"state":"ready","pending_reasons":[],"sources":[{"artifact":"document_chunk_dense_v1","state":"ready","pending_reasons":[]}]},"milestones":{"complete":{"reached":true}}}}
+                \\{"status":{"backfill_state":"ready","backfill_active":false,"backfill_progress":1.0,"rebuilding":false,"dense_publish_pending":false,"publication":{"complete":true},"coverage":{"complete":true,"healthy":true},"milestones":{"complete":{"reached":true}},"readiness_state":"ready","pending_reasons":[],"sources":[{"artifact":"document_chunk_dense_v1","state":"ready","pending_reasons":[]}]}}
             , encoded);
         }
     };
@@ -4811,4 +4811,114 @@ test "server Cypher ordered transaction resolution bypasses retrying producer vi
     try std.testing.expectEqualDeep(entry, (try db.orderedApplyReceipt()).?);
     try std.testing.expectEqual(transactions_mod.TxnStatus.committed, try db.getTransactionStatus(txn_id));
     try std.testing.expectError(error.EnrichmentRetryInProgress, db.runEnrichmentUntil(db.core.nextDerivedSequence()));
+}
+
+test "local transaction recovery outbox retirement preserves partial acknowledgement and fenced debt" {
+    const contract = @import("antfly_local_sources").storage_db_replication_contract;
+    const Outbox = @import("antfly_local_sources").storage_db_durable_outbox;
+    const Failure = enum { replay_reply_loss, fence_after_reply, fence_at_cleanup_apply };
+    const Fixture = struct {
+        db: *DB,
+        transition: *std.atomic.Mutex,
+        failure: ?Failure,
+        closed: bool = false,
+        appended: usize = 0,
+        completed: usize = 0,
+
+        fn next(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn identity(_: *anyopaque) contract.Publisher.Identity {
+            return .{ .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+        }
+        fn publish(mirror: contract.AsyncEffectMirror, kind: Outbox.Kind, payload: []const u8, _: doc_identity.Namespace) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try std.testing.expectEqualStrings(if (kind == .batch) "batch-debt" else "replay-debt", payload);
+            self.appended += 1;
+            return if (kind == .batch) 1 else 2;
+        }
+        fn recover(_: contract.AsyncEffectMirror, _: Outbox.Kind, _: Outbox.DurableReplicationOutbox, _: doc_identity.Namespace) !u64 {
+            return error.UnexpectedOutboxRecovery;
+        }
+        fn preflight(_: contract.AsyncEffectMirror, _: bool) !void {}
+        fn complete(mirror: contract.AsyncEffectMirror, lsn: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try std.testing.expectEqual(self.completed + 1, self.appended);
+            try std.testing.expect(self.transition.tryLock());
+            self.transition.unlock();
+            try std.testing.expect(self.db.core.apply_mutex.tryLockShared());
+            self.db.core.apply_mutex.unlockShared();
+            self.completed += 1;
+            if (self.failure == .replay_reply_loss and lsn == 2) return error.InjectedOutboxReplyLoss;
+            if (self.failure == .fence_after_reply) self.closed = true;
+        }
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            // Close when cleanup has obtained the exclusive apply fence. The
+            // post-grant check must reject deletion, including on empty retries.
+            if (self.failure == .fence_at_cleanup_apply and self.completed != 0) {
+                if (self.db.core.apply_mutex.tryLockShared()) self.db.core.apply_mutex.unlockShared() else self.closed = true;
+            }
+            if (self.closed) return error.Forbidden;
+        }
+        fn publisher(self: *@This()) contract.Publisher {
+            return .{ .ptr = self, .vtable = &.{ .next_lsn = next, .identity = identity, .publish = publish, .recover = recover, .preflight = preflight, .complete = complete } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    for ([_]Failure{ .replay_reply_loss, .fence_after_reply, .fence_at_cleanup_apply }) |failure| {
+        var directory = try TestDirectory.init("transaction-outbox-retirement");
+        defer directory.cleanup();
+        var db = try DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+        defer db.close();
+        const txn = try db.beginTransaction(1_000);
+        try db.commitTransaction(txn, 2_000);
+        const batch_key = transactions_mod.makeTransactionReplicationBatchOutboxKey(txn);
+        const replay_key = transactions_mod.makeTransactionReplicationReplayOutboxKey(txn);
+        // Model durable obligations surviving a restart before notification.
+        try db.core.store.putBatch(&.{ .{ .key = &batch_key, .value = "batch-debt" }, .{ .key = &replay_key, .value = "replay-debt" } }, &.{});
+        var transition: std.atomic.Mutex = .unlocked;
+        var fixture: Fixture = .{ .db = &db, .transition = &transition, .failure = failure };
+        const mirror: contract.AsyncEffectMirror = .{ .publisher = fixture.publisher(), .transition_mutex = &transition, .requirements = .{ .synchronous = true, .durable_outbox = true } };
+        db.local_execution.replication_async_batch_mirror = mirror;
+        db.local_execution.replication_async_effect_mirror = mirror;
+        db.local_execution.replication_write_gate = .{ .borrowed = .{ .ptr = &fixture, .check_fn = Fixture.check } };
+        defer {
+            db.local_execution.replication_async_batch_mirror = null;
+            db.local_execution.replication_async_effect_mirror = null;
+            db.local_execution.replication_write_gate = null;
+        }
+        try std.testing.expectError(if (failure == .replay_reply_loss) error.InjectedOutboxReplyLoss else error.Forbidden, db.flushTransactionReplicationOutbox(txn));
+        try std.testing.expectEqual(transactions_mod.TxnStatus.committed, try db.getTransactionStatus(txn));
+        var pending = try db.core.loadTransactionReplicationOutbox(alloc, txn);
+        defer pending.deinit(alloc);
+        try std.testing.expectEqual(failure != .replay_reply_loss, pending.batch_payload != null);
+        try std.testing.expect(pending.replay_payload != null);
+        try std.testing.expectEqual(@as(usize, if (failure == .replay_reply_loss) 2 else 1), fixture.completed);
+        if (failure == .fence_at_cleanup_apply) {
+            const key = Outbox.replication_batch_outbox_key;
+            try db.core.store.putBatch(&.{.{ .key = key, .value = "debt" }}, &.{});
+            fixture.closed = false;
+            try std.testing.expectError(error.Forbidden, db.clearDurableReplicationOutbox(key));
+            const debt = try db.core.store.get(alloc, key);
+            defer alloc.free(debt);
+            try std.testing.expectEqualStrings("debt", debt);
+            fixture.failure = null;
+            fixture.closed = false;
+            db.async_context.primary_replication_append_pending.store(true, .release);
+            defer db.async_context.primary_replication_append_pending.store(false, .release);
+            try db.clearDurableReplicationOutbox(key);
+            try std.testing.expectError(error.NotFound, db.core.store.get(alloc, key));
+        }
+        fixture.failure = null;
+        fixture.closed = false;
+        fixture.appended = 0;
+        fixture.completed = 0;
+        const expected_appends: usize = if (pending.batch_payload == null) 1 else 2;
+        try db.flushTransactionReplicationOutbox(txn);
+        try std.testing.expectEqual(expected_appends, fixture.completed);
+        var remaining = try db.core.loadTransactionReplicationOutbox(alloc, txn);
+        defer remaining.deinit(alloc);
+        try std.testing.expect(remaining.batch_payload == null and remaining.replay_payload == null);
+    }
 }

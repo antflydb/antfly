@@ -51,7 +51,7 @@ export async function instantiateAntflyInferenceWasm(root, options = {}) {
     memoryModel,
     alloc(byteLen) {
       const ptr = abi.alloc(byteLen);
-      if (!ptr) throw new Error(`WASM alloc failed for ${byteLen} bytes`);
+      if (!ptr) throw abi.error(`WASM alloc failed for ${byteLen} bytes`);
       return ptr;
     },
     free(ptr, byteLen) {

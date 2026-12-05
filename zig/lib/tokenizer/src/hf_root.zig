@@ -15,6 +15,7 @@
 
 const tokenizer_mod = @import("inference_tokenizer");
 
+pub const qwen_marks_byte_level_split_regex = tokenizer_mod.hf.qwen_marks_byte_level_split_regex;
 pub const unicode_cased_byte_level_split_regex = tokenizer_mod.hf.unicode_cased_byte_level_split_regex;
 pub const HfTokenizer = tokenizer_mod.hf.HfTokenizer;
 

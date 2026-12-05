@@ -95,11 +95,15 @@ const ByteLevelPretokenizer = enum {
     /// Qwen3-VL. ByteLevel itself has `use_regex=false`; the preceding Split
     /// owns the pretoken boundaries.
     qwen,
+    qwen_with_marks,
     unicode_cased,
 };
 
 const qwen_byte_level_split_regex =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+pub const qwen_marks_byte_level_split_regex =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 pub const unicode_cased_byte_level_split_regex =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
@@ -1207,6 +1211,7 @@ pub const HfTokenizer = struct {
         const regex = pattern.object.get("Regex") orelse return .gpt2;
         if (regex != .string) return .gpt2;
         if (std.mem.eql(u8, regex.string, qwen_byte_level_split_regex)) return .qwen;
+        if (std.mem.eql(u8, regex.string, qwen_marks_byte_level_split_regex)) return .qwen_with_marks;
         if (std.mem.eql(u8, regex.string, unicode_cased_byte_level_split_regex)) return .unicode_cased;
         return .gpt2;
     }
@@ -8529,21 +8534,32 @@ fn qwenContractionLen(text: []const u8) ?usize {
     return null;
 }
 
+// Qwen4 includes Unicode combining marks in word runs. Keep older
+// tokenizer signatures on their original classification.
+fn splitCharAt(comptime word_marks: bool, text: []const u8, pos: usize) Gpt2Char {
+    const c = gpt2CharAt(text, pos);
+    if (word_marks and c.class == .other and c.len > 1) {
+        const cp = std.unicode.utf8Decode(text[pos..][0..c.len]) catch return c;
+        if (unicode_classes.caseOverride(cp) == .mark) return .{ .class = .letter, .len = c.len };
+    }
+    return c;
+}
+
 /// Return the next boundary for Qwen3-VL's exact Split regex. Keeping this
 /// scanner separate from GPT-2 is important: Qwen emits one numeric codepoint
 /// per pretoken, permits one non-CR/LF prefix before a letter run, and attaches
 /// CR/LF runs to preceding punctuation. Those distinctions change BPE merges.
-fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
+fn qwenPreTokenEnd(comptime word_marks: bool, text: []const u8, start: usize) usize {
     std.debug.assert(start < text.len);
     if (qwenContractionLen(text[start..])) |contraction_len| {
         return start + contraction_len;
     }
 
-    const first = gpt2CharAt(text, start);
+    const first = splitCharAt(word_marks, text, start);
     if (first.class == .letter) {
         var end = start + first.len;
         while (end < text.len) {
-            const next = gpt2CharAt(text, end);
+            const next = splitCharAt(word_marks, text, end);
             if (next.class != .letter) break;
             end += next.len;
         }
@@ -8555,11 +8571,11 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     if (text[start] != '\r' and text[start] != '\n' and
         first.class != .number and next_start < text.len)
     {
-        const next = gpt2CharAt(text, next_start);
+        const next = splitCharAt(word_marks, text, next_start);
         if (next.class == .letter) {
             var end = next_start + next.len;
             while (end < text.len) {
-                const letter = gpt2CharAt(text, end);
+                const letter = splitCharAt(word_marks, text, end);
                 if (letter.class != .letter) break;
                 end += letter.len;
             }
@@ -8570,21 +8586,21 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     // \p{N} intentionally matches exactly one Unicode numeric codepoint.
     if (first.class == .number) return next_start;
 
-    return splitPunctuationOrSpaceEnd(text, start, first, false);
+    return splitPunctuationOrSpaceEnd(word_marks, text, start, first, false);
 }
 
-fn splitPunctuationOrSpaceEnd(text: []const u8, start: usize, first: Gpt2Char, slash_tail: bool) usize {
+fn splitPunctuationOrSpaceEnd(comptime word_marks: bool, text: []const u8, start: usize, first: Gpt2Char, slash_tail: bool) usize {
     const next_start = start + first.len;
     var punctuation_start = start;
     if (text[start] == ' ' and next_start < text.len and
-        gpt2CharAt(text, next_start).class == .other)
+        splitCharAt(word_marks, text, next_start).class == .other)
     {
         punctuation_start = next_start;
     }
-    if (gpt2CharAt(text, punctuation_start).class == .other) {
+    if (splitCharAt(word_marks, text, punctuation_start).class == .other) {
         var end = punctuation_start;
         while (end < text.len) {
-            const punctuation = gpt2CharAt(text, end);
+            const punctuation = splitCharAt(word_marks, text, end);
             if (punctuation.class != .other) break;
             end += punctuation.len;
         }
@@ -8601,7 +8617,7 @@ fn splitPunctuationOrSpaceEnd(text: []const u8, start: usize, first: Gpt2Char, s
         else
             null;
         while (end < text.len) {
-            const whitespace = gpt2CharAt(text, end);
+            const whitespace = splitCharAt(word_marks, text, end);
             if (whitespace.class != .whitespace) break;
             if (text[end] == '\r' or text[end] == '\n') {
                 last_crlf_end = end + whitespace.len;
@@ -8713,13 +8729,14 @@ fn unicodeCasedPreTokenEnd(text: []const u8, start: usize) usize {
         }
         return end;
     }
-    return splitPunctuationOrSpaceEnd(text, start, first, true);
+    return splitPunctuationOrSpaceEnd(false, text, start, first, true);
 }
 
 fn byteLevelSplitEnd(mode: ByteLevelPretokenizer, text: []const u8, start: usize) usize {
     return switch (mode) {
         .gpt2 => gpt2PreTokenEnd(text, start),
-        .qwen => qwenPreTokenEnd(text, start),
+        .qwen => qwenPreTokenEnd(false, text, start),
+        .qwen_with_marks => qwenPreTokenEnd(true, text, start),
         .unicode_cased => unicodeCasedPreTokenEnd(text, start),
     };
 }
@@ -12614,6 +12631,25 @@ test "isolated Sequence Split preserves Qwen whitespace through ByteLevel" {
     try std.testing.expectEqualStrings("Okay let see\n", text);
 }
 
+test "Qwen4 split keeps combining marks and repeated newlines in the release token boundaries" {
+    const a = std.testing.allocator;
+    const spec = try std.json.Stringify.valueAlloc(a, .{ .behavior = "Isolated", .invert = false, .pattern = .{ .Regex = qwen_marks_byte_level_split_regex } }, .{});
+    defer a.free(spec);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, spec, .{});
+    defer parsed.deinit();
+    const mode = HfTokenizer.splitByteLevelPretokenizer(parsed.value.object);
+    try std.testing.expectEqual(ByteLevelPretokenizer.qwen_with_marks, mode);
+    const input = "a\u{301} ?!\u{301}x\n\n56";
+    const expected = [_][]const u8{ "a\u{301}", " ?!", "\u{301}x", "\n\n", "5", "6" };
+    var at: usize = 0;
+    for (expected) |part| {
+        const end = byteLevelSplitEnd(mode, input, at);
+        try std.testing.expectEqualStrings(part, input[at..end]);
+        at = end;
+    }
+    try std.testing.expectEqual(input.len, at);
+}
+
 test "Qwen ByteLevel Split scanner matches reference regex boundaries" {
     const input = "We'RE QWEN42?\n<Document: Mars>\tOK  tail\r\n  ";
     const expected = [_][]const u8{
@@ -12636,7 +12672,7 @@ test "Qwen ByteLevel Split scanner matches reference regex boundaries" {
 
     var start: usize = 0;
     for (expected) |piece| {
-        const end = qwenPreTokenEnd(input, start);
+        const end = qwenPreTokenEnd(false, input, start);
         try std.testing.expectEqualStrings(piece, input[start..end]);
         start = end;
     }

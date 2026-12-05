@@ -533,7 +533,6 @@ fn buildPreflightStructuredFilterProbeRequest(req: types.SearchRequest) types.Se
     probe_req.reranker = null;
     probe_req.reranker_query_text = "";
     probe_req.pruner = null;
-    probe_req.expand_strategy = null;
     probe_req.return_mode = .parent;
     probe_req.max_chunks_per_parent = 0;
     probe_req.full_text = null;
@@ -736,11 +735,8 @@ fn computePreflightShardResultWindow(req: types.SearchRequest) u32 {
 }
 
 fn computePreflightRerankDocUpperBound(req: types.SearchRequest) u32 {
-    const cfg = req.reranker orelse return 0;
-    return if (cfg.top_n) |top_n|
-        @min(req.limit, top_n)
-    else
-        req.limit;
+    const reranker = req.reranker orelse return 0;
+    return reranker.candidate_count orelse req.offset +| req.limit;
 }
 
 test {

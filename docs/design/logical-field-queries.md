@@ -287,7 +287,7 @@ with measured candidates/source bytes. Explain must use the executable plan,
 not duplicate a separate routing implementation. Cost controls belong outside
 the matching expression. Existing physical field access remains an escape hatch.
 
-## antfly-grep
+## grepaf
 
 Use ordinary logical `contains` queries for provably necessary literals, followed
 by the CLI's final matcher. Let Antfly choose companions and verify values; no
@@ -314,12 +314,12 @@ execution path has been qualified.
 ## Implementation and qualification
 
 The native primary-backed planner implements the operations above, shared
-verification budgets and executable-plan profiling. Antfly-grep uses the ordinary
+verification budgets and executable-plan profiling. grepaf uses the ordinary
 logical query contract, and generated Go, TypeScript, Python and native models
 include the public types. Logical keyword sorting resolves the same source
 associations at both HTTP admission and database execution.
 
-The [qualification report](../../zig/pkg/antfly-grep/bench/results/README.md)
+The [qualification report](../../zig/pkg/grepaf/bench/results/README.md)
 pins source and binary hashes and records local CLI, native-contract, SDK and
 real-server HTTP checks. Qualification covers macOS and native one/three-shard
 HTTP execution, including retained remote storage views. It does not establish
@@ -327,7 +327,7 @@ new throughput guarantees, every external provider's original-value support,
 or Linux/Windows runtime qualification of these new server paths.
 
 
-[Verification reuse qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+[Verification reuse qualification](../../zig/pkg/grepaf/bench/results/README.md)
 pins the follow-up implementation and merged-main revision, final artifact hashes,
 all workload records, and native/HTTP/SDK checks. It covers named autocomplete
 mappings, unknown observed source associations, deleted-slot budgets, cache
@@ -340,7 +340,7 @@ analyzer, not the prefix-expanding index analyzer. A query for `distributed` mus
 not match `Dinosaur Bones` through the generated `di` token. Existing generated
 shingle/root analyzers retain their configured semantics.
 
-[Mixed streaming qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+[Mixed streaming qualification](../../zig/pkg/grepaf/bench/results/README.md)
 pins the merged source and artifacts, every trial, the initial slower literal
 control and the final optimized comparison. It covers the one-pass 4,096-document
 policy, both named autocomplete aliases, immutable pins across eviction/expiry,
@@ -400,7 +400,7 @@ make the merged metric version zero rather than suggesting complete coverage.
 These counters make batching and projection observable through actual HTTP
 requests, rather than relying only on callback fixtures.
 
-[Scalable verification qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+[Scalable verification qualification](../../zig/pkg/grepaf/bench/results/README.md)
 records native/HTTP checks, the reproducible optimized baseline, per-run CPU,
 first-result latency, throughput, memory and batching/projection/window controls.
 It retains the initial observations and benchmark-settling correction. Linux uses
@@ -445,7 +445,7 @@ server. Earlier variable trials and the rejected absolute-threshold observation
 remain separate from qualified comparisons.
 
 
-[Verification-cost qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+[Verification-cost qualification](../../zig/pkg/grepaf/bench/results/README.md)
 pins the final artifacts and source, both real process-upgrade/public-repair
 checks, native contracts and 14 CLI/server HTTP integrations per platform. It
 retains 16 primary benchmark configurations, a paired Linux comparison and all
@@ -462,14 +462,14 @@ and fleet-wide concurrency qualification remain separate work.
 
 ### Source-reader performance qualification
 
-`zig/pkg/antfly-grep/bench/logical_sources.py` compares pinned baseline/candidate artifacts, alternating execution order across rounds and retaining every HTTP trial. It runs a five-corpus latency/CPU/memory/window suite, including a selected-dominant source that declines projection and nested `grep.content` data, and a simultaneous-client suite with one/four clients by default. Each concurrent configuration restarts the server, records its first cold-process query, then records nine synchronized request groups with per-request latency, first-byte time, original verification work, group CPU and endpoint memory observations. Restart tests also verify projected reads after source updates. Endpoint RSS samples are not an allocation bound or peak RSS measurement.
+`zig/pkg/grepaf/bench/logical_sources.py` compares pinned baseline/candidate artifacts, alternating execution order across rounds and retaining every HTTP trial. It runs a five-corpus latency/CPU/memory/window suite, including a selected-dominant source that declines projection and nested `grep.content` data, and a simultaneous-client suite with one/four clients by default. Each concurrent configuration restarts the server, records its first cold-process query, then records nine synchronized request groups with per-request latency, first-byte time, original verification work, group CPU and endpoint memory observations. Restart tests also verify projected reads after source updates. Endpoint RSS samples are not an allocation bound or peak RSS measurement.
 
 Run the same driver on native hosts or inside CPU/memory constrained containers. Reports preserve the binary/driver/fixture hashes, corpus digest, controls and platform/quota information. `ANTFLY_BENCH_VALUE_SOURCE_FULL_READ=1` is a qualification-only control for the existing complete-source reader. Scalar and fixed batch controls remain independent. A process restart does not clear operating-system or device caches; these fixtures never claim cold-storage or independent physical-hardware results.
 
 
 On Linux, `--advise-file-cache` adds `fsync` and `POSIX_FADV_DONTNEED` advice only for regular files in the isolated fixture's own temporary root while its server is stopped. Symlinks and caller-supplied directories are ineligible. Each restart records advised file counts/bytes and process I/O counters before/after the first query and each warm group, including startup I/O. The advice is not a guarantee of device-cache eviction, and startup can reload pages. This supplies reproducible cache controls without a global cache-drop operation or a claim of physical cold-storage qualification.
 
-The [source-reader qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+The [source-reader qualification](../../zig/pkg/grepaf/bench/results/README.md)
 records 60 final configurations over pinned `cf71262234` artifacts: two reversed
 rounds of default, full-original, scalar and fixed-16/32/64 controls on macOS and
 a one-CPU/1 GiB native ARM64 Linux VM, followed by a two-CPU concurrency repeat.
@@ -543,7 +543,7 @@ movement as eliminated work. Server qualification uses the existing scalable and
 concurrent HTTP fixtures. Neither a process restart nor fixture-file cache advice establishes
 device-cold behavior or performance on independent Linux hardware.
 
-The [substring/startup qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+The [substring/startup qualification](../../zig/pkg/grepaf/bench/results/README.md)
 pins the production implementation at `34091b088b` after merging main
 `dd49f55102`, with a baseline built after that same merge. Both optimized servers
 pass all 18 HTTP integration/upgrade cases; the Linux server now passes within
@@ -645,7 +645,7 @@ such a change requires separate, maintained per-segment source-binding
 certificates; this change does not infer those certificates from segment IDs.
 
 
-The [incremental execution qualification](../../zig/pkg/antfly-grep/bench/results/README.md)
+The [incremental execution qualification](../../zig/pkg/grepaf/bench/results/README.md)
 retains the corresponding native/VM artifacts and alternating before/after
 measurements. Direct-count tests establish zero result-bitmap allocation;
 complete HTTP requests retain parsing, authorization and snapshot-validation
@@ -912,7 +912,7 @@ missing. Requested source fields remain in `_source` regardless of CASE results.
 All dependencies are bound before execution; only executed branches load values.
 Native current identity metadata may avoid payload I/O. Missing/stale metadata,
 source-dependent stages, and provider layouts use correct ordinary-read fallbacks.
-Authorization and query membership precede delivery. See [the grep design](antfly-grep.md#conditional-source-projection-and-future-storage-authorities)
+Authorization and query membership precede delivery. See [the grep design](grepaf.md#conditional-source-projection-and-future-storage-authorities)
 for limits, worker transport, verified-image reuse and gateway batching. The
 unreleased `source_projection` / `_source_projection` API is replaced by this
 shared expression surface. No on-disk document format migration is required.

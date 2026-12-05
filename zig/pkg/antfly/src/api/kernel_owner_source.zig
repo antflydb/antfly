@@ -549,6 +549,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
+    /// True only when ordinary tables are served by a single local owner.
+    standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
     online_source_authority: @import("antfly_local_sources").storage_db_online_source_contract.Authority = .raft,
     /// Actual local data-process admission. The SQL connection issuer may be
@@ -993,7 +995,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 next_close_retry_ns = @min(next_close_retry_ns orelse entry.close_retry_at_ns, entry.close_retry_at_ns);
             } else null;
             if (retired_index) |index| {
-                self.destroyEntryAtIndexLocked(index);
+                _ = self.destroyEntryAtIndexLocked(index, false);
                 self.mutex.unlock();
                 continue;
             }
@@ -1237,7 +1239,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         self.drainRetiredLocked(null, null);
         // Final destruction is the sole forced-abandon path. Native context
         // debt remains dirty, so this can never publish a clean boot proof.
-        while (self.entries.items.len != 0) self.destroyEntryAtIndexLockedMode(0, true);
+        while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
         std.debug.assert(self.publications.items.len == 0);
         self.publications.deinit(self.alloc);
         std.debug.assert(self.native_initializers.count() == 0);
@@ -1290,7 +1292,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     // Admission remains closed while destruction temporarily
                     // unlocks the registry to join the owner's own workers.
                     self.shutdown_abandoned = true;
-                    while (self.entries.items.len != 0) self.destroyEntryAtIndexLockedMode(0, true);
+                    while (self.entries.items.len != 0) _ = self.destroyEntryAtIndexLocked(0, true);
                     break :blk .abandoned;
                 };
                 break :blk null;
@@ -1718,9 +1720,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const index = self.sql_persistence_drain_cursor;
             const entry = self.entries.items[index];
             if (entry.sql_persistence != null and entry.active_users == 0 and !entry.exclusive_active and !entry.closing) {
-                const before_close = self.entries.items.len;
-                self.destroyEntryAtIndexLocked(index);
-                if (self.entries.items.len >= before_close) self.sql_persistence_drain_cursor += 1;
+                if (!self.destroyEntryAtIndexLocked(index, false)) self.sql_persistence_drain_cursor += 1;
             } else self.sql_persistence_drain_cursor += 1;
         }
         self.mutex.unlock();
@@ -2163,9 +2163,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (table_name) |name| if (!std.mem.eql(u8, entry.table_name, name)) continue;
                 break i;
             } else return;
-            const before_close = self.entries.items.len;
-            self.destroyEntryAtIndexLocked(index);
-            if (self.entries.items.len >= before_close) return;
+            if (!self.destroyEntryAtIndexLocked(index, false)) return;
         }
     }
 
@@ -4135,14 +4133,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         platform_sync.lockYielding(mutex);
     }
 
-    fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize) void {
-        self.destroyEntryAtIndexLockedMode(index, false);
-    }
-
-    fn destroyEntryAtIndexLockedMode(self: *ProvisionedKernelOwnerSource, index: usize, force_abandon: bool) void {
+    // Closing drops the registry mutex. Other groups may enter or leave while
+    // it is unlocked, so only this close can report whether its entry retired.
+    fn destroyEntryAtIndexLocked(self: *ProvisionedKernelOwnerSource, index: usize, force_abandon: bool) bool {
         const entry = self.entries.items[index];
         std.debug.assert(entry.active_users == 0 and !entry.exclusive_active and !entry.closing);
-        if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return;
+        if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return false;
         entry.retired = true;
         entry.closing = true;
         // Keep the closing owner registered until all storage work has drained.
@@ -4165,7 +4161,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     entry.close_failure_reported = true;
                     entry.close_retry_at_ns = platform_time.monotonicNs() +| entry.close_retry_delay_ns;
                     entry.close_retry_delay_ns = @min(entry.close_retry_delay_ns *| 2, std.time.ns_per_s);
-                    return;
+                    return false;
                 }
             };
         } else entry.owner.deinit();
@@ -4187,6 +4183,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (entry.restore) |*identity| identity.deinit(self.alloc);
         if (entry.repair_target) |target| self.alloc.free(target);
         self.alloc.destroy(entry);
+        return true;
     }
 
     fn release(self: *ProvisionedKernelOwnerSource, entry: *Entry, exclusive: bool, apply_only: bool) void {
@@ -4213,7 +4210,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (!entry.retired or entry.active_users != 0) return;
         for (self.entries.items, 0..) |candidate, index| {
             if (candidate != entry) continue;
-            self.destroyEntryAtIndexLocked(index);
+            _ = self.destroyEntryAtIndexLocked(index, false);
             return;
         }
         unreachable;
@@ -9015,9 +9012,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .source = self, .entry = entry, .exclusive = exclusive };
         }
         if (stale_index) |index| {
-            const before_close = self.entries.items.len;
-            self.destroyEntryAtIndexLocked(index);
-            if (self.entries.items.len >= before_close) return error.SqlRelationOwnerUnavailable;
+            if (!self.destroyEntryAtIndexLocked(index, false)) return error.SqlRelationOwnerUnavailable;
             // Closing releases the registry mutex. Recheck the descriptor on
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
@@ -9765,12 +9760,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .ptr = retained, .vtable = &.{ .invoke = RoutedGraphRead.invoke, .invoke_typed = RoutedGraphRead.invokeTyped, .release = RoutedGraphRead.close, .open_sql = RoutedGraphRead.openSql } };
         }
 
+        fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
+            if (self.frozen_proof) |proof| return .{ .certified = proof };
+            if (self.source.standalone_snapshot_owner and self.route.route.execution != .native_local)
+                return .standalone;
+            return error.SqlStatementSnapshotRequired;
+        }
+
         fn captureSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             return captureSnapshotWithGraphs(ptr, alloc, &.{});
         }
         fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const frozen_proof = self.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+            const authority = try self.snapshotAuthority();
             try validate(self);
             const native = try self.native.captureSnapshotWithGraphs(alloc, indexes);
             errdefer native.deinit();
@@ -9787,7 +9789,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             retained_route.admission_deadline_ns = null;
             retained_route.admission_deadline_io = null;
             const snapshot = try alloc.create(RoutedStatementSnapshot);
-            snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .frozen_proof = frozen_proof };
+            snapshot.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = retained_route, .group = self.group, .table = name, .cancellation = null, .deadline_ns = null, .authority = authority };
             return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.openNative, .graph_page = RoutedStatementSnapshot.graphPage, .release = RoutedStatementSnapshot.close } };
         }
     };
@@ -9885,7 +9887,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         table: []u8,
         cancellation: ?@import("antfly_cancellation").CancellationToken,
         deadline_ns: ?u64,
-        frozen_proof: read_gate.ReadSafetyBarrier.FrozenProof,
+        authority: Authority,
+
+        const Authority = union(enum) { standalone, certified: read_gate.ReadSafetyBarrier.FrozenProof };
 
         fn check(self: *@This(), request: db_types.ScanOptions) !void {
             if (self.cancellation) |token| try token.check();
@@ -9896,10 +9900,16 @@ pub const ProvisionedKernelOwnerSource = struct {
             var route = self.route;
             route.admission_deadline_ns = deadline;
             route.admission_cancellation = request.cancellation orelse .none;
+            // The owner lease pins the immutable local root. Recheck the
+            // catalog fence before each use so replacement invalidates it.
+            const proof = switch (self.authority) {
+                .standalone => return self.source.validateRoutedRead(self.alloc, route, self.group, self.table),
+                .certified => |proof| proof,
+            };
             if (route.route.execution == .native_local) {
                 try self.source.validateRoutedRead(self.alloc, route, self.group, self.table);
                 try self.source.validateNativeRoute(route);
-                try self.frozen_proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
+                try proof.requireNative(route.route.execution.native_local, try self.source.nativeExecutionInstance());
                 return;
             }
             const certify = self.source.read_safety_barrier.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
@@ -9919,12 +9929,12 @@ pub const ProvisionedKernelOwnerSource = struct {
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                const completed = certify(self.source.read_safety_barrier.ptr, self.group, self.frozen_proof.term, self.frozen_proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
+                const completed = certify(self.source.read_safety_barrier.ptr, self.group, proof.term, proof.applied_index, deadline, request.cancellation orelse .none) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                try self.frozen_proof.validateRetained(completed);
+                try proof.validateRetained(completed);
                 return;
             }
         }
@@ -9988,7 +9998,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const fence = (try tryStatementReadFenceRouted(ptr, alloc, scoped, group, table, opts, consistency)) orelse return error.Backpressured;
         defer fence.deinit();
         const held: *RetainedStatementFence = @ptrCast(@alignCast(fence.ptr));
-        const frozen_proof = held.frozen_proof orelse return error.SqlStatementSnapshotRequired;
+        const authority = try held.snapshotAuthority();
         const native = try held.native.captureSnapshot(alloc);
         errdefer native.deinit();
         try RetainedStatementFence.validate(held);
@@ -9997,7 +10007,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const name = try alloc.dupe(u8, table);
         errdefer alloc.free(name);
         const snapshot = try alloc.create(RoutedStatementSnapshot);
-        snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .frozen_proof = frozen_proof };
+        snapshot.* = .{ .alloc = alloc, .source = self, .owner = owner, .native = native, .route = scoped, .group = group, .table = name, .cancellation = cancellation, .deadline_ns = scoped.admission_deadline_ns, .authority = authority };
         return .{ .ptr = snapshot, .vtable = &.{ .open = RoutedStatementSnapshot.open, .open_guarded = RoutedStatementSnapshot.openGuarded, .close = RoutedStatementSnapshot.close } };
     }
 
@@ -15239,9 +15249,16 @@ test "SQL relation lifetime terminal ordinary sessions release actual compiled o
         try std.testing.expectEqual(@as(usize, 1), held.closes);
         try std.testing.expect(held.outside_locks);
         try std.testing.expectEqual(@as(usize, 0), entry.active_users);
-        var retained = (try registry.getExecutionPlan(a, try registry.mutation(a, info.txn_id, info.version.owner))) orelse return error.TestExpectedCommitPlan;
+        // Recovery owns this sealed plan. The foreground execution API
+        // refuses an aborted transaction even while its durable proof exists.
+        var evidence = std.heap.ArenaAllocator.init(a);
+        defer evidence.deinit();
+        const persisted = (try durable.loadInto(evidence.allocator(), info.txn_id)) orelse return error.TestExpectedTerminal;
+        try std.testing.expectEqual(abort, persisted.terminal_abort);
+        var retained = try sessions.parseExecutionPlan(a, persisted.execution_plan orelse return error.TestExpectedCommitPlan);
         defer retained.deinit();
         try std.testing.expectEqualStrings("docs", retained.value[0].table_name);
+        if (abort) try std.testing.expectError(error.TransactionAlreadyAborted, registry.getExecutionPlan(a, try registry.mutation(a, info.txn_id, info.version.owner)));
         if (!abort) {
             var terminal = (try registry.getTerminalCommit(a, info.txn_id)) orelse return error.TestExpectedTerminal;
             defer terminal.deinit(a);

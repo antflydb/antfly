@@ -31,7 +31,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -129,8 +128,8 @@ func TestStandbyClientCreateReplicationSlotUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != "/admin/v1/ha/replication-slots" {
-			t.Fatalf("path = %s, want /admin/v1/ha/replication-slots", r.URL.Path)
+		if r.URL.Path != "/admin/v1/standby/replication-slots" {
+			t.Fatalf("path = %s, want /admin/v1/standby/replication-slots", r.URL.Path)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -518,20 +517,20 @@ func TestStandbyClientSeedWorkflowUsesAdminAPI(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case HABaseBackupsPath:
+		case StandbyBaseBackupsPath:
 			got := string(body)
 			if !strings.Contains(got, `"slot_name":"standby-a"`) ||
 				!strings.Contains(got, `"manifest_id":"manifest-a"`) {
 				t.Fatalf("base backup begin body = %s, want slot and manifest", got)
 			}
 			_, _ = fmt.Fprint(w, standbyBaseBackupBeginResponseJSON())
-		case HABaseBackupsFinishPath:
+		case StandbyBaseBackupsFinishPath:
 			got := string(body)
 			if !strings.Contains(got, `"manifest_path":"/backup/manifest-a.json"`) {
 				t.Fatalf("base backup finish body = %s, want manifest path", got)
 			}
 			_, _ = fmt.Fprint(w, standbyBaseBackupFinishResponseJSON())
-		case HAStandbyBootstrapPath:
+		case StandbyBootstrapPath:
 			got := string(body)
 			if !strings.Contains(got, `"manifest_path":"/backup/manifest-a.json"`) ||
 				!strings.Contains(got, `"content_root":"/backup/files"`) {
@@ -599,8 +598,8 @@ func TestStandbyClientSetStandbyUpstreamUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != HAStandbyUpstreamPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAStandbyUpstreamPath)
+		if r.URL.Path != StandbyUpstreamPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyUpstreamPath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -657,8 +656,8 @@ func TestStandbyClientAcquireFenceUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != HAFencePath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAFencePath)
+		if r.URL.Path != StandbyFencePath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyFencePath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -773,8 +772,8 @@ func TestStandbyClientPromoteWithCurrentFenceUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != HAPromotionCurrentFencePath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPromotionCurrentFencePath)
+		if r.URL.Path != StandbyPromotionCurrentFencePath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPromotionCurrentFencePath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -813,8 +812,8 @@ func TestStandbyClientAssessPromotionUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != HAPromotionAssessPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPromotionAssessPath)
+		if r.URL.Path != StandbyPromotionAssessPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPromotionAssessPath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -872,8 +871,8 @@ func TestStandbyClientRewindRejoinUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != HARejoinRewindPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HARejoinRewindPath)
+		if r.URL.Path != StandbyRejoinRewindPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyRejoinRewindPath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -941,8 +940,8 @@ func TestStandbyClientReseedRejoinUsesAdminAPI(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodPost)
 		}
-		if r.URL.Path != HARejoinReseedPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HARejoinReseedPath)
+		if r.URL.Path != StandbyRejoinReseedPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyRejoinReseedPath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -1010,8 +1009,8 @@ func TestStandbyClientWithTokenCanChangeAndClearBearerAuth(t *testing.T) {
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAReplicationSlotsPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAReplicationSlotsPath)
+		if r.URL.Path != StandbyReplicationSlotsPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyReplicationSlotsPath)
 		}
 		if got := r.Header.Get("Accept"); got != "application/json" {
 			t.Fatalf("Accept = %q, want application/json", got)
@@ -1061,7 +1060,7 @@ func TestStandbyClientStatusWrappersExposeLagAndRetention(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case HAPrimaryStatusPath:
+		case StandbyPrimaryStatusPath:
 			query := r.URL.Query()
 			syncStandbys := query["sync_standby"]
 			if query.Get("max_lag_lsn") != "8" ||
@@ -1076,7 +1075,7 @@ func TestStandbyClientStatusWrappersExposeLagAndRetention(t *testing.T) {
 				t.Fatalf("primary status query = %s, want retention and sync policy params", r.URL.RawQuery)
 			}
 			_, _ = fmt.Fprint(w, standbyPrimaryStatusResponseJSON())
-		case HAStandbyStatusPath:
+		case StandbyStatusPath:
 			if got := r.URL.Query().Get("upstream_lsn"); got != "20" {
 				t.Fatalf("standby upstream_lsn = %q, want 20", got)
 			}
@@ -1242,20 +1241,20 @@ func TestStandbyClientGateOperationsUseAdminAPI(t *testing.T) {
 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/admin/v1/ha/commit/append":
+		case "/admin/v1/standby/commit/append":
 			if got := string(body); !strings.Contains(got, `"kind":"batch_mutation"`) ||
 				!strings.Contains(got, `"payload_codec":"json"`) ||
 				!strings.Contains(got, `"mode":"remote_write"`) {
 				t.Fatalf("commit append body = %s, want kind, payload_codec, and sync policy", got)
 			}
 			_, _ = fmt.Fprint(w, standbyCommitAppendResponseJSON())
-		case "/admin/v1/ha/commit/check":
+		case "/admin/v1/standby/commit/check":
 			if got := string(body); !strings.Contains(got, `"target_lsn":9`) ||
 				!strings.Contains(got, `"failure_policy":"fail_closed"`) {
 				t.Fatalf("commit check body = %s, want target_lsn and sync policy", got)
 			}
 			_, _ = fmt.Fprint(w, standbyCommitCheckResponseJSON())
-		case "/admin/v1/ha/read/check":
+		case "/admin/v1/standby/read/check":
 			if got := string(body); !strings.Contains(got, `"consistency":"at_least_lsn"`) {
 				t.Fatalf("read check body = %s, want consistency", got)
 			}
@@ -1271,12 +1270,12 @@ func TestStandbyClientGateOperationsUseAdminAPI(t *testing.T) {
 					"safe_read_lsn":9
 				}
 			}`)
-		case "/admin/v1/ha/write/check":
+		case "/admin/v1/standby/write/check":
 			if got := string(body); !strings.Contains(got, `"role":"standby"`) {
 				t.Fatalf("write check body = %s, want standby role", got)
 			}
 			_, _ = fmt.Fprint(w, standbyWriteDecisionResponseJSON())
-		case "/admin/v1/ha/owner-jobs/check":
+		case "/admin/v1/standby/owner-jobs/check":
 			if got := string(body); !strings.Contains(got, `"kind":"compaction_publish"`) ||
 				!strings.Contains(got, `"role":"primary"`) {
 				t.Fatalf("owner job check body = %s, want kind and primary role", got)
@@ -1362,8 +1361,8 @@ func TestStandbyClientGateOperationsRejectInvalidTypedResponses(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/admin/v1/ha/write/check" {
-			t.Fatalf("path = %s, want /admin/v1/ha/write/check", r.URL.Path)
+		if r.URL.Path != "/admin/v1/standby/write/check" {
+			t.Fatalf("path = %s, want /admin/v1/standby/write/check", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, strings.Replace(standbyWriteDecisionResponseJSON(), `"action":"reject_read_only_standby"`, `"action":"unknown"`, 1))
@@ -1384,8 +1383,8 @@ func TestStandbyClientAcceptsAdminRootURL(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/admin/v1/ha/fence/current" {
-			t.Fatalf("path = %s, want /admin/v1/ha/fence/current", r.URL.Path)
+		if r.URL.Path != "/admin/v1/standby/fence/current" {
+			t.Fatalf("path = %s, want /admin/v1/standby/fence/current", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"schema_version":1,"held":false}`)
@@ -1409,15 +1408,15 @@ func TestStandbyClientAcceptsStandbyRootURL(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/admin/v1/ha/fence/current" {
-			t.Fatalf("path = %s, want /admin/v1/ha/fence/current", r.URL.Path)
+		if r.URL.Path != "/admin/v1/standby/fence/current" {
+			t.Fatalf("path = %s, want /admin/v1/standby/fence/current", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"schema_version":1,"held":false}`)
 	}))
 	defer server.Close()
 
-	client, err := NewStandbyClient(server.URL+"/admin/v1/ha", server.Client())
+	client, err := NewStandbyClient(server.URL+"/admin/v1/standby", server.Client())
 	if err != nil {
 		t.Fatalf("NewStandbyClient returned error: %v", err)
 	}
@@ -1457,8 +1456,8 @@ func TestStandbyClientCurrentFenceRejectsInvalidTypedResponse(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/admin/v1/ha/fence/current" {
-			t.Fatalf("path = %s, want /admin/v1/ha/fence/current", r.URL.Path)
+		if r.URL.Path != "/admin/v1/standby/fence/current" {
+			t.Fatalf("path = %s, want /admin/v1/standby/fence/current", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"schema_version":1,"held":true}`)
@@ -1479,8 +1478,8 @@ func TestStandbyClientCurrentFenceAcceptsEmptyReceiptReason(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/admin/v1/ha/fence/current" {
-			t.Fatalf("path = %s, want /admin/v1/ha/fence/current", r.URL.Path)
+		if r.URL.Path != "/admin/v1/standby/fence/current" {
+			t.Fatalf("path = %s, want /admin/v1/standby/fence/current", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"schema_version":1,"held":true,"receipt":{"identity":{"cluster_id":1,"shard_id":0,"table_id":0,"timeline_id":4,"epoch":5},"old_primary_id":"primary-a","promoted_node_id":"standby-a","parent_timeline_id":2,"parent_epoch":3,"new_timeline_id":4,"new_epoch":5,"required_lsn":8,"observed_lsn":8,"generation":9,"forced":false,"token":"fence-token","reason":""}}`)
@@ -1775,7 +1774,7 @@ func TestStandbyOperationMetadataUsesAdminAPIPaths(t *testing.T) {
 	}
 
 	// The deprecated HA*Operation wrappers must keep returning the legacy
-	// /admin/v1/ha paths verbatim, since they describe what PathStyleLegacy
+	// /admin/v1/standby paths verbatim, since they describe what PathStyleLegacy
 	// (the default) actually sends and existing callers depend on the exact
 	// value.
 	legacyTests := []struct {
@@ -1783,29 +1782,29 @@ func TestStandbyOperationMetadataUsesAdminAPIPaths(t *testing.T) {
 		got  StandbyOperation
 		want StandbyOperation
 	}{
-		{"primary status", HAPrimaryStatusOperation(), StandbyOperation{Method: http.MethodGet, Path: HAPrimaryStatusPath}},
-		{"standby status", HAStandbyStatusOperation(), StandbyOperation{Method: http.MethodGet, Path: HAStandbyStatusPath}},
-		{"check commit", HACheckCommitOperation(), StandbyOperation{Method: http.MethodPost, Path: HACommitCheckPath}},
-		{"append commit", HAAppendCommitOperation(), StandbyOperation{Method: http.MethodPost, Path: HACommitAppendPath}},
-		{"check read", HACheckReadOperation(), StandbyOperation{Method: http.MethodPost, Path: HAReadCheckPath}},
-		{"check write", HACheckWriteOperation(), StandbyOperation{Method: http.MethodPost, Path: HAWriteCheckPath}},
-		{"check owner job", HACheckOwnerJobOperation(), StandbyOperation{Method: http.MethodPost, Path: HAOwnerJobCheckPath}},
-		{"list replication slots", HAListReplicationSlotsOperation(), StandbyOperation{Method: http.MethodGet, Path: HAReplicationSlotsPath}},
-		{"create replication slot", HACreateReplicationSlotOperation(), StandbyOperation{Method: http.MethodPost, Path: HAReplicationSlotsPath}},
-		{"begin base backup", HABeginBaseBackupOperation(), StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsPath}},
-		{"finish base backup", HAFinishBaseBackupOperation(), StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsFinishPath}},
-		{"capture seed artifact", HASeedCaptureOperation(), StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsCapturePath}},
-		{"activate seeded slot", HAActivateSeededSlotOperation(), StandbyOperation{Method: http.MethodPost, Path: HABaseBackupsActivatePath}},
-		{"bootstrap standby", HABootstrapStandbyOperation(), StandbyOperation{Method: http.MethodPost, Path: HAStandbyBootstrapPath}},
-		{"set standby upstream", HASetStandbyUpstreamOperation(), StandbyOperation{Method: http.MethodPost, Path: HAStandbyUpstreamPath}},
-		{"acquire fence", HAAcquireFenceOperation(), StandbyOperation{Method: http.MethodPost, Path: HAFencePath}},
-		{"current fence", HACurrentFenceOperation(), StandbyOperation{Method: http.MethodGet, Path: HAFenceCurrentPath}},
-		{"assess promotion", HAAssessPromotionOperation(), StandbyOperation{Method: http.MethodPost, Path: HAPromotionAssessPath}},
-		{"promote with current fence", HAPromoteWithCurrentFenceOperation(), StandbyOperation{Method: http.MethodPost, Path: HAPromotionCurrentFencePath}},
-		{"promote", HAPromoteOperation(), StandbyOperation{Method: http.MethodPost, Path: HAPromotionPath}},
-		{"assess rejoin", HAAssessRejoinOperation(), StandbyOperation{Method: http.MethodPost, Path: HARejoinAssessPath}},
-		{"rewind rejoin", HARewindRejoinOperation(), StandbyOperation{Method: http.MethodPost, Path: HARejoinRewindPath}},
-		{"reseed rejoin", HAReseedRejoinOperation(), StandbyOperation{Method: http.MethodPost, Path: HARejoinReseedPath}},
+		{"primary status", StandbyPrimaryStatusOperation(), StandbyOperation{Method: http.MethodGet, Path: StandbyPrimaryStatusPath}},
+		{"standby status", StandbyStatusOperation(), StandbyOperation{Method: http.MethodGet, Path: StandbyStatusPath}},
+		{"check commit", StandbyCheckCommitOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyCommitCheckPath}},
+		{"append commit", StandbyAppendCommitOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyCommitAppendPath}},
+		{"check read", StandbyCheckReadOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyReadCheckPath}},
+		{"check write", StandbyCheckWriteOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyWriteCheckPath}},
+		{"check owner job", StandbyCheckOwnerJobOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyOwnerJobCheckPath}},
+		{"list replication slots", StandbyListReplicationSlotsOperation(), StandbyOperation{Method: http.MethodGet, Path: StandbyReplicationSlotsPath}},
+		{"create replication slot", StandbyCreateReplicationSlotOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyReplicationSlotsPath}},
+		{"begin base backup", StandbyBeginBaseBackupOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsPath}},
+		{"finish base backup", StandbyFinishBaseBackupOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsFinishPath}},
+		{"capture seed artifact", StandbySeedCaptureOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsCapturePath}},
+		{"activate seeded slot", StandbyActivateSeededSlotOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyBaseBackupsActivatePath}},
+		{"bootstrap standby", StandbyBootstrapStandbyOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyBootstrapPath}},
+		{"set standby upstream", StandbySetStandbyUpstreamOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyUpstreamPath}},
+		{"acquire fence", StandbyAcquireFenceOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyFencePath}},
+		{"current fence", StandbyCurrentFenceOperation(), StandbyOperation{Method: http.MethodGet, Path: StandbyFenceCurrentPath}},
+		{"assess promotion", StandbyAssessPromotionOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyPromotionAssessPath}},
+		{"promote with current fence", StandbyPromoteWithCurrentFenceOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyPromotionCurrentFencePath}},
+		{"promote", StandbyPromoteOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyPromotionPath}},
+		{"assess rejoin", StandbyAssessRejoinOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyRejoinAssessPath}},
+		{"rewind rejoin", StandbyRewindRejoinOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyRejoinRewindPath}},
+		{"reseed rejoin", StandbyReseedRejoinOperation(), StandbyOperation{Method: http.MethodPost, Path: StandbyRejoinReseedPath}},
 	}
 	for _, tt := range legacyTests {
 		t.Run("legacy alias/"+tt.name, func(t *testing.T) {
@@ -1858,31 +1857,31 @@ func TestStandbyOperationMetadataUsesAdminAPIPaths(t *testing.T) {
 	}
 
 	// Legacy replication slot path/operation helpers must keep returning the
-	// legacy /admin/v1/ha/replication-slots/... paths verbatim.
-	legacySlotPath, ok := HAReplicationSlotPath(slotName)
+	// legacy /admin/v1/standby/replication-slots/... paths verbatim.
+	legacySlotPath, ok := StandbyReplicationSlotPath(slotName)
 	if !ok {
-		t.Fatal("HAReplicationSlotPath returned ok=false for valid slot")
+		t.Fatal("StandbyReplicationSlotPath returned ok=false for valid slot")
 	}
-	if legacySlotPath != HAReplicationSlotPathPrefix+url.PathEscape(slotName) {
+	if legacySlotPath != StandbyReplicationSlotPathPrefix+url.PathEscape(slotName) {
 		t.Fatalf("legacy slot path = %q, want escaped legacy slot path", legacySlotPath)
 	}
-	legacyResume, ok := HAResumeReplicationSlotOperation(slotName)
+	legacyResume, ok := StandbyResumeReplicationSlotOperation(slotName)
 	if !ok {
-		t.Fatal("HAResumeReplicationSlotOperation returned ok=false")
+		t.Fatal("StandbyResumeReplicationSlotOperation returned ok=false")
 	}
-	if want := (StandbyOperation{Method: http.MethodPut, Path: legacySlotPath + HAReplicationSlotResumePathSuffix}); legacyResume != want {
+	if want := (StandbyOperation{Method: http.MethodPut, Path: legacySlotPath + StandbyReplicationSlotResumePathSuffix}); legacyResume != want {
 		t.Fatalf("legacy resume operation = %#v, want %#v", legacyResume, want)
 	}
-	legacyPause, ok := HAPauseReplicationSlotOperation(slotName)
+	legacyPause, ok := StandbyPauseReplicationSlotOperation(slotName)
 	if !ok {
-		t.Fatal("HAPauseReplicationSlotOperation returned ok=false")
+		t.Fatal("StandbyPauseReplicationSlotOperation returned ok=false")
 	}
-	if want := (StandbyOperation{Method: http.MethodPut, Path: legacySlotPath + HAReplicationSlotPausePathSuffix}); legacyPause != want {
+	if want := (StandbyOperation{Method: http.MethodPut, Path: legacySlotPath + StandbyReplicationSlotPausePathSuffix}); legacyPause != want {
 		t.Fatalf("legacy pause operation = %#v, want %#v", legacyPause, want)
 	}
-	legacyDrop, ok := HADropReplicationSlotOperation(slotName)
+	legacyDrop, ok := StandbyDropReplicationSlotOperation(slotName)
 	if !ok {
-		t.Fatal("HADropReplicationSlotOperation returned ok=false")
+		t.Fatal("StandbyDropReplicationSlotOperation returned ok=false")
 	}
 	if want := (StandbyOperation{Method: http.MethodDelete, Path: legacySlotPath}); legacyDrop != want {
 		t.Fatalf("legacy drop operation = %#v, want %#v", legacyDrop, want)
@@ -1911,17 +1910,17 @@ func TestStandbyOperationMetadataUsesAdminAPIPaths(t *testing.T) {
 		if operation, ok := StandbyDropReplicationSlotOperation(invalid); ok {
 			t.Fatalf("StandbyDropReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
 		}
-		if path, ok := HAReplicationSlotPath(invalid); ok {
-			t.Fatalf("HAReplicationSlotPath(%q) = %q, true; want false", invalid, path)
+		if path, ok := StandbyReplicationSlotPath(invalid); ok {
+			t.Fatalf("StandbyReplicationSlotPath(%q) = %q, true; want false", invalid, path)
 		}
-		if operation, ok := HAResumeReplicationSlotOperation(invalid); ok {
-			t.Fatalf("HAResumeReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
+		if operation, ok := StandbyResumeReplicationSlotOperation(invalid); ok {
+			t.Fatalf("StandbyResumeReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
 		}
-		if operation, ok := HAPauseReplicationSlotOperation(invalid); ok {
-			t.Fatalf("HAPauseReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
+		if operation, ok := StandbyPauseReplicationSlotOperation(invalid); ok {
+			t.Fatalf("StandbyPauseReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
 		}
-		if operation, ok := HADropReplicationSlotOperation(invalid); ok {
-			t.Fatalf("HADropReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
+		if operation, ok := StandbyDropReplicationSlotOperation(invalid); ok {
+			t.Fatalf("StandbyDropReplicationSlotOperation(%q) = %#v, true; want false", invalid, operation)
 		}
 	}
 }
@@ -3239,7 +3238,7 @@ func TestStandbyErrorRetryability(t *testing.T) {
 		want: true,
 	}, {
 		name: "transport url error",
-		err:  &url.Error{Op: "Post", URL: "http://standby-a/admin/v1/ha/primary/status", Err: errors.New("connection refused")},
+		err:  &url.Error{Op: "Post", URL: "http://standby-a/admin/v1/standby/primary/status", Err: errors.New("connection refused")},
 		want: true,
 	}, {
 		name: "canceled",
@@ -3714,7 +3713,7 @@ func standbyOwnerJobDecisionResponseJSON() string {
 
 // --- PathStyle tests ---
 //
-// These cover the rename of the hot-standby admin surface from /admin/v1/ha
+// These cover the rename of the hot-standby admin surface from /admin/v1/standby
 // to /admin/v1/standby: the default and explicit-legacy styles must keep
 // sending the pre-rename paths (which is what the OpenAPI spec's generated
 // client no longer builds on its own, now that the spec paths are
@@ -3722,7 +3721,7 @@ func standbyOwnerJobDecisionResponseJSON() string {
 // deprecated HA* aliases introduced by the rename must still resolve and
 // behave identically to their Standby* counterparts.
 
-func TestStandbyClientPathStyleDefaultsToLegacy(t *testing.T) {
+func TestStandbyClientDefaultsToStandbyPaths(t *testing.T) {
 	t.Parallel()
 
 	var gotPath string
@@ -3737,418 +3736,10 @@ func TestStandbyClientPathStyleDefaultsToLegacy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStandbyClient returned error: %v", err)
 	}
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if gotPath != HAPrimaryStatusPath {
-		t.Fatalf("default path = %s, want legacy %s", gotPath, HAPrimaryStatusPath)
-	}
-}
-
-func TestStandbyClientPathStyleLegacySendsLegacyPaths(t *testing.T) {
-	t.Parallel()
-
-	var gotPath string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleLegacy)
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if gotPath != HAPrimaryStatusPath {
-		t.Fatalf("legacy path = %s, want %s", gotPath, HAPrimaryStatusPath)
-	}
-}
-
-func TestStandbyClientPathStyleCanonicalSendsCanonicalPaths(t *testing.T) {
-	t.Parallel()
-
-	var gotPath string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleCanonical)
 	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
 		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
 	}
 	if gotPath != StandbyPrimaryStatusPath {
 		t.Fatalf("canonical path = %s, want %s", gotPath, StandbyPrimaryStatusPath)
-	}
-	if gotPath == HAPrimaryStatusPath {
-		t.Fatalf("canonical path unexpectedly matched legacy path %s", HAPrimaryStatusPath)
-	}
-}
-
-func TestStandbyClientPathStyleAndTokenAreIndependent(t *testing.T) {
-	t.Parallel()
-
-	var gotPath, gotAuth string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		gotAuth = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-
-	client.WithPathStyle(PathStyleCanonical)
-	client.WithToken("s3cr3t")
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if gotPath != StandbyPrimaryStatusPath {
-		t.Fatalf("path after WithToken = %s, want canonical %s to survive", gotPath, StandbyPrimaryStatusPath)
-	}
-	if gotAuth != "Bearer s3cr3t" {
-		t.Fatalf("Authorization = %q, want Bearer token", gotAuth)
-	}
-
-	client.WithPathStyle(PathStyleLegacy)
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if gotPath != HAPrimaryStatusPath {
-		t.Fatalf("path after switching to legacy = %s, want %s", gotPath, HAPrimaryStatusPath)
-	}
-	if gotAuth != "Bearer s3cr3t" {
-		t.Fatalf("Authorization after WithPathStyle = %q, want bearer token to survive", gotAuth)
-	}
-
-	client.WithToken("")
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if gotAuth != "" {
-		t.Fatalf("Authorization after clearing token = %q, want empty", gotAuth)
-	}
-	if gotPath != HAPrimaryStatusPath {
-		t.Fatalf("path after clearing token = %s, want path style %s to survive", gotPath, HAPrimaryStatusPath)
-	}
-}
-
-func TestDeprecatedHAAliasesResolveToStandbyTypes(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != HAPrimaryStatusPath {
-			t.Fatalf("path = %s, want legacy %s", r.URL.Path, HAPrimaryStatusPath)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	// HAClient is a true type alias for StandbyClient, so the deprecated
-	// constructor returns a value directly usable wherever *StandbyClient
-	// is expected, and it defaults to PathStyleLegacy exactly like
-	// NewStandbyClient.
-	client, err := NewHAClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewHAClient returned error: %v", err)
-	}
-	var _ = client
-
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-
-	// Deprecated func aliases behave identically to their canonical
-	// counterparts.
-	apiErr := &HAAPIError{Operation: "op", StatusCode: http.StatusConflict}
-	if !HAIsConflict(apiErr) {
-		t.Fatal("HAIsConflict(apiErr) = false, want true")
-	}
-	if HAIsConflict(apiErr) != StandbyIsConflict(apiErr) {
-		t.Fatal("HAIsConflict and StandbyIsConflict disagree")
-	}
-	if code, ok := HAStatusCode(apiErr); !ok || code != http.StatusConflict {
-		t.Fatalf("HAStatusCode(apiErr) = (%d, %v), want (%d, true)", code, ok, http.StatusConflict)
-	}
-
-	// Deprecated const aliases hold the same values as their canonical
-	// counterparts.
-	if HAActionStateApplied != StandbyActionStateApplied {
-		t.Fatalf("HAActionStateApplied = %v, want %v", HAActionStateApplied, StandbyActionStateApplied)
-	}
-	if HAReadDecisionConsistencyStaleOK != StandbyReadDecisionConsistencyStaleOK {
-		t.Fatalf("HAReadDecisionConsistencyStaleOK = %v, want %v", HAReadDecisionConsistencyStaleOK, StandbyReadDecisionConsistencyStaleOK)
-	}
-
-	// The generic HAResponse[T] alias is identical to StandbyResponse[T].
-	value := 42
-	resp := HAResponse[int]{Value: &value}
-	var canonical = resp
-	if canonical.Value != resp.Value || *canonical.Value != 42 {
-		t.Fatalf("HAResponse[int] alias round-trip = %#v, want Value pointing at 42", canonical)
-	}
-}
-
-const standbyAutoSlotCreateJSON = `{
-	"schema_version":1,
-	"slot_action":"create",
-	"action":{"action_id":"replication_slot_create:standby-a","action_kind":"replication_slot_create","target":"standby-a","state":"applied","node_id":"primary-a"},
-	"slot":{"slot_name":"standby-a","timeline_id":1,"restart_lsn":7,"received_lsn":7,"applied_lsn":7,"safe_read_lsn":7,"active":true,"reseed_required":false,"current_lsn":7}
-}`
-
-// legacyOnlyStandbyServer emulates a 0.2 server: canonical paths are unrouted
-// and only the /admin/v1/ha spelling answers.
-func legacyOnlyStandbyServer(t *testing.T, counts map[string]int) *httptest.Server {
-	t.Helper()
-	var mu sync.Mutex
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		counts[r.URL.Path]++
-		mu.Unlock()
-		if strings.HasPrefix(r.URL.Path, StandbyPath) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case HAPrimaryStatusPath:
-			_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-		case HAReplicationSlotsPath:
-			body, _ := io.ReadAll(r.Body)
-			if !strings.Contains(string(body), `"slot_name":"standby-a"`) {
-				http.Error(w, "body was not replayed: "+string(body), http.StatusBadRequest)
-				return
-			}
-			_, _ = fmt.Fprint(w, standbyAutoSlotCreateJSON)
-		default:
-			http.Error(w, "SlotNotFound", http.StatusNotFound)
-		}
-	}))
-}
-
-func TestStandbyClientPathStyleAutoStaysCanonicalWhenServed(t *testing.T) {
-	t.Parallel()
-
-	var mu sync.Mutex
-	var paths []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		paths = append(paths, r.URL.Path)
-		mu.Unlock()
-		if !strings.HasPrefix(r.URL.Path, StandbyPath) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleAuto)
-	for i := 0; i < 2; i++ {
-		if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-			t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-		}
-	}
-	if len(paths) != 2 || paths[0] != StandbyPrimaryStatusPath || paths[1] != StandbyPrimaryStatusPath {
-		t.Fatalf("paths = %v, want two canonical requests and no legacy probe", paths)
-	}
-	if style, pinned := client.negotiator.current(); style != PathStyleCanonical || !pinned {
-		t.Fatalf("negotiated style = %v pinned=%v, want canonical pinned", style, pinned)
-	}
-}
-
-func TestStandbyClientPathStyleAutoFallsBackToLegacyOnce(t *testing.T) {
-	t.Parallel()
-
-	counts := map[string]int{}
-	server := legacyOnlyStandbyServer(t, counts)
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleAuto).WithToken("test-token")
-	for i := 0; i < 3; i++ {
-		if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-			t.Fatalf("PrimaryStatusResponse %d returned error: %v", i, err)
-		}
-	}
-	if counts[StandbyPrimaryStatusPath] != 1 {
-		t.Fatalf("canonical probes = %d, want exactly one before pinning legacy", counts[StandbyPrimaryStatusPath])
-	}
-	if counts[HAPrimaryStatusPath] != 3 {
-		t.Fatalf("legacy requests = %d, want 3", counts[HAPrimaryStatusPath])
-	}
-	if style, pinned := client.negotiator.current(); style != PathStyleLegacy || !pinned {
-		t.Fatalf("negotiated style = %v pinned=%v, want legacy pinned", style, pinned)
-	}
-
-	// A later client for the same base URL starts on the remembered spelling.
-	second, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	second.WithPathStyle(PathStyleAuto)
-	if _, err := second.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("second PrimaryStatusResponse returned error: %v", err)
-	}
-	if counts[StandbyPrimaryStatusPath] != 1 {
-		t.Fatalf("canonical probes after cached client = %d, want still 1", counts[StandbyPrimaryStatusPath])
-	}
-}
-
-func TestStandbyClientPathStyleAutoReplaysRequestBodyOnFallback(t *testing.T) {
-	t.Parallel()
-
-	counts := map[string]int{}
-	server := legacyOnlyStandbyServer(t, counts)
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleAuto)
-	resp, err := client.CreateReplicationSlot(context.Background(), ReplicationSlotCreateRequest{SlotName: "standby-a", InitialLsn: 7})
-	if err != nil {
-		t.Fatalf("CreateReplicationSlot returned error: %v", err)
-	}
-	if resp.Slot.SlotName != "standby-a" {
-		t.Fatalf("SlotName = %q, want standby-a", resp.Slot.SlotName)
-	}
-	if counts[StandbyReplicationSlotsPath] != 1 || counts[HAReplicationSlotsPath] != 1 {
-		t.Fatalf("counts = %v, want one canonical probe and one legacy replay", counts)
-	}
-}
-
-func TestStandbyClientPathStyleAutoDoesNotReprobeTypedNotFound(t *testing.T) {
-	t.Parallel()
-
-	var mu sync.Mutex
-	var paths []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		paths = append(paths, r.URL.Path)
-		mu.Unlock()
-		if !strings.HasPrefix(r.URL.Path, StandbyPath) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		if r.URL.Path == StandbyPrimaryStatusPath {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-			return
-		}
-		http.Error(w, "SlotNotFound", http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleAuto)
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	before := len(paths)
-	if _, err := client.PauseReplicationSlot(context.Background(), "missing"); err == nil {
-		t.Fatalf("PauseReplicationSlot for a missing slot succeeded")
-	}
-	if got := paths[before:]; len(got) != 1 || !strings.HasPrefix(got[0], StandbyPath) {
-		t.Fatalf("requests for typed 404 = %v, want a single canonical request and no legacy retry", got)
-	}
-}
-
-func TestStandbyClientNegotiatedPathStyleReportsPinnedCanonical(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, StandbyPath) {
-			http.Error(w, "not found", http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleAuto)
-	if style, pinned := client.NegotiatedPathStyle(); pinned {
-		t.Fatalf("NegotiatedPathStyle before any request = %v pinned=%v, want unpinned", style, pinned)
-	}
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if style, pinned := client.NegotiatedPathStyle(); style != PathStyleCanonical || !pinned {
-		t.Fatalf("NegotiatedPathStyle = %v pinned=%v, want canonical pinned", style, pinned)
-	}
-}
-
-func TestStandbyClientNegotiatedPathStyleReportsPinnedLegacyAfterFallback(t *testing.T) {
-	t.Parallel()
-
-	counts := map[string]int{}
-	server := legacyOnlyStandbyServer(t, counts)
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleAuto)
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if style, pinned := client.NegotiatedPathStyle(); style != PathStyleLegacy || !pinned {
-		t.Fatalf("NegotiatedPathStyle = %v pinned=%v, want legacy pinned", style, pinned)
-	}
-}
-
-func TestStandbyClientNegotiatedPathStyleIgnoredForExplicitStyles(t *testing.T) {
-	t.Parallel()
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, standbyGeneratedPrimaryStatusJSON())
-	}))
-	defer server.Close()
-
-	client, err := NewStandbyClient(server.URL, server.Client())
-	if err != nil {
-		t.Fatalf("NewStandbyClient returned error: %v", err)
-	}
-	client.WithPathStyle(PathStyleCanonical)
-	if _, err := client.PrimaryStatusResponse(context.Background(), nil); err != nil {
-		t.Fatalf("PrimaryStatusResponse returned error: %v", err)
-	}
-	if style, pinned := client.NegotiatedPathStyle(); pinned {
-		t.Fatalf("NegotiatedPathStyle under explicit style = %v pinned=%v, want unpinned (no negotiation occurs)", style, pinned)
 	}
 }

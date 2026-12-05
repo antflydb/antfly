@@ -189,6 +189,7 @@ pub fn registerWeight(
     dtype: u32,
 ) !u32 {
     const owned_name = try allocator.dupe(u8, name);
+    errdefer allocator.free(owned_name);
     const n_elements: usize = @as(usize, rows) * @as(usize, cols);
     const needs_transpose = dtype == 3 or dtype == 4;
     const base_dtype: u32 = switch (dtype) {
@@ -198,7 +199,7 @@ pub fn registerWeight(
     };
 
     if (base_dtype == 1 and !needs_transpose) {
-        const f16_data = web_weights.copyToF16(allocator, raw, n_elements) catch return error.ConvertFailed;
+        const f16_data = try web_weights.copyToF16(allocator, raw, n_elements);
         model.compute.registerF16Weight(owned_name, f16_data);
         return 1;
     }
@@ -209,7 +210,8 @@ pub fn registerWeight(
         2 => .bf16,
         else => return error.UnsupportedDtype,
     };
-    var f32_data = web_weights.convertToF32(allocator, st_dtype, raw, n_elements) catch return error.ConvertFailed;
+    var f32_data = try web_weights.convertToF32(allocator, st_dtype, raw, n_elements);
+    errdefer allocator.free(f32_data);
 
     if (needs_transpose and rows > 1 and cols > 1) {
         const r: usize = rows;

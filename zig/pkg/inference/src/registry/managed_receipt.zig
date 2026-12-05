@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const ExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
+const Uncontrolled = @import("../util/c_file.zig").Uncontrolled;
 
 pub const in_progress_filename = ".antfly-download-in-progress";
 pub const plan_filename = ".antfly-download-plan.json";
@@ -114,10 +114,10 @@ pub const ArtifactStamp = struct {
 };
 
 pub fn verifyValidatedArtifactSha256AndStamp(io: std.Io, artifact: *const ValidatedArtifact, expected_hex: []const u8) !ArtifactStamp {
-    return verifyValidatedArtifactSha256AndStampWithControl(io, artifact, expected_hex, .{});
+    return verifyValidatedArtifactSha256AndStampWithControl(io, artifact, expected_hex, Uncontrolled{});
 }
 
-pub fn verifyValidatedArtifactSha256AndStampWithControl(io: std.Io, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: ExecutionControl) !ArtifactStamp {
+pub fn verifyValidatedArtifactSha256AndStampWithControl(io: std.Io, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: anytype) !ArtifactStamp {
     try control.check();
     // Keep malformed-contract errors independent of filesystem availability.
     if (expected_hex.len != 64) return error.ChecksumMismatch;
@@ -131,10 +131,10 @@ pub fn verifyValidatedArtifactSha256AndStampWithControl(io: std.Io, artifact: *c
 /// Hash the same retained file construction will read, without seeking or
 /// reopening its pathname. Positional reads permit shared tensor regions.
 pub fn verifyOpenedArtifactSha256AndStamp(io: std.Io, file: std.Io.File, artifact: *const ValidatedArtifact, expected_hex: []const u8) !ArtifactStamp {
-    return verifyOpenedArtifactSha256AndStampWithControl(io, file, artifact, expected_hex, .{});
+    return verifyOpenedArtifactSha256AndStampWithControl(io, file, artifact, expected_hex, Uncontrolled{});
 }
 
-pub fn verifyOpenedArtifactSha256AndStampWithControl(io: std.Io, file: std.Io.File, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: ExecutionControl) !ArtifactStamp {
+pub fn verifyOpenedArtifactSha256AndStampWithControl(io: std.Io, file: std.Io.File, artifact: *const ValidatedArtifact, expected_hex: []const u8, control: anytype) !ArtifactStamp {
     try control.check();
     if (expected_hex.len != 64) return error.ChecksumMismatch;
     var expected: [32]u8 = undefined;

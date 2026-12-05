@@ -411,8 +411,8 @@ export, derived-bucket upload, or source re-ingestion:
 
 ```sh
 ./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL" --table "$PDF_TABLE"
-antfly-grep --table-config ./grepstein-corpus/grep.json --json 'pattern'
-antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
+grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
+grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
 
 ### Substring indexing for pages and transcripts
@@ -457,7 +457,7 @@ bytes. The sample supports opting in when exact search matters; it does not
 estimate total production disk or whole-corpus grep latency.
 [Measurements and reproduction](benchmarks/substring-search.md)
 
-For an existence check, try `antfly-grep --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
+For an existence check, try `grepaf --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
 With an unfiltered table binding, grep can use a word from the literal pattern
 or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
 It checks the parent permissions and runs the local matcher on its published
@@ -491,7 +491,7 @@ need ripgrep's exact substring, regex, line, or count semantics.
 Set `PDF_TABLE` to the table you published (the hosted PDF example uses
 `grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
 document and artifact unit. PDF bindings select page and character coordinates
-from native provenance. Use an `antfly-grep` build that supports
+from native provenance. Use a `grepaf` build that supports
 `location_projection` with the generated PDF binding. Older builds can read the
 binding after you remove that property, which requests full provenance.
 For a split PDF, the original page is the window’s starting page plus
@@ -567,10 +567,10 @@ are retired. Existing projection tables/buckets are not automatically deleted.
 Build both binaries from the same checkout, then run the real PDF-to-grep path:
 
 ```sh
-(cd zig && zig build antfly grep -j2 -Doptimize=Debug)
+(cd zig && zig build antfly grepaf -j2 -Doptimize=Debug)
 (cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
   ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
-  ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/antfly-grep" \
+  ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/grepaf" \
   go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy)$' -count=1 -v)
 ```
 
@@ -756,7 +756,7 @@ DDL/producer changes with the load; append does not hold an administrative lock.
 
 The native smoke covers digital PDFs and a PDF that actually invokes a loopback
 Reader fixture: load/qualify the sample, plan/append a second sealed catalog,
-resume, and query with `antfly-grep`. It asserts the sample's native extraction
+resume, and query with `grepaf`. It asserts the sample's native extraction
 generation is unchanged, no extra sample Reader calls occur, and only the new
 PDF is fetched. It tests native OCR orchestration rather than model accuracy.
 
@@ -831,7 +831,7 @@ For a small, authorized audio selection:
 ./grepstein qualify --state ./grepstein-speech --url "$ANTFLY_URL" \
   --table grepstein_transcripts --output ./grepstein-speech/qualification.json
 ./grepstein grep --state ./grepstein-speech --url "$ANTFLY_URL" --table grepstein_transcripts
-antfly-grep --table-config ./grepstein-speech/grep.json 'pattern'
+grepaf --table-config ./grepstein-speech/grep.json 'pattern'
 ```
 
 `INFERENCE_URL` is the configured shared-inference endpoint. The secret name
@@ -864,7 +864,7 @@ bindings (the PDF alias is `grepstein`; transcription uses its table name):
 ```sh
 jq -s '.[0].tables += .[1].tables | .[0]' \
   ./grepstein-corpus/grep.json ./grepstein-speech/grep.json > ./grepstein-all.json
-antfly-grep --table-config ./grepstein-all.json 'pattern'
+grepaf --table-config ./grepstein-all.json 'pattern'
 ```
 
 Qualification dispatches from the saved profile, verifies that each record
@@ -921,8 +921,8 @@ Use a separate state/table on the same Cloud instance:
 ./grepstein qualify --state ./grepstein-images --url "$ANTFLY_URL" \
   --table grepstein_images --output ./grepstein-images/qualification.json
 ./grepstein grep --state ./grepstein-images --url "$ANTFLY_URL" --table grepstein_images
-antfly-grep --table-config ./grepstein-images/grep.json 'vehicle'
-antfly-grep --table-config ./grepstein-images/grep.json --artifact chunks 'vehicle'
+grepaf --table-config ./grepstein-images/grep.json 'vehicle'
+grepaf --table-config ./grepstein-images/grep.json --artifact chunks 'vehicle'
 ```
 
 The default `grounded` stream has purpose `caption`, is marked generated, and exposes the native unit's
@@ -933,7 +933,7 @@ remain in the unit artifact text; the example does not invent pixel-space
 provenance or claim to expose separately parsed regions. The native `provenance`
 keeps the immutable source identity and reader evidence. Semantic/graph enrichment
 can consume the same chunk artifacts. Combine this table binding with the PDF
-and transcript bindings to search all three profiles with antfly-grep.
+and transcript bindings to search all three profiles with grepaf.
 
 Qualification requires one successful native image read, zero extraction debt,
 nonempty text in every labeled block, valid normalized rectangles, native OCR
@@ -1090,4 +1090,119 @@ finished.
 After checking the transcription against the image, submit `repair.json` to
 the table's ordinary batch endpoint. Wait for the artifact generation to
 advance, compare the status of any other failed pages, and run
-`antfly-grep --table-config grep.json 'repaired phrase'`.
+`grepaf --table-config grep.json 'repaired phrase'`.
+
+### Search legible fragments of a page that still has incomplete OCR
+
+Use this workflow when a photograph or redacted form contains a legible line
+but the rest of the page cannot be transcribed reliably. It works on main and
+v0.3.x with the corresponding `grepaf` build. Keep the PDF extraction
+stream in the grep configuration so a whole-corpus search still reports its
+native coverage. A search restricted to `--artifact reviewed` covers only the
+submitted fragments.
+
+1. Fetch the PDF window's current row with the normal document lookup. Save
+   its response body and the `X-Antfly-Version` response header together as
+   `record.json`, shaped as `{"table":"grepstein_corpus","id":"document-key","row_version":"4182","document":{...}}`.
+   Download the exact window at its published GCS generation. The helper
+   checks its bytes against the SHA-256 in the row's `version`.
+2. Inspect the original pixels. Rotate or magnify the view when needed. Write
+   each legible line separately, in reading order. Draw its rectangle on
+   the displayed page **before any reviewer rotation or crop**, as fractions
+   of the displayed width and height measured from the upper left. Skip
+   uncertain characters and keep fragments on opposite sides of a redaction
+   separate. Record who or what actually reviewed the pixels.
+3. Prepare a conditional transaction and an updated grep binding. This
+   example uses original page 26, which is page 1 of a 26–50 window.
+
+```json
+{
+  "document": "document-key",
+  "source_version": "<window sha256>:<GCS generation>",
+  "page": 26,
+  "reviewer": "reviewer identifier",
+  "fragments": [{"text": "LEGIBLE LABEL", "bbox": [0.12, 0.20, 0.48, 0.27]}]
+}
+```
+
+```sh
+python3 review_ocr_fragments.py record.json window.pdf review.json > transaction.json
+python3 review_ocr_fragments.py record.json window.pdf review.json \
+  --grep-config grep.json > grep-with-review.json
+```
+
+Submit `transaction.json` to `POST /transactions/commit` on the database API.
+A version conflict requires a fresh row lookup and source check. A successful
+transaction sets a page-scoped field on the existing PDF row. Corrections to
+the same page replace that version's previous review. The PDF's permissions
+also govern the review. For an existing table, use the same disabled indexing
+mapping for `ocr_reviews` as for `metadata` before storing annotations; the
+review binding reads specific document IDs directly. To withdraw a review,
+unset its page field in a version-guarded transaction and remove its binding.
+
+Keep the review JSON with the private source records. A full-row replacement
+can remove application annotations. For the same PDF generation, a fresh
+lookup and the saved review can restore the page field. A different source
+version requires inspecting the new bytes.
+
+```sh
+grepaf --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
+```
+
+The match location includes both page numbers, reviewer, byte spans, boxes
+and `coverage: partial`. Use the combined binding as input when adding another
+review. Grep checks the current source revision in the same snapshot as the
+text, including when using an old binding. A changed revision asks for a
+fresh review. The extraction manifest continues to report its actual OCR
+outcome. Only a verified whole-page transcription can establish complete page coverage.
+
+### Publish reviewed fragments into the native PDF text index
+
+Use the artifact seed API on a local or Lite table. Read the source with its
+current row version and its converged extraction manifest. Review the
+composited display of the exact PDF window before submitting any fragments.
+
+```sh
+python3 examples/grepstein/review_ocr_fragments.py record.json window.pdf review.json \
+  --native-manifest manifest.json > seed-batch.json
+curl --fail-with-body -H "Authorization: Bearer $ANTFLY_API_KEY" \
+  -H 'Content-Type: application/json' --data-binary @seed-batch.json \
+  "$ANTFLY_API_URL/tables/$ANTFLY_TABLE/batch"
+```
+
+The seed names the observed generation, source fingerprint and PDF digest.
+Once the batch succeeds, wait for the selected unit's
+`provenance.page_review.source_generation` and check a search for the
+reviewed text. Publication runs through normal artifact replay.
+
+Fragment rectangles are normalized display coordinates, measured from the top
+left. The extraction unit retains the original text, failure status and warning.
+Its text field includes the reviewed lines and its regions locate them in source
+page points. Ordinary artifact full-text search and grep use the same unit.
+`coverage: partial` identifies human-reviewed evidence. Corpus no-match remains
+inconclusive while pages are incomplete. To correct a review, submit the full
+replacement list for that page against its latest manifest. An empty list
+withdraws its reviewed lines. An explicit fresh OCR run can supersede review
+output. Confirm publication again after reprocessing or replacing source bytes.
+
+### Benchmark orientation before enabling automatic OCR
+
+`benchmark_ocr_regions.py` compares the pinned local native CPU reader on
+identical crops from Poppler's display render. A private JSON array supplies
+`id`, `pdf`, `sha256`, one-based window `page`, normalized `bbox`, visually
+reviewed `expected` text, and a reviewer-selected counterclockwise `angle` in
+degrees (including small deskew angles). Freeze these inputs before the run.
+Both variants add the same white border and make one call. Order alternates.
+The reported latency includes encoding, CLI startup and model load per call.
+
+```sh
+uv run --with pillow python examples/grepstein/benchmark_ocr_regions.py cases.json \
+  --antfly /path/to/antfly --model /path/to/pinned-reader
+```
+
+On five reviewed lines and two blank controls, the pinned PaddleOCR ONNX CPU
+reader returned two exact lines with either policy. Rotation reduced the
+vertical letter's edit distance from 28 to 9, with cold call times of 2.63 s
+and 5.35 s respectively. Neither blank yielded text. The four other text crops
+used zero rotation. This measures a reviewed orientation on a small set, and
+gives no basis for automatically accepting output or changing the default.

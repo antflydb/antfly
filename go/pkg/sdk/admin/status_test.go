@@ -247,8 +247,8 @@ func TestStandbyClientPrimaryStatusParsedResponseValidatesRawBody(t *testing.T) 
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAPrimaryStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPrimaryStatusPath)
+		if r.URL.Path != StandbyPrimaryStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPrimaryStatusPath)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, standbyLegacyPrimaryStatusJSON())
@@ -278,8 +278,8 @@ func TestStandbyClientWatchdogProofUsesDedicatedAuthenticatedRoute(t *testing.T)
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != HAWatchdogProofPath {
-			t.Fatalf("request = %s %s, want GET %s", r.Method, r.URL.Path, HAWatchdogProofPath)
+		if r.Method != http.MethodGet || r.URL.Path != StandbyWatchdogProofPath {
+			t.Fatalf("request = %s %s, want GET %s", r.Method, r.URL.Path, StandbyWatchdogProofPath)
 		}
 		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
 			t.Fatalf("Authorization = %q, want Bearer test-token", got)
@@ -309,8 +309,8 @@ func TestStandbyClientPrimaryStatusParsedResponseSanitizesGeneratedQuery(t *test
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAPrimaryStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPrimaryStatusPath)
+		if r.URL.Path != StandbyPrimaryStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPrimaryStatusPath)
 		}
 		query := r.URL.Query()
 		if _, ok := query["max_lag_lsn"]; ok {
@@ -355,8 +355,8 @@ func TestStandbyClientPrimaryStatusParsedResponseOmitsEmptyAsyncSyncQuery(t *tes
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAPrimaryStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPrimaryStatusPath)
+		if r.URL.Path != StandbyPrimaryStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPrimaryStatusPath)
 		}
 		query := r.URL.Query()
 		if got := query.Get("max_lag_lsn"); got != "1000000" {
@@ -391,8 +391,8 @@ func TestStandbyClientPrimaryStatusResponseRejectsInvalidGeneratedBody(t *testin
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAPrimaryStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPrimaryStatusPath)
+		if r.URL.Path != StandbyPrimaryStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPrimaryStatusPath)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, strings.Replace(standbyGeneratedPrimaryStatusJSON(), `"retained_lsn_count":5`, `"retained_lsn_count":4`, 1))
@@ -422,8 +422,8 @@ func TestStandbyClientPrimaryStatusResponseRejectsMissingRequiredGeneratedField(
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAPrimaryStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAPrimaryStatusPath)
+		if r.URL.Path != StandbyPrimaryStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyPrimaryStatusPath)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, strings.Replace(standbyGeneratedPrimaryStatusJSON(), `"retained_age_ns":400,`, ``, 1))
@@ -463,8 +463,8 @@ func TestStandbyClientStandbyStatusResponseRejectsInvalidGeneratedBody(t *testin
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAStandbyStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAStandbyStatusPath)
+		if r.URL.Path != StandbyStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyStatusPath)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, strings.Replace(standbyGeneratedStandbyStatusJSON(), `"caught_up_to_received":false`, `"caught_up_to_received":true`, 1))
@@ -516,8 +516,8 @@ func TestStandbyClientStandbyStatusResponseRejectsMissingRequiredGeneratedField(
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAStandbyStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAStandbyStatusPath)
+		if r.URL.Path != StandbyStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyStatusPath)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, strings.Replace(standbyGeneratedStandbyStatusJSON(), `"safe_read_lsn":11,`, ``, 1))
@@ -544,8 +544,8 @@ func TestStandbyClientStandbyStatusParsedResponseValidatesRawBody(t *testing.T) 
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAStandbyStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAStandbyStatusPath)
+		if r.URL.Path != StandbyStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyStatusPath)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, standbyLegacyStandbyStatusJSON())
@@ -579,8 +579,8 @@ func TestStandbyClientStandbyStatusParsedResponseSanitizesGeneratedQuery(t *test
 		if r.Method != http.MethodGet {
 			t.Fatalf("method = %s, want %s", r.Method, http.MethodGet)
 		}
-		if r.URL.Path != HAStandbyStatusPath {
-			t.Fatalf("path = %s, want %s", r.URL.Path, HAStandbyStatusPath)
+		if r.URL.Path != StandbyStatusPath {
+			t.Fatalf("path = %s, want %s", r.URL.Path, StandbyStatusPath)
 		}
 		query := r.URL.Query()
 		if _, ok := query["upstream_lsn"]; ok {

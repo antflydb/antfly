@@ -157,15 +157,16 @@ class ShardTests(unittest.TestCase):
         totals = shards.balance_records(rows)["estimated_seconds"]["recovery"]
         self.assertLessEqual(max(totals), 300)
 
-    def test_duplicate_and_cross_family_groups_fail_closed(self):
+    def test_duplicates_fail_and_mixed_groups_stay_in_recovery(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             shards.balance_records(
                 [("a", "g", "ordinary", 1), ("a", "h", "ordinary", 1)]
             )
-        with self.assertRaisesRegex(ValueError, "crosses"):
-            shards.balance_records(
-                [("a", "g", "ordinary", 1), ("b", "g", "recovery", 1)]
-            )
+        plan = shards.balance_records(
+            [("a", "g", "ordinary", 1), ("b", "g", "recovery", 1)]
+        )
+        self.assertEqual(plan["assignments"], {"a": "recovery-0", "b": "recovery-0"})
+        self.assertEqual(plan["estimated_seconds"]["recovery"], [2, 0, 0])
 
     def test_legacy_workflow_keeps_its_complete_two_lane_partition(self):
         entries = [item(f"test_a.py::test_{i}", i % 3 != 0) for i in range(120)]

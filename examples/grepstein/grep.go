@@ -49,7 +49,7 @@ func grepCmd(args []string) error {
 	if err := atomicCorpusJSON(output, config); err != nil {
 		return err
 	}
-	fmt.Printf("Native artifact binding: %s\nSearch with antfly-grep --table-config %s PATTERN\n", output, output)
+	fmt.Printf("Native artifact binding: %s\nSearch with grepaf --table-config %s PATTERN\n", output, output)
 	return nil
 }
 func nativeGrepConfig(endpoint, table string) map[string]any {
@@ -68,19 +68,19 @@ func nativeGrepConfigForProfile(endpoint, table string, profile corpusProfile) m
 	}
 	fields := sources.DocumentFields{URI: "original_url", Path: "filename", Revision: "version", IndexedAt: "indexed_at", Permissions: "permissions", Metadata: "metadata"}
 	type grepStream struct {
-		sources.TextStream
+		sources.SearchStream
 		LocationProjection []string `json:"location_projection,omitempty"`
 	}
-	units := grepStream{TextStream: sources.TextStream{Name: name, Artifact: corpusUnits, Index: corpusUnitsIndex, Field: "text", Purpose: profile.Purpose, Generated: profile.Name == "images", Default: true, Boundary: "unit", LocationField: "provenance"}}
+	units := grepStream{SearchStream: sources.SearchStream{Name: name, Artifact: corpusUnits, Index: corpusUnitsIndex, Field: "text", Purpose: profile.Purpose, Generated: profile.Name == "images", Default: true, Boundary: "unit", LocationField: "provenance"}}
 	if profile.Name == "pdf" {
 		units.LocationProjection = []string{"page_number", "page_label", "page_bbox", "page_rotation", "char_start", "char_end"}
 	}
-	chunks := sources.TextStream{Name: "chunks", Artifact: corpusChunks, Index: corpusTextIndex, Field: "text", Purpose: "semantic-chunks", Generated: profile.Name == "images", Boundary: "unit", LocationField: "provenance"}
+	chunks := sources.SearchStream{Name: "chunks", Artifact: corpusChunks, Index: corpusTextIndex, Field: "text", Purpose: "semantic-chunks", Generated: profile.Name == "images", Boundary: "unit", LocationField: "provenance"}
 	return map[string]any{
 		"version": 1, "endpoint": endpoint, "principals": []string{"user:self"},
 		"tables": []any{map[string]any{
 			"name": bindingName, "table": table, "fields": fields,
-			"streams": []grepStream{units, {TextStream: chunks}},
+			"streams": []grepStream{units, {SearchStream: chunks}},
 		}},
 	}
 }

@@ -17,11 +17,8 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 const HfTokenizer = @import("inference_hf_tokenizer").HfTokenizer;
-const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const checkpoint = @import("architectures/inkling2_checkpoint.zig");
 const decoder = @import("architectures/inkling2_decoder_cuda.zig");
-const chat = @import("architectures/inkling2_chat.zig");
-const Message = @import("pipelines/generation.zig").Message;
 const files = @import("util/c_file.zig");
 const training = @import("finetune/frozen_head_lora_cuda.zig");
 const state = @import("finetune/inkling2_training_state.zig");
@@ -34,8 +31,9 @@ const Loss = @import("ops/cuda/softcapped_cross_entropy.zig").Module;
 const Context = @import("ops/cuda/context.zig").CudaContext;
 
 const Allocator = std.mem.Allocator;
-const Example = struct { inputs: []const u32, targets: []const u32 };
-const JsonExample = struct { messages: []const struct { role: []const u8, content: []const u8 } };
+const examples_io = @import("finetune/inkling2_examples.zig");
+const Example = examples_io.Example;
+const readExamples = examples_io.readExamples;
 const head_names = [_][]const u8{
     "base_model.model.lm_head.lora_A.weight",
     "base_model.model.lm_head.lora_B.weight",
@@ -102,55 +100,6 @@ fn options(args: *std.process.Args.Iterator, model_dir: []const u8) !Options {
         (opts.dataset_format == .token_fixture and (opts.targets != .all or opts.steps < 2 or opts.resume_state != null)) or
         !training.validLearningRate(opts.rate)) return error.InvalidArguments;
     return opts;
-}
-
-fn prepareExample(allocator: Allocator, scratch: Allocator, tok: Tokenizer, line: []const u8, max_tokens: u32, vocab: u32) !Example {
-    const parsed = try std.json.parseFromSlice(JsonExample, scratch, line, .{});
-    defer parsed.deinit();
-    const turns = parsed.value.messages;
-    if (turns.len < 2 or !std.mem.eql(u8, turns[turns.len - 1].role, "assistant") or turns[turns.len - 1].content.len == 0)
-        return error.InvalidTrainingConversation;
-    const messages = try scratch.alloc(Message, turns.len - 1);
-    defer scratch.free(messages);
-    for (messages, turns[0 .. turns.len - 1]) |*dest, turn| dest.* = .{ .role = turn.role, .content = turn.content };
-    const prompt = try chat.Prompt.init(scratch, tok, messages, .{}, false);
-    defer prompt.deinit(scratch);
-    const reply = try std.fmt.allocPrint(scratch, "{s}<|end_message|><|content_model_end_sampling|>", .{turns[turns.len - 1].content});
-    defer scratch.free(reply);
-    const completion = try tok.encode(scratch, reply);
-    defer scratch.free(completion);
-    if (prompt.suffix.len == 0 or completion.len == 0 or completion.len + prompt.suffix.len > max_tokens)
-        return error.InvalidInkling2TrainingLength;
-
-    const tokens = try allocator.alloc(u32, prompt.suffix.len + completion.len);
-    errdefer allocator.free(tokens);
-    for ([_][]const i32{ prompt.suffix, completion }, [_]usize{ 0, prompt.suffix.len }) |part, start| {
-        for (part, tokens[start..][0..part.len]) |token, *dest| {
-            if (token < 0 or token >= vocab) return error.InvalidInkling2Token;
-            dest.* = @intCast(token);
-        }
-    }
-    return .{ .inputs = tokens[0 .. tokens.len - 1], .targets = tokens[prompt.suffix.len..] };
-}
-
-fn readExamples(allocator: Allocator, scratch: Allocator, tok: Tokenizer, path: []const u8, max_tokens: u32, vocab: u32) ![]const Example {
-    const text = try files.readFileMax(scratch, path, 64 * 1024 * 1024);
-    defer scratch.free(text);
-    var examples: std.ArrayList(Example) = .empty;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var line_no: usize = 0;
-    while (lines.next()) |line| {
-        line_no += 1;
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        const example = prepareExample(allocator, scratch, tok, trimmed, max_tokens, vocab) catch |err| {
-            std.log.err("{s}:{d}: {s}", .{ path, line_no, @errorName(err) });
-            return err;
-        };
-        try examples.append(allocator, example);
-    }
-    if (examples.items.len == 0) return error.EmptyTrainingDataset;
-    return examples.toOwnedSlice(allocator);
 }
 
 fn cacheBatch(allocator: Allocator, model: *decoder.Decoder, loss: *Loss, example: Example) !training.Batch {

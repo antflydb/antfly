@@ -77,34 +77,6 @@ export interface CitationRenderOptions {
 }
 
 /**
- * Regular expression for matching citation patterns.
- * Matches both `[resource_id X]` and `[X]` formats with comma-separated IDs.
- * Also supports legacy `[doc_id X]` format for backward compatibility.
- */
-const CITATION_REGEX = /\[(?:(?:resource_id|doc_id)\s+)?([^\]]+)\]/g;
-
-/**
- * Extract all citation IDs from text in order of first appearance.
- *
- * @param text - The text to extract citation IDs from
- * @returns Array of unique citation IDs in order of first appearance
- */
-function extractAllCitationIds(text: string): string[] {
-  const allIds: string[] = [];
-  const citations = parseCitations(text);
-
-  for (const citation of citations) {
-    for (const id of citation.ids) {
-      if (!allIds.includes(id)) {
-        allIds.push(id);
-      }
-    }
-  }
-
-  return allIds;
-}
-
-/**
  * Parse all citations in text and return structured citation data.
  *
  * @param text - The text containing citations
@@ -123,11 +95,18 @@ function extractAllCitationIds(text: string): string[] {
  */
 export function parseCitations(text: string): Citation[] {
   const citations: Citation[] = [];
-  const regex = new RegExp(CITATION_REGEX);
-
-  for (const match of text.matchAll(regex)) {
-    const originalText = match[0];
-    const idsString = match[1];
+  let offset = 0;
+  while (offset < text.length) {
+    const start = text.indexOf("[", offset);
+    if (start < 0) break;
+    const end = text.indexOf("]", start + 1);
+    if (end < 0) break;
+    offset = end + 1;
+    if (end === start + 1) continue;
+    const originalText = text.slice(start, offset);
+    const idsString = text
+      .slice(start + 1, end)
+      .replace(/^(?:resource_id|doc_id)\s+(?=[\s\S])/, "");
 
     // Split by comma and trim whitespace
     const ids = idsString
@@ -138,8 +117,8 @@ export function parseCitations(text: string): Citation[] {
     citations.push({
       originalText,
       ids,
-      startIndex: match.index ?? 0,
-      endIndex: (match.index ?? 0) + originalText.length,
+      startIndex: start,
+      endIndex: offset,
     });
   }
 
@@ -163,17 +142,19 @@ export function parseCitations(text: string): Citation[] {
  * ```
  */
 export function replaceCitations(text: string, options: CitationRenderOptions): string {
-  const allCitationIds = extractAllCitationIds(text);
-
-  return text.replace(CITATION_REGEX, (_match, idsString) => {
-    // Split by comma and trim whitespace
-    const ids = idsString
-      .split(",")
-      .map((id: string) => id.trim())
-      .filter((id: string) => id.length > 0);
-
-    return options.renderCitation(ids, allCitationIds);
-  });
+  const citations = parseCitations(text);
+  const allIds = [...new Set(citations.flatMap((citation) => citation.ids))];
+  const parts = [];
+  let offset = 0;
+  for (const citation of citations) {
+    parts.push(
+      text.slice(offset, citation.startIndex),
+      options.renderCitation(citation.ids, allIds)
+    );
+    offset = citation.endIndex;
+  }
+  parts.push(text.slice(offset));
+  return parts.join("");
 }
 
 /**
@@ -244,12 +225,4 @@ export function getCitedResourceIds(summary: string): string[] {
   }
 
   return Array.from(uniqueIds);
-}
-
-/**
- * @deprecated Use getCitedResourceIds instead. This function name is deprecated.
- * Extract all cited resource IDs from a summary text.
- */
-export function getCitedDocumentIds(summary: string): string[] {
-  return getCitedResourceIds(summary);
 }

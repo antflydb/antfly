@@ -16,7 +16,7 @@
 //! Producers behind a serverless table's named enrichments (#1791).
 //!
 //! Embedding declarations use the embedder of the embeddings index that
-//! consumes them (`embedding_name` equal to the declaration name), as on the
+//! consumes its same-named source, as on the
 //! other engines. Asset declarations with a producer (generator, extractor,
 //! reader, document_extraction, ...) run through the host's asset producer;
 //! a runtime without one leaves those outputs pending.
@@ -58,8 +58,8 @@ pub const NamedProducers = struct {
             if (cfg.kind != .embedding) continue;
             const index = parsed.value.object.get(cfg.name) orelse continue;
             if (index != .object or index.object.get("embedder") == null) continue;
-            const name = index.object.get("embedding_name") orelse continue;
-            if (name != .string or !std.mem.eql(u8, name.string, cfg.name)) continue;
+            const name = named_enrichments.singleEmbeddingSource(index) orelse continue;
+            if (!std.mem.eql(u8, name, cfg.name)) continue;
             if (index.object.get("sparse")) |flag| if (flag == .bool and flag.bool) {
                 try sparse_consumers.put(alloc, cfg.name, index);
                 try self.sparse_names.put(alloc, cfg.name, {});
@@ -152,7 +152,7 @@ test "serverless named producers bind only consuming embeddings indexes" {
     const alloc = std.testing.allocator;
     const indexes =
         \\{"body_vec":{"type":"embeddings","dimension":4,"embedder":{"provider":"antfly","model":"m"}},
-        \\ "passages_vec":{"type":"embeddings","dimension":3,"embedding_name":"passages_vec","embedder":{"provider":"antfly","model":"m"}},
+        \\ "passages_vec":{"type":"embeddings","dimension":3,"sources":[{"artifact":"passages_vec"}],"embedder":{"provider":"antfly","model":"m"}},
         \\ "enrichments":[
         \\   {"name":"passages","kind":"chunk","field":"body","chunk_size":64},
         \\   {"name":"passages_vec","kind":"embedding","source_artifact_name":"passages","field":"text"}

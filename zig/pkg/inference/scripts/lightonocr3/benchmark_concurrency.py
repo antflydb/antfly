@@ -783,9 +783,12 @@ def run(args, model, label, mode, concurrency, output):
                     sample["model_graph_max_rebound_replay_rows"] = max_rebound_rows
                     if (
                         args.require_rebound_model_graph_replay_rows is not None
-                        and max_rebound_rows < args.require_rebound_model_graph_replay_rows
+                        and max_rebound_rows
+                        < args.require_rebound_model_graph_replay_rows
                     ):
-                        result["status"] = "missing_required_rebound_model_graph_replay_rows"
+                        result["status"] = (
+                            "missing_required_rebound_model_graph_replay_rows"
+                        )
 
                     if recordings := graph_recording_terminals(section):
                         sample["model_graph_recording_terminals"] = recordings
@@ -816,9 +819,12 @@ def run(args, model, label, mode, concurrency, output):
                         result["status"] = "missing_timed_wide_model_graph_replay"
                     if (
                         args.require_declared_model_graph_replay_rows is not None
-                        and max_declared_rows < args.require_declared_model_graph_replay_rows
+                        and max_declared_rows
+                        < args.require_declared_model_graph_replay_rows
                     ):
-                        result["status"] = "missing_required_declared_model_graph_replay_rows"
+                        result["status"] = (
+                            "missing_required_declared_model_graph_replay_rows"
+                        )
                     sample["vision_batch_sizes"] = sorted(
                         {
                             int(v)

@@ -977,7 +977,7 @@ run it.
    resolver (the `kg` artifact can be produced by an extractor or a JSON field):
 
 ```json
-{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","candidate_search":"ann","candidate_ann_index":"names","candidate_limit":25,"name_embedding":"names","name_embedding_dims":1024,"type_must_match":true,"scorer_json":"{\"comparisons\":[{\"name\":\"embedding\",\"left\":\"name_embedding\",\"right\":\"name_embedding\",\"levels\":[{\"when\":\"cosine > 0.9\",\"weight\":8.0},{\"else\":true,\"weight\":-6.0}]}],\"combine\":{\"bias\":-3.0},\"decision\":{\"match\":0.9}}","config_generation":1}
+{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","candidate_search":"ann","candidate_ann_index":"names","candidate_limit":25,"name_embedding":"names","name_embedding_dims":1024,"type_must_match":true,"scorer":{"comparisons":[{"name":"embedding","left":"name_embedding","right":"name_embedding","levels":[{"when":"cosine > 0.9","weight":8.0},{"else":true,"weight":-6.0}]}],"combine":{"bias":-3.0},"decision":{"match":0.9}},"config_generation":1}
 ```
 
 `name_embedding` names the destination table's configured embedding index, not

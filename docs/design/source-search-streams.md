@@ -7,7 +7,7 @@ not an alternate processing engine. The same Go contract is used by standalone
 
 ## Wire versions and compatibility
 
-`search_version` absent or 1 keeps the legacy `TextStream` contract: textual
+`search_version` absent or 1 keeps the version 1 stream contract: textual
 `field`, optional artifact/full-text `index` pair, and exact-search `default`.
 `search_version: 2` uses `SearchStream.retrieval`, per-mode defaults, optional
 `resource_field`, and generic `artifacts`. Management capabilities advertise
@@ -15,7 +15,7 @@ not an alternate processing engine. The same Go contract is used by standalone
 explicitly. Source record v3, file catalog v2, catalog row v1 and search binding
 v2 are independent versions.
 
-The Go `TextStream` and `TextStreamBoundary` names remain compatibility aliases.
+Use `SearchStream` and `SearchStreamBoundary` for both stream contract versions.
 Native grep adapts only exact-enabled streams. A semantic-only image is not
 silently replaced by caption text or accepted as an empty exact result. Existing
 v1 exact scanners keep their exhaustive snapshot/budget behavior.

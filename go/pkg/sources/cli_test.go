@@ -94,17 +94,17 @@ func TestStandaloneCommandPublishesS3AndSearchableCatalog(t *testing.T) {
 		t.Fatal("CLI did not publish the canonical item")
 	}
 	backend.mu.Unlock()
-	grep := os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	grep := os.Getenv("GREPAF_TEST_BINARY")
 	if grep == "" {
 		return
 	}
 	search := exec.CommandContext(t.Context(), grep, "--source-catalog", catalog, "--source", "manuals", "retry budget")
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "ANTFLY_GREP_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
+		if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 			search.Env = append(search.Env, entry)
 		}
 	}
-	search.Env = append(search.Env, "ANTFLY_GREP_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "ANTFLY_GREP_TABLE_TOKEN=database-test-token", "PATH="+t.TempDir())
+	search.Env = append(search.Env, "GREPAF_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "GREPAF_TABLE_TOKEN=database-test-token", "PATH="+t.TempDir())
 	output, err := search.CombinedOutput()
 	if err != nil {
 		t.Fatalf("search standalone output without Cloud: %v: %s", err, output)

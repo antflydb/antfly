@@ -17,7 +17,7 @@
 // out = softmax(Q @ K^T / sqrt(head_dim) + mask) @ V
 //
 // Input layout: [batch*seq_len, num_heads*head_dim] with interleaved heads.
-// Mask: [batch*seq_len] as u32 (0 = masked/pad, 1 = attend).
+// Optional mask: [batch*seq_len] as u32 (0 = masked/pad, nonzero = attend).
 //
 // Each workgroup computes one output row for one (batch, head, query_position).
 // Dispatch: (num_heads, batch, seq_len) workgroups.
@@ -29,6 +29,10 @@ struct Params {
     num_heads: u32,
     head_dim: u32,
     scale: f32,       // 1.0 / sqrt(head_dim), precomputed on host
+    has_mask: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 };
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
@@ -71,7 +75,7 @@ fn attention(
         }
         dot *= params.scale;
 
-        if (mask[b * S + ki] == 0u) {
+        if (params.has_mask != 0u && mask[b * S + ki] == 0u) {
             dot = -3.402823466e+38;
         }
 
@@ -90,11 +94,13 @@ fn attention(
         workgroupBarrier();
     }
     let row_max = reduce_buf[0];
+    workgroupBarrier();
 
     // ---- Step 3: exp(score - max) and partial sum ----
     var local_sum: f32 = 0.0;
     for (var ki = tid; ki < S; ki += WG) {
-        let e = exp(scores[ki] - row_max);
+        let masked = params.has_mask != 0u && mask[b * S + ki] == 0u;
+        let e = select(exp(scores[ki] - row_max), 0.0, masked);
         scores[ki] = e;
         local_sum += e;
     }
@@ -122,6 +128,7 @@ fn attention(
     for (var d = tid; d < D; d += WG) {
         var acc: f32 = 0.0;
         for (var vi: u32 = 0u; vi < S; vi++) {
+            if (scores[vi] == 0.0) { continue; }
             acc += scores[vi] * V[(b * S + vi) * stride + h * D + d];
         }
         out[out_base + d] = acc;

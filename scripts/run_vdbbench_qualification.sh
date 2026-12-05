@@ -573,7 +573,7 @@ import sys
 payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 status = payload.get("status", {})
 ready = (
-    status.get("readiness", {}).get("state") == "ready"
+    status.get("readiness_state") == "ready"
     and not status.get("backfill_active", True)
     and not status.get("dense_publish_pending", True)
     and not status.get("dense_vector_projection_pending", False)

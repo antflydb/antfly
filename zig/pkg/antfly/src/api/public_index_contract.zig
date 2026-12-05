@@ -52,6 +52,7 @@ pub const CreatedObjectShape = enum {
     graph_context,
     graph_algebraic_planning,
     graph_bounded_traversal,
+    graph_ttl,
     graph_metrics,
     graph_metric,
     graph_metric_filter,
@@ -131,7 +132,7 @@ pub fn isAllowedConfigField(kind: Kind, field: []const u8) bool {
             std.mem.eql(u8, field, "chunk_size") or
             std.mem.eql(u8, field, "execution") or
             std.mem.eql(u8, field, "sources"),
-        .graph => std.mem.eql(u8, field, "summarizer") or
+        .graph => std.mem.eql(u8, field, "ttl") or std.mem.eql(u8, field, "summarizer") or
             std.mem.eql(u8, field, "metrics") or
             std.mem.eql(u8, field, "template") or
             std.mem.eql(u8, field, "edge_types") or
@@ -182,6 +183,7 @@ pub fn isAllowedCreatedProviderField(field: []const u8) bool {
 }
 
 pub fn createdObjectShapeForRootField(kind: Kind, field: []const u8) CreatedObjectShape {
+    if (kind == .graph and std.mem.eql(u8, field, "ttl")) return .graph_ttl;
     if (kind == .algebraic and std.mem.eql(u8, field, "aggregates")) return .algebraic_aggregates;
     if (kind == .relational and std.mem.eql(u8, field, "keys")) return .relational_keys;
     if (kind == .relational and std.mem.eql(u8, field, "where")) return .relational_predicates;
@@ -290,6 +292,7 @@ fn createdObjectHasRequiredFields(shape: CreatedObjectShape, object: std.json.Ob
         .relational_key, .relational_expression, .relational_expression_args => &.{},
         .relational_predicate => &.{ "column", "op" },
         .relational_keys, .relational_predicates => &.{},
+        .graph_ttl => &.{"duration"},
         .graph_metrics, .graph_metric, .graph_metric_filter => &.{},
         .enrichment_neighbor_context => &.{"graph_index"},
         .enrichment_seed_mapping => &.{"field"},
@@ -370,6 +373,7 @@ pub fn isAllowedCreatedObjectField(shape: CreatedObjectShape, field: []const u8)
         .relational_key => std.mem.eql(u8, field, "column") or std.mem.eql(u8, field, "expression") or std.mem.eql(u8, field, "result_type") or std.mem.eql(u8, field, "direction") or std.mem.eql(u8, field, "nulls") or std.mem.eql(u8, field, "collation"),
         .relational_expression => std.mem.eql(u8, field, "op") or std.mem.eql(u8, field, "type") or std.mem.eql(u8, field, "column") or std.mem.eql(u8, field, "value") or std.mem.eql(u8, field, "args") or std.mem.eql(u8, field, "collation"),
         .relational_predicate => std.mem.eql(u8, field, "column") or std.mem.eql(u8, field, "op") or std.mem.eql(u8, field, "value") or std.mem.eql(u8, field, "collation"),
+        .graph_ttl => std.mem.eql(u8, field, "duration"),
         .graph_metrics => field.len > 0 and std.mem.indexOfScalar(u8, field, 0) == null,
         .graph_metric => std.mem.eql(u8, field, "enabled") or std.mem.eql(u8, field, "kind") or
             std.mem.eql(u8, field, "refresh") or std.mem.eql(u8, field, "damping") or
@@ -469,7 +473,7 @@ pub fn rootFieldValueMatches(kind: Kind, field: []const u8, value: std.json.Valu
             value == .array
         else if (std.mem.eql(u8, field, "summarizer") or
             std.mem.eql(u8, field, "source") or
-            std.mem.eql(u8, field, "metrics") or
+            std.mem.eql(u8, field, "metrics") or std.mem.eql(u8, field, "ttl") or
             std.mem.eql(u8, field, "artifact") or
             std.mem.eql(u8, field, "algebraic_planning"))
             value == .object
@@ -518,6 +522,7 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
             if (std.mem.eql(u8, field, "nulls")) break :blk std.mem.eql(u8, value.string, "default") or std.mem.eql(u8, value.string, "first") or std.mem.eql(u8, value.string, "last");
             break :blk true;
         },
+        .graph_ttl => isNonEmptyString(value),
         .graph_metrics => value == .object,
         .graph_metric => graphMetricFieldValueMatches(field, value),
         .graph_metric_filter => if (std.mem.eql(u8, field, "types"))

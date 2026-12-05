@@ -1,11 +1,11 @@
 import {
-  InferenceClient,
+  Inference,
   type InferenceRequest,
   type LayaRequestV2,
   type InferenceState,
   type ClassificationTask,
 } from "../src/index.js";
-async function contracts(client: InferenceClient) {
+async function contracts(client: Inference) {
   const v1 = await client.run({
     schema_version: 1,
     model: "local",
@@ -63,7 +63,7 @@ async function contracts(client: InferenceClient) {
 }
 void contracts;
 
-import { Inference, type LayaQuestion, type DecisionRequest } from "../src/inference.js";
+import type { LayaQuestion, DecisionRequest } from "../src/inference.js";
 async function publicTasks(inference: Inference, request: DecisionRequest) {
   const result = await inference.decide(request);
   const inputTokens: number = result.value.usage.input_tokens;
@@ -115,3 +115,16 @@ async function extractionResult(inference: Inference) {
   result.value.data[0].decisions;
 }
 void extractionResult;
+
+async function transcriptionResult(inference: Inference) {
+  const result = await inference.transcribe({ audio: new Blob(["audio"]), max_tokens: 32 });
+  const text: string = result.value.text;
+  await inference.transcribe({ audio: new ArrayBuffer(8) });
+  await inference.transcribe({ audio: new Uint8Array(8) });
+  // @ts-expect-error Audio is binary, not text or an inference JSON request.
+  inference.transcribe({ audio: "a transcript" });
+  // @ts-expect-error Transcription has no extraction outputs.
+  result.value.entities;
+  void text;
+}
+void transcriptionResult;

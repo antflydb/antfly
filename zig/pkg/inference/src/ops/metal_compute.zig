@@ -46423,6 +46423,7 @@ test "metal_compute: reshape inference preserves singleton axis when collapsing 
 }
 
 test "Metal logical shape rebind preserves a failed view and refreshes dense traversal" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     const compute = try a.create(MetalCompute);
     defer a.destroy(compute);

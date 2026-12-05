@@ -88,7 +88,7 @@ document.querySelector("#search").onsubmit = async (e) => {
         link.rel = "noopener";
         card.append(link);
         let source = hit._source || hit.source || {};
-        let matches = hit.hierarchy?.matches || hit.hierarchy?.chunks || [];
+        let matches = hit.hierarchy?.matches || [];
         let first = matches[0] ? unitEvidence(matches[0]) : {};
         let page =
           first?.provenance?.page_number || first?.["provenance.page_number"];

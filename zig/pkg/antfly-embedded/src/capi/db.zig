@@ -1009,18 +1009,59 @@ pub const HandleGuard = struct {
     /// the lease to someone else, exactly as it always has.
     fn releaseWriterLaneForIndexedWait(self: *HandleGuard) bool {
         if (!self.lane_managed or !self.connection_gate_held or self.writer_lane_released) return false;
+        // A foreign writer cannot join this native commit group. Finish the
+        // indexed publication before handing that writer the kernel lease.
+        if (!self.connection.?.owner.writer_lane.pinForIndexedWait()) return false;
         self.releaseWriterLaneBeforeWait();
         return true;
+    }
+
+    /// Return with the connection locked and the lane checked out, as at entry.
+    /// A peer may invalidate an allocator proof during checkout. Retrying this
+    /// admission is safe even after commit because it never replays the batch.
+    fn checkoutCommittedWriter(self: *HandleGuard) !*Handle {
+        const connection = self.connection.?;
+        const io = handleLockIo();
+        const clock = std.Io.Clock.awake;
+        const budget = self.admission_budget_ns;
+        const deadline = clock.now(io).nanoseconds + (budget orelse 0);
+        var active_ns: u64 = 0;
+        var backoff: i96 = std.time.ns_per_ms;
+        defer if (budget != null) {
+            self.admission_budget_ns = @max(0, deadline + active_ns - clock.now(io).nanoseconds);
+        };
+        while (true) {
+            connection.mutex.lockUncancelable(io);
+            const result = blk: {
+                if (budget != null) {
+                    connection.admission_deadline_ns = deadline + active_ns;
+                    connection.admission_active_sink = &active_ns;
+                }
+                defer if (budget != null) {
+                    connection.admission_deadline_ns = null;
+                    connection.admission_active_sink = null;
+                };
+                break :blk connection.owner.writer_lane.checkout(connection, .mutation);
+            };
+            if (result) |root| return root else |err| {
+                connection.mutex.unlock(io);
+                if (budget == null or (err != error.FileBusy and err != error.WouldBlock)) return err;
+                const remaining = deadline + active_ns - clock.now(io).nanoseconds;
+                if (remaining <= 0) return err;
+                try io.sleep(.fromNanoseconds(@min(backoff, remaining)), .awake);
+                if (clock.now(io).nanoseconds >= deadline + active_ns) return err;
+                backoff = @min(backoff * 2, 50 * std.time.ns_per_ms);
+            }
+        }
     }
 
     fn resumeWriterLaneAfterIndexedWait(self: *HandleGuard, allow_new_runtime: bool, continuation: ?*const @import("../storage/db/execution_resources.zig").ReplacementContinuation) !bool {
         std.debug.assert(self.lane_managed and self.writer_lane_released);
         const connection = self.connection.?;
         const io = handleLockIo();
-        connection.mutex.lockUncancelable(io);
+        const root = try self.checkoutCommittedWriter();
         errdefer connection.mutex.unlock(io);
         const lane = &connection.owner.writer_lane;
-        const root = try lane.checkout(connection, .mutation);
         // checkout acquired another pin; the original stays with this guard.
         defer _ = root.lane_pins.fetchSub(1, .release);
         const same_runtime = root == self.lane_pinned_root.?;
@@ -1329,9 +1370,13 @@ pub fn writerLaneHookFromGuard(guard: *HandleGuard) @import("../storage/db/execu
             }
         }.run,
         .release_for_indexed_wait = struct {
-            fn run(ptr: *anyopaque) bool {
+            fn run(ptr: *anyopaque) ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook.FinishIndexedWait {
                 const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
-                return typed.releaseWriterLaneForIndexedWait();
+                return if (typed.releaseWriterLaneForIndexedWait()) finish else null;
+            }
+            fn finish(ptr: *anyopaque) void {
+                const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
+                typed.connection.?.owner.writer_lane.unpinLocalLease();
             }
         }.run,
         .resume_after_indexed_wait = struct {
@@ -2078,6 +2123,7 @@ pub const JsonDBIndexStats = struct {
     term_count: u64,
     // Full-text segments this index currently serves (merge backlog).
     text_active_segments: u64,
+    text_active_level0_segments: u64,
     edge_count: u64,
     graph_counts_pending: bool,
     node_count: u64,
@@ -6045,6 +6091,9 @@ pub fn antfly_db_set_schema_json(
     }
     defer guard.leave();
     const handle = guard.handle;
+    var input = std.json.parseFromSlice(std.json.Value, handle.alloc, schema_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapError(err);
+    defer input.deinit();
+    if (@import("../schema/table_schema_impl.zig").hasFlatTtlFields(input.value)) return capi.mapErrorContext(error.InvalidArgument, "use ttl.field and ttl.duration");
     @import("sql_ddl.zig").invalidate(handle);
     handle.database().*.setSchemaJson(handle.alloc, schema_json.bytes()) catch |err| return capi.mapError(err);
     return .ok;
@@ -6797,6 +6846,7 @@ pub fn dbIndexStatsProjectionAlloc(alloc: Allocator, stats: db_mod.types.DBStats
             .doc_count = item.doc_count,
             .term_count = item.term_count,
             .text_active_segments = item.text_merge.active_segments,
+            .text_active_level0_segments = item.text_merge.active_level0_segments,
             .edge_count = item.edge_count,
             .graph_counts_pending = item.graph_counts_pending,
             .node_count = item.node_count,
@@ -10096,8 +10146,11 @@ fn addIndexJsonRegistered(
         .object => std.json.Stringify.valueAlloc(a, config, .{}) catch |err| return capi.mapError(err),
         else => return capi.mapError(error.InvalidIndexConfig),
     } else std.json.Stringify.valueAlloc(a, index_value, .{}) catch |err| return capi.mapError(err);
+    const policy = @import("../api/coverage_policy.zig");
+    const recipe = if (config_value != null) std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err) else index_value;
+    policy.validateIndexRecipeFields(recipe) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
     const kind: db_mod.types.IndexKind = if (std.mem.eql(u8, discriminator.string, "embeddings")) blk: {
-        const config = std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err);
+        const config = recipe;
         if (config != .object) return capi.mapError(error.InvalidIndexConfig);
         if (config.object.get("sparse")) |sparse| {
             if (sparse != .bool) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": sparse must be a JSON boolean");
@@ -10292,11 +10345,11 @@ pub fn antfly_db_add_enrichment_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var parsed = std.json.parseFromSlice(db_mod.types.EnrichmentConfig, handle.alloc, config_json.bytes(), .{
-        .ignore_unknown_fields = true,
-    }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    const policy = @import("../api/coverage_policy.zig");
+    var parsed = std.json.parseFromSlice(std.json.Value, handle.alloc, config_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
-    var config = db_mod.types.EnrichmentConfig.clone(handle.alloc, parsed.value) catch |err| return capi.mapError(err);
+    policy.validateRecipeFields(parsed.value) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
+    var config = indexes_api.parseArtifactEnrichment(handle.alloc, parsed.value, null) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer config.deinit(handle.alloc);
     const context_dependencies = @import("context_dependencies.zig");
     context_dependencies.resolveEnrichment(handle, handle.alloc, config_json.bytes(), &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);

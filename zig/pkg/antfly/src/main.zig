@@ -176,9 +176,9 @@ fn isStandaloneSubcommand(subcommand: []const u8) bool {
     return command.route == .standalone;
 }
 
-test "legacy swarm subcommand selects the standalone runtime" {
+test "standalone selects the single-node runtime" {
     try std.testing.expect(isStandaloneSubcommand("standalone"));
-    try std.testing.expect(isStandaloneSubcommand("swarm"));
+    try std.testing.expect(!isStandaloneSubcommand("swarm"));
     try std.testing.expect(!isStandaloneSubcommand("data"));
 }
 

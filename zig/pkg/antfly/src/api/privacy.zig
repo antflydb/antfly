@@ -139,7 +139,7 @@ pub fn handle(server: anytype, a: A, table: []const u8, action: Action, args: Ar
 }
 
 fn availabilityResponse(a: A, code: []const u8, message: []const u8) !Response {
-    return .{ .response = try http.queryDependencyErrorOwnedResponse(a, 503, code, message, true) };
+    return .{ .response = try http.codedErrorOwnedResponse(true, a, 503, code, message, true) };
 }
 
 // One boundary for reads and mutations, including forwarded metadata replies.

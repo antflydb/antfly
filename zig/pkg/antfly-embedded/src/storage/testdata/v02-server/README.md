@@ -19,10 +19,8 @@ executables produces the identical 212-byte runtime schema (SHA-256
 `c458649eff917637f86dcf20283cf8f4d3d62bf60f773b9473f45236ed0b946c`).
 The archive preserves the released writer's document-before-metadata order.
 
-Generate complete release directories and archives with
-`scripts/ci/qualify-v02-server-upgrade.py --seed-only`. Its current corpus also
-includes external sparse indexes and an independent unclean-stop directory.
-The checked-in archive predates that additional sparse coverage.
+These historical files remain regression inputs for formats that can persist
+in a v0.3.x installation. Their producer is the [v0.3 harness](https://github.com/antflydb/antfly/blob/v0.3.8/scripts/ci/qualify-v02-server-upgrade.py).
 
-Run the focused schema, archive and admission regressions with
-`zig build antfly-v02-upgrade-test` from `zig/`.
+Run the schema, archive and directory admission regressions with
+`zig build antfly-storage-format-fixtures-test` from `zig/`.

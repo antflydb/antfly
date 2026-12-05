@@ -332,9 +332,9 @@ func TestRunnerRejectsIncompleteAbsenceAndRetriesPinnedSelection(t *testing.T) {
 	}
 }
 func TestRunnerCatalogNativeGrepWithoutCloud(t *testing.T) {
-	binary := os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	binary := os.Getenv("GREPAF_TEST_BINARY")
 	if binary == "" {
-		t.Skip("set ANTFLY_GREP_TEST_BINARY for the native self-hosted contract")
+		t.Skip("set GREPAF_TEST_BINARY for the native self-hosted contract")
 	}
 	runner, _, _ := runnerFixture(t)
 	if err := runner.Sync(t.Context()); err != nil {
@@ -342,11 +342,11 @@ func TestRunnerCatalogNativeGrepWithoutCloud(t *testing.T) {
 	}
 	command := exec.CommandContext(t.Context(), binary, "--source-endpoint", runner.Profile.Endpoint, "--source-principal", "user:self", "--source", "manuals", "retry budget")
 	for _, entry := range os.Environ() {
-		if !strings.HasPrefix(entry, "ANTFLY_GREP_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
+		if !strings.HasPrefix(entry, "GREPAF_") && !strings.HasPrefix(entry, "RIPGREP_CONFIG_PATH=") {
 			command.Env = append(command.Env, entry)
 		}
 	}
-	command.Env = append(command.Env, "ANTFLY_GREP_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "ANTFLY_GREP_TABLE_TOKEN=database-test-token", "PATH="+t.TempDir())
+	command.Env = append(command.Env, "GREPAF_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=", "GREPAF_TABLE_TOKEN=database-test-token", "PATH="+t.TempDir())
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("native self-hosted search: %v: %s", err, output)

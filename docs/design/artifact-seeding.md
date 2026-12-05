@@ -698,6 +698,25 @@ per document and extraction. Repair requires a converged generation with
 versioned unit fingerprints. Reprocess an older extraction first if its
 published pages predate those fingerprints.
 
+### Reviewed fragments on an incomplete page
+
+A repair unit may carry a `review` in place of whole-page `text`.
+The review binds the PDF SHA-256 and reviewer to up to 256 fragments with
+64 KiB of text in total. Each fragment has text and a normalized rectangle
+in top-left display coordinates. Antfly converts these into PDF page points,
+appends the reviewed text to retained evidence, and reports partial coverage.
+Only a failed OCR page is eligible. The guarded batch and publication use the
+same source and artifact generation checks as a whole-page repair. The
+stored review records the generation the reviewer observed. Repairs on a
+different page preserve that observation. An empty list withdraws a review.
+For older pages at mutable URLs identified only by metadata, run a fresh
+extraction first so the published page records the digest of the original bytes.
+
+Automatic recovery runs inside extraction under the configured region and
+output budgets. It records the pinned model in producer provenance. The seed
+API is the operator's path for asserting independent evidence when automatic
+recovery cannot corroborate what is on the page.
+
 ## Not yet accepted
 
 These fail with `ArtifactSeedNotAccepted` rather than regenerating:

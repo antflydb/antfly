@@ -53,6 +53,25 @@ const TensorView = struct {
     raw: []const u8,
     conversion: enum { none, f32_to_bf16, q8_to_bf16 } = .none,
 
+    /// Four adjacent GGUF blocks become four scales and one char4 per SIMD
+    /// lane. The order of the 128 products in the dot reduction is unchanged.
+    pub fn metalProjection(self: TensorView, a: std.mem.Allocator, width: usize) ![]const u8 {
+        if (self.conversion != .q8_to_bf16) return error.UnsupportedInkling2Checkpoint;
+        if (width % 128 != 0) return self.raw;
+        if (self.raw.len % 136 != 0) return error.InvalidShape;
+        const result = try a.alloc(u8, self.raw.len);
+        var offset: usize = 0;
+        while (offset < result.len) : (offset += 136) {
+            const src = self.raw[offset..][0..136];
+            const dst = result[offset..][0..136];
+            inline for (0..4) |block| {
+                @memcpy(dst[2 * block ..][0..2], src[34 * block ..][0..2]);
+                for (0..32) |lane| dst[8 + 4 * lane + block] = src[34 * block + 2 + lane];
+            }
+        }
+        return result;
+    }
+
     fn materialize(self: TensorView, a: std.mem.Allocator) ![]const u8 {
         const raw = self.raw;
         const count = switch (self.conversion) {
@@ -293,6 +312,43 @@ pub const Reader = struct {
     }
 };
 
+fn attentionSuffix(key: attention.Weight) []const u8 {
+    return switch (key) {
+        .q => "attn_q.weight",
+        .k => "attn_k.weight",
+        .v => "attn_v.weight",
+        .r => "attn_rel.weight",
+        .sink => "attn_sink_proj.weight",
+        .gate => "attn_gate.weight",
+        .out => "attn_output.weight",
+        .q_scale => "attn_q_clip.weight",
+        .r_scale => "attn_rel_clip.weight",
+        .k_taps => "attn_k_conv.weight",
+        .v_taps => "attn_v_conv.weight",
+        .k_dynamic => "attn_k_conv_proj.weight",
+        .v_dynamic => "attn_v_conv_proj.weight",
+        .relative_basis => "attn_rel_bias.weight",
+    };
+}
+
+const ProjectionPlane = struct {
+    layer: usize,
+    output: bool,
+
+    fn parse(name: []const u8) ?ProjectionPlane {
+        if (!std.mem.startsWith(u8, name, "blk.")) return null;
+        const end = std.mem.indexOfScalarPos(u8, name, 4, '.') orelse return null;
+        const layer = std.fmt.parseInt(usize, name[4..end], 10) catch return null;
+        if (layer >= checkpoint.layer_count) return null;
+        const suffix = name[end + 1 ..];
+        if (std.mem.eql(u8, suffix, attentionSuffix(.out))) return .{ .layer = layer, .output = true };
+        for (attention.projection_weights ++ [_]attention.Weight{ .k_dynamic, .v_dynamic }) |key| {
+            if (std.mem.eql(u8, suffix, attentionSuffix(key))) return .{ .layer = layer, .output = false };
+        }
+        return null;
+    }
+};
+
 pub const LoadStorage = struct {
     expansion_bytes: usize = 0,
     staging_bytes: usize = 0,
@@ -305,10 +361,20 @@ pub fn loadStorage(a: std.mem.Allocator, path: []const u8) !LoadStorage {
     mapped.preserveFileCacheOnDeinit();
     var file = try gguf.format.parseStructure(a, mapped.data);
     defer file.deinit(a);
+    return projectionLoadStorage(file.tensors);
+}
+
+fn projectionLoadStorage(tensors: []const gguf.format.TensorInfo) !LoadStorage {
+    // One mixed-precision input projection group falls back to BF16 as a unit.
+    var packed_inputs: [checkpoint.layer_count]bool = @splat(true);
+    for (tensors) |entry| {
+        const plane = ProjectionPlane.parse(entry.name) orelse continue;
+        if (!plane.output and !entry.tensor_type.eql(.{ .known = .Q8_0 })) packed_inputs[plane.layer] = false;
+    }
     var result: LoadStorage = .{};
     var largest_expert: usize = 0;
     var second_expert: usize = 0;
-    for (file.tensors) |entry| {
+    for (tensors) |entry| {
         if (entry.dimensions.len == 3 and
             (entry.tensor_type.eql(.{ .known = .Q8_0 }) or entry.tensor_type.eql(.{ .known = .NVFP4 })))
         {
@@ -327,6 +393,18 @@ pub fn loadStorage(a: std.mem.Allocator, path: []const u8) !LoadStorage {
         var count: usize = 1;
         for (entry.dimensions) |dim|
             count = try std.math.mul(usize, count, std.math.cast(usize, dim) orelse return error.InvalidShape);
+        if (is_q8 and entry.dimensions.len == 2) {
+            const embedding = std.mem.eql(u8, entry.name, "token_embd.weight");
+            const packed_projection = if (ProjectionPlane.parse(entry.name)) |plane|
+                plane.output or packed_inputs[plane.layer]
+            else
+                std.mem.eql(u8, entry.name, "output.weight");
+            if (embedding or packed_projection) {
+                if (packed_projection and entry.dimensions[0] % 128 == 0)
+                    result.staging_bytes = @max(result.staging_bytes, try std.math.mul(usize, count / 32, 34));
+                continue;
+            }
+        }
         const converted = try std.math.mul(usize, count, @sizeOf(u16));
         // Patch filters need a second buffer during the CHW-to-HWC reorder.
         const staging = if (std.mem.eql(u8, entry.name, "v.patch_embd.weight"))
@@ -477,7 +555,7 @@ pub const Model = struct {
         };
     }
 
-    fn endpointView(self: *const Model, index: usize) !TensorView {
+    pub fn endpointView(self: *const Model, index: usize) !TensorView {
         const text = self.text;
         const w = text.hidden_size;
         return switch (index) {
@@ -494,24 +572,9 @@ pub const Model = struct {
         return (try self.endpointView(index)).materialize(a);
     }
 
-    fn attentionView(self: *const Model, layer: usize, key: attention.Weight) !TensorView {
+    pub fn attentionView(self: *const Model, layer: usize, key: attention.Weight) !TensorView {
         const text = self.text;
-        const suffix: []const u8 = switch (key) {
-            .q => "attn_q.weight",
-            .k => "attn_k.weight",
-            .v => "attn_v.weight",
-            .r => "attn_rel.weight",
-            .sink => "attn_sink_proj.weight",
-            .gate => "attn_gate.weight",
-            .out => "attn_output.weight",
-            .q_scale => "attn_q_clip.weight",
-            .r_scale => "attn_rel_clip.weight",
-            .k_taps => "attn_k_conv.weight",
-            .v_taps => "attn_v_conv.weight",
-            .k_dynamic => "attn_k_conv_proj.weight",
-            .v_dynamic => "attn_v_conv_proj.weight",
-            .relative_basis => "attn_rel_bias.weight",
-        };
+        const suffix = attentionSuffix(key);
         const taps = text.sconv_kernel_size;
         const kv_width = @as(u64, text.num_key_value_heads) * text.head_dim;
         const dims: [2]u64 = switch (key) {
@@ -666,6 +729,28 @@ fn splitBlock(block_data: *const [block_bytes]u8, values: *[32]u8, scales: *[4]u
             dst[i + 4] = (even >> 4) | (odd & 0xf0);
         }
     }
+}
+
+test "Inkling GGUF projection storage accounts for packed and mixed attention groups" {
+    var dimensions = [2]u64{ 128, 2 };
+    const q8: gguf.format.TensorInfo = .{
+        .name = "blk.1.attn_q.weight",
+        .dimensions = &dimensions,
+        .tensor_type = .{ .known = .Q8_0 },
+        .offset = 0,
+        .data_offset = 0,
+    };
+    var tensors: [4]gguf.format.TensorInfo = @splat(q8);
+    tensors[1].name = "blk.1.attn_k_conv_proj.weight";
+    tensors[2].name = "blk.1.attn_output.weight";
+    tensors[3].name = "blk.2.attn_q.weight";
+    const homogeneous = try projectionLoadStorage(&tensors);
+    try std.testing.expectEqual(@as(usize, 0), homogeneous.expansion_bytes);
+    try std.testing.expectEqual(@as(usize, 8 * 34), homogeneous.staging_bytes);
+    tensors[1].tensor_type = .{ .known = .BF16 };
+    const mixed = try projectionLoadStorage(&tensors);
+    try std.testing.expectEqual(@as(usize, 8 * 30), mixed.expansion_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 2), mixed.staging_bytes);
 }
 
 test "Inkling GGUF decoder inventory rejects an unsupported expert encoding" {

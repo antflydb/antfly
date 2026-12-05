@@ -43,7 +43,7 @@ pub const Authority = struct {
                 if (err == error.CatalogGenerationChanged) continue;
                 return err;
             };
-            return;
+            return self.context.ensureActive();
         }
         return error.LakeIndexReaderLeaseContended;
     }
@@ -110,7 +110,10 @@ const Owner = struct {
         if (self.failed.load(.acquire)) return error.LakeIndexReaderLeaseExpired;
         const unix = platform.time.realtimeNs() / std.time.ns_per_ms;
         const authority = platform.time.authorityNs();
-        if (unix == 0 or authority == 0 or unix >= self.unix_deadline.load(.acquire) or authority >= self.authority_deadline.load(.acquire)) return error.LakeIndexReaderLeaseExpired;
+        if (unix == 0 or authority == 0 or unix >= self.unix_deadline.load(.acquire) or authority >= self.authority_deadline.load(.acquire)) {
+            self.failed.store(true, .release);
+            return error.LakeIndexReaderLeaseExpired;
+        }
     }
     fn deadline(self: *Owner, now: u64, authority: u64) !void {
         self.unix_deadline.store(std.math.add(u64, now, lifecycle.lease_ms) catch return error.LakeIndexReaderLeaseExpired, .release);
@@ -154,6 +157,8 @@ const Owner = struct {
             .cancellation = .{ .ptr = &self.stopping, .is_cancelled_fn = stopped },
         };
         try bounded.apply(self.table, .{ .renew = .{ .token = self.token, .now_ms = now } });
+        // A delayed metadata reply cannot extend an already expired local lease.
+        try self.check();
         try self.deadline(now, authority);
         try self.check();
     }
@@ -358,4 +363,41 @@ test "external lake cold reader admission retains deadline and cancellation" {
     try std.testing.expectError(error.DeadlineExceeded, pool.acquire(std.testing.io, authority, 4, 1, .{}));
     authority.context = .{ .cancellation = .{ .ptr = &dummy, .is_cancelled_fn = Harness.canceled } };
     try std.testing.expectError(error.Canceled, pool.acquire(std.testing.io, authority, 4, 1, .{}));
+}
+
+test "external lake native lease renewal cannot publish a reply after the old authority expires" {
+    const Provider = struct {
+        fn read(_: *anyopaque, a: A, _: u64, _: Request) ![]u8 {
+            return lifecycle.encode(a, .{});
+        }
+        fn mutate(raw: *anyopaque, _: u64, _: u64, _: lifecycle.Mutation, _: Request) !void {
+            const owner: *Owner = @ptrCast(@alignCast(raw));
+            owner.authority_deadline.store(1, .release);
+        }
+    };
+    var owner: Owner = undefined;
+    owner = .{ .table = 1, .generation = 1, .authority = .{ .ptr = &owner, .context = .{}, .read = Provider.read, .mutate = Provider.mutate }, .io = std.testing.io, .token = @splat(0) };
+    owner.unix_deadline.store(std.math.maxInt(u64), .release);
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, owner.renew());
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.LakeIndexReaderLeaseExpired, owner.check());
+}
+
+test "external lake native renewal honors cancellation delivered with the mutation reply" {
+    const Provider = struct {
+        fn read(_: *anyopaque, a: A, _: u64, _: Request) ![]u8 {
+            return lifecycle.encode(a, .{});
+        }
+        fn mutate(raw: *anyopaque, _: u64, _: u64, _: lifecycle.Mutation, _: Request) !void {
+            const owner: *Owner = @ptrCast(@alignCast(raw));
+            owner.stopping.store(true, .release);
+        }
+    };
+    var owner: Owner = .{ .table = 1, .generation = 1, .authority = undefined, .io = std.testing.io, .token = @splat(0) };
+    owner.authority = .{ .ptr = &owner, .context = .{}, .read = Provider.read, .mutate = Provider.mutate };
+    owner.unix_deadline.store(std.math.maxInt(u64), .release);
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.Canceled, owner.renew());
+    try std.testing.expectEqual(std.math.maxInt(u64), owner.authority_deadline.load(.acquire));
 }

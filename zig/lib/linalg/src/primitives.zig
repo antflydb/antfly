@@ -31,10 +31,10 @@ pub const vec_len = blk: {
 };
 const F32xN = @Vector(vec_len, f32);
 
-/// Explicit FMA on baseline Linux x86 lowers to a scalar software call per
-/// lane. Only that target uses separate multiply/add; other targets retain
-/// their established arithmetic and accelerated x86 objects retain FMA.
+/// Baseline WASM SIMD and baseline Linux x86 have no fused vector multiply-add.
+/// Use their vector multiply and add rather than software FMA per scalar lane.
 pub inline fn mulAdd(comptime T: type, a: T, b: T, c: T) T {
+    if (comptime builtin.cpu.arch.isWasm()) return a * b + c;
     if (comptime builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and
         !std.Target.x86.featureSetHas(builtin.cpu.features, .fma))
     {

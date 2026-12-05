@@ -18,6 +18,11 @@ pub fn parseChunkTextBody(allocator: std.mem.Allocator, body: []const u8) !std.j
     return std.json.parseFromSlice(types.ChunkRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Parse the JSON request body for decideAlias.
+pub fn parseDecideAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_decision_openapi.DecisionRequest) {
+    return std.json.parseFromSlice(antfly_decision_openapi.DecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Parse the JSON request body for decide.
 pub fn parseDecideBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_decision_openapi.DecisionRequest) {
     return std.json.parseFromSlice(antfly_decision_openapi.DecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
@@ -151,6 +156,7 @@ pub const Route = struct {
 pub const routes = [_]Route{
     .{ .method = "POST", .path = "/chat/completions", .operation_id = "chatCompletions", .request_body = .buffered, .streaming_response = true },
     .{ .method = "POST", .path = "/chunk", .operation_id = "chunkText", .request_body = .buffered, .streaming_response = true },
+    .{ .method = "POST", .path = "/decide", .operation_id = "decideAlias", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/decisions", .operation_id = "decide", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/dictate", .operation_id = "dictate", .request_body = .buffered, .streaming_response = true },
     .{ .method = "POST", .path = "/embed", .operation_id = "generateEmbeddings", .request_body = .buffered, .streaming_response = false },
@@ -193,6 +199,7 @@ pub fn ServerRouter(comptime Impl: type) type {
     comptime {
         if (!@hasDecl(Impl, "chatCompletions")) @compileError("ServerRouter: Impl missing required method 'chatCompletions'");
         if (!@hasDecl(Impl, "chunkText")) @compileError("ServerRouter: Impl missing required method 'chunkText'");
+        if (!@hasDecl(Impl, "decideAlias")) @compileError("ServerRouter: Impl missing required method 'decideAlias'");
         if (!@hasDecl(Impl, "decide")) @compileError("ServerRouter: Impl missing required method 'decide'");
         if (!@hasDecl(Impl, "dictate")) @compileError("ServerRouter: Impl missing required method 'dictate'");
         if (!@hasDecl(Impl, "generateEmbeddings")) @compileError("ServerRouter: Impl missing required method 'generateEmbeddings'");
@@ -233,6 +240,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         pub fn register(self: *const @This(), server: anytype) !void {
             try server.post("/chat/completions", httpx.Handler.bind(self.impl, chatCompletions));
             try server.post("/chunk", httpx.Handler.bind(self.impl, chunkText));
+            try server.post("/decide", httpx.Handler.bind(self.impl, decideAlias));
             try server.post("/decisions", httpx.Handler.bind(self.impl, decide));
             try server.post("/dictate", httpx.Handler.bind(self.impl, dictate));
             try server.post("/embed", httpx.Handler.bind(self.impl, generateEmbeddings));
@@ -272,6 +280,12 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// POST /chunk
         fn chunkText(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             return impl.chunkText(ctx);
+        }
+
+        /// Answer named decision questions (imperative alias)
+        /// POST /decide
+        fn decideAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.decideAlias(ctx);
         }
 
         /// Answer named decision questions
@@ -453,6 +467,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //
 //   fn chatCompletions(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn chunkText(self: *Impl, ctx: *httpx.Context) !httpx.Response
+//   fn decideAlias(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn decide(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn dictate(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn generateEmbeddings(self: *Impl, ctx: *httpx.Context) !httpx.Response

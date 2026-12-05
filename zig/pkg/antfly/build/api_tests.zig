@@ -68,6 +68,24 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const test_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
     const antfly_test_mod = options.antfly_test_mod;
     const run_lib_usermgr_tests = options.run_lib_usermgr_tests;
+    const lake_store_opening_root = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/lake_store_opening_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configureConsumer(b, lake_store_opening_root);
+    lake_store_opening_root.addImport("antfly_source_root", lake_store_opening_root);
+    const lake_store_opening_tests = b.addTest(.{
+        .name = "lake-store-opening-tests",
+        .root_module = lake_store_opening_root,
+        .filters = &.{ "lake store opening", "statistics ownership", "statistics frequency" },
+        .max_rss = 3 * 1024 * 1024 * 1024,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const lake_store_opening_run = b.addRunArtifact(lake_store_opening_tests);
+    lake_store_opening_run.addArg("--require-no-skips");
+    b.step("antfly-lake-store-opening-test", "Verify lake provider and partial allocation ownership on opening failure")
+        .dependOn(&lake_store_opening_run.step);
     const privacy_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/privacy_test_root.zig"),
         .target = target,
@@ -289,8 +307,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx FK source control rejects missing service token in legacy internal mode",
         "hidden generation handoff receipt requires exact scoped read-index request",
         "hidden generation handoff identity requires exact scoped read-index request",
-        "api.sql_execution",
-        "api.sql_pgwire",
+        "api.sql.execution.execution.",
+        "api.sql.transport.pgwire.",
         "api.sql_session",
         "api.sql_prepared",
         "HTTP connection record",
@@ -1076,8 +1094,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "structured filter doc set cache returns owned clones",
             "structured filter doc set cache separates shared namespace generation keys",
             "cache invalidates ownership move prefix without reviving pinned generations",
-            "applyGraphUnion deduplicates by ordinals when hit pages are complete",
-            "applyGraphIntersection uses ordinals when hit pages are complete",
             "query merge preserves single-result doc ordinals",
             "fuseNamedSets deduplicates aliases by ordinal when complete",
             "graph result_ref fails closed when unbounded resolved doc-set cannot project",
@@ -1150,6 +1166,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     write_implementation_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
     write_implementation_imports.configure(b, write_implementation_module, true, true);
     write_implementation_module.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const lsm_selection_bench = b.addTest(.{
+        .root_module = write_implementation_module,
+        .filters = &.{"LSM table maintenance selection compares"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("lsm-table-selection-bench", "Compare local LSM maintenance selection and foreground write latency").dependOn(&b.addRunArtifact(lsm_selection_bench).step);
     const native_history_root_tests = b.addTest(.{ .root_module = write_implementation_module, .filters = &.{"provisioned native history root"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("provisioned-native-history-test", "Verify provisioned native history identity, resident leases and writer reopen").dependOn(&b.addRunArtifact(native_history_root_tests).step);
     const ordered_history_tests = b.addTest(.{ .root_module = write_implementation_module, .filters = &.{ "ordered history consumer", "history page wire", "history grant wire" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
@@ -1254,6 +1276,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn coordinator never aborts after durable commit decision",
             "distributed txn coordinator never restarts a transaction id on topology change",
             "db transaction recovery runtime resolves table-group participants through distributed txn resolver",
+            "compiled table write boundary never discards pre-decision fences in legacy fallback",
             "compiled table write boundary transports cancellation and committed failure identity",
             "pre-decision context deadline has typed admission provenance",
             "bound stable single-group transaction retry does not reapply transforms",
@@ -1832,6 +1855,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "single embeddings index encoder keeps retrying coverage gaps catch-up coherent",
             "single embeddings index encoder scopes isolated enrichment failure to one index",
             "published embeddings snapshot remains queryable after isolated source failure",
+            "embedding enrichment replacement retains ownership through allocation failures",
             "multi-source embedding enrichments receive a shared semantic producer identity",
             "transcriber enrichment shorthand expands into a document extraction producer",
             "asset enrichment may consume another asset artifact",
@@ -1853,6 +1877,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api http maps missing physical index only for rebuilding lifecycle",
             "api http classifies catalog-to-serving index convergence without runtime status",
             "remote rebuild quarantine preserves its source and index failure",
+            "DAG activation observations override index milestones",
             "api http server create index installs exact visible config and defers lagging projection",
             "api http server create index expands schema-derived algebraic config",
             "hosted index lifecycle callback hands exact target to persistent control plane",

@@ -155,7 +155,9 @@ def dag_raft_api(monkeypatch, request):
 
 
 @pytest.mark.fresh_antfly_process
-def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(dag_raft_api):
+def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(
+    dag_raft_api,
+):
     api = dag_raft_api
     table = f"dag_taxonomy_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
@@ -206,9 +208,9 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     inverse = api._request(
         "POST", path, {"inserts": {remote: {"parents": root, "needs": root}}}
     )
-    assert (
-        inverse.status_code == 409 and inverse.json()["code"] == "graph_cycle"
-    ), inverse.text
+    assert inverse.status_code == 409 and inverse.json()["code"] == "graph_cycle", (
+        inverse.text
+    )
     assert accepted["inserted"] == 2
     opposite = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
     assert opposite.status_code == 409, opposite.text
@@ -570,7 +572,9 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
                     response.raise_for_status()
                 return response
 
-            result = wait_until(attempt, timeout_s=60, ready_when=lambda r: r is not None)
+            result = wait_until(
+                attempt, timeout_s=60, ready_when=lambda r: r is not None
+            )
             assert result is not None, cluster.debug_logs()
             return result
 
@@ -587,14 +591,23 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
     api = dag_raft_api
     table = f"dag_cycle_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
-    _batch_write_stateful(api, table, inserts={
-        "00-node": {"parents": "f0-node"},
-        "f0-node": {"parents": "00-node"},
-    })
-    _create_index(api, table, "taxonomy", {
-        "type": "graph",
-        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-    })
+    _batch_write_stateful(
+        api,
+        table,
+        inserts={
+            "00-node": {"parents": "f0-node"},
+            "f0-node": {"parents": "00-node"},
+        },
+    )
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        },
+    )
 
     def failure():
         response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
@@ -602,20 +615,22 @@ def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
             return None
         response.raise_for_status()
         status = response.json()["status"]
-        if status["readiness"]["state"] == "failed":
+        if status["readiness_state"] == "failed":
             return status
         return None
 
     status = wait_until(failure, timeout_s=120, interval_s=0.5)
     assert status is not None
-    assert not status["readiness"]["queryable"]
+    assert not status["milestones"]["queryable"]["reached"]
     assert "graph_cycle" in status["error"]
     assert "00-node" not in status["error"]
     assert "f0-node" not in status["error"]
     listed = api._request("GET", f"/tables/{table}/indexes")
     listed.raise_for_status()
-    taxonomy = next(index for index in listed.json() if index["config"]["name"] == "taxonomy")
-    assert taxonomy["status"]["readiness"] == status["readiness"]
+    taxonomy = next(
+        index for index in listed.json() if index["config"]["name"] == "taxonomy"
+    )
+    assert taxonomy["status"]["milestones"] == status["milestones"]
     assert taxonomy["status"]["error"] == status["error"]
 
 
@@ -1511,6 +1526,27 @@ def test_serverless_graph_pattern_two_hop_and_documents(serverless_api):
     )
     assert count_result is not None
     assert count_result["aggregates"]["rows"] == {"value": "1", "exact": True}
+
+    # Exercise both the root and intermediate admission filters on the same path.
+    for alias in ("a", "b"):
+        nodes = {
+            **two_hop_match["nodes"],
+            alias: {"filter": {"term": "denied", "path": "/title"}},
+        }
+        query = {
+            "graph_queries": {
+                "restricted": {
+                    "index": "graph_idx",
+                    "match": {**two_hop_match, "nodes": nodes},
+                    "return": {"bindings": ["a", "b", "c"], "limit": 10},
+                }
+            }
+        }
+        restricted = _query_graph_result(
+            serverless_api, table_name, query, "restricted"
+        )
+        assert restricted is not None
+        assert restricted.get("rows", []) == []
 
 
 def test_serverless_graph_pattern_optional_inequality_and_antijoin(serverless_api):

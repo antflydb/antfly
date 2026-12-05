@@ -11,7 +11,6 @@ from ..types import UNSET, Unset
 if TYPE_CHECKING:
     from ..models.enrichment_producer_config import EnrichmentProducerConfig
     from ..models.execution_policy import ExecutionPolicy
-    from ..models.graph_artifact_producer_config_producer_json import GraphArtifactProducerConfigProducerJson
     from ..models.graph_artifact_producer_source_config import GraphArtifactProducerSourceConfig
 
 
@@ -33,8 +32,6 @@ class GraphArtifactProducerConfig:
             invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use
             the bounded reprocess APIs. Node/provider ceilings still apply.
         producer (EnrichmentProducerConfig | Unset):
-        producer_json (GraphArtifactProducerConfigProducerJson | Unset): Write-only producer configuration; it may
-            contain credentials and is never returned.
     """
 
     name: str
@@ -43,7 +40,6 @@ class GraphArtifactProducerConfig:
     content_type: str | Unset = UNSET
     execution: ExecutionPolicy | Unset = UNSET
     producer: EnrichmentProducerConfig | Unset = UNSET
-    producer_json: GraphArtifactProducerConfigProducerJson | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         name = self.name
@@ -62,10 +58,6 @@ class GraphArtifactProducerConfig:
         if not isinstance(self.producer, Unset):
             producer = self.producer.to_dict()
 
-        producer_json: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.producer_json, Unset):
-            producer_json = self.producer_json.to_dict()
-
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -81,8 +73,6 @@ class GraphArtifactProducerConfig:
             field_dict["execution"] = execution
         if producer is not UNSET:
             field_dict["producer"] = producer
-        if producer_json is not UNSET:
-            field_dict["producer_json"] = producer_json
 
         return field_dict
 
@@ -90,7 +80,6 @@ class GraphArtifactProducerConfig:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.enrichment_producer_config import EnrichmentProducerConfig
         from ..models.execution_policy import ExecutionPolicy
-        from ..models.graph_artifact_producer_config_producer_json import GraphArtifactProducerConfigProducerJson
         from ..models.graph_artifact_producer_source_config import GraphArtifactProducerSourceConfig
 
         d = dict(src_dict)
@@ -116,13 +105,6 @@ class GraphArtifactProducerConfig:
         else:
             producer = EnrichmentProducerConfig.from_dict(_producer)
 
-        _producer_json = d.pop("producer_json", UNSET)
-        producer_json: GraphArtifactProducerConfigProducerJson | Unset
-        if isinstance(_producer_json, Unset):
-            producer_json = UNSET
-        else:
-            producer_json = GraphArtifactProducerConfigProducerJson.from_dict(_producer_json)
-
         graph_artifact_producer_config = cls(
             name=name,
             kind=kind,
@@ -130,7 +112,6 @@ class GraphArtifactProducerConfig:
             content_type=content_type,
             execution=execution,
             producer=producer,
-            producer_json=producer_json,
         )
 
         return graph_artifact_producer_config

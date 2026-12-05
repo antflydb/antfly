@@ -284,7 +284,7 @@ fn cloneNamedEmbeddingsAlloc(alloc: Allocator, obj: std.json.ObjectMap) !?[]Name
     };
     // Named enrichment outputs (#1791): a document vector of
     // `_artifacts.<name>` (`{"value": [numbers]}`) is consumed by an index
-    // naming it as its `embedding_name`, like `_embeddings.<name>`.
+    // using a single same-named embedding source, like `_embeddings.<name>`.
     if (obj.get("_artifacts")) |named| if (named == .object) {
         var iter = named.object.iterator();
         while (iter.next()) |entry| {

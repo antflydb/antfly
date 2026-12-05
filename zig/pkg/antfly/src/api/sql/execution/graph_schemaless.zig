@@ -147,7 +147,7 @@ pub const Owner = struct {
         try predicates.appendSlice(self.a, input.predicates);
         var rows: std.ArrayList(handoff.Row) = .empty;
         var primary_deletes: std.ArrayList([]const u8) = .empty;
-        var events: @FieldType(handoff.Header, "events") = .{};
+        var events: @FieldType(handoff.Header, "events") = .{ .update = input.normalized_graph_rows and (input.graph_writes.len != 0 or input.graph_deletes.len != 0) and effective.writes.len == 0 and effective.deletes.len == 0 };
         var owners: std.StringHashMapUnmanaged(void) = .empty;
         inline for (.{ effective.writes, effective.deletes }) |items| for (items) |item| {
             const writing = comptime @TypeOf(item) == types.TransactionWrite;
@@ -184,12 +184,12 @@ pub const Owner = struct {
         var writes: std.ArrayList(types.GraphEdgeWrite) = .empty;
         var deletes: std.ArrayList(types.GraphEdgeDelete) = .empty;
         inline for (.{ input.graph_writes, effective.graph_writes.items }) |items| for (items) |write| {
-            if (!owners.contains(write.producingDocument())) return error.InvalidPreparedGraphEffects;
+            if (!input.normalized_graph_rows and !owners.contains(write.producingDocument())) return error.InvalidPreparedGraphEffects;
             try self.charge(write.retainedBytes());
             try writes.append(self.a, write);
         };
         inline for (.{ input.graph_deletes, effective.graph_deletes.items }) |items| for (items) |remove| {
-            if (!owners.contains(remove.producingDocument())) return error.InvalidPreparedGraphEffects;
+            if (!input.normalized_graph_rows and !owners.contains(remove.producingDocument())) return error.InvalidPreparedGraphEffects;
             try self.charge(remove.retainedBytes());
             try deletes.append(self.a, remove);
         };

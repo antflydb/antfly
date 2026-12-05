@@ -717,10 +717,9 @@ def test_managed_sparse_hybrid_query_with_antfly_embeddings(
                     "model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
                     "url": inference_reranker,
                     "field": "content",
-                    "top_n": 2,
                 },
                 "profile": True,
-                "limit": 3,
+                "limit": 2,
             },
         ),
         timeout_s=30.0,
@@ -925,9 +924,8 @@ def test_sparse_hybrid_query_rejects_invalid_reranker_provider(backup_api):
                     "provider": "bogus",
                     "model": "bad-model",
                     "field": "content",
-                    "top_n": 2,
                 },
-                "limit": 3,
+                "limit": 2,
             },
         )
     except requests.HTTPError as exc:

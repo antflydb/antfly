@@ -460,7 +460,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	}
 	state := runState{Version: 1, Endpoint: r.Profile.Endpoint, Table: s.Table, SourceID: s.ID, ConfigHash: hash, Owned: map[string]string{}}
 	var persisted runState
-	if err := loadJSON(statePath, &persisted, 256<<20); err == nil {
+	if err := loadRootJSON(r.StateDir, s.ID+".json", &persisted, 256<<20); err == nil {
 		if persisted.Version != 1 || persisted.Endpoint != state.Endpoint || persisted.Table != s.Table || persisted.SourceID != s.ID {
 			return 0, "", fmt.Errorf("source state belongs to another destination")
 		}
@@ -996,7 +996,14 @@ func ownedID(id, namespace string) bool {
 	return ok && scheme != "" && rest != "" && !strings.ContainsAny(id, "\x00\r\n")
 }
 func loadJSON(path string, out any, limit int64) error {
-	file, err := os.Open(path)
+	return loadRootJSON(filepath.Dir(path), filepath.Base(path), out, limit)
+}
+
+func loadRootJSON(dir, name string, out any, limit int64) error {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return fmt.Errorf("invalid state filename")
+	}
+	file, err := os.OpenInRoot(dir, name)
 	if err != nil {
 		return err
 	}

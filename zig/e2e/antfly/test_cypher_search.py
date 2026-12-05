@@ -52,7 +52,7 @@ def test_cypher_semantic_and_hybrid_owner_cut_search(
         # from the public contract cannot make this wait pass spuriously.
         detail = backup_api.get_index(table, "semantic_idx")
         for status in (empty_status, *detail["shard_status"].values()):
-            sources = status["readiness"]["sources"]
+            sources = status["sources"]
             assert len(sources) == 1, status
             assert sources[0]["artifact"] == "semantic_idx", status
             assert sources[0]["complete"] is True, status

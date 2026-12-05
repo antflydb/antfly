@@ -213,7 +213,7 @@ def _algebraic_aggregations(stateful_api, table_name: str) -> dict:
     return responses[0].get("aggregations", {})
 
 
-def test_ready_index_status_uses_current_milestones_and_v020_fallback():
+def test_ready_index_status_uses_current_milestones_and_v03_observations():
     ready_status = {
         "status": {
             "rebuilding": False,
@@ -276,6 +276,13 @@ def test_ready_index_status_uses_current_milestones_and_v020_fallback():
         is complete_status["status"]
     )
 
+    current = json.loads(json.dumps(complete_status))
+    observation = current["status"].pop("readiness")
+    current["status"].update(readiness_state=observation["state"], pending_reasons=[])
+    assert ready_index_status(current, until="complete") is current["status"]
+    current["status"].update(published_revision=10, target_revision=11)
+    assert ready_index_status(current, until="complete") is None
+
     canonical_without_receipt = json.loads(json.dumps(complete_status))
     assert (
         ready_index_status(canonical_without_receipt, until="complete")
@@ -327,11 +334,11 @@ def test_ready_index_status_uses_current_milestones_and_v020_fallback():
     del legacy_ready["status"]["milestones"]
     assert ready_index_status(legacy_ready, until="complete") is legacy_ready["status"]
     assert ready_index_status(legacy_ready, until="queryable") is legacy_ready["status"]
-    v020_ready = json.loads(json.dumps(legacy_ready))
-    del v020_ready["status"]["readiness"]
-    v020_ready["status"]["backfill_state"] = "ready"
-    assert ready_index_status(v020_ready, until="complete") is v020_ready["status"]
-    assert ready_index_status(v020_ready, until="queryable") is v020_ready["status"]
+    missing_observation = json.loads(json.dumps(legacy_ready))
+    del missing_observation["status"]["readiness"]
+    missing_observation["status"]["backfill_state"] = "ready"
+    assert ready_index_status(missing_observation, until="complete") is None
+    assert ready_index_status(missing_observation, until="queryable") is None
     legacy_not_queryable = json.loads(json.dumps(legacy_ready))
     legacy_not_queryable["status"]["readiness"]["queryable"] = False
     assert ready_index_status(legacy_not_queryable, until="queryable") is None
@@ -616,9 +623,7 @@ def test_stateful_table_registers_public_artifact_enrichment_for_default_full_te
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {"type": "document_extraction", "config": {}}
-                ),
+                "producer": {"type": "document_extraction", "config": {}},
             },
         )
         == {}
@@ -734,9 +739,7 @@ def test_stateful_table_cleans_document_full_text_inline_enrichments_on_index_de
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            {"type": "document_extraction", "config": {}}
-                        ),
+                        "producer": {"type": "document_extraction", "config": {}},
                     },
                     {
                         "name": "document_chunks_v1",
@@ -1760,10 +1763,9 @@ def test_stateful_managed_embeddings_status_reports_partial_retrying_backfill_af
     assert partial["backfill_state"] == "retrying"
     assert partial["backfill_active"] is True
     assert partial["backfill_progress"] < 1.0
-    readiness = partial["readiness"]
-    assert readiness["state"] != "failed"
-    assert readiness["complete"] is False
-    assert "coverage" in readiness["pending_reasons"]
+    assert partial["readiness_state"] != "failed"
+    assert partial["milestones"]["complete"]["reached"] is False
+    assert "coverage" in partial["pending_reasons"]
     # Replay and managed enrichment coverage are independent axes. The write
     # log may be fully consumed while retryable provider work still leaves the
     # derived index partially covered.

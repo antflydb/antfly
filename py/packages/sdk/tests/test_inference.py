@@ -43,6 +43,26 @@ def generation_request() -> InferenceGenerateRequest:
     )
 
 
+@pytest.mark.parametrize("effort", ["high", 0.25])
+def test_reasoning_fields_preserve_positional_arguments(effort: str | float) -> None:
+    from antfly.client_generated.types import UNSET
+
+    message = InferenceChatMessage(InferenceRole.ASSISTANT, UNSET, "reply", [], "call")
+    request = InferenceGenerateRequest("model", [message], False, 64, 2, 0.75)
+    message.reasoning_content = "previous"
+    request.reasoning_effort = effort
+    body = request.to_dict()
+    assert body["temperature"] == 0.75
+    assert body["messages"][0] == {
+        "role": "assistant",
+        "content": "reply",
+        "tool_calls": [],
+        "tool_call_id": "call",
+        "reasoning_content": "previous",
+    }
+    assert InferenceGenerateRequest.from_dict(body).reasoning_effort == effort
+
+
 def test_generate_request_preserves_explicit_thinking_false() -> None:
     omitted = generation_request().to_dict()
     assert "chat_template_kwargs" not in omitted
@@ -944,3 +964,24 @@ def test_inference_error_preserves_positional_constructor():
     assert error.budget is UNSET
     assert error.required_bytes is UNSET
     assert error.limit_bytes is UNSET
+
+
+def test_ocr_optional_fields_preserve_existing_positional_calls():
+    from antfly.client_generated.models import (
+        DocumentExtractionOcrConfig,
+        DocumentExtractionOcrConfigMode,
+        InferenceTextRegion,
+        InferenceTextRegionCoordinateSpace,
+    )
+    from antfly.client_generated.types import UNSET
+
+    config = DocumentExtractionOcrConfig(UNSET, UNSET, DocumentExtractionOcrConfigMode.ALWAYS, "Read labels")
+    assert config.to_dict() == {"mode": "always", "prompt": "Read labels"}
+    config.recovery_model = "acme/reader@" + "b" * 40
+    assert DocumentExtractionOcrConfig.from_dict(config.to_dict()).recovery_model == config.recovery_model
+
+    region = InferenceTextRegion("label", [1, 2, 3, 4], UNSET, UNSET, 0, 5, UNSET, UNSET, UNSET, 0.9, "title")
+    assert region.to_dict()["confidence"] == 0.9
+    assert region.to_dict()["label"] == "title"
+    region.coordinate_space = InferenceTextRegionCoordinateSpace.IMAGE_PIXELS_TOP_LEFT
+    assert InferenceTextRegion.from_dict(region.to_dict()).coordinate_space == region.coordinate_space

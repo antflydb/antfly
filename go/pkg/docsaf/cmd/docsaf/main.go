@@ -513,6 +513,10 @@ func createHierarchyIndexes(chunkSize, chunkOverlap int, embeddingProvider, embe
 		return nil, fmt.Errorf("marshal document extraction producer: %w", err)
 	}
 
+	var producer antfly.EnrichmentProducerConfig
+	if err := json.Unmarshal(producerJSON, &producer); err != nil {
+		return nil, err
+	}
 	embedder, err := docsafEmbedderConfig(embeddingProvider, embeddingModel, embeddingConfigJSON)
 	if err != nil {
 		return nil, fmt.Errorf("build embedder config: %w", err)
@@ -551,8 +555,8 @@ func createHierarchyIndexes(chunkSize, chunkOverlap int, embeddingProvider, embe
 				Type:  antfly.GraphArtifactProducerSourceConfigTypeField,
 				Value: "url",
 			},
-			ContentType:  "application/json",
-			ProducerJson: producerConfig,
+			ContentType: "application/json",
+			Producer:    producer,
 		},
 		EdgeTypes: []antfly.EdgeTypeConfig{{Name: "mentions"}},
 	})
@@ -572,11 +576,11 @@ func createHierarchyIndexes(chunkSize, chunkOverlap int, embeddingProvider, embe
 			"artifact_name": documentChunks,
 			"enrichments": []map[string]any{
 				{
-					"name":          documentUnits,
-					"kind":          "asset",
-					"field":         "url",
-					"content_type":  "application/json",
-					"producer_json": string(producerJSON),
+					"name":         documentUnits,
+					"kind":         "asset",
+					"field":        "url",
+					"content_type": "application/json",
+					"producer":     producer,
 				},
 				{
 					"name":                 documentChunks,

@@ -394,8 +394,9 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
     const tokenizer_bytes = if (std.mem.eql(u8, model_name, "t5"))
         try unigramTokenizerJsonFromGguf(allocator, &parsed)
     else blk: {
+        const pre = view.getString("tokenizer.ggml.pre") orelse "";
         const flavor: GgufBpeTokenizerFlavor = if (std.mem.eql(u8, model_name, "gpt2"))
-            (if (std.mem.eql(u8, view.getString("tokenizer.ggml.pre") orelse "", "inkling2")) .inkling2 else .byte_level)
+            (if (std.mem.eql(u8, pre, "inkling2")) .inkling2 else if (std.mem.eql(u8, pre, "qwen4")) .qwen4 else .byte_level)
         else if (std.mem.eql(u8, model_name, "gemma4"))
             .gemma4
         else
@@ -453,6 +454,7 @@ fn loadHuggingFaceTokenizerFromGguf(allocator: std.mem.Allocator, gguf_path: []c
 const GgufBpeTokenizerFlavor = enum {
     byte_level,
     inkling2,
+    qwen4,
     gemma4,
 };
 
@@ -542,7 +544,7 @@ fn bpeTokenizerJsonFromGguf(
     defer tokenizer_json.deinit(allocator);
 
     switch (flavor) {
-        .byte_level, .inkling2 => {
+        .byte_level, .inkling2, .qwen4 => {
             try tokenizer_json.appendSlice(allocator, "{\"model\":{\"type\":\"BPE\",\"byte_fallback\":false,\"vocab\":{");
         },
         .gemma4 => {
@@ -575,9 +577,9 @@ fn bpeTokenizerJsonFromGguf(
     }
     switch (flavor) {
         .byte_level => try tokenizer_json.appendSlice(allocator, "]},\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"added_tokens\":["),
-        .inkling2 => {
+        .inkling2, .qwen4 => {
             try tokenizer_json.appendSlice(allocator, "]},\"pre_tokenizer\":{\"type\":\"Sequence\",\"pretokenizers\":[{\"type\":\"Split\",\"pattern\":{\"Regex\":");
-            try appendJsonString(&tokenizer_json, allocator, hf_tokenizer.unicode_cased_byte_level_split_regex);
+            try appendJsonString(&tokenizer_json, allocator, if (flavor == .qwen4) hf_tokenizer.qwen_marks_byte_level_split_regex else hf_tokenizer.unicode_cased_byte_level_split_regex);
             try tokenizer_json.appendSlice(allocator, "},\"behavior\":\"Isolated\",\"invert\":false},{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"use_regex\":false}]},\"added_tokens\":[");
         },
         .gemma4 => try tokenizer_json.appendSlice(allocator, "]},\"added_tokens\":["),

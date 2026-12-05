@@ -277,19 +277,6 @@ pub fn stringifyAlloc(alloc: Allocator, cfg: Config) ![]u8 {
 
 pub fn configFromOpenApi(alloc: Allocator, generated: openapi.EmbedderConfig) !Config {
     const provider_name = generated.provider orelse return error.InvalidEmbedderConfig;
-    const retrieval = generated.retrieval;
-    const query_input_type = try resolveRetrievalField(
-        if (retrieval) |value| value.query_input_type else null,
-        generated.query_input_type,
-    );
-    const document_input_type = try resolveRetrievalField(
-        if (retrieval) |value| value.document_input_type else null,
-        generated.document_input_type,
-    );
-    const query_instruction = try resolveRetrievalField(
-        if (retrieval) |value| value.query_instruction else null,
-        generated.query_instruction,
-    );
     const cfg = Config{
         .rate_limit = generated.rate_limit,
         .sparse = generated.sparse,
@@ -320,9 +307,9 @@ pub fn configFromOpenApi(alloc: Allocator, generated: openapi.EmbedderConfig) !C
         else
             null,
         .input_type = if (generated.input_type) |input_type| input_type else "",
-        .query_input_type = if (query_input_type) |value| value else "",
-        .document_input_type = if (document_input_type) |value| value else "",
-        .query_instruction = if (query_instruction) |value| value else "",
+        .query_input_type = if (generated.retrieval) |r| r.query_input_type orelse "" else "",
+        .document_input_type = if (generated.retrieval) |r| r.document_input_type orelse "" else "",
+        .query_instruction = if (generated.retrieval) |r| r.query_instruction orelse "" else "",
         .truncate = if (generated.truncate) |truncate| truncate else "",
         .batch_size = if (generated.batch_size) |batch_size|
             std.math.cast(u32, batch_size) orelse return error.InvalidEmbedderConfig
@@ -362,28 +349,12 @@ pub fn openApiFromConfig(cfg: Config) openapi.EmbedderConfig {
         .dimension = if (cfg.dimension) |dimension| dimension else null,
         .dimensions = if (cfg.dimensions) |dimensions| dimensions else null,
         .input_type = if (cfg.input_type.len > 0) cfg.input_type else null,
-        // Always emit the canonical nested form. The flat fields remain
-        // parser-only compatibility for configurations admitted before the
-        // retrieval object was introduced.
-        .query_input_type = null,
-        .document_input_type = null,
-        .query_instruction = null,
         .retrieval = openApiRetrievalConfig(cfg),
         .truncate = if (cfg.truncate.len > 0) cfg.truncate else null,
         .batch_size = if (cfg.batch_size) |batch_size| batch_size else null,
         .strip_new_lines = cfg.strip_new_lines,
         .inputs = if (cfg.inputs) |inputs| inputs.names() else null,
     };
-}
-
-fn resolveRetrievalField(nested: ?[]const u8, legacy: ?[]const u8) !?[]const u8 {
-    if (nested) |nested_value| {
-        if (legacy) |legacy_value| {
-            if (!std.mem.eql(u8, nested_value, legacy_value)) return error.InvalidEmbedderConfig;
-        }
-        return nested_value;
-    }
-    return legacy;
 }
 
 fn openApiRetrievalConfig(cfg: Config) ?openapi.EmbeddingRetrievalConfig {
@@ -468,19 +439,16 @@ test "embedder config round trip" {
     try std.testing.expect(std.mem.indexOf(u8, encoded, "\"query_input_type\":\"search_query\"") != null);
 }
 
-test "embedder config accepts matching legacy retrieval fields and rejects conflicts" {
+test "embedder config rejects flat retrieval fields in new configs" {
     const alloc = std.testing.allocator;
     const compatible =
         \\{"provider":"cohere","model":"embed-english-v3.0","query_input_type":"search_query","retrieval":{"query_input_type":"search_query"}}
     ;
-    var cfg = try parseConfigFromSlice(alloc, compatible);
-    defer cfg.deinit(alloc);
-    try std.testing.expectEqualStrings("search_query", cfg.query_input_type);
-
+    try std.testing.expectError(error.UnknownField, parseConfigFromSlice(alloc, compatible));
     const conflicting =
         \\{"provider":"cohere","model":"embed-english-v3.0","query_input_type":"classification","retrieval":{"query_input_type":"search_query"}}
     ;
-    try std.testing.expectError(error.InvalidEmbedderConfig, parseConfigFromSlice(alloc, conflicting));
+    try std.testing.expectError(error.UnknownField, parseConfigFromSlice(alloc, conflicting));
 }
 
 test "embedder config rejects retrieval controls a provider would ignore" {

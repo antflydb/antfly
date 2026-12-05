@@ -821,6 +821,15 @@ pub fn estimateBaseModelLoadAdmission(
         };
     }
     const weights = try estimateModelArtifactBytes(man);
+    if (man.isQwen4()) {
+        if (backend_runtime.backend != .cuda or !man.usesGgufWeights()) return error.UnsupportedBackend;
+        const qwen = @import("../architectures/qwen4_graph.zig");
+        var mapped = try c_file.MmapRegion.init(man.allocator, man.gguf_path.?);
+        mapped.preserveFileCacheOnDeinit();
+        defer mapped.deinit();
+        const bytes = try qwen.storage(man.allocator, mapped.data, @import("../ops/cuda/hybrid_decode.zig").workspace_bytes);
+        return .{ .peak = .{ .backend_weight_bytes = bytes.peak, .host_weight_bytes = 2 * qwen.header_bytes + (8 << 20) }, .resident = .{ .backend_weight_bytes = bytes.resident, .host_weight_bytes = 8 << 20 } };
+    }
     if (man.isInkling2() and man.usesGgufWeights()) {
         if (backend_runtime.backend != .metal) return error.UnsupportedBackend;
         const inkling = @import("../architectures/inkling2_gguf.zig");
@@ -842,7 +851,9 @@ pub fn estimateBaseModelLoadAdmission(
     }
     if (man.isInkling2()) {
         if (backend_runtime.backend == .metal) {
-            var plan = try nativeModelLoadAdmission(weights, .metal, .{});
+            var total = weights;
+            try addArtifactBytes(&total, man.allocator, man.inkling2_adapter_weights_path);
+            var plan = try nativeModelLoadAdmission(total, .metal, .{});
             const inkling = @import("../architectures/inkling2_checkpoint.zig");
             const config = man.config_path orelse return plan;
             const resolved = if (man.inkling2_shard_path == null)
@@ -967,6 +978,26 @@ test "strict F32 load plan uses parsed dense span upload policy and preserves un
     man.gliner_span_encoder_family = .modern_bert;
     man.gliner_span_encoder_digest.?.size_bytes += 1;
     try std.testing.expectError(error.ModelArtifactsChanging, strictDenseF32CudaLoadPlan(man, raw.len, false));
+}
+
+test "Inkling Metal admission includes packaged adapter weights before loading" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "base.safetensors", .data = "base" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "adapter.safetensors", .data = "factors" });
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, "base.safetensors", a);
+    defer a.free(base);
+    const adapter = try tmp.dir.realPathFileAlloc(std.testing.io, "adapter.safetensors", a);
+    defer a.free(adapter);
+    const man: manifest_mod.ModelManifest = .{
+        .allocator = a,
+        .config_model_arch = @import("../architectures/inkling2_checkpoint.zig").architecture,
+        .safetensors_path = base,
+        .inkling2_adapter_weights_path = adapter,
+    };
+    const expected = try nativeModelLoadAdmission("base".len + "factors".len, .metal, .{});
+    try std.testing.expectEqualDeep(expected, try estimateBaseModelLoadAdmission(".", man, .{ .backend = .metal }, null, false));
 }
 
 test "released Inkling Metal load admits mapped staging independently of resident weights" {

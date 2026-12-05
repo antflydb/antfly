@@ -22,6 +22,45 @@ export { authDefaults, consumerAuthOptions } from "./options.js";
 export { checkAuthSchema, prepareAuthSchema } from "./schema.js";
 /** Supply a client pointing at one stable API owner, not a round-robin endpoint. */
 export function remoteDatabase(client: AntflyClient): AuthDatabase {
+  async function normalize(
+    result: Awaited<ReturnType<AntflyClient["executeSQL"]>>
+  ): Promise<Result> {
+    let mutationOutcome = result.mutation_outcome;
+    // Reconcile only an explicitly committed write. Never resubmit the statement.
+    if (
+      result.mutation_outcome === "committed_pending" &&
+      !result.ddl_receipt &&
+      result.transaction_id
+    ) {
+      for (let attempt = 0; attempt < 200; attempt++) {
+        const outcome = await client.getSQLTransactionOutcome(result.transaction_id);
+        if (outcome.disposition === "committed") {
+          mutationOutcome = "committed";
+          break;
+        }
+        if (outcome.disposition !== "committed_pending")
+          throw new Error("Committed auth transaction requires operator reconciliation");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+    return {
+      rowsAffected: BigInt(result.rows_affected),
+      mutationOutcome,
+      ddlReceipt: result.ddl_receipt,
+      rows: result.rows.map((row, i) =>
+        Object.fromEntries(
+          result.columns.map((column, j) => [
+            column.name,
+            result.sql_nulls?.[i]?.[j]
+              ? null
+              : column.type === "integer" && row[j] !== null
+                ? BigInt(row[j] as string)
+                : row[j],
+          ])
+        )
+      ),
+    };
+  }
   return {
     async connect() {
       const connection = await client.openSQLConnection({});
@@ -41,41 +80,7 @@ export function remoteDatabase(client: AntflyClient): AuthDatabase {
             });
             sessionId =
               result.transaction_status === "idle" ? undefined : (result.session_id ?? sessionId);
-            let mutationOutcome = result.mutation_outcome;
-            // Reconcile only an explicitly committed write. Never resubmit the statement.
-            if (
-              result.mutation_outcome === "committed_pending" &&
-              !result.ddl_receipt &&
-              result.transaction_id
-            ) {
-              for (let attempt = 0; attempt < 200; attempt++) {
-                const outcome = await client.getSQLTransactionOutcome(result.transaction_id);
-                if (outcome.disposition === "committed") {
-                  mutationOutcome = "committed";
-                  break;
-                }
-                if (outcome.disposition !== "committed_pending")
-                  throw new Error("Committed auth transaction requires operator reconciliation");
-                await new Promise((resolve) => setTimeout(resolve, 50));
-              }
-            }
-            return {
-              rowsAffected: BigInt(result.rows_affected),
-              mutationOutcome,
-              ddlReceipt: result.ddl_receipt,
-              rows: result.rows.map((row, i) =>
-                Object.fromEntries(
-                  result.columns.map((column, j) => [
-                    column.name,
-                    result.sql_nulls?.[i]?.[j]
-                      ? null
-                      : column.type === "integer" && row[j] !== null
-                        ? BigInt(row[j] as string)
-                        : row[j],
-                  ])
-                )
-              ),
-            };
+            return normalize(result);
           });
           pending = work.catch(() => undefined);
           return work;
@@ -88,6 +93,11 @@ export function remoteDatabase(client: AntflyClient): AuthDatabase {
           }
         },
       };
+    },
+    async executeStatement(statement, parameters = []) {
+      return normalize(
+        await client.executeSQL({ statement, parameters: [...parameters], limit: 4096 })
+      );
     },
     listTables: async () => (await client.tables.list()).map((table) => table.name),
     schema: async (name) => (await client.tables.get(name))?.schema,

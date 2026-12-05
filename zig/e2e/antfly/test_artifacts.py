@@ -49,16 +49,18 @@ def _table_artifact_path(table_name: str, artifact_name: str) -> str:
     return f"/tables/{table_name}/artifacts/{quote(artifact_name, safe='')}"
 
 
-def _query_hit_ids(result: dict) -> list[str]:
+def _query_source_ids(result: dict) -> list[str]:
     responses = result.get("responses", [])
     if not responses:
         return []
     hits = responses[0].get("hits", {}).get("hits", [])
-    return [hit.get("_id") for hit in hits]
+    return [
+        hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+    ]
 
 
-def _first_query_hit_id(result: dict) -> str | None:
-    ids = _query_hit_ids(result)
+def _first_query_source_id(result: dict) -> str | None:
+    ids = _query_source_ids(result)
     return ids[0] if ids else None
 
 
@@ -69,7 +71,7 @@ def _document_units_asset_enrichment() -> dict:
         "kind": "asset",
         "field": "url",
         "content_type": "application/json",
-        "producer_json": {
+        "producer": {
             "type": "document_extraction",
             "config": {
                 "source": {
@@ -148,9 +150,6 @@ def _provision_artifact_full_text(api, table_name: str, *, chunk_size: int) -> d
     """Use the public enrichment UX to provision exactly one default text index."""
 
     asset_enrichment = _document_units_asset_enrichment()
-    asset_enrichment["producer_json"] = json.dumps(
-        asset_enrichment["producer_json"], separators=(",", ":")
-    )
     assert (
         api.put(
             f"{_table_artifact_path(table_name, DOCUMENT_UNITS_ARTIFACT)}/enrichment",
@@ -441,7 +440,9 @@ def test_document_artifact_manifest_and_reprocess_job_e2e(stateful_api):
     assert terminal_advance["scanned"] == current["scanned"]
 
 
-def _region_window_pdf(pages, inline_image=False):
+def _region_window_pdf(
+    pages, inline_image=False, *, labeled_plate=False, footer="FOOTER"
+):
     kids = " ".join(f"{4 + n * 2} 0 R" for n in range(pages))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
@@ -453,6 +454,12 @@ def _region_window_pdf(pages, inline_image=False):
         resources = "/Font << /F1 3 0 R >>"
         text = {9: "MATCH", 17: "OMITTED TOKEN"}.get(n, f"CONTROL {n}")
         grid = ""
+        if pages == 1:
+            # A dense color plate, a genuinely blank gutter, and one native footer.
+            grid = "q 0.1 0.6 0.2 rg 0 80 201 100 re f Q "
+            if labeled_plate:
+                grid += f"BT /F1 18 Tf 20 140 Td ({footer}) Tj ET "
+            text = footer
         if n in (9, 17):
             # Source-sampled grayscale ruling, as in a scanned PDF. Keep the
             # line ends square and aligned at the outer grid intersections.
@@ -497,8 +504,120 @@ def _region_window_pdf(pages, inline_image=False):
 
 
 @pytest.mark.parametrize(
+    ("finish", "reading", "complete"),
+    [
+        ("stop", "FOOTER", True),
+        ("length", "FOOTER", False),
+        ("stop", '{"text":"A"}', True),
+        ("stop", "INVENTED", False),
+        ("stop", ["INVENTED", "PRINT"], False),
+        (["length", "stop"], ["FINE", "PRINT"], False),
+    ],
+)
+def test_generator_repairs_only_corroborated_completed_crops(
+    stateful_api, pdf_ocr_e2e_server, finish, reading, complete
+):
+    server = pdf_ocr_e2e_server
+    server.recovery_crop_text = "primary truncates"
+    server.truncating_widths = {201}
+    server.generator_model = "example/vision@" + "b" * 40
+    server.generator_text = reading
+    server.generator_finish_reason = finish
+    table = f"generator_page_recovery_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    partial = isinstance(reading, list)
+    footer = "FINE PRINT" if partial else reading if complete else "FOOTER"
+    pdf = _region_window_pdf(1, labeled_plate=not partial, footer=footer)
+    artifact = _document_units_asset_enrichment()
+    artifact["producer_json"]["config"]["ocr"] = {
+        "mode": "always",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base@" + "a" * 40,
+            "api_url": server.reader_api_url,
+        },
+        "recovery_generator": {
+            "provider": "antfly",
+            "model": server.generator_model,
+            "api_url": server.reader_api_url,
+            "max_tokens": 128,
+        },
+    }
+    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    artifact["execution"] = {"max_ocr_recovery_regions": 2}
+    stateful_api.put(
+        f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", artifact
+    )
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "pdf": {
+                "filename": "crop.pdf",
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+            }
+        },
+        sync_level="write",
+    )
+    path = (
+        f"{_document_artifact_path(table, 'pdf', DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
+    )
+
+    def ready():
+        try:
+            manifest = stateful_api.get(path)
+        except requests.HTTPError:
+            return None
+        return manifest if manifest.get("unit_count") == 1 else None
+
+    manifest = wait_until(ready, timeout_s=90, interval_s=0.25)
+    assert manifest, server.stats()
+    assert server.generator_calls, manifest
+    assert len(server.generator_calls) <= 2
+    for call in server.generator_calls:
+        assert call["model"] == server.generator_model
+        assert call["max_tokens"] == 128
+        parts = call["messages"][0]["content"]
+        images = [part for part in parts if part["type"] == "media"]
+        assert len(images) == 1 and images[0]["mime_type"] == "image/png"
+        assert base64.b64decode(images[0]["data"]).startswith(b"\x89PNG")
+    response = stateful_api.post(
+        f"/tables/{table}/query",
+        {
+            "fields": ["text", "provenance"],
+            "order_by": [{"field": "_hierarchy.position"}, {"field": "_id"}],
+            "limit": 1,
+            "hierarchy": {
+                "children": {
+                    "parent": {"level": "source", "id": "pdf"},
+                    "level": "unit",
+                }
+            },
+        },
+    )
+    unit = response["responses"][0]["hits"]["hits"][0]["_source"]
+    assert manifest["ocr_failed_page_numbers"] == ([] if complete else [1]), (
+        unit["text"],
+        unit["provenance"].get("extraction_warning"),
+    )
+    assert "INVENTED" not in unit["text"]
+    if partial:
+        assert "region_recovery=partial" in unit["provenance"]["extraction_warning"]
+        assert any(
+            unit["text"].encode()[slice(*r["span"])] == b"PRINT"
+            for r in unit["provenance"]["text_regions"]
+        )
+    if complete:
+        assert unit["text"].splitlines() == [reading, reading]
+        assert unit["provenance"]["reader_revision"] == "b" * 40
+        assert unit["provenance"]["method"] == "ocr_text_regions"
+
+
+@pytest.mark.parametrize(
     ("pages", "limit", "crop_text", "failed", "inline_image"),
     [
+        (1, 5, "FOOTER", [1], False),
+        (1, 5, "FOOTER", [], False),
         (2, None, "FIRST PAGE", [1], False),
         (2, 2, "FIRST PAGE", [], False),
         (2, 2, "FIRST", [1], False),
@@ -520,25 +639,30 @@ def test_pdf_region_recovery_after_reader_truncation(
 ):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
+    if pages == 2 and crop_text == "FIRST PAGE" and limit == 2:
+        server.recovery_model = "example/region-reader@" + "b" * 40
     source = server.pdf_url
-    if pages == 25:
+    if pages in (1, 25):
         # Pages 9 and 17 correspond to original pages 84 and 92 in a 76–100 window.
-        server.truncating_widths = {209, 217}
-        pdf = _region_window_pdf(pages, inline_image)
+        server.truncating_widths = {201} if pages == 1 else {209, 217}
+        pdf = _region_window_pdf(
+            pages, inline_image, labeled_plate=pages == 1 and not failed
+        )
         source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
     artifact = _document_units_asset_enrichment()
-    artifact["producer_json"]["config"]["ocr"] = {
+    artifact["producer"]["config"]["ocr"] = {
         "mode": "always",
-        "render": {"dpi": 72 if pages == 25 else 150},
+        "render": {"dpi": 150 if pages == 2 else 72},
         "reader": {
             "provider": "antfly",
             "model": "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "api_url": server.reader_api_url,
         },
     }
-    artifact["producer_json"] = json.dumps(artifact["producer_json"])
+    if server.recovery_model:
+        artifact["producer"]["config"]["ocr"]["recovery_model"] = server.recovery_model
     if limit is not None:
         artifact["execution"] = {"max_ocr_recovery_regions": limit}
     stateful_api.put(
@@ -570,6 +694,16 @@ def test_pdf_region_recovery_after_reader_truncation(
     manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
     assert manifest is not None, server.stats()
     assert manifest["ocr_failed_page_numbers"] == failed
+    if server.recovery_model:
+        observations = server.stats()["requests"]
+        assert any(
+            image.get("crop") for request in observations for image in request["images"]
+        )
+        for request in observations:
+            for image in request["images"]:
+                assert (request["model"] == server.recovery_model) == bool(
+                    image.get("crop")
+                )
     assert manifest["ocr_attempted_count"] == pages
     if pages == 25 or not failed:
         response = stateful_api.post(
@@ -590,13 +724,20 @@ def test_pdf_region_recovery_after_reader_truncation(
             hit["_source"]["provenance"]
             for hit in response["responses"][0]["hits"]["hits"]
         ]
-        recovered, ordinary = (units[8], units[0]) if pages == 25 else units
+        recovered = units[8] if pages == 25 else units[0]
         assert recovered["method"] == "ocr_text_regions"
         assert recovered["ocr_render_policy"]["sampling"] == "pdf"
         assert recovered["ocr_rendered_bytes"] == (
             recovered["ocr_rendered_width"] * recovered["ocr_rendered_height"] * 4
         )
-        [region] = recovered["text_regions"]
+        regions = recovered["text_regions"]
+        if pages == 1:
+            # Both bands contain the same stamp. Publishing only one loses a
+            # source occurrence even though the text strings are identical.
+            assert [r["span"] for r in regions] == [[0, 6], [7, 13]]
+        else:
+            assert len(regions) == 1
+        region = regions[0]
         assert region["span"] == [0, len(crop_text.encode())]
         x0, y0, x1, y1 = region["bbox"]
         left, bottom, right, top = recovered["page_bbox"]
@@ -608,16 +749,32 @@ def test_pdf_region_recovery_after_reader_truncation(
             assert (
                 "pdf_render_quality:compatibility_backend:" in warning
             ) == inline_image
-        assert ordinary["ocr_render_policy"]["sampling"] == "auto"
+        if pages > 1:
+            ordinary = units[0] if pages == 25 else units[1]
+            assert ordinary["ocr_render_policy"]["sampling"] == "auto"
     if pages == 2:
         assert manifest["ocr_selected_count"] == pages - len(failed)
     if failed:
         [detail] = json.loads(manifest["manifest_json"])["ocr_failure_details"]
         assert detail["page_number"] == failed[0]
-        assert "ReadOutputTruncated" in detail["error_message"]
+        assert detail["error_code"] == "ReadOutputTruncated"
+        if limit is None:
+            assert "region_recovery=" not in detail["error_message"]
+        elif pages == 1:
+            assert (
+                "region_recovery=insufficient_band_reference; region_calls=0"
+                in detail["error_message"]
+            )
+        else:
+            assert (
+                "region_recovery=reference_mismatch; region_calls=1"
+                in detail["error_message"]
+            )
     images = [img for call in server.stats()["requests"] for img in call["images"]]
     assert sum(bool(img.get("crop")) for img in images) == (
-        2 if pages == 25 else int(limit is not None)
+        2
+        if pages == 25 or (pages == 1 and not failed)
+        else int(pages == 2 and limit is not None)
     )
     # The ordinary reader may isolate a truncated batch into singleton reads.
     assert len({img["sha256"] for img in images if not img.get("crop")}) == pages
@@ -630,7 +787,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
 
     table_name = f"document_pdf_ocr_{time.time_ns()}"
     asset_enrichment = _document_units_asset_enrichment()
-    extraction_config = asset_enrichment["producer_json"]["config"]
+    extraction_config = asset_enrichment["producer"]["config"]
     extraction_config["ocr"] = {
         "mode": "always",
         "render": {"dpi": 150, "max_pixels": 4_000_000, "max_dimension": 2048},
@@ -640,7 +797,6 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
             "api_url": pdf_ocr_e2e_server.reader_api_url,
         },
     }
-    asset_enrichment["producer_json"] = json.dumps(asset_enrichment["producer_json"])
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
     assert (
@@ -780,7 +936,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
             "failed_pages": (debug_manifest or {}).get("ocr_failed_page_numbers"),
             "reader_png_requests": reader_stats["png_requests"],
             "reader_jpeg_requests": reader_stats["jpeg_requests"],
-            "producer_json": configured_asset.get("producer_json"),
+            "producer": configured_asset.get("producer"),
         }
         assert manifest is not None, json.dumps(debug, sort_keys=True)
         manifests[doc_key] = manifest
@@ -827,7 +983,7 @@ def test_pdf_ocr_inline_url_paged_chunks_and_inline_jpeg_e2e(
                 response
                 if expected_ids.issubset(
                     set(
-                        _query_hit_ids(
+                        _query_source_ids(
                             response := stateful_api.query_table(
                                 table_name,
                                 {
@@ -884,7 +1040,7 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
 
     table_name = f"document_pdf_auto_ocr_{time.time_ns()}"
     asset_enrichment = _document_units_asset_enrichment()
-    extraction_config = asset_enrichment["producer_json"]["config"]
+    extraction_config = asset_enrichment["producer"]["config"]
     extraction_config["ocr"] = {
         "mode": "auto",
         "render": {"dpi": 150, "max_pixels": 4_000_000, "max_dimension": 2048},
@@ -894,7 +1050,6 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
             "api_url": pdf_ocr_e2e_server.reader_api_url,
         },
     }
-    asset_enrichment["producer_json"] = json.dumps(asset_enrichment["producer_json"])
     created = stateful_api.create_table(table_name, num_shards=1)
     assert created.get("name") == table_name or created.get("table_name") == table_name
     assert (
@@ -1000,7 +1155,7 @@ def test_pdf_auto_ocr_only_renders_pages_without_usable_embedded_text_e2e(
             lambda term=term, expected_id=expected_id: (
                 response
                 if expected_id
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -1049,7 +1204,6 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
 
     stateful_api.post(path, {"num_shards": 1, "schema": schema(not migrate)})
     producer = _document_units_asset_enrichment()
-    producer["producer_json"] = json.dumps(producer["producer_json"])
     stateful_api.put(
         f"{_table_artifact_path(table, DOCUMENT_UNITS_ARTIFACT)}/enrichment", producer
     )
@@ -1114,8 +1268,8 @@ def test_selected_artifact_field_logical_queries_find_published_pdf_pages(
         response.raise_for_status()
 
         def rebuilt():
-            status = stateful_api.get(path + "/indexes/pages")["status"]["readiness"]
-            return status["complete"] and status["queryable"]
+            status = stateful_api.get(path + "/indexes/pages")["status"]["milestones"]
+            return status["complete"]["reached"] and status["queryable"]["reached"]
 
         assert wait_until(rebuilt, timeout_s=90), stateful_api.get(
             path + "/indexes/pages"
@@ -1285,7 +1439,7 @@ def test_artifact_full_text_chunks_remain_with_parents_across_three_shards(
             "limit": 10,
         },
     )
-    assert set(parent_markers).issubset(_query_hit_ids(result)), {
+    assert set(parent_markers).issubset(_query_source_ids(result)), {
         "manifests": manifests,
         "result": result,
     }
@@ -1437,12 +1591,9 @@ def test_artifact_backed_embedding_table_provisions_atomically(
                             "kind": "asset",
                             "field": "url",
                             "content_type": "application/json",
-                            "producer_json": json.dumps(
-                                _document_units_index_config()["artifact"][
-                                    "producer_json"
-                                ],
-                                separators=(",", ":"),
-                            ),
+                            "producer": _document_units_index_config()["artifact"][
+                                "producer"
+                            ],
                         },
                         {
                             "name": "document_chunks_v1",
@@ -1457,11 +1608,9 @@ def test_artifact_backed_embedding_table_provisions_atomically(
                 },
                 "document_vectors": {
                     "type": "embeddings",
-                    "field": "embedding",
                     "dimension": 3,
                     "distance_metric": "cosine",
-                    "embedding_name": "document_chunk_dense_v1",
-                    "source_artifact_name": "document_chunks_v1",
+                    "sources": [{"artifact": "document_chunk_dense_v1"}],
                     "embedder": {
                         "provider": "openai",
                         "model": "text-embedding-3-small",
@@ -1548,7 +1697,7 @@ def test_artifact_backed_embedding_table_provisions_atomically(
             lambda: (
                 response
                 if doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -1617,7 +1766,7 @@ def test_artifact_backed_embedding_table_provisions_atomically(
             lambda: (
                 response
                 if doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -1687,13 +1836,10 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
                     "kind": "asset",
                     "field": "url",
                     "content_type": "application/json",
-                    "producer_json": json.dumps(
-                        {
-                            "type": "document_extraction",
-                            "config": {},
-                        },
-                        separators=(",", ":"),
-                    ),
+                    "producer": {
+                        "type": "document_extraction",
+                        "config": {},
+                    },
                 },
                 {
                     "name": "document_chunks_v1",
@@ -1753,7 +1899,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         text_observation["result"] = result
         if detail.get("status", {}).get("doc_count") != 1:
             return None
-        if doc_key not in _query_hit_ids(result):
+        if doc_key not in _query_source_ids(result):
             return None
         return {"detail": detail, "result": result}
 
@@ -1763,7 +1909,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert before_restart is not None, json.dumps(text_observation, indent=2)
-    text_incarnation = before_restart["detail"]["status"]["readiness"]["incarnation"]
+    text_incarnation = before_restart["detail"]["status"]["incarnation"]
 
     stateful_api.restart_server()
     baseline_restart = wait_until(
@@ -1772,10 +1918,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert baseline_restart is not None, json.dumps(text_observation, indent=2)
-    assert (
-        baseline_restart["detail"]["status"]["readiness"]["incarnation"]
-        == text_incarnation
-    )
+    assert baseline_restart["detail"]["status"]["incarnation"] == text_incarnation
 
     stateful_api.create_index(
         table_name,
@@ -1783,11 +1926,9 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         {
             "name": "document_vectors",
             "type": "embeddings",
-            "field": "embedding",
             "dimension": 3,
             "distance_metric": "cosine",
-            "embedding_name": "document_chunk_dense_v1",
-            "source_artifact_name": "document_chunks_v1",
+            "sources": [{"artifact": "document_chunk_dense_v1"}],
             "embedder": {
                 "provider": "openai",
                 "model": "text-embedding-3-small",
@@ -1809,8 +1950,9 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
             detail
             if (detail := stateful_api.get_index(table_name, "document_vectors"))
             .get("status", {})
-            .get("readiness", {})
-            .get("queryable")
+            .get("milestones", {})
+            .get("queryable", {})
+            .get("reached")
             is True
             and detail["status"].get("doc_count") == 1
             else None
@@ -1828,7 +1970,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
             lambda: (
                 result
                 if doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     result := stateful_api.query_table(
                         table_name,
                         {
@@ -1855,10 +1997,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert after_embedding_add is not None, json.dumps(text_observation, indent=2)
-    assert (
-        after_embedding_add["detail"]["status"]["readiness"]["incarnation"]
-        == text_incarnation
-    )
+    assert after_embedding_add["detail"]["status"]["incarnation"] == text_incarnation
 
     stateful_api.restart_server()
     after_final_restart = wait_until(
@@ -1867,10 +2006,7 @@ def test_adding_artifact_embedding_index_preserves_populated_full_text_across_re
         interval_s=0.25,
     )
     assert after_final_restart is not None, json.dumps(text_observation, indent=2)
-    assert (
-        after_final_restart["detail"]["status"]["readiness"]["incarnation"]
-        == text_incarnation
-    )
+    assert after_final_restart["detail"]["status"]["incarnation"] == text_incarnation
 
 
 def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
@@ -1887,7 +2023,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
                 "kind": "embedding",
                 "field": "body",
                 "expected_dims": 3,
-                "producer_json": _semantic_embedding_producer(
+                "producer": _semantic_embedding_producer(
                     model="text-embedding-3-small",
                     endpoint=f"{openai_embedder}/v1",
                 ),
@@ -1907,9 +2043,8 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             "indexes": {
                 "document_vectors": {
                     "type": "embeddings",
-                    "field": "body",
                     "dimension": 3,
-                    "embedding_name": "document_dense_v1",
+                    "sources": [{"artifact": "document_dense_v1"}],
                     "embedder": {
                         "provider": "openai",
                         "model": "text-embedding-3-small",
@@ -1960,7 +2095,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
                 "kind": "embedding",
                 "field": "body",
                 "expected_dims": 3,
-                "producer_json": _semantic_embedding_producer(
+                "producer": _semantic_embedding_producer(
                     model="different-model",
                     endpoint=f"{openai_embedder}/v1",
                 ),
@@ -1981,7 +2116,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             "kind": "embedding",
             "field": "body",
             "expected_dims": 3,
-            "producer_json": _semantic_embedding_producer(
+            "producer": _semantic_embedding_producer(
                 model="text-embedding-3-small",
                 endpoint=f"{openai_embedder}/v1",
             ),
@@ -2012,12 +2147,12 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             def published():
                 detail = stateful_api.get_index(owner_table, index_name)
                 status = detail.get("status", {})
-                readiness = status.get("readiness", {})
-                sources = readiness.get("sources", [])
+                sources = status.get("sources", [])
                 if (
                     status.get("total_indexed") == 1
                     and status.get("query_visible_doc_count") == 1
-                    and readiness.get("complete") is True
+                    and status.get("milestones", {}).get("complete", {}).get("reached")
+                    is True
                     and len(sources) == 1
                     and sources[0].get("artifact") == "document_dense_v1"
                     and sources[0].get("complete") is True
@@ -2040,12 +2175,8 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
             # The per-group and aggregate projections must retain the same
             # source publication proof through owner and cache snapshot copies.
             for shard in detail["shard_status"].values():
-                shard_readiness = shard["readiness"]
-                assert shard_readiness["complete"] is True, shard
-                assert (
-                    shard_readiness["sources"]
-                    == detail["status"]["readiness"]["sources"]
-                )
+                assert shard["milestones"]["complete"]["reached"] is True, shard
+                assert shard["sources"] == detail["status"]["sources"]
             response = stateful_api.query_table(
                 owner_table,
                 {
@@ -2054,7 +2185,7 @@ def test_embedding_producer_registry_rejects_orphans_and_owner_mismatches(
                     "limit": 5,
                 },
             )
-            assert doc_key in _query_hit_ids(response)
+            assert doc_key in _query_source_ids(response)
 
     # Runtime batch counters reset when the owner is reopened. Prove the
     # durable producer output and both consumers' publication instead.
@@ -2110,7 +2241,7 @@ def test_executable_embedding_artifact_producer_survives_restart(
             # This legacy producer document is intentionally executable. Unlike
             # a v2 semantic identity, it does not require an embedding-index
             # owner to supply credentials and runtime configuration.
-            "producer_json": {
+            "producer": {
                 "provider": "openai",
                 "model": "text-embedding-3-small",
                 "url": openai_embedder,
@@ -2173,7 +2304,7 @@ def test_executable_embedding_artifact_producer_survives_restart(
                 "limit": 5,
             },
         )
-        return response if expected_key in _query_hit_ids(response) else None
+        return response if expected_key in _query_source_ids(response) else None
 
     assert (
         wait_until(
@@ -2247,9 +2378,7 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            units["artifact"]["producer_json"], separators=(",", ":")
-                        ),
+                        "producer": units["artifact"]["producer"],
                     },
                     {
                         "name": "document_chunks_v1",
@@ -2265,11 +2394,9 @@ def test_artifact_coverage_terminal_outcomes_by_policy_after_restart(
             "document_vectors": {
                 "type": "embeddings",
                 "coverage_policy": policy,
-                "field": "embedding",
                 "dimension": 3,
                 "distance_metric": "cosine",
-                "embedding_name": "document_chunk_dense_v1",
-                "source_artifact_name": "document_chunks_v1",
+                "sources": [{"artifact": "document_chunk_dense_v1"}],
                 "embedder": {
                     "provider": "openai",
                     "model": "text-embedding-3-small",
@@ -2470,7 +2597,7 @@ def test_artifact_chunk_embeddings_complete_background_publication(
             "field": "text",
             "source_artifact_name": "document_chunks_v1",
             "expected_dims": 3,
-            "producer_json": {
+            "producer": {
                 "provider": "openai",
                 "model": "text-embedding-3-small",
                 "url": openai_embedder,
@@ -2515,7 +2642,7 @@ def test_artifact_chunk_embeddings_complete_background_publication(
         status = detail.get("status", {})
         if (
             status.get("backfill_state") == "ready"
-            and status.get("readiness", {}).get("state") == "ready"
+            and status.get("readiness_state") == "ready"
             and status.get("searchable_vectors") == expected_vectors
         ):
             return detail
@@ -2541,9 +2668,9 @@ def test_artifact_chunk_embeddings_complete_background_publication(
     assert status["coverage"]["healthy"] is True
     assert status["coverage"]["source_total"] == len(rows)
     assert status["coverage"]["covered"] == len(rows)
-    assert status["readiness"]["pending_reasons"] == []
+    assert status["pending_reasons"] == []
     assert status["milestones"]["complete"]["reached"] is True
-    sources = status["readiness"]["sources"]
+    sources = status["sources"]
     assert len(sources) == 1
     assert sources[0]["artifact"] == embedding_name
     assert sources[0]["state"] == "ready"
@@ -2557,7 +2684,7 @@ def test_artifact_chunk_embeddings_complete_background_publication(
             "limit": expected_vectors,
         },
     )
-    assert set(_query_hit_ids(result)) == set(rows)
+    assert set(_query_source_ids(result)) == set(rows)
 
 
 def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
@@ -2574,18 +2701,16 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {
-                        "type": "document_extraction",
-                        "config": {
-                            "source": {
-                                "filename_field": "filename",
-                                "content_type_field": "mime_type",
-                                "version_field": "version",
-                            }
-                        },
-                    }
-                ),
+                "producer": {
+                    "type": "document_extraction",
+                    "config": {
+                        "source": {
+                            "filename_field": "filename",
+                            "content_type_field": "mime_type",
+                            "version_field": "version",
+                        }
+                    },
+                },
             },
         )
         == {}
@@ -2653,10 +2778,8 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
             {
                 "name": "document_vectors",
                 "type": "embeddings",
-                "field": "embedding",
                 "dimension": 3,
-                "source_artifact_name": "document_chunks_v1",
-                "embedding_name": "document_chunk_dense_v1",
+                "sources": [{"artifact": "document_chunk_dense_v1"}],
                 "embedder": {
                     "provider": "openai",
                     "model": "text-embedding-3-small",
@@ -2698,7 +2821,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
         lambda: (
             response
             if doc_key
-            in _query_hit_ids(
+            in _query_source_ids(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2721,7 +2844,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
         lambda: (
             response
             if doc_key
-            in _query_hit_ids(
+            in _query_source_ids(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2806,7 +2929,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
             response
             if (
                 doc_key
-                in _query_hit_ids(
+                in _query_source_ids(
                     response := stateful_api.query_table(
                         table_name,
                         {
@@ -2816,7 +2939,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
                     )
                 )
                 and doc_key
-                not in _query_hit_ids(
+                not in _query_source_ids(
                     stateful_api.query_table(
                         table_name,
                         {
@@ -2845,7 +2968,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     beta_semantic = wait_until(
         lambda: (
             response
-            if _first_query_hit_id(
+            if _first_query_source_id(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2918,7 +3041,7 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
         lambda: (
             response
             if "doc-b"
-            in _query_hit_ids(
+            in _query_source_ids(
                 response := stateful_api.query_table(
                     table_name,
                     {
@@ -2936,9 +3059,9 @@ def test_artifact_backed_chunk_embeddings_are_semantic_searchable(
     assert alpha_semantic is not None, json.dumps(
         {
             "manifest": refreshed_manifest,
-            "beta_ids": _query_hit_ids(beta_semantic),
+            "beta_ids": _query_source_ids(beta_semantic),
             "index": final_index,
-            "alpha_full_text": _query_hit_ids(
+            "alpha_full_text": _query_source_ids(
                 stateful_api.query_table(
                     table_name,
                     {

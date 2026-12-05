@@ -28,6 +28,16 @@ export class InferenceWeb {
       bytes: 16,
     };
   }
+  async loadWhisperBundle(files, precision, progress) {
+    const fixture = globalThis.inferenceFixture;
+    fixture.loads.push(files);
+    await fixture.loadWhisper?.(files, precision, progress);
+    return { precision: precision ?? "fp32", bytes: 16, ...fixture.info };
+  }
+  async transcribe(request) {
+    const value = (await globalThis.inferenceFixture.transcribe?.(request)) ?? { text: "" };
+    return { value, elapsedMs: 1, wasmBytes: 1024 };
+  }
   async runExtraction(request, validate, task) {
     const value =
       (await globalThis.inferenceFixture.run?.(request, validate, task)) ??

@@ -4970,13 +4970,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if ((primary_ticket != null or txn_ticket != null) and !commits_after_wait) {
                 if (opts.writer_lane_release_before_wait) |hook| hook.release(hook.ptr);
             }
-            var indexed_lane_yielded = false;
+            var finish_indexed_wait: ?execution_resources.WriterLaneReleaseHook.FinishIndexedWait = null;
+            defer if (finish_indexed_wait) |finish| finish(opts.writer_lane_release_before_wait.?.ptr);
             if (primary_ticket != null and (inline_text_publication_count != 0 or inline_graph_publication != null or
                 inline_sparse_publication != null or inline_dense_publication != null))
             {
                 if (opts.writer_lane_release_before_wait) |hook| {
                     if (hook.resume_after_indexed_wait != null) {
-                        if (hook.release_for_indexed_wait) |release| indexed_lane_yielded = release(hook.ptr);
+                        if (hook.release_for_indexed_wait) |release| finish_indexed_wait = release(hook.ptr);
                     }
                 }
             }
@@ -5111,8 +5112,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             snapshot_mutation.release();
             // The inline publications retain shared catalog guards until
             // cleanup. DDL may already own the lane and be waiting for them.
-            if (indexed_lane_yielded) {
+            if (finish_indexed_wait) |finish| {
                 const hook = opts.writer_lane_release_before_wait.?;
+                finish(hook.ptr);
+                finish_indexed_wait = null;
                 // A fully inline publication can finish its bookkeeping on the
                 // pinned runtime without checking out the writer lane again.
                 // Visibility work that can write must run under the lease.
@@ -5203,7 +5206,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // satisfied durability and the final authority recheck. Keep
                     // the cleanup atomic with other local DB mutations without
                     // retaining the apply lock across the remote wait above.
-                    lockApply(self);
+                    try lockApplyForOutboxRetirement(self);
                     defer S.ownerField(self, "core").*.unlockApply();
                     if (opts.transaction_resolution) |resolution| {
                         if (transaction_replication_batch_payload != null)
@@ -5402,8 +5405,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             S.ownerField(self, "bulk_identity").*.reset(S.ownerField(self, "alloc").*);
         }
 
-        pub fn clearDurableReplicationOutbox(self: anytype, key: []const u8) !void {
+        fn lockApplyForOutboxRetirement(self: anytype) !void {
             try self.lockApplyForPortableRuntime();
+            errdefer S.ownerField(self, "core").*.unlockApply();
+            // Delivery can finish before this lock is granted. A former writer
+            // must leave the obligation for recovery. Recovery itself may run
+            // while an append is pending and foreground writes are suspended.
+            try enforceReplicationWriteGateOptional(S.ownerField(self, "local_execution").*.replication_write_gate);
+        }
+
+        pub fn clearDurableReplicationOutbox(self: anytype, key: []const u8) !void {
+            try lockApplyForOutboxRetirement(self);
             defer S.ownerField(self, "core").*.unlockApply();
             try durable_outbox_store.clearPublished(S.ownerField(self, "core").*.store, key);
         }
@@ -5724,10 +5736,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn flushDurableReplicationOutboxesLocked(self: anytype) !void {
             if (!S.ownerField(self, "local_execution").*.durable_replication_outbox_maybe.load(.acquire)) return;
+            // Keep the existing per-flush record quota. Byte-limited pages only
+            // split capture into shorter apply-lock holds and release memory
+            // between deliveries.
+            var remaining: usize = @import("durable_outbox.zig").replication_outbox_recovery_batch_size;
+            while (remaining != 0) {
+                const consumed = try flushDurableReplicationPage(self, remaining);
+                if (consumed == 0) return;
+                remaining -= consumed;
+            }
+        }
+
+        fn flushDurableReplicationPage(self: anytype, limit: usize) !usize {
             try self.lockApplyForPortableRuntime();
             var apply_held = true;
             errdefer if (apply_held) S.ownerField(self, "core").*.unlockApply();
-            var page = try durable_outbox_store.readPending(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
+            var page = try durable_outbox_store.readPendingLimit(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, limit);
             defer page.deinit(S.ownerField(self, "alloc").*);
             const batch_raw = page.legacy_batch;
             const replay_raw = page.legacy_replay;
@@ -5741,7 +5765,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             S.ownerField(self, "core").*.unlockApply();
             apply_held = false;
-            if (!any_pending) return;
+            if (!any_pending) return 0;
 
             const batch_outbox = if (batch_raw) |raw| try decodeDurableReplicationOutbox(raw) else null;
             const replay_outbox = if (replay_raw) |raw| try decodeDurableReplicationOutbox(raw) else null;
@@ -5794,6 +5818,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // replace the record which this recovery pass is about to remove.
                 try self.clearDurableReplicationOutbox(entry.key);
             }
+            return if (page.byte_limited) pending.len else 0;
         }
 
         pub fn flushTransactionReplicationOutbox(self: anytype, txn_id: transactions_mod.TxnId) !void {
@@ -5819,13 +5844,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             if (outbox.batch_payload) |payload| {
                 try self.mirrorReplicationEncodedBatchMutationCommit(payload);
-                try self.lockApplyForPortableRuntime();
+                try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .batch);
             }
             if (outbox.replay_payload) |payload| {
                 try self.mirrorReplicationReplayPayloadCommit(payload);
-                try self.lockApplyForPortableRuntime();
+                try lockApplyForOutboxRetirement(self);
                 defer S.ownerField(self, "core").*.unlockApply();
                 try S.ownerField(self, "core").*.clearTransactionReplicationOutbox(txn_id, .replay);
             }

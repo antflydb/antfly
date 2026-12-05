@@ -44,71 +44,71 @@ fn tanh_approx(x: f32) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn neg(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn neg(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = -input[i];
 }
 
 @compute @workgroup_size(256)
-fn sqrt_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn sqrt_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = sqrt(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn rsqrt(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn rsqrt(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = inverseSqrt(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn exp_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn exp_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = exp(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn log_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn log_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = log(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn sin_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn sin_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = sin(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn cos_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn cos_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = cos(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn tanh_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn tanh_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = tanh_approx(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn abs_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn abs_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = abs(input[i]);
 }
 
 @compute @workgroup_size(256)
-fn erf_op(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn erf_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     output[i] = erf_approx(input[i]);
 }

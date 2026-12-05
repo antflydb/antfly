@@ -4635,7 +4635,20 @@ pub const DocStore = struct {
         after_key: ?[]const u8,
         limit: usize,
     ) ![]OwnedKVPair {
-        if (limit == 0) return try alloc.dupe(OwnedKVPair, &.{});
+        return (try self.scanPrefixPageBytes(alloc, prefix, after_key, limit, std.math.maxInt(usize))).entries;
+    }
+
+    /// Copy complete records up to a combined key/value byte budget. A single
+    /// oversized first record still advances the cursor.
+    pub fn scanPrefixPageBytes(
+        self: *DocStore,
+        alloc: Allocator,
+        prefix: []const u8,
+        after_key: ?[]const u8,
+        limit: usize,
+        max_bytes: usize,
+    ) !struct { entries: []OwnedKVPair, byte_limited: bool } {
+        if (limit == 0) return .{ .entries = &.{}, .byte_limited = false };
 
         var txn = try self.beginReadTxn();
         defer txn.abort();
@@ -4654,19 +4667,31 @@ pub const DocStore = struct {
 
         const bounded_after_key = if (after_key) |key| if (std.mem.startsWith(u8, key, prefix)) key else null else null;
         const seek_key = bounded_after_key orelse prefix;
-        var entry = (try cur.seekAtOrAfter(seek_key)) orelse return try alloc.dupe(OwnedKVPair, results.items);
+        var remaining = max_bytes;
+        var byte_limited = false;
+        var entry = (try cur.seekAtOrAfter(seek_key)) orelse return .{ .entries = &.{}, .byte_limited = false };
         while (true) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (bounded_after_key == null or std.mem.order(u8, entry.key, bounded_after_key.?) == .gt) {
+                const size = entry.key.len +| entry.value.len;
+                if (results.items.len != 0 and size > remaining) {
+                    byte_limited = true;
+                    break;
+                }
                 try appendOwnedKVPairCopy(alloc, &results, entry.key, entry.value);
+                remaining -|= size;
                 if (results.items.len >= limit) break;
+                if (remaining == 0) {
+                    byte_limited = true;
+                    break;
+                }
             }
             entry = (try cur.next()) orelse break;
         }
 
         const owned = try alloc.dupe(OwnedKVPair, results.items);
         results.deinit(alloc);
-        return owned;
+        return .{ .entries = owned, .byte_limited = byte_limited };
     }
 
     /// Scan only keys with the given prefix after `after_key`. Unlike

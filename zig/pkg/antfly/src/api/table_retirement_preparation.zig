@@ -146,12 +146,17 @@ pub const Response = struct {
 
 pub const Port = struct {
     ptr: *anyopaque,
-    prepare_fn: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Request, operation.RequestContext) anyerror![]u8,
+    prepare_fn: Prepare,
+    boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
+
+    const Prepare = *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, Request, operation.RequestContext) anyerror![]u8;
+    const BoundaryAbi = @import("antfly_local_sources").runtime_callback_abi.Boundary(struct { prepare_fn: Prepare });
+
     pub fn prepare(self: @This(), a: std.mem.Allocator, group: u64, table: []const u8, request: Request, context: operation.RequestContext) ![]u8 {
         if (!context.setting_admin or !context.schema_validation_authority or !context.fk_generation_publication_authority) return error.Forbidden;
         try context.ensureActive();
         try request.validate(group);
-        return self.prepare_fn(self.ptr, a, group, table, request, context);
+        return BoundaryAbi.call("prepare_fn", self.boundary_dispatch, self.prepare_fn, .{ self.ptr, a, group, table, request, context });
     }
 };
 

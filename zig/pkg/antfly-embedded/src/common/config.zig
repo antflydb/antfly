@@ -76,7 +76,7 @@ pub const Config = struct {
     health_enabled: bool = true,
     health_port: ?u16 = null,
     log: ?logging_openapi.Config = null,
-    tls: ?TlsConfig = null,
+    server_tls_configured: bool = false,
     cors: ?CorsConfig = null,
     resources: platform.resource_policy.Resources = .{},
     mcp: McpConfig = .{},
@@ -131,6 +131,12 @@ pub const Config = struct {
         bind_host: ?[]const u8 = null,
         bind_port: u16 = 5432,
         max_connections: u16 = 32,
+        max_transactions: u16 = 8,
+        max_transaction_waiters: u16 = 32,
+        max_session_bytes: u32 = 256 << 20,
+        max_retained_bytes: u32 = 128 << 20,
+        transaction_wait_timeout_ms: u32 = 5000,
+        idle_transaction_timeout_ms: u32 = 60000,
         externally_protected_transport: bool = false,
         /// Publication selected at slot creation for native no-snapshot mode.
         /// START_REPLICATION must request the same bound publication.
@@ -183,22 +189,11 @@ pub const Config = struct {
         }
     };
 
-    pub const TlsConfig = struct {
-        cert: ?[]u8 = null,
-        key: ?[]u8 = null,
-
-        pub fn deinit(self: *TlsConfig, alloc: std.mem.Allocator) void {
-            if (self.cert) |value| alloc.free(value);
-            if (self.key) |value| alloc.free(value);
-            self.* = undefined;
-        }
-    };
-
     /// The Zig HTTP server currently relies on trusted reverse-proxy TLS
     /// termination. Every role must reject a configured server TLS block
     /// instead of silently serving plaintext.
-    pub fn validateServerTlsConfig(tls: ?TlsConfig) !void {
-        if (tls != null) return error.ServerTlsUnsupported;
+    pub fn validateServerTlsConfig(configured: bool) !void {
+        if (configured) return error.ServerTlsUnsupported;
     }
 
     pub const LakeCacheConfig = struct {
@@ -319,14 +314,7 @@ pub const Config = struct {
         max_savepoints: usize = 64,
     };
 
-    /// Hot-standby settings, read from the `hot_standby` config section (or the
-    /// deprecated `ha` alias, accepted for one minor release; if both are
-    /// present `hot_standby` wins and `ha` is ignored). Every field mirrors an
-    /// `antfly standalone --ha-*` flag; the runtime fills flags that were not
-    /// given from here, and `antfly ha --config` reads the same section to find
-    /// the node's HA state and admin endpoint. Enum-valued sync fields are kept
-    /// as strings and parsed by the runtime's flag parsers so both surfaces
-    /// accept exactly the same spellings.
+    /// Settings shared by standalone startup and the standby admin CLI.
     pub const HotStandbyConfig = struct {
         admin_url: ?[]const u8 = null,
         admin_token_env: ?[]const u8 = null,
@@ -472,7 +460,6 @@ pub const Config = struct {
         cooperative_execution: platform.inference_settings.CooperativeExecution = .{},
         max_loaded_models: ?i64 = null,
         http_max_body_mb: usize = 10,
-        pool_size: usize = 2,
 
         pub fn deinit(self: *InferenceConfig, alloc: std.mem.Allocator) void {
             if (self.api_url) |value| alloc.free(value);
@@ -875,6 +862,7 @@ pub const Config = struct {
             else => return error.InvalidConfig,
         };
 
+        if (raw_root.contains("ha")) return error.InvalidConfig;
         if (raw_root.get("secrets")) |value| {
             var secret_config = try secrets.parseConfig(alloc, value);
             secret_config.deinit();
@@ -1015,13 +1003,23 @@ pub const Config = struct {
         errdefer kernel_jit.deinit(alloc);
         var pgwire: ?PgwireConfig = null;
         if (root.get("pgwire")) |value| {
-            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "externally_protected_transport", "replication_publication", "replication_spool" });
+            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "max_session_bytes", "max_retained_bytes", "transaction_wait_timeout_ms", "idle_transaction_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
             const object = switch (value) {
                 .object => |object| object,
                 else => return error.InvalidConfig,
             };
             const port = try optionalU32Field(object, "bind_port") orelse 5432;
             const connections_count = try optionalU32Field(object, "max_connections") orelse 32;
+            const defaults = PgwireConfig{};
+            const transactions = try optionalU32Field(object, "max_transactions") orelse defaults.max_transactions;
+            const waiters = try optionalU32Field(object, "max_transaction_waiters") orelse defaults.max_transaction_waiters;
+            const session_bytes = try optionalU32Field(object, "max_session_bytes") orelse defaults.max_session_bytes;
+            const retained_bytes = try optionalU32Field(object, "max_retained_bytes") orelse defaults.max_retained_bytes;
+            if (session_bytes == 0 or retained_bytes == 0) return error.InvalidConfig;
+            const wait_ms = try optionalU32Field(object, "transaction_wait_timeout_ms") orelse defaults.transaction_wait_timeout_ms;
+            const idle_transaction_ms = try optionalU32Field(object, "idle_transaction_timeout_ms") orelse defaults.idle_transaction_timeout_ms;
+            if (idle_transaction_ms == 0) return error.InvalidConfig;
+            if (transactions == 0 or transactions > 65535 or waiters > 65535 or wait_ms == 0) return error.InvalidConfig;
             if (port == 0 or port > 65535 or connections_count == 0 or connections_count > 65535) return error.InvalidConfig;
             const host = if (object.get("bind_host")) |host| switch (host) {
                 .string => |string| string,
@@ -1057,6 +1055,12 @@ pub const Config = struct {
                 .enabled = try optionalBoolField(object, "enabled") orelse false,
                 .bind_port = @intCast(port),
                 .max_connections = @intCast(connections_count),
+                .max_transactions = @intCast(transactions),
+                .max_transaction_waiters = @intCast(waiters),
+                .max_session_bytes = session_bytes,
+                .max_retained_bytes = retained_bytes,
+                .transaction_wait_timeout_ms = wait_ms,
+                .idle_transaction_timeout_ms = idle_transaction_ms,
                 .externally_protected_transport = try optionalBoolField(object, "externally_protected_transport") orelse false,
                 .bind_host = if (host) |name| try alloc.dupe(u8, name) else null,
                 .replication_publication = owned_publication,
@@ -1084,10 +1088,7 @@ pub const Config = struct {
             else
                 default_health_port,
             .log = validated.value.log,
-            .tls = if (validated.value.tls) |tls| .{
-                .cert = if (tls.cert) |value| try alloc.dupe(u8, value) else null,
-                .key = if (tls.key) |value| try alloc.dupe(u8, value) else null,
-            } else null,
+            .server_tls_configured = if (root.get("tls")) |v| v != .null else false,
             .cors = if (validated.value.cors) |cors| try corsFromOpenApi(alloc, cors) else null,
             .resources = resources,
             .mcp = .{ .max_tool_result_bytes = mcp_max_tool_result_bytes },
@@ -1101,10 +1102,7 @@ pub const Config = struct {
             .lake_cache = lake_cache,
             .lake_indexes = lake_indexes,
             .transaction_sessions = try transactionSessionConfigFromOpenApi(validated.value.transaction_sessions),
-            // `hot_standby` is the current config key; `ha` is accepted for one
-            // minor release as a deprecated alias. If both are set, `hot_standby`
-            // wins and `ha` is silently ignored (no conflict error).
-            .ha = try hotStandbyConfigFromOpenApi(alloc, validated.value.hot_standby orelse validated.value.ha),
+            .ha = try hotStandbyConfigFromOpenApi(alloc, validated.value.hot_standby),
             .inference = if (validated.value.inference) |inference| .{
                 .api_url = if (inference.api_url) |url| (if (url.len > 0) try alloc.dupe(u8, url) else null) else null,
                 .api_key = try rawOptionalStringField(alloc, raw_root.get("inference"), "api_key"),
@@ -1120,7 +1118,6 @@ pub const Config = struct {
                 .cooperative_execution = try parseCooperativeExecution(alloc, raw_root.get("inference")),
                 .max_loaded_models = inference.max_loaded_models,
                 .http_max_body_mb = if (inference.http_max_body_mb) |value| std.math.cast(usize, value) orelse return error.InvalidConfig else 10,
-                .pool_size = if (inference.pool_size) |value| std.math.cast(usize, value) orelse return error.InvalidConfig else 2,
             } else .{},
             .remote_content = try remoteContentForConnections(alloc, raw_root.get("remote_content"), &connections),
             .connections = connections,
@@ -1346,7 +1343,6 @@ pub const Config = struct {
             if (wire.replication_publication) |publication| self.registry.allocator.free(publication);
             if (wire.replication_spool) |spool| self.registry.allocator.free(spool.directory);
         }
-        if (self.tls) |*tls| tls.deinit(self.registry.allocator);
         if (self.cors) |*cors| cors.deinit(self.registry.allocator);
         self.metadata.deinit(self.registry.allocator);
         self.storage.deinit(self.registry.allocator);
@@ -3811,8 +3807,7 @@ test "common config preserves tls and cors fields" {
     var cfg = try Config.parseFromSlice(alloc, raw);
     defer cfg.deinit();
 
-    try std.testing.expectEqualStrings("/tmp/server.crt", cfg.tls.?.cert.?);
-    try std.testing.expectEqualStrings("/tmp/server.key", cfg.tls.?.key.?);
+    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(cfg.server_tls_configured));
     try std.testing.expectEqual(@as(?bool, true), cfg.cors.?.enabled);
     try std.testing.expectEqualStrings("https://example.com", cfg.cors.?.allowed_origins.?[0]);
     try std.testing.expectEqualStrings("DELETE", cfg.cors.?.allowed_methods.?[3]);
@@ -4294,8 +4289,8 @@ test "common config can disable health server" {
 }
 
 test "common config rejects unsupported built-in server TLS" {
-    try Config.validateServerTlsConfig(null);
-    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(.{}));
+    try Config.validateServerTlsConfig(false);
+    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(true));
 }
 
 test "common config accepts partial metadata and storage objects" {
@@ -4348,12 +4343,12 @@ test "common config rejects removed top-level storage backend fields" {
     ));
 }
 
-test "common config parses the ha section" {
+test "common config parses the standby section" {
     const alloc = std.testing.allocator;
     var cfg = try Config.parseFromSlice(alloc,
         \\{
-        \\  "ha": {
-        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\  "hot_standby": {
+        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/var/lib/antfly/ha/primary.wal", "slots": "/var/lib/antfly/ha/slots", "node_id": "primary-a" },
         \\    "sync": { "mode": "remote-apply", "selection": "all", "standbys": ["standby-a", "standby-b"], "failure": "block" },
@@ -4365,7 +4360,7 @@ test "common config parses the ha section" {
     defer cfg.deinit();
     const ha = cfg.ha.?;
     try std.testing.expectEqualStrings("http://127.0.0.1:8080", ha.admin_url.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", ha.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", ha.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 7), ha.cluster_id.?);
     try std.testing.expect(ha.shard_id == null);
     try std.testing.expectEqual(@as(u64, 3), ha.timeline_id.?);
@@ -4390,14 +4385,14 @@ test "common config parses the ha section" {
     ));
 }
 
-test "common config parses the hot_standby section and the deprecated ha alias" {
+test "common config accepts hot_standby and rejects the removed ha key" {
     const alloc = std.testing.allocator;
 
     // `hot_standby` parses exactly like the legacy `ha` section did.
     var via_hot_standby = try Config.parseFromSlice(alloc,
         \\{
         \\  "hot_standby": {
-        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/var/lib/antfly/ha/primary.wal", "slots": "/var/lib/antfly/ha/slots", "node_id": "primary-a" }
         \\  }
@@ -4409,38 +4404,36 @@ test "common config parses the hot_standby section and the deprecated ha alias" 
     try std.testing.expectEqual(@as(u64, 7), hs.cluster_id.?);
     try std.testing.expectEqualStrings("primary-a", hs.primary_node_id.?);
 
-    // The legacy `ha` key is still accepted (deprecated alias).
-    var via_ha = try Config.parseFromSlice(alloc,
-        \\{ "ha": { "identity": { "cluster_id": 9 } } }
-    );
-    defer via_ha.deinit();
-    try std.testing.expectEqual(@as(u64, 9), via_ha.ha.?.cluster_id.?);
-
-    // When both are present, `hot_standby` wins and `ha` is ignored (no
-    // conflict error).
-    var both = try Config.parseFromSlice(alloc,
-        \\{
-        \\  "ha": { "identity": { "cluster_id": 1 } },
-        \\  "hot_standby": { "identity": { "cluster_id": 2 } }
-        \\}
-    );
-    defer both.deinit();
-    try std.testing.expectEqual(@as(u64, 2), both.ha.?.cluster_id.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"ha\":{}}"));
 }
 
 test "common config parses bounded pgwire listener policy" {
     var config = try Config.parseFromSlice(std.testing.allocator,
-        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
+        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"max_transactions":2,"max_transaction_waiters":0,"transaction_wait_timeout_ms":450,"max_session_bytes":2097152,"max_retained_bytes":262144,"idle_transaction_timeout_ms":750,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
     );
     defer config.deinit();
     try std.testing.expect(config.pgwire.?.enabled);
     try std.testing.expectEqualStrings("127.0.0.1", config.pgwire.?.bind_host.?);
     try std.testing.expectEqual(@as(u16, 15432), config.pgwire.?.bind_port);
+    try std.testing.expectEqual(@as(u16, 2), config.pgwire.?.max_transactions);
+    try std.testing.expectEqual(@as(u16, 0), config.pgwire.?.max_transaction_waiters);
+    try std.testing.expectEqual(@as(u32, 2097152), config.pgwire.?.max_session_bytes);
+    try std.testing.expectEqual(@as(u32, 262144), config.pgwire.?.max_retained_bytes);
+    try std.testing.expectEqual(@as(u32, 450), config.pgwire.?.transaction_wait_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 750), config.pgwire.?.idle_transaction_timeout_ms);
     try std.testing.expect(!config.pgwire.?.externally_protected_transport);
     try std.testing.expectEqualStrings("changes", config.pgwire.?.replication_publication.?);
     try std.testing.expectEqualStrings("/mnt/cdc", config.pgwire.?.replication_spool.?.directory);
     try std.testing.expectEqual(@as([32]u8, @splat(0x42)), config.pgwire.?.replication_spool.?.namespace);
     for ([_][]const u8{
+        \\{"pgwire":{"max_transactions":0}}
+        ,
+        \\{"pgwire":{"max_transaction_waiters":65536}}
+        ,
+        \\{"pgwire":{"transaction_wait_timeout_ms":0}}
+        ,
+        \\{"pgwire":{"idle_transaction_timeout_ms":0}}
+        ,
         \\{"pgwire":{"max_connections":0}}
         ,
         \\{"pgwire":{"bind_port":65536}}

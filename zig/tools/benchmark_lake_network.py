@@ -245,9 +245,12 @@ def await_indexes(client, table, names):
             client.call("GET", f"/tables/{table}/indexes/{name}")["status"]
             for name in names
         ]
-        if any(state.get("readiness", {}).get("state") == "failed" for state in states):
+        if any(state.get("readiness_state") == "failed" for state in states):
             raise RuntimeError(f"Index publication failed: {states}")
-        if all(state.get("readiness", {}).get("queryable") for state in states):
+        if all(
+            state.get("milestones", {}).get("queryable", {}).get("reached")
+            for state in states
+        ):
             return
         if time.monotonic() >= deadline:
             raise TimeoutError("Benchmark indexes did not become ready")

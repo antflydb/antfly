@@ -7,7 +7,6 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.global_stateful_query_request_source_ranking import GlobalStatefulQueryRequestSourceRanking
-from ..models.stateful_query_request_expand_strategy import StatefulQueryRequestExpandStrategy
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -61,7 +60,6 @@ if TYPE_CHECKING:
     from ..models.regexp_query import RegexpQuery
     from ..models.reranker_config import RerankerConfig
     from ..models.sort_field import SortField
-    from ..models.stateful_query_request_graph_searches import StatefulQueryRequestGraphSearches
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -263,8 +261,7 @@ class GlobalStatefulQueryRequest:
             size predictable. The presence of this object selects the canonical contract:
             without `group_by` or `children`, including when the object is empty, direct index
             matches are returned. `ancestors` only controls projected context and never changes result
-            cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-            source-grouped result shape.
+            cardinality. Omitting `hierarchy` also returns direct index matches.
         highlight (QueryHighlight | Unset): Ask for highlighted fragments of the stored fields matched by
             `full_text_search` and by named full-text queries. Matches are located
             by re-analyzing the stored value with the field's analyzer, so stemmed
@@ -408,21 +405,6 @@ class GlobalStatefulQueryRequest:
               }
             }
             ```
-        graph_searches (StatefulQueryRequestGraphSearches | Unset): Deprecated compatibility alias for the v0.2 graph
-            query contract.
-            Use `graph_queries`; requests containing both fields are rejected.
-            Legacy operation names remain opaque and byte-for-byte compatible;
-            canonical GraphIdentifier rules apply only to `graph_queries`.
-            The request-wide limit of 64 operations also applies here to bound
-            execution work during the compatibility window.
-        expand_strategy (StatefulQueryRequestExpandStrategy | Unset): Deprecated compatibility behavior for
-            `graph_searches`. Canonical
-            `graph_queries` return independently typed, potentially table-qualified
-            identities and cannot be combined with this field.
-
-            Strategy for merging legacy graph results with search results:
-            - union: Include nodes from both search and graph results
-            - intersection: Only include nodes appearing in both
         source (ComposedQuerySource | Unset): Specify exactly one of saved, union or overlay. Union preserves duplicates
             and table provenance. Overlay suppresses replaced base keys and tombstones before ranking using indexed
             unfiltered change lookups. Inputs are streamed in bounded pages; result pages allow at most 4096 hits. Large
@@ -579,8 +561,6 @@ class GlobalStatefulQueryRequest:
     pruner: Pruner | Unset = UNSET
     join: JoinClause | Unset = UNSET
     foreign_sources: QueryRequestForeignSources | Unset = UNSET
-    graph_searches: StatefulQueryRequestGraphSearches | Unset = UNSET
-    expand_strategy: StatefulQueryRequestExpandStrategy | Unset = UNSET
     source: ComposedQuerySource | Unset = UNSET
     source_ranking: GlobalStatefulQueryRequestSourceRanking | Unset = UNSET
     source_cursor: str | Unset = UNSET
@@ -949,14 +929,6 @@ class GlobalStatefulQueryRequest:
         if not isinstance(self.foreign_sources, Unset):
             foreign_sources = self.foreign_sources.to_dict()
 
-        graph_searches: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.graph_searches, Unset):
-            graph_searches = self.graph_searches.to_dict()
-
-        expand_strategy: str | Unset = UNSET
-        if not isinstance(self.expand_strategy, Unset):
-            expand_strategy = self.expand_strategy.value
-
         source: dict[str, Any] | Unset = UNSET
         if not isinstance(self.source, Unset):
             source = self.source.to_dict()
@@ -1056,10 +1028,6 @@ class GlobalStatefulQueryRequest:
             field_dict["join"] = join
         if foreign_sources is not UNSET:
             field_dict["foreign_sources"] = foreign_sources
-        if graph_searches is not UNSET:
-            field_dict["graph_searches"] = graph_searches
-        if expand_strategy is not UNSET:
-            field_dict["expand_strategy"] = expand_strategy
         if source is not UNSET:
             field_dict["source"] = source
         if source_ranking is not UNSET:
@@ -1121,7 +1089,6 @@ class GlobalStatefulQueryRequest:
         from ..models.regexp_query import RegexpQuery
         from ..models.reranker_config import RerankerConfig
         from ..models.sort_field import SortField
-        from ..models.stateful_query_request_graph_searches import StatefulQueryRequestGraphSearches
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
@@ -2172,20 +2139,6 @@ class GlobalStatefulQueryRequest:
         else:
             foreign_sources = QueryRequestForeignSources.from_dict(_foreign_sources)
 
-        _graph_searches = d.pop("graph_searches", UNSET)
-        graph_searches: StatefulQueryRequestGraphSearches | Unset
-        if isinstance(_graph_searches, Unset):
-            graph_searches = UNSET
-        else:
-            graph_searches = StatefulQueryRequestGraphSearches.from_dict(_graph_searches)
-
-        _expand_strategy = d.pop("expand_strategy", UNSET)
-        expand_strategy: StatefulQueryRequestExpandStrategy | Unset
-        if isinstance(_expand_strategy, Unset):
-            expand_strategy = UNSET
-        else:
-            expand_strategy = StatefulQueryRequestExpandStrategy(_expand_strategy)
-
         _source = d.pop("source", UNSET)
         source: ComposedQuerySource | Unset
         if isinstance(_source, Unset):
@@ -2246,8 +2199,6 @@ class GlobalStatefulQueryRequest:
             pruner=pruner,
             join=join,
             foreign_sources=foreign_sources,
-            graph_searches=graph_searches,
-            expand_strategy=expand_strategy,
             source=source,
             source_ranking=source_ranking,
             source_cursor=source_cursor,

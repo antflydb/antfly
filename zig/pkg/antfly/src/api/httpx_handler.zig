@@ -960,7 +960,7 @@ test "httpx retrieval SSE writes before generation and preserves terminal outcom
         ctx.cancellation_probe = .{ .ptr = &state, .is_cancelled = State.isCancelled };
         var sink = RetrievalSseSink{ .context = &ctx };
         const body = try std.fmt.allocPrint(alloc,
-            \\{{"query":"alpha","stream":{s},"generator":{{"provider":"antfly","model":"local","max_tokens":128}},"steps":{{"generation":{{"enabled":true}}}},"queries":[{{"table":"docs","full_text_search":{{"query":"body:alpha"}}}}]}}
+            \\{{"query":"alpha","stream":{s},"generator":{{"provider":"antfly","model":"local","max_tokens":128}},"steps":{{"generation":{{}}}},"queries":[{{"table":"docs","full_text_search":{{"query":"body:alpha"}}}}]}}
         , .{if (state.json_request) "false" else "true"});
         defer alloc.free(body);
         const result = retrieval_agent.executeWithEventSink(alloc, .{ .ptr = &state, .vtable = &.{ .authorize_query = State.authorize, .run_query = State.query } }, .{ .ptr = &state, .vtable = &.{ .execute_chain = State.generate } }, body, sink.iface());
@@ -1830,6 +1830,7 @@ pub const AntflyApiHandler = struct {
         try root_server.postResponseStreaming("/ai/v1/chat/completions", httpx.Handler.bind(self, gatewayChat));
         try root_server.postResponseStreaming("/ai/v1/embeddings", httpx.Handler.bind(self, gatewayEmbeddings));
         try root_server.postResponseStreaming("/ai/v1/decisions", httpx.Handler.bind(self, gatewayDecisions));
+        try root_server.postResponseStreaming("/ai/v1/decide", httpx.Handler.bind(self, gatewayDecisions));
         try root_server.postResponseStreaming("/ai/v1/read/jobs", httpx.Handler.bind(self, documentReadCreate));
         try root_server.get("/ai/v1/read/jobs/:job_id", httpx.Handler.bind(self, documentReadStatus));
         try root_server.get("/ai/v1/read/jobs/:job_id/result", httpx.Handler.bind(self, documentReadResult));
@@ -1943,8 +1944,6 @@ pub const AntflyApiHandler = struct {
         const hot_standby_admin_paths = [_][]const u8{
             admin_routes.standby,
             admin_routes.standby ++ "/*",
-            admin_routes.legacy_standby_prefix,
-            admin_routes.legacy_standby_prefix ++ "/*",
         };
         const hot_standby_handler = httpx.Handler.bind(self, hotStandbyRoute);
         inline for (hot_standby_admin_paths) |path| {
@@ -2212,7 +2211,7 @@ pub const AntflyApiHandler = struct {
         if (normalized == error.RetainedQuerySnapshotUnavailable) return try respondJsonErrorBody(ctx, 409, public_table_http.retained_snapshot_unavailable_body);
         var response = switch (normalized) {
             error.QueryEmbeddingInputTooLarge => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 413, "query_embedding_input_too_large", "query embedding input too large", false),
-            error.InferenceAttributionDenied => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
+            error.InferenceAttributionDenied => try public_table_http.codedErrorOwnedResponse(true, ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.QueryEmbeddingOverloaded => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_overloaded", "query embedding overloaded", true),
             error.EmbedRateLimited => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_rate_limited", "query embedding rate limited", true),
             error.EmbedTransientFailure => try public_table_http.queryTemporarilyUnavailableOwnedResponse(ctx.allocator, .query_embedding_temporarily_unavailable),
@@ -8071,11 +8070,13 @@ pub const AntflyApiHandler = struct {
                 }
             }.check,
         };
+        const execution_tables = @import("sql/triggers/authority.zig").attachMinters(self.api_server, execution_plan.?.arena.allocator(), commit_request, execution_plan.?.value) catch
+            return textResponse(ctx, 503, "transaction authority unavailable; reconcile this transaction id");
         const outcome = (source.commitTransactionAttempt(
             alloc,
             txn_id,
             session.begin_timestamp,
-            execution_plan.?.value,
+            execution_tables,
             session.sync_level,
             execution_plan.?.firstAttempt(),
             admission_token,
@@ -8705,7 +8706,11 @@ pub const AntflyApiHandler = struct {
                 const connection = self.connection_owned.?.value;
                 try http_server_mod.requireSqlPrincipalInstance(self.adapter.server, self.adapter.identity.*, connection.principal_instance);
                 self.adapter.context = try self.adapter.context.platformDeadline();
-                self.adapter.context.deadline_ns = connection.statementDeadline(self.statement_start_ns, self.adapter.context.deadline_ns);
+                // A durable connection can outlive its requesting client. Give
+                // an unbudgeted statement the same bounded lifetime as pgwire
+                // so blocked locks reach the normal statement cleanup path.
+                const default_deadline = self.statement_start_ns +| (@as(u64, (@import("../pgwire/protocol.zig").Limits{}).statement_timeout_ms) * std.time.ns_per_ms);
+                self.adapter.context.deadline_ns = connection.statementDeadline(self.statement_start_ns, self.adapter.context.deadline_ns) orelse default_deadline;
                 try self.adapter.context.ensureActive();
                 if (connection.state == .beginning) return error.SqlConnectionBusy;
                 if ((!self.adapter.inherit_session_database and !std.mem.eql(u8, self.adapter.database, connection.database)) or
@@ -9303,7 +9308,7 @@ pub const AntflyApiHandler = struct {
         if (self.api_server.source.vtable.supports_sql_command_ownership) {
             native_controller = try native.controller(connection_id, identity);
             try self.api_server.ensureSqlCommandUpkeep();
-            try native_controller.?.enroll(ctx.allocator, parsed.value.database);
+            try native.enroll(ctx.allocator, native_controller.?, parsed.value.database);
         }
         var owner_buffer: [20]u8 = undefined;
         const owner = try std.fmt.bufPrint(&owner_buffer, "{d}", .{owner_node_id});
@@ -11434,6 +11439,16 @@ pub const AntflyApiHandler = struct {
                 error.TableTopologyProtocolUpgradeRequired => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata cluster upgrade in progress; retry later");
                 },
+                error.CatalogOccupancyNotReady => {
+                    // CREATE preflight observed an unpublished index-name directory.
+                    // No mutation has been admitted, so it can wait for publication.
+                    const elapsed_ns = platform_time.monotonicNs() -| metadata_create_start_ns;
+                    if (self.api_server.withinMetadataMutationRetryBudget(elapsed_ns, metadata_create_attempts)) {
+                        sleepNs(self.api_server.metadataMutationRetryPollNs());
+                        continue;
+                    }
+                    return metadataMutationNotAdmittedTextResponse(ctx, "catalog index names are being published; retry later");
+                },
                 error.RaftMutationDeadlineExceeded => {
                     return metadataMutationNotAdmittedTextResponse(ctx, "metadata mutation deadline exceeded before admission; retry later");
                 },
@@ -12334,7 +12349,7 @@ pub const AntflyApiHandler = struct {
                 else => err,
             };
             scan_req.opts.row_policy_principal_proof = row_policy_proof orelse "";
-            scan_req.opts.row_policy_database = target.database;
+            scan_req.opts.row_policy_database = if (row_policy_proof != null) target.database else "";
         }
 
         const row_filter_json = try http_server_mod.resolveEffectiveRowFilterJson(alloc, authenticated_identity, decoded_table_name);
@@ -12620,7 +12635,7 @@ pub const AntflyApiHandler = struct {
                 null,
             );
             lookup_opts.opts.row_policy_principal_proof = row_policy_proof orelse "";
-            lookup_opts.opts.row_policy_database = target.database;
+            lookup_opts.opts.row_policy_database = if (row_policy_proof != null) target.database else "";
         }
         const consistency = http_server_mod.parseLookupReadConsistency(ctx.request.uri.query orelse "") catch {
             _ = ctx.status(400);

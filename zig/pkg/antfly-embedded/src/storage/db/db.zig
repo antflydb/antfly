@@ -25732,7 +25732,21 @@ pub const DB = struct {
                     else => return err,
                 };
             }
-            try self.runMaintenanceUntilWithCancellation(self.currentMaintenanceTargetSequence(), .{}, opts.cancellation orelse .none, deadline);
+            // A replay owner can be in backoff as the graph is opened. Wait
+            // for its publication before taking any statement fences.
+            while (true) {
+                self.runMaintenanceUntilWithCancellation(self.currentMaintenanceTargetSequence(), .{}, opts.cancellation orelse .none, deadline) catch |err| switch (err) {
+                    error.EnrichmentRetryInProgress, error.EnrichmentSourceChanged => {
+                        try checkLookupOptionsActive(opts);
+                        if (monotonicTimeNs() >= deadline) return err;
+                        const io = self.backend_runtime.io() orelse return err;
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            }
             try self.flushAppliedSequencesForIdle();
             return null;
         }
@@ -38937,6 +38951,7 @@ pub const DB = struct {
             txn_id,
             participants,
             .{
+                .ordered_coordinator_ack = completion == null,
                 .writes = &.{marker},
                 .external_decision_owner = if (completion) |ack| ack.permit.decision_owner else null,
                 .replication_ack = if (completion) |ack| .{
@@ -42462,8 +42477,8 @@ pub const DB = struct {
     /// lock, and after each merge, so no pass starts past it.
     pub fn drainScheduledTextMergesWithin(self: *DB, wait: derived_executor_mod.VisibilityWait) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        // A runtime without an Io still drains: it waits for the lock, and
-        // yields between passes, without timed slices.
+        // The browser can make progress inline, but cannot wait for work
+        // outside this call to release a lock or publish a newer snapshot.
         const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io();
         while (true) {
             try wait.check();
@@ -42480,6 +42495,7 @@ pub const DB = struct {
                 while (try self.core.index_manager.runTextMergeSchedulerWithin(1, budget) != 0) {}
             }
             if (!self.core.index_manager.textTipRefreshPending()) return;
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             if (io) |runtime_io| try runtime_io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
         }
     }
@@ -42502,6 +42518,7 @@ pub const DB = struct {
         try self.enforcePortableRuntimeGate();
         while (!self.core.tryLockApplyExclusive()) {
             try wait.check();
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             const io = maybe_io orelse {
                 std.Thread.yield() catch {};
                 continue;
@@ -42530,6 +42547,7 @@ pub const DB = struct {
                 try wait.check();
                 return held;
             }
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             if (maybe_io) |io| try io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
         }
     }
@@ -54801,7 +54819,6 @@ pub const DB = struct {
         }
 
         base.graph_results = try self.executeGraphQueries(alloc, execution_req, execution_req.graph_queries, base.hits, base.total_hits);
-        try self.applyGraphExpandStrategy(alloc, &base, execution_req.expand_strategy);
         if (externalize_artifact_ids) try externalizeSearchResultArtifactIds(alloc, &base);
         return base;
     }
@@ -57298,7 +57315,6 @@ pub const DB = struct {
     ) anyerror!void {
         const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
         base.graph_results = try self.executeGraphQueriesWithSets(alloc, req, req.graph_queries, named_sets);
-        try self.applyGraphExpandStrategy(alloc, base, req.expand_strategy);
     }
 
     /// Persist the fail-closed repair decision before reporting that the index
@@ -62180,11 +62196,6 @@ pub const DB = struct {
         return try filterExpiredSearchResult(self, alloc, raw);
     }
 
-    fn applyGraphExpandStrategy(self: *DB, alloc: Allocator, result: *types.SearchResult, strategy: ?graph_query_mod.ExpandStrategy) !void {
-        _ = self;
-        try db_query_graph.applyGraphExpandStrategy(alloc, result, strategy);
-    }
-
     fn executeGraphQueryWithTargets(
         self: *DB,
         alloc: Allocator,
@@ -65662,20 +65673,12 @@ const graphArtifactStateNameAlloc = local_mutation.graphArtifactStateNameAlloc;
 
 const shouldPrecomputeGeneratedRequest = local_mutation.shouldPrecomputeGeneratedRequest;
 
-fn applyGraphUnion(alloc: Allocator, result: *types.SearchResult) !void {
-    try db_query_graph.applyGraphUnion(alloc, result);
-}
-
 fn externalizeSearchResultArtifactIds(alloc: Allocator, result: *types.SearchResult) !void {
     try db_query_result_shape.externalizeSearchResultArtifactIds(alloc, result);
 }
 
 fn dedupeSearchHitsById(alloc: Allocator, result: *types.SearchResult) !void {
     try db_query_result_shape.dedupeSearchHitsById(alloc, result);
-}
-
-fn applyGraphIntersection(alloc: Allocator, result: *types.SearchResult) !void {
-    try db_query_graph.applyGraphIntersection(alloc, result);
 }
 
 fn cloneNamedSetAsResult(alloc: Allocator, set: NamedResultSet, include_stored: bool) !types.SearchResult {
@@ -93265,7 +93268,7 @@ test "graph rerank read pins apply across retirement seal admission" {
     try std.testing.expect(!DB.publishedDenseRequestEligible(request));
     request.graph_metric_queries = &.{};
     const anchor: u8 = 0;
-    request.graph_query_transport = .{ .dialect = .canonical, .operations_json = "{}", .admitted_operations_ptr = &anchor, .admitted_operations_len = 0 };
+    request.graph_query_transport = .{ .operations_json = "{}", .admitted_operations_ptr = &anchor, .admitted_operations_len = 0 };
     try std.testing.expect(!DB.publishedDenseRequestEligible(request));
 }
 
@@ -112678,6 +112681,7 @@ test "db chunked dense fault injection waits for checkpoint writer" {
             try injectDenseVectorForTest(self.db, "dense_idx", 0xdead_beef, &.{ 0, 1, 0 });
         }
     };
+    const catalog_acquisitions = db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire);
     var injection = Injection{ .db = &db };
     var future = try std.testing.io.concurrent(Injection.run, .{&injection});
     var joined = false;
@@ -112688,10 +112692,10 @@ test "db chunked dense fault injection waits for checkpoint writer" {
         }
         future.await(std.testing.io) catch {};
     };
-    // The second catalog pin proves that the injector reached writer
-    // admission; this does not rely on a sleep to guess its scheduling.
+    // A second attempt proves that the injector found the apply lock busy.
+    // It releases its shared catalog lock between attempts.
     const deadline = monotonicTimeNs() + 5 * std.time.ns_per_s;
-    while (db.core.index_manager.catalog_mutex.state.load(.acquire) < 2 and !injection.done.load(.acquire)) {
+    while (db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire) < catalog_acquisitions + 2 and !injection.done.load(.acquire)) {
         if (monotonicTimeNs() >= deadline) return error.TestTimeout;
         try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -112745,9 +112749,8 @@ test "db chunked dense target rebuild waits for checkpoint writer" {
         _ = future.await(std.testing.io) catch 0;
     };
     const deadline = monotonicTimeNs() + 5 * std.time.ns_per_s;
-    while ((db.core.index_manager.catalog_mutex.state.load(.acquire) < 2 or
-        db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire) < catalog_acquisitions + 2) and !rebuild.done.load(.acquire))
-    {
+    // One acquisition captures index names. Two more observe the busy index.
+    while (db.core.index_manager.catalog_mutex.shared_lock_calls.load(.acquire) < catalog_acquisitions + 3 and !rebuild.done.load(.acquire)) {
         if (monotonicTimeNs() >= deadline) return error.TestTimeout;
         try std.testing.io.sleep(.fromMilliseconds(1), .awake);
     }
@@ -114564,7 +114567,7 @@ fn primaryParentMatchAllEligible(req: types.SearchRequest) bool {
         req.dense_queries.len == 0 and req.sparse_queries.len == 0 and
         req.aggregations_json.len == 0 and req.graph_queries.len == 0 and
         req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and
-        req.reranker == null and req.expand_strategy == null and
+        req.reranker == null and
         !req.hasHitEvaluation() and req.evaluation_limit == 0 and req.pruner == null;
 }
 
@@ -118143,14 +118146,13 @@ test "db preflightSearchRequest validates live lane bindings" {
             .provider = .antfly,
             .model = "test-reranker",
             .field = "body",
-            .top_n = 4,
         },
     }, 0);
     defer cost_summary.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 8), cost_summary.shard_result_window);
     try std.testing.expectEqual(@as(u64, 8), cost_summary.shard_result_window_total);
     try std.testing.expectEqual(@as(u64, 8), cost_summary.stored_projection_doc_upper_bound_total);
-    try std.testing.expectEqual(@as(u32, 4), cost_summary.rerank_doc_upper_bound);
+    try std.testing.expectEqual(@as(u32, 8), cost_summary.rerank_doc_upper_bound);
     try std.testing.expect(cost_summary.aggregation_may_scan_full_results);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.positive_id_result_upper_bound);
     try std.testing.expectEqual(@as(?u32, null), cost_summary.result_doc_estimate);
@@ -120892,6 +120894,56 @@ test "db reopen replays pending derived embeddings from durable log" {
 
     const applied = try reopened.core.loadAppliedSequence(alloc, "dv_v1");
     try std.testing.expectEqual(appended_sequence, applied);
+}
+
+test "storage.hot_standby durable outbox flush keeps its record quota across byte-limited pages" {
+    const a = std.testing.allocator;
+    const Sink = struct {
+        completed: std.StaticBitSet(18) = .empty,
+        fn next(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn identity(_: *anyopaque) replication_contract.Publisher.Identity {
+            return .{ .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+        }
+        fn publish(_: replication_contract.AsyncEffectMirror, _: durable_outbox.Kind, _: []const u8, _: DocIdentityNamespace) !u64 {
+            return error.UnexpectedPublish;
+        }
+        fn recover(_: replication_contract.AsyncEffectMirror, _: durable_outbox.Kind, intent: durable_outbox.DurableReplicationOutbox, _: DocIdentityNamespace) !u64 {
+            try std.testing.expectEqual(@as(usize, 1024 * 1024), intent.payload.len);
+            return intent.from_lsn;
+        }
+        fn preflight(_: replication_contract.AsyncEffectMirror, _: bool) !void {}
+        fn complete(mirror: replication_contract.AsyncEffectMirror, lsn: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try std.testing.expect(lsn >= 1 and lsn <= 17 and !self.completed.isSet(@intCast(lsn)));
+            self.completed.set(@intCast(lsn));
+        }
+    };
+    var directory = try TestDirectory.init("outbox-flush-bytes");
+    defer directory.cleanup();
+    var sink: Sink = .{};
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    db.local_execution.replication_async_effect_mirror = .{ .publisher = .{ .ptr = &sink, .vtable = &.{ .next_lsn = Sink.next, .identity = Sink.identity, .publish = Sink.publish, .recover = Sink.recover, .preflight = Sink.preflight, .complete = Sink.complete } } };
+    const payload = try a.alloc(u8, 1024 * 1024);
+    defer a.free(payload);
+    @memset(payload, 79);
+    for (1..18) |lsn| {
+        const key = try durable_outbox.durableReplicationOutboxKeyAlloc(a, .primary_effect, lsn, 1, payload);
+        defer a.free(key);
+        const encoded = try durable_outbox.encodeDurableReplicationOutboxAlloc(a, lsn, payload);
+        defer a.free(encoded);
+        try db.core.store.putBatch(&.{.{ .key = key, .value = encoded }}, &.{});
+    }
+    db.local_execution.durable_replication_outbox_maybe.store(true, .release);
+    try db.flushDurableReplicationOutboxes();
+    try std.testing.expectEqual(@as(usize, 16), sink.completed.count());
+    try db.flushDurableReplicationOutboxes();
+    try std.testing.expectEqual(@as(usize, 17), sink.completed.count());
+    var pending = try durable_outbox_store.readPending(a, db.core.store);
+    defer pending.deinit(a);
+    try std.testing.expect(pending.isEmpty());
 }
 
 test "storage.hot_standby durable outbox cleanup is mutation scoped" {
@@ -139264,167 +139316,6 @@ test "db search sorts graph queries by dependency and resolves prior graph resul
     try std.testing.expectEqualStrings("second_hop", result.graph_results[1].name);
     try std.testing.expectEqual(@as(u32, 1), result.graph_results[1].total_hits);
     try std.testing.expectEqualStrings("doc:c", result.graph_results[1].hits[0].id);
-}
-
-test "db search expand_strategy union and intersection apply graph hits to top level results" {
-    const alloc = std.testing.allocator;
-
-    var path_tmp = try TestDirectory.init("db");
-    defer path_tmp.cleanup();
-    const path = path_tmp.path().ptr;
-    defer cleanupTempDir(path);
-
-    var db = try DB.open(alloc, std.mem.span(path), .{});
-    defer db.close();
-
-    try db.addIndex(.{
-        .name = "ft_v1",
-        .kind = .full_text,
-        .config_json = "{}",
-    });
-    try db.addIndex(.{
-        .name = "gr_v1",
-        .kind = .graph,
-        .config_json = "{}",
-    });
-
-    try db.batch(.{
-        .writes = &.{
-            .{ .key = "doc:a", .value = "{\"body\":\"machine learning\",\"_edges\":{\"gr_v1\":{\"links\":[{\"target\":\"doc:b\"}]}}}" },
-            .{ .key = "doc:b", .value = "{\"body\":\"machine learning beta\"}" },
-            .{ .key = "doc:c", .value = "{\"body\":\"other topic\"}" },
-        },
-        .sync_level = .full_index,
-    });
-
-    var union_result = try db.search(alloc, .{
-        .index_name = "ft_v1",
-        .full_text = .{ .match = .{ .field = "body", .text = "machine learning" } },
-        .graph_queries = &.{
-            .{
-                .name = "neighbors",
-                .query = .{
-                    .query_type = .neighbors,
-                    .index_name = "gr_v1",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                    .params = .{ .direction = .out, .edge_types = &.{"links"} },
-                },
-            },
-        },
-        .expand_strategy = .@"union",
-        .limit = 10,
-    });
-    defer union_result.deinit();
-
-    try std.testing.expectEqual(@as(u32, 2), union_result.total_hits);
-    try std.testing.expectEqualStrings("doc:a", union_result.hits[0].id);
-    try std.testing.expectEqualStrings("doc:b", union_result.hits[1].id);
-
-    var intersection_result = try db.search(alloc, .{
-        .index_name = "ft_v1",
-        .full_text = .{ .match = .{ .field = "body", .text = "machine learning" } },
-        .graph_queries = &.{
-            .{
-                .name = "neighbors",
-                .query = .{
-                    .query_type = .neighbors,
-                    .index_name = "gr_v1",
-                    .start_nodes = .{ .keys = &.{"doc:a"} },
-                    .params = .{ .direction = .out, .edge_types = &.{"links"} },
-                },
-            },
-        },
-        .expand_strategy = .intersection,
-        .limit = 10,
-    });
-    defer intersection_result.deinit();
-
-    try std.testing.expectEqual(@as(u32, 1), intersection_result.total_hits);
-    try std.testing.expectEqualStrings("doc:b", intersection_result.hits[0].id);
-}
-
-test "db graph result merging preserves artifact refs" {
-    const alloc = std.testing.allocator;
-
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-
-    result.hits[0] = .{
-        .id = try alloc.dupe(u8, "doc:a"),
-        .score = 1.0,
-    };
-
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "af1:chunk:ZG9jOmE:Ym9keV9jaHVua3NfdjE:0"),
-        .score = 0.75,
-        .artifact_ref = .{
-            .document_id = try alloc.dupe(u8, "doc:a"),
-            .name = try alloc.dupe(u8, "body_chunks_v1"),
-            .kind = .chunk,
-            .chunk_id = 0,
-        },
-    };
-
-    try applyGraphUnion(alloc, &result);
-
-    try std.testing.expectEqual(@as(u32, 2), result.total_hits);
-    const merged_ref = result.hits[1].artifact_ref orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(types.ArtifactKind.chunk, merged_ref.kind);
-    try std.testing.expectEqual(@as(?u32, 0), merged_ref.chunk_id);
-    try std.testing.expectEqualStrings("doc:a", merged_ref.document_id);
-    try std.testing.expectEqualStrings("body_chunks_v1", merged_ref.name);
-}
-
-test "db graph intersection preserves artifact refs" {
-    const alloc = std.testing.allocator;
-
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-
-    result.hits[0] = .{
-        .id = try alloc.dupe(u8, "af1:chunk:ZG9jOmE:Ym9keV9jaHVua3NfdjE:0"),
-        .score = 0.75,
-        .artifact_ref = .{
-            .document_id = try alloc.dupe(u8, "doc:a"),
-            .name = try alloc.dupe(u8, "body_chunks_v1"),
-            .kind = .chunk,
-            .chunk_id = 0,
-        },
-    };
-
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "af1:chunk:ZG9jOmE:Ym9keV9jaHVua3NfdjE:0"),
-        .score = 0.75,
-    };
-
-    try applyGraphIntersection(alloc, &result);
-
-    try std.testing.expectEqual(@as(u32, 1), result.total_hits);
-    const kept_ref = result.hits[0].artifact_ref orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(types.ArtifactKind.chunk, kept_ref.kind);
-    try std.testing.expectEqual(@as(?u32, 0), kept_ref.chunk_id);
-    try std.testing.expectEqualStrings("doc:a", kept_ref.document_id);
-    try std.testing.expectEqualStrings("body_chunks_v1", kept_ref.name);
 }
 
 test "db graph index reloads on reopen for neighbor queries" {

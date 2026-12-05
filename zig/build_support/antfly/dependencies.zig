@@ -1106,6 +1106,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     cancellation_mod.addImport("antfly_runtime_abi", runtime_abi_mod);
     credentials_mod.addImport("httpx", httpx_mod);
     credentials_mod.addImport("antfly_cancellation", cancellation_mod);
+    pgwire_test_mod.addImport("antfly_cancellation", cancellation_mod);
     credentials_mod.addImport("antfly_platform", platform_mod);
     credentials_mod.link_libc = link_libc;
     const aws_tests_mod = b.createModule(.{
@@ -1616,6 +1617,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
 
     pgwire_test_mod.addImport("antfly_schema_openapi", schema_openapi_mod);
     pgwire_test_mod.addImport("antfly-json", json_mod);
+    pgwire_test_mod.addImport("antfly_cancellation", cancellation_mod);
     pgwire_test_mod.addImport("antfly_regex", regex_mod);
     pgwire_test_mod.addImport("antfly_generating", generating_mod);
     pgwire_test_mod.addImport("antfly_structured", structured_mod);
@@ -1662,10 +1664,15 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         production_antfly_imports.pdf_implementation = pdf_mod;
         production_antfly_imports.pdf_native_contract = pdf_native_contract;
     }
-    if (shared_image_operations and antfly_imports.storage_boundary.shared_core) {
+    if ((shared_pdf_sessions or shared_image_operations) and antfly_imports.storage_boundary.shared_core) {
         const implementation = b.allocator.create(AntflyRootImports) catch @panic("OOM");
         implementation.* = antfly_imports;
+        // The public document module renders through the compiled PDF client.
+        // The archive providing that client must use the source renderer.
+        if (shared_pdf_sessions) implementation.documents = inference_runtime_build.sourceDocumentsModule(b, antfly_imports.documents, pdf_mod);
         production_antfly_imports.media_implementation_imports = implementation;
+    }
+    if (shared_image_operations and antfly_imports.storage_boundary.shared_core) {
         production_antfly_imports.image_implementation = image_mod;
         production_antfly_imports.image_native_contract = image_native_contract;
         production_antfly_imports.image_facade = image_facade;

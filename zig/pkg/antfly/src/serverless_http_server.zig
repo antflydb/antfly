@@ -123,19 +123,18 @@ pub const ServerlessHttpServer = struct {
         };
 
         const path = if (std.mem.indexOfScalar(u8, req.uri, '?')) |query_index| req.uri[0..query_index] else req.uri;
-        var resp = try self.handler.handle(.{
+        const resp = try self.handler.handle(.{
             .method = method,
             .path = if (sql_probe) "/readyz" else path,
             .body = req.body,
             .cancellation = if (req.cancellation) |value| value.token() else .none,
         });
-        defer resp.deinit(self.alloc);
 
         var response = http_common.HttpResponse{
             .status = resp.status,
             .owner_allocator = self.alloc,
-            .content_type = try self.alloc.dupe(u8, resp.content_type),
-            .body = try self.alloc.dupe(u8, resp.body),
+            .content_type = resp.content_type,
+            .body = resp.body,
         };
         errdefer response.deinit(self.alloc);
         if (resp.retry_after_seconds != null or resp.version != null) {
@@ -572,3 +571,36 @@ test "native serverless adapter lends request cancellation to the handler" {
 
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
+
+test "serverless execution response conversion retires partial allocations" {
+    const Server = ServerlessHttpServer;
+    const Types = serverless_http_types;
+    const Fixture = struct {
+        alloc: std.mem.Allocator,
+        body_addr: usize = 0,
+        content_type_addr: usize = 0,
+        pub fn handle(self: *@This(), _: Types.HttpRequest) !Types.HttpResponse {
+            const content_type = try self.alloc.dupe(u8, "application/json");
+            errdefer self.alloc.free(content_type);
+            const body = try self.alloc.dupe(u8, "acknowledged");
+            self.body_addr = @intFromPtr(body.ptr);
+            self.content_type_addr = @intFromPtr(content_type.ptr);
+            return .{ .status = 200, .content_type = content_type, .body = body, .retry_after_seconds = 5, .version = 42 };
+        }
+        fn run(alloc: std.mem.Allocator) !void {
+            var fixture: @This() = .{ .alloc = alloc };
+            var server = Server.init(alloc, .{}, &fixture);
+            var response = try server.handle(.{ .method = .GET, .uri = "/healthz" });
+            defer response.deinit(alloc);
+            try std.testing.expectEqual(fixture.body_addr, @intFromPtr(response.body.ptr));
+            try std.testing.expectEqual(fixture.content_type_addr, @intFromPtr(response.content_type.?.ptr));
+            try std.testing.expectEqualStrings("acknowledged", response.body);
+            try std.testing.expectEqualStrings("Retry-After", response.headers[0].name);
+            try std.testing.expectEqualStrings("5", response.headers[0].value);
+            try std.testing.expectEqualStrings("X-Antfly-Version", response.headers[1].name);
+            try std.testing.expectEqualStrings("42", response.headers[1].value);
+        }
+    };
+    try Fixture.run(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}

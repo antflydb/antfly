@@ -2770,7 +2770,7 @@ pub const Server = struct {
         // Count stream 1 only if application processing actually began.
         var h2c_request_count: u32 = @intFromBool(stream1_processed);
         var last_activity: i64 = milliTimestamp(self.io);
-        while (!h2.goaway_received and self.shouldContinueH2()) {
+        while (!h2.goaway_received.load(.acquire) and self.shouldContinueH2()) {
             if (self.shutdown_mode.load(.acquire) == 1 and !h2.goaway_sent) {
                 h2.write_mutex.lockUncancelable(h2.io);
                 h2.sendGoaway(sock, .no_error) catch {};
@@ -2896,7 +2896,7 @@ pub const Server = struct {
         // serialized with handler fibers' response writes.
         var h2_request_count: u32 = 0;
         var last_activity: i64 = milliTimestamp(self.io);
-        while (!h2.goaway_received and self.shouldContinueH2()) {
+        while (!h2.goaway_received.load(.acquire) and self.shouldContinueH2()) {
             if (self.shutdown_mode.load(.acquire) == 1 and !h2.goaway_sent) {
                 h2.write_mutex.lockUncancelable(h2.io);
                 h2.sendGoaway(sock, .no_error) catch {};

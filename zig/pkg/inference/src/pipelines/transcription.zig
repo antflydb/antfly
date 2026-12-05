@@ -1229,10 +1229,8 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     const base = probe.compute.computeBackend();
     const config = whisper_arch.Config{ .d_model = 4, .decoder_layers = 0, .decoder_attention_heads = 1, .vocab_size = 4, .max_target_positions = 8 };
     const encoder = try base.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 1, 4 });
-    var cache = whisper_arch.DecodeCache.init(&base, a, config, encoder, 1) catch |err| {
-        base.free(encoder);
-        return err;
-    };
+    defer base.free(encoder);
+    var cache = try whisper_arch.DecodeCache.init(&base, a, config, encoder, 1);
     const warm = try whisper_arch.decoderStepCachedLogits(&base, a, config, &.{0}, &cache);
     a.free(warm);
     var table = base.vtable.*;
@@ -1246,7 +1244,7 @@ fn checkTranscriptionPendingFault(fail_on_encode: usize, choice_token: i32, expe
     table.embeddingLookupDeviceToken = Probe.deviceEmbedding;
     var backend = base;
     backend.vtable = &table;
-    var decoder = session_factory.WhisperNativeDecoder{ .allocator = a, .cb = .{ .backend = backend, .guard = .{}, .owns_backend = false }, .config = config, .encoder_hidden = encoder, .cache = cache, .gate = null };
+    var decoder = session_factory.WhisperNativeDecoder{ .allocator = a, .cb = .{ .backend = backend, .guard = .{}, .owns_backend = false }, .config = config, .cache = cache, .gate = null };
     defer decoder.deinit();
     var task = TranscriptionPipeline.init(a, undefined, undefined, undefined, .{ .vocab_size = 4, .max_length = 4, .eos_token_id = 3, .max_output_tokens = remaining });
     var tokens = [_]i64{ 0, 1, 0, 0 };

@@ -25,6 +25,7 @@
 
   <script type="module">
     import { WebGPUOps } from './webgpu-ops.js';
+    import { WebGPUOps as EmbeddedWebGPUOps } from '/embedded/webgpu_ops.mjs';
 
     const logEl = document.getElementById('log');
     const memory = new WebAssembly.Memory({ initial: 1 });
@@ -39,7 +40,13 @@
       logEl.textContent = '';
     }
 
+    function ensureMemory(bytes) {
+      const missing = bytes - memory.buffer.byteLength;
+      if (missing > 0) memory.grow(Math.ceil(missing / 65536));
+    }
+
     function writeF32(ptr, values) {
+      ensureMemory(ptr + values.length * Float32Array.BYTES_PER_ELEMENT);
       new Float32Array(memory.buffer, ptr, values.length).set(values);
     }
 
@@ -210,15 +217,130 @@
 
     async function uploadBytes(gpu, imports, bytes) {
       const id = gpu.createBuffer(bytes.length);
+      ensureMemory(scratchPtr + bytes.length);
       new Uint8Array(memory.buffer, scratchPtr, bytes.length).set(bytes);
       imports.gpu_upload(id, scratchPtr, bytes.length);
       return id;
     }
 
+    function conv1dReference(input, weights, bias, batch, channels, outputs, time, stride, timeMajor) {
+      const outTime = Math.floor((time + 2 - 3) / stride) + 1;
+      const result = [];
+      for (let b = 0; b < batch; b++) {
+        for (let t = 0; t < outTime; t++) {
+          for (let oc = 0; oc < outputs; oc++) {
+            let sum = 0;
+            for (let ic = 0; ic < channels; ic++) {
+              for (let k = 0; k < 3; k++) {
+                const position = t * stride + k - 1;
+                if (position >= 0 && position < time) {
+                  const source = timeMajor ? (b * time + position) * channels + ic : (b * channels + ic) * time + position;
+                  sum += input[source] * weights[(oc * channels + ic) * 3 + k];
+                }
+              }
+            }
+            result.push(sum + bias[oc]);
+          }
+        }
+      }
+      return result;
+    }
+
+    async function runConvolutionStem(gpu, imports) {
+      const ids = [];
+      const allocate = (len) => {
+        const id = gpu.createBuffer(len * Float32Array.BYTES_PER_ELEMENT);
+        ids.push(id);
+        return id;
+      };
+      const upload = async (values) => {
+        const id = await uploadF32(gpu, imports, values);
+        ids.push(id);
+        return id;
+      };
+      try {
+        const input = [1, 2, 3, 4, 5, -1, -2, -3, -4, -5, 2, 4, 6, 8, 10, 3, 1, -1, -3, -5];
+        const w1 = Array.from({ length: 18 }, (_, i) => ((i * 3) % 7 - 3) / 16);
+        const w2 = Array.from({ length: 18 }, (_, i) => ((i * 5) % 9 - 4) / 16);
+        const b1 = [0.125, -0.25, 0.375], b2 = [-0.125, 0.25];
+        const x = await upload(input), weight1 = await upload(w1), weight2 = await upload(w2);
+        const bias1 = await upload(b1), bias2 = await upload(b2);
+        const cols1 = allocate(2 * 5 * 6), proj1 = allocate(30), biased1 = allocate(30), act1 = allocate(30);
+        const cols2 = allocate(2 * 3 * 9), proj2 = allocate(12), biased2 = allocate(12), act2 = allocate(12), transposed = allocate(12);
+        const downloadsBefore = globalThis.__antflyInferenceDownloadCount ?? 0;
+        imports.gpu_conv1d_im2col(x, cols1, 60, 2, 5, 3, 1, 1, 5, 0);
+        imports.gpu_matmul_transb(cols1, weight1, proj1, 10, 3, 6);
+        imports.gpu_add_broadcast(proj1, bias1, biased1, 30, 30, 3);
+        imports.gpu_gelu(biased1, act1, 30);
+        // Exercise the worker command route as well as the direct import.
+        await gpu.handleWorkerCommand({ cmd: 'conv1d_im2col', input: act1, out: cols2, len: 54, channels: 3, time: 5, kernel: 3, stride: 2, padding: 1, outTime: 3, timeMajor: 1 }, new SharedArrayBuffer(64));
+        imports.gpu_matmul_transb(cols2, weight2, proj2, 6, 2, 9);
+        imports.gpu_add_broadcast(proj2, bias2, biased2, 12, 12, 2);
+        imports.gpu_gelu(biased2, act2, 12);
+        imports.gpu_modern_op(act2, 0, transposed, 12, 5, 2, 3, 0, 0, 0);
+        if ((globalThis.__antflyInferenceDownloadCount ?? 0) !== downloadsBefore) throw new Error('convolution stem downloaded an intermediate');
+        const first = geluReference(conv1dReference(input, w1, b1, 2, 2, 3, 5, 1, false));
+        const expected = geluReference(conv1dReference(first, w2, b2, 2, 3, 2, 5, 2, true));
+        expectClose('resident convolution stem', await downloadF32(gpu, imports, act2, 12), expected);
+        const expectedTranspose = [];
+        for (let b = 0; b < 2; b++) for (let c = 0; c < 2; c++) for (let t = 0; t < 3; t++) expectedTranspose.push(expected[(b * 3 + t) * 2 + c]);
+        expectClose('resident batched transpose', await downloadF32(gpu, imports, transposed, 12), expectedTranspose);
+      } finally {
+        for (const id of ids) gpu.freeBuffer(id);
+      }
+    }
+
     async function downloadF32(gpu, imports, id, len) {
+      ensureMemory(scratchPtr + len * Float32Array.BYTES_PER_ELEMENT);
       imports.gpu_download(id, scratchPtr, len * Float32Array.BYTES_PER_ELEMENT);
       await gpu.flush();
       return readF32(scratchPtr, len);
+    }
+
+    async function runAttention(gpu, imports, name) {
+      const ids = [];
+      try {
+        const qk = await uploadF32(gpu, imports, new Array(12).fill(0));
+        ids.push(qk);
+        const v = await uploadF32(gpu, imports, [2, 4, 8, 16, 20, 40, 3, 6, 9, 18, 24, 48]);
+        ids.push(v);
+        const out = gpu.createBuffer(12 * Float32Array.BYTES_PER_ELEMENT);
+        ids.push(out);
+        const cases = [
+          ['no mask', null, [10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24]],
+          ['all masked', [0, 0, 0, 0, 0, 0], new Array(12).fill(0)],
+          ['all visible', [1, 1, 1, 1, 1, 1], [10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24]],
+          ['one masked key per batch', [1, 0, 7, 0, 2, 1], [11, 22, 11, 22, 11, 22, 16.5, 33, 16.5, 33, 16.5, 33]],
+        ];
+        for (const [label, mask, expected] of cases) {
+          const maskId = mask ? await uploadBytes(gpu, imports, new Uint8Array(Uint32Array.from(mask).buffer)) : 0;
+          if (maskId) ids.push(maskId);
+          imports.gpu_attention(qk, qk, v, maskId, out, 2, 3, 1, 2);
+          expectClose(`${name} ${label}`, await downloadF32(gpu, imports, out, 12), expected);
+        }
+        if (imports.gpu_attention_local) {
+          imports.gpu_attention_local(qk, qk, v, 0, out, 2, 3, 1, 2, 2);
+          expectClose(`${name} unmasked local window`, await downloadF32(gpu, imports, out, 12),
+            [5, 10, 10, 20, 14, 28, 6, 12, 12, 24, 16.5, 33]);
+        }
+
+        const truncatedMask = await uploadBytes(gpu, imports, new Uint8Array(Uint32Array.of(1, 1, 1, 1, 1).buffer));
+        ids.push(truncatedMask);
+        const sentinel = new Array(12).fill(-123);
+        writeF32(scratchPtr, sentinel);
+        imports.gpu_upload(out, scratchPtr, sentinel.length * Float32Array.BYTES_PER_ELEMENT);
+        let rejected = false;
+        try {
+          imports.gpu_attention(qk, qk, v, truncatedMask, out, 2, 3, 1, 2);
+        } catch (err) {
+          if (!(err instanceof RangeError) || !/attention mask requires 6 u32 entries/.test(err.message)) throw err;
+          rejected = true;
+        }
+        if (!rejected) throw new Error(`${name} accepted a truncated mask`);
+        expectClose(`${name} truncated mask leaves output untouched`, await downloadF32(gpu, imports, out, 12), sentinel, 0);
+      } finally {
+        for (const id of ids) gpu.freeBuffer(id);
+      }
     }
 
     async function runCrossAttention(gpu, imports) {
@@ -245,6 +367,96 @@
       imports.gpu_cross_attention(batchedQ, batchedK, batchedV, batchedMask, batchedOut, 2, 1, 2, 1, 1);
       expectClose('cross attention distinct batch masks', await downloadF32(gpu, imports, batchedOut, 2), [4, 0]);
       for (const id of [q, k, v, out, batchedQ, batchedK, batchedV, batchedMask, batchedOut]) gpu.freeBuffer(id);
+    }
+
+    // Independent scalar reference only for sampled query rows: qualify the
+    // real 1500-key kernels without an O(sequence^2 * width) browser oracle.
+    function attentionSamples(q, k, v, mask, batch, queries, keys, heads, dim, rows) {
+      const expected = [];
+      for (let b = 0; b < batch; b++) {
+        for (const row of rows) {
+          for (let h = 0; h < heads; h++) {
+            const scores = new Float64Array(keys);
+            let maximum = -Infinity;
+            for (let key = 0; key < keys; key++) {
+              let score = -Infinity;
+              if (!mask || mask[b * keys + key] !== 0) {
+                score = 0;
+                for (let d = 0; d < dim; d++) {
+                  score += q[(b * queries + row) * heads * dim + h * dim + d]
+                    * k[(b * keys + key) * heads * dim + h * dim + d];
+                }
+                score /= Math.sqrt(dim);
+              }
+              scores[key] = score;
+              maximum = Math.max(maximum, score);
+            }
+            const result = new Float64Array(dim);
+            let sum = 0;
+            if (maximum !== -Infinity) {
+              for (let key = 0; key < keys; key++) {
+                const weight = Math.exp(scores[key] - maximum);
+                sum += weight;
+                for (let d = 0; d < dim; d++) {
+                  result[d] += weight * v[(b * keys + key) * heads * dim + h * dim + d];
+                }
+              }
+            }
+            for (const value of result) expected.push(sum === 0 ? 0 : value / sum);
+          }
+        }
+      }
+      return expected;
+    }
+
+    async function runLongAttention(gpu, imports, queries, selfAttention, masked) {
+      const batch = 2, keys = 1500, heads = 2, dim = 64;
+      const label = `${selfAttention ? 'encoder' : 'cross'} attention Q${queries}/K${keys} ${masked ? 'masked' : 'unmasked'}`;
+      const q = Float32Array.from({ length: batch * queries * heads * dim }, (_, i) => ((i * 13) % 31 - 15) / 16);
+      const k = Float32Array.from({ length: batch * keys * heads * dim }, (_, i) => ((i * 7) % 43 - 21) / 16);
+      const v = Float32Array.from({ length: k.length }, (_, i) => ((i * 17) % 53 - 26) / 32);
+      // Empty initial tiles, a key tail, distinct batches, nonbinary mask bits,
+      // and an entirely masked batch exercise online-softmax continuation.
+      const mask = masked ? Uint32Array.from({ length: batch * keys }, (_, i) =>
+        i >= keys || i < 64 || i % 5 === 0 ? 0 : 7) : null;
+      const ids = [];
+      try {
+        const qId = await uploadF32(gpu, imports, q); ids.push(qId);
+        const kId = await uploadF32(gpu, imports, k); ids.push(kId);
+        const vId = await uploadF32(gpu, imports, v); ids.push(vId);
+        const maskId = mask ? await uploadBytes(gpu, imports, new Uint8Array(mask.buffer)) : 0;
+        if (maskId) ids.push(maskId);
+        const out = gpu.createBuffer(q.byteLength); ids.push(out);
+        if (selfAttention) {
+          imports.gpu_attention(qId, kId, vId, maskId, out, batch, keys, heads, dim);
+        } else {
+          imports.gpu_cross_attention(qId, kId, vId, maskId, out, batch, queries, keys, heads, dim);
+        }
+        const actual = await downloadF32(gpu, imports, out, q.length);
+        const rows = [...new Set([0, Math.min(1, queries - 1), Math.min(15, queries - 1), Math.min(16, queries - 1), queries - 1])];
+        const sampled = [];
+        for (let b = 0; b < batch; b++) {
+          for (const row of rows) {
+            const base = (b * queries + row) * heads * dim;
+            sampled.push(...actual.slice(base, base + heads * dim));
+          }
+        }
+        expectClose(label, sampled, attentionSamples(q, k, v, mask, batch, queries, keys, heads, dim, rows), 1e-4);
+
+        const truncated = await uploadBytes(gpu, imports, new Uint8Array(Uint32Array.of(1).buffer));
+        ids.push(truncated);
+        let rejected = false;
+        try {
+          imports.gpu_cross_attention(qId, kId, vId, truncated, out, batch, queries, keys, heads, dim);
+        } catch (err) {
+          if (!(err instanceof RangeError) || !/attention mask requires 3000 u32 entries/.test(err.message)) throw err;
+          rejected = true;
+        }
+        if (!rejected) throw new Error(`${label} accepted a truncated mask`);
+        expectClose(`${label} rejected mask preserves output`, await downloadF32(gpu, imports, out, q.length), actual, 0);
+      } finally {
+        for (const id of ids) gpu.freeBuffer(id);
+      }
     }
 
     async function runBinary(gpu, imports, name, fnName, a, b, expected) {
@@ -357,6 +569,20 @@
       gpu.freeBuffer(outId);
     }
 
+    async function runProjectionTails(gpu, imports) {
+      for (const rows of [3, 35]) {
+        const cols = 65, inner = 36;
+        const a = Array.from({ length: rows * inner }, (_, i) => (i % 17 - 8) / 16);
+        const b = Array.from({ length: cols * inner }, (_, i) => (i % 23 - 11) / 16);
+        const ids = [await uploadF32(gpu, imports, a), await uploadF32(gpu, imports, b), gpu.createBuffer(rows * cols * 4)];
+        try {
+          imports.gpu_matmul_transb(...ids, rows, cols, inner);
+          expectClose(`F32 projection ${rows}x${cols}x${inner}`, await downloadF32(gpu, imports, ids[2], rows * cols),
+            matmulTransBReference(a, b, rows, cols, inner));
+        } finally { for (const id of ids) gpu.freeBuffer(id); }
+      }
+    }
+
     async function runResidentTransformerBlock(gpu, imports) {
       const rows = 16;
       const hidden = 32;
@@ -430,7 +656,38 @@
         await runBinary(gpu, imports, 'div scalar', 'gpu_div', [4, 9, 16, 25], [2], [2, 4.5, 8, 12.5]);
         await runBinary(gpu, imports, 'less_than broadcast', 'gpu_less_than', [0, 3, 2, 8], [1, 2], [1, 0, 0, 0]);
         await runWhereSelect(gpu, imports);
+        await runProjectionTails(gpu, imports);
+        await runAttention(gpu, imports, 'attention');
         await runCrossAttention(gpu, imports);
+        // Run two grid rows on a small tensor using the production dispatcher.
+        const dispatchElements = gpu._dispatchElements;
+        gpu._dispatchElements = (pass, len) => dispatchElements.call(
+          { device: { limits: { maxComputeWorkgroupsPerDimension: 2 } } }, pass, len);
+        try {
+          const values = Array.from({ length: 769 }, (_, i) => i - 384);
+          await runUnary(gpu, imports, 'multirow neg', 'gpu_neg', values, values.map(v => -v));
+        } finally { gpu._dispatchElements = dispatchElements; }
+        await runLongAttention(gpu, imports, 1500, true, false);
+        await runLongAttention(gpu, imports, 1500, true, true);
+        for (const queries of [1, 7, 17]) {
+          await runLongAttention(gpu, imports, queries, false, false);
+          await runLongAttention(gpu, imports, queries, false, true);
+        }
+        const embeddedGpu = new EmbeddedWebGPUOps();
+        try {
+          if (!(await embeddedGpu.init())) throw new Error('embedded WebGPU init failed');
+          const embeddedImports = embeddedGpu.getImports(memory);
+          const embedded = {
+            createBuffer: embeddedImports.gpu_create_buffer,
+            freeBuffer: embeddedImports.gpu_free_buffer,
+            flush: () => embeddedGpu.flush(),
+          };
+          await runAttention(embedded, embeddedImports, 'embedded attention');
+          await runLongAttention(embedded, embeddedImports, 1500, true, true);
+          await runLongAttention(embedded, embeddedImports, 1, false, true);
+        } finally {
+          embeddedGpu.destroy();
+        }
 
         const unaryInput = [-1.5, -0.25, 0.25, 2.0];
         await runUnary(gpu, imports, 'neg', 'gpu_neg', unaryInput, unaryInput.map((v) => -v));
@@ -480,6 +737,7 @@
         await runGeneralReduce(gpu, imports, 'reduce_mean_axes02', 'gpu_reduce_mean', reduceInput3d, [8.5, 12.5, 16.5], reduceAxes02Params);
         await runBroadcast(gpu, imports);
         await runResidentTransformerBlock(gpu, imports);
+        await runConvolutionStem(gpu, imports);
 
         log('RESULT: PASS');
         document.body.dataset.result = 'PASS';
