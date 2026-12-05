@@ -1093,9 +1093,7 @@ pub const HttpHandler = struct {
         const req = parseIngestBatchRequest(self.alloc, namespace, body) catch return try textResponse(self.alloc, 400, "invalid ingest request");
         defer freeDocumentMutations(self.alloc, req.mutations);
 
-        var result = self.api.ingestBatch(req) catch return try textResponse(self.alloc, 500, "ingest failed");
-        defer result.deinit(self.alloc);
-        return try jsonResponse(self.alloc, 202, result);
+        return ingestResponse(self.alloc, self.api, req, null);
     }
 
     fn handleIngestTableBatch(self: *HttpHandler, table_name: []const u8, body: []const u8) !HttpResponse {
@@ -1129,21 +1127,11 @@ pub const HttpHandler = struct {
         const namespace = self.catalog.resolveTableNamespaceAlloc(table_name) catch return try textResponse(self.alloc, 404, "not found");
         defer self.alloc.free(namespace);
 
-        var result = self.api.ingestBatch(.{
+        return ingestResponse(self.alloc, self.api, .{
             .namespace = namespace,
             .timestamp_ns = parsed.value.timestamp_ns,
             .mutations = mutations,
-        }) catch return try textResponse(self.alloc, 500, "ingest failed");
-        defer result.deinit(self.alloc);
-
-        var table_result = api_types.TableIngestBatchResult{
-            .table_name = try self.alloc.dupe(u8, table_name),
-            .mutation_count = result.mutation_count,
-            .start_lsn = result.start_lsn,
-            .end_lsn = result.end_lsn,
-        };
-        defer table_result.deinit(self.alloc);
-        return try jsonResponse(self.alloc, 202, table_result);
+        }, table_name);
     }
 
     fn handleTableBatch(self: *HttpHandler, table_name: []const u8, body: []const u8, request: api_operation.RequestContext) !HttpResponse {
@@ -10621,6 +10609,114 @@ fn updateJoinedResponseMetadata(
         .total_hits = total_hits,
         .max_score = computeJsonHitMaxScore(hits),
     });
+}
+
+// Keep the original JSON field order. The end of the buffer has room for
+// both u64 LSNs, so the WAL result can be written without allocating.
+const IngestAcknowledgement = struct {
+    response: HttpResponse,
+    const end_field = ",\"end_lsn\":";
+    const digits = std.fmt.count("{d}", .{std.math.maxInt(u64)});
+    const reserved: [digits * 2 + end_field.len]u8 = @splat(' ');
+
+    fn init(alloc: Allocator, req: api_types.IngestBatchRequest, table: ?[]const u8) !IngestAcknowledgement {
+        const content_type = try alloc.dupe(u8, "application/json");
+        errdefer alloc.free(content_type);
+        const body = try std.fmt.allocPrint(alloc, "{{\"{s}\":{f},\"mutation_count\":{d},\"start_lsn\":" ++ reserved ++ "}}", .{
+            if (table != null) "table_name" else "namespace",
+            std.json.fmt(table orelse req.namespace, .{}),
+            req.mutations.len,
+        });
+        return .{ .response = .{ .status = 202, .content_type = content_type, .body = body } };
+    }
+
+    fn finish(self: IngestAcknowledgement, start: u64, end: u64) HttpResponse {
+        const body = self.response.body;
+        const fields = body[body.len - 1 - reserved.len .. body.len - 1];
+        // Unused reserved bytes remain valid JSON whitespace before the brace.
+        _ = std.fmt.bufPrint(fields, "{d}" ++ end_field ++ "{d}", .{ start, end }) catch unreachable;
+        return self.response;
+    }
+};
+
+fn ingestResponse(alloc: Allocator, api: *api_service.Service, req: api_types.IngestBatchRequest, table: ?[]const u8) !HttpResponse {
+    var ack = try IngestAcknowledgement.init(alloc, req, table);
+    var result = api.ingestBatch(req) catch {
+        ack.response.deinit(alloc);
+        return textResponse(alloc, 500, "ingest failed");
+    };
+    defer result.deinit(api.alloc);
+    return ack.finish(result.start_lsn, result.end_lsn);
+}
+
+test "serverless ingest acknowledges an accepted WAL batch after allocation stops" {
+    const a = std.testing.allocator;
+    const Stop = struct {
+        original: *wal_mod.WalStore,
+        failing: *std.testing.FailingAllocator,
+        remaining: usize,
+
+        fn append(raw: *anyopaque, ns: []const u8, ts: u64, payload: []const u8) !u64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const result = try self.original.append(ns, ts, payload);
+            self.remaining -= 1;
+            if (self.remaining == 0) self.failing.fail_index = self.failing.alloc_index;
+            return result;
+        }
+    };
+    var path_buf: [256]u8 = undefined;
+    const root = tmpPath(&path_buf, "ack");
+    defer cleanupTmp(root);
+    var fs = try wal_mod.FsStore.init(a, std.mem.span(root));
+    var original = fs.walStore();
+    defer original.deinit();
+    const req: api_types.IngestBatchRequest = .{
+        .namespace = "docs",
+        .timestamp_ns = 7,
+        .mutations = &.{ .{ .kind = .upsert, .doc_id = "one", .body = "{}" }, .{ .kind = .delete, .doc_id = "two" } },
+    };
+
+    for ([_]?[]const u8{ null, "quoted\"\\\nname" }, 0..) |table, index| {
+        var failing = std.testing.FailingAllocator.init(a, .{});
+        var stop: Stop = .{ .original = &original, .failing = &failing, .remaining = req.mutations.len };
+        var vtable = original.vtable.*;
+        vtable.append = Stop.append;
+        var wal: wal_mod.WalStore = .{ .allocator = a, .ptr = &stop, .vtable = &vtable };
+        var api = api_service.Service.init(failing.allocator(), &wal, undefined);
+        for (0..2) |fail_index| {
+            var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+            try std.testing.expectError(error.OutOfMemory, ingestResponse(denied.allocator(), &api, req, table));
+        }
+        const before = try original.latestLsn(req.namespace);
+        try std.testing.expectEqual(index * 2, before);
+        var response = try ingestResponse(failing.allocator(), &api, req, table);
+        defer response.deinit(failing.allocator());
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(@as(u16, 202), response.status);
+        try std.testing.expectEqualStrings("application/json", response.content_type);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, response.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings(table orelse req.namespace, obj.get(if (table != null) "table_name" else "namespace").?.string);
+        try std.testing.expectEqual(@as(i64, 2), obj.get("mutation_count").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(before + 1)), obj.get("start_lsn").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(before + 2)), obj.get("end_lsn").?.integer);
+        try std.testing.expectEqual(before + 2, try original.latestLsn(req.namespace));
+    }
+}
+
+test "serverless ingest acknowledgement fits zero and full-width LSNs" {
+    const a = std.testing.allocator;
+    for ([_]u64{ 0, std.math.maxInt(u64) }) |lsn| {
+        const ack = try IngestAcknowledgement.init(a, .{ .namespace = "docs", .timestamp_ns = 0, .mutations = &.{} }, null);
+        var response = ack.finish(lsn, lsn);
+        defer response.deinit(a);
+        var parsed = try std.json.parseFromSlice(api_types.IngestBatchResult, a, response.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(lsn, parsed.value.start_lsn);
+        try std.testing.expectEqual(lsn, parsed.value.end_lsn);
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.mutation_count);
+    }
 }
 
 fn jsonResponse(alloc: Allocator, status: u16, value: anytype) !HttpResponse {

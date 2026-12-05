@@ -1095,6 +1095,14 @@ pub fn encodeWithFilterToSinkOptions(
     return sink.len();
 }
 
+fn appendBloomFilter(sink: *TableSink, optional: ?bloom.OwnedFilter) !void {
+    const filter = optional orelse return sinkAppendU32(sink, 0);
+    const header = filter.encodedHeader();
+    try sinkAppendU32(sink, try checkedU32(header.len + filter.bytes.len));
+    try sink.appendSlice(&header);
+    try sink.appendSlice(filter.bytes);
+}
+
 pub const StreamingEncoderOptions = struct {
     block_compression: CompressionPolicy = .snappy_adaptive,
     bloom_config: bloom.Config = default_filter_config,
@@ -1135,7 +1143,6 @@ pub const StreamingEncoder = struct {
     snappy_rejection_streak: usize = 0,
     snappy_reprobe_countdown: usize = 0,
     snappy_attempted_blocks: usize = 0,
-    encoded_filter_bytes: std.ArrayListUnmanaged(u8) = .empty,
     block_hashes: std.ArrayListUnmanaged([2]u64) = .empty,
     block_prefix_hashes: std.ArrayListUnmanaged([2]u64) = .empty,
     /// Exact encoded metadata contribution of completed blocks. Maintaining it
@@ -1200,7 +1207,6 @@ pub const StreamingEncoder = struct {
         self.blocks.deinit(self.allocator);
         self.block_bytes.deinit(self.allocator);
         self.compression_bytes.deinit(self.allocator);
-        self.encoded_filter_bytes.deinit(self.allocator);
         self.block_hashes.deinit(self.allocator);
         self.block_prefix_hashes.deinit(self.allocator);
         self.clearBlockSmallest();
@@ -1218,7 +1224,6 @@ pub const StreamingEncoder = struct {
         bytes +|= capacityBytes(OwnedEncodedBlockMeta, self.blocks.capacity);
         bytes +|= capacityBytes(u8, self.block_bytes.capacity);
         bytes +|= capacityBytes(u8, self.compression_bytes.capacity);
-        bytes +|= capacityBytes(u8, self.encoded_filter_bytes.capacity);
         bytes +|= capacityBytes([2]u64, self.block_hashes.capacity);
         bytes +|= capacityBytes([2]u64, self.block_prefix_hashes.capacity);
         bytes +|= self.blocks_owned_heap_bytes;
@@ -1360,19 +1365,15 @@ pub const StreamingEncoder = struct {
         var filter = self.filter_builder.finish();
         self.filter_builder_active = false;
         errdefer filter.deinit(self.allocator);
-        const encoded_filter = try filter.encodeInto(self.allocator, &self.encoded_filter_bytes);
         var prefix_filter = try buildFilterFromHashesAlloc(self.allocator, self.prefix_hashes.items, self.bloom_config);
         defer prefix_filter.deinit(self.allocator);
-        const encoded_prefix_filter = try prefix_filter.encodeAlloc(self.allocator);
-        defer self.allocator.free(encoded_prefix_filter);
 
         const metadata_offset = self.sink.len();
         var metadata_sink_impl = ChecksummedTableSink{ .parent = self.sink };
         var metadata_sink = metadata_sink_impl.sink();
         try metadata_sink.appendSlice(packed_offsets_magic);
         for (self.entry_offsets.items) |offset| try sinkAppendU16(&metadata_sink, offset);
-        try sinkAppendU32(&metadata_sink, try checkedU32(encoded_filter.len));
-        try metadata_sink.appendSlice(encoded_filter);
+        try appendBloomFilter(&metadata_sink, filter);
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
             try sinkAppendU32(&metadata_sink, block.relative_offset);
@@ -1386,9 +1387,7 @@ pub const StreamingEncoder = struct {
         }
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
-            const encoded_block_filter = try block.filter.encodeInto(self.allocator, &self.encoded_filter_bytes);
-            try sinkAppendU32(&metadata_sink, try checkedU32(encoded_block_filter.len));
-            try metadata_sink.appendSlice(encoded_block_filter);
+            try appendBloomFilter(&metadata_sink, block.filter);
         }
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
@@ -1410,16 +1409,10 @@ pub const StreamingEncoder = struct {
             try metadata_sink.appendSlice(block.smallest_key);
         }
         try sinkAppendU32(&metadata_sink, @backingInt(self.prefix_extractor));
-        try sinkAppendU32(&metadata_sink, try checkedU32(encoded_prefix_filter.len));
-        try metadata_sink.appendSlice(encoded_prefix_filter);
+        try appendBloomFilter(&metadata_sink, prefix_filter);
         try sinkAppendU32(&metadata_sink, try checkedU32(self.blocks.items.len));
         for (self.blocks.items) |block| {
-            const encoded_block_prefix_filter = if (block.prefix_filter) |block_prefix_filter|
-                try block_prefix_filter.encodeInto(self.allocator, &self.encoded_filter_bytes)
-            else
-                "";
-            try sinkAppendU32(&metadata_sink, try checkedU32(encoded_block_prefix_filter.len));
-            try metadata_sink.appendSlice(encoded_block_prefix_filter);
+            try appendBloomFilter(&metadata_sink, block.prefix_filter);
         }
         const metadata_len = self.sink.len() - metadata_offset;
         try appendFooter(

@@ -142,3 +142,79 @@ test "storage contention benchmark keyed outbox recovery capture" {
         std.debug.print("outbox payload_bytes={d} records={d} pages={d} max_owned_bytes={d} max_capture_us={d} total_capture_us={d}\n", .{ size, records, pages, max_owned, @divTrunc(max_capture_ns, 1000), @divTrunc(capture_ns, 1000) });
     }
 }
+
+test "storage contention benchmark retained numeric widening" {
+    var budget: src.sql_memory_budget = .{ .backing = std.heap.smp_allocator, .limit = 128 << 20 };
+    var store = src.sql_typed_store.Store.init(budget.allocator());
+    defer store.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var work: src.sql_array_value.Budget = .{};
+    const narrow = try src.sql_scalar.numericTextLeaky(arena.allocator(), "1.2300", &work);
+    const wide = try src.sql_scalar.numericTextLeaky(arena.allocator(), "1e100", &work);
+    for (0..32_768) |i| _ = try store.append(&.{if (i % 16 == 0) .{} else narrow});
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    _ = try store.append(&.{wide});
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+    try std.testing.expect((try store.cell(arena.allocator(), 0, 0)).sql_null);
+    var context: src.sql_numeric_value.Context = .{ .alloc = arena.allocator() };
+    try std.testing.expectEqualStrings("1.2300", try src.sql_numeric_value.format(&context, (try store.cell(arena.allocator(), 32_767, 0)).numeric.?.*));
+    std.debug.print("numeric_widen rows=32768 peak_bytes={d} elapsed_us={d}\n", .{ budget.peak, @divTrunc(elapsed, 1000) });
+}
+
+test "storage contention benchmark streaming SSTable finish" {
+    const table = src.storage_lsm_table_file;
+    const count = 131_072;
+    for ([_]usize{ count, count * 8 }) |expected_entries| {
+        var budget: src.sql_memory_budget = .{ .backing = std.heap.smp_allocator, .limit = 128 << 20 };
+        // Measure encoder heap independently of where the caller writes the table.
+        var memory = table.MemoryTableSink.init(std.heap.smp_allocator);
+        defer memory.deinit();
+        var sink = memory.sink();
+        var encoder = try table.StreamingEncoder.init(budget.allocator(), &sink, expected_entries, .{ .block_compression = .none });
+        defer encoder.deinit();
+        try appendBenchmarkEntries(&encoder, count);
+        const append_peak = budget.peak;
+        const before_finish = budget.live;
+        budget.peak = before_finish;
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        var result = try encoder.finish();
+        const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+        defer result.filter.deinit(budget.allocator());
+        try std.testing.expectEqual(@as(usize, count), result.entry_count);
+        std.debug.print("sstable_finish entries={d} expected={d} peak_bytes={d} finish_extra_bytes={d} elapsed_us={d} table_hash={x}\n", .{ count, expected_entries, @max(append_peak, budget.peak), budget.peak - before_finish, @divTrunc(elapsed, 1000), std.hash.Wyhash.hash(0, memory.out.items) });
+    }
+}
+
+fn appendBenchmarkEntries(writer: anytype, count: usize) !void {
+    for (0..count) |i| {
+        var buf: [24]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{d:0>8}:doc", .{i});
+        try writer.appendEntry(.{ .namespace_name = "docs", .key = key, .value = "x" });
+    }
+}
+
+test "storage contention benchmark streaming SSTable finish on disk" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var native = try src.storage_lsm_backend_storage_io.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const count = 131_072;
+    for ([_]usize{ count, count * 8 }, 1..) |expected_entries, run_id| {
+        var writer: src.storage_lsm_backend_repository.StreamingRunFileWriter = undefined;
+        try writer.initInPlace(native.storage(), std.heap.smp_allocator, root, run_id, expected_entries, 64 << 20, .{}, .none, .first_separator, null, .normal);
+        defer writer.deinit();
+        try appendBenchmarkEntries(&writer, count);
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        var result = try writer.finish();
+        const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+        defer std.heap.smp_allocator.free(result.path);
+        defer result.filter.deinit(std.heap.smp_allocator);
+        try std.testing.expectEqual(@as(usize, count), result.entry_count);
+        try std.testing.expectEqual(result.size_bytes, try native.storage().fileSize(result.path));
+        std.debug.print("sstable_disk entries={d} expected={d} elapsed_us={d} file_bytes={d}\n", .{ count, expected_entries, @divTrunc(elapsed, 1000), result.size_bytes });
+    }
+}
