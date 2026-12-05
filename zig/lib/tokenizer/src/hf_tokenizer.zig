@@ -217,6 +217,8 @@ pub const HfTokenizer = struct {
     metaspace_replacement: []const u8,
     // Owned strings storage — freed on deinit.
     arena_strings: std.ArrayListUnmanaged([]const u8),
+    string_storage: []u8,
+    string_storage_used: usize,
 
     const UnigramPiece = struct {
         token: []const u8,
@@ -945,6 +947,9 @@ pub const HfTokenizer = struct {
         /// implemented. Generic loaders retain their existing compatibility
         /// behavior for legacy profiles such as SentencePiece Precompiled.
         strict_unigram_normalizer: bool = false,
+        /// Importers with known string table sizes can allocate the table
+        /// payload once. Additional strings retain normal ownership.
+        string_storage_bytes: usize = 0,
     };
 
     pub fn loadFromBytesWithOptions(allocator: std.mem.Allocator, json_bytes: []const u8, options: LoadOptions) !*HfTokenizer {
@@ -964,7 +969,12 @@ pub const HfTokenizer = struct {
         });
         defer parsed.deinit();
 
-        const root = parsed.value;
+        return loadFromValue(allocator, parsed.value, options);
+    }
+
+    /// Build from a borrowed tokenizer configuration. Strings retained for
+    /// encoding or decoding are copied before this function returns.
+    pub fn loadFromValue(allocator: std.mem.Allocator, root: std.json.Value, options: LoadOptions) !*HfTokenizer {
         if (root != .object) return error.InvalidTokenizerJson;
 
         const self = try allocator.create(HfTokenizer);
@@ -1020,8 +1030,13 @@ pub const HfTokenizer = struct {
             .metaspace_split = true,
             .metaspace_replacement = "\xe2\x96\x81", // ▁ (U+2581) in UTF-8
             .arena_strings = .empty,
+            .string_storage = &.{},
+            .string_storage_used = 0,
         };
         errdefer self.deinitSelf();
+        if (options.string_storage_bytes != 0) {
+            self.string_storage = allocator.alloc(u8, options.string_storage_bytes) catch &.{};
+        }
         self.added_trie = try AddedTokenTrie.init(allocator);
         self.unigram_trie = try VocabTrie.init(allocator);
 
@@ -1125,6 +1140,12 @@ pub const HfTokenizer = struct {
         self: *HfTokenizer,
         bytes: []const u8,
     ) ![]const u8 {
+        if (self.string_storage.len - self.string_storage_used >= bytes.len) {
+            const dest = self.string_storage[self.string_storage_used..][0..bytes.len];
+            @memcpy(dest, bytes);
+            self.string_storage_used += bytes.len;
+            return dest;
+        }
         return self.adoptArenaString(try self.allocator.dupe(u8, bytes));
     }
 
@@ -8042,6 +8063,7 @@ pub const HfTokenizer = struct {
             allocator.free(s);
         }
         self.arena_strings.deinit(allocator);
+        allocator.free(self.string_storage);
         if (self.template_prepend_ids.len > 0) allocator.free(self.template_prepend_ids);
         if (self.template_append_ids.len > 0) allocator.free(self.template_append_ids);
         self.vocab.deinit(allocator);
