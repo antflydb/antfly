@@ -2895,6 +2895,7 @@ pub const KernelModule = struct {
     sdpa_f32_hd72_values_ordered: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered_q8: driver_mod.CUfunction = null,
     categorical_entropy_bf16_rows_256: driver_mod.CUfunction = null,
+    row_softmax_f32_vec4_block1024: driver_mod.CUfunction = null,
     selected_token_logprobs_f32: driver_mod.CUfunction = null,
     primitive_gather_f32: driver_mod.CUfunction = null,
     primitive_gather_bf16_f32: driver_mod.CUfunction = null,
@@ -3090,6 +3091,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "row_softmax_f32_vec4_block1024")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
@@ -11864,6 +11866,20 @@ pub const KernelModule = struct {
             first += live_rows;
         }
         return launches;
+    }
+
+    pub fn launchWideRowSoftmaxF32(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize) driver_mod.Error!void {
+        if (rows == 0 or width == 0 or width % 4096 != 0) return error.InvalidCudaState;
+        const count = try checkedTensorElements(rows, width);
+        _ = try toU32(count);
+        try checkBytes(output, count);
+        try checkBytes(input, count);
+        const fn_ptr = self.row_softmax_f32_vec4_block1024 orelse return error.CudaKernelUnavailable;
+        var out = output.ptr;
+        var src = input.ptr;
+        var columns = try toU32(width);
+        var params = launch_abi.addresses(.{ &out, &src, &columns });
+        try launchBlocks(fn_ptr, ctx, rows, 1024, &params);
     }
 
     pub fn launchPrimitiveSoftmaxF32(

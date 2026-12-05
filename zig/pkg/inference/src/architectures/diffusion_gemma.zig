@@ -2215,7 +2215,10 @@ pub const TextModel = struct {
     fn projectSignalScores(self: TextModel, cb: *const ops.ComputeBackend, scores: CT, rows: usize) !CT {
         const width = self.cfg.hidden_size;
         const vocab = self.cfg.vocab_size;
-        const probs = try cb.primSoftmax(scores, vocab);
+        const probs = if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning() and vocab % 4096 == 0)
+            try @import("../ops/cuda/cuda_compute.zig").wideRowSoftmaxF32(cb, scores, vocab)
+        else
+            try cb.primSoftmax(scores, vocab);
         defer cb.free(probs);
         const product = product: {
             // Transformers multiplies the complete BF16 canvas by the tied

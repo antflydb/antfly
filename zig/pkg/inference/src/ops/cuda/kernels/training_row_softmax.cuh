@@ -311,3 +311,20 @@ extern "C" __global__ void termite_gliner25_log_softmax_block_f32(
         for (unsigned i = threadIdx.x; i < width; i += blockDim.x) output[i] = (input[i] - maximum) - log_sum;
     }
 }
+
+// One block owns a contiguous, four-wide vocabulary row. Keep each lane's
+// source addition order and round the final division once per probability.
+extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
+    float* output, const float* input, unsigned width
+) {
+    __shared__ float partials[32];
+    const size_t base = (size_t)blockIdx.x * width;
+    const float* row = input + base;
+    float maximum = antfly_training_softmax_vector_rows<0>(row, width, 0.0f);
+    maximum = antfly_training_softmax_block_reduce<true>(maximum, partials);
+    float sum = antfly_training_softmax_vector_rows<1>(row, width, maximum);
+    sum = antfly_training_softmax_block_reduce<false>(sum, partials);
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        output[base + i] = __fdiv_rn(expf(row[i] - maximum), sum);
+    }
+}

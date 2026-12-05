@@ -26137,6 +26137,19 @@ pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
     if (sourceScalarStorageOp(cb.ptr, .linear) != .bf16) return error.SourceArithmeticUnavailable;
 }
 
+/// Four adjacent vocabulary elements per lane in a 1024-thread row reduction.
+pub fn wideRowSoftmaxF32(cb: *const ops.ComputeBackend, scores: CT, width: usize) !CT {
+    if (cb.kind() != .cuda or width == 0) return error.UnsupportedShape;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const tensor = tensorFromCt(scores);
+    try ensureF32(tensor);
+    if (tensor.elem_count % width != 0) return error.InvalidShape;
+    var output = try OwnedF32Output.alloc(self, tensor.shape, tensor.elem_count);
+    defer output.deinit();
+    try self.kernels.launchWideRowSoftmaxF32(&self.ctx, output.buffer, tensor.buffer, tensor.elem_count / width, width);
+    return output.intoTensor();
+}
+
 /// Match the per-lane accumulation and XOR reduction of contiguous short rows.
 pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: u32) !CT {
     if (cb.kind() != .cuda or width > 1024) return error.UnsupportedShape;
