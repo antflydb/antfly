@@ -195,6 +195,10 @@ pub fn cudaDeviceExpertMix() bool {
     return cudaGroupedExpertTransfers() and cudaReferenceExpertMixEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX");
 }
 
+pub fn cudaGroupedExpertActivation() bool {
+    return cudaGroupedExpertTransfers() and arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION");
+}
+
 const ExpertMatrix = struct {
     resident: ?CT = null,
     bytes: []const u8,
@@ -376,6 +380,44 @@ pub const RoutedExperts = struct {
         return gatedGeluProjection(cb, input, gate, up, down, rows, width, inner);
     }
 
+    fn projectExpertBank(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, bank: ExpertMatrix, input: CT, output: CT, ends: []const usize, control: ?*const Control) !void {
+        var first: usize = 0;
+        for (ends, 0..) |end, expert| {
+            const count = end - first;
+            if (count == 0) continue;
+            if (control) |c| try c.check();
+            const x = try cb.sliceRows2D(allocator, input, first, count, bank.columns);
+            defer cb.free(x);
+            const y = try cb.sliceRows2D(allocator, output, first, count, bank.rows);
+            defer cb.free(y);
+            const weight = try bank.projection(cb, allocator, expert, self.experts, 0, 1);
+            defer cb.free(weight);
+            _ = (try cb.tryBf16SourceOperation(&.{ .linear = .{
+                .input = x,
+                .weight = weight,
+                .output = y,
+                .rows = count,
+                .width = bank.columns,
+                .columns = bank.rows,
+            } })) orelse return error.SourceArithmeticUnavailable;
+            first = end;
+        }
+    }
+
+    fn activateExpertBank(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, input: CT, ends: []const usize, rows: usize, control: ?*const Control) !CT {
+        const inner = self.down.columns;
+        const pair = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(self.gate_up.rows) })) orelse return error.UnsupportedBackendOp;
+        defer cb.free(pair);
+        try self.projectExpertBank(cb, allocator, self.gate_up, input, pair, ends, control);
+        const gate = try cb.sliceLastDim(pair, 0, inner);
+        defer cb.free(gate);
+        const up = try cb.sliceLastDim(pair, inner, self.gate_up.rows);
+        defer cb.free(up);
+        const activated = try publishBf16(cb, try cb.geluNew(gate));
+        defer cb.free(activated);
+        return cb.multiply(activated, up);
+    }
+
     fn projectGroupedRows(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, normalized: CT, indices: []const usize, ends: []const usize, top_k: usize, control: ?*const Control) !CT {
         const width = self.down.rows;
         const rows = try allocator.alloc(i64, indices.len);
@@ -387,6 +429,14 @@ pub const RoutedExperts = struct {
         defer cb.free(gathered);
         const outputs = (try cb.allocUninitF32Shape(&.{ @intCast(rows.len), @intCast(width) })) orelse return error.UnsupportedBackendOp;
         errdefer cb.free(outputs);
+        if (cudaGroupedExpertActivation()) {
+            // Keep the source GEMM's original row count for each expert. Only
+            // the elementwise activation spans expert boundaries.
+            const activated = try self.activateExpertBank(cb, allocator, gathered, ends, rows.len, control);
+            defer cb.free(activated);
+            try self.projectExpertBank(cb, allocator, self.down, activated, outputs, ends, control);
+            return outputs;
+        }
         var first: usize = 0;
         for (ends, 0..) |end, expert| {
             if (first == end) continue;

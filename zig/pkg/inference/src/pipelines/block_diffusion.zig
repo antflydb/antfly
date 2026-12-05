@@ -267,6 +267,9 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         const row_bytes = @as(usize, cfg.hidden_size) *| @sizeOf(f32);
         estimate.scratch_bytes +|= (routes *| 2 +| rows) *| row_bytes +| routes *| @sizeOf(i64);
         estimate.host_metadata_bytes +|= routes *| (row_bytes +| @sizeOf(i64));
+        if (model.cudaGroupedExpertActivation()) {
+            estimate.scratch_bytes +|= routes *| cfg.expertIntermediateSize() *| 8 *| @sizeOf(f32);
+        }
         if (cfg.num_experts_per_tok == 8 and model.cudaDeviceExpertMix()) {
             estimate.scratch_bytes +|= rows *| (8 *| row_bytes +| @sizeOf(f32));
             estimate.host_metadata_bytes +|= routes *| @sizeOf(i64) +| rows *| @sizeOf(f32);
