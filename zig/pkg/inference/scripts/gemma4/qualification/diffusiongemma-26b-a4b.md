@@ -972,3 +972,16 @@ The first-pass comparison used the exact public prompt and seed-17 canvas dumped
 The compact resident BF16 expert path holds 45,675,970,560 additional bytes of expert banks on the backend. Source-arithmetic cuBLAS reads each selected bank range directly. Two alternating pairs on Glowworm compared this path with the standard streamed source. All four launches independently reproduced all 67,108,864 reference FP32 words for the 11-token prompt, with SHA-256 `ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76`. Both arms used the same Debug-mode focused test executable, SHA-256 `f4cb8770ff4c206d6ac32c56e6b9d6d0234f9b2680e82f32142f4b67597b193e`.
 
 From process start through one refinement, full reference comparison and teardown, the resident arm took 86.863 and 72.863 s. The streamed arm took 63.983 and 63.742 s. The streamed path remains the default. Process RSS excludes device allocations on this host. [All timings, peak RSS, differing-word counts and hashes](diffusiongemma-cuda-resident-bf16-source.csv)
+
+### Resident BF16 experts and grouped activation transfers on GB10
+
+Six isolated GPU launches alternated streamed, resident and resident-with-grouped-transfers execution in opposite orders. Each loaded the same BF16 checkpoint, prefilled the same 11-token prompt and refined the same 256-token canvas twice. All six first passes reproduced all 67,108,864 reference FP32 words. Each repeat reproduced its first pass bit for bit.
+
+| Median phase (s) | Streamed | Resident, serial transfers | Resident, grouped transfers |
+|---|---:|---:|---:|
+| Load | 8.898 | 52.962 | 43.322 |
+| Prompt prefill | 13.295 | 4.917 | 5.091 |
+| First refinement | 17.667 | 8.260 | 7.724 |
+| Repeat refinement | 14.994 | 7.963 | 7.166 |
+
+The grouped path uploads normalized activation rows together and reads back one expert-output buffer per layer. Keeping the expert banks on the device costs 45,675,970,560 bytes. The load times include the original host-staged upload. This focused debug executable measures individual exact-arithmetic phases. Public request timings, including the sampler and block commitment, are measured separately. [All six launches and full-logit digests](diffusiongemma-cuda-resident-grouped-refinement.csv)
