@@ -1514,7 +1514,8 @@ fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !v
             defer cb.free(routed);
             const shared = try weights.sharedBranch(cb, residual);
             defer cb.free(shared);
-            const output = try weights.finish(cb, residual, shared, routed, @field(LayerFeedForward.Side, side));
+            // Layer.afterAttention publishes the scaled hidden state to BF16.
+            const output = try publishBf16(cb, try weights.finish(cb, residual, shared, routed, @field(LayerFeedForward.Side, side)));
             defer cb.free(output);
             std.debug.print("layer {d} {s} {s}: ", .{ layer, side, kind });
             try compareAttentionOutput(cb, residual, &reader, "residual", 0.0005);
