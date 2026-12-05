@@ -25859,6 +25859,21 @@ fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, mode: enum {
     return output.intoTensor();
 }
 
+/// Prepare source BF16 projections before uploading a model that requires them.
+/// The CUDA device owns the verified handle for all requests on this session.
+pub fn prepareBf16SourceOperations(cb: *const ops.ComputeBackend) !void {
+    if (cb.kind() != .cuda) return error.UnsupportedBackend;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.bf16_blas == null) {
+        try self.ctx.makeCurrent();
+        var blas = try @import("libraries.zig").Cublas.initWithLibrary(self.ctx.stream, null);
+        errdefer blas.deinit();
+        try blas.requireBf16();
+        self.bf16_blas = blas;
+    }
+    if (sourceScalarStorageOp(cb.ptr, .linear) != .bf16) return error.SourceArithmeticUnavailable;
+}
+
 /// Match the per-lane accumulation and XOR reduction of contiguous short rows.
 pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: u32) !CT {
     if (cb.kind() != .cuda or width > 1024) return error.UnsupportedShape;

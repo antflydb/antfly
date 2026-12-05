@@ -1794,6 +1794,9 @@ pub const TextModel = struct {
     allocator: std.mem.Allocator,
 
     pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore) !TextModel {
+        if (@import("build_options").enable_cuda and arithmetic.cudaActive(cb)) {
+            try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+        }
         const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
         const file = store.ggufFile() orelse return error.InvalidCheckpoint;
         const catalog = @import("../gguf/tensor_catalog.zig").Catalog.init(file);
