@@ -17,11 +17,12 @@
 
 import asyncio
 import hashlib
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
 
@@ -85,6 +86,9 @@ if '--video' in sys.argv and not begin:
     assert sys.argv[sys.argv.index('--a4b-memory-budget-mb') + 1] == '6144'
 else:
     assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'resident'
+for flag in ('TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH', 'TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE'):
+    expected = None if '--video' in sys.argv and not begin else '1'
+    assert os.environ.get(flag) == expected
 if '--a4b-stage-forwarded-prompt' in sys.argv:
     assert begin and reader.read(40) == b'PFX1' + struct.pack('<I', 9) + bytes(32)
 writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 9, 7, 3, bytes(32)))
@@ -180,7 +184,16 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                     args.prefill_read_ahead = kind == "video"
                     args.streamed_stage = [(0, 6144)] if kind == "video" else []
                     setattr(args, kind, list(map(str, media)))
-                    result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH": "1",
+                            "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE": "1",
+                        },
+                    ):
+                        result = asyncio.run(
+                            asyncio.wait_for(benchmark(args), timeout=10)
+                        )
                     self.assertEqual(result["token_ids"], [1, 2, 3])
                     self.assertTrue(result["compress_prefill"])
                     frame = result["prefill_frames_by_stage"][0][0]

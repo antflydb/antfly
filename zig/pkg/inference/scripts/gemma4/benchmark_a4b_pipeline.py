@@ -194,12 +194,21 @@ async def benchmark(args):
         verified = time.monotonic()
         begin = 0
         for idx, (host, binary, model, end) in enumerate(args.worker):
+            # Resident preparation can pin the entire expert pool on Metal.
+            # Clear both switches on a streamed worker, including inherited ones.
+            resident_flags = [
+                "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH",
+                "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE",
+            ]
+            if idx in streamed:
+                residency_env = [arg for name in resident_flags for arg in ("-u", name)]
+            else:
+                residency_env = [f"{name}=1" for name in resident_flags]
             command = [
                 "env",
                 "-u",
                 "ANTFLY_INFERENCE_SERVER_URL",
-                "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH=1",
-                "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE=1",
+                *residency_env,
                 *(
                     ["TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV=1"]
                     if suffix_device_kv and idx == 1
