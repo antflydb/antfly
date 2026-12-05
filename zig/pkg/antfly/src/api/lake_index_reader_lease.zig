@@ -43,7 +43,7 @@ pub const Authority = struct {
                 if (err == error.CatalogGenerationChanged) continue;
                 return err;
             };
-            return;
+            return self.context.ensureActive();
         }
         return error.LakeIndexReaderLeaseContended;
     }
@@ -365,7 +365,7 @@ test "external lake cold reader admission retains deadline and cancellation" {
     try std.testing.expectError(error.Canceled, pool.acquire(std.testing.io, authority, 4, 1, .{}));
 }
 
-test "native lease renewal cannot publish a reply after the old authority expires" {
+test "external lake native lease renewal cannot publish a reply after the old authority expires" {
     const Provider = struct {
         fn read(_: *anyopaque, a: A, _: u64, _: Request) ![]u8 {
             return lifecycle.encode(a, .{});
@@ -382,4 +382,22 @@ test "native lease renewal cannot publish a reply after the old authority expire
     try std.testing.expectError(error.LakeIndexReaderLeaseExpired, owner.renew());
     owner.authority_deadline.store(std.math.maxInt(u64), .release);
     try std.testing.expectError(error.LakeIndexReaderLeaseExpired, owner.check());
+}
+
+test "external lake native renewal honors cancellation delivered with the mutation reply" {
+    const Provider = struct {
+        fn read(_: *anyopaque, a: A, _: u64, _: Request) ![]u8 {
+            return lifecycle.encode(a, .{});
+        }
+        fn mutate(raw: *anyopaque, _: u64, _: u64, _: lifecycle.Mutation, _: Request) !void {
+            const owner: *Owner = @ptrCast(@alignCast(raw));
+            owner.stopping.store(true, .release);
+        }
+    };
+    var owner: Owner = .{ .table = 1, .generation = 1, .authority = undefined, .io = std.testing.io, .token = @splat(0) };
+    owner.authority = .{ .ptr = &owner, .context = .{}, .read = Provider.read, .mutate = Provider.mutate };
+    owner.unix_deadline.store(std.math.maxInt(u64), .release);
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.Canceled, owner.renew());
+    try std.testing.expectEqual(std.math.maxInt(u64), owner.authority_deadline.load(.acquire));
 }

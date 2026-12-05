@@ -1002,7 +1002,7 @@ pub const Store = struct {
         }, .element = if (stored.values == .numbers) .float64 else null };
     }
     pub fn dictionaryId(self: *const Store, row_index: usize, column: usize) !?u64 {
-        if (row_index >= self.len or column >= self.columns.len) return error.InvalidSqlBackendResponse;
+        if (self.failed or row_index >= self.len or column >= self.columns.len) return error.InvalidSqlBackendResponse;
         const stored = self.columns[column];
         if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0 or stored.extensions.items.len != 0) return null;
         const id: u32 = switch (stored.values) {
@@ -1252,7 +1252,7 @@ pub const Store = struct {
         self.len += batch.len();
     }
     pub fn append(self: *Store, values: []const Datum) !usize {
-        if (self.failed or (self.initialized and values.len != self.columns.len)) return error.InvalidSqlBackendResponse;
+        if (self.shared_reads or self.failed or (self.initialized and values.len != self.columns.len)) return error.InvalidSqlBackendResponse;
         errdefer self.failed = true;
         if (!self.initialized) {
             self.columns = try self.a.alloc(Column, values.len);
@@ -1267,6 +1267,7 @@ pub const Store = struct {
         return index;
     }
     pub fn appendRagged(self: *Store, values: []const Datum) !usize {
+        if (self.shared_reads or self.failed) return error.InvalidSqlBackendResponse;
         if (!self.initialized or values.len == self.columns.len) return self.append(values);
         errdefer self.failed = true;
         if (values.len > self.columns.len) {
@@ -2068,6 +2069,10 @@ test "SQL widening can stop inside retained numeric integer and null prefixes" {
         store.widen_control = .{ .ptr = &stop, .check = Stop.check };
         try std.testing.expectError(error.DeadlineExceeded, store.append(&.{Datum.json(.{ .string = "wide" })}));
         try std.testing.expectError(error.InvalidSqlBackendResponse, store.cell(a, 0, 0));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, store.dictionaryId(900, 0));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, store.appendRagged(&.{ .{}, .{} }));
+        try std.testing.expectEqual(@as(usize, 1), store.columns.len);
+        try std.testing.expectEqual(@as(usize, 2), stop.checks);
         try std.testing.expectEqual(@as(usize, 1024), store.len);
     }
 }

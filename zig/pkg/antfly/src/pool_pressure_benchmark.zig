@@ -29,7 +29,8 @@ test "storage contention benchmark lake renewal scheduling" {
     // provider takes 40 ms. Each owner uses an independent object store.
     const Worker = struct {
         io: Io,
-        start: Io.Timestamp,
+        gate: Io.Event = .unset,
+        start: Io.Timestamp = undefined,
         owners: usize,
         next: std.atomic.Value(usize) = .init(0),
         completion_us: [64]i64 = @splat(0),
@@ -44,6 +45,7 @@ test "storage contention benchmark lake renewal scheduling" {
         }
 
         fn run(self: *@This(), assigned: ?usize) anyerror!void {
+            try self.gate.wait(self.io);
             if (assigned) |i| return self.renewOne(i);
             while (true) {
                 const i = self.next.fetchAdd(1, .monotonic);
@@ -57,7 +59,7 @@ test "storage contention benchmark lake renewal scheduling" {
     const io = threaded.io();
     for ([_]usize{ 8, 32, 64 }) |owners| {
         for ([_]usize{ owners, 1, 4 }) |lanes| {
-            var worker: Worker = .{ .io = io, .start = Io.Timestamp.now(io, .awake), .owners = owners };
+            var worker: Worker = .{ .io = io, .owners = owners };
             var tasks: [64]Io.Future(anyerror!void) = undefined;
             var started: usize = 0;
             defer for (tasks[0..started]) |*task| {
@@ -67,6 +69,8 @@ test "storage contention benchmark lake renewal scheduling" {
                 task.* = try io.concurrent(Worker.run, .{ &worker, if (lanes == owners) i else null });
                 started += 1;
             }
+            worker.start = Io.Timestamp.now(io, .awake);
+            worker.gate.set(io);
             for (tasks[0..started]) |*task| try task.await(io);
             for (worker.completion_us[0..owners]) |us| try std.testing.expect(us > 0);
             std.debug.print("renewal owners={} tasks={} slow_us={} last_healthy_us={}\n", .{ owners, lanes, worker.completion_us[0], std.mem.max(i64, worker.completion_us[1..owners]) });

@@ -89,6 +89,8 @@ pub const Store = struct {
                 proof.deinit(self.client.allocator);
                 return error.LakeSnapshotRetired;
             }
+            // An absent retirement marker is a provider reply too.
+            try self.context.ensureActive();
             // A future deadline from another host never extends local authority
             // beyond the bounded duration of this process's own acquisition.
             return @min(deadline_ns, desired);
@@ -124,19 +126,21 @@ pub const Owner = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     heartbeat: ?std.Io.Future(void) = null,
     fn canceled(raw: *const anyopaque) bool {
-        const self: *const Owner = @ptrCast(@alignCast(raw));
+        const self: *Owner = @ptrCast(@alignCast(@constCast(raw)));
         if (self.stopping.load(.acquire)) return true;
         return self.parent.isCancelled() or self.expired();
     }
-    fn expired(self: *const Owner) bool {
+    fn expired(self: *Owner) bool {
         if (self.failed.load(.acquire)) return true;
         const unix = platform.time.realtimeNs();
         const authority = platform.time.authorityNs();
         const deadline = self.unix_deadline.load(.acquire);
         if (deadline == 0) return false; // Initial acquisition.
-        return unix == 0 or authority == 0 or unix >= deadline or authority >= self.authority_deadline.load(.acquire);
+        if (unix != 0 and authority != 0 and unix < deadline and authority < self.authority_deadline.load(.acquire)) return false;
+        self.failed.store(true, .release);
+        return true;
     }
-    fn checkRenewal(self: *const Owner) !void {
+    fn checkRenewal(self: *Owner) !void {
         if (self.stopping.load(.acquire)) return error.Canceled;
         if (self.parent.deadline_ns) |end| if (platform.time.monotonicNs() >= end) return error.DeadlineExceeded;
         if (self.parent.cancellation) |token| try token.check();
@@ -150,8 +154,10 @@ pub const Owner = struct {
         const authority = platform.time.authorityNs();
         try self.checkRenewal();
         if (now == 0 or authority == 0) return error.LakeSnapshotReadLeaseExpired;
-        const deadline_ns = self.store().acquire(self.a, self.snapshot, now) catch |err| {
+        const bounded = self.store();
+        const deadline_ns = bounded.acquire(self.a, self.snapshot, now) catch |err| {
             try self.checkRenewal();
+            try bounded.context.ensureActive();
             return err;
         };
         const new_authority = authority +| @min(duration_ns, deadline_ns -| now);
@@ -165,7 +171,7 @@ pub const Owner = struct {
     pub fn start(self: *Owner) !local.serverless_lake_host.SnapshotPin {
         try self.parent.ensureActive();
         try self.renew();
-        try self.parent.ensureActive();
+        try check(self);
         self.heartbeat = try self.io.concurrent(run, .{self});
         return .{ .ptr = self, .check = check, .deinit = destroy };
     }
@@ -181,10 +187,7 @@ pub const Owner = struct {
     fn check(raw: *anyopaque) !void {
         const self: *Owner = @ptrCast(@alignCast(raw));
         try self.parent.ensureActive();
-        if (self.expired()) {
-            self.failed.store(true, .release);
-            return error.LakeSnapshotReadLeaseExpired;
-        }
+        if (self.expired()) return error.LakeSnapshotReadLeaseExpired;
     }
     pub fn destroy(raw: *anyopaque) void {
         const self: *Owner = @ptrCast(@alignCast(raw));
@@ -211,7 +214,22 @@ test "external lake snapshot retirement fences new admission and protects durabl
     try std.testing.expectError(error.LakeSnapshotRetired, store.acquire(a, "101", now));
 }
 
-test "snapshot heartbeat polls passively and cannot reacquire expired protection" {
+test "external lake admission checks the request after the final retirement lookup" {
+    const a = std.testing.allocator;
+    var memory = objectstore.MemoryClient.init(a);
+    defer memory.deinit();
+    const Hook = struct {
+        fn check(raw: *anyopaque) !void {
+            const mem: *objectstore.MemoryClient = @ptrCast(@alignCast(raw));
+            // Two reads, the pin write, then the final missing-marker reply.
+            if (mem.operationCount() == 4) return error.DeadlineExceeded;
+        }
+    };
+    const store: Store = .{ .client = memory.client(), .bucket = "lake", .prefix = "pins", .context = .{ .checkpoint = .{ .ptr = &memory, .check = Hook.check } } };
+    try std.testing.expectError(error.DeadlineExceeded, store.acquire(a, "snapshot", 1));
+}
+
+test "external lake snapshot heartbeat polls passively and cannot reacquire expired protection" {
     const a = std.testing.allocator;
     var mem = objectstore.MemoryClient.init(a);
     defer mem.deinit();
@@ -235,12 +253,12 @@ test "snapshot heartbeat polls passively and cannot reacquire expired protection
     try std.testing.expect(Owner.canceled(&owner));
     try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, owner.renew());
     try std.testing.expectEqual(@as(u64, 1), owner.authority_deadline.load(.acquire));
-    try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, Owner.check(&owner));
     owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, Owner.check(&owner));
     try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, owner.renew());
 }
 
-test "destroy joins a parked snapshot heartbeat before releasing owner memory" {
+test "external lake destroy joins a parked snapshot heartbeat before releasing owner memory" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var memory = objectstore.MemoryClient.init(a);

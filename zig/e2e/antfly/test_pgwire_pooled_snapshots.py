@@ -100,8 +100,15 @@ def test_queued_cancel_preserves_native_portals(mode):
                     if mode == "statement_timeout":
                         sql.execute("RESET statement_timeout")
                     assert sql.execute("SELECT 1").fetchone() == (1,)
-                    sql.execute("DELETE FROM pooled_rows WHERE id = '319'")
-            assert sql.execute("SELECT COUNT(*) FROM pooled_rows").fetchone() == (319,)
+                    # The scan is unordered. Delete a key the second portal
+                    # still owes its reader, regardless of its first row.
+                    deleted = next(
+                        key for key in reversed(keys) if key not in portals[1][2]
+                    )
+                    sql.execute("DELETE FROM pooled_rows WHERE id = %s", (deleted,))
+                    assert sql.execute(
+                        "SELECT COUNT(*) FROM pooled_rows"
+                    ).fetchone() == (319,)
         _wait_for_pool(
             server,
             connected_clients=0,
