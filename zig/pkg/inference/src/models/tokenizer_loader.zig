@@ -412,6 +412,14 @@ fn tokenizerFromGgufMetadata(allocator: std.mem.Allocator, parsed: *const gguf_f
     };
     errdefer tok.deinitSelf();
     const tokens = try getRequiredMetadataArray(parsed, "tokenizer.ggml.tokens", .string);
+    const typed_bytes = if (tok.byte_fallback and findMetadataEntry(parsed, "tokenizer.ggml.token_type") != null)
+        try getRequiredMetadataArray(parsed, "tokenizer.ggml.token_type", null)
+    else
+        null;
+    if (typed_bytes) |types| {
+        if (types.values.len != tokens.values.len) return error.InvalidTokenizerMetadata;
+        tok.typed_byte_ids = .{};
+    }
     for (tokens.values, 0..) |token_value, index| {
         const token = switch (token_value) {
             .string => |value| value,
@@ -419,6 +427,9 @@ fn tokenizerFromGgufMetadata(allocator: std.mem.Allocator, parsed: *const gguf_f
         };
         const id = std.math.cast(i32, index) orelse return error.InvalidTokenizerMetadata;
         try tok.addTokenIdAliasForDecode(token, id);
+        if (typed_bytes) |types| {
+            if (try metadataI64At(types, index) == 6) try tok.typed_byte_ids.?.put(allocator, id, {});
+        }
     }
     const bos_id = metadataTokenId(parsed, "tokenizer.ggml.bos_token_id");
     const eos_id = metadataTokenId(parsed, "tokenizer.ggml.eos_token_id");
@@ -1067,10 +1078,16 @@ test "GGUF BPE retains duplicate decode IDs, merge order, normalization and spec
         .{ .string = "<s>" },
         .{ .string = "</s>" },
         .{ .string = "<special>" },
+        .{ .string = "<0xF0>" }, // NORMAL literal
+        .{ .string = "<0xF0>" }, // BYTE, same spelling
+        .{ .string = "<0x9F>" },
+        .{ .string = "<0xAA>" },
+        .{ .string = "<0xB2>" },
     };
     var merges = [_]Value{ .{ .string = "missing-delimiter" }, .{ .string = "a b" }, .{ .string = "a b" }, .{ .string = "▁ ab" } };
     var types: [tokens.len]Value = @splat(.{ .i32 = 1 });
     types[9] = .{ .i32 = 4 };
+    @memset(types[11..], .{ .i32 = 6 });
     var entries = [_]gguf_format.MetadataEntry{
         .{ .key = "tokenizer.ggml.model", .value = .{ .string = "gemma4" } },
         .{ .key = "tokenizer.ggml.tokens", .value = .{ .array = .{ .element_type = .string, .values = &tokens } } },
@@ -1101,6 +1118,10 @@ test "GGUF BPE retains duplicate decode IDs, merge order, normalization and spec
     const ids = try hf.tokenizer().encode(a, " ab<special>");
     defer a.free(ids);
     try std.testing.expectEqualSlices(i32, &.{ 6, 9 }, ids);
+
+    const decoded = try hf.tokenizer().decode(a, &.{ 10, 11, 12, 13, 14 });
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings("<0xF0>🪲", decoded);
 
     merges[0] = .{ .string = "\xff" };
     try std.testing.expectError(error.SyntaxError, tokenizerFromGgufMetadata(a, &parsed));
