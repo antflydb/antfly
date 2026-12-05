@@ -18,6 +18,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 // Round FP32 to the nearest BF16 value, with ties to even.
 static void convert(uint16_t *d, const float *v, size_t n) {
@@ -394,13 +395,23 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
                                    options:MTLResourceStorageModeShared];
       if (!a || !b || !c || !pack || !widen)
         return 3;
-      auto prep = [queue commandBuffer];
+      static const bool bound_result = [] {
+        const char *value = std::getenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
+        return value && std::strcmp(value, "1") == 0;
+      }();
+      MPSCommandBuffer *command = bound_result
+          ? [MPSCommandBuffer commandBufferFromCommandQueue:queue] : nil;
+      id<MTLCommandBuffer> prep = bound_result ? command : [queue commandBuffer];
+      if (!prep)
+        return 4;
       encodeConversion(prep, x, a, m * k, pack);
       encodeConversion(prep, w, b, n * k, pack);
-      [prep commit];
-      [prep waitUntilCompleted];
-      if (prep.error)
-        return 4;
+      if (!bound_result) {
+        [prep commit];
+        [prep waitUntilCompleted];
+        if (prep.error)
+          return 4;
+      }
       static MPSGraph *graph = [[MPSGraph alloc] init];
       static MPSGraphTensor *left =
           [graph placeholderWithShape:@[ @(-1), @(-1) ]
@@ -425,19 +436,36 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
           [[MPSGraphTensorData alloc] initWithMTLBuffer:b
                                                   shape:@[ @(n), @(k) ]
                                                dataType:MPSDataTypeBFloat16];
-      MPSGraphTensorData *result =
-          [graph runWithMTLCommandQueue:queue
-                                  feeds:@{left : xt, right : wt}
-                          targetTensors:@[ out ]
-                       targetOperations:nil][out];
-      if (!result || result.dataType != MPSDataTypeBFloat16)
-        return 5;
-      auto finish = [queue commandBuffer];
-      [result.mpsndarray exportDataWithCommandBuffer:finish
-                                            toBuffer:c
-                                 destinationDataType:MPSDataTypeBFloat16
-                                              offset:0
-                                          rowStrides:nullptr];
+      id<MTLCommandBuffer> finish = command;
+      if (bound_result) {
+        MPSGraphTensorData *yt =
+            [[MPSGraphTensorData alloc] initWithMTLBuffer:c
+                                                    shape:@[ @(m), @(n) ]
+                                                 dataType:MPSDataTypeBFloat16];
+        if (!yt)
+          return 5;
+        // MPSGraph may commit and continue. Keep encoding on the wrapper so
+        // widening consumes the graph's write to the supplied BF16 buffer.
+        [graph encodeToCommandBuffer:command
+                               feeds:@{left : xt, right : wt}
+                    targetOperations:nil
+                   resultsDictionary:@{out : yt}
+                 executionDescriptor:nil];
+      } else {
+        MPSGraphTensorData *result =
+            [graph runWithMTLCommandQueue:queue
+                                    feeds:@{left : xt, right : wt}
+                            targetTensors:@[ out ]
+                         targetOperations:nil][out];
+        if (!result || result.dataType != MPSDataTypeBFloat16)
+          return 5;
+        finish = [queue commandBuffer];
+        [result.mpsndarray exportDataWithCommandBuffer:finish
+                                              toBuffer:c
+                                   destinationDataType:MPSDataTypeBFloat16
+                                                offset:0
+                                            rowStrides:nullptr];
+      }
       encodeConversion(finish, c, y, m * n, widen);
       [finish commit];
       [finish waitUntilCompleted];
