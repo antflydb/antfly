@@ -30,15 +30,20 @@ pub fn projectorMemory(source: *projector.ProjectorStore) !struct { host: usize,
     return .{ .host = mapped.len, .backend = backend_bytes };
 }
 
+pub fn videoWorkspace(source: *projector.ProjectorStore, cuda: bool) !usize {
+    if (cuda and source.diffusion_source) return projector.diffusionSourceVisionWorkspace(source, true);
+    return projector.videoProjectionWorkspace(&source.gguf.parsed);
+}
+
 /// Includes the encoded image, decoded RGBA, model-sized F32 pixels and device projection workspace.
-pub fn imagePlan(source: *projector.ProjectorStore, bytes: []const u8) !struct { tokens: usize, host: usize, workspace: usize } {
+pub fn imagePlan(source: *projector.ProjectorStore, bytes: []const u8, cuda: bool) !struct { tokens: usize, host: usize, workspace: usize } {
     const file = &source.gguf.parsed;
     const info = try @import("image.zig").inspectEncodedForInference(bytes, null);
     const shape = try projector.imageInputGeometry(file, @intCast(info.width), @intCast(info.height));
     return .{
         .tokens = shape.tokenCount(),
         .host = bytes.len +| @as(usize, info.width) *| info.height *| 4 +| shape.width *| shape.height *| 12,
-        .workspace = try projector.imageTensorWorkspace(file, shape.width, shape.height, 1),
+        .workspace = if (cuda and source.diffusion_source) try projector.diffusionSourceVisionWorkspace(source, false) else try projector.imageTensorWorkspace(file, shape.width, shape.height, 1),
     };
 }
 

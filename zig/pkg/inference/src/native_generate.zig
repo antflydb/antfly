@@ -8289,9 +8289,8 @@ const DiffusionMediaInputs = struct {
     backend_bytes: usize = 0,
     workspace_bytes: usize = 0,
 
-    fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8) !void {
+    fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8, cuda: bool) !void {
         self.projector = try Projector.ProjectorStore.openDiffusion(allocator, path);
-        const store = self.projector.?.gguf;
         const sizes = try @import("pipelines/diffusion_media.zig").projectorMemory(self.projector.?);
         self.host_bytes = sizes.host;
         self.backend_bytes = sizes.backend;
@@ -8301,13 +8300,13 @@ const DiffusionMediaInputs = struct {
             self.video = bytes;
             self.video_allowance = try video.promptAllowance(allocator, bytes, .{}, null);
             self.host_bytes +|= bytes.len;
-            self.workspace_bytes +|= try Projector.videoProjectionWorkspace(&store.parsed);
+            self.workspace_bytes +|= try @import("pipelines/diffusion_media.zig").videoWorkspace(self.projector.?, cuda);
         }
         for (paths) |image_path| {
             const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
             self.bytes[self.count] = data;
             self.count += 1;
-            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data);
+            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data, cuda);
             self.rows[self.count - 1] = plan.tokens;
             self.host_bytes +|= plan.host;
             self.workspace_bytes +|= plan.workspace;
@@ -8355,7 +8354,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     if (opts.image_count != 0 or opts.video_path != null) {
         const projector_path = manifest.gguf_projector_path orelse return error.MissingProjector;
         try construction.verifyPath(projector_path);
-        try media_inputs.load(allocator, io, opts.image_paths[0..opts.image_count], opts.video_path, projector_path);
+        try media_inputs.load(allocator, io, opts.image_paths[0..opts.image_count], opts.video_path, projector_path, backend == .cuda);
         for (0..media_inputs.count) |i| parts[i] = .{ .image = i };
         parts[media_inputs.count] = .{ .text = opts.prompt };
     }

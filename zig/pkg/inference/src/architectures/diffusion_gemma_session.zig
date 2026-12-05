@@ -50,7 +50,7 @@ const MediaRequest = struct {
                 const source = projector orelse return error.MissingProjector;
                 self.video = bytes;
                 self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
-                self.workspace = try projector_mod.videoProjectionWorkspace(&source.gguf.parsed);
+                self.workspace = try media.videoWorkspace(source, kind == .cuda);
                 self.host = bytes.len;
                 if (kind != .cuda) {
                     const reserved = try video_pipeline.reservationControlled(bytes, control);
@@ -61,7 +61,7 @@ const MediaRequest = struct {
             for (images) |bytes| {
                 try control.check();
                 if (self.video != null) return error.UnsupportedMixedVideoInput;
-                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes);
+                const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes, kind == .cuda);
                 try self.images.append(a, bytes);
                 try self.rows.append(a, plan.tokens);
                 self.host +|= plan.host;

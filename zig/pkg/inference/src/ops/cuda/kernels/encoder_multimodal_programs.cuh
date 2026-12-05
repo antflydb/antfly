@@ -1116,6 +1116,22 @@ extern "C" __global__ void termite_embedding_gemma2_contrastive_candidate_vjp_f3
     dcandidates[(size_t)c * width + d] = sum * gradient_scale;
 }
 
+// The warp schedule owns short training rows. A 1024-thread block publishes
+// the same operation for wide source rows, reducing 32 ordered warp totals.
+template<bool Maximum>
+__device__ __forceinline__ float antfly_score_row_reduce(float value, float* partials, float* total) {
+    if (blockDim.x == 32) {
+        value = Maximum ? antfly_row_warp_max(value) : antfly_row_warp_sum(value);
+        return __shfl_sync(0xffffffffu, value, 0);
+    }
+    float values[] = {value};
+    float* const planes[] = {partials};
+    antfly_warp_block_statistics<Maximum, 1, 32>(
+        values, planes, [&](const float* result) { *total = result[0]; });
+    __syncthreads();
+    return *total;
+}
+
 extern "C" __global__ void termite_embedding_gemma2_training_softmax_f32(
     float* probabilities, const float* scores, const long long* mask,
     unsigned int batch, unsigned int sequence, unsigned int heads,
@@ -1132,10 +1148,9 @@ extern "C" __global__ void termite_embedding_gemma2_training_softmax_f32(
             (local_radius == 0 || distance <= local_radius);
         local_max = fmaxf(local_max, valid ? scores[base + key] : -__int_as_float(0x7f800000));
     }
-    // A single warp owns the row, including multiple keys per lane. The
-    // saved FP32 probabilities must retain the reference reduction order.
-    local_max = antfly_row_warp_max(local_max);
-    float maximum = __shfl_sync(0xffffffffu, local_max, 0), local_sum = 0.0f;
+    __shared__ float warp_partials[32], block_total;
+    const float maximum = antfly_score_row_reduce<true>(local_max, warp_partials, &block_total);
+    float local_sum = 0.0f;
     for (unsigned int key = threadIdx.x; key < sequence; key += blockDim.x) {
         unsigned int distance = query > key ? query - key : key - query;
         bool valid = query_valid && (!mask || mask[(size_t)b * sequence + key] != 0) &&
@@ -1144,8 +1159,7 @@ extern "C" __global__ void termite_embedding_gemma2_training_softmax_f32(
         probabilities[base + key] = value;
         local_sum = __fadd_rn(local_sum, value);
     }
-    local_sum = antfly_row_warp_sum(local_sum);
-    float sum = __shfl_sync(0xffffffffu, local_sum, 0);
+    const float sum = antfly_score_row_reduce<false>(local_sum, warp_partials, &block_total);
     for (unsigned int key = threadIdx.x; key < sequence; key += blockDim.x)
         probabilities[base + key] = sum > 0.0f ? __fdiv_rn(probabilities[base + key], sum) : 0.0f;
 }

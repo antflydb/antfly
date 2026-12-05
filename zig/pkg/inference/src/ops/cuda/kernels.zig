@@ -11821,6 +11821,13 @@ pub const KernelModule = struct {
     /// No square allocation, extra rounding pass, or new device body is needed.
     /// Returns the actual submission count for the caller's operation counters.
     pub fn launchRowSoftmaxF32(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize) !usize {
+        return self.launchRowSoftmaxF32WithWideSchedule(ctx, output, input, rows, width, .warp_32);
+    }
+
+    pub const WideSoftmaxSchedule = enum { warp_32, register_block_1024 };
+
+    pub fn launchRowSoftmaxF32WithWideSchedule(self: *KernelModule, ctx: *context_mod.CudaContext, output: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, rows: usize, width: usize, wide_schedule: WideSoftmaxSchedule) !usize {
+        if (wide_schedule == .register_block_1024 and (width <= 1024 or width > 3072)) return error.InvalidCudaState;
         if (rows == 0 or width == 0 or width > 8192) return error.InvalidCudaState;
         const count = try checkedTensorElements(rows, width);
         _ = try toU32(count);
@@ -11832,6 +11839,10 @@ pub const KernelModule = struct {
             try self.launchPersistentRowSoftmaxF32(ctx, .{ output, input, .{} }, try toU32(rows), try toU32(width), false);
             return 1;
         }
+        const threads: u32 = switch (wide_schedule) {
+            .warp_32 => 32,
+            .register_block_1024 => 1024,
+        };
         const function = self.row_softmax_f32_warp32 orelse return error.CudaKernelUnavailable;
         try ctx.makeCurrent();
         var first: usize = 0;
@@ -11845,7 +11856,7 @@ pub const KernelModule = struct {
             var heads = try toU32(@max(groups, 1));
             var radius: u32 = 0;
             var params = launch_abi.addresses(.{ &pointers[0], &pointers[1], &pointers[2], &batch, &sequence, &heads, &radius });
-            try ctx.launchKernel(function, try toU32(if (groups == 0) live_rows else width), heads, 1, 32, 1, 1, 0, ctx.stream, &params, null);
+            try ctx.launchKernel(function, try toU32(if (groups == 0) live_rows else width), heads, 1, threads, 1, 1, 0, ctx.stream, &params, null);
             ctx.noteKernelLaunch();
             launches += 1;
             first += live_rows;

@@ -26047,6 +26047,17 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
     return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
 }
 
+/// Normalize freshly produced, independently owned F32 score rows in place.
+/// The persistent and block schedules both finish the maximum before writes.
+pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width: usize) !void {
+    if (cb.kind() != .cuda or width == 0 or width > 3072) return error.UnsupportedShape;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const tensor = tensorFromCt(scores);
+    try ensureF32(tensor);
+    if (!canMutateOwnedSourceF32(self, tensor) or tensor.elem_count % width != 0) return error.InvalidShape;
+    _ = try self.kernels.launchRowSoftmaxF32WithWideSchedule(&self.ctx, tensor.buffer, tensor.buffer, tensor.elem_count / width, width, if (width <= 1024) .warp_32 else .register_block_1024);
+}
+
 fn primSoftmaxOp(ctx: *anyopaque, input: CT, last_dim: u32) anyerror!CT {
     return primitiveSoftmaxOp(ctx, input, last_dim, .softmax);
 }

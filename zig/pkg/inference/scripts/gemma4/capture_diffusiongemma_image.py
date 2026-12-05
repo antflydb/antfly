@@ -62,7 +62,7 @@ def load_vision(checkpoint, device="cpu"):
 
 
 @contextlib.contextmanager
-def capture_stages(vision, positions, output):
+def capture_stages(vision, positions, output, full=(), projector=None, detail_layer=0):
     """Capture valid patch rows with the native test's sample stride."""
     if output is None:
         yield
@@ -70,12 +70,24 @@ def capture_stages(vision, positions, output):
 
     from transformers.models.gemma4 import modeling_gemma4
 
+    if not 0 <= detail_layer < len(vision.encoder.layers):
+        raise ValueError(f"vision layer index out of range: {detail_layer}")
     valid = (positions >= 0).all(-1).reshape(-1, positions.size(-2))
     stages = {}
 
     def save(name, tensor):
-        rows = tensor.reshape(*valid.shape, -1)[valid]
+        name = name.replace("layer0_", f"layer{detail_layer}_")
+        rows = (
+            tensor
+            if name in ("standardized", "normalized_pooled", "embeddings")
+            else tensor.reshape(*valid.shape, -1)[valid]
+        )
         stages[name] = rows.flatten()[::127].float().cpu().contiguous()
+        if name in full or (
+            name == f"layer{detail_layer}_attn_v_normalized"
+            and f"layer{detail_layer}_attn_v_operand" in full
+        ):
+            stages[name + ".full"] = rows.flatten().float().cpu().contiguous()
 
     with contextlib.ExitStack() as hooks:
 
@@ -90,10 +102,20 @@ def capture_stages(vision, positions, output):
                 )
             hooks.callback(handle.remove)
 
+        if projector is not None:
+            observe(
+                projector.embedding_pre_projection_norm,
+                "standardized",
+                input_value=True,
+            )
+            observe(projector.embedding_pre_projection_norm, "normalized_pooled")
+            observe(projector.embedding_projection, "embeddings")
         observe(vision.patch_embedder.input_proj, "linear")
-        first = vision.encoder.layers[0]
+        first = vision.encoder.layers[detail_layer]
         attn = first.self_attn
-        observe(first.input_layernorm, "positioned", input_value=True)
+        observe(
+            vision.encoder.layers[0].input_layernorm, "positioned", input_value=True
+        )
         observe(first.input_layernorm, "layer0_attn_norm")
         for name in ("q", "k", "v"):
             observe(getattr(attn, f"{name}_proj"), f"layer0_attn_{name}_linear")
@@ -112,7 +134,10 @@ def capture_stages(vision, positions, output):
             observe(layer, f"layer_{index}")
 
         rotate = modeling_gemma4.apply_multidimensional_rope
-        operands = iter(("layer0_attn_q_operand", "layer0_attn_k_operand"))
+        operands = iter(
+            [None] * (2 * detail_layer)
+            + ["layer0_attn_q_operand", "layer0_attn_k_operand"]
+        )
 
         def capture_rotary(*args, **kwargs):
             result = rotate(*args, **kwargs)
@@ -125,11 +150,22 @@ def capture_stages(vision, positions, output):
             patch.object(modeling_gemma4, "apply_multidimensional_rope", capture_rotary)
         )
         yield
-    stages["layer0_attn_v_operand"] = stages["layer0_attn_v_normalized"].clone()
+    stages[f"layer{detail_layer}_attn_v_operand"] = stages[
+        f"layer{detail_layer}_attn_v_normalized"
+    ].clone()
+    if f"layer{detail_layer}_attn_v_operand" in full:
+        stages[f"layer{detail_layer}_attn_v_operand.full"] = stages[
+            f"layer{detail_layer}_attn_v_normalized.full"
+        ].clone()
+    missing = [name for name in full if name + ".full" not in stages]
+    if missing:
+        raise ValueError(f"unknown full stage names: {missing}")
     save_file(stages, output)
 
 
-def capture(checkpoint, image_path, output, device="cpu", stages=None):
+def capture(
+    checkpoint, image_path, output, device="cpu", stages=None, full=(), detail_layer=0
+):
     config, vision, projector = load_vision(checkpoint, device)
     processor = AutoProcessor.from_pretrained(
         checkpoint, local_files_only=True
@@ -137,7 +173,10 @@ def capture(checkpoint, image_path, output, device="cpu", stages=None):
     with Image.open(image_path) as image:
         inputs = processor(images=[image.convert("RGB")], return_tensors="pt")
     positions = inputs["image_position_ids"].to(device)
-    with torch.inference_mode(), capture_stages(vision, positions, stages):
+    with (
+        torch.inference_mode(),
+        capture_stages(vision, positions, stages, full, projector, detail_layer),
+    ):
         vision_rows = vision(
             pixel_values=inputs["pixel_values"].to(device=device, dtype=torch.bfloat16),
             pixel_position_ids=positions,
@@ -160,5 +199,28 @@ if __name__ == "__main__":
         type=Path,
         help="Save sampled vision activations for native CUDA source comparison",
     )
+    parser.add_argument(
+        "--detail-layer",
+        type=int,
+        default=0,
+        help="Vision layer for attention and MLP intermediate capture",
+    )
+    parser.add_argument(
+        "--full-stage",
+        action="append",
+        default=[],
+        metavar="STAGE",
+        help="Save all valid coefficients for this stage with --stages",
+    )
     args = parser.parse_args()
-    capture(args.checkpoint, args.image, args.output, args.device, args.stages)
+    if args.full_stage and not args.stages:
+        parser.error("--full-stage needs --stages")
+    capture(
+        args.checkpoint,
+        args.image,
+        args.output,
+        args.device,
+        args.stages,
+        args.full_stage,
+        args.detail_layer,
+    )

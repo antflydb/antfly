@@ -94,26 +94,18 @@ fn headMajor(cb: *const ops.ComputeBackend, input: CT, batch: usize, sequence: u
     return cb.primReshape(transposed, &.{ @intCast(batch * heads * sequence), @intCast(dim) });
 }
 
-fn probabilities(cb: *const ops.ComputeBackend, scores: CT, sequence: usize) !CT {
-    if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
-    const width: u32 = @intCast(sequence);
-    const weights = if (width <= 1024)
-        try @import("../ops/cuda/cuda_compute.zig").persistentRowSoftmaxF32(cb, scores, width)
-    else
-        try cb.primSoftmax(scores, width);
-    return publish(cb, weights);
+pub fn padRows(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: CT, batch: usize, sequence: usize, physical: usize, width: usize) !CT {
+    if (physical < sequence) return error.InvalidShape;
+    const plane = try cb.trainingZeroF32(batch * physical * width, &.{ @intCast(batch * physical), @intCast(width) });
+    errdefer cb.free(plane);
+    for (0..batch) |index| {
+        if (!try cb.copyRows2D(a, plane, index * physical, input, index * sequence, sequence, width)) return error.SourceArithmeticUnavailable;
+    }
+    return plane;
 }
 
 fn paddedHeads(cb: *const ops.ComputeBackend, a: std.mem.Allocator, input: CT, batch: usize, sequence: usize, physical: usize, heads: usize, dim: usize) !CT {
-    const padded = if (physical != sequence) padded: {
-        const width = heads * dim;
-        const plane = try cb.trainingZeroF32(batch * physical * width, &.{ @intCast(batch * physical), @intCast(width) });
-        errdefer cb.free(plane);
-        for (0..batch) |index| {
-            if (!try cb.copyRows2D(a, plane, index * physical, input, index * sequence, sequence, width)) return error.SourceArithmeticUnavailable;
-        }
-        break :padded plane;
-    } else null;
+    const padded = if (physical != sequence) try padRows(cb, a, input, batch, sequence, physical, heads * dim) else null;
     defer if (padded) |t| cb.free(t);
     const rows = try headMajor(cb, padded orelse input, batch, physical, heads, dim);
     defer cb.free(rows);
@@ -130,15 +122,22 @@ fn keyPadding(cb: *const ops.ComputeBackend, a: std.mem.Allocator, sequence: usi
 }
 
 fn scoreProbabilities(cb: *const ops.ComputeBackend, q: CT, k: CT, padding: ?CT, rows: usize, physical: usize) !CT {
-    var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
-    defer cb.free(scores);
-    if (padding) |bias| scores = (try cb.addBiasRowsConsume(scores, bias, rows, physical)) orelse return error.SourceArithmeticUnavailable;
-    return probabilities(cb, scores, physical);
+    if (comptime !@import("build_options").enable_cuda) return error.SourceArithmeticUnavailable;
+    const normalized = block: {
+        var scores = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = q, .rhs = k, .transpose_rhs = true } })) orelse return error.SourceArithmeticUnavailable;
+        errdefer cb.free(scores);
+        if (padding) |bias| scores = (try cb.addBiasRowsConsume(scores, bias, rows, physical)) orelse return error.SourceArithmeticUnavailable;
+        try @import("../ops/cuda/cuda_compute.zig").sourceRowSoftmaxInPlace(cb, scores, physical);
+        break :block scores;
+    };
+    return publish(cb, normalized);
 }
 
 pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, key: CT, value: CT, batch: usize, sequence: usize, physical: usize, heads: usize, dim: usize) !CT {
     if (physical < sequence) return error.InvalidShape;
-    const q = try paddedHeads(cb, a, query, batch, sequence, sequence, heads, dim);
+    // Both physical axes and the full head batch select the source BF16 GEMM
+    // schedule. Changing only the last query tile can first diverge in layer 12.
+    const q = try paddedHeads(cb, a, query, batch, sequence, physical, heads, dim);
     defer cb.free(q);
     const k = try paddedHeads(cb, a, key, batch, sequence, physical, heads, dim);
     defer cb.free(k);
@@ -146,31 +145,21 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     defer cb.free(v);
     const mask = try keyPadding(cb, a, sequence, physical);
     defer if (mask) |t| cb.free(t);
+    try cb.checkExecutionControl();
+    const probs = try scoreProbabilities(cb, q, k, mask, batch * heads * physical, physical);
+    defer cb.free(probs);
+    const mixed = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
+    defer cb.free(mixed);
+    const shape = [_]i64{ @intCast(batch), @intCast(heads), @intCast(physical), @intCast(dim) };
+    const separated = try cb.primReshape(mixed, &shape);
+    defer cb.free(separated);
+    const transposed = try cb.primTranspose(separated, &.{ 0, 2, 1, 3 }, &shape);
+    defer cb.free(transposed);
+    const rows = try cb.primReshape(transposed, &.{ @intCast(batch * physical), @intCast(heads * dim) });
+    if (sequence == physical) return rows;
+    defer cb.free(rows);
     const result = (try cb.allocUninitF32Shape(&.{ @intCast(batch * sequence), @intCast(heads * dim) })) orelse return error.SourceArithmeticUnavailable;
     errdefer cb.free(result);
-    const groups: i64 = @intCast(batch * heads);
-    const qshape = [_]i64{ groups, @intCast(sequence), @intCast(dim) };
-    // Keep the source head batch and padded key reduction. Tiling query rows
-    // bounds score storage without splitting individual reductions or heads.
-    var start: usize = 0;
-    while (start < sequence) {
-        try cb.checkExecutionControl();
-        const count = @min(sequence - start, 1024);
-        const tile = try cb.primSlice(q, &.{ 0, @intCast(start), 0 }, &.{ groups, @intCast(start + count), @intCast(dim) }, &.{ 1, 1, 1 }, &qshape);
-        defer cb.free(tile);
-        const probs = try scoreProbabilities(cb, tile, k, mask, batch * heads * count, physical);
-        defer cb.free(probs);
-        const mixed = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
-        defer cb.free(mixed);
-        const mshape = [_]i64{ @intCast(batch), @intCast(heads), @intCast(count), @intCast(dim) };
-        const separated = try cb.primReshape(mixed, &mshape);
-        defer cb.free(separated);
-        const transposed = try cb.primTranspose(separated, &.{ 0, 2, 1, 3 }, &mshape);
-        defer cb.free(transposed);
-        const rows = try cb.primReshape(transposed, &.{ @intCast(batch * count), @intCast(heads * dim) });
-        defer cb.free(rows);
-        for (0..batch) |b| if (!try cb.copyRows2D(a, result, b * sequence + start, rows, b * count, count, heads * dim)) return error.SourceArithmeticUnavailable;
-        start += count;
-    }
+    for (0..batch) |b| if (!try cb.copyRows2D(a, result, b * sequence, rows, b * physical, sequence, heads * dim)) return error.SourceArithmeticUnavailable;
     return result;
 }
