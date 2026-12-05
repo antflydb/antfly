@@ -859,3 +859,26 @@ ANTFLY_DIFFUSIONGEMMA_EXPERT_SUMS="$SUMS" \
   zig build test-inference-focused -Dpjrt=false -Doptimize=fast \
   '-Dtest-filter=CUDA grouped expert sums against the reference capture'
 ```
+
+### Joint CUDA first-refinement arithmetic
+
+The canonical CUDA capture uses the pinned BF16 checkpoint, an 11-token prompt and a 256-token random canvas. On the NVIDIA GB10, the first encoder/decoder layer already reproduced the reference expert gate, up, activation product and down projections with source BF16 dense projections, normalization, rotary frequencies and attention. Matching router softmax, tied expert ordering and selected-probability normalization improved the final first-logit comparison from 55 to 102 matching argmaxes. Matching both the router and grouped-expert reductions raised agreement to 256/256. The instrumented run selected all routes autonomously. All 1,025,280 router probabilities and 64,080 ordered expert IDs and scaled weights matched the reference across the 30 encoder and 30 decoder layers. [Per-layer routing](diffusiongemma-cuda-autonomous-router-depth.csv) · [Layer-zero boundaries](diffusiongemma-cuda-autonomous-layer-zero.csv) · [Selected expert projections](diffusiongemma-cuda-autonomous-layer-zero-experts.csv)
+
+| First-pass configuration | Matching canvas argmaxes | FP32 logit relative L2 |
+|---|---:|---:|
+| Source projections, RMS, rotary, attention and original expert reduction | 55/256 | 0.272692 |
+| Above with reference router ordering and normalization | 102/256 | 0.231278 |
+| Above with reference grouped expert reduction | 256/256 | <0.0000005 |
+| Ordinary projections, warp attention softmax and reference router | 169/256 | 0.248306 |
+| Above with reference grouped expert reduction | 125/256 | 0.261272 |
+
+The model-specific CUDA opt-in is `ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1`. It prepares a cuBLAS BF16 provider when loading the model and selects the combined numerical operations for standalone and resident generation. Its persistent attention softmax handles up to 1,024 keys. Greater widths use the ordinary softmax. The test compares 67,108,864 output logits after the native forward pass. The following commands regenerate the fixture and compare it on the same device. Run from `zig/pkg/inference` with `CHECKPOINT` pointing to the downloaded Google checkpoint at revision `cd40195554d3cfcb56f34b9adfb66efc790ed5b6`, `MODEL` to the corresponding BF16 GGUF and `FIXTURE` to an absolute output path.
+
+```sh
+python3 scripts/gemma4/capture_diffusiongemma_refinement.py "$CHECKPOINT" "$FIXTURE" --device cuda:0
+ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1 \
+ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF="$MODEL" \
+ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT="$FIXTURE" \
+  zig build test-inference-focused -Dcuda=true -Dpjrt=false -Doptimize=fast \
+  '-Dtest-filter=DiffusionGemma whole text model first refinement'
+```

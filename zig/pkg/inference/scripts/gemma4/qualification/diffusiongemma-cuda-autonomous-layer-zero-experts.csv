@@ -1,0 +1,9 @@
+side,operation,selected_expert_calls,different,count,relative_l2
+encoder,gate,40,0,61952,0.000000000000
+encoder,up,40,0,61952,0.000000000000
+encoder,gated,40,0,61952,0.000000000000
+encoder,down,40,0,247808,0.000000000000
+decoder,gate,71,0,1441792,0.000000000000
+decoder,up,71,0,1441792,0.000000000000
+decoder,gated,71,0,1441792,0.000000000000
+decoder,down,71,0,5767168,0.000000000000
