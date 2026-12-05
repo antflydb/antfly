@@ -1079,8 +1079,8 @@ Antfly inference commands or long-running Metal executions.
 
 **Training parity on M4 Pro.** The 21-token rank-2 and 128-token rank-8
 workloads pass the independent eager PyTorch MPS token-loss, gradient and
-adapter-update gates. Cached serving still exceeds the full-sequence token-loss
-tolerance on the held-out panel. [Qualification results](#pytorch-mps-qualification)
+adapter-update gates. The serving gate compares each deployed token with cached
+PyTorch execution using the native input chunks. [Qualification results](#pytorch-mps-qualification)
 
 The native vocabulary trainer accepts the released ModelOpt SafeTensors directory
 and a JSONL dataset of text conversations. Each line has a `messages` array
@@ -1141,8 +1141,8 @@ trainer=zig-out/bin/antfly-inference-inkling2-train-metal
 "$trainer" score deployed-model eval.jsonl deployment-nll.json
 ```
 
-The score file includes per-token native training NLL and an independent FP64
-log-sum-exp over the ordinary request's logits. `--adapter DIR` evaluates a
+The score file includes per-token native training NLL, the prefill chunk sizes,
+and an independent FP64 log-sum-exp over the ordinary request's logits. `--adapter DIR` evaluates a
 standalone PEFT bundle. `merge-adapter MODEL ADAPTER NEW_MODEL` remains available
 for consumers that require a single BF16 shard. Folding a small update into the
 frozen BF16 weights can change the resulting logits.

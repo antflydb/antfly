@@ -242,9 +242,7 @@ pub const Layer = struct {
         const start = std.math.cast(u32, append.sequence.committed_tokens) orelse return error.InvalidShape;
         const rows = std.math.cast(u32, range.visible_end - start) orelse return error.InvalidShape;
         const q = workspace.projected;
-        var next_inputs = inputs;
-        next_inputs.logical_rows = start + rows;
-        try self.projectInputs(runtime, text, rows, next_inputs, q);
+        try self.projectInputs(runtime, text, rows, inputs, q);
         try self.normalizeHeads(runtime, text, rows, start, q.query, q.relative, workspace.normalized_query, workspace.normalized_relative);
         // No causal query reads a relative distance outside this staged range.
         // Preserve the full plane for diagnostics and calibrated reductions.
@@ -286,7 +284,7 @@ pub const Layer = struct {
             .clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
         }, workspace.attention_scratch, workspace.heads);
-        try self.project(inputs.adapter_scratch, runtime, .out, rows, start + rows, layout.projectionWidth(text, .q), text.hidden_size, workspace.heads, output);
+        try self.project(inputs.adapter_scratch, runtime, .out, rows, inputs.logical_rows, layout.projectionWidth(text, .q), text.hidden_size, workspace.heads, output);
     }
 
     fn project(self: *const Layer, scratch: ?*const Tensor, runtime: *metal.RawMetalDecodeRuntime, key: Weight, rows: u32, logical_rows: u32, in: u32, out: u32, input: *const Tensor, output: *Tensor) !void {

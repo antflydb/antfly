@@ -54564,7 +54564,7 @@ pub const DenseBf16Projection = struct {
     /// Byte weights ordinarily use GGUF Q8_0. A four-block tile instead
     /// stores its four F16 scales followed by 32 interleaved signed quartets.
     interleaved_q8_0: bool = false,
-    /// Include the cached prefix when selecting a reduction for appended rows.
+    /// Full input rows for a tiled matrix product. Zero uses the physical rows.
     logical_rows: u32 = 0,
     /// Use the calibrated FP32 reduction for text projections.
     ordered_dot: bool = false,
@@ -54754,7 +54754,9 @@ test "Metal dense BF16 projection preserves short and split reduction boundaries
     try matrix.uploadBytes(std.mem.sliceAsBytes(weights));
     // 2^26 + 1 rounds back to 2^26 in FP32. Move the cancellation
     // between lanes or across a 160-element partial product boundary.
-    for ([_]u32{ 1, 18, 192 }, [_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 } }) |rows, expected| {
+    // A single cached input keeps the short reduction after a long prefix.
+    // A one-row tile from teacher forcing can retain the full matrix reduction.
+    for ([_]u32{ 1, 18, 192, 1 }, [_]u32{ 0, 0, 0, 192 }, [_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 1, 1 } }) |rows, logical_rows, expected| {
         const input = try a.alloc(u16, rows * k);
         defer a.free(input);
         @memset(input, 0);
@@ -54772,7 +54774,7 @@ test "Metal dense BF16 projection preserves short and split reduction boundaries
         try source.uploadBytes(std.mem.sliceAsBytes(input));
         var scores = try MetalTensor.deviceAllocateTyped(a, runtime, .f32, .shared, &.{@intCast(rows * n)});
         defer scores.deinit();
-        const projection: DenseBf16Projection = .{ .rows = rows, .input_width = k, .output_width = n, .ordered_dot = true };
+        const projection: DenseBf16Projection = .{ .rows = rows, .logical_rows = logical_rows, .input_width = k, .output_width = n, .ordered_dot = true };
         try beginFrame(runtime);
         errdefer cancelFrame(runtime) catch {};
         try projection.encode(runtime, &source, &matrix, &scores);

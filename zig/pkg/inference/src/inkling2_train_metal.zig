@@ -71,6 +71,7 @@ const Batch = struct {
         var request: decoder.Request = undefined;
         try request.initWithPlan(alloc, model, try decoder.RequestPlan.initPrefill(model, @intCast(tokens.len), chunk));
         defer request.deinit();
+        request.teacher_forced = true;
         var offset: usize = 0;
         while (offset < first) {
             const count: usize = if (first - offset >= chunk) chunk else 1;

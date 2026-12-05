@@ -183,6 +183,7 @@ fn sequenceReadout(checkpoints: *T, model: *decoder.Decoder, tokens: []const u32
     var req: decoder.Request = undefined;
     try req.initWithPlan(std.heap.c_allocator, model, try plan.withPrefillTail(model, @intCast(tokens.len % chunk)));
     defer req.deinit();
+    req.teacher_forced = true;
     req.visit_trace = capture;
     req.expert_trace = expert_trace;
     const features = try checkpoints.tensor(.i16, supervised * width);

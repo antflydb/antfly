@@ -623,6 +623,8 @@ pub const PrefixPart = union(enum) {
 pub const ExpertState = @import("../finetune/sequence_metal_tape.zig").ExpertState;
 
 pub const Request = struct {
+    /// Preserve the training reduction schedule when its reference sequence is tiled.
+    teacher_forced: bool = false,
     expert_trace: ?[]ExpertState = null,
     visit_trace: ?[]Tensor = null,
     first_layer_trace: ?*[21]Tensor = null,
@@ -739,7 +741,9 @@ pub const Request = struct {
         const binding = try self.state.binding(pending, .{ .group = op.group, .slot = op.slot });
         var attention_work = work.attention.bind(local);
         attention_work.full_relative_logits = first_trace != null;
+        const projection_rows = if (self.teacher_forced) @as(u32, @intCast(pending.sequence.committed_tokens)) + work.stack.rows else work.stack.rows;
         try layer.attention.encode(runtime, text, pending, .{
+            .logical_rows = projection_rows,
             .adapter_scratch = if (work.adapter_scratch) |*scratch| scratch else null,
             .query = destinations[0],
             .key = if (local and !looped) destinations[0] else destinations[1],
@@ -788,7 +792,7 @@ pub const Request = struct {
         var saved_gate = if (first_trace != null) try Tensor.deviceAllocateTyped(self.allocator, runtime, .i16, .private, &.{@intCast(work.get(.gate_up).elemCount())}) else null;
         defer if (saved_gate) |*gate| gate.deinit();
         const gate_up = if (saved_gate) |*gate| gate else work.get(.gate_up);
-        try layer.experts.encode(runtime, text, work.stack.rows, @as(u32, @intCast(pending.sequence.committed_tokens)) + work.stack.rows, work.get(.normalized), work.get(.router), .{
+        try layer.experts.encode(runtime, text, work.stack.rows, projection_rows, work.get(.normalized), work.get(.router), .{
             .selected = work.get(.selected),
             .weights = work.get(.route_weights),
             .gate_up = gate_up,
