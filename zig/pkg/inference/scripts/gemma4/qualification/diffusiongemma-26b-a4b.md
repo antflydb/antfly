@@ -796,6 +796,12 @@ With `ANTFLY_DIFFUSIONGEMMA_CUDA_BF16_ATTENTION=1`, the native CUDA adapter repe
 
 The same native executable also ran the whole BF16 checkpoint twice on the 11-token prompt and its original random 256-token canvas, with autonomous routing each time. The ordinary configuration had a first-pass relative L2 of 0.260621 and 159/256 matching argmaxes. Selecting the exact batched products in isolation gave 0.356832 and 159/256. The full-checkpoint gate remains 0.03. The measured mode is opt-in. [Native and direct cuBLAS receipts](diffusiongemma-cuda-batched-attention.json)
 
+### CUDA attention probability reduction
+
+The native CUDA attention softmax can use the existing persistent row kernel for up to 1,024 keys. Set `ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX=1` to select it. The kernel matched all 1,936 encoder and 1,093,632 decoder probabilities in the frozen layer-zero input after BF16 publication. A device replay that substituted the fast exponential or fast division differed on 28 or 5 decoder entries respectively. To run the frozen check, use the two attention fixture files and the focused test above with both CUDA attention options enabled.
+
+On the full autonomous 11-prompt-token, 256-canvas-token checkpoint, the warp softmax with ordinary attention products improved relative L2 from 0.260621 to **0.226547** and argmax agreement from 159 to **169/256**. With the BF16 batched products selected too, L2 was 0.293158 with 140/256 matches. The native binaries reproduced all 67,108,864 diagnostic logits for their respective settings. All full-checkpoint results exceed the 0.03 gate. [Native executable, fixture hashes, FP32 errors and output digests](diffusiongemma-cuda-native-warp-softmax.json)
+
 ### Public Metal CLI first refinement
 
 The public CLI can select the source-arithmetic provider for a single `antfly inference generate` invocation. Build the provider with the clang command above and set `provider` to the resulting absolute library path. Set `model_dir` to the native BF16 model directory, `config_dir` to the Google checkpoint configuration directory and `scratch` to a writable directory with space for both 256 MiB logit buffers. Run from the repository root with the Transformers MPS reference environment installed.

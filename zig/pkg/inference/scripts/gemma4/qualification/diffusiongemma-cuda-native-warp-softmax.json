@@ -1,0 +1,64 @@
+{
+  "source_revision": "8b32ca1e3f",
+  "device": "NVIDIA GB10",
+  "native_test_sha256": "17bfc8667b0c10af7a0c10ec41eb8d948f6f60aa36f0bf99e556ff3d84d121da",
+  "first_refinement_fixture_sha256": "f34e529416f3953bc9ac2b9d18860e981795b5388a0bc541b11d4fb66b86d889",
+  "kernel": "termite_gliner25_softmax_f32",
+  "frozen_probabilities": {
+    "encoder": {
+      "compared": 1936,
+      "different": 0
+    },
+    "decoder": {
+      "compared": 1093632,
+      "different": 0
+    }
+  },
+  "native_first_refinement": {
+    "ordinary": {
+      "argmax_matches": 169,
+      "logits": 67108864,
+      "different_elements": 66574416,
+      "max_abs": 11.242426872253418,
+      "relative_l2": 0.2265465808975468,
+      "actual_sha256": "8d01fb27f7adcc942a00c74774f161fec16c097616d3c4520101cc11237da1f2",
+      "reference_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76"
+    },
+    "vendor": {
+      "argmax_matches": 140,
+      "logits": 67108864,
+      "different_elements": 66709210,
+      "max_abs": 14.571521043777466,
+      "relative_l2": 0.29315801755040755,
+      "actual_sha256": "d90274197a45f9373f1292aed4954185633cd24bf85fd68dea72e7dcb43ad170",
+      "reference_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76"
+    }
+  },
+  "diagnostic_softmax_variants": {
+    "ordinary_exp_rn_div": [
+      0,
+      0
+    ],
+    "fast_exp_rn_div": [
+      0,
+      28
+    ],
+    "ordinary_exp_fast_div": [
+      0,
+      5
+    ],
+    "fast_exp_fast_div": [
+      0,
+      28
+    ]
+  },
+  "diagnostic_vendor_with_router_softmax": {
+    "argmax_matches": 97,
+    "logits": 67108864,
+    "different_elements": 66763086,
+    "max_abs": 12.559614658355713,
+    "relative_l2": 0.3401386675247663,
+    "actual_sha256": "e1f5db1cb11aa351f9b05e862326e255e3b21470057aec65e24667d4139a81f9",
+    "reference_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76"
+  }
+}
