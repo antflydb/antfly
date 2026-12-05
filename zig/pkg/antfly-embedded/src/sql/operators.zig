@@ -3374,7 +3374,8 @@ pub const Grouped = struct {
     }
     pub fn mergeExactSelected(self: *Grouped, source: *Grouped, ordinal_base: u64, selection: ?[]const usize) !void {
         if (selection != null and source.external != null) return error.InvalidSqlBackendResponse;
-        if (self.failed or self.finished or self.specs.len != source.specs.len) return error.InvalidSqlBackendResponse;
+        if (self.failed or self.finished or source.failed or self.specs.len != source.specs.len) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         var arena = std.heap.ArenaAllocator.init(self.backing);
         defer arena.deinit();
         if (source.external != null) {
@@ -3567,6 +3568,8 @@ pub const Grouped = struct {
         return self.exportPartialAt(external, 0);
     }
     pub fn exportPartialAt(self: *Grouped, external: *@import("spill_grouped.zig").Grouped, ordinal_base: u64) !void {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         var scratch = std.heap.ArenaAllocator.init(self.backing);
         defer scratch.deinit();
         for (self.groups.items, 0..) |group, index| {
@@ -7341,5 +7344,9 @@ test "grouped partial output failure is terminal across readers" {
         try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextPartialResult(a));
         try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
         try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResult(a));
+        const destination = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer destination.deinit();
+        try std.testing.expectError(error.InvalidSqlBackendResponse, destination.mergeExact(group, 0));
+        try std.testing.expect(!destination.failed);
     }
 }
