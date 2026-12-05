@@ -42,9 +42,7 @@ def named_maps(resources):
             return
         visited.add(key)
         if kind == "resources":
-            for font in (
-                obj.get("/Font", {}).get_object().values() if "/Font" in obj else ()
-            ):
+            for font in obj["/Font"].values() if "/Font" in obj else ():
                 visit(font, "font")
             for x in obj["/XObject"].values() if "/XObject" in obj else ():
                 form = x.get_object()
@@ -74,7 +72,10 @@ def inventory(binary, path, out):
     r = PdfReader(path)
     root = r.trailer["/Root"]
     result = subprocess.run(
-        [binary, "dump-analysis", path, out, "page"], capture_output=True, timeout=120
+        [binary, "dump-analysis", path, out, "page"],
+        capture_output=True,
+        check=False,
+        timeout=120,
     )
     if result.returncode:
         return {
@@ -88,10 +89,7 @@ def inventory(binary, path, out):
         fonts = named_maps(p.get("/Resources"))
         diag = n["diagnostics"]
         annots = (
-            Counter(
-                str(a.get_object().get("/Subtype"))
-                for a in p.get("/Annots", []).get_object()
-            )
+            Counter(str(a.get_object().get("/Subtype")) for a in p["/Annots"])
             if "/Annots" in p
             else {}
         )

@@ -158,3 +158,89 @@ ANTFLY_PDF_TAGGED_1040="$PRIVATE_DIR/form1040-2024.pdf" \
 ANTFLY_PDF_ROUTE_MANIFEST="$PRIVATE_DIR/reader-route-pages.json" \
 uv run --project e2e/antfly --with pypdf==7.2.0 pytest -q e2e/antfly/test_pdf_xref_publication.py
 ```
+
+### Follow-up on independently labeled pages
+
+The two National Archives scans have no native text. Separate controls add one
+invisible session heading to the same JPEG without re-encoding its pixels. A
+database test verified that automatic OCR sent all four pages to the reader.
+The comparison below used the original scan pixels and manually selected crops
+on a warm M4 Max Metal service running LightOnOCR-3-0.8B, Antfly 0.3.8-rc.6,
+with 2,048 output tokens per request. Labels and regions were fixed before
+reading. GPU time covers decoder frames only. Each row is one observation.
+
+| Page | Reader input | Calls | Phrases | Exact numbers | Wall seconds | Decoder GPU seconds |
+|---|---|---:|---:|---:|---:|---:|
+| Civil Rights Act | Full page | 1 | Truncated | Truncated | 23.73 | 12.10 |
+| Civil Rights Act | Two regions | 2 | 2/2 | 2/3 | 1.62 | 0.71 |
+| Voting Rights Act | Full page | 1 | 1/2 | 2/3 | 6.89 | 3.72 |
+| Voting Rights Act | Two regions | 2 | 2/2 | 3/3 | 2.16 | 1.09 |
+
+At 512 output tokens both full pages truncated. The regional reads succeeded
+with the same label counts. Each pair of regions recovered its labels without
+duplicating a phrase. Appending both regions to the control's partial native
+text duplicated its session heading on both pages. The measured benefit applies
+to selected regions; a production region selector still needs to demonstrate
+coverage of the rest of each page and suppress overlaps by location.
+
+Use the National Archives scans as `civil-rights.jpg` and `voting-rights.jpg`
+in a local directory. The runner checks both SHA-256 digests. The source pages
+provide the transcripts used to check the labels.
+[Civil Rights Act](https://www.archives.gov/milestone-documents/civil-rights-act) ·
+[Voting Rights Act](https://www.archives.gov/milestone-documents/voting-rights-act)
+
+```sh
+curl -fL https://www.archives.gov/files/milestone-documents/images/doc-097-big.jpg -o "$DIR/civil-rights.jpg"
+curl -fL https://www.archives.gov/files/milestone-documents/images/doc-100-big.jpg -o "$DIR/voting-rights.jpg"
+uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/archive_reader_trial.py "$DIR" --prepare-pdfs
+# Start a dedicated warm local reader with ANTFLY_BENCH_LIGHTONOCR3=1 and capture stderr in READER_LOG.
+uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/archive_reader_trial.py \
+  "$DIR" --port "$PORT" --server-log "$READER_LOG" --cap 2048
+```
+
+### Tagged retrieval and reference rendering
+
+The optional integration test uses a pinned, single-page W3C tagged document.
+It checks the nested heading, list and paragraph structure against parent-tree
+entries, text-show operands, native run bytes and citation spans. The candidate
+goes into a partial document-unit seed alongside the original PDF. The real
+chunker and full-text index retrieve a numbered item, and the published unit
+retains its right-column boxes. An account fixture compares both orders using
+the same 40-character chunk size. Only the tagged order keeps the account
+heading with its balance. A loose footnote exercises native fallback.
+This qualifies the experiment; native tagged reading order remains opt-in to
+the development runner.
+[W3C PDF reading-order example](https://www.w3.org/WAI/WCAG22/working-examples/pdf-reading-order/reading-order-2cols-word.pdf)
+
+Set `ANTFLY_PDF_TAGGED_WORD` to the downloaded W3C PDF and
+`ANTFLY_PDF_ROUTE_MANIFEST="$DIR/routes.json"` alongside the binary paths in
+the pytest command above. A digest check guards the real tagged example.
+
+The manual **Offline PDF reference comparison** workflow verifies both Apache
+JARs, disables networking for the comparison, and limits it to five minutes
+and 2 GiB. Its artifact contains per-page engine text and expected text,
+per-case wall time and, on Linux, peak process RSS. The geometry control checks
+a thin rule, adjacent whitespace, an inverted image, a nonzero crop origin and
+a quarter-turn against fixed page coordinates in both PDFBox and Antfly. The
+text suite also distinguishes genuinely overpainted bold from two identical
+labels in separate cells and checks a separately positioned combining accent.
+Tika duplicates the untagged bold label under the pinned settings.
+
+### Predefined CMaps, secondary content and damaged files
+
+Run `inventory_pdf_evidence.py BINARY FILE...` with pypdf 7.2.0 on selected
+local PDFs. It records named CMap dependencies in page and form resources
+alongside native mapping diagnostics. A resource declaration alone does not
+show that a failed glyph used that font. Unknown coverage is reported as null.
+
+We inspected nine pages from seven PDFs: two Grepstein pages with previously
+incomplete OCR, the two Archives scans, the W3C page, NASA's two-page SM3A
+report and the two-page 2024 Form 1040. None declared an external non-Identity
+CMap. The tax form had unknown glyph coverage, XFA, and 141 widget references.
+Those observations support keeping form values, attachments and annotation
+contents outside ordinary page search. An opt-in secondary-content producer
+would need its own provenance, access controls, recursion and size budgets.
+Require a real missing search term tied to a named map before bundling that
+map. For broader xref repair, require a failing original, a known current
+revision, a bounded recovery cost and tests excluding superseded or deleted
+objects before enabling a new repair rule.

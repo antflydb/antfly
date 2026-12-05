@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -57,8 +58,25 @@ def compare(java, binary, jars, out, tessdata=None):
     config = out / "tika.xml"
     config.write_text(CONFIG)
 
-    def invoke(case, name, *args):
+    peak_rss = {}
+
+    def measured(case, engine, args, *, check, **kwargs):
+        if sys.platform != "linux" or not Path("/usr/bin/time").is_file():
+            return subprocess.run(args, check=check, **kwargs)
+        # GNU time measures this child alone, including its JVM. RUSAGE_CHILDREN
+        # would leak a previous case's high-water mark into subsequent results.
+        usage = out / f"{case}-{engine}.rss"
         result = subprocess.run(
+            ["/usr/bin/time", "-o", usage, "-f", "%M", *args], check=check, **kwargs
+        )
+        if result.returncode == 0:
+            peak_rss[case, engine] = int(usage.read_text().strip()) * 1024
+        return result
+
+    def invoke(case, name, *args):
+        result = measured(
+            case,
+            name,
             [java, "-Xmx256m", "-Djava.awt.headless=true", "-jar", jars[name], *args],
             check=False,
             capture_output=True,
@@ -141,7 +159,9 @@ def compare(java, binary, jars, out, tessdata=None):
         (out / f"{case}-tika.log").write_bytes(b"")
         (out / f"{case}-pdfbox.log").write_bytes(b"")
         started = time.monotonic()
-        result = subprocess.run(
+        result = measured(
+            case,
+            "pdfbox",
             [
                 java,
                 "-Xmx256m",
@@ -177,8 +197,12 @@ def compare(java, binary, jars, out, tessdata=None):
         tika_seconds = time.monotonic() - started
         analysis = out / (case + ".json")
         started = time.monotonic()
-        subprocess.run(
-            [binary, "dump-analysis", path, analysis, "page"], check=True, timeout=30
+        measured(
+            case,
+            "antfly",
+            [binary, "dump-analysis", path, analysis, "page"],
+            check=True,
+            timeout=30,
         )
         analyzed = json.loads(analysis.read_text())["pages"]
         native = [page["text"] for page in analyzed]
@@ -217,6 +241,11 @@ def compare(java, binary, jars, out, tessdata=None):
             "tika": tika_seconds,
         }
         report[case] = {"sha256": hashlib.sha256(data).hexdigest(), "engines": {}}
+        report[case]["oracle_pages"] = expected
+        report[case]["peak_rss_bytes"] = {
+            engine: peak_rss.get((case, engine))
+            for engine in ("antfly", "pdfbox", "tika")
+        }
         report[case]["pdfbox_page_count"] = count
         report[case]["pdfbox_elapsed_seconds"] = pdfbox_seconds
         for name, extracted in (

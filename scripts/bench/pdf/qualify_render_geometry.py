@@ -17,8 +17,8 @@
 
 import subprocess
 
-from PIL import Image, ImageStat
 from page_fixtures import pdf
+from PIL import Image, ImageStat
 from xref_fixtures import stream
 
 
@@ -78,7 +78,7 @@ def compare(binary, java, jar, out):
                     f"{label}: wrong cropped and rotated dimensions {image.size}"
                 )
 
-            def mean(box):
+            def mean(box, image=image):
                 return ImageStat.Stat(
                     image.crop(tuple(round(v * 2) for v in box))
                 ).mean[0]

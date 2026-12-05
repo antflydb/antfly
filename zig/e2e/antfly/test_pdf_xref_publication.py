@@ -611,14 +611,15 @@ def test_tagged_page_seed_reaches_native_chunks_and_search(
     stateful_api, tmp_path, monkeypatch
 ):
     import hashlib
-    from test_artifacts import _provision_artifact_full_text, _manifest_ready
+
+    from test_artifacts import _manifest_ready, _provision_artifact_full_text
 
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[3] / "scripts/bench/pdf")
     )
+    from page_fixtures import tagged_page
     from qualify_pages import analyze
     from tagged_order_trial import tagged_order
-    from page_fixtures import tagged_page
 
     api = stateful_api
     table = f"tagged_chunks_{time.time_ns()}"
@@ -676,16 +677,18 @@ def test_tagged_page_seed_reaches_native_chunks_and_search(
         assert all(
             item.get("outcome") == "accepted" for item in written.get("seeds", [])
         ), written
-        manifest = wait_until(lambda: _manifest_ready(api, table, key), timeout_s=20)
+        manifest = wait_until(
+            lambda key=key: _manifest_ready(api, table, key), timeout_s=20
+        )
         assert manifest, written
         term = {
             "word": "malesuada",
             "accounts": "West",
             "native": "West",
-            "fallback": "footnote",
+            "fallback": "Loose",
         }[key]
 
-        def matching_chunks():
+        def matching_chunks(key=key, term=term):
             response = api.query_table(
                 table,
                 {
@@ -723,8 +726,14 @@ def test_tagged_page_seed_reaches_native_chunks_and_search(
             assert by_span[tuple(region["span"])] == pytest.approx(region["bbox"])
         if key == "word":
             assert any(literal in c for c in chunks), chunks
+            owners = r.trailer["/Root"]["/StructTreeRoot"]["/ParentTree"]["/Nums"][
+                1
+            ].get_object()
+            owners[0] = owners[1]
+            declined, reason = tagged_order(r, r.pages[0], native)
+            assert reason != "accepted" and declined is native
         if key == "fallback":
-            assert any("footnote" in c for c in chunks), chunks
+            assert any("Loose" in c for c in chunks), chunks
         if key == "native":
             assert not any("West account" in c and "1042.75" in c for c in chunks)
         if key == "accounts":
