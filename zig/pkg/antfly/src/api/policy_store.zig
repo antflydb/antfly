@@ -99,6 +99,10 @@ pub const Store = struct {
     state_lock: std.atomic.Mutex = .unlocked,
     persistence: ?job_state.Persistence = null,
     term: std.atomic.Value(u64) = .init(0),
+    /// Set on nodes without a metadata replica that receive the rows from
+    /// the metadata leader (`policy_evidence`): their mutations go to the
+    /// leader instead of changing only this node.
+    remote: std.atomic.Value(bool) = .init(false),
     applied: [hooks.count]?[32]u8 = @splat(null),
     error_buf: [hooks.count][message_cap]u8 = undefined,
     error_len: [hooks.count]u8 = @splat(0),
@@ -193,7 +197,7 @@ pub const Store = struct {
     /// Takes the mutation lock and brings the registry up to the committed
     /// row. Every `ready` must be followed by `commit` or `abort`.
     pub fn prepare(self: *Store, reg: *Registry, arena: std.mem.Allocator, id: hooks.Id) !Mutation {
-        const persistence = self.persistence orelse return .local;
+        const persistence = self.persistence orelse return if (self.remote.load(.acquire)) .not_leader else .local;
         if (self.term.load(.acquire) == 0) return .not_leader;
         platform_sync.lockYielding(&self.mutation_lock);
         errdefer self.mutation_lock.unlock();
@@ -207,6 +211,20 @@ pub const Store = struct {
         };
         if (current) |bytes| self.applyRow(reg, id, bytes) else try resetHook(reg, id);
         return .ready;
+    }
+
+    /// Every committed row, read through the leader; `error.NotLeader` on
+    /// a follower. For nodes without a replica (see `policy_evidence`).
+    pub fn committedRows(self: *Store, arena: std.mem.Allocator) ![]const Row {
+        const persistence = self.persistence orelse return error.NotLeader;
+        var rows: std.ArrayList(Row) = .empty;
+        for (std.enums.values(hooks.Id)) |id| {
+            var key_buf: [64]u8 = undefined;
+            const key = keyFor(&key_buf, id);
+            const value = (try persistence.get(arena, key)) orelse continue;
+            try rows.append(arena, .{ .key = try arena.dupe(u8, key), .value = value });
+        }
+        return rows.items;
     }
 
     pub fn abort(self: *Store) void {
@@ -604,4 +622,35 @@ test "policy store replicates table and agent policies and leaves extension poli
     const after = try follower_reg.scopedInfo(arena, id);
     try testing.expectEqual(@as(usize, 1), after.len);
     try testing.expectEqual(policy.registry.Origin.extension, after[0].scope.origin);
+}
+
+test "policy store serves committed rows to nodes without a replica, which refuse local changes" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var meta: FakeMetadata = .{};
+    defer meta.deinit();
+
+    var leader_reg = try Registry.init(testing.allocator);
+    defer leader_reg.deinit();
+    var leader: Store = .{};
+    leader.attach(meta.persistence());
+    leader.setLeadership(3);
+    try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, .storage_split_shard));
+    try testing.expect((try leader_reg.install(.storage_split_shard, .shadow, "late", "if s.size_pct > 200 and s.shards_left > 0 then split else keep")).ok());
+    try testing.expectEqual(Commit.committed, try leader.commit(&leader_reg, arena, .storage_split_shard));
+
+    // A data-only node has no replica: without the remote flag it keeps the
+    // standalone behavior, with it every change goes to the leader.
+    var data_reg = try Registry.init(testing.allocator);
+    defer data_reg.deinit();
+    var data: Store = .{};
+    try testing.expectError(error.NotLeader, data.committedRows(arena));
+    try testing.expectEqual(Mutation.local, try data.prepare(&data_reg, arena, .agent_stop_check));
+    data.remote.store(true, .release);
+    try testing.expectEqual(Mutation.not_leader, try data.prepare(&data_reg, arena, .agent_stop_check));
+
+    // The exchange reply carries the leader's committed rows.
+    data.sync(&data_reg, try leader.committedRows(arena));
+    try testing.expectEqualStrings("late", (try data_reg.info(arena, .storage_split_shard)).shadow.?.name);
 }

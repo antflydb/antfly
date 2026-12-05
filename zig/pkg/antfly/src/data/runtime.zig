@@ -9257,6 +9257,11 @@ pub const DataServer = struct {
                 if (raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
             }
         }
+        // Data-only nodes pull operator policies from the metadata leader
+        // and report their shadow evidence back to it.
+        if (self.remote_metadata) |remote| {
+            if (api_server_cfg.policy_evidence_uris.len == 0) api_server_cfg.policy_evidence_uris = remote.base_uris;
+        }
         api_server_cfg.resource_manager = &self.provisioned_storage.resource_manager;
         self.configureHotStandbyPublicGateState();
         self.attachHotStandbyExecutors(&api_server_cfg);

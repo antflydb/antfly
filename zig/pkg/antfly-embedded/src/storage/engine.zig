@@ -815,14 +815,9 @@ pub fn pipelineMetricsSnapshot() pipeline_metrics.Snapshot {
     return snapshot;
 }
 
-const policy_observer = @import("../policy/observer.zig");
-extern fn antfly_storage_engine_set_policy_observer_v1(table: ?*const policy_observer.Observer) callconv(.c) void;
-
 /// Installs the policy observer for storage mechanisms. With a separate
 /// engine archive the engine's own observer slot is the one that counts.
-pub fn setPolicyObserver(table: ?*const policy_observer.Observer) void {
-    if (comptime enabled) antfly_storage_engine_set_policy_observer_v1(table) else policy_observer.set(table);
-}
+pub const setPolicyObserver = @import("policy_observer_install.zig").install;
 
 extern fn antfly_storage_engine_get_descriptor_v37() callconv(.c) *const Descriptor;
 fn Result(comptime name: []const u8) type {

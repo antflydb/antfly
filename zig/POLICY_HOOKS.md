@@ -78,14 +78,24 @@ status the table APIs already report. All of it is per node.
 `PUT`/`DELETE active|shadow`, `POST promote`, `PUT rules`. The install, remove and promote operations take a
 `table` or an `agent` query parameter to act at that scope (see [Scopes](#scopes)); the hook listing reports each
 hook's `scopes` and its `scoped` installations with their own counters. Policy counters are exported as
-`antfly_policy_{decisions,active_decisions,violations,default_violations,shadow_evaluations,shadow_disagreements,shadow_violations}_total{hook}`.
+`antfly_policy_{decisions,active_decisions,violations,default_violations,shadow_evaluations,shadow_disagreements,shadow_violations}_total{hook}`,
+and each scoped installation's counters as `antfly_policy_scoped_{decisions,...}_total` with `hook`, `scope`,
+`name`, `origin` and `extension` labels. An install whose `agent` is not a known agent kind, or whose `table` is
+not a table this node knows, is refused with 400. `GET /admin/v1/policies/automation` reports the automation
+below. The hook listing's `extension_errors` names each extension policy this node refused (it failed to resolve,
+or the checker or the project rules rejected it) with the reason, and a `rule_conflict` names the installed policy
+it conflicts with, including its scope and the extension that installed it.
 
 **Optimizer agent** (`api/policy_optimizer.zig`, `POST /admin/v1/policies/optimize`). Without a chain it only
 recommends promote, keep or uninstall for each shadow policy from its counters. With a chain it asks the model
 for policies, using the hook catalog, counters, query patterns, per-index latency and recall, compaction debt,
 and up to four `EXPLAIN ANALYZE` results the caller passes in `explain_analyze`; checks each proposal; gives the
 model one repair round with the checker's counterexample; and installs proven proposals in shadow mode on hooks
-with no shadow experiment. It never installs or promotes an active policy, and it never runs SQL itself, so it
+with no shadow experiment. Proposals may name a `table` or an `agent`; the prompt lists the scopes each hook
+takes, the agent kinds and the tables, and a proposal for an unknown scope is refused. A proposal goes to the
+scope it names, skipping a scope that already has a shadow. Recommendations cover every shadow installation,
+cluster and scoped, with its cluster-wide counters and how many nodes reported them; extension policies are only
+noted, since the extension, not the optimizer, owns them. It never installs or promotes an active policy, and it never runs SQL itself, so it
 reads no table data with its own authority.
 
 **Replication** (`api/policy_store.zig`). Each hook's active policy, shadow policy, rules and operator table and
@@ -95,9 +105,40 @@ writes the row with compare-and-swap against the row it last applied, and revert
 A new leader loads every row before serving. Every metadata node re-reads the rows from its local replica once a
 second and replays changed ones into its registry, re-running the checker; a row that no longer proves against
 the node's hook version (after an upgrade changed a hook) is not installed and is reported as the hook's
-`replication_error`, which is how hook version changes are rechecked. Counters stay per node. API servers on
-data-only processes do not receive replicated policies, so storage and agent hooks there run their defaults.
-Extension policies are not in the row; see below.
+`replication_error`, which is how hook version changes are rechecked. Counters stay per node; the evidence
+exchange below combines them. API servers on data-only processes have no replica, so they receive the operator
+rows from the metadata leader in each evidence exchange's reply and replay them the same way. Policy changes
+sent to a data-only node return 503 with the not-leader header. Extension policies are not in the row; see
+below.
+
+**Evidence exchange** (`api/policy_evidence.zig`). Every 15 seconds each API server whose process is not the
+metadata leader posts its shadow counters for every installation (hook, scope, name, origin and a digest of the
+policy source) to `POST /internal/v1/policies/evidence` on the metadata nodes, trying the last leader first; the
+route requires the internal service principal. Metadata nodes post to their peers, and data-only nodes to their
+configured metadata API URIs. The leader keeps each node's latest report (at most 512 nodes, 1 MiB per report)
+and answers with the committed policy rows. Cluster-wide evidence for an installation is the leader's own counters
+plus every report less than 10 minutes old for the same digest and scope, so a node still running an older
+version of a policy does not count. A new leader starts with no reports and waits for the next exchange.
+
+**Automation** (`api/policy_automation.zig`, `agents.policy_automation` in the node config, both off by
+default). Only the metadata leader runs it, on the API maintenance tick, and it stops when the leadership term
+changes.
+
+- The *promotion gate* runs every `promotion.interval_s` (300). For each operator shadow policy on a hook that
+  accepts active policies, it promotes when the cluster-wide evidence has at least `min_evaluations` (1,000)
+  evaluations from at least `min_nodes` (1) nodes and at most `max_disagreement_pct` (50) percent
+  disagreements. A shadow policy that broke a rule is uninstalled when `uninstall_violators` (true) is set. Each
+  change goes through the replicated store, checking that the shadow is still the one judged, so it is a normal
+  policy change that every node replays. Storage hooks stay shadow-only: the gate never promotes them and never
+  touches extension policies.
+- The *scheduled optimizer* runs every `optimizer.interval_s` (one day; the first run waits one interval) with
+  `optimizer.request`, a JSON `OptimizePoliciesRequest`. It installs proposals in shadow mode only, as the
+  endpoint does, and never promotes. The request's generator chain must not hold credentials: a string value
+  under a key containing `key`, `token`, `secret`, `password` or `credential` must be a `${secret:...}`
+  reference, or the config is rejected.
+
+The automation endpoint reports both settings, the last 64 decisions with their evidence, and the optimizer's
+last result or error.
 
 <a id="scopes"></a>**Scopes** (`policy/registry.zig`). Besides the cluster-wide pair, a hook may hold an active
 and a shadow policy per table and per agent kind, from an operator or from an extension. Each hook says which
@@ -121,7 +162,8 @@ rules; a refusal fails the install with 400. The members replicate with the exte
 is written: every API server reconciles its registry with the `policy` members of its cached catalog snapshot on
 its maintenance tick (every 5 seconds at most), installing them with extension origin under the name
 `<extension>/<object>` and removing those of dropped or updated extensions. Project rules are checked again then;
-a policy they refuse is logged and not retried until the rules or the extension change. Because the catalog
+a policy they refuse is logged, reported in the hook's `extension_errors`, and not retried until the rules or
+the extension change. A policy member naming an unknown agent kind fails the install. Because the catalog
 reaches every node, including data-only processes, extension policies do too.
 
 **Checker tests** (`policy/property_tests.zig`). Random policies drawn from every hook's schema and every
@@ -394,7 +436,8 @@ The optimizer agent writes policies and does nothing else. It runs the paper's a
 3. Load it through the checker. On rejection, repair using the counterexample and retry, up to a bounded number of
    rounds.
 4. Install it in shadow mode.
-5. Recommend promotion with the shadow-mode evidence, or retract it.
+5. Recommend promotion with the shadow-mode evidence, or retract it. The leader's promotion gate can act on
+   the same evidence when the operator turns it on.
 
 It has read access to stats and the policy API only. It has no access to MCP write tools, index DDL, or
 configuration outside policies. A policy it writes is limited by the same rules and runtime enforcement as any

@@ -1915,6 +1915,9 @@ pub const ApiHttpServerConfig = struct {
     /// reservations, so the writer can verify the sealed execution plan.
     sql_catalog_session_authority: bool = false,
     session_maintenance_local_only: bool = false,
+    /// Metadata node URIs this node reports shadow evidence to and receives
+    /// replicated policies from (see `policy_evidence.zig`). Borrowed.
+    policy_evidence_uris: []const []const u8 = &.{},
     publication_capture_driver: ?@import("logical_replication_capture_worker.zig").Driver = null,
     replication_receipt_driver: ?@import("replication_source_apply_attestation.zig").Driver = null,
     replication_snapshot_signer: ?@import("replication_subscription_admission.zig").SnapshotSigningDriver = null,
@@ -4433,6 +4436,7 @@ pub const ApiHttpServer = struct {
     document_job_owner_id: std.atomic.Value(u64) = .init(0),
     scheduled_documents: [4]?[]const u8 = @splat(null),
     session_maintenance_in_flight: std.atomic.Value(bool) = .init(false),
+    policy_maintenance_in_flight: std.atomic.Value(bool) = .init(false),
     lake_gc_owner_id: u64 = 0,
     lake_gc_in_flight: std.atomic.Value(bool) = .init(false),
     lake_gc_closing: std.atomic.Value(bool) = .init(false),
@@ -8165,6 +8169,159 @@ pub const ApiHttpServer = struct {
         extension_policies.shared.sync(reg, snapshot.extension_members);
     }
 
+    /// Whether this node may run leader-only policy automation now: it holds
+    /// metadata leadership in the term policies were loaded for, or it is a
+    /// standalone node whose policies are not replicated.
+    pub fn policyLeader(self: *const ApiHttpServer) bool {
+        const store = &@import("policy_store.zig").shared;
+        if (!store.replicated()) return self.cfg.deployment_mode == .standalone and self.cfg.policy_evidence_uris.len == 0;
+        const term = store.term.load(.acquire);
+        if (term == 0) return false;
+        const guard = self.cfg.restore_execution_guard orelse return false;
+        return guard.is_current(guard.ptr, term);
+    }
+
+    /// Table names for scope validation; null when this node cannot list them.
+    pub fn policyTableNames(self: *ApiHttpServer, arena: std.mem.Allocator) ?[]const []const u8 {
+        var snapshot = (self.source.cachedAdminSnapshot() catch return null) orelse return null;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const out = arena.alloc([]const u8, snapshot.tables.len) catch return null;
+        for (snapshot.tables, out) |table, *name| name.* = arena.dupe(u8, table.name) catch return null;
+        return out;
+    }
+
+    const PolicyMaintenanceWork = struct {
+        server: *ApiHttpServer,
+        exchange: bool,
+        gate: bool,
+        optimizer: bool,
+
+        fn run(ptr: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const reg = try @import("agent_policy.zig").registry();
+            if (self.exchange) self.server.exchangePolicyEvidence(reg);
+            // Leadership is checked again: the tick that scheduled this may
+            // be stale, and every change is also fenced by the term.
+            if ((self.gate or self.optimizer) and self.server.policyLeader()) self.server.runPolicyAutomation(reg, self.gate, self.optimizer);
+        }
+
+        fn deinit(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.server.policy_maintenance_in_flight.store(false, .release);
+            self.server.alloc.destroy(self);
+        }
+    };
+
+    /// Evidence exchange on every node that knows the metadata nodes, and
+    /// the promotion gate and scheduled optimizer on the metadata leader.
+    /// The work runs off the tick: model calls and Raft waits can be slow.
+    fn schedulePolicyMaintenance(self: *ApiHttpServer, now_ns: u64) void {
+        const policy_automation = @import("policy_automation.zig");
+        const policy_evidence = @import("policy_evidence.zig");
+        if (self.cfg.node_config) |node| policy_automation.shared.configure(node.agents.policy_automation);
+        policy_evidence.shared.local_node.store(self.localSessionNodeId(), .release);
+        const store = &@import("policy_store.zig").shared;
+        if (!store.replicated() and self.cfg.policy_evidence_uris.len > 0) store.remote.store(true, .release);
+        const leader = self.policyLeader();
+        // The leader answers exchanges; every other node sends them.
+        const exchange = !leader and self.cfg.policy_evidence_uris.len > 0 and policy_evidence.exchanger.due(now_ns);
+        const due = if (leader) policy_automation.shared.due(now_ns) else @TypeOf(policy_automation.shared.due(0)){ .gate = false, .optimizer = false };
+        if (!exchange and !due.gate and !due.optimizer) return;
+        if (self.policy_maintenance_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+        const work = self.alloc.create(PolicyMaintenanceWork) catch {
+            self.policy_maintenance_in_flight.store(false, .release);
+            return;
+        };
+        work.* = .{ .server = self, .exchange = exchange, .gate = due.gate, .optimizer = due.optimizer };
+        const runtime = self.cfg.backend_runtime orelse return self.runPolicyMaintenanceInline(work);
+        if (runtime.threaded_jobs == null or self.session_maintenance_owner_id == 0) return self.runPolicyMaintenanceInline(work);
+        runtime.durable_jobs.submit(.{
+            .owner_id = self.session_maintenance_owner_id,
+            .class = .cleanup,
+            .ptr = work,
+            .run = PolicyMaintenanceWork.run,
+            .deinit = PolicyMaintenanceWork.deinit,
+        }) catch PolicyMaintenanceWork.deinit(work);
+    }
+
+    fn runPolicyMaintenanceInline(_: *ApiHttpServer, work: *PolicyMaintenanceWork) void {
+        defer PolicyMaintenanceWork.deinit(work);
+        PolicyMaintenanceWork.run(work) catch |err| std.log.warn("policy maintenance failed err={s}", .{@errorName(err)});
+    }
+
+    const PolicyEvidenceTransport = struct {
+        server: *ApiHttpServer,
+        executor: http_common.RequestExecutor,
+
+        fn post(ptr: *anyopaque, arena: std.mem.Allocator, uri: []const u8, body: []const u8) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var client = @import("http_client.zig").ApiHttpClient.init(arena, self.executor);
+            _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
+            var resp = try client.executeRequest(.{
+                .method = .POST,
+                .uri = uri,
+                .body = body,
+                .content_type = "application/json",
+                .timeout_ms = 5_000,
+                .max_response_bytes = 4 * 1024 * 1024,
+            });
+            defer resp.deinit(arena);
+            if (resp.status != 200) return null;
+            return try arena.dupe(u8, resp.body);
+        }
+    };
+
+    fn applyPolicyRows(reg: *@import("agent_policy.zig").Registry, rows: []const @import("policy_store.zig").Row) void {
+        const store = &@import("policy_store.zig").shared;
+        // Metadata nodes replay their own replica; only nodes without one
+        // take the leader's rows.
+        if (store.replicated()) return;
+        store.sync(reg, rows);
+    }
+
+    fn exchangePolicyEvidence(self: *ApiHttpServer, reg: *@import("agent_policy.zig").Registry) void {
+        const executor = self.cfg.session_executor orelse return;
+        var transport: PolicyEvidenceTransport = .{ .server = self, .executor = executor };
+        const answered = @import("policy_evidence.zig").exchanger.exchange(reg, self.localSessionNodeId(), self.cfg.policy_evidence_uris, .{ .ptr = &transport, .post = PolicyEvidenceTransport.post }, applyPolicyRows) catch |err| {
+            std.log.warn("policy evidence exchange failed err={s}", .{@errorName(err)});
+            return;
+        };
+        if (!answered) std.log.debug("policy evidence exchange: no metadata leader answered", .{});
+    }
+
+    fn runPolicyAutomation(self: *ApiHttpServer, reg: *@import("agent_policy.zig").Registry, gate: bool, optimizer: bool) void {
+        const policy_automation = @import("policy_automation.zig");
+        var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+        const at_ms: i64 = @intCast(platform_time.realtimeNs() / std.time.ns_per_ms);
+        if (gate) {
+            const evidence = @import("policy_evidence.zig").shared.gatherNow(arena, reg) catch |err| {
+                std.log.warn("policy gate evidence failed err={s}", .{@errorName(err)});
+                return;
+            };
+            _ = policy_automation.shared.runGate(arena, evidence, at_ms) catch |err| std.log.warn("policy gate failed err={s}", .{@errorName(err)});
+        }
+        if (optimizer) {
+            const Runner = @import("httpx_handler.zig").AgentGenerationRunner;
+            const io = self.inferenceIo();
+            var runner: Runner = .{
+                .antfly_provider = self.antfly_provider,
+                .secret_store = self.cfg.secret_store,
+                .io = io,
+                .request_context = .{ .io = io, .deadline_ns = platform_time.monotonicNs() +| 10 * std.time.ns_per_min },
+                .inference_api_url = self.configuredInferenceAPIURL(),
+                .inference_api_key = self.cfg.inference_api_key,
+                .managed_connections = self.managedGenerationConnections(queryEmbeddingSecurityScope(null)),
+            };
+            const workload: @import("policy_optimizer.zig").Workload = .{
+                .compaction = self.compactionDebt(arena) catch null,
+                .tables = self.policyTableNames(arena),
+            };
+            policy_automation.shared.runOptimizer(arena, runner.iface(), workload, at_ms) catch |err| std.log.warn("scheduled policy optimizer failed err={s}", .{@errorName(err)});
+        }
+    }
+
     pub fn scheduleSessionMaintenance(self: *ApiHttpServer) !void {
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (!self.cfg.session_maintenance_local_only) try self.scheduleLakeArtifactCollection();
@@ -8179,6 +8336,7 @@ pub const ApiHttpServer = struct {
         if (previous_ns != 0 and now_ns -| previous_ns < min_schedule_interval_ns) return;
         if (self.last_session_maintenance_schedule_ns.cmpxchgStrong(previous_ns, now_ns, .acq_rel, .acquire) != null) return;
         self.syncExtensionPolicies(now_ns);
+        self.schedulePolicyMaintenance(now_ns);
         // Upkeep admission failures must not suppress independent transaction
         // recovery. Scoped requests still require successful upkeep admission.
         self.maybeStartSqlCommandUpkeep();

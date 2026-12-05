@@ -1158,7 +1158,7 @@ const AgentQueryRunner = struct {
 
 /// Request-scoped generation for native agents. Every model round is a
 /// cancellation and deadline boundary.
-const AgentGenerationRunner = struct {
+pub const AgentGenerationRunner = struct {
     chatgpt: ?*@import("antfly_local_sources").chatgpt_manager.Manager = null,
     personal_owner: ?[]const u8 = null,
     chatgpt_pin: ?@import("antfly_local_sources").chatgpt_manager.Pin = null,
@@ -1171,7 +1171,7 @@ const AgentGenerationRunner = struct {
     inference_api_key: ?[]const u8,
     managed_connections: ?generating_runtime.ManagedConnections = null,
 
-    fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
+    pub fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
         return .{
             .ptr = runner,
             .vtable = &.{ .execute_chain = executeChain, .check = check },
@@ -1963,6 +1963,8 @@ pub const AntflyApiHandler = struct {
         try server.delete(admin_routes.stats_queries, httpx.Handler.bind(self, resetQueryStats));
         try server.get(admin_routes.policy_hooks, httpx.Handler.bind(self, listPolicyHooks));
         try server.post(admin_routes.policies_optimize, httpx.Handler.bind(self, optimizePolicies));
+        try server.get(admin_routes.policies_automation, httpx.Handler.bind(self, getPolicyAutomation));
+        try server.post(@import("policy_evidence.zig").route, httpx.Handler.bind(self, policyEvidence));
         try server.post(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
         try server.put(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
         try server.delete(admin_routes.policy_hooks_prefix ++ "*", httpx.Handler.bind(self, policyHookRoute));
@@ -3027,7 +3029,10 @@ pub const AntflyApiHandler = struct {
         };
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
-        const workload: @import("policy_optimizer.zig").Workload = .{ .compaction = self.api_server.compactionDebt(arena.allocator()) catch null };
+        const workload: @import("policy_optimizer.zig").Workload = .{
+            .compaction = self.api_server.compactionDebt(arena.allocator()) catch null,
+            .tables = self.api_server.policyTableNames(arena.allocator()),
+        };
         const outcome = @import("policy_optimizer.zig").run(arena.allocator(), runner.iface(), body, workload) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return textResponse(ctx, 502, @errorName(err)),
@@ -3036,6 +3041,43 @@ pub const AntflyApiHandler = struct {
             .ok => |result| ctx.openApiJson(result),
             .bad_request => |message| textResponse(ctx, 400, message),
         };
+    }
+
+    fn getPolicyAutomation(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*authenticated| authenticated.deinit(self.api_server.alloc);
+        if (try self.authorizeStorageMaintenance(ctx, &identity)) |response| return response;
+        const policy_automation = @import("policy_automation.zig");
+        if (self.api_server.cfg.node_config) |node| policy_automation.shared.configure(node.agents.policy_automation);
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const reporting = @import("policy_evidence.zig").shared.reporting(platform_time.monotonicNs());
+        return ctx.openApiJson(try policy_automation.shared.status(arena.allocator(), self.api_server.policyLeader(), reporting));
+    }
+
+    /// `POST /internal/v1/policies/evidence`: a node's shadow counters in,
+    /// the committed policy rows out. The metadata leader answers; other
+    /// nodes say they do not lead. Internal service principals only (the
+    /// `/internal/v1` namespace).
+    fn policyEvidence(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const policy_evidence = @import("policy_evidence.zig");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "missing body");
+        if (body.len > policy_evidence.max_report_bytes) return textResponse(ctx, 413, "policy evidence report too large");
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const report = std.json.parseFromSliceLeaky(policy_evidence.Report, a, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
+            return textResponse(ctx, 400, "invalid policy evidence report");
+        if (!self.api_server.policyLeader()) return metadataNotLeaderResponse(ctx);
+        const rows = @import("policy_store.zig").shared.committedRows(a) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return metadataNotLeaderResponse(ctx),
+        };
+        policy_evidence.shared.record(report, platform_time.monotonicNs()) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return textResponse(ctx, 400, "invalid policy evidence report"),
+        };
+        return ctx.json(policy_evidence.Reply{ .rows = rows });
     }
 
     /// Replicated policy mutations run on the metadata leader only; a race
@@ -3083,7 +3125,7 @@ pub const AntflyApiHandler = struct {
         else if (method == .PUT and std.mem.eql(u8, action, "rules"))
             try policy_admin.setRules(a, hook, body)
         else if (method == .PUT)
-            try policy_admin.install(a, hook, action, body, scope)
+            try policy_admin.install(a, hook, action, body, scope, if (scope.table != null) self.api_server.policyTableNames(a) else null)
         else
             return textResponse(ctx, 405, "method not allowed");
         if (try policyReplicationResponse(ctx, result.status)) |response| return response;

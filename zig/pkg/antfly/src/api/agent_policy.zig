@@ -131,8 +131,13 @@ pub fn registry() error{OutOfMemory}!*Registry {
     @atomicStore(?*Registry, &shared_registry, r, .release);
     // Storage mechanisms (the algebraic index) report hook inputs through the
     // engine's observer slot; until a registry exists they report nothing.
-    @import("antfly_local_sources").storage_engine.setPolicyObserver(&storage_observer);
+    installStorageObserver();
     return r;
+}
+
+/// Points the storage engine's observer slot at this registry.
+fn installStorageObserver() void {
+    @import("antfly_local_sources").storage_policy_observer_install.install(&storage_observer);
 }
 
 /// Shadow-evaluates a mechanism's report for `hook`. Unknown hooks and inputs

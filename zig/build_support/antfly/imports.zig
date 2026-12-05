@@ -375,6 +375,8 @@ pub const AntflyRootImports = struct {
         "public_server_openapi",
         "metadata_server_openapi",
         "usermgr_server_openapi",
+        // Policy administration, evidence and automation types.
+        "admin_openapi",
     };
 
     // Native API processes and serverless hosts both own object-table runtimes.

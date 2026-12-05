@@ -154,6 +154,9 @@ pub const MetadataServer = struct {
     owned_public_http_server: ?*public_api_kernel.ApiHttpServer = null,
     /// When this replica last applied replicated policy rows to its API.
     policy_sync_at_ns: u64 = 0,
+    /// Peer metadata URIs the co-located API reports policy evidence to;
+    /// the strings are borrowed from the service's peer list.
+    owned_policy_evidence_uris: []const []const u8 = &.{},
     owned_sessions: ?*MetadataSessions = null,
     owned_cdc_payload_files: ?*CdcPayloadFiles = null,
     owned_admin_mux: ?*MetadataAdminMux = null,
@@ -306,6 +309,8 @@ pub const MetadataServer = struct {
             public_http_server.deinit();
             alloc.destroy(public_http_server);
         };
+        var owned_policy_evidence_uris: []const []const u8 = &.{};
+        errdefer alloc.free(owned_policy_evidence_uris);
         var owned_admin_mux: ?*MetadataAdminMux = null;
         errdefer if (owned_admin_mux) |mux| {
             svc.query_population_jobs = null;
@@ -450,6 +455,10 @@ pub const MetadataServer = struct {
                 api_server_cfg.session_executor = svc.raft.host.http_host.request_executor;
                 if (svc.raft.host.http_host.executor) |executor| api_server_cfg.configureDefaultSqlPeerTransport(executor.cfg);
             }
+            // Followers report their shadow evidence to the leader, which
+            // judges promotions on the whole cluster's counters.
+            owned_policy_evidence_uris = try metadataPolicyEvidenceUris(alloc, svc);
+            api_server_cfg.policy_evidence_uris = owned_policy_evidence_uris;
             api_server_cfg.prepared_transaction_group_id = svc.metadata_group_id;
             api_server_cfg.prepared_transaction_leadership = .{
                 .ptr = svc,
@@ -540,6 +549,7 @@ pub const MetadataServer = struct {
             .owned_sessions = owned_sessions,
             .owned_cdc_payload_files = owned_cdc_payload_files,
             .owned_admin_mux = owned_admin_mux,
+            .owned_policy_evidence_uris = owned_policy_evidence_uris,
             .http_observer_lease = http_observer_lease,
             .owned_http_runtime = owned_http_runtime,
             .owned_admin_listener = owned_admin_listener,
@@ -585,6 +595,8 @@ pub const MetadataServer = struct {
             self.alloc.destroy(public_http_server);
         }
         if (self.owned_sessions) |sessions| sessions.destroy(self.alloc);
+        self.alloc.free(self.owned_policy_evidence_uris);
+        self.owned_policy_evidence_uris = &.{};
         if (self.owned_public_write_source) |write_source| {
             self.alloc.destroy(write_source);
         }
@@ -1385,6 +1397,19 @@ fn metadataSessionRouter(svc: *service.MetadataHttpService) api_table_router.Hos
         .resolve_group_routes = metadataDataBearingStoreRouterGroupRoutes,
     } };
 }
+/// Every other metadata node's orchestration URI.
+fn metadataPolicyEvidenceUris(alloc: std.mem.Allocator, svc: *service.MetadataHttpService) ![]const []const u8 {
+    const local = svc.raft.host.http_host.host.cfg.local_node_id;
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (svc.reallocation_protocol_peers) |peer| {
+        if (peer.node_id == local) continue;
+        const uri = peer.orchestration_url orelse continue;
+        if (uri.len > 0) try out.append(alloc, uri);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 fn metadataSessionLocalNodeId(ptr: *anyopaque) u64 {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
     return svc.raft.host.http_host.host.cfg.local_node_id;

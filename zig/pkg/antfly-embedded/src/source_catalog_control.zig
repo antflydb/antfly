@@ -37,6 +37,7 @@ pub const api_full_text_indexes = @import("api/full_text_indexes.zig");
 pub const api_graph_wire_envelope = @import("api/graph_wire_envelope.zig");
 pub const api_index_metadata = @import("api/index_metadata.zig");
 pub const policy = @import("policy/mod.zig");
+pub const storage_policy_observer_install = @import("storage/policy_observer_install.zig");
 pub const privacy_catalog = @import("privacy/catalog.zig");
 pub const privacy_contract = @import("privacy/contract.zig");
 pub const privacy_document = @import("privacy/document.zig");

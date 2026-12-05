@@ -3398,6 +3398,8 @@ const SecretResolutionContext = enum {
     external_io,
     inference_connection,
     inference_root,
+    agents_root,
+    policy_automation,
     normal,
 };
 
@@ -3435,7 +3437,11 @@ fn resolveSecretReferencesInValue(
                 // without weakening bucket/prefix authorization. Other config
                 // secrets keep their established startup-resolution behavior.
                 const child_context: SecretResolutionContext = switch (context) {
-                    .config_root => if (std.mem.eql(u8, entry.key_ptr.*, "connections")) .connections else if (std.mem.eql(u8, entry.key_ptr.*, "inference")) .inference_root else .normal,
+                    .config_root => if (std.mem.eql(u8, entry.key_ptr.*, "connections")) .connections else if (std.mem.eql(u8, entry.key_ptr.*, "inference")) .inference_root else if (std.mem.eql(u8, entry.key_ptr.*, "agents")) .agents_root else .normal,
+                    .agents_root => if (std.mem.eql(u8, entry.key_ptr.*, "policy_automation")) .policy_automation else .normal,
+                    // The scheduled optimizer's generator chain keeps its
+                    // references; the generation runner resolves them per run.
+                    .policy_automation => if (std.mem.eql(u8, entry.key_ptr.*, "optimizer")) continue else .normal,
                     .connections => .connection,
                     .connection => if (std.mem.eql(u8, entry.key_ptr.*, "external_io")) .external_io else if (std.mem.eql(u8, entry.key_ptr.*, "inference") or std.mem.eql(u8, entry.key_ptr.*, "web_search")) .inference_connection else .normal,
                     .inference_connection => if (std.mem.eql(u8, entry.key_ptr.*, "api_key") or std.mem.eql(u8, entry.key_ptr.*, "headers") or std.mem.eql(u8, entry.key_ptr.*, "attribution")) continue else .normal,
