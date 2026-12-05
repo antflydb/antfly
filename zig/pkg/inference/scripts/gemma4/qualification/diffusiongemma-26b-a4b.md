@@ -966,3 +966,9 @@ On the 45-token LSM-tree prompt, the same public CUDA executable with source ari
 | Reverse video | 0.257478 · 249 | 0.336037 · 250 | 61.639 | 131.158 |
 
 The first-pass comparison used the exact public prompt and seed-17 canvas dumped by each invocation. All six generated correct complete answers and matched the frozen committed IDs. The ordinary forward-video run initially reached its automatic memory limit before inference. Both ordinary video controls used a 16 GiB explicit scratch budget with live memory admission. Each timing is one cold request.
+
+### CUDA compact expert weights and exact first refinement
+
+The compact resident BF16 expert path holds 45,675,970,560 additional bytes of expert banks on the backend. Source-arithmetic cuBLAS reads each selected bank range directly. Two alternating pairs on Glowworm compared this path with the standard streamed source. All four launches independently reproduced all 67,108,864 reference FP32 words for the 11-token prompt, with SHA-256 `ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76`. Both arms used the same Debug-mode focused test executable, SHA-256 `f4cb8770ff4c206d6ac32c56e6b9d6d0234f9b2680e82f32142f4b67597b193e`.
+
+From process start through one refinement, full reference comparison and teardown, the resident arm took 86.863 and 72.863 s. The streamed arm took 63.983 and 63.742 s. The streamed path remains the default. Process RSS excludes device allocations on this host. [All timings, peak RSS, differing-word counts and hashes](diffusiongemma-cuda-resident-bf16-source.csv)
