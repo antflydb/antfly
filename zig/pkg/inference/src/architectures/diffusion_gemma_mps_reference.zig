@@ -21,6 +21,7 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 
 const Matrix = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize, usize) callconv(.c) c_int;
+const DeviceRms = *const fn (*anyopaque, ?*anyopaque, *anyopaque, usize, usize, f32) callconv(.c) c_int;
 const DeviceMatrix = *const fn (*anyopaque, *anyopaque, *anyopaque, usize, usize, usize) callconv(.c) c_int;
 const Vector = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize) callconv(.c) c_int;
 const Bmm = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize, usize, usize, usize, bool) callconv(.c) c_int;
@@ -34,6 +35,9 @@ pub const Provider = struct {
     bmm: Bmm,
     probabilities: Probabilities,
     device_matrix: ?DeviceMatrix,
+    device_rms: ?DeviceRms,
+    norms_direct: usize = 0,
+    norms_staged: usize = 0,
     resident_calls: usize = 0,
     staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
@@ -42,6 +46,7 @@ pub const Provider = struct {
         return .{
             .allocator = allocator,
             .lib = lib,
+            .device_rms = lib.lookup(DeviceRms, "antfly_reference_device_rms"),
             .device_matrix = lib.lookup(DeviceMatrix, "antfly_reference_device_bf16_matrix"),
             .matrix = lib.lookup(Matrix, "antfly_reference_bf16_matrix") orelse return error.InvalidReferenceProvider,
             .vector = lib.lookup(Vector, "antfly_reference_bf16_vector") orelse return error.InvalidReferenceProvider,
@@ -56,7 +61,7 @@ pub const Provider = struct {
     pub fn close(self: *Provider) void {
         if (session == self) {
             session = null;
-            std.debug.print("reference linear resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls });
+            std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
         self.lib.close();
     }
@@ -94,9 +99,9 @@ pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize,
 fn deviceMatrix(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize, run: DeviceMatrix) !?CT {
     if (comptime !@import("build_options").enable_metal) return null;
     const metal = @import("../ops/metal_compute.zig").MetalCompute;
-    var x = (try metal.retainDenseDeviceTensor(input)) orelse return null;
+    var x = (try preparedTensor(cb, input)) orelse return null;
     defer x.deinit();
-    var w = (try metal.retainDenseDeviceTensor(weight)) orelse return null;
+    var w = (try preparedTensor(cb, weight)) orelse return null;
     defer w.deinit();
     if (x.dtype != .f32 or w.dtype != .f32 or x.deviceByteOffset() != 0 or w.deviceByteOffset() != 0 or x.deviceByteLen() != rows * width * 4 or w.deviceByteLen() != columns * width * 4) return null;
     const target = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(columns) })) orelse return null;
@@ -107,6 +112,43 @@ fn deviceMatrix(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usiz
     if (y.dtype != .f32 or y.deviceByteOffset() != 0 or y.deviceByteLen() != rows * columns * 4) return null;
     try cb.synchronize();
     if (run(x.deviceHandle().?, w.deviceHandle().?, y.deviceHandle().?, rows, width, columns) != 0) return error.SourceArithmeticUnavailable;
+    y.noteDeviceWrite();
+    owned = false;
+    return target;
+}
+
+const MetalTensor = @import("../backends/metal_tensor.zig").MetalTensor;
+fn preparedTensor(cb: *const ops.ComputeBackend, input: CT) !?MetalTensor {
+    if (comptime !@import("build_options").enable_metal) return null;
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    var tensor = (try metal.retainDenseDeviceTensor(input)) orelse upload: {
+        const staged = (try cb.ensureDeviceResident(input)) orelse return null;
+        defer cb.free(staged);
+        break :upload (try metal.retainDenseDeviceTensor(staged)) orelse return null;
+    };
+    if (tensor.deviceByteOffset() == 0) return tensor;
+    defer tensor.deinit();
+    return try tensor.copiedView(0, tensor.deviceByteLen(), tensor.shape());
+}
+
+fn deviceRms(cb: *const ops.ComputeBackend, input: CT, weight: ?CT, width: usize, eps: f32, run: DeviceRms) !?CT {
+    if (comptime !@import("build_options").enable_metal) return null;
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    var x = (try preparedTensor(cb, input)) orelse return null;
+    defer x.deinit();
+    var w = if (weight) |v| (try preparedTensor(cb, v)) orelse return null else null;
+    defer if (w) |*v| v.deinit();
+    if (x.dtype != .f32 or x.elemCount() % width != 0 or (if (w) |v| v.dtype != .f32 or v.elemCount() != width else false)) return null;
+    const rows = x.elemCount() / width;
+    if (rows == 0 or (width == 2816 and rows > 504)) return error.InvalidShape;
+    const target = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return null;
+    var owned = true;
+    defer if (owned) cb.free(target);
+    var y = (try metal.retainDenseDeviceTensor(target)) orelse return null;
+    defer y.deinit();
+    if (y.dtype != .f32 or y.deviceByteOffset() != 0 or y.elemCount() != rows * width) return null;
+    try cb.synchronize();
+    if (run(x.deviceHandle().?, if (w) |v| v.deviceHandle().? else null, y.deviceHandle().?, rows, width, eps) != 0) return error.SourceArithmeticUnavailable;
     y.noteDeviceWrite();
     owned = false;
     return target;
@@ -133,6 +175,11 @@ pub fn rmsNormBare(cb: *const ops.ComputeBackend, x: CT, width: usize, eps: f32)
 // of 8,192 threadgroups. Rows of heads instead follow the two paths below.
 fn splitNorm(cb: *const ops.ComputeBackend, x: CT, weight: ?CT, width: usize, eps: f32) !CT {
     @setFloatMode(.strict);
+    if (session.?.device_rms) |run| if (try deviceRms(cb, x, weight, width, eps, run)) |result| {
+        session.?.norms_direct += 1;
+        return result;
+    };
+    session.?.norms_staged += 1;
     const a = session.?.allocator;
     const input = try cb.toFloat32(x, a);
     defer a.free(input);

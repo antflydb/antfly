@@ -329,11 +329,16 @@ static id<MTLLibrary> conversionLibrary(id<MTLDevice> device) {
     id<MTLLibrary> result = [device newLibraryWithSource:@R"MSL(
 #include <metal_stdlib>
 using namespace metal;
-kernel void pack_bf16(device const float* input[[buffer(0)]],device ushort* output[[buffer(1)]],uint i[[thread_position_in_grid]]) {
- uint bits=as_type<uint>(input[i]);output[i]=(bits+0x7fff+((bits>>16)&1))>>16;
+kernel void pack_bf16(device const float *input [[buffer(0)]],
+                      device ushort *output [[buffer(1)]],
+                      uint i [[thread_position_in_grid]]) {
+  uint bits = as_type<uint>(input[i]);
+  output[i] = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16;
 }
-kernel void widen_bf16(device const ushort* input[[buffer(0)]],device float* output[[buffer(1)]],uint i[[thread_position_in_grid]]) {
- output[i]=as_type<float>(uint(input[i])<<16);
+kernel void widen_bf16(device const ushort *input [[buffer(0)]],
+                       device float *output [[buffer(1)]],
+                       uint i [[thread_position_in_grid]]) {
+  output[i] = as_type<float>(uint(input[i]) << 16);
 }
 )MSL"
                                                  options:options
@@ -443,6 +448,143 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
     } @catch (NSException *e) {
       fprintf(stderr, "%s\n", e.reason.UTF8String);
       return 7;
+    }
+  }
+}
+
+extern "C" int antfly_reference_device_rms(void *input, void *weights,
+                                           void *output, size_t rows,
+                                           size_t width, float eps) {
+  @autoreleasepool {
+    @try {
+      auto x = (__bridge id<MTLBuffer>)input,
+           w = (__bridge id<MTLBuffer>)weights,
+           y = (__bridge id<MTLBuffer>)output;
+      if (!x || !y || x.device != y.device || (w && w.device != x.device) ||
+          (width != 256 && width != 512 && width != 2816))
+        return 1;
+      if (x.length / 4 < rows * width || y.length / 4 < rows * width ||
+          (w && w.length / 4 < width))
+        return 2;
+      auto device = x.device;
+      static auto queue = [device newCommandQueue];
+      static id<MTLComputePipelineState> pipeline = [&] {
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.languageVersion = MTLLanguageVersion3_1;
+        options.mathMode = MTLMathModeSafe;
+        NSError *error = nil;
+        auto library = [device newLibraryWithSource:@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct RmsArgs {
+  uint rows, width, weighted;
+  float epsilon;
+};
+kernel void rms_partial_simd32(device const float *x [[buffer(0)]],
+                               device const float *w [[buffer(1)]],
+                               device float *y [[buffer(2)]],
+                               constant RmsArgs &p [[buffer(3)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+#pragma clang fp contract(off)
+  uint width = p.width;
+  uint base = row * width;
+  float val = 0;
+  if (width == 2816) {
+    uint parts = min(44u, (8192 + p.rows - 1) / p.rows),
+         chunk = (width + parts - 1) / parts;
+    uint count = (width + chunk - 1) / chunk;
+    threadgroup float partial[44];
+    for (uint j = 0; j < count; j++) {
+      float s = 0;
+      uint lo = j * chunk, hi = min(width, lo + chunk);
+      for (uint k = lo + lane; k < hi; k += 32) {
+        float v = x[base + k];
+        s = s + v * v;
+      }
+      for (uint step = 16; step; step /= 2) {
+        float b = simd_shuffle_down(s, step);
+        if (lane < step)
+          s += b;
+      }
+      if (lane == 0)
+        partial[j] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = lane; j < count; j += 32)
+      val += partial[j];
+    for (uint step = 1; step < 32; step *= 2) {
+      float b = simd_shuffle_down(val, step);
+      if ((lane % (2 * step)) == 0)
+        val += b;
+    }
+  } else if (width == 256 && p.rows * width >= 65536) {
+    if (lane < 16)
+      for (uint block = 0; block < 4; block++)
+        for (uint c = 0; c < 4; c++) {
+          float v = x[base + (lane + block * 16) * 4 + c];
+          val += v * v;
+        }
+    for (uint step = 8; step; step /= 2) {
+      float b = simd_shuffle_down(val, step);
+      if (lane < step)
+        val += b;
+    }
+  } else {
+    float accum[8] = {};
+    for (uint block = 0; block < width / 256; block++)
+      for (uint c = 0; c < 8; c++) {
+        float v = x[base + block * 256 + lane * 8 + c];
+        accum[c] += v * v;
+      }
+    for (uint c = 0; c < 8; c++)
+      val += accum[c];
+    for (uint step = 1; step < 32; step *= 2) {
+      float b = simd_shuffle_down(val, step);
+      if (lane % (2 * step) == 0)
+        val += b;
+    }
+  }
+  float inv = 1.0f / precise::sqrt(simd_broadcast_first(val) / float(width) +
+                                   p.epsilon);
+  for (uint i = lane; i < width; i += 32)
+    y[base + i] = (x[base + i] * inv) * (p.weighted ? w[i] : 1.0f);
+}
+)MSL"
+                                            options:options
+                                              error:&error];
+        if (!library) {
+          fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+          return (id<MTLComputePipelineState>)nil;
+        }
+        auto result =
+            [device newComputePipelineStateWithFunction:
+                        [library newFunctionWithName:@"rms_partial_simd32"]
+                                                  error:&error];
+        return result;
+      }();
+      if (!pipeline || pipeline.threadExecutionWidth != 32)
+        return 3;
+      auto command = [queue commandBuffer];
+      auto encoder = [command computeCommandEncoder];
+      struct Params {
+        uint32_t rows, width, weighted;
+        float eps;
+      } p{(uint32_t)rows, (uint32_t)width, (uint32_t)!!w, eps};
+      [encoder setComputePipelineState:pipeline];
+      [encoder setBuffer:x offset:0 atIndex:0];
+      [encoder setBuffer:w ? w : x offset:0 atIndex:1];
+      [encoder setBuffer:y offset:0 atIndex:2];
+      [encoder setBytes:&p length:sizeof(p) atIndex:3];
+      [encoder dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+      [encoder endEncoding];
+      [command commit];
+      [command waitUntilCompleted];
+      return command.error ? 4 : 0;
+    } @catch (NSException *e) {
+      fprintf(stderr, "%s\n", e.reason.UTF8String);
+      return 5;
     }
   }
 }
