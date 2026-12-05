@@ -500,7 +500,12 @@ pub const LayerFeedForward = struct {
         const rows: usize = @intCast(shape[0]);
         const allocator = self.allocator;
         const routes = if (self.experts == 128 and self.top_k == 8) selected: {
-            const probs = try mps_reference.softmax(cb, logits, self.experts, 0, @intCast(rows));
+            const cuda_router = @import("build_options").enable_cuda and cb.kind() == .cuda and
+                @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_ROUTER");
+            const probs = if (cuda_router)
+                try @import("../ops/cuda/cuda_compute.zig").persistentRowSoftmaxF32(cb, logits, self.experts)
+            else
+                try mps_reference.softmax(cb, logits, self.experts, 0, @intCast(rows));
             defer cb.free(probs);
             const host = try cb.toFloat32(probs, allocator);
             defer allocator.free(host);
@@ -512,10 +517,14 @@ pub const LayerFeedForward = struct {
             for (0..rows) |row| {
                 const scores = host[row * 128 ..][0..128];
                 for (scores) |score| if (!std.math.isFinite(score)) return error.InvalidMoeConfig;
-                const chosen = if (mps_reference.active()) mps_reference.stableTopEight(scores) else partitionTopEight(scores);
+                var chosen = if (mps_reference.active()) mps_reference.stableTopEight(scores) else partitionTopEight(scores);
+                const reference_router = @import("diffusion_gemma_cuda_router.zig");
+                if (cuda_router) chosen = reference_router.ordered(scores, scores[chosen[7]]);
                 @memcpy(ids[row * 8 ..][0..8], &chosen);
                 var total: f32 = 0;
-                if (mps_reference.active()) total = mps_reference.routeTotal(scores, chosen) else {
+                if (cuda_router) {
+                    total = reference_router.total(scores, chosen);
+                } else if (mps_reference.active()) total = mps_reference.routeTotal(scores, chosen) else {
                     for (chosen) |id| total += scores[id];
                 }
                 if (total <= 0) return error.InvalidMoeConfig;
