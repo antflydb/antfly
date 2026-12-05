@@ -776,7 +776,7 @@ zig build test-inference-focused -Doptimize=fast -Dmetal=true -Dpjrt=false \
   -Dtest-filter='DiffusionGemma whole text model first refinement'
 ```
 
-The provider is selected in the checkpoint qualification test. The model's serving configuration and the CUDA qualification continue to use their existing arithmetic. [Native arithmetic selection](../../../src/architectures/diffusion_gemma_mps_reference.zig) · [Metal qualification provider](../diffusiongemma_mps_reference.mm) · [Transformers reference capture](../capture_diffusiongemma_streamed_reference.py)
+These measurements selected the provider in the checkpoint qualification test. The public Metal CLI measurement below selected it through the production entry point. [Native arithmetic selection](../../../src/architectures/diffusion_gemma_mps_reference.zig) · [Metal qualification provider](../diffusiongemma_mps_reference.mm) · [Transformers reference capture](../capture_diffusiongemma_streamed_reference.py)
 
 The integrated qualifier reproduced the native and reference logit digests above from an independently linked executable. It completed in 74.60 s with 8,223,227,904 bytes peak RSS and 22,312,338,208 bytes peak physical footprint. These single-process measurements include model load and validation. A short, independent matrix probe briefly shared the device during this repeat.
 
@@ -784,7 +784,7 @@ A second first-pass comparison used the same prompt and rotated the 256 initial 
 
 The Metal provider can bind native F32 buffers directly for checkpoint projections. It packs the operands to BF16 on-device, executes the BF16 graph and exports the BF16 result before widening it on-device. Singleton groups use the same vector accumulation schedule. A control that fused the operand casts into the MPSGraph matrix changed output values. Separating those operations reproduced every element across the four tested matrix shapes (11×2816×4096, 256×2816×128, 7×2816×1408 and 72×704×2816, totaling 290,432 output values).
 
-On the original full first pass, 2,945 projections used resident input and output buffers and 2,474 used host staging. Native FP32 logits retained SHA-256 `409e248eac928afecb55ddd58a81799b3537ac4cf5a124e1b829ecb34256d21a`, with 256/256 argmax agreement. The resident trial took 65.85 s, reached 8,190,181,376 bytes peak RSS and 12,451,407,040 bytes peak physical footprint. The staged qualifier took 74.60 s and peaked at 22,312,338,208 physical bytes. These are single qualification runs including loading and comparison. This GPU path remains selected through the explicit checkpoint-test provider.
+On the original full first pass, 2,945 projections used resident input and output buffers and 2,474 used host staging. Native FP32 logits retained SHA-256 `409e248eac928afecb55ddd58a81799b3537ac4cf5a124e1b829ecb34256d21a`, with 256/256 argmax agreement. The resident trial took 65.85 s, reached 8,190,181,376 bytes peak RSS and 12,451,407,040 bytes peak physical footprint. The staged qualifier took 74.60 s and peaked at 22,312,338,208 physical bytes. These are single qualification runs including loading and comparison. This run selected the explicit checkpoint-test provider.
 
 The full projection and RMS trial prepared host-origin operands on the GPU, retained already-resident operands and applied the source normalization reductions there. On the standalone 256-, 512- and 2,816-column validation, all 3,160,576 FP32 values matched the ordered host reduction across eleven matrix shapes. The standard build-and-test command above then passed all 23 build steps on the original full checkpoint. All 5,419 projections and 662 RMS operations used device inputs and outputs, with zero staged arithmetic calls in either family. The FP32 logit digest, 256/256 argmaxes and relative L2 of 1.214443665527166e-7 matched the staged qualification. The focused executable had SHA-256 `80d4110501cea806a77c00b7a32460a05a2bed7ac52911480060309a8c16083c` and the provider had SHA-256 `b2fa75d8968ffcb47d4e38e9a8ad44625536a19ca8dcefa12bc4ae622324e596`. The model still transfers probabilities and expert inputs/outputs for route selection, gathering and accumulation. The attention products and softmax use the existing staged qualification provider.
 
@@ -795,3 +795,29 @@ On Glowworm, the first differing source-arithmetic encoder operation had one mis
 With `ANTFLY_DIFFUSIONGEMMA_CUDA_BF16_ATTENTION=1`, the native CUDA adapter repeats the KV heads into the physical source layout, packs both operands as BF16 and calls `cublasGemmStridedBatchedEx` with FP32 accumulation and BF16 output. It widens the result on the GPU. The same operation worked with an independent cuBLAS handle and the one held by PyTorch. The Zig frozen-input test matched all 2,189,200 encoder and decoder score and value outputs. Set `ANTFLY_DIFFUSIONGEMMA_CUDA_ATTENTION_FIXTURES` to the directory containing the two captured safetensors files and run the focused test with the name `DiffusionGemma source CUDA BF16 batched attention products`.
 
 The same native executable also ran the whole BF16 checkpoint twice on the 11-token prompt and its original random 256-token canvas, with autonomous routing each time. The ordinary configuration had a first-pass relative L2 of 0.260621 and 159/256 matching argmaxes. Selecting the exact batched products in isolation gave 0.356832 and 159/256. The full-checkpoint gate remains 0.03. The measured mode is opt-in. [Native and direct cuBLAS receipts](diffusiongemma-cuda-batched-attention.json)
+
+### Public Metal CLI first refinement
+
+The public CLI can select the source-arithmetic provider for a single `antfly inference generate` invocation. Build the provider with the clang command above and set `provider` to the resulting absolute library path. Set `model_dir` to the native BF16 model directory, `config_dir` to the Google checkpoint configuration directory and `scratch` to a writable directory with space for both 256 MiB logit buffers. Run from the repository root with the Transformers MPS reference environment installed.
+
+```sh
+ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE="$provider" \
+TERMITE_METAL_DUMP_GENERATE_LOGITS_F32="$scratch/paris" \
+  antfly inference generate "$model_dir" 'What is the capital of France? Give just the city name.' \
+    --backend metal --max-tokens 16 --print-token-ids --print-prompt-token-ids \
+    --print-finish-reason --json-timing "$scratch/timing.json"
+PYTORCH_ENABLE_MPS_FALLBACK=0 python3 zig/pkg/inference/scripts/gemma4/capture_diffusiongemma_streamed_reference.py \
+  "$config_dir" "$model_dir/model.gguf" "$scratch/paris.0.diffusion-ids.json" \
+  "$scratch/reference.safetensors" --native-logits "$scratch/paris.0.diffusion.f32"
+```
+
+The CLI captures the tokenized prompt and initial random canvas it used for generation. The reference reconstructs the first refinement independently from those IDs and the BF16 weights. Omitting `ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE` selects the ordinary Metal arithmetic. The resident HTTP endpoint uses its existing implementation.
+
+On an Apple M4 Max, the public Metal package built in 84/84 steps. With the BF16 checkpoint, both modes emitted `Paris`, committed the same five IDs (100, 45518, 107, 101, 50429) on the second refinement and stopped at EOS. The reference was captured by Transformers 5.25.1 and PyTorch 2.14.1 on the same GPU with MPS fallback disabled. The two CLI-generated 22-token prompts and 256-token initial canvases matched exactly. All 256 first-pass argmaxes agreed in both modes.
+
+| Public CLI arithmetic | Relative L2 over 67,108,864 logits | Maximum absolute error | First committed text | Request including load | Peak physical footprint |
+|---|---:|---:|---:|---:|---:|
+| Ordinary Metal | 0.2592847013 | 13.1849985 | 72.322 s | 72.323 s | 22.823 GB |
+| Source-arithmetic opt-in | 1.3933511e-7 | 3.8146973e-6 | 88.536 s | 88.536 s | 13.727 GB |
+
+The opt-in passed the 0.03 logit gate. It used device buffers for all 9,566 projections and 995 RMS operations across the request. The source-arithmetic run was first and the ordinary run followed it, once each. Both timings include first-logit diagnostics. The opt-in’s 52,722,048 differing FP32 elements and exact logit hashes are recorded alongside timings, output IDs and process RSS. [Public CLI and Transformers receipts](diffusiongemma-metal-public-first-pass.json)
