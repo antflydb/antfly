@@ -3606,36 +3606,7 @@ fn writeResourceMetricFamily(
     help: []const u8,
 ) !void {
     try health_metrics.appendPromMetricHeader(writer, name, metric_type, help);
-    inline for (.{
-        resource_manager_mod.Slice.lsm_block_table_cache,
-        resource_manager_mod.Slice.lsm_compaction_work,
-        resource_manager_mod.Slice.lsm_table_builder_working_set,
-        resource_manager_mod.Slice.lsm_in_memory_state,
-        resource_manager_mod.Slice.lsm_wal_write_working_set,
-        resource_manager_mod.Slice.hbc_node_metadata_cache,
-        resource_manager_mod.Slice.dense_search_working_set,
-        resource_manager_mod.Slice.dense_apply_working_set,
-        resource_manager_mod.Slice.dense_routing_working_set,
-        resource_manager_mod.Slice.derived_replay_window,
-        resource_manager_mod.Slice.full_text_pending_segments,
-        resource_manager_mod.Slice.full_text_build_working_set,
-        resource_manager_mod.Slice.full_text_segment_residency,
-        resource_manager_mod.Slice.derived_backlog,
-        resource_manager_mod.Slice.text_merge_buffers,
-        resource_manager_mod.Slice.algebraic_tensor_accumulators,
-        resource_manager_mod.Slice.lite_native_page_cache,
-        resource_manager_mod.Slice.lite_native_link_cache,
-        resource_manager_mod.Slice.lite_docstore_snapshot_cache,
-        resource_manager_mod.Slice.inference_prompt_cache,
-        resource_manager_mod.Slice.inference_tokenizer_cache,
-        resource_manager_mod.Slice.inference_model_residency,
-        resource_manager_mod.Slice.inference_kv_working_set,
-        resource_manager_mod.Slice.inference_scratch_working_set,
-        resource_manager_mod.Slice.dense_repair_working_set,
-        resource_manager_mod.Slice.shard_transition_working_set,
-        resource_manager_mod.Slice.relational_preparation_working_set,
-        resource_manager_mod.Slice.dense_vector_block_build_working_set,
-    }) |slice| {
+    for (std.enums.values(resource_manager_mod.Slice)) |slice| {
         const stats = snapshot.slices[@backingInt(slice)];
         try health_metrics.appendPromSampleLabeled(writer, name, &.{
             .{ .name = "slice", .value = slice.name() },
@@ -3671,7 +3642,6 @@ fn writeLsmCacheMetrics(writer: *std.Io.Writer, stats: lsm_backend_mod.CacheStat
     try writeLsmCacheKindMetricFamily(writer, stats, .evictions, "antfly_lsm_cache_evictions_total", "counter", "Shared LSM cache evictions");
     try writeLsmCacheKindMetricFamily(writer, stats, .invalidations, "antfly_lsm_cache_invalidations_total", "counter", "Shared LSM cache invalidations");
     try writeLsmCacheKindMetricFamily(writer, stats, .waits, "antfly_lsm_cache_waits_total", "counter", "Shared LSM cache pending-load waits");
-    try writeLsmCacheKindMetricFamily(writer, stats, .used_bytes, "antfly_lsm_cache_kind_used_bytes", "gauge", "Shared LSM cache resident bytes by entry kind");
     try writeLsmCacheKindMetricFamily(writer, stats, .peak_used_bytes, "antfly_lsm_cache_kind_peak_used_bytes", "gauge", "Lifetime peak shared LSM cache resident bytes by entry kind");
 }
 
@@ -55935,8 +55905,11 @@ fn implementationTests() type {
             try writeResourceMetrics(&writer, &resource_manager);
             const resource_output = writer.buffered();
             try std.testing.expect(std.mem.indexOf(u8, resource_output, "# HELP antfly_resource_used_bytes") != null);
-            try std.testing.expect(std.mem.indexOf(u8, resource_output, "antfly_resource_used_bytes{slice=\"lsm.block_table_cache\"}") != null);
-            try std.testing.expect(std.mem.indexOf(u8, resource_output, "antfly_resource_used_bytes{slice=\"full_text.segment_residency\"}") != null);
+            for (std.enums.values(resource_manager_mod.Slice)) |slice| {
+                var label_buf: [160]u8 = undefined;
+                const label = try std.fmt.bufPrint(&label_buf, "antfly_resource_hard_limit_rejections_total{{slice=\"{s}\"}}", .{slice.name()});
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, resource_output, label));
+            }
             try std.testing.expect(std.mem.indexOf(u8, resource_output, "antfly_resource_pressure{slice=\"text_merge.buffers\"}") != null);
 
             var cache = lsm_backend_mod.Cache.init(std.testing.allocator, 1024 * 1024);
@@ -55946,7 +55919,8 @@ fn implementationTests() type {
             try writeLsmCacheMetrics(&writer, cache.snapshotStats());
             const cache_output = writer.buffered();
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "# HELP antfly_lsm_cache_hits_total") != null);
-            try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_kind_used_bytes{kind=\"run_table_physical_block\"}") != null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cache_output, "# TYPE antfly_lsm_cache_kind_used_bytes gauge\n"));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cache_output, "antfly_lsm_cache_kind_used_bytes{kind=\"run_table_physical_block\"}"));
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_hits_total{kind=\"run_table_index\"}") != null);
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_policy_bypasses_total{kind=\"run_table_block\"}") != null);
             try std.testing.expect(std.mem.indexOf(u8, cache_output, "antfly_lsm_cache_waits_total{kind=\"run_table_block\"}") != null);
