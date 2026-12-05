@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 from helpers import wait_until
-from test_artifacts import _pdf_from_objects
+from test_artifacts import _pdf_from_objects, _query_source_ids
 from test_grep_indexed import grep_binary
 
 
@@ -136,7 +136,7 @@ def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path
                 "limit": len(layouts),
             },
         )
-        return {hit["_id"] for hit in result["responses"][0]["hits"]["hits"]}
+        return set(_query_source_ids(result))
 
     assert wait_until(lambda: hits("CURRENT") == layouts, timeout_s=60)
     assert hits("OBSOLETE") == set()
@@ -401,10 +401,12 @@ def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
                 "limit": 2,
             },
         )
-        return [h["_id"] for h in response["responses"][0]["hits"]["hits"]]
+        return _query_source_ids(response)
 
     for term in ("עברית", "العربية", "Invoice"):
-        assert wait_until(lambda: indexed(term) == ["logical"], timeout_s=60), term
+        assert wait_until(
+            lambda term=term: indexed(term) == ["logical"], timeout_s=60
+        ), term
     for literal in (
         "עברית (A12) العربية 𐐷 cafe\u0301",
         "Invoice 391.62",
@@ -422,6 +424,7 @@ def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
                 literal,
             ],
             capture_output=True,
+            check=False,
             text=True,
             timeout=30,
         )
@@ -529,7 +532,7 @@ def test_labeled_corpus_auto_routing(stateful_api, pdf_ocr_e2e_server):
         }
         api.batch_write(table, inserts={page["id"]: doc}, sync_level="write")
         result = wait_until(
-            lambda: _manifest_ready(api, table, page["id"]), timeout_s=90
+            lambda key=page["id"]: _manifest_ready(api, table, key), timeout_s=90
         )
         assert result and result["ocr_attempted_count"] == int(
             page["observed_auto_route"] == "full"

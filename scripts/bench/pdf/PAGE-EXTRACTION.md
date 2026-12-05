@@ -96,13 +96,28 @@ encoding, model loading and host work are outside that counter.
 | LightOn on selected regions | 6/9 | 6/9 | 0 | 7 | 0.980 |
 | Native text followed by regional output | 9/9 | 9/9 | 5 | 7 | 0.980 |
 
-The local database selected full-page OCR for both sparse ledger pages and native text for all three controls. The automatic arm uses that observed decision and the measured reader output. The additional recovered amount came from the synthetic invoice. Both corpus
+The local database selected full-page OCR for both sparse ledger pages and native
+text for all three controls. The automatic arm uses that observed decision and
+the measured reader output. The additional recovered amount came from the
+synthetic invoice. Both corpus
 pages already contained every reviewed label. Blindly appending crops repeated
 four labels on those pages and one on the hidden-text control. The decorative
 crop used a model call without improving recall. These observations support
 keeping region selection experimental. A deployment decision still needs
 positive examples of missing body text from real documents, more layouts, and
 throughput measurements on the intended service.
+
+The same five pages ran on a DGX Spark (GB10, CUDA) with the 4B reader at
+revision `b71010f095dc3735de7ee6b9969bff8f8f50b39a`, using the same binary
+release, input scale and 256-token ceiling. Both full ledger pages returned
+`ReadOutputTruncated`. The other three full-page calls recovered all five
+control labels. Seven regional calls completed and recovered 6/9 labels.
+Appending their output to native text recovered 9/9 with five duplicates.
+Wall time across the five full-page invocations was 175.2 seconds, including
+the two truncations. The seven regional invocations took 216.8 seconds.
+These times include a fresh process and model load per call and Nsight tracing.
+Only two of the twelve child processes yielded usable kernel timelines, so
+the run does not establish aggregate CUDA device time or warm service throughput.
 
 To reproduce, copy `reader-route-pages.json` into a private working directory.
 For the numeric IDs, verify the local source window against `window_sha256`

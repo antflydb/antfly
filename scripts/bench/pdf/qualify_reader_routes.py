@@ -59,6 +59,7 @@ def read(binary, model, path, cap, backend):
                 "--max-tokens",
                 str(cap),
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=180,

@@ -140,6 +140,7 @@ def compare(java, binary, jars, out, tessdata=None):
                 path,
             ],
             capture_output=True,
+            check=False,
             timeout=60,
         )
         (out / f"{case}-pdfbox.log").write_bytes(result.stderr)
@@ -173,7 +174,7 @@ def compare(java, binary, jars, out, tessdata=None):
             (page,) = analyzed
             encoded = page["text"].encode()
 
-            def slice_span(span):
+            def slice_span(span, encoded=encoded):
                 return encoded[span["start"] : span["end"]].decode()
 
             for run in page["runs"][:3]:
