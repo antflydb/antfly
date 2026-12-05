@@ -101,6 +101,30 @@
         "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
         "passed": true
       },
+      "registered_rotary_actual": {
+        "elapsed_s": 97.13,
+        "peak_process_rss_kib": 6053928,
+        "count": 67108864,
+        "different_words": 66600700,
+        "max_abs": 9.43611192703247,
+        "relative_l2": 0.26029396796979276,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "2346a163a019349a523f3a35ae860d045667a62276c25b32435b920a65c81a9a",
+        "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "passed": false
+      },
+      "registered_rotary_ordinary": {
+        "elapsed_s": 78.17,
+        "peak_process_rss_kib": 5797944,
+        "count": 67108864,
+        "different_words": 66611106,
+        "max_abs": 7.735935211181641,
+        "relative_l2": 0.2651907748842181,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "3cdaa2d14da6d00dbd70212f226073a1b05608233d8ed035798b3863e8df1cdc",
+        "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "passed": false
+      },
       "verified_upstream_mask": {
         "full_attention": {
           "count": 82369,
@@ -167,6 +191,42 @@
         "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
         "passed": false
       },
+      "registered_rotary_known": {
+        "elapsed_s": 84.91,
+        "peak_process_rss_kib": 5906724,
+        "count": 67108864,
+        "different_words": 0,
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "passed": true
+      },
+      "registered_rotary_actual": {
+        "elapsed_s": 94.37,
+        "peak_process_rss_kib": 6057732,
+        "count": 67108864,
+        "different_words": 66537714,
+        "max_abs": 11.569847822189331,
+        "relative_l2": 0.24883769708337472,
+        "argmax_matches": 254,
+        "actual_fp32_sha256": "76ec2de5ce6c450be5a25c98012eb365657736b01409c882b37bbf79c0ee8c1d",
+        "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "passed": false
+      },
+      "registered_rotary_ordinary": {
+        "elapsed_s": 68.41,
+        "peak_process_rss_kib": 5801828,
+        "count": 67108864,
+        "different_words": 66574506,
+        "max_abs": 16.862991094589233,
+        "relative_l2": 0.26318427448486087,
+        "argmax_matches": 253,
+        "actual_fp32_sha256": "42365ea9c4a80f4077d8a540233b45abb49613c89ed4705914c322b490e9d4fc",
+        "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "passed": false
+      },
       "verified_upstream_mask": {
         "full_attention": {
           "count": 94249,
@@ -197,6 +257,18 @@
         "elapsed_s": 10.03,
         "peak_process_rss_kib": 1551444
       },
+      "native_default": {
+        "elapsed_s": 73.48,
+        "peak_process_rss_kib": 5801860,
+        "count": 67108864,
+        "different_words": 66586043,
+        "max_abs": 12.617622017860413,
+        "relative_l2": 0.2667475096611688,
+        "argmax_matches": 255,
+        "actual_fp32_sha256": "5752ff6c8148f8cf500e09e5caa6bf9525e5e0a78985b00daff3bfc04093075c",
+        "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "passed": false
+      },
       "native_cuda_reference": {
         "elapsed_s": 119.39,
         "peak_process_rss_kib": 5575656,
@@ -218,6 +290,42 @@
         "relative_l2": 0.21434386151374193,
         "argmax_matches": 252,
         "actual_fp32_sha256": "452f423f588dbfc5bfbfbd1e1d841cb238e6aac1aaeb001493508c3b2f7c972b",
+        "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "passed": false
+      },
+      "registered_rotary_known": {
+        "elapsed_s": 81.93,
+        "peak_process_rss_kib": 5902976,
+        "count": 67108864,
+        "different_words": 0,
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "passed": true
+      },
+      "registered_rotary_actual": {
+        "elapsed_s": 93.97,
+        "peak_process_rss_kib": 6057976,
+        "count": 67108864,
+        "different_words": 66508115,
+        "max_abs": 12.107531547546387,
+        "relative_l2": 0.24201400454805289,
+        "argmax_matches": 255,
+        "actual_fp32_sha256": "c02e1d255b881224ebc492553164933e5136951660148630cec2fafe1f9a369e",
+        "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "passed": false
+      },
+      "registered_rotary_ordinary": {
+        "elapsed_s": 77.66,
+        "peak_process_rss_kib": 5801804,
+        "count": 67108864,
+        "different_words": 66586043,
+        "max_abs": 12.617622017860413,
+        "relative_l2": 0.2667475096611688,
+        "argmax_matches": 255,
+        "actual_fp32_sha256": "5752ff6c8148f8cf500e09e5caa6bf9525e5e0a78985b00daff3bfc04093075c",
         "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
         "passed": false
       },
@@ -359,6 +467,20 @@
   "invoice_reference_cpu_vs_cuda": {
     "argmax_matches": 256,
     "relative_l2_against_cuda": 0.32722718111350013
+  },
+  "rotated_joined_key_before_registered_rotary": {
+    "shape_heads_positions_lanes": [
+      2,
+      543,
+      512
+    ],
+    "index": [
+      1,
+      278,
+      285
+    ],
+    "native": 0.0225830078125,
+    "reference": 0.0224609375
   },
   "combined_public_source_revision": "04756c5a7d",
   "registered_rotary_revision": "f8a361ec05",

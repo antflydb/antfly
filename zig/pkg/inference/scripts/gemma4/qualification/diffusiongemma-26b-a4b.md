@@ -925,3 +925,15 @@ for name, count in (("sliding_attention", 128), ("full_attention", 64)):
     print(name, hashlib.sha256(data).hexdigest())
 PY
 ```
+
+#### CUDA first-pass comparison on real media
+
+Each cell gives relative L2 against the same-device checkpoint and the number of matching argmaxes out of 256. All three inputs share a fixed initial canvas. Each real-media run reads the PNG or MP4 and computes its own projected rows. The upstream-row control retains the native encoder, KV cache and decoder and replaces only the vision output.
+
+| Input | Ordinary | E source arithmetic | E with upstream rows | Registered rotary, real media | Registered rotary, upstream rows |
+|---|---:|---:|---:|---:|---:|
+| Invoice | 0.265191 · 256 | 0.259109 · 256 | 0.192580 · 256 | 0.260294 · 256 | 0.000000 · 256 |
+| Forward video | 0.263184 · 253 | 0.245352 · 253 | 0.180164 · 253 | 0.248838 · 254 | 0.000000 · 256 |
+| Reverse video | 0.266748 · 255 | 0.253164 · 252 | 0.214344 · 252 | 0.242014 · 255 | 0.000000 · 256 |
+
+E denotes the arithmetic in combined public revision `04756c5a7d`. Registered rotary uses the corrected native model at `f8a361ec05`. The ordinary-mode first logits on the real invoice and both actual video orders matched bit-for-bit across the two revisions. [Binary and fixture hashes, process times, numerical comparisons and per-layer controls](diffusiongemma-cuda-multimodal-first-pass.json)
