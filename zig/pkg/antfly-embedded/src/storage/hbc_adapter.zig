@@ -5082,16 +5082,21 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            // Folding retains the base, but opening its directories and rebuilding
-            // admission still walks the base index. Prepare those readers off the writer.
-            if (((self.kind == .full and value.result.segment_len >= managedPostingIdleCheckpointWalBytes or self.kind == .compact_deltas) and
-                !postingCheckpointRunsInline(self.staging_store.storage)) or
+            // A tiny delta can reopen directories and admission for a large
+            // retained base. Price the readers for the resulting checkpoint,
+            // independently of how many new segment bytes the worker wrote.
+            if ((!postingCheckpointRunsInline(self.staging_store.storage) and
+                shouldStagePostingReaders(self.kind, self.staging_store.segment_bytes, value.result.segment_len)) or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
                 const readers_started_ns = nowNs();
                 defer self.readers_stage_ns = nowNs() -| readers_started_ns;
                 self.stageReaders() catch |err| {
+                    // Delta staging is opportunistic. If its private reader
+                    // allocation cannot coexist with the worker scratch budget,
+                    // leave the sealed segment for the ordinary install path.
+                    if (self.kind == .delta and (err == error.ResourceBudgetExceeded or err == error.OutOfMemory)) return;
                     self.build_error = err;
                     return;
                 };
@@ -5345,6 +5350,24 @@ pub const TopologyRebuildStats = struct {
     workspace_bytes: u64,
     elapsed_ns: u64,
 };
+
+fn shouldStagePostingReaders(kind: ExperimentalPostingCheckpointKind, previous_bytes: u64, written_bytes: u64) bool {
+    return switch (kind) {
+        .full => written_bytes >= managedPostingIdleCheckpointWalBytes,
+        .delta => previous_bytes +| written_bytes >= managedPostingIdleCheckpointWalBytes,
+        .compact_deltas => true,
+    };
+}
+
+test "native posting delta reader staging accounts for the retained base" {
+    const limit = managedPostingIdleCheckpointWalBytes;
+    try std.testing.expect(shouldStagePostingReaders(.delta, limit, 1));
+    try std.testing.expect(shouldStagePostingReaders(.delta, limit - 1, 1));
+    try std.testing.expect(!shouldStagePostingReaders(.delta, limit - 2, 1));
+    try std.testing.expect(!shouldStagePostingReaders(.full, limit, 1));
+    try std.testing.expect(shouldStagePostingReaders(.full, 0, limit));
+    try std.testing.expect(shouldStagePostingReaders(.compact_deltas, 1, 1));
+}
 
 fn postingCheckpointRunsInline(storage: lsm_backend.Storage) bool {
     return builtin.os.tag == .freestanding or storage.requiresForegroundPublication();
