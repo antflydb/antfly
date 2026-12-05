@@ -23,6 +23,7 @@ const storage_schema = @import("antfly_local_sources").storage_schema;
 const http = @import("../../http_server.zig");
 const execution = @import("../execution/execution.zig");
 const compiler = @import("antfly_local_sources").sql_compiler;
+const plans = @import("../../../sql/plan_cache.zig");
 const describe_sql = @import("antfly_local_sources").sql_describe;
 const native = @import("antfly_local_sources").sql_runtime;
 const catalog = @import("antfly_local_sources").sql_catalog;
@@ -1795,7 +1796,7 @@ pub const Adapter = struct {
         if (request.parameter_descriptors.len != 0 and request.parameter_descriptors.len != expressions.len) return error.InvalidSqlParameters;
         for (expressions, request.parameter_types, result, 0..) |expression, kind, *value, index| {
             try request.check();
-            var compiled = try compiler.compileScalar(alloc, expression, .{});
+            var compiled = try compiler.compileScalarControlled(alloc, expression, .{}, preparationControl(&request));
             defer compiled.deinit();
             if (compiled.parameter_count != 0) return error.InvalidSqlParameters;
             const expected: ?ast.ColumnType = switch (kind) {
@@ -1805,9 +1806,18 @@ pub const Adapter = struct {
             // Empty binding environment forbids table reads/correlated names;
             // the scalar compiler rejects subqueries and statement commands.
             const descriptor: ?scalar.Type = if (request.parameter_descriptors.len != 0) request.parameter_descriptors[index] else if (expected) |type_| .{ .kind = type_ } else null;
-            var program = try scalar.bindTypedExpectedWithSettings(alloc, compiled.expression, &.{}, &.{}, descriptor, .{}, null);
+            const work = request.workContext(alloc);
+            var program = try scalar.bindTypedExpectedWithSettings(alloc, compiled.expression, &.{}, &.{}, descriptor, .{
+                .checkpoint = work.checkpoint,
+                .checkpoint_context = work.ptr,
+            }, null);
             defer program.deinit();
-            const evaluated = try program.evaluate(alloc, &.{}, &.{}, .{});
+            const evaluated = try program.evaluate(alloc, &.{}, &.{}, .{
+                .checkpoint = work.checkpoint,
+                .checkpoint_context = work.ptr,
+                .regex_checkpoint = work.checkpoint,
+                .regex_context = work.ptr,
+            });
             var retained = evaluated;
             if (retained.patterns() != null) {
                 retained.extension_kind = .none;
@@ -2477,7 +2487,7 @@ const OwnedRead = struct {
     staged: @import("../../transactions.zig").OwnedTransactionCommitRequest = .{},
     range_guards: @import("../../transactions.zig").OwnedTransactionCommitRequest = .{},
     guarded: GuardedCatalog,
-    plan: @import("../../../sql/plan_cache.zig").Lease,
+    plan: plans.Lease,
     admission: http.RequestAdmission.Lease,
     stream: *Pull.Stream,
     columns: []const wire.Column,
@@ -2522,7 +2532,7 @@ const OwnedRead = struct {
         var preparation = server.sql_preparation_admission.tryAcquireLease() orelse return error.SqlWriteCapacityUnavailable;
         defer preparation.release();
         var diagnostic: compiler.Diagnostic = .{};
-        var plan = try server.sqlPlanCache().acquire(server.sqlPlanCacheIo(), .{ .statement = request.statement, .principal = credential.principal, .database = request.database orelse "default", .namespace = request.namespace orelse "public" }, &diagnostic);
+        var plan = try preparePlan(server, &request, .{ .statement = request.statement, .principal = credential.principal, .database = request.database orelse "default", .namespace = request.namespace orelse "public" }, &diagnostic);
         var moved = false;
         defer if (!moved) plan.release(server.sqlPlanCacheIo());
         if (plan.compiled().statement != .select and plan.compiled().statement != .copy_to) return null;
@@ -3552,6 +3562,19 @@ fn acquireRollbackAdmission(server: *http.ApiHttpServer, request: *wire.Request)
     }
 }
 
+fn preparePlan(server: *http.ApiHttpServer, request: *const wire.Request, key: plans.Key, diagnostic: *compiler.Diagnostic) !plans.Lease {
+    return server.sqlPlanCache().acquireControlled(server.sqlPlanCacheIo(), key, diagnostic, preparationControl(request));
+}
+
+fn preparationControl(request: *const wire.Request) compiler.WorkControl {
+    return .{ .ptr = @constCast(request), .checkpoint = struct {
+        fn check(raw: *anyopaque) error{ Canceled, QueryCanceled }!void {
+            const req: *const wire.Request = @ptrCast(@alignCast(raw));
+            try req.check();
+        }
+    }.check };
+}
+
 fn validateRequest(request: wire.Request) !void {
     try request.check();
     if (request.deadline.clock != .awake) return error.UnsupportedSqlExecution;
@@ -3874,13 +3897,13 @@ const Job = struct {
             };
             return;
         }
-        var lease = self.adapter.server.sqlPlanCache().acquire(self.adapter.server.sqlPlanCacheIo(), .{
+        var lease = preparePlan(self.adapter.server, &self.request, .{
             .statement = self.request.statement,
             .principal = self.credential.principal,
             .database = self.request.database orelse "default",
             .namespace = self.request.namespace orelse "public",
         }, &self.compile_diagnostic) catch |err| {
-            self.compile_diagnostic_valid = err != error.SqlPlanCacheBusy and err != error.InvalidSqlPlanCacheConfig;
+            self.compile_diagnostic_valid = err != error.SqlPlanCacheBusy and err != error.InvalidSqlPlanCacheConfig and err != error.QueryCanceled and err != error.Canceled;
             return err;
         };
         defer lease.release(self.adapter.server.sqlPlanCacheIo());
@@ -3891,7 +3914,7 @@ const Job = struct {
         var copy_freeze = false;
         if (effective.statement == .insert) if (self.request.copy_source_statement) |source_sql| {
             if (!self.request.copy_input) return error.Forbidden;
-            source_lease = try self.adapter.server.sqlPlanCache().acquire(self.adapter.server.sqlPlanCacheIo(), .{ .statement = source_sql, .principal = self.credential.principal, .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public" }, &self.compile_diagnostic);
+            source_lease = try preparePlan(self.adapter.server, &self.request, .{ .statement = source_sql, .principal = self.credential.principal, .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public" }, &self.compile_diagnostic);
             const source = source_lease.?.compiled();
             if (source.statement != .copy_from or source.statement.copy_from.target != null or
                 !sameCopyTarget(effective.statement.insert.table, source.statement.copy_from.table)) return error.InvalidSqlParameters;
@@ -4219,6 +4242,27 @@ test "SQL pgwire dispatch preserves imported executor authority including unavai
         try std.testing.expectEqual(@as(usize, 0), raw_probe.attempts);
         try std.testing.expectEqual(i * 2, imported_probe.attempts);
     }
+}
+
+test "SQL pgwire preparation uses the wire deadline for warm and cold plans" {
+    var api: http.ApiHttpServer = undefined;
+    api.cfg = .{};
+    api.sql_plan_cache = plans.Cache.init(std.testing.allocator, .{ .max_entries = 1 });
+    defer api.sql_plan_cache.deinit(api.sqlPlanCacheIo());
+    var canceled: std.atomic.Value(bool) = .init(false);
+    var request: wire.Request = .{ .statement = "SELECT 1", .limit = 1, .io = std.testing.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &canceled };
+    var diagnostic: compiler.Diagnostic = .{};
+    var warm = try preparePlan(&api, &request, .{ .statement = request.statement }, &diagnostic);
+    warm.release(api.sqlPlanCacheIo());
+    const before = api.sql_plan_cache.stats(api.sqlPlanCacheIo());
+    request.deadline.raw = request.deadline.clock.now(request.io);
+    for ([_][]const u8{ request.statement, "SELECT 2" }) |statement| {
+        try std.testing.expectError(error.QueryCanceled, preparePlan(&api, &request, .{ .statement = statement }, &diagnostic));
+    }
+    const stats = api.sql_plan_cache.stats(api.sqlPlanCacheIo());
+    try std.testing.expectEqualDeep(before, stats);
+    try std.testing.expectEqual(@as(usize, 0), stats.leases);
+    try std.testing.expectEqual(@as(usize, 0), stats.compiling);
 }
 
 test "SQL pgwire native execute arguments use bounded scalar semantics without table access" {

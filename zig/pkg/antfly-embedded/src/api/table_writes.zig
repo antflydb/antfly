@@ -516,10 +516,12 @@ pub const BoundTableWriteSource = struct {
         if (plan.reconcile_only) return error.RestoreIdentityMismatch;
         const db = try self.activeDb();
 
+        const shared_resources = if (db.owned_resource_manager == null) db.core.index_manager.resource_manager else null;
         const native_restore_plan: ?db_mod.NativeRestoreOpenPlan = if (plan.manifest.format == .native) blk: {
             const resolved = try db_mod.DB.resolveNativeRestoreOpenPlan(db.core.path, .{
                 .primary_backend = db.primary_backend,
                 .backend_runtime = db.backend_runtime,
+                .resource_manager = shared_resources,
             });
             // External namespaces require a backend-owned stage/promote
             // capability. Fail before integrity-scanning corpus bytes or
@@ -557,6 +559,7 @@ pub const BoundTableWriteSource = struct {
         const recovery_open_options: db_mod.OpenOptions = .{
             .primary_backend = primary_backend,
             .backend_runtime = backend_runtime,
+            .resource_manager = shared_resources,
             .identity_namespace = identity_namespace,
         };
         // A restore publishes the snapshot's document-identity generation. The
@@ -564,6 +567,7 @@ pub const BoundTableWriteSource = struct {
         // after a failed publication attempt.
         const restored_open_options: db_mod.OpenOptions = .{
             .primary_backend = primary_backend,
+            .resource_manager = shared_resources,
             .backend_runtime = backend_runtime,
         };
         var effective_recovery_open_options = recovery_open_options;

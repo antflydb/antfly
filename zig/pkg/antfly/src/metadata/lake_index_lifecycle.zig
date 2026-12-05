@@ -740,16 +740,25 @@ pub fn readOnService(svc: anytype, a: A, table_id: u64, request: @import("antfly
     return store.getLakeIndexLifecycle(a, svc.metadata_group_id, table_id);
 }
 
-pub fn mutateOnService(svc: anytype, a: A, write: Write, request: @import("antfly_local_sources").api_operation.RequestContext) !void {
-    try request.ensureActive();
+pub fn mutateOnService(svc: anytype, a: A, write: Write, caller: @import("antfly_local_sources").api_operation.RequestContext) !void {
+    const request = try caller.platformDeadline();
     try svc.ensureLinearizableReadWithContext(request);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const before = try parse(a, try store.getLakeIndexLifecycle(a, svc.metadata_group_id, write.table_id));
-    if (before.revision != write.expected_revision) return error.CatalogGenerationChanged;
-    try write.mutation.preflight(a, before);
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .mutate_lake_index_lifecycle = .{ .table_id = write.table_id, .expected_revision = write.expected_revision, .mutation = write.mutation } });
-    svc.waitForTransitionApplied(receipt) catch return error.MetadataMutationOutcomeUnknown;
-    const observed = try parse(a, try store.getLakeIndexLifecycle(a, svc.metadata_group_id, write.table_id));
+    {
+        var preflight = std.heap.ArenaAllocator.init(a);
+        defer preflight.deinit();
+        const scratch = preflight.allocator();
+        const before = try parse(scratch, try store.getLakeIndexLifecycle(scratch, svc.metadata_group_id, write.table_id));
+        if (before.revision != write.expected_revision) return error.CatalogGenerationChanged;
+        try write.mutation.preflight(scratch, before);
+    }
+    const receipt = try @import("service.zig").proposeCatalogWithContext(svc, request, .{ .mutate_lake_index_lifecycle = .{ .table_id = write.table_id, .expected_revision = write.expected_revision, .mutation = write.mutation } });
+    svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
+    var observation = std.heap.ArenaAllocator.init(a);
+    defer observation.deinit();
+    const scratch = observation.allocator();
+    const bytes = store.getLakeIndexLifecycle(scratch, svc.metadata_group_id, write.table_id) catch return error.MetadataMutationOutcomeUnknown;
+    const observed = parse(scratch, bytes) catch return error.MetadataMutationOutcomeUnknown;
     if (observed.revision <= write.expected_revision or !write.mutation.observed(observed)) return error.MetadataMutationOutcomeUnknown;
 }
 

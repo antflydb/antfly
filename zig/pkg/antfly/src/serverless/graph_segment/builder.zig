@@ -124,10 +124,14 @@ pub const Builder = struct {
         const table_map = try invert(self.alloc, table_order, cancellation);
         defer self.alloc.free(table_map);
         var local_edges: usize = 0;
-        for (self.edges.items) |edge| local_edges += @intFromBool(edge.table == wire.no_table);
+        for (self.edges.items, 0..) |edge, i| {
+            if (i % 4096 == 0) try cancellation.check();
+            local_edges += @intFromBool(edge.table == wire.no_table);
+        }
         var size: usize = wire.header_len;
         for ([_]*const Dictionary{ &self.nodes, &self.kinds, &self.tables }) |dict| {
-            for (dict.values.keys()) |key| {
+            for (dict.values.keys(), 0..) |key, i| {
+                if (i % 4096 == 0) try cancellation.check();
                 _ = std.math.cast(u32, key.len) orelse return error.GraphSegmentTooLarge;
                 size = std.math.add(usize, size, std.math.add(usize, key.len, 4) catch return error.GraphSegmentTooLarge) catch return error.GraphSegmentTooLarge;
             }
@@ -152,8 +156,12 @@ pub const Builder = struct {
             }
         }
         var routing_extra: usize = 0;
-        for (counts) |count| routing_extra = std.math.add(usize, routing_extra, wire.typeRunReservation(count[0], count[1], self.kinds.values.count())) catch return error.GraphSegmentTooLarge;
-        size = std.math.add(usize, size, try wire.topologyExtensionSize(self.kinds.values.keys(), self.nodes.values.count(), local_edges, body_len, routing_extra)) catch return error.GraphSegmentTooLarge;
+        for (counts, 0..) |count, i| {
+            if (i % 4096 == 0) try cancellation.check();
+            routing_extra = std.math.add(usize, routing_extra, wire.typeRunReservation(count[0], count[1], self.kinds.values.count())) catch return error.GraphSegmentTooLarge;
+        }
+        const layout = try wire.topologyLayout(self.kinds.values.keys(), self.nodes.values.count(), local_edges, body_len, routing_extra, cancellation);
+        size = std.math.add(usize, size, layout.extension) catch return error.GraphSegmentTooLarge;
         if (size > max_bytes) return error.GraphSegmentTooLarge;
         const positions = try self.alloc.alloc([2]usize, node_order.len);
         defer self.alloc.free(positions);
@@ -167,7 +175,8 @@ pub const Builder = struct {
         put(bytes, &pos, @intCast(type_order.len));
         put(bytes, &pos, @intCast(self.nodeCount()));
         inline for (.{ .{ &self.tables, table_order }, .{ &self.nodes, node_order }, .{ &self.kinds, type_order } }) |pair| {
-            for (pair[1]) |i| {
+            for (pair[1], 0..) |i, ordinal| {
+                if (ordinal % 4096 == 0) try cancellation.check();
                 const key = pair[0].values.keys()[i];
                 put(bytes, &pos, @intCast(key.len));
                 @memcpy(bytes[pos..][0..key.len], key);
@@ -204,7 +213,7 @@ pub const Builder = struct {
                 try sortChecked([wire.edge_len]u8, records, {}, wireEdgeLess, cancellation);
             }
         }
-        try wire.finishEncoding(self.alloc, bytes, body_len, wire.topologyDirectorySize(self.kinds.values.keys(), self.nodes.values.count(), body_len + local_edges * 8, routing_extra), routing_extra, cancellation);
+        try wire.finishEncoding(self.alloc, bytes, body_len, layout.directory, routing_extra, cancellation);
         return bytes;
     }
 };

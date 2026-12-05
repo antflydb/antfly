@@ -74865,6 +74865,76 @@ test "runtime status automatic store profile retains v19 media counters" {
     try std.testing.expectEqualDeep(report.enrichment.output_counts, decoded.runtime_statuses[0].enrichment.output_counts);
 }
 
+/// Queue the actual encoded proposal, then cancel before the caller can observe apply.
+/// The caller resumes apply on the real store and checks the recovered state.
+fn interruptedMetadataProposal(a: std.mem.Allocator, store: *RaftApplyStore, group: u64, write: anytype) ![]const u8 {
+    const resolver = @import("../resolver_authority.zig");
+    const lake = @import("../lake_index_lifecycle.zig");
+    const context_mod = @import("antfly_local_sources").api_operation;
+    const Service = struct {
+        alloc: std.mem.Allocator,
+        store: *RaftApplyStore,
+        metadata_group_id: u64,
+        cancelled: std.atomic.Value(bool) = .init(true),
+        proposal: ?[]const u8 = null,
+        interrupted: bool = false,
+        cancel_after_read: bool = false,
+        fail_observation: ?*std.testing.FailingAllocator = null,
+        const Receipt = struct { term: u64 = 1, index: u64 = 1 };
+
+        pub fn projectedStore(self: *@This()) ?*RaftApplyStore {
+            return self.store;
+        }
+        pub fn ensureLinearizableReadWithContext(self: *@This(), request: context_mod.RequestContext) !void {
+            try request.ensureActive();
+            if (self.cancel_after_read) self.cancelled.store(true, .release);
+        }
+        pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: TransitionCommand) !Receipt {
+            try std.testing.expect(self.proposal == null);
+            self.proposal = try encodeTransitionCommand(self.alloc, command);
+            self.cancelled.store(true, .release);
+            return .{};
+        }
+        pub fn waitForTransitionAppliedWithContext(self: *@This(), _: Receipt, request: context_mod.RequestContext) !void {
+            if (self.fail_observation) |allocator| {
+                allocator.fail_index = allocator.alloc_index;
+                return;
+            }
+            request.ensureActive() catch |err| {
+                self.interrupted = err == error.Canceled;
+                return err;
+            };
+            return error.UnexpectedApply;
+        }
+        pub fn catalogIdentity(_: *@This()) !@import("../api.zig").CatalogIdentity {
+            unreachable;
+        }
+    };
+    var service: Service = .{ .alloc = a, .store = store, .metadata_group_id = group };
+    const context: context_mod.RequestContext = .{ .cancellation = .fromAtomic(&service.cancelled) };
+    const domain = if (@TypeOf(write) == resolver.Write) resolver else lake;
+    try std.testing.expectError(error.Canceled, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.proposal == null);
+    service.cancelled.store(false, .release);
+    service.cancel_after_read = true;
+    try std.testing.expectError(error.Canceled, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.proposal == null);
+    service.cancel_after_read = false;
+    // Lose the read-back allocation after a successful receipt wait.
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    service.fail_observation = &failing;
+    service.cancelled.store(false, .release);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, domain.mutateOnService(&service, failing.allocator(), write, context));
+    try std.testing.expect(failing.has_induced_failure and service.proposal != null);
+    a.free(service.proposal.?);
+    service.proposal = null;
+    service.fail_observation = null;
+    service.cancelled.store(false, .release);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.interrupted);
+    return service.proposal orelse error.MissingAcceptedProposal;
+}
+
 test "resolver curation namespace propagation native authority commits deltas and restores indexed receipts" {
     const domain = @import("../resolver_authority.zig");
     const pure = @import("antfly_resolver");
@@ -74885,10 +74955,12 @@ test "resolver curation namespace propagation native authority commits deltas an
     const namespace: resolver_curation.Namespace = .{ .key_template = template, .revision = 1, .merges = &.{.{ .key = "concept/a", .target = "concept/b" }} };
     var write: domain.Write = .{ .table_id = 1, .standalone = true, .catalog_revision = try store.standaloneRevision(), .schema = try domain.schemaFingerprint(scratch, before), .bootstrap = .{ .expected_indexes = try pure.fingerprint(scratch, before.indexes_json) }, .patches = &.{try domain.records.difference(scratch, .{ .key_template = template }, namespace)} };
     const body = try std.json.Stringify.valueAlloc(scratch, write, .{});
-    const wire = try encodeTransitionCommand(scratch, .{ .apply_resolver_authority = body });
+    const wire = try interruptedMetadataProposal(scratch, &store, group, write);
     const decoded = (try decodeTransitionCommand(scratch, wire)).?;
     try std.testing.expectEqualStrings(body, decoded.apply_resolver_authority);
     try store.applyStandaloneCommand(group, decoded);
+    const receipt_bytes = try store.resolverCatalogRead(scratch, group, .{ .table_name = "entities", .table_id = 1, .mode = .authority, .authority = .{ .mode = .receipt, .id = try write.receipt(scratch) } });
+    try std.testing.expect((try std.json.parseFromSliceLeaky(domain.View, scratch, receipt_bytes, .{})).receipt);
     const table = (try store.getTable(scratch, group, 1)).?;
     try std.testing.expect(std.mem.indexOf(u8, table.indexes_json, "record_store") != null);
     try std.testing.expect(std.mem.indexOf(u8, table.indexes_json, "concept/a") == null);
@@ -85078,8 +85150,8 @@ test "metadata.lake query-only ownership reserves global row without a table" {
     var store = try RaftApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
     const before = try lifecycle.parse(ca, try store.getLakeIndexLifecycle(ca, 22, 0));
-    const command: TransitionCommand = .{ .mutate_lake_index_lifecycle = .{ .table_id = 0, .expected_revision = before.revision, .mutation = .{ .retain_query_store = .{ .binding = .{ .identity = @splat(4), .locator = .{ .protocol = .filesystem, .bucket = "indexes", .prefix = "", .root = "/artifacts" } }, .until_ms = 100 } } } };
-    const encoded = try encodeTransitionCommand(ca, command);
+    const write: lifecycle.Write = .{ .table_id = 0, .expected_revision = before.revision, .mutation = .{ .retain_query_store = .{ .binding = .{ .identity = @splat(4), .locator = .{ .protocol = .filesystem, .bucket = "indexes", .prefix = "", .root = "/artifacts" } }, .until_ms = 100 } } };
+    const encoded = try interruptedMetadataProposal(ca, &store, 22, write);
     var decoded = (try decodeTransitionCommand(a, encoded)).?;
     defer decoded.deinit(a);
     try store.applyStandaloneCommand(22, decoded);

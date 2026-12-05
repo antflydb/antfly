@@ -116,6 +116,10 @@ pub const Cache = struct {
     }
 
     pub fn acquire(self: *Cache, io: std.Io, key: Key, diagnostic: *compiler.Diagnostic) !Lease {
+        return self.acquireControlled(io, key, diagnostic, null);
+    }
+
+    pub fn acquireControlled(self: *Cache, io: std.Io, key: Key, diagnostic: *compiler.Diagnostic, control: ?compiler.WorkControl) !Lease {
         diagnostic.* = .{};
         try io.checkCancel();
         // Reject before hashing arbitrary request bytes or touching cache state.
@@ -125,7 +129,8 @@ pub const Cache = struct {
         }
         if (key.principal.len > 4096 or key.database.len > 4096 or key.namespace.len > 4096)
             return error.SqlLimitExceeded;
-        const digest = hash(key);
+        const digest = try hash(key, control);
+        if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         var locked = true;
         defer if (locked) self.mutex.unlock(io);
@@ -134,7 +139,12 @@ pub const Cache = struct {
         while (true) {
             if (self.find(digest)) |entry| {
                 self.counters.hits +%= 1;
-                return self.lease(entry);
+                var result = self.lease(entry);
+                self.mutex.unlock(io);
+                locked = false;
+                errdefer result.release(io);
+                if (control) |c| try c.checkpoint(c.ptr);
+                return result;
             }
             if (self.counters.compiling >= self.config.max_concurrent_compiles) return self.busy();
             if (self.counters.entries + self.counters.compiling < self.config.max_entries and
@@ -168,7 +178,7 @@ pub const Cache = struct {
         const entry = try self.allocator.create(Entry);
         errdefer self.allocator.destroy(entry);
         entry.* = .{ .digest = digest, .budget = .{ .backing = self.allocator, .limit = self.config.max_compile_bytes } };
-        entry.compiled = compiler.compileDiagnostic(entry.budget.allocator(), key.statement, self.config.compiler_limits, diagnostic) catch |err| {
+        entry.compiled = compiler.compileDiagnosticControlled(entry.budget.allocator(), key.statement, self.config.compiler_limits, diagnostic, control) catch |err| {
             if (err == error.OutOfMemory and entry.budget.exhausted) {
                 diagnostic.message = "SQL compilation memory budget exceeded";
                 return error.SqlLimitExceeded;
@@ -177,6 +187,7 @@ pub const Cache = struct {
         };
         errdefer entry.compiled.deinit();
         try io.checkCancel();
+        if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         locked = true;
         if (self.find(digest)) |winner| {
@@ -260,13 +271,19 @@ pub const Cache = struct {
     }
 };
 
-fn hash(key: Key) Digest {
+fn hash(key: Key, control: ?compiler.WorkControl) !Digest {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{ "antfly.sql.compiled-plan.v1", key.principal, key.database, key.namespace, key.statement }) |field| {
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, field.len, .little);
         hasher.update(&length);
-        hasher.update(field);
+        var rest = field;
+        if (control) |c| while (rest.len > 16 * 1024) {
+            hasher.update(rest[0 .. 16 * 1024]);
+            rest = rest[16 * 1024 ..];
+            try c.checkpoint(c.ptr);
+        };
+        hasher.update(rest);
     }
     return hasher.finalResult();
 }
