@@ -3264,8 +3264,9 @@ test "lake SQL unordered splits share pinned file plans with Iceberg deletes" {
     for (lake.inventory.files) |*file| {
         // The manifest carries a logical version. Planning must replace it
         // with the physical object version before children consume the plan.
+        const version = try a.dupe(u8, "iceberg:v1:data_seq=5");
         a.free(file.version_id);
-        file.version_id = try a.dupe(u8, "iceberg:v1:data_seq=5");
+        file.version_id = version;
         file.row_count = 5;
         file.data_sequence_number = 5;
         file.partition_spec_id = 0;

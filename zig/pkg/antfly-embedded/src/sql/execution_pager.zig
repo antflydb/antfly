@@ -551,13 +551,15 @@ test "SQL execution pager retires a slot during dirty transfer and reuses it onl
     dirty.data[0] = 42;
     dirty.release();
     probe.pending = first;
-    const survivor = try pager.pin(next, true);
-    try std.testing.expect(probe.intervening != null);
-    try std.testing.expectEqual(first, try pager.create());
-    pager.retire(first);
-    pager.retire(probe.intervening.?);
-    pager.retire(next);
-    try std.testing.expectEqual(page_bytes, pager.resident);
-    survivor.release();
+    {
+        const survivor = try pager.pin(next, true);
+        defer survivor.release();
+        try std.testing.expect(probe.intervening != null);
+        try std.testing.expectEqual(first, try pager.create());
+        pager.retire(first);
+        pager.retire(probe.intervening.?);
+        pager.retire(next);
+        try std.testing.expectEqual(page_bytes, pager.resident);
+    }
     try std.testing.expectEqual(@as(usize, 0), pager.resident);
 }

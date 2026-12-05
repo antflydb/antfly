@@ -1195,6 +1195,12 @@ def test_metadata_quorum_leader_discovery_requires_self_confirmation() -> None:
 class ThreeByThreeBackupCluster:
     auth_enabled = False
 
+    @property
+    def data_status_requires_auth(self) -> bool:
+        return self.auth_enabled or bool(
+            os.environ.get("ANTFLY_TRUSTED_PRINCIPAL_SECRET")
+        )
+
     # Use the executable's production Raft/control cadence. A 5 ms Raft tick
     # makes real disk sync latency exceed the election budget on CI storage.
     def __init__(self, binary: str, *, online_merge_enabled: bool | None = None):
@@ -1451,8 +1457,7 @@ class ThreeByThreeBackupCluster:
                 url,
                 timeout=30.0,
                 processes=processes,
-                allow_unauthorized=self.auth_enabled
-                or bool(os.environ.get("ANTFLY_TRUSTED_PRINCIPAL_SECRET")),
+                allow_unauthorized=self.data_status_requires_auth,
             )
 
         for url, live in zip(
@@ -1760,8 +1765,7 @@ class ThreeByThreeBackupCluster:
             url,
             path=path,
             timeout=startup_timeout_s,
-            allow_unauthorized=not metadata
-            and bool(os.environ.get("ANTFLY_TRUSTED_PRINCIPAL_SECRET")),
+            allow_unauthorized=not metadata and self.data_status_requires_auth,
             processes=[(f"restarted node {index}", procs[index])],
         ), self.debug_logs()
 

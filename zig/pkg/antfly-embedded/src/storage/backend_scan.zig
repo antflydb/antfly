@@ -442,10 +442,12 @@ test "unpaged prefix and range scans unwind partially allocated results" {
     defer db.close();
     var store = try db.runtimeStore(a, .{});
     defer store.deinit();
-    var writer = try store.beginWrite();
-    errdefer writer.abort();
-    try writer.put("doc1", "one");
-    try writer.put("doc2", "two");
-    try writer.commit();
+    {
+        var writer = try store.beginWrite();
+        errdefer writer.abort();
+        try writer.put("doc1", "one");
+        try writer.put("doc2", "two");
+        try writer.commit();
+    }
     try std.testing.checkAllAllocationFailures(a, Fixture.run, .{&store});
 }
