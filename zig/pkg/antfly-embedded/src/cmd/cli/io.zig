@@ -257,6 +257,11 @@ pub const GlobalConfig = struct {
     output: OutputFormat = .json,
 };
 
+pub fn apiTlsKeyExchange() !httpx.tls.KeyExchangePolicy {
+    const raw = platform.env.getenv("ANTFLY_TLS_KEY_EXCHANGE") orelse return .compatible;
+    return std.meta.stringToEnum(httpx.tls.KeyExchangePolicy, raw) orelse error.InvalidAntflyTlsKeyExchange;
+}
+
 pub fn parseGlobalFlags() GlobalConfig {
     var config = GlobalConfig{};
     if (platform.env.getenv("ANTFLY_URL")) |raw| {

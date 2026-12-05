@@ -32,9 +32,52 @@ fn message(receipt: contract.Receipt) ![message_len]u8 {
     return bytes;
 }
 
+const enrollment = @import("store_root_enrollment.zig");
+const MLDSA87 = root_signing_identity.MLDSA87;
+pub const PqPublicKey = [MLDSA87.PublicKey.encoded_length]u8;
+pub const HexSignature = [MLDSA87.Signature.encoded_length * 2]u8;
+const ack_context = "antfly/initial-fk-retirement-ack/v2/ml-dsa-87";
+
+pub fn signPq(root: root_signing_identity.PqIdentity, bytes: []const u8, comptime context: []const u8, out: *HexSignature) ![]const u8 {
+    var pair = try MLDSA87.KeyPair.generateDeterministic(root.seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    if (!std.meta.eql(root.key_id, root_signing_identity.pqKeyId(&pair.public_key.toBytes()))) return error.InvalidInitialFkRetirementSignature;
+    out.* = std.fmt.bytesToHex((try pair.signWithContext(bytes, null, context)).toBytes(), .lower);
+    return out;
+}
+
+pub fn verifyPq(encoded: ?[]const u8, pinned: ?*const PqPublicKey, bytes: []const u8, comptime context: []const u8) !void {
+    const public = pinned orelse {
+        if (encoded != null) return error.InvalidInitialFkRetirementSignature;
+        return;
+    };
+    const raw = enrollment.decodeHex(MLDSA87.Signature.encoded_length, encoded orelse return error.InvalidInitialFkRetirementSignature) catch return error.InvalidInitialFkRetirementSignature;
+    const signature = MLDSA87.Signature.fromBytes(raw) catch return error.InvalidInitialFkRetirementSignature;
+    const key = MLDSA87.PublicKey.fromBytes(public.*) catch return error.InvalidInitialFkRetirementSignature;
+    signature.verifyWithContext(bytes, key, context) catch return error.InvalidInitialFkRetirementSignature;
+}
+
 pub const SignedReceipt = struct {
     receipt: contract.Receipt,
     signature: [64]u8,
+    mldsa87: ?[]const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try enrollment.writeFields(self, writer);
+    }
+
+    pub fn addPqSignature(self: *@This(), root: root_signing_identity.PqIdentity, out: *HexSignature) !void {
+        if (root.root_incarnation != self.receipt.ticket.replica.store_root_incarnation) return error.InitialFkRetirementRootChanged;
+        self.mldsa87 = try signPq(root, &(try message(self.receipt)), ack_context, out);
+    }
+
+    pub fn verifyPqSignature(self: @This(), pinned: ?*const PqPublicKey) !void {
+        try verifyPq(self.mldsa87, pinned, &(try message(self.receipt)), ack_context);
+    }
 
     pub fn sign(root: root_signing_identity.State, receipt: contract.Receipt) !@This() {
         try receipt.validate();
@@ -83,6 +126,18 @@ test "initial FK retirement ACK signature binds ticket, reporter, and physical r
     const receipt = try contract.Receipt.fromUnlinkedIntent(intent, 31);
     var signed = try SignedReceipt.sign(root, receipt);
     try signed.verify(root.public_key);
+    const public = (try MLDSA87.KeyPair.generateDeterministic(@splat(13))).public_key.toBytes();
+    const pq: root_signing_identity.PqIdentity = .{ .seed = @splat(13), .root_incarnation = root.root_incarnation, .key_id = root_signing_identity.pqKeyId(&public) };
+    var hybrid = signed;
+    var sig: HexSignature = undefined;
+    try hybrid.addPqSignature(pq, &sig);
+    try hybrid.verifyPqSignature(&public);
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verifyPqSignature(&public));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, hybrid.verifyPqSignature(null));
+    const wrong_public = (try MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, hybrid.verifyPqSignature(&wrong_public));
+    hybrid.receipt.reporter_incarnation += 1;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, hybrid.verifyPqSignature(&public));
     var wrong_root = root;
     wrong_root.root_incarnation += 1;
     try std.testing.expectError(error.InitialFkRetirementRootChanged, SignedReceipt.sign(wrong_root, receipt));

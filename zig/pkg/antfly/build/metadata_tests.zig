@@ -275,6 +275,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const store_root_signing_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "metadata module compiles",
+            "metadata storage module compiles",
+            "store root PQ migration pins authority",
+            "store root PQ mutations require the coordinated decoder",
+            "SELinux snapshots preserve the ML-DSA floor",
             "store-root readiness returns only an exact durable v17 activation",
             "store registration preserves physical replica root identity",
             "store root readiness accepts only authenticated complete decoder proof",
@@ -283,7 +288,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-metadata-store-root-signing-test", "Run v18 store-root signing decoder, registration, and readiness admission contracts").dependOn(&addFilteredTestRunArtifact(b, store_root_signing_tests).step);
+    b.step("antfly-metadata-store-root-signing-test", "Run store-root signing, enrollment, snapshot and readiness admission contracts").dependOn(&addFilteredTestRunArtifact(b, store_root_signing_tests).step);
 
     const lib_metadata_table_workflow_tests = b.addTest(.{
         .root_module = antfly_test_mod,

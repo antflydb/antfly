@@ -23,6 +23,7 @@ const contract = @import("fk_initial_retirement_contract.zig");
 const retirement = @import("fk_initial_retirement.zig");
 
 test {
+    _ = auth;
     _ = @import("fk_initial_retirement_ack.zig");
 }
 
@@ -47,6 +48,31 @@ pub const SignedPageRequest = struct {
     reporter_incarnation: u64,
     page: PageRequest,
     signature: [64]u8,
+    mldsa87: ?[]const u8 = null,
+
+    const pq_context = "antfly/initial-fk-retirement-page/v2/ml-dsa-87";
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("store_root_enrollment.zig").writeFields(self, writer);
+    }
+
+    pub fn addPqSignature(self: *@This(), root: @import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity, seed: [32]u8, out: *auth.HexSignature) !void {
+        if (root.root_incarnation != self.identity.root_incarnation) return error.InitialFkRetirementRootChanged;
+        var identity = self.identity;
+        identity.pq_key_id = root.key_id;
+        self.* = try sign(identity, self.reporter_incarnation, self.page, seed);
+        self.mldsa87 = try auth.signPq(root, &(try self.digest()), pq_context, out);
+    }
+
+    pub fn verifyPqSignature(self: @This(), pinned: ?*const auth.PqPublicKey) !void {
+        const expected = if (pinned) |key| @import("antfly_local_sources").storage_db_root_signing_identity.pqKeyId(key) else null;
+        if (!std.meta.eql(self.identity.pq_key_id, expected)) return error.StoreRootEnrollmentChanged;
+        try auth.verifyPq(self.mldsa87, pinned, &(try self.digest()), pq_context);
+    }
 
     fn digest(self: @This()) ![32]u8 {
         if (self.reporter_incarnation == 0 or self.page.store_id != self.identity.store_id or self.page.root_incarnation != self.identity.root_incarnation or
@@ -101,6 +127,32 @@ test "hosted initial FK retirement page signature binds root reporter and cursor
     };
     const signed = try SignedPageRequest.sign(identity, 4, .{ .store_id = 2, .root_incarnation = 3, .limit = 1 }, seed);
     try signed.verify();
+    const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const pair_pq = try keys.MLDSA87.KeyPair.generateDeterministic(@splat(23));
+    const public = pair_pq.public_key.toBytes();
+    const pq_root: keys.PqIdentity = .{ .seed = @splat(23), .root_incarnation = identity.root_incarnation, .key_id = keys.pqKeyId(&public) };
+    var hybrid = signed;
+    var sig_hex: auth.HexSignature = undefined;
+    try hybrid.addPqSignature(pq_root, seed, &sig_hex);
+    try hybrid.verify();
+    try hybrid.verifyPqSignature(&public);
+    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, hybrid, .{});
+    defer std.testing.allocator.free(encoded);
+    var decoded = try std.json.parseFromSlice(SignedPageRequest, std.testing.allocator, encoded, .{});
+    defer decoded.deinit();
+    try decoded.value.verify();
+    try decoded.value.verifyPqSignature(&public);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, signed.verifyPqSignature(&public));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, hybrid.verifyPqSignature(null));
+    var stripped = hybrid;
+    stripped.mldsa87 = null;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, stripped.verifyPqSignature(&public));
+    var replay = hybrid;
+    replay.reporter_incarnation += 1;
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, replay.verifyPqSignature(&public));
+    const json = try std.json.Stringify.valueAlloc(std.testing.allocator, signed, .{});
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "mldsa87") == null);
     var changed = signed;
     changed.reporter_incarnation += 1;
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, changed.verify());

@@ -2979,8 +2979,8 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
                     else => return error.InvalidCatalogRecord,
                 };
                 defer enrolled.deinit();
-                if (!std.meta.eql(enrolled.value, signed.proof.identity)) return error.InvalidCatalogRecord;
-                cached_enrollment = enrolled.value;
+                if (!enrolled.value.matchesClaim(signed.proof.identity)) return error.InvalidCatalogRecord;
+                cached_enrollment = signed.proof.identity;
             }
             if (try owner.latestReceiptAction() == action and !std.meta.eql(signed.receipt.position, owner.position.?)) return error.InvalidCatalogRecord;
             receipt_count += 1;

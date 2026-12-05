@@ -2717,13 +2717,16 @@ const LocalStandaloneMetadata = struct {
             defer locked.deinit();
             try context.ensureActive();
             if (cancellation) |token| try token.check();
-            const checked = try store.storeRootControlJson(self.alloc, group_ids.main_metadata_group_id, .{ .preflight_enrollment = enrollment });
-            self.alloc.free(checked);
-            store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = enrollment_bytes }) catch |err| {
+            const prior = try store.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, prepared.request);
+            if (!prior.root_enrolled) {
+                const checked = try store.storeRootControlJson(self.alloc, group_ids.main_metadata_group_id, .{ .preflight_enrollment = enrollment });
+                self.alloc.free(checked);
+                store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = enrollment_bytes }) catch |err| {
+                    try self.refreshLifecycleProjectionLocked();
+                    return err;
+                };
                 try self.refreshLifecycleProjectionLocked();
-                return err;
-            };
-            try self.refreshLifecycleProjectionLocked();
+            }
         }
         const observed = try store.observeStandaloneNativeReporter(group_ids.main_metadata_group_id, prepared.request);
         if (!observed.reporter_matches or !observed.root_enrolled) return error.StoreRootEnrollmentChanged;
@@ -3755,7 +3758,7 @@ const LocalStandaloneMetadata = struct {
                 alloc.free(checked);
                 const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
                 defer alloc.free(bytes);
-                if (bytes.len > 8192) return error.CatalogCommandTooLarge;
+                if (bytes.len > @import("../metadata/store_root_enrollment.zig").max_command_bytes) return error.CatalogCommandTooLarge;
                 try context.ensureActive();
                 const prior_revision = self.durable_revision;
                 store.applyStandaloneCommand(group_ids.main_metadata_group_id, .{ .apply_store_root_enrollment = bytes }) catch
@@ -8121,7 +8124,7 @@ pub fn runFromIterator(
         const store = local_metadata.lifecycle_store orelse return error.UnsupportedSqlExecution;
         const group = group_ids.main_metadata_group_id;
         var state = try store.sqlSelinuxAuthority(group);
-        const desired = if (selinux) |*owner| try owner.authority() else null;
+        const desired = if (selinux) |*owner| try owner.authority(state) else null;
         if (try selinux_control.expectedUpdate(state, desired)) |expected| {
             const incarnation = local_metadata.metadata_incarnation orelse return error.InvalidMetadataIncarnation;
             var raw_incarnation: [16]u8 = undefined;

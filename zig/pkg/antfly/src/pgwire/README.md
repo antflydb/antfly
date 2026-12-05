@@ -138,6 +138,26 @@ Remote deployments must supply a TLS proxy or authenticated private transport;
 that flag does not add TLS. The default listener is disabled. Configure each
 process's port separately when running multiple nodes on one host.
 
+## SELinux approval signer
+
+On enforcing Linux, standalone pgwire can authorize SQL relabels through an
+abstract Unix socket. Set `ANTFLY_PGWIRE_SELINUX_SOCKET` to the socket name and
+`ANTFLY_PGWIRE_SELINUX_MLDSA87_SEED_FILE` to an absolute path containing
+exactly 32 cryptographically random bytes. Create the file with owner-only
+permissions, keep it across restarts, and protect its backup. The listener
+enrolls the ML-DSA-87 public key and the current policy identity in metadata
+on first use. Metadata voters must support topology protocol 266 before enrollment.
+
+For an existing Ed25519 signer, upgrade the metadata voters first. Generate a
+fresh seed, unset `ANTFLY_PGWIRE_SELINUX_SEED_FILE`, set
+`ANTFLY_PGWIRE_SELINUX_MLDSA87_SEED_FILE` to the new file, and set
+`ANTFLY_PGWIRE_SELINUX_ROTATE_EPOCH` to the enrolled epoch for startup.
+The socket opens after metadata confirms the new authority. Clear the rotation
+variable after the migration. The new epoch invalidates outstanding approvals.
+Once enrolled, the catalog requires ML-DSA-87 for subsequent signers, including
+after a withdrawal. To withdraw, remove the socket and seed configuration and
+set `ANTFLY_PGWIRE_SELINUX_WITHDRAW_EPOCH` to the current epoch at startup.
+
 ## Hosted proxy authentication
 
 A protected gateway can use the reserved startup username

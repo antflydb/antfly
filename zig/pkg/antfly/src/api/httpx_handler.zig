@@ -14970,6 +14970,25 @@ test "store-root enrollment requires cluster admin and forwards only valid posse
     try std.testing.expect(std.mem.indexOf(u8, allowed_status.body orelse "", "\"root_incarnation\":\"7\"") != null);
     try std.testing.expectEqual(@as(usize, 1), source.status_reads);
     try std.testing.expectEqual(@as(usize, 2), source.calls);
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const pq_seed: [32]u8 = @splat(41);
+    const pq = try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    const pq_id = signing.pqKeyId(&pq.public_key.toBytes());
+    const pq_body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, proof.identity, .{
+        .root_incarnation = 7,
+        .public_key = proof.identity.public_key,
+        .seed = seed,
+    }, .{ .root_incarnation = 7, .seed = pq_seed, .key_id = pq_id });
+    defer alloc.free(pq_body);
+    var denied_pq = try requestWithRetry(&client, io.io(), .POST, url, pq_body, &reader_headers, 20);
+    defer denied_pq.deinit();
+    try std.testing.expectEqual(@as(u16, 403), denied_pq.status.code);
+    try std.testing.expectEqual(@as(usize, 2), source.calls);
+    var allowed_pq = try requestWithRetry(&client, io.io(), .POST, url, pq_body, &admin_headers, 20);
+    defer allowed_pq.deinit();
+    try std.testing.expectEqual(@as(u16, 200), allowed_pq.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, allowed_pq.body orelse "", &std.fmt.bytesToHex(pq_id, .lower)) != null);
+    try std.testing.expectEqual(@as(usize, 3), source.calls);
 }
 
 test "compressed requests authenticate before decompression and reuse the identity" {

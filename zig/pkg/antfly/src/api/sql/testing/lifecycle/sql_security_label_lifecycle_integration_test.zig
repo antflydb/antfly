@@ -24,7 +24,7 @@ const Json = std.json.Value;
 fn verifySelinuxChallengeWire() !void {
     const security = @import("../../../../system_catalog/security_labels.zig");
     const approval_type = security.labels.KernelRelabel;
-    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
+    const key: security.labels.Signer = .{ .mldsa87 = try .generateDeterministic(@splat(9)) };
     const challenge: security.SelinuxChallenge = .{
         .revision = 7,
         .prepared = .{
@@ -41,7 +41,7 @@ fn verifySelinuxChallengeWire() !void {
             .provider_digest = @splat(2),
         },
         .admission = .{ .request = .{ .nonce = @splat(3), .head = 0 }, .incarnation = @splat(1) },
-        .authority = .{ .verifier = key.public_key.toBytes(), .policy = .{ .digest = @splat(2), .sequence = 5 } },
+        .authority = key.authority(.{ .digest = @splat(2), .sequence = 5 }),
         .previous = null,
     };
     const a = std.testing.allocator;
@@ -61,7 +61,7 @@ fn verifySelinuxChallengeWire() !void {
         .authority_epoch = decoded.value.authority.epoch,
         .previous = approval_type.labelDigest(catalog_cut.previous),
         .proposed = approval_type.labelDigest(catalog_cut.proposed),
-    }, key);
+    }, &key);
     const command = try decoded.value.finish(approval);
     const encoded_command = try std.json.Stringify.valueAlloc(a, command, .{});
     defer a.free(encoded_command);
@@ -87,6 +87,16 @@ fn verifySelinuxAuthorityReplay() !void {
             defer txn.abort();
             return storage.readSelinuxAuthorityState(a, &txn, group);
         }
+        fn activate(store: *raft.RaftApplyStore, version: u16) !void {
+            const activation = try std.json.Stringify.valueAlloc(a, protocol.Activation{
+                .version = version,
+                .incarnation = incarnation,
+                .member_count = 1,
+                .membership_fingerprint = @splat(7),
+            }, .{});
+            defer a.free(activation);
+            try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+        }
         fn apply(store: *raft.RaftApplyStore, update: storage.SelinuxAuthorityUpdate) !void {
             const payload = try std.json.Stringify.valueAlloc(a, update, .{});
             defer a.free(payload);
@@ -108,6 +118,8 @@ fn verifySelinuxAuthorityReplay() !void {
         .expected_epoch = 0,
         .active = .{ .verifier = key.public_key.toBytes(), .policy = .{ .digest = @splat(8), .sequence = 9 } },
     };
+    var legacy_snapshot: ?[]u8 = null;
+    defer if (legacy_snapshot) |snapshot| a.free(snapshot);
     {
         var store = try raft.RaftApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
@@ -115,14 +127,7 @@ fn verifySelinuxAuthorityReplay() !void {
         try Fixture.apply(&store, install);
         try std.testing.expectEqual(@as(u64, 0), (try Fixture.read(&store)).epoch);
 
-        const activation = try std.json.Stringify.valueAlloc(a, protocol.Activation{
-            .version = protocol.sql_selinux_approval_version,
-            .incarnation = incarnation,
-            .member_count = 1,
-            .membership_fingerprint = @splat(7),
-        }, .{});
-        defer a.free(activation);
-        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+        try Fixture.activate(&store, protocol.sql_selinux_approval_version);
         var foreign = install;
         foreign.incarnation[0] ^= 1;
         try Fixture.apply(&store, foreign);
@@ -134,14 +139,34 @@ fn verifySelinuxAuthorityReplay() !void {
         try std.testing.expectEqual(@as(u64, 1), active.epoch);
         try std.testing.expectEqual(active.epoch, active.active.?.epoch);
         try std.testing.expectEqual(key.public_key.toBytes(), active.active.?.verifier);
-        try Fixture.apply(&store, .{ .incarnation = install.incarnation, .expected_epoch = active.epoch, .active = null });
+        legacy_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+        const pq_signer: local.system_catalog_domain.security_labels.Signer = .{ .mldsa87 = try .generateDeterministic(@splat(42)) };
+        const rotate: storage.SelinuxAuthorityUpdate = .{
+            .incarnation = install.incarnation,
+            .expected_epoch = active.epoch,
+            .active = pq_signer.authority(active.active.?.policy),
+        };
+        try Fixture.apply(&store, rotate);
+        try std.testing.expectEqualDeep(active, try Fixture.read(&store));
+        try Fixture.activate(&store, protocol.pq_selinux_version);
+        try Fixture.apply(&store, rotate);
+        try Fixture.apply(&store, rotate);
+        const upgraded = try Fixture.read(&store);
+        try std.testing.expectEqual(@as(u64, 2), upgraded.epoch);
+        try std.testing.expect(upgraded.require_mldsa87);
+        try std.testing.expectEqualDeep(rotate.active.?.mldsa87, upgraded.active.?.mldsa87);
     }
     var reopened = try raft.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
-    try Fixture.apply(&reopened, install);
+    var downgrade = install;
+    downgrade.expected_epoch = 2;
+    try Fixture.apply(&reopened, downgrade);
+    const recovered = try Fixture.read(&reopened);
+    try std.testing.expect(recovered.epoch == 2 and recovered.active.?.mldsa87 != null);
+    try Fixture.apply(&reopened, .{ .incarnation = install.incarnation, .expected_epoch = recovered.epoch, .active = null });
     const withdrawn = try Fixture.read(&reopened);
-    try std.testing.expectEqual(@as(u64, 2), withdrawn.epoch);
-    try std.testing.expect(withdrawn.active == null);
+    try std.testing.expectEqual(@as(u64, 3), withdrawn.epoch);
+    try std.testing.expect(withdrawn.active == null and withdrawn.require_mldsa87);
 
     const snapshot = try reopened.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(snapshot);
@@ -150,7 +175,10 @@ fn verifySelinuxAuthorityReplay() !void {
     var replica = try raft.RaftApplyStore.init(a, .{ .root_dir = replica_path });
     defer replica.deinit();
     try std.testing.expect(try replica.snapshotBuilder().installSnapshot(a, group, 10, snapshot));
-    try Fixture.apply(&replica, install);
+    downgrade.expected_epoch = withdrawn.epoch;
+    try Fixture.apply(&replica, downgrade);
+    try std.testing.expectEqualDeep(withdrawn, try Fixture.read(&replica));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, replica.snapshotBuilder().installSnapshot(a, group, 20, legacy_snapshot.?));
     try std.testing.expectEqualDeep(withdrawn, try Fixture.read(&replica));
 }
 
@@ -181,12 +209,12 @@ fn verifyLiveSelinuxPgwire(ctx: *fixture.Context, original: []const u8) !void {
     const control: local.api_operation.RequestContext = .{ .setting_admin = true };
     var policy = try local.system_catalog_domain.selinux_linux.LinuxPolicy.init(io, a);
     defer policy.deinit();
-    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(37));
+    const key: security.labels.Signer = .{ .mldsa87 = try .generateDeterministic(@splat(37)) };
     const admission = try store.systemCatalogAdmission(a, group, .{ .action = .alter, .kind = .table, .database = "default", .namespace = "public", .name = "usage_records" });
     const installed = try metadata.submitSqlSelinuxAuthority(svc, control, .{
         .incarnation = admission.incarnation,
         .expected_epoch = (try store.sqlSelinuxAuthority(group)).epoch,
-        .active = .{ .verifier = key.public_key.toBytes(), .policy = try policy.currentPolicy() },
+        .active = key.authority(try policy.currentPolicy()),
     });
 
     var random: [8]u8 = undefined;
@@ -380,11 +408,8 @@ test "mounted SQL SECURITY LABEL originals retain real provider policy identity 
             const group = svc.metadata_group_id;
             const a = ctx.alloc;
             const control: local.api_operation.RequestContext = .{ .setting_admin = true };
-            const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(16));
-            const authority: security.labels.KernelRelabel.Authority = .{
-                .verifier = key.public_key.toBytes(),
-                .policy = .{ .digest = @splat(17), .sequence = 6 },
-            };
+            const key: security.labels.Signer = .{ .ed25519 = try .generateDeterministic(@splat(16)) };
+            const authority = key.authority(.{ .digest = @splat(17), .sequence = 6 });
             const name = "selinux_signed_scope";
             const label = "system_u:object_r:sepgsql_schema_t:s0";
             try command(ctx, "CREATE SCHEMA selinux_signed_scope", null);
@@ -403,7 +428,7 @@ test "mounted SQL SECURITY LABEL originals retain real provider policy identity 
                 .active = authority,
             });
             const TestSigner = struct {
-                fn prepare(service: @TypeOf(svc), alloc: std.mem.Allocator, context: local.api_operation.RequestContext, request: security.Intent, nonce: [16]u8, signer: std.crypto.sign.Ed25519.KeyPair) !@import("../../../../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand {
+                fn prepare(service: @TypeOf(svc), alloc: std.mem.Allocator, context: local.api_operation.RequestContext, request: security.Intent, nonce: [16]u8, signer: *const security.labels.Signer) !@import("../../../../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand {
                     const bytes = try ops.prepareSqlCatalog(service, alloc, context, .{
                         .request = .{ .mutation = request.mutation() },
                         .nonce = nonce,
@@ -429,7 +454,7 @@ test "mounted SQL SECURITY LABEL originals retain real provider policy identity 
             var signed_arena: std.heap.ArenaAllocator = .init(a);
             defer signed_arena.deinit();
             const scratch = signed_arena.allocator();
-            const prepared = try TestSigner.prepare(svc, scratch, control, intent, @splat(19), key);
+            const prepared = try TestSigner.prepare(svc, scratch, control, intent, @splat(19), &key);
             const committed = try ops.mutateSqlCatalog(svc, scratch, control, prepared);
             const result = try std.json.parseFromSliceLeaky(?mutations.Outcome, scratch, committed, .{});
             try std.testing.expect(result != null and result.? == .success);
@@ -443,9 +468,9 @@ test "mounted SQL SECURITY LABEL originals retain real provider policy identity 
 
             var clear = intent;
             clear.label = null;
-            const pre_rotation = try TestSigner.prepare(svc, scratch, control, clear, @splat(20), key);
-            var next_authority = authority;
-            next_authority.policy = .{ .digest = @splat(21), .sequence = authority.policy.sequence + 1 };
+            const pre_rotation = try TestSigner.prepare(svc, scratch, control, clear, @splat(20), &key);
+            const replacement_key: security.labels.Signer = .{ .mldsa87 = try .generateDeterministic(@splat(21)) };
+            const next_authority = replacement_key.authority(.{ .digest = @splat(21), .sequence = authority.policy.sequence + 1 });
             const rotated = try metadata.submitSqlSelinuxAuthority(svc, control, .{
                 .incarnation = admission.incarnation,
                 .expected_epoch = installed.epoch,
@@ -460,16 +485,16 @@ test "mounted SQL SECURITY LABEL originals retain real provider policy identity 
             // prove both relabel and clear can publish under the rotated key.
             var replacement = intent;
             replacement.label = "system_u:object_r:rotated_schema_t:s0";
-            const relabeled = try TestSigner.prepare(svc, scratch, control, replacement, @splat(22), key);
+            const relabeled = try TestSigner.prepare(svc, scratch, control, replacement, @splat(22), &replacement_key);
             const relabel_result = try ops.mutateSqlCatalog(svc, scratch, control, relabeled);
             const relabel_outcome = try std.json.parseFromSliceLeaky(?mutations.Outcome, scratch, relabel_result, .{});
             try std.testing.expect(relabel_outcome != null and relabel_outcome.? == .success);
-            const cleared = try TestSigner.prepare(svc, scratch, control, clear, @splat(23), key);
+            const cleared = try TestSigner.prepare(svc, scratch, control, clear, @splat(23), &replacement_key);
             const clear_result = try ops.mutateSqlCatalog(svc, scratch, control, cleared);
             const clear_outcome = try std.json.parseFromSliceLeaky(?mutations.Outcome, scratch, clear_result, .{});
             try std.testing.expect(clear_outcome != null and clear_outcome.? == .success);
 
-            const stale = try TestSigner.prepare(svc, scratch, control, intent, @splat(24), key);
+            const stale = try TestSigner.prepare(svc, scratch, control, intent, @splat(24), &replacement_key);
             _ = try metadata.submitSqlSelinuxAuthority(svc, control, .{
                 .incarnation = admission.incarnation,
                 .expected_epoch = rotated.epoch,

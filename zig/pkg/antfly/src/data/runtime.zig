@@ -8902,7 +8902,8 @@ pub const DataServer = struct {
         const metadata_incarnation = try RemoteMetadataSource.requireValidMetadataIncarnation(snapshot.status.metadata_incarnation);
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, self.write_source.replica_root_dir);
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const root = try signing.load(self.alloc, io, self.write_source.replica_root_dir);
         if (root.root_incarnation != root_incarnation) return error.StoreRootIdentityUnconfirmed;
         const registered = for (snapshot.stores) |store| {
             if (store.store_id == registration.store_id and store.node_id == registration.node_id) break store;
@@ -8916,7 +8917,7 @@ pub const DataServer = struct {
             .limit = 8,
             .after_key = if (self.initial_fk_retirement_cursor_len == 0) null else self.initial_fk_retirement_cursor[0..self.initial_fk_retirement_cursor_len],
         };
-        const signed_page = try wire.SignedPageRequest.sign(.{
+        var signed_page = try wire.SignedPageRequest.sign(.{
             .metadata_incarnation = metadata_incarnation,
             .node_id = registration.node_id,
             .store_id = registration.store_id,
@@ -8925,11 +8926,20 @@ pub const DataServer = struct {
         }, self.reporter_incarnation, page_request, root.seed);
         // Page authorization proves enrollment before any local destructive
         // action, including replay of a durable prepared journal.
-        const bytes = RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = self.initial_fk_retirement_deadline_ns }, .{ .fk_initial_retirement_signed_page = signed_page }) catch |err| switch (err) {
-            // Enrollment is intentionally an administrator action. Ordinary
-            // stores without hidden replicas need not enroll, so this is an
-            // inactive maintenance lane, not an operational failure.
-            error.StoreRootEnrollmentChanged => return,
+        const context: antfly.public_api.operation.RequestContext = .{ .cancellation = .fromAtomic(&self.background_jobs_shutdown), .deadline_ns = self.initial_fk_retirement_deadline_ns };
+        var pq_root: ?signing.PqIdentity = null;
+        var signature: @import("../metadata/fk_initial_retirement_auth.zig").HexSignature = undefined;
+        const bytes = RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, context, .{ .fk_initial_retirement_signed_page = signed_page }) catch |err| switch (err) {
+            // The metadata transaction refuses the legacy page once the admin
+            // enrolled the PQ key. Only an authorized page starts journal replay.
+            error.StoreRootEnrollmentChanged => blk: {
+                pq_root = try signing.loadPqIdentity(self.alloc, io, self.write_source.replica_root_dir, root_incarnation);
+                try signed_page.addPqSignature(pq_root orelse return, root.seed, &signature);
+                break :blk RemoteMetadataSource.remoteSystemCatalog(remote, self.alloc, context, .{ .fk_initial_retirement_signed_page = signed_page }) catch |retry_err| switch (retry_err) {
+                    error.StoreRootEnrollmentChanged => return,
+                    else => return retry_err,
+                };
+            },
             else => return err,
         };
         defer self.alloc.free(bytes);
@@ -8945,6 +8955,7 @@ pub const DataServer = struct {
             .reporter_incarnation = self.reporter_incarnation,
             .metadata_incarnation = metadata_incarnation,
             .root = root,
+            .pq_root = pq_root,
             .continue_work = .{ .ptr = self, .check = continueInitialFkRetirement },
             .recovery_cursor = &self.initial_fk_retirement_recovery_cursor,
             .gc_cursor = &self.initial_fk_retirement_gc_cursor,

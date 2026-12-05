@@ -206,6 +206,7 @@ pub const CatalogMarker = enum {
     sql_security_label,
     sql_security_labels,
     selinux_approval,
+    mldsa87,
     sql_catalog_admission,
 };
 pub const CatalogMarkers = std.EnumSet(CatalogMarker);
@@ -239,7 +240,7 @@ fn walkCatalogMarkers(scanner: *std.json.Scanner, alloc: std.mem.Allocator, dept
                     },
                     else => return error.InvalidMetadataTransitionEncoding,
                 };
-                if (marker) |name| if (try scanner.peekNextTokenType() != .null) {
+                if (marker) |name| if (name == .mldsa87 or try scanner.peekNextTokenType() != .null) {
                     result.insert(name);
                 };
                 try walkCatalogMarkers(scanner, alloc, depth + 1, result);
@@ -256,6 +257,15 @@ fn walkCatalogMarkers(scanner: *std.json.Scanner, alloc: std.mem.Allocator, dept
         .string, .number, .true, .false, .null => try scanner.skipValue(),
         else => return error.InvalidMetadataTransitionEncoding,
     }
+}
+
+pub fn requiresMldsa87(bytes: []const u8) bool {
+    return requiresMarker(bytes, "mldsa87");
+}
+
+pub fn requiresPqSelinuxAuthorityDecoder(bytes: []const u8) bool {
+    // v250 bounds the whole verifier frame before decoding its JSON.
+    return bytes.len > 1024 or requiresMldsa87(bytes);
 }
 
 pub fn requiresSqlSelinuxApproval(bytes: []const u8) bool {
@@ -483,6 +493,10 @@ fn walk(comptime Requirements: type, comptime mode: Projection, comptime marker_
                             if (std.mem.eql(u8, name, "principal_instance") or std.mem.eql(u8, name, "role_defaults_only") or std.mem.eql(u8, name, "database_id")) return .present;
                             if (std.mem.eql(u8, name, "database")) return .empty_database;
                             return .none;
+                        }
+                        if (comptime std.mem.eql(u8, marker_name, "mldsa87")) {
+                            // Old strict decoders reject even an explicit null.
+                            return if (std.mem.eql(u8, name, marker_name)) .present else .none;
                         }
                         return if (std.mem.eql(u8, name, marker_name)) .non_null else .none;
                     }
@@ -831,5 +845,29 @@ test "SQL security label approval requires the independent SELinux decoder" {
     ));
     try std.testing.expect(!requiresSqlSelinuxApproval(
         \\{"other":{"selinux_approval":{}}}
+    ));
+}
+
+test "ML-DSA authority and approval markers require the upgraded wire decoder" {
+    try std.testing.expect(requiresMldsa87(
+        \\{"active":{"mldsa\u00387":[1]}}
+    ));
+    const markers = catalogMarkers(
+        \\{"sql_security_label":{"selinux_approval":{"mldsa87":[2]}}}
+    ) orelse return error.InvalidMetadataTransitionEncoding;
+    try std.testing.expect(markers.contains(.mldsa87));
+    const explicit_null = catalogMarkers(
+        \\{"sql_security_label":{"selinux_approval":{"mldsa87":null}}}
+    ) orelse return error.InvalidMetadataTransitionEncoding;
+    try std.testing.expect(explicit_null.contains(.mldsa87));
+    try std.testing.expect(requiresPqSelinuxAuthorityDecoder(
+        \\{"active":{"mldsa87":null}}
+    ));
+    var padded: [1025]u8 = @splat(' ');
+    @memcpy(padded[0..2], "{}");
+    try std.testing.expect(requiresPqSelinuxAuthorityDecoder(&padded));
+    try std.testing.expect(!requiresPqSelinuxAuthorityDecoder(padded[0..1024]));
+    try std.testing.expect(!requiresMldsa87(
+        \\{"active":{"verifier":[3]},"label":"mldsa87"}
     ));
 }

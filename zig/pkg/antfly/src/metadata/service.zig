@@ -4296,7 +4296,7 @@ fn resolverRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: meta
 }
 
 fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata_storage.TransitionCommand) std.mem.Allocator.Error!u16 {
-    if (command == .update_sql_selinux_authority) return metadata_topology_protocol.sql_selinux_approval_version;
+    if (command == .update_sql_selinux_authority) return if (@import("schema_reader_wire.zig").requiresPqSelinuxAuthorityDecoder(command.update_sql_selinux_authority)) metadata_topology_protocol.pq_selinux_version else metadata_topology_protocol.sql_selinux_approval_version;
     if (command == .accept_sql_catalog_progress) return metadata_topology_protocol.sql_catalog_progress_version;
     if (command == .reserve_sql_catalog_restore) return metadata_topology_protocol.sql_catalog_reservation_version;
     if (command == .upsert_replication_source_status and command.upsert_replication_source_status.accepted_stream_checkpoint != null)
@@ -4351,7 +4351,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
         if (markers.contains(.sql_publication_collection_ack)) return metadata_topology_protocol.sql_publication_collection_version;
         if (markers.contains(.sql_publication_ddl) or markers.contains(.sql_publication_advance)) return metadata_topology_protocol.sql_publication_capture_version;
         if (markers.contains(.sql_collation_ddl)) return metadata_topology_protocol.sql_collation_catalog_version;
-        if (markers.contains(.sql_security_label) and markers.contains(.selinux_approval)) return metadata_topology_protocol.sql_selinux_approval_version;
+        if (markers.contains(.sql_security_label) and markers.contains(.selinux_approval)) return if (markers.contains(.mldsa87)) metadata_topology_protocol.pq_selinux_version else metadata_topology_protocol.sql_selinux_approval_version;
         if (markers.contains(.sql_security_label) or markers.contains(.sql_security_labels)) return metadata_topology_protocol.sql_security_labels_version;
         if (markers.contains(.sql_catalog_admission)) return metadata_topology_protocol.sql_catalog_journal_version;
     }
@@ -4551,7 +4551,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (has_lake_catalog) return metadata_topology_protocol.lake_index_catalog_version;
     const requires_v11 = switch (command) {
         .apply_sql_completion_reference => return metadata_topology_protocol.sql_completion_reference_version,
-        .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
+        .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| return if (@import("schema_reader_wire.zig").requiresMldsa87(bytes)) metadata_topology_protocol.pq_store_root_version else metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
         // durable metadata. Its admission proof must survive through the
@@ -4957,7 +4957,7 @@ pub fn ensureSqlSecurityLabelCapabilityWithContext(service: anytype, context: ap
 pub fn submitSqlSelinuxAuthority(service: anytype, context: api_operation.RequestContext, update: @import("../system_catalog/storage.zig").SelinuxAuthorityUpdate) !@import("../system_catalog/storage.zig").SelinuxAuthorityState {
     if (!context.setting_admin) return error.Forbidden;
     try update.validate();
-    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.sql_selinux_approval_version);
+    try ensureDurableDecoderActivation(service, context, if (update.active != null and update.active.?.mldsa87 != null) metadata_topology_protocol.pq_selinux_version else metadata_topology_protocol.sql_selinux_approval_version);
     try context.ensureActive();
     const a = std.heap.page_allocator;
     const bytes = try std.json.Stringify.valueAlloc(a, update, .{});
@@ -26886,6 +26886,15 @@ test "SQL routine catalog type annotation decoder admission precedes older type 
     const command: metadata_storage.TransitionCommand = .{ .apply_system_catalog = "{\"sql_owner\":{},\"sql_type\":{\"operation\":{\"comment\":{\"description\":null}}}}" };
     try std.testing.expectEqual(metadata_topology_protocol.sql_type_comment_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, command)));
     try std.testing.expect(metadata_topology_protocol.sql_type_comment_version > metadata_topology_protocol.sql_authorization_version);
+}
+
+test "store root PQ mutations require the coordinated decoder" {
+    const legacy = metadata_topology_protocol.store_root_enrollment_version;
+    const upgraded = metadata_topology_protocol.pq_store_root_version;
+    try std.testing.expectEqual(legacy, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_store_root_enrollment = "{\"identity\":{}}" }));
+    try std.testing.expectEqual(upgraded, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .apply_store_root_enrollment = "{\"mldsa87\":{}}" }));
+    try std.testing.expectEqual(legacy, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .ack_initial_fk_retirement = "{\"signed\":{}}" }));
+    try std.testing.expectEqual(upgraded, try transitionRequiredCoordinatedDecoderVersion(std.testing.allocator, .{ .ack_initial_fk_retirement = "{\"signed\":{\"mldsa87\":\"00\"}}" }));
 }
 
 test "system catalog schema reader publication type retirement dominates older schema floors" {
