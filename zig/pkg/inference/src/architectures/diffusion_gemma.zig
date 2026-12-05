@@ -226,7 +226,11 @@ const ExpertMatrix = struct {
             t.tensor_type == .known and t.tensor_type.known == .BF16)
         {
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-            matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping);
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE") and matrix.mapping != null and matrix.fd != null) {
+                matrix.resident = try compute.tryMapBf16Bank(matrix.bytes, matrix.mapping.?, matrix.fd.?, matrix.file_offset);
+                std.log.info("diffusion CUDA BF16 expert source {s} storage={s} bytes={d}", .{ name, if (matrix.resident != null) "mapped" else "upload", matrix.bytes.len });
+            }
+            if (matrix.resident == null) matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping);
         }
         return matrix;
     }
@@ -2257,6 +2261,22 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     const gguf = try stores.GgufStore.initAbsolute(allocator, model_path);
     defer gguf.tensorStore().deinit();
     gguf.tensorStore().preserveFileCacheOnDeinit();
+    // The first-pass fixture constructs the model directly. Supply the same
+    // resident weight reservation that funds mapped banks in CLI generation.
+    const memory = @import("../runtime/tier/memory.zig");
+    var bank_budget = memory.RunBudget.init(.{});
+    if (@import("build_options").enable_cuda and cb.kind() == .cuda and
+        @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE"))
+    {
+        const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        const plan = try @import("../pipelines/block_diffusion.zig").CheckpointMemory.inspect(gguf.tensorStore(), .cuda);
+        _ = try bank_budget.tryReserveWeight(.backend, plan.backend_weights);
+        compute.mapped_bf16_funding = .{ .run = &bank_budget };
+    }
+    defer if (@import("build_options").enable_cuda and cb.kind() == .cuda) {
+        const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        compute.mapped_bf16_funding = null;
+    };
     const model = try TextModel.loadGguf(cb, allocator, gguf.tensorStore());
     defer model.deinit(cb);
     try cb.synchronize();

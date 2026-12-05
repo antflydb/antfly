@@ -8407,6 +8407,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             defer compute.deinit();
             var device = try compute.deviceMemoryInfo();
             var budget = try admitDiffusionText(plan, opts, device.total_bytes);
+            compute.mapped_bf16_funding = .{ .run = &budget };
             if (budget.backendTotalBytes() > device.free_bytes and @import("builtin").os.tag == .linux and
                 @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
                 (try compute.ctx.driver.defaultDeviceMemory()).unified)

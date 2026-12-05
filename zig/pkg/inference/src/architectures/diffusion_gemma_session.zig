@@ -170,6 +170,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         }
 
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
+            return loadWithHostAdmission(a, manifest, null);
+        }
+
+        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission) !backends.Session {
             const path = manifest.gguf_path orelse return error.MissingCheckpoint;
             const self = try a.create(Self);
             errdefer a.destroy(self);
@@ -180,6 +184,9 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.memory = try diffusion.CheckpointMemory.inspect(self.store, backend_kind);
             self.device = try initDevice(a);
             errdefer self.deinitDevice();
+            if (backend_kind == .cuda) {
+                if (admission) |policy| self.device.mapped_bf16_funding = .{ .managed = policy };
+            }
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();

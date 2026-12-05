@@ -75,7 +75,11 @@ const linalg = @import("inference_linalg");
 const CT = ops.CT;
 const resident_structured = @import("resident_structured.zig");
 
+const readonly_bank = @import("mapped_readonly_bank.zig");
+
 pub const CudaTensor = struct {
+    /// Present only on the root of an immutable mapped BF16 bank.
+    mapped_readonly_bank: ?*readonly_bank.Bank = null,
     /// Optional cold receiver payload. Header/shape allocator stays synchronous;
     /// only physical bytes, independent endpoint and pure quota may retire later.
     foreign_payload_owner: ?*ForeignPayloadOwner = null,
@@ -7236,6 +7240,7 @@ pub const CudaCompute = struct {
     rms_q8_1_missing_reported: bool = false,
     decoder_runtime_next_dynamic_slot: usize = 1,
     decoder_runtime_family_state: CudaDecoderRuntimeFamilyState = .{},
+    mapped_bf16_funding: ?readonly_bank.Funding = null,
     run_budget: ?*run_memory.RunBudget = null,
     /// Execution scope distinguishes decode cohorts from prefill matrices.
     cooperative_decode_rows: usize = 0,
@@ -12343,6 +12348,34 @@ pub const CudaCompute = struct {
         return result;
     }
 
+    /// A mapped expert bank requires the same read-only range as the tensor
+    /// store, a budgeted source and a coherent host-address-capable CUDA device.
+    pub fn tryMapBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: []const u8, fd: std.posix.fd_t, file_offset: u64) !?CT {
+        const funding = self.mapped_bf16_funding orelse return null;
+        if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or !self.supportsPageableWeightAddresses()) return null;
+        const offset = c_file.mappedSliceOffset(mapping, bytes) orelse return null;
+        if (offset != file_offset or bytes.len == 0 or bytes.len % 2 != 0) return null;
+        const count = bytes.len / 2;
+        const shape = try dupeShape(self.allocator, &.{@intCast(count)});
+        var published = false;
+        defer if (!published) self.allocator.free(shape);
+        const root = try self.allocator.create(CudaTensor);
+        defer if (!published) self.allocator.destroy(root);
+        const storage = try self.allocator.create(readonly_bank.Bank);
+        defer if (!published) self.allocator.destroy(storage);
+        storage.* = (try readonly_bank.Bank.open(fd, offset, bytes.len, funding, &self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations)) orelse return null;
+        root.* = .{
+            .buffer = .{ .ptr = @intFromPtr(storage.data.ptr), .len = bytes.len, .borrowed = true },
+            .mapped_readonly_bank = storage,
+            .shape = shape,
+            .elem_count = count,
+            .dtype = .bf16,
+            .owns_buffer = false,
+        };
+        published = true;
+        return root;
+    }
+
     /// Keep an immutable BF16 weight bank on device across execution scopes.
     pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8) !CT {
         if (bytes.len == 0 or bytes.len % @sizeOf(u16) != 0) return error.InvalidShape;
@@ -14796,6 +14829,14 @@ fn freeCudaTensorStorage(self: *CudaCompute, cuda_tensor: *CudaTensor, current: 
         slot.validateCleanup(current) catch platform.inference_process_supervisor.restartWorker();
     } else if (cuda_tensor.model_constant) {
         if (legacy_projector) cuda_tensor.retained_quota.validateLegacyRaw() catch platform.inference_process_supervisor.restartWorker() else cuda_tensor.retained_quota.validateCleanup(current) catch platform.inference_process_supervisor.restartWorker();
+    }
+    if (cuda_tensor.mapped_readonly_bank) |bank| {
+        // BF16 matrix views retain this root. A queued cuBLAS GEMM can still
+        // be reading its address after the last host-side view is released.
+        self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        bank.close(&self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations);
+        self.allocator.destroy(bank);
+        cuda_tensor.mapped_readonly_bank = null;
     }
     if (cuda_tensor.physical_storage_base) {
         freePhysicalRootChecked(self, cuda_tensor) catch platform.inference_process_supervisor.restartWorker();
@@ -20324,6 +20365,7 @@ fn borrowedSlotTensor(tensor: *const CudaTensor) CudaTensor {
     inline for (@typeInfo(CudaTensor).@"struct".field_names) |name| {
         if (comptime std.mem.eql(u8, name, "resident_references")) @field(borrowed, name) = .init(1) else @field(borrowed, name) = @field(tensor.*, name);
     }
+    borrowed.mapped_readonly_bank = null;
     borrowed.resident_indices = null;
     borrowed.resident_parent = null;
     borrowed.resident_references = .init(1);
@@ -71357,6 +71399,46 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
     const unchanged = try cb.toFloat32(denied, a);
     defer a.free(unchanged);
     try std.testing.expectEqualSlices(f32, &values, unchanged);
+}
+
+test "CUDA read-only BF16 bank retains a mapped root until the final view retires" {
+    if (comptime !cuda_enabled or @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.init(a);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1 or !compute.supportsPageableWeightAddresses()) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const page = std.heap.pageSize();
+    var budget = run_memory.RunBudget.init(.{ .host_limit_bytes = page, .backend_limit_bytes = page, .combined_limit_bytes = page });
+    _ = try budget.tryReserveWeight(.backend, 8);
+    compute.mapped_bf16_funding = .{ .run = &budget };
+    const bits = [_]u16{ 0x3fc0, 0xc020, 0x4040, 0x4080 };
+    var origin = try c_file.mmapTempCopy(a, "cuda-mapped-bank", std.mem.sliceAsBytes(&bits));
+    var origin_live = true;
+    defer if (origin_live) origin.deinit();
+    const src = origin.data;
+    try std.testing.expect((try compute.tryMapBf16Bank(src, src, origin.fd, 16)) == null);
+    const h2d = compute.stats.h2d_bytes;
+    const root = (try compute.tryMapBf16Bank(src, src, origin.fd, 0)).?;
+    var root_live = true;
+    defer if (root_live) cb.free(root);
+    try std.testing.expectEqual(h2d, compute.stats.h2d_bytes);
+    const view = try compute.bf16BankSlice(root, 2, &.{3}, .bf16);
+    var view_live = true;
+    defer if (view_live) cb.free(view);
+    cb.free(root);
+    root_live = false;
+    origin.deinit();
+    origin_live = false;
+    try std.testing.expectEqual(page, budget.host_weight_bytes);
+    const widened = try compute.bf16BankSlice(view, 0, &.{3}, .f32);
+    defer cb.free(widened);
+    cb.free(view);
+    view_live = false;
+    try std.testing.expectEqual(@as(usize, 0), budget.host_weight_bytes);
+    const values = try cb.toFloat32(widened, a);
+    defer a.free(values);
+    try std.testing.expectEqualSlices(f32, &.{ -2.5, 3.0, 4.0 }, values);
 }
 
 test "Gemma4 CUDA chunked mapped uploads preserve bytes and reject short destinations" {
