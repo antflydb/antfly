@@ -116,6 +116,7 @@ const Wanted = struct {
     mode: policy.registry.Mode,
     scope: Scope,
     name: []const u8,
+    object: []const u8 = "",
     source: []const u8,
 };
 
@@ -123,21 +124,28 @@ fn sameScope(a: Scope, b: Scope) bool {
     return a.kind == b.kind and a.origin == b.origin and std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.extension, b.extension);
 }
 
-/// Returns how many policies were refused.
+/// Returns how many policies were refused, and publishes why for the hook
+/// listing.
 fn apply(arena: std.mem.Allocator, reg: *Registry, members: []const extension_domain.ExtensionMember) !usize {
     var wanted: std.ArrayList(Wanted) = .empty;
-    var refused: usize = 0;
+    var refusals: std.ArrayList(agent_policy.Refusals.Refusal) = .empty;
+    defer agent_policy.extension_refusals.set(refusals.items);
     for (members) |m| {
         if (m.object_kind != .policy) continue;
         const r = policy_member.resolve(arena, m.extension_name, installScope(m.scope), memberTable(m), m.owner_metadata_json) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.InvalidExtensionPolicy => {
                 log.warn("extension {s} policy {s} does not resolve", .{ m.extension_name, m.object_name });
-                refused += 1;
+                try refusals.append(arena, .{
+                    .hook = policy_member.hookName(arena, m.owner_metadata_json),
+                    .extension = m.extension_name,
+                    .policy = m.object_name,
+                    .message = "the policy object does not resolve: check its hook, mode, agent and the extension's scope",
+                });
                 continue;
             },
         };
-        try wanted.append(arena, .{ .id = r.id, .mode = r.mode, .scope = r.scope, .name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.extension_name, m.object_name }), .source = r.source });
+        try wanted.append(arena, .{ .id = r.id, .mode = r.mode, .scope = r.scope, .name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ m.extension_name, m.object_name }), .object = m.object_name, .source = r.source });
     }
     for (std.enums.values(hooks.Id)) |id| {
         // Remove what is no longer wanted or changed.
@@ -164,10 +172,15 @@ fn apply(arena: std.mem.Allocator, reg: *Registry, members: []const extension_do
         const report = try reg.installIn(w.scope, w.id, w.mode, w.name, w.source);
         if (!report.ok()) {
             log.warn("extension policy {s} for {s} was refused: {s}", .{ w.name, hooks.definition(w.id).name, report.message() });
-            refused += 1;
+            try refusals.append(arena, .{
+                .hook = hooks.definition(w.id).name,
+                .extension = w.scope.extension,
+                .policy = w.object,
+                .message = try arena.dupe(u8, report.message()),
+            });
         }
     }
-    return refused;
+    return refusals.items.len;
 }
 
 test "extension policies install with extension origin and leave with their extension" {
@@ -220,4 +233,16 @@ test "extension policies install with extension origin and leave with their exte
     syncer.sync(&reg, members[1..]);
     try std.testing.expectEqual(@as(usize, 1), syncer.refused);
     try std.testing.expectEqual(@as(usize, 0), (try reg.scopedInfo(arena, .storage_split_shard)).len);
+    // The listing says which extension policy was refused and why.
+    const refused = try agent_policy.extension_refusals.forHook(arena, "storage.split_shard");
+    try std.testing.expectEqual(@as(usize, 1), refused.len);
+    try std.testing.expectEqualStrings("sharding", refused[0].extension);
+    try std.testing.expectEqualStrings("split", refused[0].policy);
+    try std.testing.expect(std.mem.indexOf(u8, refused[0].message, "late") != null);
+
+    // An unknown agent never resolves.
+    const stranger = [_]extension_domain.ExtensionMember{.{ .extension_name = "tuning", .scope = .{ .kind = .cluster }, .object_kind = .policy, .object_name = "who", .owner_metadata_json = "{\"hook\":\"agent.stop_check\",\"agent\":\"ghost\",\"source\":\"proceed\"}" }};
+    syncer.sync(&reg, &stranger);
+    try std.testing.expectEqual(@as(usize, 1), (try agent_policy.extension_refusals.forHook(arena, "agent.stop_check")).len);
+    agent_policy.extension_refusals.set(&.{});
 }

@@ -99,6 +99,116 @@ pub const Config = struct {
     /// million tokens.
     pub const AgentsConfig = struct {
         model_prices: []const ModelPrice = &.{},
+        policy_automation: PolicyAutomation = .{},
+
+        /// Leader-only policy automation (see zig/POLICY_HOOKS.md). Off by
+        /// default.
+        pub const PolicyAutomation = struct {
+            promotion: Promotion = .{},
+            optimizer: Optimizer = .{},
+
+            pub const Promotion = struct {
+                enabled: bool = false,
+                interval_s: u64 = 300,
+                min_evaluations: u64 = 1000,
+                max_disagreement_pct: u8 = 50,
+                min_nodes: u32 = 1,
+                uninstall_violators: bool = true,
+            };
+
+            pub const Optimizer = struct {
+                enabled: bool = false,
+                interval_s: u64 = 86400,
+                /// The optimize request body built from the configuration;
+                /// empty when disabled.
+                request: []const u8 = "",
+                hooks: usize = 0,
+            };
+
+            fn fromOpenApi(alloc: std.mem.Allocator, value: ?common_openapi.PolicyAutomationConfig) !PolicyAutomation {
+                const cfg = value orelse return .{};
+                var out: PolicyAutomation = .{};
+                if (cfg.promotion) |p| {
+                    out.promotion = .{
+                        .enabled = p.enabled orelse false,
+                        .interval_s = try bounded(p.interval_seconds, 10, std.math.maxInt(u32), 300),
+                        .min_evaluations = try bounded(p.min_evaluations, 1, std.math.maxInt(i64), 1000),
+                        .max_disagreement_pct = @intCast(try bounded(p.max_disagreement_pct, 0, 100, 50)),
+                        .min_nodes = @intCast(try bounded(p.min_nodes, 1, 4096, 1)),
+                        .uninstall_violators = p.uninstall_violators orelse true,
+                    };
+                }
+                if (cfg.optimizer) |o| if (o.enabled orelse false) {
+                    const chain = o.chain orelse return error.InvalidConfig;
+                    if (chain.len == 0) return error.InvalidConfig;
+                    {
+                        var scratch = std.heap.ArenaAllocator.init(alloc);
+                        defer scratch.deinit();
+                        const text = try std.json.Stringify.valueAlloc(scratch.allocator(), chain, .{});
+                        const tree = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, .{}) catch return error.InvalidConfig;
+                        try rejectLiteralCredentials(tree);
+                    }
+                    const max_proposals = try bounded(o.max_proposals, 1, 8, 3);
+                    const min_shadow = try bounded(o.min_shadow_evaluations, 1, std.math.maxInt(i64), 200);
+                    if ((o.max_total_tokens orelse 0) < 0 or (o.max_cost_micro_usd orelse 0) < 0) return error.InvalidConfig;
+                    const Request = struct {
+                        chain: []const std.json.ArrayHashMap(std.json.Value),
+                        hooks: ?[]const []const u8,
+                        max_proposals: u64,
+                        min_shadow_evaluations: u64,
+                        max_total_tokens: ?i64,
+                        max_cost_micro_usd: ?i64,
+                        install_shadow: bool = true,
+                    };
+                    out.optimizer = .{
+                        .enabled = true,
+                        .interval_s = try bounded(o.interval_seconds, 300, std.math.maxInt(u32), 86400),
+                        .request = try std.json.Stringify.valueAlloc(alloc, Request{
+                            .chain = chain,
+                            .hooks = o.hooks,
+                            .max_proposals = max_proposals,
+                            .min_shadow_evaluations = min_shadow,
+                            .max_total_tokens = o.max_total_tokens,
+                            .max_cost_micro_usd = o.max_cost_micro_usd,
+                        }, .{ .emit_null_optional_fields = false }),
+                        .hooks = if (o.hooks) |h| h.len else 0,
+                    };
+                };
+                return out;
+            }
+
+            fn bounded(value: ?i64, min: i64, max: i64, default: u64) !u64 {
+                const v = value orelse return default;
+                if (v < min or v > max) return error.InvalidConfig;
+                return @intCast(v);
+            }
+
+            /// Credentials never live in configuration: any string under a
+            /// key that names one must be a `${secret:...}` reference.
+            fn rejectLiteralCredentials(value: std.json.Value) !void {
+                switch (value) {
+                    .object => |o| {
+                        var it = o.iterator();
+                        while (it.next()) |e| {
+                            if (credentialKey(e.key_ptr.*)) switch (e.value_ptr.*) {
+                                .string => |str| if (str.len > 0 and !(std.mem.startsWith(u8, str, "${secret:") and std.mem.endsWith(u8, str, "}"))) return error.InvalidConfig,
+                                else => {},
+                            };
+                            try rejectLiteralCredentials(e.value_ptr.*);
+                        }
+                    },
+                    .array => |a| for (a.items) |item| try rejectLiteralCredentials(item),
+                    else => {},
+                }
+            }
+
+            fn credentialKey(key: []const u8) bool {
+                for ([_][]const u8{ "key", "token", "secret", "password", "credential" }) |word| {
+                    if (std.ascii.findIgnoreCase(key, word) != null) return true;
+                }
+                return false;
+            }
+        };
 
         pub const ModelPrice = struct {
             provider: []const u8,
@@ -110,7 +220,15 @@ pub const Config = struct {
 
         fn fromOpenApi(alloc: std.mem.Allocator, value: ?common_openapi.AgentsConfig) !AgentsConfig {
             const cfg = value orelse return .{};
-            const prices = cfg.model_prices orelse return .{};
+            const automation = try PolicyAutomation.fromOpenApi(alloc, cfg.policy_automation);
+            errdefer alloc.free(automation.optimizer.request);
+            var prices_config = try pricesFromOpenApi(alloc, cfg.model_prices);
+            prices_config.policy_automation = automation;
+            return prices_config;
+        }
+
+        fn pricesFromOpenApi(alloc: std.mem.Allocator, value: ?[]const common_openapi.ModelPrice) !AgentsConfig {
+            const prices = value orelse return .{};
             if (prices.len > 256) return error.InvalidConfig;
             const out = try alloc.alloc(ModelPrice, prices.len);
             var built: usize = 0;
@@ -145,6 +263,7 @@ pub const Config = struct {
                 alloc.free(p.model);
             }
             alloc.free(self.model_prices);
+            alloc.free(self.policy_automation.optimizer.request);
             self.* = .{};
         }
     };
@@ -1707,6 +1826,37 @@ test "common config parses agent model prices and rejects invalid entries" {
         \\  { "provider": "openai", "model": "small", "input_micro_usd_per_mtok": 1, "output_micro_usd_per_mtok": 1 },
         \\  { "provider": "openai", "model": "small", "input_micro_usd_per_mtok": 2, "output_micro_usd_per_mtok": 2 }
         \\] } }
+    ));}
+
+test "common config parses policy automation and refuses literal credentials in the optimizer chain" {
+    var cfg = try Config.parseFromSlice(std.testing.allocator,
+        \\{ "agents": { "policy_automation": {
+        \\  "promotion": { "enabled": true, "min_evaluations": 500, "max_disagreement_pct": 30, "min_nodes": 2 },
+        \\  "optimizer": { "enabled": true, "interval_seconds": 3600, "hooks": ["agent.stop_check"],
+        \\    "chain": [{ "generator": { "provider": "anthropic", "model": "m", "api_key": "${secret:anthropic.api_key}" } }] }
+        \\} } }
+    );
+    defer cfg.deinit();
+    const automation = cfg.agents.policy_automation;
+    try std.testing.expect(automation.promotion.enabled);
+    try std.testing.expectEqual(@as(u64, 500), automation.promotion.min_evaluations);
+    try std.testing.expectEqual(@as(u8, 30), automation.promotion.max_disagreement_pct);
+    try std.testing.expectEqual(@as(u32, 2), automation.promotion.min_nodes);
+    try std.testing.expectEqual(@as(u64, 300), automation.promotion.interval_s);
+    try std.testing.expect(automation.optimizer.enabled);
+    try std.testing.expectEqual(@as(u64, 3600), automation.optimizer.interval_s);
+    try std.testing.expect(std.mem.indexOf(u8, automation.optimizer.request, "\"install_shadow\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, automation.optimizer.request, "${secret:anthropic.api_key}") != null);
+
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{ "agents": { "policy_automation": { "optimizer": { "enabled": true,
+        \\  "chain": [{ "generator": { "provider": "openai", "model": "m", "api_key": "sk-live" } }] } } } }
+    ));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{ "agents": { "policy_automation": { "optimizer": { "enabled": true } } } }
+    ));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{ "agents": { "policy_automation": { "promotion": { "max_disagreement_pct": 101 } } } }
     ));
 }
 

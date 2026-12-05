@@ -52,6 +52,58 @@ pub const Agents = struct {
 };
 
 pub const Registry = policy.Registry;
+
+/// Extension policies this node refused at its last extension sync, shown
+/// per hook in the listing (see `extension_policies.zig`).
+pub const Refusals = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    arena: ?std.heap.ArenaAllocator = null,
+    items: []const Refusal = &.{},
+
+    pub const Refusal = struct { hook: []const u8, extension: []const u8, policy: []const u8, message: []const u8 };
+    pub const max = 64;
+
+    /// Replaces the list; strings are copied.
+    pub fn set(self: *Refusals, refusals: []const Refusal) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const a = arena.allocator();
+        const n = @min(refusals.len, max);
+        const copy = a.alloc(Refusal, n) catch {
+            arena.deinit();
+            return;
+        };
+        for (refusals[0..n], copy) |r, *d| d.* = .{
+            .hook = a.dupe(u8, r.hook) catch "",
+            .extension = a.dupe(u8, r.extension) catch "",
+            .policy = a.dupe(u8, r.policy) catch "",
+            .message = a.dupe(u8, r.message) catch "",
+        };
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        const previous = self.arena;
+        self.arena = arena;
+        self.items = copy;
+        self.lock.unlock();
+        if (previous) |p| {
+            var old = p;
+            old.deinit();
+        }
+    }
+
+    pub fn forHook(self: *Refusals, arena: std.mem.Allocator, hook: []const u8) ![]const Refusal {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        var out: std.ArrayList(Refusal) = .empty;
+        for (self.items) |r| if (std.mem.eql(u8, r.hook, hook)) try out.append(arena, .{
+            .hook = try arena.dupe(u8, r.hook),
+            .extension = try arena.dupe(u8, r.extension),
+            .policy = try arena.dupe(u8, r.policy),
+            .message = try arena.dupe(u8, r.message),
+        });
+        return out.items;
+    }
+};
+
+pub var extension_refusals: Refusals = .{};
 pub const Report = policy.registry.Report;
 pub const hooks = policy.hooks;
 
@@ -245,6 +297,25 @@ pub fn appendMetrics(writer: *std.Io.Writer) !void {
             }, @field(snap, family.field));
         }
     }
+    // Table, agent and extension installations count in their own slots.
+    var arena_impl = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var scoped: [hooks.count][]const policy.registry.ScopedInfo = undefined;
+    for (std.enums.values(hooks.Id), &scoped) |id, *list| list.* = try reg.scopedInfo(arena, id);
+    inline for (families) |family| {
+        const name = "antfly_policy_scoped_" ++ family.name["antfly_policy_".len..];
+        try prom.appendPromMetricHeader(writer, name, "counter", family.help ++ " (table, agent and extension policies)");
+        for (std.enums.values(hooks.Id), scoped) |id, list| for (list) |entry| {
+            try prom.appendPromSampleLabeled(writer, name, &.{
+                .{ .name = "hook", .value = hooks.definition(id).name },
+                .{ .name = "scope", .value = @tagName(entry.scope.kind) },
+                .{ .name = "name", .value = entry.scope.name },
+                .{ .name = "origin", .value = @tagName(entry.scope.origin) },
+                .{ .name = "extension", .value = entry.scope.extension },
+            }, @field(entry.counters, family.field));
+        };
+    }
 }
 
 test "agent policy context hooks are inert without policies" {
@@ -323,6 +394,14 @@ test "agent policy metrics list every hook" {
     const text = writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, text, "antfly_policy_shadow_disagreements_total{hook=\"storage.split_shard\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "antfly_policy_decisions_total{hook=\"agent.stop_check\"}") != null);
+
+    const reg = try registry();
+    const research: policy.registry.Scope = .{ .kind = .agent, .name = "research" };
+    try std.testing.expect((try reg.installIn(research, .agent_stop_check, .shadow, "late", "if s.searches > 0 and s.round >= 4 and s.new_hits == 0 then stop else proceed")).ok());
+    defer _ = reg.uninstallIn(research, .agent_stop_check, .shadow);
+    writer = .fixed(&buf);
+    try appendMetrics(&writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "antfly_policy_scoped_shadow_evaluations_total{hook=\"agent.stop_check\",scope=\"agent\",name=\"research\",origin=\"operator\",extension=\"\"} 0") != null);
 }
 
 test "agent policy counts lake maintenance stages against table and cluster shadows" {

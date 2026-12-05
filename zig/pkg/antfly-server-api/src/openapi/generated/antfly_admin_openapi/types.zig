@@ -78,6 +78,12 @@ pub const CommitCheckRequest = struct {
     sync_policy: StandbySyncPolicy,
 };
 
+pub const ExtensionPolicyError = struct {
+    extension: []const u8,
+    policy: []const u8,
+    message: []const u8,
+};
+
 pub const FenceAcquireRequest = struct {
     identity: StandbyIdentity,
     old_primary_id: StandbyNodeID,
@@ -246,6 +252,76 @@ pub const OwnerJobCheckRequest = struct {
         }
         try jw.endObject();
     }
+};
+
+pub const PolicyAutomationDecision = struct {
+    at: []const u8,
+    hook: []const u8,
+    scope: ?PolicyScopeKind = null,
+    scope_name: ?[]const u8 = null,
+    policy: ?[]const u8 = null,
+    action: []const u8,
+    /// done, or why the change was not made (for example not_leader or conflict).
+    outcome: []const u8,
+    reason: []const u8,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "at", "at", false },
+        .{ "hook", "hook", false },
+        .{ "scope", "scope", true },
+        .{ "scope_name", "scope_name", true },
+        .{ "policy", "policy", true },
+        .{ "action", "action", false },
+        .{ "outcome", "outcome", false },
+        .{ "reason", "reason", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("at");
+        try jw.write(self.at);
+        try jw.objectField("hook");
+        try jw.write(self.hook);
+        if (self.scope) |value| {
+            try jw.objectField("scope");
+            try jw.write(value);
+        }
+        if (self.scope_name) |value| {
+            try jw.objectField("scope_name");
+            try jw.write(value);
+        }
+        if (self.policy) |value| {
+            try jw.objectField("policy");
+            try jw.write(value);
+        }
+        try jw.objectField("action");
+        try jw.write(self.action);
+        try jw.objectField("outcome");
+        try jw.write(self.outcome);
+        try jw.objectField("reason");
+        try jw.write(self.reason);
+        try jw.endObject();
+    }
+};
+
+pub const PolicyAutomationStatus = struct {
+    /// This node leads metadata, so it runs the gate and the optimizer.
+    leader: bool,
+    /// Other nodes whose shadow evidence is fresh here.
+    reporting_nodes: i64,
+    promotion: PolicyPromotionGate,
+    optimizer: PolicyOptimizerSchedule,
+    /// Recent gate and optimizer decisions, newest first.
+    decisions: []const PolicyAutomationDecision,
 };
 
 pub const PolicyCheckResult = struct {
@@ -462,6 +538,8 @@ pub const PolicyHook = struct {
     active: ?InstalledPolicy = null,
     shadow: ?InstalledPolicy = null,
     counters: PolicyCounters,
+    /// Extension policies for this hook that this node refused, and why.
+    extension_errors: ?[]const ExtensionPolicyError = null,
     /// Scopes besides `cluster` the hook accepts policies at.
     scopes: ?[]const PolicyScopeKind = null,
     /// Table, agent and extension installations. A decision uses the most specific installation that matches it: the innermost agent, then the table, then the cluster; at each level an operator policy before an extension's. Active and shadow resolve separately.
@@ -481,6 +559,7 @@ pub const PolicyHook = struct {
         .{ "active", "active", true },
         .{ "shadow", "shadow", true },
         .{ "counters", "counters", false },
+        .{ "extension_errors", "extension_errors", true },
         .{ "scopes", "scopes", true },
         .{ "scoped", "scoped", true },
     };
@@ -527,6 +606,10 @@ pub const PolicyHook = struct {
         }
         try jw.objectField("counters");
         try jw.write(self.counters);
+        if (self.extension_errors) |value| {
+            try jw.objectField("extension_errors");
+            try jw.write(value);
+        }
         if (self.scopes) |value| {
             try jw.objectField("scopes");
             try jw.write(value);
@@ -717,12 +800,71 @@ pub const PolicyOptimizeUsage = struct {
     }
 };
 
+pub const PolicyOptimizerSchedule = struct {
+    enabled: bool,
+    interval_seconds: i64,
+    last_run_at: ?[]const u8 = null,
+    last_result: ?PolicyOptimizeResult = null,
+    last_error: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "enabled", "enabled", false },
+        .{ "interval_seconds", "interval_seconds", false },
+        .{ "last_run_at", "last_run_at", true },
+        .{ "last_result", "last_result", true },
+        .{ "last_error", "last_error", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("enabled");
+        try jw.write(self.enabled);
+        try jw.objectField("interval_seconds");
+        try jw.write(self.interval_seconds);
+        if (self.last_run_at) |value| {
+            try jw.objectField("last_run_at");
+            try jw.write(value);
+        }
+        if (self.last_result) |value| {
+            try jw.objectField("last_result");
+            try jw.write(value);
+        }
+        if (self.last_error) |value| {
+            try jw.objectField("last_error");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const PolicyPromotionGate = struct {
+    enabled: bool,
+    interval_seconds: i64,
+    min_evaluations: i64,
+    max_disagreement_pct: i64,
+    min_nodes: i64,
+    uninstall_violators: bool,
+};
+
 pub const PolicyProposal = struct {
     hook: []const u8,
     name: []const u8,
     source: []const u8,
     rationale: ?[]const u8 = null,
     check: PolicyCheckResult,
+    /// The table the policy is for, when the model proposed a table policy.
+    table: ?[]const u8 = null,
+    /// The agent the policy is for, when the model proposed an agent policy.
+    agent: ?[]const u8 = null,
     /// Installed in shadow mode.
     installed: bool,
     /// 2 when the proposal was repaired after a failed check.
@@ -735,6 +877,8 @@ pub const PolicyProposal = struct {
         .{ "source", "source", false },
         .{ "rationale", "rationale", true },
         .{ "check", "check", false },
+        .{ "table", "table", true },
+        .{ "agent", "agent", true },
         .{ "installed", "installed", false },
         .{ "attempts", "attempts", false },
     };
@@ -761,6 +905,14 @@ pub const PolicyProposal = struct {
         }
         try jw.objectField("check");
         try jw.write(self.check);
+        if (self.table) |value| {
+            try jw.objectField("table");
+            try jw.write(value);
+        }
+        if (self.agent) |value| {
+            try jw.objectField("agent");
+            try jw.write(value);
+        }
         try jw.objectField("installed");
         try jw.write(self.installed);
         try jw.objectField("attempts");
@@ -774,6 +926,14 @@ pub const PolicyRecommendation = struct {
     action: []const u8,
     reason: []const u8,
     shadow_policy: ?[]const u8 = null,
+    scope: ?PolicyScopeKind = null,
+    /// Table or agent name; absent for the cluster.
+    scope_name: ?[]const u8 = null,
+    /// An extension's policy changes with the extension, never through promotion.
+    origin: ?[]const u8 = null,
+    extension: ?[]const u8 = null,
+    /// Nodes whose counters are included.
+    nodes: ?i64 = null,
     shadow_evaluations: i64,
     shadow_disagreements: i64,
     shadow_violations: i64,
@@ -784,6 +944,11 @@ pub const PolicyRecommendation = struct {
         .{ "action", "action", false },
         .{ "reason", "reason", false },
         .{ "shadow_policy", "shadow_policy", true },
+        .{ "scope", "scope", true },
+        .{ "scope_name", "scope_name", true },
+        .{ "origin", "origin", true },
+        .{ "extension", "extension", true },
+        .{ "nodes", "nodes", true },
         .{ "shadow_evaluations", "shadow_evaluations", false },
         .{ "shadow_disagreements", "shadow_disagreements", false },
         .{ "shadow_violations", "shadow_violations", false },
@@ -807,6 +972,26 @@ pub const PolicyRecommendation = struct {
         try jw.write(self.reason);
         if (self.shadow_policy) |value| {
             try jw.objectField("shadow_policy");
+            try jw.write(value);
+        }
+        if (self.scope) |value| {
+            try jw.objectField("scope");
+            try jw.write(value);
+        }
+        if (self.scope_name) |value| {
+            try jw.objectField("scope_name");
+            try jw.write(value);
+        }
+        if (self.origin) |value| {
+            try jw.objectField("origin");
+            try jw.write(value);
+        }
+        if (self.extension) |value| {
+            try jw.objectField("extension");
+            try jw.write(value);
+        }
+        if (self.nodes) |value| {
+            try jw.objectField("nodes");
             try jw.write(value);
         }
         try jw.objectField("shadow_evaluations");

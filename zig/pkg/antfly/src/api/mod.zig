@@ -48,6 +48,8 @@ pub const policy_admin = @import("policy_admin.zig");
 pub const policy_optimizer = @import("policy_optimizer.zig");
 pub const policy_store = @import("policy_store.zig");
 pub const extension_policies = @import("extension_policies.zig");
+pub const policy_evidence = @import("policy_evidence.zig");
+pub const policy_automation = @import("policy_automation.zig");
 pub const retrieval_agent = @import("retrieval_agent.zig");
 pub const research_agent = @import("research_agent.zig");
 pub const research_jobs = @import("research_jobs.zig");
@@ -291,6 +293,8 @@ test "api module compiles" {
     _ = policy_optimizer;
     _ = policy_store;
     _ = extension_policies;
+    _ = policy_evidence;
+    _ = policy_automation;
     _ = retrieval_agent;
     _ = research_agent;
     _ = research_jobs;

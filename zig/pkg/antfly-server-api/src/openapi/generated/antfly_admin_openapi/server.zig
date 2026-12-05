@@ -247,6 +247,7 @@ pub const routes = [_]Route{
     .{ .method = "GET", .path = "/maintenance/jobs/{job_id}", .operation_id = "getStorageMaintenanceJob", .request_body = .none, .streaming_response = false },
     .{ .method = "DELETE", .path = "/maintenance/jobs/{job_id}", .operation_id = "cancelStorageMaintenanceJob", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/maintenance/vacuum", .operation_id = "startStorageVacuum", .request_body = .none, .streaming_response = false },
+    .{ .method = "GET", .path = "/policies/automation", .operation_id = "getPolicyAutomation", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/policies/hooks", .operation_id = "listPolicyHooks", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/policies/hooks/{hook}/check", .operation_id = "checkPolicy", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/policies/hooks/{hook}/promote", .operation_id = "promotePolicy", .request_body = .none, .streaming_response = false },
@@ -302,6 +303,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "getStorageMaintenanceJob")) @compileError("ServerRouter: Impl missing required method 'getStorageMaintenanceJob'");
         if (!@hasDecl(Impl, "cancelStorageMaintenanceJob")) @compileError("ServerRouter: Impl missing required method 'cancelStorageMaintenanceJob'");
         if (!@hasDecl(Impl, "startStorageVacuum")) @compileError("ServerRouter: Impl missing required method 'startStorageVacuum'");
+        if (!@hasDecl(Impl, "getPolicyAutomation")) @compileError("ServerRouter: Impl missing required method 'getPolicyAutomation'");
         if (!@hasDecl(Impl, "listPolicyHooks")) @compileError("ServerRouter: Impl missing required method 'listPolicyHooks'");
         if (!@hasDecl(Impl, "checkPolicy")) @compileError("ServerRouter: Impl missing required method 'checkPolicy'");
         if (!@hasDecl(Impl, "promotePolicy")) @compileError("ServerRouter: Impl missing required method 'promotePolicy'");
@@ -355,6 +357,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.get("/maintenance/jobs/:job_id", httpx.Handler.bind(self.impl, getStorageMaintenanceJob));
             try server.delete("/maintenance/jobs/:job_id", httpx.Handler.bind(self.impl, cancelStorageMaintenanceJob));
             try server.post("/maintenance/vacuum", httpx.Handler.bind(self.impl, startStorageVacuum));
+            try server.get("/policies/automation", httpx.Handler.bind(self.impl, getPolicyAutomation));
             try server.get("/policies/hooks", httpx.Handler.bind(self.impl, listPolicyHooks));
             try server.post("/policies/hooks/:hook/check", httpx.Handler.bind(self.impl, checkPolicy));
             try server.post("/policies/hooks/:hook/promote", httpx.Handler.bind(self.impl, promotePolicy));
@@ -424,6 +427,12 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// POST /maintenance/vacuum
         fn startStorageVacuum(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             return impl.startStorageVacuum(ctx);
+        }
+
+        /// Policy automation status
+        /// GET /policies/automation
+        fn getPolicyAutomation(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.getPolicyAutomation(ctx);
         }
 
         /// List policy hooks
@@ -697,6 +706,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn getStorageMaintenanceJob(self: *Impl, ctx: *httpx.Context, job_id: []const u8) !httpx.Response
 //   fn cancelStorageMaintenanceJob(self: *Impl, ctx: *httpx.Context, job_id: []const u8) !httpx.Response
 //   fn startStorageVacuum(self: *Impl, ctx: *httpx.Context) !httpx.Response
+//   fn getPolicyAutomation(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn listPolicyHooks(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn checkPolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8) !httpx.Response
 //   fn promotePolicy(self: *Impl, ctx: *httpx.Context, hook: []const u8, params: PromotePolicyParams) !httpx.Response

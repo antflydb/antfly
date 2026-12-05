@@ -771,7 +771,8 @@ pub const Registry = struct {
         for (installed.items) |p| {
             const result = try h.check(r.gpa, &p.program, set.programs, r.check_options);
             if (!result.ok()) {
-                report.fromCheck(h, result, @ptrCast(set.names), "installed policy");
+                var what_buf: [2 * max_scope_name + 128]u8 = undefined;
+                report.fromCheck(h, result, @ptrCast(set.names), r.describe(id, p, &what_buf));
                 report.status = .rule_conflict;
                 return report;
             }
@@ -786,6 +787,20 @@ pub const Registry = struct {
         if (previous) |p| p.release(r.gpa);
         report.setMessage("set {d} project rules for {s}", .{ defs.len, hooks.definition(id).name });
         return report;
+    }
+
+    /// Names an installed policy and where it is installed, for messages.
+    fn describe(r: *Registry, id: hooks.Id, p: *const Installed, buf: []u8) []const u8 {
+        r.acquire();
+        defer r.lock.unlock();
+        for (r.scoped.items) |slot| {
+            if (slot.id != id or (slot.active != p and slot.shadow != p)) continue;
+            return (if (slot.origin == .extension)
+                std.fmt.bufPrint(buf, "installed policy {s} ({s} {s}, from extension {s})", .{ p.name, @tagName(slot.kind), slot.name(), slot.extension() })
+            else
+                std.fmt.bufPrint(buf, "installed policy {s} ({s} {s})", .{ p.name, @tagName(slot.kind), slot.name() })) catch "installed policy";
+        }
+        return std.fmt.bufPrint(buf, "installed policy {s}", .{p.name}) catch "installed policy";
     }
 
     /// References to every policy installed for `id`, at any scope.
@@ -1056,6 +1071,8 @@ test "scoped policies resolve agent before table before cluster, operator before
     // Project rules cover scoped installations too.
     const conflict = try r.setRules(id, &.{.{ .name = "floor_62", .source = "out >= 62" }});
     try testing.expectEqual(Status.rule_conflict, conflict.status);
+    // The message names the policy, its scope and the extension shipping it.
+    try testing.expect(std.mem.indexOf(u8, conflict.message(), "installed policy x (agent retrieval, from extension ext-a)") != null);
 }
 
 test "scoped shadow policies resolve independently of the active policy and promote in place" {

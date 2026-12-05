@@ -29,6 +29,7 @@ const std = @import("std");
 const policy = @import("antfly_local_sources").policy;
 const hooks = policy.hooks;
 const registry = policy.registry;
+const agent_usage = @import("../api/agent_usage.zig");
 
 pub const max_source_bytes = 16 * 1024;
 
@@ -81,8 +82,16 @@ pub fn resolve(
         .embedded_db => return error.InvalidExtensionPolicy,
     }
     if (scope.problem(id) != null) return error.InvalidExtensionPolicy;
+    if (scope.kind == .agent and std.meta.stringToEnum(agent_usage.Agent, scope.name) == null) return error.InvalidExtensionPolicy;
     if (mode == .active and hooks.definition(id).shadow_only) return error.InvalidExtensionPolicy;
     return .{ .id = id, .mode = mode, .scope = scope, .source = config.source };
+}
+
+/// The hook a policy object names, for reporting; "" when unreadable.
+pub fn hookName(arena: std.mem.Allocator, config_json: []const u8) []const u8 {
+    const Partial = struct { hook: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(Partial, arena, config_json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return "";
+    return parsed.hook;
 }
 
 /// Resolves a policy object and proves it against the hook's built-in
@@ -136,6 +145,8 @@ test "extension policy objects resolve to extension-origin scopes" {
     try std.testing.expectError(error.InvalidExtensionPolicy, resolve(arena, "tuning", .cluster, "", "{\"hook\":\"nope\",\"source\":\"1\"}"));
     try std.testing.expectError(error.InvalidExtensionPolicy, resolve(arena, "tuning", .cluster, "", "{\"hook\":\"agent.stop_check\"}"));
     try std.testing.expectError(error.InvalidExtensionPolicy, resolve(arena, "tuning", .embedded_db, "", stop ++ "}"));
+    try std.testing.expectError(error.InvalidExtensionPolicy, resolve(arena, "tuning", .cluster, "", stop ++ ",\"agent\":\"ghost\"}"));
+    try std.testing.expectEqualStrings("agent.stop_check", hookName(arena, stop ++ "}"));
 
     try validate(std.testing.allocator, "tuning", .cluster, "", stop ++ "}");
     // Stopping on round 0 breaks the built-in search_first rule.

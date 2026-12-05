@@ -18,10 +18,12 @@ const antfly_scraping_openapi = @import("antfly_scraping_openapi");
 pub const AgentsConfig = struct {
     /// Prices used to report agent model cost and to enforce max_cost_micro_usd budgets. A model with no price is reported in tokens only, and a request with a cost cap that uses it is rejected. Prices are operator configuration; requests cannot supply them.
     model_prices: ?[]const ModelPrice = null,
+    policy_automation: ?PolicyAutomationConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "model_prices", "model_prices", true },
+        .{ "policy_automation", "policy_automation", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -36,6 +38,10 @@ pub const AgentsConfig = struct {
         try jw.beginObject();
         if (self.model_prices) |value| {
             try jw.objectField("model_prices");
+            try jw.write(value);
+        }
+        if (self.policy_automation) |value| {
+            try jw.objectField("policy_automation");
             try jw.write(value);
         }
         try jw.endObject();
@@ -2497,6 +2503,168 @@ pub const PgwireConfig = struct {
         }
         if (self.replication_spool) |value| {
             try jw.objectField("replication_spool");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Automatic policy tuning, run by the metadata leader only. Both parts are off by default. See zig/POLICY_HOOKS.md.
+pub const PolicyAutomationConfig = struct {
+    promotion: ?PolicyPromotionConfig = null,
+    optimizer: ?PolicyOptimizerConfig = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "promotion", "promotion", true },
+        .{ "optimizer", "optimizer", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.promotion) |value| {
+            try jw.objectField("promotion");
+            try jw.write(value);
+        }
+        if (self.optimizer) |value| {
+            try jw.objectField("optimizer");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Runs the policy optimizer on a schedule. Proposals are installed in shadow mode only. Credentials in the chain must be secret references (`${secret:...}`) or come from a managed connection.
+pub const PolicyOptimizerConfig = struct {
+    enabled: ?bool = null,
+    interval_seconds: ?i64 = null,
+    /// Generation chain (ChainLink objects), as for the optimize endpoint.
+    chain: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    hooks: ?[]const []const u8 = null,
+    max_proposals: ?i64 = null,
+    min_shadow_evaluations: ?i64 = null,
+    max_total_tokens: ?i64 = null,
+    max_cost_micro_usd: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "enabled", "enabled", true },
+        .{ "interval_seconds", "interval_seconds", true },
+        .{ "chain", "chain", true },
+        .{ "hooks", "hooks", true },
+        .{ "max_proposals", "max_proposals", true },
+        .{ "min_shadow_evaluations", "min_shadow_evaluations", true },
+        .{ "max_total_tokens", "max_total_tokens", true },
+        .{ "max_cost_micro_usd", "max_cost_micro_usd", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.enabled) |value| {
+            try jw.objectField("enabled");
+            try jw.write(value);
+        }
+        if (self.interval_seconds) |value| {
+            try jw.objectField("interval_seconds");
+            try jw.write(value);
+        }
+        if (self.chain) |value| {
+            try jw.objectField("chain");
+            try jw.write(value);
+        }
+        if (self.hooks) |value| {
+            try jw.objectField("hooks");
+            try jw.write(value);
+        }
+        if (self.max_proposals) |value| {
+            try jw.objectField("max_proposals");
+            try jw.write(value);
+        }
+        if (self.min_shadow_evaluations) |value| {
+            try jw.objectField("min_shadow_evaluations");
+            try jw.write(value);
+        }
+        if (self.max_total_tokens) |value| {
+            try jw.objectField("max_total_tokens");
+            try jw.write(value);
+        }
+        if (self.max_cost_micro_usd) |value| {
+            try jw.objectField("max_cost_micro_usd");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Promotes shadow policies on hooks that accept active policies once their cluster-wide evidence clears every threshold, and uninstalls shadow policies that broke a rule at run time. Shadow-only (storage) hooks and extension policies are never changed.
+pub const PolicyPromotionConfig = struct {
+    enabled: ?bool = null,
+    interval_seconds: ?i64 = null,
+    min_evaluations: ?i64 = null,
+    /// Promote only a policy that would have changed at most this share of decisions.
+    max_disagreement_pct: ?i64 = null,
+    /// Nodes whose counters must be included.
+    min_nodes: ?i64 = null,
+    uninstall_violators: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "enabled", "enabled", true },
+        .{ "interval_seconds", "interval_seconds", true },
+        .{ "min_evaluations", "min_evaluations", true },
+        .{ "max_disagreement_pct", "max_disagreement_pct", true },
+        .{ "min_nodes", "min_nodes", true },
+        .{ "uninstall_violators", "uninstall_violators", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.enabled) |value| {
+            try jw.objectField("enabled");
+            try jw.write(value);
+        }
+        if (self.interval_seconds) |value| {
+            try jw.objectField("interval_seconds");
+            try jw.write(value);
+        }
+        if (self.min_evaluations) |value| {
+            try jw.objectField("min_evaluations");
+            try jw.write(value);
+        }
+        if (self.max_disagreement_pct) |value| {
+            try jw.objectField("max_disagreement_pct");
+            try jw.write(value);
+        }
+        if (self.min_nodes) |value| {
+            try jw.objectField("min_nodes");
+            try jw.write(value);
+        }
+        if (self.uninstall_violators) |value| {
+            try jw.objectField("uninstall_violators");
             try jw.write(value);
         }
         try jw.endObject();

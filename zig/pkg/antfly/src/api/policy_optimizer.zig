@@ -28,9 +28,11 @@ const generating_api_openapi = @import("antfly_generating_api_openapi");
 const agent_policy = @import("agent_policy.zig");
 const agent_usage = @import("agent_usage.zig");
 const policy_admin = @import("policy_admin.zig");
+const policy_evidence = @import("policy_evidence.zig");
 const query_stats = @import("query_stats.zig");
 const retrieval_agent = @import("retrieval_agent.zig");
 const hooks = agent_policy.hooks;
+const registry = @import("antfly_local_sources").policy.registry;
 
 pub const default_min_shadow_evaluations: u64 = 200;
 pub const default_max_proposals: usize = 3;
@@ -58,6 +60,12 @@ const max_explain_plan_bytes = 16 * 1024;
 /// statistics. Missing pieces are left out of the model's context.
 pub const Workload = struct {
     compaction: ?[]const admin.TableCompactionDebt = null,
+    /// Table names the model may propose table policies for; null when
+    /// this node cannot list them, which skips the check.
+    tables: ?[]const []const u8 = null,
+    /// Shadow evidence; defaults to this node's view (cluster-wide on the
+    /// metadata leader).
+    evidence: ?[]const policy_evidence.Evidence = null,
 };
 
 pub const Outcome = union(enum) {
@@ -94,9 +102,10 @@ pub fn run(arena: std.mem.Allocator, runner: ?retrieval_agent.GenerationRunner, 
         targets[@backingInt(id)] = true;
     };
 
+    const evidence = workload.evidence orelse try policy_evidence.shared.gatherNow(arena, try agent_policy.registry());
     var result: admin.PolicyOptimizeResult = .{
         .proposals = &.{},
-        .recommendations = try recommendations(arena, min_evaluations),
+        .recommendations = try recommendations(arena, evidence, min_evaluations),
     };
     const chain_api = req.chain orelse return .{ .ok = result };
     if (chain_api.len == 0) return .{ .bad_request = "chain must not be empty" };
@@ -144,11 +153,10 @@ fn propose(
     gen.role = .planner;
     const first = (try ask(arena, gen, chain, &messages, result)) orelse return;
     var proposals: std.ArrayList(admin.PolicyProposal) = .empty;
-    var installed_hooks: [hooks.count]bool = @splat(false);
     var rejected: std.ArrayList(usize) = .empty;
     for (first) |p| {
         if (proposals.items.len == max_proposals) break;
-        const entry = try evaluate(arena, p, targets, 1);
+        const entry = try evaluate(arena, p, targets, context.workload.tables, 1);
         if (entry.check.status != .ok) try rejected.append(arena, proposals.items.len);
         try proposals.append(arena, entry);
     }
@@ -162,17 +170,25 @@ fn propose(
                 const slot = for (rejected.items) |i| {
                     if (std.mem.eql(u8, proposals.items[i].hook, p.hook) and proposals.items[i].check.status != .ok) break i;
                 } else continue;
-                proposals.items[slot] = try evaluate(arena, p, targets, 2);
+                proposals.items[slot] = try evaluate(arena, p, targets, context.workload.tables, 2);
             }
         }
     }
 
+    var placed: std.ArrayList(Placement) = .empty;
     for (proposals.items) |*p| {
         if (!install or p.check.status != .ok) continue;
         const id = hooks.byName(p.hook).?;
-        if (installed_hooks[@backingInt(id)]) continue;
+        const scope = (policy_admin.ScopeParams{ .table = p.table, .agent = p.agent }).scope().?;
+        const here: Placement = .{ .id = id, .scope = scope };
+        if (here.in(placed.items)) continue;
+        // One experiment per scope: an existing shadow policy is kept.
+        if (try hasShadow(arena, id, scope)) {
+            p.check.message = "a shadow policy is already running at this scope";
+            continue;
+        }
         // Through the admin path, so the shadow policy replicates like any other.
-        const installed = try policy_admin.installPolicy(arena, id, .shadow, p.name, p.source);
+        const installed = try policy_admin.installPolicyIn(arena, scope, id, .shadow, p.name, p.source);
         p.installed = installed.status == 200;
         if (installed.body) |body| p.check = body;
         if (!p.installed and installed.body == null) {
@@ -182,26 +198,57 @@ fn propose(
                 "the hook changed concurrently; proposals were not installed";
             break;
         }
-        installed_hooks[@backingInt(id)] = p.installed;
+        if (p.installed) try placed.append(arena, here);
     }
     result.proposals = proposals.items;
 }
 
-/// Promotion advice for every hook with a shadow policy, from its counters.
-pub fn recommendations(arena: std.mem.Allocator, min_evaluations: u64) ![]const admin.PolicyRecommendation {
-    const listed = try policy_admin.listHooks(arena);
+const Placement = struct {
+    id: hooks.Id,
+    scope: registry.Scope,
+
+    fn in(self: Placement, list: []const Placement) bool {
+        for (list) |o| if (o.id == self.id and o.scope.kind == self.scope.kind and std.mem.eql(u8, o.scope.name, self.scope.name)) return true;
+        return false;
+    }
+};
+
+fn hasShadow(arena: std.mem.Allocator, id: hooks.Id, scope: registry.Scope) !bool {
+    const reg = try agent_policy.registry();
+    if (scope.isClusterOperator()) return (try reg.info(arena, id)).shadow != null;
+    for (try reg.scopedInfo(arena, id)) |e| {
+        if (e.scope.origin == .operator and e.scope.kind == scope.kind and std.mem.eql(u8, e.scope.name, scope.name)) return e.shadow != null;
+    }
+    return false;
+}
+
+pub fn scopeKindToApi(kind: registry.ScopeKind) admin.PolicyScopeKind {
+    return switch (kind) {
+        .cluster => .cluster,
+        .table => .table,
+        .agent => .agent,
+    };
+}
+
+/// Promotion advice for every installed shadow policy, at any scope, from
+/// its evidence.
+pub fn recommendations(arena: std.mem.Allocator, evidence: []const policy_evidence.Evidence, min_evaluations: u64) ![]const admin.PolicyRecommendation {
     var out: std.ArrayList(admin.PolicyRecommendation) = .empty;
-    for (listed) |h| {
-        const shadow = h.shadow orelse continue;
-        const c = h.counters;
-        const evaluations: u64 = @intCast(c.shadow_evaluations);
-        const disagreements: u64 = @intCast(c.shadow_disagreements);
-        const violations: u64 = @intCast(c.shadow_violations);
+    for (evidence) |ev| {
+        const def = hooks.definition(ev.id);
+        const evaluations = ev.evaluations;
+        const disagreements = ev.disagreements;
+        const violations = ev.violations;
         var rec: admin.PolicyRecommendation = .{
-            .hook = h.name,
-            .shadow_policy = shadow.name,
+            .hook = def.name,
+            .shadow_policy = ev.shadow.name,
             .action = "keep_shadow",
             .reason = "",
+            .scope = scopeKindToApi(ev.scope.kind),
+            .scope_name = if (ev.scope.name.len > 0) ev.scope.name else null,
+            .origin = @tagName(ev.scope.origin),
+            .extension = if (ev.scope.extension.len > 0) ev.scope.extension else null,
+            .nodes = ev.nodes,
             .shadow_evaluations = @intCast(@min(evaluations, std.math.maxInt(i64))),
             .shadow_disagreements = @intCast(@min(disagreements, std.math.maxInt(i64))),
             .shadow_violations = @intCast(@min(violations, std.math.maxInt(i64))),
@@ -209,13 +256,16 @@ pub fn recommendations(arena: std.mem.Allocator, min_evaluations: u64) ![]const 
         if (violations > 0) {
             rec.action = "uninstall_shadow";
             rec.reason = try std.fmt.allocPrint(arena, "the shadow policy broke a rule {d} times at run time", .{violations});
-        } else if (h.shadow_only orelse false) {
+        } else if (def.shadow_only) {
             rec.reason = try std.fmt.allocPrint(arena, "shadow-only hook: the mechanism keeps deciding ({d} evaluations, {d} disagreements)", .{ evaluations, disagreements });
         } else if (evaluations < min_evaluations) {
             rec.reason = try std.fmt.allocPrint(arena, "needs {d} more evaluations before promotion", .{min_evaluations - evaluations});
         } else {
             rec.action = "promote";
-            rec.reason = try std.fmt.allocPrint(arena, "{d} evaluations without a rule violation; it would have changed {d}% of decisions", .{ evaluations, disagreements * 100 / evaluations });
+            rec.reason = try std.fmt.allocPrint(arena, "{d} evaluations on {d} nodes without a rule violation; it would have changed {d}% of decisions", .{ evaluations, ev.nodes, disagreements * 100 / evaluations });
+        }
+        if (ev.scope.origin == .extension and !std.mem.eql(u8, rec.action, "keep_shadow")) {
+            rec.reason = try std.fmt.allocPrint(arena, "{s}; extension {s} ships it, so change the extension rather than the policy", .{ rec.reason, ev.scope.extension });
         }
         try out.append(arena, rec);
     }
@@ -238,6 +288,8 @@ const Proposed = struct {
     name: []const u8 = "optimizer",
     source: []const u8,
     rationale: ?[]const u8 = null,
+    table: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
 };
 
 /// One model call; appends the reply to the conversation. Returns null and
@@ -275,12 +327,14 @@ pub fn parseProposals(arena: std.mem.Allocator, text: []const u8) ?[]const Propo
     return parsed.proposals;
 }
 
-fn evaluate(arena: std.mem.Allocator, p: Proposed, targets: *const [hooks.count]bool, attempts: i64) !admin.PolicyProposal {
+fn evaluate(arena: std.mem.Allocator, p: Proposed, targets: *const [hooks.count]bool, tables: ?[]const []const u8, attempts: i64) !admin.PolicyProposal {
     var entry: admin.PolicyProposal = .{
         .hook = p.hook,
         .name = try sanitizeName(arena, p.name),
         .source = p.source,
         .rationale = p.rationale,
+        .table = p.table,
+        .agent = p.agent,
         .installed = false,
         .attempts = attempts,
         .check = .{ .status = .compile_error, .message = "" },
@@ -295,6 +349,12 @@ fn evaluate(arena: std.mem.Allocator, p: Proposed, targets: *const [hooks.count]
     }
     if (p.source.len == 0 or p.source.len > policy_admin.max_source_bytes) {
         entry.check.message = "policy source is empty or too long";
+        return entry;
+    }
+    const params: policy_admin.ScopeParams = .{ .table = p.table, .agent = p.agent };
+    if (policy_admin.scopeProblem(id, params, tables)) |problem| {
+        entry.check.status = .unsupported_scope;
+        entry.check.message = problem;
         return entry;
     }
     const report = try (try agent_policy.registry()).check(id, p.source);
@@ -325,8 +385,13 @@ const system_prompt =
     \\run in shadow mode first; operators decide on promotion.
     \\Propose a policy only where the statistics suggest the default is wrong
     \\for this workload, keep it a few simple thresholds, and never restate the
-    \\default policy. Reply with JSON only:
-    \\{"proposals":[{"hook":"<hook name>","name":"<short-kebab-name>","source":"<policy>","rationale":"<one sentence citing the statistics>"}]}
+    \\default policy.
+    \\A hook listed with "scopes" also takes policies for one table or one
+    \\agent: add "table" or "agent" (never both) to a proposal when the
+    \\evidence is specific to it. Tables and agents must be ones listed.
+    \\"scoped" shows what is already installed per scope, with its counters.
+    \\Reply with JSON only:
+    \\{"proposals":[{"hook":"<hook name>","name":"<short-kebab-name>","source":"<policy>","rationale":"<one sentence citing the statistics>","table":"<optional>","agent":"<optional>"}]}
 ;
 
 const Context = struct {
@@ -337,6 +402,13 @@ const Context = struct {
 };
 
 const max_index_stats = 20;
+const max_context_tables = 100;
+const agent_names = blk: {
+    const values = std.enums.values(agent_usage.Agent);
+    var names: [values.len][]const u8 = undefined;
+    for (values, &names) |v, *n| n.* = @tagName(v);
+    break :blk names;
+};
 const max_compaction_tables = 20;
 
 fn contextMessage(arena: std.mem.Allocator, candidates: []const admin.PolicyHook, max_proposals: usize, context: Context) ![]const u8 {
@@ -356,6 +428,8 @@ fn contextMessage(arena: std.mem.Allocator, candidates: []const admin.PolicyHook
         index_stats: []const admin.IndexQueryStats,
         compaction_debt: []const admin.TableCompactionDebt,
         explain_analyze: []const Plan,
+        agents: []const []const u8,
+        tables: ?[]const []const u8,
     };
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.writeAll("Current hooks, counters and workload statistics:\n");
@@ -368,6 +442,8 @@ fn contextMessage(arena: std.mem.Allocator, candidates: []const admin.PolicyHook
         .index_stats = indexes[0..@min(indexes.len, max_index_stats)],
         .compaction_debt = compaction[0..@min(compaction.len, max_compaction_tables)],
         .explain_analyze = plans,
+        .agents = &agent_names,
+        .tables = if (context.workload.tables) |t| t[0..@min(t.len, max_context_tables)] else null,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     try out.writer.print("\nPropose at most {d} policies.", .{max_proposals});
     return out.written();
@@ -478,14 +554,14 @@ test "policy optimizer recommends promotion from shadow counters" {
         const in = T.encode(.{ .role = .generation, .chain_links = 2, .calls = 1, .spend_room_pct = if (i == 0) 10 else 90 });
         _ = reg.decide(.agent_model_tier, &in, null);
     }
-    var recs = try recommendations(arena, 10);
+    var recs = try recommendations(arena, try policy_evidence.shared.gatherNow(arena, reg), 10);
     try testing.expectEqual(@as(usize, 2), recs.len);
     try testing.expectEqualStrings("keep_shadow", recs[0].action);
     try testing.expect(std.mem.indexOf(u8, recs[0].reason, "6 more") != null);
     try testing.expectEqualStrings("keep_shadow", recs[1].action);
     try testing.expect(std.mem.indexOf(u8, recs[1].reason, "shadow-only") != null);
 
-    recs = try recommendations(arena, 4);
+    recs = try recommendations(arena, try policy_evidence.shared.gatherNow(arena, reg), 4);
     try testing.expectEqualStrings("promote", recs[0].action);
     try testing.expect(std.mem.indexOf(u8, recs[0].reason, "25%") != null);
 

@@ -21,6 +21,7 @@ const admin = @import("../admin/mod.zig").openapi;
 const agent_policy = @import("agent_policy.zig");
 const query_stats = @import("query_stats.zig");
 const policy_store = @import("policy_store.zig");
+const agent_usage = @import("agent_usage.zig");
 const policy = @import("antfly_local_sources").policy;
 const hooks = policy.hooks;
 const lang = policy.lang;
@@ -97,8 +98,17 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
             .counters = countersToApi(info.counters),
             .scopes = scopes.items,
             .scoped = scoped.items,
+            .extension_errors = try extensionErrors(arena, def.name),
         };
     }
+    return out;
+}
+
+fn extensionErrors(arena: std.mem.Allocator, hook: []const u8) !?[]const admin.ExtensionPolicyError {
+    const refused = try agent_policy.extension_refusals.forHook(arena, hook);
+    if (refused.len == 0) return null;
+    const out = try arena.alloc(admin.ExtensionPolicyError, refused.len);
+    for (refused, out) |r, *d| d.* = .{ .extension = r.extension, .policy = r.policy, .message = r.message };
     return out;
 }
 
@@ -127,6 +137,22 @@ pub const ScopeParams = struct {
         return .cluster;
     }
 };
+
+/// Why a policy cannot be installed for `id` at the scope `params` name, or
+/// null. Agent names must be agents Antfly runs; table names are checked
+/// against `tables` when the caller can list them.
+pub fn scopeProblem(id: hooks.Id, params: ScopeParams, tables: ?[]const []const u8) ?[]const u8 {
+    const scope = params.scope() orelse return "name a table or an agent, not both, and not empty";
+    if (scope.problem(id)) |problem| return problem;
+    switch (scope.kind) {
+        .cluster => {},
+        .agent => if (std.meta.stringToEnum(agent_usage.Agent, scope.name) == null) return "unknown agent: use retrieval, research, query_builder or policy_optimizer",
+        .table => if (tables) |names| {
+            for (names) |n| if (std.mem.eql(u8, n, scope.name)) break else return "unknown table";
+        },
+    }
+    return null;
+}
 
 /// The scope for `id`, or null when malformed or not offered by the hook.
 fn scopeFor(id: hooks.Id, params: ScopeParams) ?policy.registry.Scope {
@@ -235,11 +261,12 @@ fn hasScope(arena: std.mem.Allocator, reg: *agent_policy.Registry, id: hooks.Id,
     return false;
 }
 
-pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, body: []const u8, params: ScopeParams) !Result {
+pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, body: []const u8, params: ScopeParams, tables: ?[]const []const u8) !Result {
     const id = hooks.byName(hook_name) orelse return .{ .status = 404 };
     const mode = modeOf(mode_name) orelse return .{ .status = 404 };
     const source = parseSource(arena, body) orelse return .{ .status = 400 };
     const scope = params.scope() orelse return .{ .status = 400 };
+    if (scope.problem(id) == null) if (scopeProblem(id, params, tables)) |problem| return .{ .status = 400, .body = .{ .status = .unsupported_scope, .message = problem } };
     // A scope the hook does not offer is reported by the registry (422).
     return installPolicyIn(arena, scope, id, mode, source.name orelse "unnamed", source.source);
 }
@@ -272,6 +299,47 @@ pub fn promote(arena: std.mem.Allocator, hook_name: []const u8, params: ScopePar
         }
     }.op);
     return result.status;
+}
+
+/// What the promotion gate saw: the shadow policy it judged.
+pub const Expected = struct { name: []const u8, source: []const u8 };
+
+pub const GateOutcome = enum { done, changed, not_leader, conflict };
+
+/// Promotes, or with `uninstall` removes, the shadow policy at `scope` only
+/// if it is still `expected`, through the replicated mutation path.
+pub fn gateChange(arena: std.mem.Allocator, id: hooks.Id, scope: policy.registry.Scope, expected: Expected, uninstall_shadow: bool) !GateOutcome {
+    const Ctx = struct { arena: std.mem.Allocator, id: hooks.Id, scope: policy.registry.Scope, expected: Expected, uninstall_shadow: bool };
+    const result = try mutate(arena, id, Ctx{ .arena = arena, .id = id, .scope = scope, .expected = expected, .uninstall_shadow = uninstall_shadow }, struct {
+        fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
+            const current = try shadowAt(c.arena, reg, c.id, c.scope);
+            const same = if (current) |p| std.mem.eql(u8, p.name, c.expected.name) and std.mem.eql(u8, p.source, c.expected.source) else false;
+            if (!same) return .{ .changed = false, .result = .{ .status = 409 } };
+            if (c.uninstall_shadow) {
+                _ = reg.uninstallIn(c.scope, c.id, .shadow);
+                return .{ .changed = true, .result = .{ .status = 204 } };
+            }
+            return switch (reg.promoteIn(c.scope, c.id)) {
+                .promoted => .{ .changed = true, .result = .{ .status = 204 } },
+                .no_shadow, .shadow_only => .{ .changed = false, .result = .{ .status = 409 } },
+            };
+        }
+    }.op);
+    return switch (result.status) {
+        204 => .done,
+        not_leader_status => .not_leader,
+        conflict_status => .conflict,
+        else => .changed,
+    };
+}
+
+fn shadowAt(arena: std.mem.Allocator, reg: *agent_policy.Registry, id: hooks.Id, scope: policy.registry.Scope) !?policy.registry.PolicyInfo {
+    if (scope.isClusterOperator()) return (try reg.info(arena, id)).shadow;
+    for (try reg.scopedInfo(arena, id)) |e| {
+        if (e.scope.origin == scope.origin and e.scope.kind == scope.kind and std.mem.eql(u8, e.scope.name, scope.name) and
+            std.mem.eql(u8, e.scope.extension, scope.extension)) return e.shadow;
+    }
+    return null;
 }
 
 pub fn setRules(arena: std.mem.Allocator, hook_name: []const u8, body: []const u8) !Result {
@@ -368,10 +436,10 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     try testing.expectEqual(@as(u16, 404), (try check(arena, "nope", "{\"source\":\"1\"}")).status);
     try testing.expectEqual(@as(u16, 400), (try check(arena, "agent.stop_check", "{}")).status);
 
-    const refused = try install(arena, "agent.stop_check", "active", "{\"source\":\"stop\"}", .{});
+    const refused = try install(arena, "agent.stop_check", "active", "{\"source\":\"stop\"}", .{}, null);
     try testing.expectEqual(@as(u16, 422), refused.status);
 
-    const shadow = try install(arena, "agent.stop_check", "shadow", "{\"name\":\"stall\",\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}", .{});
+    const shadow = try install(arena, "agent.stop_check", "shadow", "{\"name\":\"stall\",\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}", .{}, null);
     try testing.expectEqual(@as(u16, 200), shadow.status);
     try testing.expectEqual(@as(u16, 204), try promote(arena, "agent.stop_check", .{}));
     const after = try listHooks(arena);
@@ -388,7 +456,7 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     try testing.expectEqual(@as(u16, 404), try uninstall(arena, "agent.stop_check", "active", .{}));
     const accepted = try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"min_rounds\",\"source\":\"s.round < 3 => out == proceed\"}]}");
     try testing.expectEqual(@as(u16, 200), accepted.status);
-    const with_rule = try install(arena, "agent.stop_check", "active", "{\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}", .{});
+    const with_rule = try install(arena, "agent.stop_check", "active", "{\"source\":\"if s.searches > 0 and s.new_hits == 0 then stop else proceed\"}", .{}, null);
     try testing.expectEqual(@as(u16, 422), with_rule.status);
     try testing.expectEqualStrings("min_rounds", with_rule.body.?.rule.?);
     try testing.expectEqual(@as(u16, 200), (try setRules(arena, "agent.stop_check", "{\"rules\":[]}")).status);
@@ -396,10 +464,10 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
 
     // Storage hooks accept shadow policies only.
     const split_source = "{\"source\":\"if s.size_pct > 80 and s.shards_left > 0 then split else keep\"}";
-    const active_split = try install(arena, "storage.split_shard", "active", split_source, .{});
+    const active_split = try install(arena, "storage.split_shard", "active", split_source, .{}, null);
     try testing.expectEqual(@as(u16, 422), active_split.status);
     try testing.expectEqual(admin.PolicyCheckStatus.shadow_only, active_split.body.?.status);
-    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{})).status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{}, null)).status);
     try testing.expectEqual(@as(u16, 409), try promote(arena, "storage.split_shard", .{}));
     try testing.expect(after[@backingInt(hooks.Id.storage_split_shard)].shadow_only.?);
     try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow", .{}));
@@ -427,14 +495,14 @@ test "policy admin installs, lists, promotes and removes table and agent policie
     // Scoped installs: agent hooks take agent policies, storage hooks table ones.
     const research = ScopeParams{ .agent = "research" };
     const agent_policy_body = "{\"name\":\"r\",\"source\":\"if s.searches > 0 and s.round >= 3 and s.new_hits == 0 then stop else proceed\"}";
-    try testing.expectEqual(@as(u16, 400), (try install(arena, "agent.stop_check", "active", agent_policy_body, .{ .agent = "research", .table = "docs" })).status);
-    const wrong_scope = try install(arena, "agent.stop_check", "active", agent_policy_body, .{ .table = "docs" });
+    try testing.expectEqual(@as(u16, 400), (try install(arena, "agent.stop_check", "active", agent_policy_body, .{ .agent = "research", .table = "docs" }, null)).status);
+    const wrong_scope = try install(arena, "agent.stop_check", "active", agent_policy_body, .{ .table = "docs" }, null);
     try testing.expectEqual(@as(u16, 422), wrong_scope.status);
     try testing.expectEqual(admin.PolicyCheckStatus.unsupported_scope, wrong_scope.body.?.status);
-    try testing.expectEqual(@as(u16, 200), (try install(arena, "agent.stop_check", "shadow", agent_policy_body, research)).status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "agent.stop_check", "shadow", agent_policy_body, research, null)).status);
     try testing.expectEqual(@as(u16, 204), try promote(arena, "agent.stop_check", research));
     try testing.expectEqual(@as(u16, 400), try promote(arena, "agent.stop_check", .{ .table = "docs" }));
-    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{ .table = "docs" })).status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{ .table = "docs" }, null)).status);
     const scoped_list = try listHooks(arena);
     const stop_scoped = scoped_list[@backingInt(hooks.Id.agent_stop_check)];
     try testing.expectEqual(@as(usize, 1), stop_scoped.scoped.?.len);
@@ -445,4 +513,36 @@ test "policy admin installs, lists, promotes and removes table and agent policie
     try testing.expectEqual(admin.PolicyScopeKind.table, scoped_list[@backingInt(hooks.Id.storage_split_shard)].scoped.?[0].scope);
     try testing.expectEqual(@as(u16, 204), try uninstall(arena, "agent.stop_check", "active", research));
     try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow", .{ .table = "docs" }));
+
+    // Scope names: agents Antfly runs, and tables that exist when known.
+    const unknown_agent = try install(arena, "agent.stop_check", "shadow", agent_policy_body, .{ .agent = "researcher" }, null);
+    try testing.expectEqual(@as(u16, 400), unknown_agent.status);
+    try testing.expect(std.mem.indexOf(u8, unknown_agent.body.?.message, "unknown agent") != null);
+    const tables = [_][]const u8{"docs"};
+    try testing.expectEqual(@as(u16, 400), (try install(arena, "storage.split_shard", "shadow", split_source, .{ .table = "doc" }, &tables)).status);
+    try testing.expectEqual(@as(?[]const u8, null), scopeProblem(.storage_split_shard, .{ .table = "docs" }, &tables));
+    try testing.expectEqual(@as(?[]const u8, null), scopeProblem(.agent_stop_check, .{ .agent = "query_builder" }, null));
+}
+
+test "policy admin gate changes act only on the shadow policy that was judged" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const reg = try agent_policy.registry();
+    const research: policy.registry.Scope = .{ .kind = .agent, .name = "research" };
+    const id = hooks.Id.agent_stop_check;
+    const source = "if s.searches > 0 and s.round >= 4 and s.new_hits == 0 then stop else proceed";
+    try testing.expect((try reg.installIn(research, id, .shadow, "late", source)).ok());
+    defer _ = reg.uninstallIn(research, id, .active);
+    defer _ = reg.uninstallIn(research, id, .shadow);
+    // Replaced since it was judged: nothing happens.
+    try testing.expectEqual(GateOutcome.changed, try gateChange(arena, id, research, .{ .name = "late", .source = "other" }, false));
+    try testing.expectEqual(GateOutcome.done, try gateChange(arena, id, research, .{ .name = "late", .source = source }, false));
+    const after = (try reg.scopedInfo(arena, id))[0];
+    try testing.expectEqualStrings("late", after.active.?.name);
+    try testing.expect(after.shadow == null);
+    try testing.expectEqual(GateOutcome.changed, try gateChange(arena, id, research, .{ .name = "late", .source = source }, true));
+    try testing.expect((try reg.installIn(research, id, .shadow, "bad", source)).ok());
+    try testing.expectEqual(GateOutcome.done, try gateChange(arena, id, research, .{ .name = "bad", .source = source }, true));
+    try testing.expect((try reg.scopedInfo(arena, id))[0].shadow == null);
 }

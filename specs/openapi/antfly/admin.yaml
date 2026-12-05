@@ -885,7 +885,10 @@ paths:
         round that shows the model the checker's counterexample) and, when
         proven and `install_shadow` is set, is installed in shadow mode on a
         hook that has no shadow policy. The optimizer never installs or
-        promotes an active policy: promotion stays an operator decision.
+        promotes an active policy: promotion is an operator decision, or the
+        promotion gate's when `agents.policy_automation.promotion` is enabled.
+        Counters are cluster-wide on the metadata leader: every node reports
+        its shadow evidence to it.
       requestBody:
         required: true
         content:
@@ -904,6 +907,24 @@ paths:
           content:
             text/plain:
               schema: { type: string }
+  /policies/automation:
+    get:
+      tags: [policies]
+      operationId: getPolicyAutomation
+      summary: Policy automation status
+      description: |
+        The promotion gate and scheduled optimizer settings
+        (`agents.policy_automation` in the node configuration), whether this
+        node leads metadata and therefore runs them, how many nodes report
+        shadow evidence to it, and the most recent decisions. Both are off
+        unless configured, and only the metadata leader acts.
+      responses:
+        "200":
+          description: Automation settings and recent decisions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PolicyAutomationStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /policies/hooks:
     get:
       tags: [policies]
@@ -3301,6 +3322,12 @@ components:
         source: { type: string }
         rationale: { type: string }
         check: { $ref: "#/components/schemas/PolicyCheckResult" }
+        table:
+          type: string
+          description: The table the policy is for, when the model proposed a table policy.
+        agent:
+          type: string
+          description: The agent the policy is for, when the model proposed an agent policy.
         installed:
           type: boolean
           description: Installed in shadow mode.
@@ -3317,6 +3344,18 @@ components:
           enum: [promote, keep_shadow, uninstall_shadow]
         reason: { type: string }
         shadow_policy: { type: string }
+        scope: { $ref: "#/components/schemas/PolicyScopeKind" }
+        scope_name:
+          type: string
+          description: Table or agent name; absent for the cluster.
+        origin:
+          type: string
+          enum: [operator, extension]
+          description: An extension's policy changes with the extension, never through promotion.
+        extension: { type: string }
+        nodes:
+          type: integer
+          description: Nodes whose counters are included.
         shadow_evaluations: { type: integer, format: int64 }
         shadow_disagreements: { type: integer, format: int64 }
         shadow_violations: { type: integer, format: int64 }
@@ -3372,6 +3411,10 @@ components:
         active: { $ref: "#/components/schemas/InstalledPolicy" }
         shadow: { $ref: "#/components/schemas/InstalledPolicy" }
         counters: { $ref: "#/components/schemas/PolicyCounters" }
+        extension_errors:
+          type: array
+          description: Extension policies for this hook that this node refused, and why.
+          items: { $ref: "#/components/schemas/ExtensionPolicyError" }
         scopes:
           type: array
           description: Scopes besides `cluster` the hook accepts policies at.
@@ -3385,6 +3428,68 @@ components:
             policy before an extension's. Active and shadow resolve
             separately.
           items: { $ref: "#/components/schemas/ScopedPolicy" }
+    ExtensionPolicyError:
+      type: object
+      required: [extension, policy, message]
+      properties:
+        extension: { type: string }
+        policy: { type: string }
+        message: { type: string }
+    PolicyAutomationStatus:
+      type: object
+      required: [leader, reporting_nodes, promotion, optimizer, decisions]
+      properties:
+        leader:
+          type: boolean
+          description: This node leads metadata, so it runs the gate and the optimizer.
+        reporting_nodes:
+          type: integer
+          description: Other nodes whose shadow evidence is fresh here.
+        promotion: { $ref: "#/components/schemas/PolicyPromotionGate" }
+        optimizer: { $ref: "#/components/schemas/PolicyOptimizerSchedule" }
+        decisions:
+          type: array
+          description: Recent gate and optimizer decisions, newest first.
+          items: { $ref: "#/components/schemas/PolicyAutomationDecision" }
+    PolicyPromotionGate:
+      type: object
+      required: [enabled, interval_seconds, min_evaluations, max_disagreement_pct, min_nodes, uninstall_violators]
+      properties:
+        enabled: { type: boolean }
+        interval_seconds: { type: integer, format: int64 }
+        min_evaluations: { type: integer, format: int64 }
+        max_disagreement_pct: { type: integer }
+        min_nodes: { type: integer }
+        uninstall_violators: { type: boolean }
+    PolicyOptimizerSchedule:
+      type: object
+      required: [enabled, interval_seconds]
+      properties:
+        enabled: { type: boolean }
+        interval_seconds: { type: integer, format: int64 }
+        last_run_at:
+          type: string
+          format: date-time
+        last_result: { $ref: "#/components/schemas/PolicyOptimizeResult" }
+        last_error: { type: string }
+    PolicyAutomationDecision:
+      type: object
+      required: [at, hook, action, outcome, reason]
+      properties:
+        at:
+          type: string
+          format: date-time
+        hook: { type: string }
+        scope: { $ref: "#/components/schemas/PolicyScopeKind" }
+        scope_name: { type: string }
+        policy: { type: string }
+        action:
+          type: string
+          enum: [promote, uninstall_shadow, optimize]
+        outcome:
+          type: string
+          description: done, or why the change was not made (for example not_leader or conflict).
+        reason: { type: string }
     PolicyScopeKind:
       type: string
       enum: [cluster, table, agent]
