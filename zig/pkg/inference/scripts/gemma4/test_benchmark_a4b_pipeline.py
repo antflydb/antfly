@@ -66,6 +66,8 @@ r, w = sys.stdin.buffer, sys.stdout.buffer
 args = sys.argv
 lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
 limit = int(args[args.index('--max-tokens') + 1])
+if '--a4b-text-device-kv' in args:
+    assert lo == 1 and hi == 15 and '--video' not in args and '--image' not in args
 raw = '--raw-prompt' in args
 assert args[1] == 'generate' and '--disable-thinking' in args
 if '--image' in args or '--video' in args:
@@ -123,6 +125,14 @@ w.flush()
                 command += ["--a4b-worker", "local", str(worker), "-", end]
             for name, limit, extra, ids, reason, response in [
                 ("normal", 9, [], [0, 1, 2], "stop", "猫"),
+                (
+                    "stage-kv",
+                    9,
+                    ["--a4b-device-kv-stage", "1"],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
                 ("image", 9, ["--image", str(model)], [0, 1, 2], "stop", "猫"),
                 ("video", 9, ["--video", str(model)], [0, 1, 2], "stop", "猫"),
                 ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
@@ -150,7 +160,29 @@ w.flush()
                     result = json.loads(receipt.read_text())
                     self.assertEqual(result["token_ids"], ids)
                     self.assertEqual(result["finish_reason"], reason)
+                    self.assertEqual(
+                        result["text_device_kv_stages"],
+                        [1] if name == "stage-kv" else [],
+                    )
                     self.assertIn("token_ids:", proc.stderr)
+
+            rejected = subprocess.run(
+                [
+                    *command,
+                    "--streamed-stage",
+                    "1",
+                    "6144",
+                    "--a4b-device-kv-stage",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(
+                "stage 1 streams weights and requires host KV", rejected.stderr
+            )
 
     def test_two_stages_return_tokens_only_after_prefill(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -139,6 +139,7 @@ const Options = struct {
     raw_decode_bench: bool = false,
     pipeline_stage: ?[2]u16 = null,
     stage_forwarded_prompt: bool = false,
+    stage_text_device_kv: bool = false,
     ignore_eos: bool = false,
     cache_dtype: ?[]const u8 = null,
     cache_compaction_ratio: ?f32 = null,
@@ -315,6 +316,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
     const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
+    if (opts.stage_text_device_kv and (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or stage_media or opts.a4b_residency_mode != .resident)) return error.InvalidArguments;
     if (opts.stage_forwarded_prompt and (!stage_media or opts.pipeline_stage.?[0] == 0)) return error.InvalidArguments;
     if (opts.pipeline_stage != null and (opts.backend != .metal or opts.mode != .eager or opts.max_tokens < 1 or
         opts.temperature != 0 or !opts.ignore_eos or (stage_media and opts.raw_prompt) or opts.draft_model != null or
@@ -949,10 +951,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();
-    // Device KV is opt-in for the measured 1:29 visual placement. Long text
-    // uses its separately qualified host-backed continuation.
-    if (@import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV")))
+    if (opts.stage_text_device_kv and kv_dtype != .f16) return error.InvalidArguments;
+    if (opts.stage_text_device_kv or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
         try cb.provisionKvDeviceWriteHook(&kv_storage);
+        if (opts.stage_text_device_kv) {
+            if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
+            std.log.info("a4b_stage_device_kv: layers={d}:{d}", .{ opts.pipeline_stage.?[0], opts.pipeline_stage.?[1] });
+        }
+    }
 
     var cuda_gemma_prefill_prewarm_ms: u64 = 0;
     if (cudaGemmaPrefillPrewarmEnabled()) {
@@ -7643,6 +7649,8 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.repetition_penalty = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--a4b-text-device-kv")) {
+            opts.stage_text_device_kv = true;
         } else if (std.mem.eql(u8, arg, "--a4b-stage-forwarded-prompt")) {
             opts.stage_forwarded_prompt = true;
         } else if (std.mem.eql(u8, arg, "--a4b-pipeline-stage")) {
@@ -8855,6 +8863,7 @@ fn printUsage() void {
         \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-metal-long-prefill] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-kv-budget-mb N] [--a4b-scratch-reserve-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
+        \\  --a4b-device-kv-stage INDEX keeps KV on the GPU for the selected resident noninitial text stage. Repeat to select additional stages.
         \\  Distributed generation requires Python 3 and greedy sampling. --coordinator-worker INDEX optionally runs the relay on an SSH worker.
         \\  With --server or ANTFLY_INFERENCE_SERVER_URL, sends the request to an already-running inference server.
         \\  --prompt-file reads up to 16 MiB of text, supporting prompts beyond process argument limits.

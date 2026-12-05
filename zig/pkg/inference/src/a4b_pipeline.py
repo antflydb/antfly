@@ -198,6 +198,14 @@ async def benchmark(args):
         not (image_paths or video_paths) or [int(w[-1]) for w in args.worker] != [1, 30]
     ):
         raise ValueError("suffix device KV requires a 1:29 image or video placement")
+    device_kv_stages = getattr(args, "a4b_device_kv_stage", None) or []
+    if device_kv_stages and (
+        image_paths
+        or video_paths
+        or len(set(device_kv_stages)) != len(device_kv_stages)
+        or any(not 0 < index < len(args.worker) for index in device_kv_stages)
+    ):
+        raise ValueError("device KV requires distinct noninitial text stage indices")
     streamed = {}
     for index, budget in getattr(args, "streamed_stage", None) or []:
         if index in streamed or not 0 <= index < len(args.worker) or budget < 1:
@@ -205,6 +213,11 @@ async def benchmark(args):
                 "streamed stage needs a unique zero-based index and positive MiB budget"
             )
         streamed[index] = budget
+    for index in device_kv_stages:
+        if index in streamed:
+            raise ValueError(
+                f"stage {index} streams weights and requires host KV; omit --a4b-device-kv-stage {index}"
+            )
     known_hosts = getattr(args, "worker_known_hosts", None)
     text_mode = getattr(args, "generate_text", False)
     workers = []
@@ -290,6 +303,8 @@ async def benchmark(args):
                 command.append("--disable-thinking")
             if idx and share_media_prompt:
                 command.append("--a4b-stage-forwarded-prompt")
+            if idx in device_kv_stages:
+                command.append("--a4b-text-device-kv")
             if args.kv_budget_mb is not None:
                 command.extend(["--kv-budget-mb", str(args.kv_budget_mb)])
             if args.prefill_chunk_size is not None:
@@ -404,6 +419,7 @@ async def benchmark(args):
             "media_sha256": media_digest,
             "share_media_prompt": share_media_prompt,
             "suffix_device_kv": suffix_device_kv,
+            "text_device_kv_stages": device_kv_stages,
             "time_to_first_token_seconds": first_token - verified,
             "time_to_last_token_seconds": finished - verified,
             "end_to_end_seconds": time.monotonic() - verified,
@@ -555,6 +571,13 @@ def main():
         help="Use lossless compression for multi-row prefill frames (requires RUNZ-capable workers)",
     )
     parser.add_argument(
+        "--a4b-device-kv-stage",
+        action="append",
+        type=int,
+        metavar="INDEX",
+        help="Use device KV on a resident noninitial Metal text stage (repeatable)",
+    )
+    parser.add_argument(
         "--suffix-device-kv",
         action="store_true",
         help="Keep the 29-layer image or video suffix KV on Metal",
@@ -647,6 +670,13 @@ def public_generate(argv):
         required=True,
         metavar=("HOST", "BIN", "GGUF", "END_LAYER"),
     )
+    parser.add_argument(
+        "--a4b-device-kv-stage",
+        action="append",
+        type=int,
+        metavar="INDEX",
+        help="Use device KV on a resident noninitial Metal text stage (repeatable)",
+    )
     parser.add_argument("--coordinator-worker", type=int)
     parser.add_argument("--worker-known-hosts")
     parser.add_argument(
@@ -708,6 +738,8 @@ def public_generate(argv):
         run.extend(
             ["--worker", host, binary, opts.model if model == "-" else model, end]
         )
+    for index in opts.a4b_device_kv_stage or []:
+        run.extend(["--a4b-device-kv-stage", str(index)])
     for index, budget in opts.streamed_stage:
         run.extend(["--streamed-stage", str(index), str(budget)])
     for key in (
