@@ -2303,7 +2303,7 @@ pub fn downloadModel(
         return error.NoModelFilesFound;
     }
 
-    try expandArtifactDependencies(allocator, io, owner, name, files, &to_download, dest_dir, effective_config);
+    try expandArtifactDependencies(allocator, io, owner, name, files, &to_download, dest_dir, effective_config, progress);
 
     var resolved = std.ArrayListUnmanaged(ResolvedArtifact).empty;
     defer resolved.deinit(allocator);
@@ -2461,10 +2461,22 @@ fn expandArtifactDependencies(
     selected: *std.ArrayListUnmanaged(HubFile),
     dest_dir: []const u8,
     config: HubConfig,
+    progress: ProgressSink,
 ) !void {
+    const Control = struct {
+        io: std.Io,
+        progress: ProgressSink,
+
+        pub fn check(self: @This()) !void {
+            try self.io.checkCancel();
+            try self.progress.checkCancelled();
+        }
+    };
+    const control: Control = .{ .io = io, .progress = progress };
     var descriptor_bytes: u64 = 0;
     var index: usize = 0;
     while (index < selected.items.len) : (index += 1) {
+        try control.check();
         const file = selected.items[index];
         const is_index = std.mem.endsWith(u8, file.name, ".safetensors.index.json");
         const is_onnx = std.mem.endsWith(u8, file.name, ".onnx");
@@ -2472,19 +2484,20 @@ fn expandArtifactDependencies(
         var descriptor_config = config;
         descriptor_config.max_artifact_bytes = @min(config.max_artifact_bytes, config.max_model_bytes - descriptor_bytes);
         if (descriptor_config.max_artifact_bytes == 0) return error.ModelSizeLimitExceeded;
-        _ = try downloadFile(allocator, io, owner, name, file.name, dest_dir, descriptor_config, .{}, 0, 1, file.size, file.sha256, file.git_blob_sha1);
+        _ = try downloadFile(allocator, io, owner, name, file.name, dest_dir, descriptor_config, .{ .cancelled = progress.cancelled }, 0, 1, file.size, file.sha256, file.git_blob_sha1);
         const path = try std.fs.path.join(allocator, &.{ dest_dir, file.name });
         defer allocator.free(path);
         descriptor_bytes = try addKnownModelBytes(descriptor_bytes, try requiredFileSize(std.Io.Dir.cwd(), io, path), config.max_model_bytes);
         var mapped = try @import("../util/c_file.zig").MmapRegion.initLimited(allocator, path, @intCast(config.max_artifact_bytes));
         defer mapped.deinit();
         var dependencies = if (is_index)
-            try artifact_dependencies.safetensors(allocator, file.name, mapped.data)
+            try artifact_dependencies.safetensorsWithControl(allocator, file.name, mapped.data, control)
         else
-            try artifact_dependencies.onnx(allocator, file.name, mapped.data);
+            try artifact_dependencies.onnxWithControl(allocator, file.name, mapped.data, control);
         defer dependencies.deinit();
         var paths = dependencies.items.keyIterator();
         while (paths.next()) |dependency| {
+            try control.check();
             if (!hasFile(files, dependency.*)) {
                 std.debug.print("Missing artifact {s}, referenced by {s}\n", .{ dependency.*, file.name });
                 return error.MissingModelArtifact;

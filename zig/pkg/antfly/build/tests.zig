@@ -3232,6 +3232,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx inference connection preserves upstream retry guidance",
         "api http client preserves exact-group join unavailability and absence",
         "api http client distinguishes invalid restore sources from retryable owners",
+        "distributed join rejects a delayed",
         "distributed join translates native and borrowed deadline boundaries",
         "distributed join context forwards one absolute deadline to every query callback",
         "distributed graph translates native worker and catalog deadline boundaries",
@@ -3427,6 +3428,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const execution_budget_step = b.step("antfly-api-execution-budget-test", "Verify public deadlines and SQL engine budgets");
     execution_budget_step.dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, execution_budget_tests, execution_budget_filters).step);
+    const pooled_read_filters = &.{
+        "distributed join finalizer imports cached result",
+        "distributed join group-local hit pagination",
+        "distributed join rejects a delayed",
+        "SQL pgwire datetime parameter conversion",
+        "SQL pgwire native COPY originals",
+        "SQL pgwire native prepared streams",
+        "SQL pgwire retained reads track the serving policy",
+    };
+    const pooled_read_tests = b.addTest(.{
+        .root_module = api_http_runtime_test_mod,
+        .filters = selectTestFilters(b, pooled_read_filters),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-pooled-read-test", "Verify pgwire and distributed join publication after waits")
+        .dependOn(&addFilteredTestRunArtifact(b, pooled_read_tests).step);
     const routing_deadline_filters = &.{ "public execution routing budgets", "metadata routing server converts relative budget to local deadline", "system catalog forwarding retains its executor clock" };
     const routing_deadline_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],

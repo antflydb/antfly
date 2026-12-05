@@ -729,7 +729,9 @@ pub const Grouped = struct {
         defer bitmap.deinit();
         var distinct_ordinal: u64 = 0;
         var bitmap_ordinal: u64 = 0;
-        while (true) {
+        var reduced: usize = 0;
+        while (true) : (reduced += 1) {
+            if (reduced % 64 == 0) try self.sort.manager.check();
             ordinal = @min(ordinal, row.ordinal);
             if (row.values.len == 0) return error.InvalidSqlSpill;
             if (row.values[0].value == .integer) {
@@ -813,7 +815,9 @@ pub const Grouped = struct {
             var current = std.heap.ArenaAllocator.init(self.a);
             defer current.deinit();
             var last: ?[]const Datum = null;
-            while (true) {
+            var scanned: usize = 0;
+            while (true) : (scanned += 1) {
+                if (scanned % 64 == 0) try self.sort.manager.check();
                 _ = current.reset(.free_all);
                 const record = (try distinct.next(current.allocator())) orelse break;
                 if (last) |prior| if (try same(prior, record.keys)) continue;
@@ -832,7 +836,9 @@ pub const Grouped = struct {
             var current = std.heap.ArenaAllocator.init(self.a);
             defer current.deinit();
             var last: ?struct { slot: usize, key: i64, bits: u64 } = null;
-            while (true) {
+            var scanned: usize = 0;
+            while (true) : (scanned += 1) {
+                if (scanned % 64 == 0) try self.sort.manager.check();
                 _ = current.reset(.free_all);
                 const record = (try bitmap.next(current.allocator())) orelse break;
                 const slot: usize = @intCast(record.keys[0].value.integer);
@@ -1252,5 +1258,82 @@ test "SQL bitmap DISTINCT spill unions words with scalar and generic partials" {
         // One of every ingress form still crosses the external merge path.
         // Enumerate its allocations once; the stress run covers repeated runs.
         try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, bitmapSpillScenario, .{ exact, @as(usize, 1) });
+    }
+}
+
+test "SQL sorted hot group checks cancellation inside one resident group" {
+    const Fixture = struct {
+        remaining: ?usize = null,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.remaining) |*left| {
+                if (left.* == 0) return error.QueryCanceled;
+                left.* -= 1;
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |cancel| {
+        var fixture: Fixture = .{};
+        var manager: spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = Fixture.check };
+        defer manager.deinit();
+        var group = try Grouped.init(a, &manager, &.{.{ .kind = .count }}, 1, 4 * 1024 * 1024);
+        group.partitioned = false;
+        defer group.deinit();
+        const key = Datum.json(.{ .integer = 7 });
+        for (0..256) |i| try group.add(&.{key}, &.{key}, i);
+        try group.sort.finish();
+        try std.testing.expectEqual(@as(usize, 0), group.sort.output_count);
+        var out = std.heap.ArenaAllocator.init(a);
+        defer out.deinit();
+        if (cancel) {
+            fixture.remaining = 1;
+            try std.testing.expectError(error.QueryCanceled, group.next(out.allocator()));
+            try std.testing.expectEqual(@as(usize, 0), group.output_count);
+        } else {
+            const result = (try group.next(out.allocator())).?;
+            try std.testing.expectEqual(@as(i64, 256), result.aggregates[0].value.integer);
+        }
+    }
+}
+
+test "SQL sorted hot group throughput benchmark" {
+    if (std.c.getenv("ANTFLY_SQL_GROUP_CHECK_BENCH") == null) return;
+    const a = std.heap.smp_allocator;
+    const Hook = struct {
+        fn check(raw: *anyopaque) !void {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            if (cancel.load(.acquire)) return error.QueryCanceled;
+        }
+    };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]usize{ 1, 128 }) |groups| {
+        var samples: [9]i96 = undefined;
+        for (0..10) |trial| {
+            var manager: spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &cancel, .checkpoint = Hook.check };
+            defer manager.deinit();
+            var group = try Grouped.init(a, &manager, &.{.{ .kind = .count }}, 1, 16 << 20);
+            group.partitioned = false;
+            defer group.deinit();
+            for (0..4096) |i| {
+                const key = Datum.json(.{ .integer = @intCast(i % groups) });
+                try group.add(&.{key}, &.{key}, i);
+            }
+            try group.sort.finish();
+            const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            var count: usize = 0;
+            var out: std.heap.ArenaAllocator = .init(a);
+            defer out.deinit();
+            while (try group.next(out.allocator())) |result| {
+                try std.testing.expectEqual(@as(i64, @intCast(4096 / groups)), result.aggregates[0].value.integer);
+                count += 1;
+                _ = out.reset(.retain_capacity);
+            }
+            const end = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            try std.testing.expectEqual(groups, count);
+            if (trial != 0) samples[trial - 1] = @divTrunc(end - start, std.time.ns_per_us);
+        }
+        std.mem.sort(i96, &samples, {}, std.sort.asc(i96));
+        std.debug.print("GROUP_CHECK groups={d} rows=4096 median_us={d}\n", .{ groups, samples[4] });
     }
 }

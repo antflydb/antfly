@@ -178224,3 +178224,82 @@ test "db ordered empty split destination seeds history before its first write" {
     try std.testing.expectEqual(@as(u64, 1), (try history.load(&read)).?.latest);
     try std.testing.expectEqual(@as(u64, 1), (try history.loadPolicy(&read)).?.revision);
 }
+
+test "db durable replay notification avoids duplicate targets after visibility cancellation" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("completion-handoff-late-error");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_independent_maintenance = false, .executor = .{ .backend = .io_threaded } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try std.testing.expect(try db.executor.pauseWorker("text"));
+    defer db.executor.resumeWorker("text");
+    const Hook = struct {
+        calls: usize = 0,
+        sequence: u64 = 0,
+        fn change(ptr: *anyopaque, event: QueryVisibilityEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (event.change != .target_advanced) return;
+            self.calls += 1;
+            self.sequence = event.target_sequence orelse 0;
+        }
+    };
+    var hook: Hook = .{};
+    db.setQueryVisibilityHook(.{ .ptr = &hook, .on_change = Hook.change });
+    defer db.setQueryVisibilityHook(null);
+    var canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.CommitVisibilityNotSatisfied, db.batchWithVisibilityCancellation(.{ .writes = &.{.{ .key = "row", .value = "{\"text\":\"committed\"}" }}, .sync_level = .full_text }, types.CancellationToken.fromAtomic(&canceled)));
+    try std.testing.expectEqual(@as(usize, 1), hook.calls);
+    try std.testing.expectEqual(db.core.nextDerivedSequence(), hook.sequence);
+    const row = (try db.get(a, "row")).?;
+    defer a.free(row);
+    try std.testing.expectEqual(@as(u64, 1), try db.primaryDocCount(a));
+}
+
+test "db durable replay notification advances paused producer and resolver targets" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("completion-handoff-families");
+    defer directory.cleanup();
+    var runtime = try background_runtime_mod.BackendRuntimeHandle.init(a, .{ .backend = .manual, .borrowed_io = .{ .general = std.testing.io } });
+    defer runtime.deinit();
+    var db = try DB.open(a, directory.path(), .{ .backend_runtime = runtime.ptr(), .start_optional_runtimes = false, .start_index_workers = false, .start_optional_runtime_workers = false, .start_independent_maintenance = false, .executor = .{ .backend = .manual } });
+    defer db.close();
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
+    if (db.resolution_runtime == null) try db.initResolutionRuntime();
+    if (db.promotion_runtime == null) try db.initPromotionRuntime();
+    {
+        db.core.lockApply();
+        defer db.core.unlockApply();
+        // Install a real validated resolver without starting its optional work.
+        try db.core.addResolver(.{ .name = "handoff", .table = "entities", .source_artifact = "relations_v1", .resolution_artifact = "resolution_v1", .key_template = "{{ lower _entity.label }}/{{ slug _entity.text }}", .config_generation = 1 });
+    }
+    const hooks = @import("mutation_commit.zig");
+    const Fault = struct {
+        fn fail(_: *anyopaque) !void {
+            return error.NoSpaceLeft;
+        }
+    };
+    const batch: types.BatchRequest = .{ .writes = &.{.{ .key = "row", .value = "{\"text\":\"committed\"}" }}, .sync_level = .write };
+    var context: u8 = 0;
+    const before = db.enrichment_runtime.?.stats().target_sequence;
+    hooks.test_before_primary_commit = .{ .ptr = &context, .run = Fault.fail };
+    defer hooks.test_before_primary_commit = null;
+    try std.testing.expectError(error.NoSpaceLeft, db.batch(batch));
+    try std.testing.expectEqual(before, db.enrichment_runtime.?.stats().target_sequence);
+    try std.testing.expect((try db.get(a, "row")) == null);
+    hooks.test_fail_after_primary_commit = error.InjectedPostCommitFailure;
+    defer hooks.test_fail_after_primary_commit = null;
+    try std.testing.expectError(error.InjectedPostCommitFailure, db.batch(batch));
+    const row = (try db.get(a, "row")).?;
+    defer a.free(row);
+    const sequence = db.core.nextDerivedSequence();
+    try std.testing.expect(sequence > 0);
+    const enrichment = db.enrichment_runtime.?.stats();
+    try std.testing.expectEqual(sequence, enrichment.target_sequence);
+    try std.testing.expect(!enrichment.worker_started);
+    try std.testing.expectEqual(sequence, db.resolution_runtime.?.stats().target_sequence);
+    try std.testing.expectEqual(sequence, db.promotion_runtime.?.stats().target_sequence);
+    try std.testing.expect(!db.resolution_runtime.?.worker_started.load(.acquire));
+    try std.testing.expect(!db.promotion_runtime.?.worker_started.load(.acquire));
+}
