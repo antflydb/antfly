@@ -1205,6 +1205,122 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
     }
 }
 
+fn firstLayerBoundary(cb: *const ops.ComputeBackend, fixture: anytype, actual: CT, name: []const u8, side: []const u8, route: []const u8) !void {
+    const a = std.testing.allocator;
+    const values = try cb.toFloat32(actual, a);
+    defer a.free(values);
+    var expected = try fixture.readTensor(name);
+    defer expected.deinit();
+    const reference = expected.asFloat32();
+    try std.testing.expectEqual(reference.len, values.len);
+    var mismatches: usize = 0;
+    var squared_error: f64 = 0;
+    var squared_reference: f64 = 0;
+    for (values, reference) |value, target| {
+        if (value != target) mismatches += 1;
+        const delta = @as(f64, value) - target;
+        squared_error += delta * delta;
+        squared_reference += @as(f64, target) * target;
+    }
+    const relative = @sqrt(squared_error / squared_reference);
+    std.debug.print("first-layer {s} {s} {s} {s} {d}/{d} relative_l2={d:.9}\n", .{ @tagName(cb.kind()), side, route, name, mismatches, reference.len, relative });
+    if (std.mem.eql(u8, name, "rows") or std.mem.eql(u8, name, "scaled")) try std.testing.expectEqual(@as(usize, 0), mismatches);
+    try std.testing.expect(relative < 0.03);
+}
+
+fn checkFirstLayerBoundaries(cb: *const ops.ComputeBackend, directory: []const u8) !void {
+    const a = std.testing.allocator;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const gguf = try stores.GgufStore.initAbsolute(a, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const source = (try gguf.tensorStore().weightSource()) orelse return error.InvalidCheckpoint;
+    const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(a, gguf.tensorStore());
+    const table = try loadDeviceWeight(cb, a, source, "token_embd.weight", &.{ cfg.vocab_size, cfg.hidden_size });
+    defer cb.free(table);
+    const norm = try loadDeviceWeight(cb, a, source, "blk.0.attn_norm.weight", &.{cfg.hidden_size});
+    defer cb.free(norm);
+    const weights = try DecoderAttentionWeights.loadGguf(cb, a, gguf.tensorStore(), cfg, 0);
+    defer weights.deinit(cb);
+    const ffn = try LayerFeedForward.loadGguf(cb, a, gguf.tensorStore(), cfg, 0);
+    defer ffn.deinit(cb);
+    var cache = EncoderLayerCache{};
+    defer cache.deinit(cb);
+    inline for (.{ "encoder", "decoder" }) |side| {
+        const filename = try std.fmt.allocPrint(a, "{s}/{s}.safetensors", .{ directory, side });
+        defer a.free(filename);
+        var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(a, filename);
+        defer reader.deinit();
+        var ids = try reader.readTensor("ids");
+        defer ids.deinit();
+        const rows = try cb.embeddingLookup(table, ids.asInt64(), ids.asInt64().len, cfg.hidden_size);
+        defer cb.free(rows);
+        try firstLayerBoundary(cb, &reader, rows, "rows", side, "chain");
+        const shape = (try cb.tensorShapeFixed(2, rows)).?;
+        const factor = @import("antfly_tile").fexpr.roundBf16Value(@sqrt(@as(f32, @floatFromInt(cfg.hidden_size))));
+        const embeddings = try publishBf16(cb, try TextModel.scaled(cb, rows, factor));
+        defer cb.free(embeddings);
+        try firstLayerBoundary(cb, &reader, embeddings, "scaled", side, "chain");
+        const input = if (comptime std.mem.eql(u8, side, "encoder")) embeddings else try publishBf16(cb, (try cb.rmsNormBare(embeddings, cfg.hidden_size, cfg.norm_eps)) orelse return error.UnsupportedBackendOp);
+        defer if (input != embeddings) cb.free(input);
+        try firstLayerBoundary(cb, &reader, input, "input", side, "chain");
+        const hidden = try publishBf16(cb, try cb.rmsNorm(input, norm, cfg.hidden_size, cfg.norm_eps));
+        defer cb.free(hidden);
+        try firstLayerBoundary(cb, &reader, hidden, "hidden", side, "chain");
+
+        const frozen = try fixtureTensor(&reader, cb, "hidden");
+        defer cb.free(frozen);
+        for ([_]CT{ weights.q, weights.k, weights.v.? }, [_][]const u8{ "raw_q", "raw_k", "raw_v" }) |w, label| {
+            const dims = (try cb.tensorShapeFixed(2, w)).?;
+            inline for (.{ "chain", "frozen" }) |route| {
+                const x = if (comptime std.mem.eql(u8, route, "chain")) hidden else frozen;
+                const actual = try DecoderAttentionWeights.projectQkv(cb, x, w, @intCast(shape[0]), cfg.hidden_size, @intCast(dims[0]));
+                defer cb.free(actual);
+                try firstLayerBoundary(cb, &reader, actual, label, side, route);
+            }
+            const dot = try publishBf16(cb, try cb.primDotGeneral(frozen, w, &shape, &dims, &.{1}, &.{1}, &.{}, &.{}));
+            defer cb.free(dot);
+            try firstLayerBoundary(cb, &reader, dot, label, side, "frozen-dot");
+        }
+
+        const attention = if (comptime std.mem.eql(u8, side, "encoder"))
+            try cache.forwardText(cb, a, weights, hidden)
+        else
+            try weights.forward(cb, hidden, cache.prefix, cache.positions);
+        defer cb.free(attention);
+        try firstLayerBoundary(cb, &reader, attention, "attention", side, "chain");
+        const residual = try ffn.attentionResidual(cb, input, attention);
+        defer cb.free(residual);
+        try firstLayerBoundary(cb, &reader, residual, "residual", side, "chain");
+        const logits = try ffn.routerLogits(cb, residual);
+        defer cb.free(logits);
+        try firstLayerBoundary(cb, &reader, logits, "router_logits", side, "chain");
+        const routes = try ffn.selectRoutes(cb, logits);
+        defer a.free(routes.expert_ids);
+        defer a.free(routes.route_weights);
+        var top = try reader.readTensor("topk_ids");
+        defer top.deinit();
+        const gold = top.asInt64();
+        try std.testing.expectEqual(gold.len, routes.expert_ids.len);
+        var memberships: usize = 0;
+        var matched_rows: usize = 0;
+        for (0..routes.rows) |row| {
+            const off = row * routes.top_k;
+            const before = memberships;
+            for (routes.expert_ids[off..][0..routes.top_k]) |id| {
+                if (std.mem.indexOfScalar(i64, gold[off..][0..routes.top_k], id) != null) memberships += 1;
+            }
+            if (memberships - before == routes.top_k) matched_rows += 1;
+        }
+        std.debug.print("first-layer {s} {s} expert_memberships {d}/{d} exact_rows {d}/{d}\n", .{ @tagName(cb.kind()), side, memberships, gold.len, matched_rows, routes.rows });
+    }
+}
+
+test "DiffusionGemma first layer BF16 projection boundaries against reference" {
+    const dir = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_FIRST_LAYER_FIXTURES") orelse return error.SkipZigTest;
+    try checkOnDevice(dir, checkFirstLayerBoundaries);
+}
+
 fn compareAttentionOutput(cb: *const ops.ComputeBackend, result: CT, reader: anytype, name: []const u8, max_relative_l2: f64) !void {
     var expected = try reader.readTensor(name);
     defer expected.deinit();
