@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Reverse-mode launches for one training segment. Borrowed gradient buffers
 //! accumulate across fan-out and repeated uses of a physical weight.
@@ -215,14 +227,20 @@ pub const Tape = struct {
     }
     /// Project the base and FP32 adapter independently. Round or softcap once
     /// after adding the adapter contribution, as in the training readout.
-    pub fn applyAdapter(t: *Tape, x: *const Tensor, w: *const Tensor, a: *const Tensor, b: *const Tensor, dst: *Tensor, rows: u32, logical_rows: u32, scale: f32, cap: f32, ordered_dot: bool) !void {
+    pub fn applyAdapter(t: *Tape, x: *const Tensor, w: *const Tensor, a: *const Tensor, b: *const Tensor, dst: *Tensor, rows: u32, logical_rows: u32, scale: f32, cap: f32, ordered_dot: bool, scratch: ?*const Tensor) !void {
         if (rows == 0 or x.dtype != .i16 or w.dtype != .i16 or a.dtype != .f32 or b.dtype != .f32 or (dst.dtype != .f32 and dst.dtype != .i16)) return error.InvalidShape;
         const input: u32 = @intCast(x.elemCount() / rows);
         const width: u32 = @intCast(dst.elemCount() / rows);
         if (input == 0 or width == 0) return error.InvalidShape;
         const rank: u32 = @intCast(a.elemCount() / input);
-        const hidden = try t.tensor(.f32, rows * rank);
-        const sum = try t.tensor(.f32, rows * width);
+        const hidden_len = try std.math.mul(u32, rows, rank);
+        const sum_len = try std.math.mul(u32, rows, width);
+        var hidden_view = if (scratch) |workspace| try workspace.retainedView(0, @as(usize, hidden_len) * 4, &.{std.math.cast(i32, hidden_len) orelse return error.InvalidShape}) else null;
+        defer if (hidden_view) |*v| v.deinit();
+        var sum_view = if (scratch) |workspace| try workspace.retainedView(@as(usize, hidden_len) * 4, @as(usize, sum_len) * 4, &.{std.math.cast(i32, sum_len) orelse return error.InvalidShape}) else null;
+        defer if (sum_view) |*v| v.deinit();
+        const hidden = if (hidden_view) |*v| v else try t.tensor(.f32, hidden_len);
+        const sum = if (sum_view) |*v| v else try t.tensor(.f32, sum_len);
         const projection: metal.DenseBf16Projection = .{ .ordered_dot = ordered_dot, .logical_rows = logical_rows, .rows = rows, .input_width = input, .output_width = width };
         if (dst.dtype == .i16) {
             try projection.encode(t.rt, x, w, dst);

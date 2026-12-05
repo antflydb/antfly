@@ -121,10 +121,10 @@ pub const Endpoints = struct {
         try mix.encode(runtime, .{ .blocks = blocks, .last = last, .query = &self.weights[2], .gamma = &self.weights[3] }, normalized);
     }
 
-    pub fn logits(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor, output: *Tensor) !void {
+    pub fn logits(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor, output: *Tensor, scratch: ?*const Tensor) !void {
         if (output.dtype != .f32) return error.UnsupportedTensorType;
         try self.features(runtime, 1, blocks, last, sources, block_stride_rows, block_indices, normalized);
-        if (self.adapter) |*f| return f.apply(runtime, normalized, &self.weights[4], output, 1, 1, self.softcap);
+        if (self.adapter) |*f| return f.apply(runtime, normalized, &self.weights[4], output, 1, 1, self.softcap, scratch);
         const head: metal.DenseBf16Projection = .{
             .rows = 1,
             .input_width = self.width,
@@ -167,7 +167,7 @@ test "Inkling Metal decoder endpoints embed and project vocabulary logits in one
     try std.testing.expectError(error.InvalidInkling2Token, endpoints.embedRows(runtime, &.{ 1, -1 }, &batch));
     try endpoints.embedRows(runtime, &.{ 1, 0, 1 }, &batch);
     try endpoints.embed(runtime, 1, &embedded);
-    try endpoints.logits(runtime, null, &embedded, 1, 1, 0x76543210, &normalized, &logits);
+    try endpoints.logits(runtime, null, &embedded, 1, 1, 0x76543210, &normalized, &logits, null);
     try metal.submitFrame(runtime);
     try metal.waitFrame(runtime);
 

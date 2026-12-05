@@ -1,6 +1,19 @@
 #!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Independent M4 PyTorch MPS reference for a Zig --capture-trajectory run."""
 
 import argparse
@@ -463,6 +476,10 @@ def main():
     parser.add_argument("--require-parity", action="store_true")
     parser.add_argument("--expert-chunk", type=int, default=8)
     args = parser.parse_args()
+    if not math.isfinite(args.max_token_nll_error) or args.max_token_nll_error < 0:
+        parser.error("expected finite nonnegative token NLL tolerance")
+    if args.require_parity and args.attention != "eager":
+        parser.error("release parity requires the stock eager attention reference")
     if not torch.backends.mps.is_available() or args.steps < 1 or args.expert_chunk < 1:
         raise RuntimeError("MPS and positive steps and chunk size required")
     if args.trace_only and (args.trace_visits is None or args.require_parity):
@@ -551,6 +568,7 @@ def main():
     if args.score_native:
         report = score_deployed(model, args.score_native, args.max_token_nll_error)
         report.update(
+            attention=args.attention,
             torch=torch.__version__,
             transformers=transformers_version,
             packed_elements_verified=verified_elements,
@@ -812,9 +830,6 @@ def main():
         and s["worst_projection_grad_relative_l2"] <= 0.02
         for s in report["steps"]
     )
-    args.result.write_text(json.dumps(report, indent=2) + "\n")
-    if not math.isfinite(args.max_token_nll_error) or args.max_token_nll_error < 0:
-        parser.error("expected finite nonnegative token NLL tolerance")
     report["max_token_nll_tolerance"] = args.max_token_nll_error
     report["passes_token_nll_gate"] = all(
         s["max_token_nll_error"] <= args.max_token_nll_error for s in report["steps"]

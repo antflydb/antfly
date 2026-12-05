@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 const std = @import("std");
 const st = @import("../models/safetensors.zig");
@@ -12,17 +24,22 @@ pub const Factors = struct {
     b: tape.Tensor,
     scale: f32,
 
-    pub fn apply(f: *const Factors, rt: *tape.Runtime, x: *const tape.Tensor, w: *const tape.Tensor, y: *tape.Tensor, rows: u32, logical_rows: u32, cap: f32) !void {
+    pub fn scratchElements(f: *const Factors, input: usize, rows: u32) !usize {
+        const rank = f.a.elemCount() / input;
+        return std.math.mul(usize, rows, rank + f.b.elemCount() / rank);
+    }
+
+    pub fn apply(f: *const Factors, rt: *tape.Runtime, x: *const tape.Tensor, w: *const tape.Tensor, y: *tape.Tensor, rows: u32, logical_rows: u32, cap: f32, scratch: ?*const tape.Tensor) !void {
         var t = tape.Tape.init(rt, false);
         defer t.deinit();
-        try t.applyAdapter(x, w, &f.a, &f.b, y, rows, logical_rows, f.scale, cap, y.dtype == .i16);
+        try t.applyAdapter(x, w, &f.a, &f.b, y, rows, logical_rows, f.scale, cap, y.dtype == .i16, scratch);
     }
     pub fn deinit(f: *Factors) void {
         f.b.deinit();
         f.a.deinit();
     }
     pub fn bytes(f: *const Factors) usize {
-        return f.a.deviceByteLen() + f.b.deviceByteLen();
+        return (f.a.allocatedDeviceBytes() orelse f.a.deviceByteLen()) + (f.b.allocatedDeviceBytes() orelse f.b.deviceByteLen());
     }
 };
 

@@ -110,7 +110,7 @@ pub const Layer = struct {
         return source.layerTensor(layer, layout.tensorName(key, local));
     }
 
-    pub const Inputs = struct { logical_rows: u32 = 0, query: *const Tensor, key: *const Tensor, value: *const Tensor };
+    pub const Inputs = struct { adapter_scratch: ?*const Tensor = null, logical_rows: u32 = 0, query: *const Tensor, key: *const Tensor, value: *const Tensor };
     pub const Projections = struct {
         query: *Tensor,
         relative: *Tensor,
@@ -148,12 +148,12 @@ pub const Layer = struct {
             }
         }
         for (layout.projection_weights[projected..], sources[projected..], destinations[projected..]) |key, input, output| {
-            try self.project(runtime, key, rows, inputs.logical_rows, text.hidden_size, layout.projectionWidth(text, key), input, output);
+            try self.project(inputs.adapter_scratch, runtime, key, rows, inputs.logical_rows, text.hidden_size, layout.projectionWidth(text, key), input, output);
         }
         if (!self.local) {
             const width = @as(u32, text.num_key_value_heads) * text.sconv_kernel_size;
-            try self.project(runtime, .k_dynamic, rows, inputs.logical_rows, text.hidden_size, width, inputs.key, outputs.key_taps.?);
-            try self.project(runtime, .v_dynamic, rows, inputs.logical_rows, text.hidden_size, width, inputs.value, outputs.value_taps.?);
+            try self.project(null, runtime, .k_dynamic, rows, inputs.logical_rows, text.hidden_size, width, inputs.key, outputs.key_taps.?);
+            try self.project(null, runtime, .v_dynamic, rows, inputs.logical_rows, text.hidden_size, width, inputs.value, outputs.value_taps.?);
         }
     }
 
@@ -196,11 +196,11 @@ pub const Layer = struct {
 
     pub fn projectRelative(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, input: *const Tensor, output: *Tensor) !void {
         const head_rows = try std.math.mul(u32, rows, text.num_attention_heads);
-        try self.project(runtime, .relative_basis, head_rows, head_rows, text.d_rel, text.rel_extent, input, output);
+        try self.project(null, runtime, .relative_basis, head_rows, head_rows, text.d_rel, text.rel_extent, input, output);
     }
 
     pub fn projectOutput(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, input: *const Tensor, output: *Tensor) !void {
-        try self.project(runtime, .out, rows, rows, layout.projectionWidth(text, .q), text.hidden_size, input, output);
+        try self.project(null, runtime, .out, rows, rows, layout.projectionWidth(text, .q), text.hidden_size, input, output);
     }
 
     const kv = @import("../runtime/kv/hybrid_paged.zig");
@@ -254,7 +254,7 @@ pub const Layer = struct {
         else
             @intCast(@min(text.rel_extent, if (rows == 1) visible else std.mem.alignForward(usize, visible, 32)));
         const head_rows = try std.math.mul(u32, rows, text.num_attention_heads);
-        try self.project(runtime, .relative_basis, head_rows, head_rows, text.d_rel, relative_extent, workspace.normalized_relative, workspace.relative_logits);
+        try self.project(null, runtime, .relative_basis, head_rows, head_rows, text.d_rel, relative_extent, workspace.normalized_relative, workspace.relative_logits);
         try metal.CausalPagedRelativeBf16.encode(runtime, append, group, .{
             .rows = rows,
             .start = start,
@@ -286,13 +286,13 @@ pub const Layer = struct {
             .clip = text.qk_l2_clip_threshold,
             .epsilon = text.rms_norm_eps,
         }, workspace.attention_scratch, workspace.heads);
-        try self.project(runtime, .out, rows, start + rows, layout.projectionWidth(text, .q), text.hidden_size, workspace.heads, output);
+        try self.project(inputs.adapter_scratch, runtime, .out, rows, start + rows, layout.projectionWidth(text, .q), text.hidden_size, workspace.heads, output);
     }
 
-    fn project(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, key: Weight, rows: u32, logical_rows: u32, in: u32, out: u32, input: *const Tensor, output: *Tensor) !void {
+    fn project(self: *const Layer, scratch: ?*const Tensor, runtime: *metal.RawMetalDecodeRuntime, key: Weight, rows: u32, logical_rows: u32, in: u32, out: u32, input: *const Tensor, output: *Tensor) !void {
         if (output.dtype != .i16) return error.UnsupportedTensorType;
         for (layout.lora_projection_weights, &self.adapters) |kind, *slot| {
-            if (kind == key) if (slot.*) |*f| return f.apply(runtime, input, self.get(key) orelse return error.MissingWeight, output, rows, logical_rows, 0);
+            if (kind == key) if (slot.*) |*f| return f.apply(runtime, input, self.get(key) orelse return error.MissingWeight, output, rows, logical_rows, 0, scratch);
         }
         const weight = self.get(key) orelse return error.MissingWeight;
         const projection: metal.DenseBf16Projection = .{

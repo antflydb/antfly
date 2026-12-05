@@ -359,6 +359,8 @@ const WorkPlan = struct {
     attention: attention.RequestWorkspace.Plan,
     group_elements: usize,
     temps: TempArena,
+    adapter_elements: usize = 0,
+    adapter_offset: usize = 0,
 
     fn init(text: checkpoint.TextConfig, format: checkpoint.ExpertFormat, rows: u32, max_tokens: u32, reduction_rows: u32, adapter_numerics: bool, tuned_packed: bool) !WorkPlan {
         const width: usize = text.hidden_size;
@@ -399,6 +401,28 @@ const WorkPlan = struct {
             .group_elements = groups,
             .temps = try .init(elements.values, groups, @intCast(attention_plan.reduction_elements)),
         };
+    }
+
+    fn reserveAdapterScratch(self: *WorkPlan, model: *const Decoder) !void {
+        if (!model.endpoints.adapter_numerics) return;
+        const layout = @import("inkling2_attention_weights.zig");
+        var elements: usize = 0;
+        for (&model.layers) |*layer| {
+            for (&layer.attention.adapters, layout.lora_projection_weights) |*slot, key| {
+                if (slot.*) |*f| {
+                    const input = if (key == .out) layout.projectionWidth(model.text, .q) else model.text.hidden_size;
+                    elements = @max(elements, try f.scratchElements(input, self.rows));
+                }
+            }
+        }
+        // Every vocabulary projection uses the single-row decode workspace.
+        if (self.rows == 1) {
+            if (model.endpoints.adapter) |*f| elements = @max(elements, try f.scratchElements(model.text.hidden_size, 1));
+        }
+        if (elements != 0) {
+            self.adapter_offset = try self.temps.reserve(elements, .f32);
+            self.adapter_elements = elements;
+        }
     }
 
     const Storage = struct {
@@ -452,7 +476,10 @@ pub const RequestPlan = struct {
     }
 
     pub fn initWithReductionRows(model: *const Decoder, max_tokens: u32, prefill_rows: u32, reduction_rows: u32, format: kv.PlaneFormat) !RequestPlan {
-        return initForGeometry(model.text, model.layers[0].experts.format, max_tokens, prefill_rows, reduction_rows, format, model.endpoints.adapter_numerics, model.layers[0].experts.tuned_packed);
+        var plan = try initForGeometry(model.text, model.layers[0].experts.format, max_tokens, prefill_rows, reduction_rows, format, model.endpoints.adapter_numerics, model.layers[0].experts.tuned_packed);
+        try plan.decode.reserveAdapterScratch(model);
+        if (plan.prefill) |*prefill| try prefill.reserveAdapterScratch(model);
+        return plan;
     }
 
     /// Admission depends only on checkpoint geometry and representation.
@@ -482,6 +509,7 @@ pub const RequestPlan = struct {
         if (tail_rows >= main.rows) return error.InvalidShape;
         var result = self;
         result.prefill_tail = try .init(model.text, model.layers[0].experts.format, tail_rows, @intCast(self.bank.layout.max_tokens), @min(tail_rows, main.reduction_rows), model.endpoints.adapter_numerics, model.layers[0].experts.tuned_packed);
+        try result.prefill_tail.?.reserveAdapterScratch(model);
         return result;
     }
 
@@ -507,6 +535,7 @@ pub const RequestPlan = struct {
 };
 
 const Work = struct {
+    adapter_scratch: ?Tensor,
     storage: Tensor,
     stack: Stack,
     attention: attention.RequestWorkspace,
@@ -540,6 +569,11 @@ const Work = struct {
                 try result.storage.retainedTypedView(layout.temp_offset + plan.temps.offsets[index], &.{std.math.cast(i32, elements) orelse return error.InvalidShape}, dtype);
             initialized += 1;
         }
+        result.adapter_scratch = if (plan.adapter_elements != 0)
+            try result.storage.retainedTypedView(layout.temp_offset + plan.adapter_offset, &.{std.math.cast(i32, plan.adapter_elements) orelse return error.InvalidShape}, .f32)
+        else
+            null;
+        errdefer if (result.adapter_scratch) |*scratch| scratch.deinit();
         result.groups = if (plan.group_elements > 0)
             try result.storage.retainedTypedView(layout.temp_offset + plan.temps.groups_offset, &.{std.math.cast(i32, plan.group_elements) orelse return error.InvalidShape}, .i32)
         else
@@ -548,6 +582,7 @@ const Work = struct {
     }
 
     fn deinit(self: *Work) void {
+        if (self.adapter_scratch) |*scratch| scratch.deinit();
         if (self.groups) |*groups| groups.deinit();
         const count = if (self.stack.rows == 1) self.temps.len else @backingInt(Temp.logits);
         for (self.temps[0..count]) |*tensor| tensor.deinit();
@@ -705,6 +740,7 @@ pub const Request = struct {
         var attention_work = work.attention.bind(local);
         attention_work.full_relative_logits = first_trace != null;
         try layer.attention.encode(runtime, text, pending, .{
+            .adapter_scratch = if (work.adapter_scratch) |*scratch| scratch else null,
             .query = destinations[0],
             .key = if (local and !looped) destinations[0] else destinations[1],
             .value = if (local and !looped) destinations[0] else destinations[2],
@@ -840,7 +876,7 @@ pub const Request = struct {
             if (output == .features) {
                 try self.model.endpoints.features(runtime, stack.rows, &stack.backing, stack.current(), sources, stack.rows, stack.indices, output.features);
             } else if (stack.rows == 1) {
-                try self.model.endpoints.logits(runtime, &stack.backing, stack.current(), sources, 1, stack.indices, self.decode.get(.normalized), logits);
+                try self.model.endpoints.logits(runtime, &stack.backing, stack.current(), sources, 1, stack.indices, self.decode.get(.normalized), logits, if (self.decode.adapter_scratch) |*scratch| scratch else null);
             } else {
                 const bytes = @as(usize, stack.width) * @sizeOf(u16);
                 const offset = @as(usize, stack.rows - 1) * bytes;
@@ -849,7 +885,7 @@ pub const Request = struct {
                 defer blocks.deinit();
                 var last = try stack.current().retainedView(offset, bytes, &.{extent});
                 defer last.deinit();
-                try self.model.endpoints.logits(runtime, &blocks, &last, sources, stack.rows, stack.indices, self.decode.get(.normalized), logits);
+                try self.model.endpoints.logits(runtime, &blocks, &last, sources, stack.rows, stack.indices, self.decode.get(.normalized), logits, if (self.decode.adapter_scratch) |*scratch| scratch else null);
             }
             if (output == .greedy and metal.termite_metal_decode_runtime_encode_argmax_from_logits_device(
                 runtime,
@@ -1581,6 +1617,27 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     try std.testing.expectEqual(@as(u64, @sizeOf(u32)), measured.runtime.transfers.?.download_bytes);
     try std.testing.expectEqual(.unavailable, measured.context_runtime_scope);
     try std.testing.expectEqual(weights_before, model.residentBytes());
+
+    model.useAdapterNumerics();
+    const rank = 2;
+    model.layers[7].attention.adapters[0] = .{
+        .a = try upload(a, runtime, .f32, Fixture.zero[0 .. rank * width * 4]),
+        .b = try upload(a, runtime, .f32, Fixture.zero[0 .. rank * width * 4]),
+        .scale = 1,
+    };
+    const adapted_plan = try (try RequestPlan.initPrefill(&model, 6, 3)).withPrefillTail(&model, 2);
+    try std.testing.expectEqual(rank + width, adapted_plan.decode.adapter_elements);
+    try std.testing.expectEqual(3 * (rank + width), adapted_plan.prefill.?.adapter_elements);
+    try std.testing.expectEqual(2 * (rank + width), adapted_plan.prefill_tail.?.adapter_elements);
+    var adapted: Request = undefined;
+    try adapted.initWithPlan(a, &model, adapted_plan);
+    defer adapted.deinit();
+    const before_adapter = @import("../backends/metal_tensor.zig").memoryStatsSnapshot();
+    try adapted.appendTokens(&.{ 0, 1, 0 });
+    try adapted.appendTokens(&.{ 1, 0 });
+    adapted.releasePrefill();
+    try std.testing.expectEqual(@as(u32, 0), try adapted.stepGreedy(1));
+    try std.testing.expectEqual(before_adapter.device_owned_buffers_created, @import("../backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_buffers_created);
 }
 
 test {

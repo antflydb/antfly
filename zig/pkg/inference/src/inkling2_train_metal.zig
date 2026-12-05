@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Native Metal text fine-tuning and adapter materialization for Inkling 2.
 const std = @import("std");
@@ -75,6 +87,11 @@ const Batch = struct {
             try request.appendTrainingFeatures(tokens[offset..][0..count], &view);
             offset += count;
         }
+        return fromBf16(provider, bf, example.targets, width);
+    }
+
+    fn fromBf16(provider: *Provider, bf: Tensor, targets: []const u32, width: u32) !Batch {
+        const rows = targets.len;
         const runtime = provider.raw_decode_runtime.?;
         var tape = @import("finetune/sequence_metal_tape.zig").Tape.init(runtime, false);
         defer tape.deinit();
@@ -85,7 +102,7 @@ const Batch = struct {
         try tape.copy(false, &bf, &features, @intCast(rows), width, width, 0, false, false);
         try metal.submitFrame(runtime);
         try metal.waitFrame(runtime);
-        return .{ .bf16 = bf, .features = features, .targets = example.targets };
+        return .{ .bf16 = bf, .features = features, .targets = targets };
     }
 
     fn deinit(self: *Batch) void {
@@ -93,6 +110,101 @@ const Batch = struct {
         self.features.deinit();
     }
 };
+
+// The decoder can retire after one pass over the dataset. Keep small batches
+// resident and spill excess frozen BF16 rows to one anonymous temporary file.
+const FeatureCache = struct {
+    const Entry = union(enum) {
+        resident: Batch,
+        spilled: struct { offset: u64, targets: []const u32 },
+    };
+
+    extern "c" fn tmpfile() ?*std.c.FILE;
+    extern "c" fn fileno(stream: *std.c.FILE) c_int;
+
+    io: std.Io,
+    budget: usize = 64 << 20,
+    stream: ?*std.c.FILE = null,
+    end: u64 = 0,
+
+    fn file(self: *FeatureCache) std.Io.File {
+        return .{ .handle = fileno(self.stream.?), .flags = .{ .nonblocking = false } };
+    }
+
+    fn deinit(self: *FeatureCache, entries: []Entry) void {
+        for (entries) |*entry| switch (entry.*) {
+            .resident => |*batch| batch.deinit(),
+            .spilled => {},
+        };
+        if (self.stream) |stream| _ = std.c.fclose(stream);
+    }
+
+    // Takes ownership of batch, including on error.
+    fn store(self: *FeatureCache, batch: Batch) !Entry {
+        const bytes = (batch.features.allocatedDeviceBytes() orelse batch.features.retainedAllocationBytes()) +
+            (batch.bf16.allocatedDeviceBytes() orelse batch.bf16.retainedAllocationBytes());
+        if (bytes <= self.budget) {
+            self.budget -= bytes;
+            return .{ .resident = batch };
+        }
+        var owned = batch;
+        defer owned.deinit();
+        if (self.stream == null) self.stream = tmpfile() orelse return error.FeatureCacheUnavailable;
+        const data = try alloc.alloc(u8, batch.bf16.deviceByteLen());
+        defer alloc.free(data);
+        try batch.bf16.downloadBytesInto(data);
+        const offset = self.end;
+        try self.file().writePositionalAll(self.io, data, offset);
+        self.end = try std.math.add(u64, offset, data.len);
+        return .{ .spilled = .{ .offset = offset, .targets = batch.targets } };
+    }
+
+    fn restore(self: *FeatureCache, provider: *Provider, width: u32, entry: Entry) !Batch {
+        const elements = try std.math.mul(usize, entry.spilled.targets.len, width);
+        const data = try alloc.alloc(u8, try std.math.mul(usize, elements, @sizeOf(u16)));
+        defer alloc.free(data);
+        if (try self.file().readPositionalAll(self.io, data, entry.spilled.offset) != data.len) return error.EndOfStream;
+        var bf = try tensor(provider, .i16, elements);
+        errdefer bf.deinit();
+        try bf.uploadBytes(data);
+        return Batch.fromBf16(provider, bf, entry.spilled.targets, width);
+    }
+
+    fn loss(self: *FeatureCache, trainer: *Trainer, entry: Entry, step: ?usize) !f64 {
+        if (entry == .resident) return trainer.loss(entry.resident, step);
+        var batch = try self.restore(trainer.provider, @intCast(trainer.width), entry);
+        defer batch.deinit();
+        return trainer.loss(batch, step);
+    }
+};
+
+test "Metal softcapped vocabulary LoRA restores spilled BF16 batches and their exact FP32 expansion" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try Provider.create();
+    defer provider.deinitOwned();
+    var cache: FeatureCache = .{ .io = std.testing.io, .budget = 0 };
+    var entries: [2]FeatureCache.Entry = undefined;
+    var count: usize = 0;
+    defer cache.deinit(entries[0..count]);
+    const values = [2][2]u16{ .{ 0x3f80, 0xc000 }, .{ 0x4040, 0x3e80 } };
+    for (&entries, &values) |*entry, *row| {
+        var bf = try tensor(&provider, .i16, 2);
+        const batch = init: {
+            errdefer bf.deinit();
+            try bf.uploadBytes(std.mem.asBytes(row));
+            break :init try Batch.fromBf16(&provider, bf, &.{0}, 2);
+        };
+        entry.* = try cache.store(batch);
+        count += 1;
+    }
+    for ([_]usize{ 1, 0, 1 }) |index| {
+        var restored = try cache.restore(&provider, 2, entries[index]);
+        defer restored.deinit();
+        var actual: [2]f32 = undefined;
+        try restored.features.downloadF32Into(&actual);
+        for (actual, values[index]) |f, bf| try std.testing.expectEqual(@as(u32, bf) << 16, @as(u32, @bitCast(f)));
+    }
+}
 
 const Trainer = struct {
     provider: *Provider,
@@ -172,12 +284,15 @@ const Trainer = struct {
     }
 };
 
-fn evaluate(trainer: *Trainer, batches: []const Batch) !?f64 {
+fn evaluate(cache: *FeatureCache, trainer: *Trainer, batches: []const FeatureCache.Entry) !?f64 {
     var tokens: usize = 0;
     var total: f64 = 0;
     for (batches) |batch| {
-        total += try trainer.loss(batch, null) * @as(f64, @floatFromInt(batch.targets.len));
-        tokens += batch.targets.len;
+        const count = switch (batch) {
+            inline else => |b| b.targets.len,
+        };
+        total += try cache.loss(trainer, batch, null) * @as(f64, @floatFromInt(count));
+        tokens += count;
     }
     return if (tokens == 0) null else total / @as(f64, @floatFromInt(tokens));
 }
@@ -453,14 +568,15 @@ pub fn main(init: std.process.Init) !void {
     var provider = try Provider.create();
     defer provider.deinitOwned();
     if (targets != .head) return @import("finetune/inkling2_lora_metal.zig").train(init.io, &source, &provider, dir, output, examples, eval, .{ .rank = rank, .steps = steps, .rate = rate, .seed = seed, .include_head = targets == .all, .save_state = save_state, .checkpoint_every = checkpoint_every, .resume_path = resume_path, .trace_dir = trace_dir });
-    const batches = try a.alloc(Batch, examples.len + eval.len);
+    var cache: FeatureCache = .{ .io = init.io };
+    const batches = try a.alloc(FeatureCache.Entry, examples.len + eval.len);
     var captured: usize = 0;
-    defer for (batches[0..captured]) |*batch| batch.deinit();
+    defer cache.deinit(batches[0..captured]);
     const head = capture: {
         var model = try decoder.Decoder.loadForTraining(alloc, provider.raw_decode_runtime orelse return error.MetalUnavailable, &source);
         defer model.deinit();
         for ([_][]const common.Example{ examples, eval }) |set| for (set) |ex| {
-            batches[captured] = try Batch.capture(&provider, &model, ex);
+            batches[captured] = try cache.store(try Batch.capture(&provider, &model, ex));
             captured += 1;
         };
         break :capture try model.endpoints.weights[4].retainedCopy();
@@ -482,14 +598,14 @@ pub fn main(init: std.process.Init) !void {
     var trainer: Trainer = .{ .provider = &provider, .head = head, .a = pa, .b = pb, .width = width, .vocab = vocab, .rank = rank, .cap = text.final_logit_softcapping, .lr = device_rate };
     const training = batches[0..examples.len];
     const heldout = batches[examples.len..];
-    const before = try evaluate(&trainer, training);
-    const eval_before = try evaluate(&trainer, heldout);
+    const before = try evaluate(&cache, &trainer, training);
+    const eval_before = try evaluate(&cache, &trainer, heldout);
     for (0..steps) |i| {
-        const loss = try trainer.loss(training[i % training.len], i + 1);
+        const loss = try cache.loss(&trainer, training[i % training.len], i + 1);
         std.debug.print("step {d} loss {d:.6}\n", .{ i + 1, loss });
     }
-    const after = try evaluate(&trainer, training);
-    const eval_after = try evaluate(&trainer, heldout);
+    const after = try evaluate(&cache, &trainer, training);
+    const eval_after = try evaluate(&cache, &trainer, heldout);
     try pa.weight.downloadF32Into(ha);
     try pb.weight.downloadF32Into(hb);
     for ([_][]const f32{ ha, hb }) |values| for (values) |v| {
@@ -517,7 +633,7 @@ pub fn main(init: std.process.Init) !void {
         !std.mem.eql(u8, restored_b, std.mem.sliceAsBytes(hb))) return error.AdapterRoundTripMismatch;
     try pa.weight.uploadBytes(restored_a);
     try pb.weight.uploadBytes(restored_b);
-    if (after != try evaluate(&trainer, training) or eval_after != try evaluate(&trainer, heldout)) return error.AdapterRoundTripMismatch;
+    if (after != try evaluate(&cache, &trainer, training) or eval_after != try evaluate(&cache, &trainer, heldout)) return error.AdapterRoundTripMismatch;
     const config = try std.json.Stringify.valueAlloc(a, .{
         .base_model_name_or_path = dir,
         .peft_type = "LORA",
