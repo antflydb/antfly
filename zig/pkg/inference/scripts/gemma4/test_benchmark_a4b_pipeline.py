@@ -54,6 +54,98 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(list(map(len, blocks)), [64 * 1024, 16])
         self.assertEqual(b"".join(blocks), data)
 
+    def test_generation_stops_on_eos_and_decodes_the_whole_sequence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "model"
+            model.write_bytes(b"fixture")
+            worker = root / "worker"
+            worker.write_text("""#!/usr/bin/env python3
+import hashlib, struct, sys
+r, w = sys.stdin.buffer, sys.stdout.buffer
+args = sys.argv
+lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
+limit = int(args[args.index('--max-tokens') + 1])
+raw = '--raw-prompt' in args
+assert args[1] == 'generate' and '--disable-thinking' in args
+w.write(struct.pack('<4s7I32s', b'AFS1', lo, hi, 30, 2816, 1, 1, limit, bytes(32)))
+w.flush()
+mode = r.read(4)
+assert mode in (b'GEN1', b'GENF')
+out = []
+for step in range(limit):
+    h = struct.pack('<II', step + 1, 1)
+    if lo:
+        position = r.read(4)
+        if position == b'\\xff'*4: break
+        assert position + r.read(4) == h and len(r.read(11264)) == 11264
+    elif step:
+        token = r.read(4)
+        if token == b'\\xff'*4: break
+        assert int.from_bytes(token, 'little') == step - 1
+    w.write(h)
+    if hi < 30:
+        w.write(bytes(11264))
+    else:
+        if mode == b'GEN1' and step == (0 if raw else 3):
+            w.write(b'\\xff'*4)
+            break
+        out.append(step)
+        w.write(struct.pack('<I', step))
+    w.flush()
+if hi == 30:
+    # The first three tokens carry individual UTF-8 bytes of one scalar.
+    text = bytes([0xe7, 0x8c, 0xab, 0x21][:len(out)])
+    w.write(struct.pack('<Q', len(text)) + text)
+w.flush()
+""")
+            worker.chmod(0o755)
+            source = (
+                Path(__file__).resolve().parents[2] / "src" / "a4b_pipeline.py"
+            ).read_text()
+            command = [
+                sys.executable,
+                "-c",
+                "import sys; s=sys.argv.pop(1); n={'__name__':'antfly_a4b','_embedded_source':s}; exec(s,n); n['public_generate'](sys.argv[1:])",
+                source,
+                str(model),
+                "Give me the symbol for a cat",
+                "--a4b-sha256",
+                hashlib.sha256(b"fixture").hexdigest(),
+                "--disable-thinking",
+                "--print-token-ids",
+            ]
+            for end in ("1", "15", "30"):
+                command += ["--a4b-worker", "local", str(worker), "-", end]
+            for name, limit, extra, ids, reason, response in [
+                ("normal", 9, [], [0, 1, 2], "stop", "猫"),
+                ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
+                ("eos-at-limit", 4, [], [0, 1, 2], "stop", "猫"),
+                ("one-token", 1, [], [0], "length", "\ufffd"),
+                ("fixed", 4, ["--ignore-eos"], [0, 1, 2, 3], "length", "猫!"),
+            ]:
+                with self.subTest(name=name):
+                    receipt = root / f"{name}.json"
+                    proc = subprocess.run(
+                        [
+                            *command,
+                            "--max-tokens",
+                            str(limit),
+                            "--json-timing",
+                            str(receipt),
+                            *extra,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout, response + "\n")
+                    result = json.loads(receipt.read_text())
+                    self.assertEqual(result["token_ids"], ids)
+                    self.assertEqual(result["finish_reason"], reason)
+                    self.assertIn("token_ids:", proc.stderr)
+
     def test_two_stages_return_tokens_only_after_prefill(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
