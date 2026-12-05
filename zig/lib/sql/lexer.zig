@@ -374,7 +374,7 @@ fn tokenizeImpl(alloc: std.mem.Allocator, sql: []const u8, diagnostic: *LexDiagn
             continue;
         }
         if (ch == '$') {
-            if (try sqlDollarQuoteAt(alloc, sql, i, diagnostic, work)) |quote| {
+            if (try sqlDollarQuoteAt(sql, i, diagnostic, work)) |quote| {
                 try validateUtf8Range(sql, quote.body_start, quote.body_end, diagnostic, work);
                 if (!quote.closed) return lexError(diagnostic, .unterminated_dollar_quote, i, sql.len);
                 try tokens.append(alloc, .{
@@ -892,52 +892,35 @@ fn finalizeTokenSourceSpans(sql: []const u8, tokens: []Token, work: *Work) !void
 }
 
 fn validStringEncoding(bytes: []const u8, work: *Work) !bool {
-    var index: usize = 0;
-    while (index < bytes.len) {
-        try work.poll();
-        if (bytes[index] == 0) return false;
-        const width = std.unicode.utf8ByteSequenceLength(bytes[index]) catch return false;
-        if (width > bytes.len - index) return false;
-        _ = std.unicode.utf8Decode(bytes[index .. index + width]) catch return false;
-        index += width;
+    var rest = bytes;
+    while (rest.len != 0) {
+        var len = rest.len;
+        if (work.control != null and len > 4096) {
+            try work.check();
+            len = 4096;
+            // A valid UTF-8 sequence has at most three continuation bytes.
+            while (len > 4093 and rest[len] & 0xc0 == 0x80) len -= 1;
+        }
+        const chunk = rest[0..len];
+        if (!std.unicode.utf8ValidateSlice(chunk) or std.mem.indexOfScalar(u8, chunk, 0) != null) return false;
+        rest = rest[len..];
     }
     return true;
 }
 
-// KMP bounds both delimiter preprocessing and search work, including repeated
-// delimiter prefixes. A large delimiter cannot hide one unbounded comparison.
-fn findDelimiter(alloc: std.mem.Allocator, sql: []const u8, start: usize, delimiter: []const u8, work: *Work) !?usize {
+// A dollar-quote tag contains no internal '$'. On mismatch the current
+// dollar is the only possible overlapping start, regardless of tag length.
+fn findDelimiter(sql: []const u8, start: usize, delimiter: []const u8, work: *Work) !?usize {
     if (work.control == null) return std.mem.indexOfPos(u8, sql, start, delimiter);
-    var short_prefix: [32]usize = undefined;
-    const prefix = if (delimiter.len <= short_prefix.len) short_prefix[0..delimiter.len] else try alloc.alloc(usize, delimiter.len);
-    defer if (delimiter.len > short_prefix.len) alloc.free(prefix);
-    prefix[0] = 0;
     var matched: usize = 0;
-    var index: usize = 1;
-    while (index < delimiter.len) {
+    for (sql[start..], start..) |byte, index| {
         try work.poll();
-        if (delimiter[index] == delimiter[matched]) {
+        if (byte == delimiter[matched]) {
             matched += 1;
-            prefix[index] = matched;
-            index += 1;
-        } else if (matched != 0) {
-            matched = prefix[matched - 1];
+            if (matched == delimiter.len) return index + 1 - delimiter.len;
         } else {
-            prefix[index] = 0;
-            index += 1;
+            matched = @intFromBool(byte == '$');
         }
-    }
-    matched = 0;
-    index = start;
-    while (index < sql.len) {
-        try work.poll();
-        if (sql[index] == delimiter[matched]) {
-            matched += 1;
-            index += 1;
-            if (matched == delimiter.len) return index - delimiter.len;
-        } else if (matched != 0) {
-            matched = prefix[matched - 1];
-        } else index += 1;
     }
     return null;
 }
@@ -949,7 +932,7 @@ const SqlDollarQuote = struct {
     closed: bool,
 };
 
-fn sqlDollarQuoteAt(alloc: std.mem.Allocator, sql: []const u8, dollar: usize, diagnostic: *LexDiagnostic, work: *Work) !?SqlDollarQuote {
+fn sqlDollarQuoteAt(sql: []const u8, dollar: usize, diagnostic: *LexDiagnostic, work: *Work) !?SqlDollarQuote {
     if (dollar + 1 >= sql.len or sql[dollar] != '$') return null;
     if (std.ascii.isDigit(sql[dollar + 1])) return null;
 
@@ -975,7 +958,7 @@ fn sqlDollarQuoteAt(alloc: std.mem.Allocator, sql: []const u8, dollar: usize, di
 
     const delimiter = sql[dollar..delimiter_end];
     const body_start = delimiter_end;
-    const body_end = (try findDelimiter(alloc, sql, body_start, delimiter, work)) orelse return .{
+    const body_end = (try findDelimiter(sql, body_start, delimiter, work)) orelse return .{
         .body_start = body_start,
         .body_end = sql.len,
         .token_end = sql.len,
@@ -1326,6 +1309,21 @@ test "controlled SQL lexer interrupts long trivia and single token scans without
         try std.testing.expectError(error.QueryCanceled, tokenizeBoundedDiagnosticControlledAlloc(std.testing.allocator, statement, 128, .{ .ptr = &interrupt, .checkpoint = Interrupt.checkpoint }));
         try std.testing.expectEqual(@as(usize, 3), interrupt.checks);
     }
+}
+
+test "controlled dollar quote search uses bounded scratch and preserves overlapping candidates" {
+    const tag: [8192]u8 = @splat('a');
+    const sql = "$" ++ tag ++ "$body$aaa$" ++ tag ++ "$";
+    var storage: [1024]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const control: WorkControl = .{ .ptr = &fixed, .checkpoint = struct {
+        fn check(_: *anyopaque) Interrupted!void {}
+    }.check };
+    const result = try tokenizeBoundedDiagnosticControlledAlloc(fixed.allocator(), sql, 1, control);
+    if (result != .tokens) return error.UnexpectedLexDiagnostic;
+    var tokens = result.tokens;
+    defer freeTokens(fixed.allocator(), &tokens);
+    try std.testing.expectEqualStrings("body$aaa", tokens.items[0].text);
 }
 
 test "controlled lexer interrupted buffer relocation preserves original owner and frees replacement" {

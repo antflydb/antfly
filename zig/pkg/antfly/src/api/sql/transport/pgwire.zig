@@ -1806,9 +1806,18 @@ pub const Adapter = struct {
             // Empty binding environment forbids table reads/correlated names;
             // the scalar compiler rejects subqueries and statement commands.
             const descriptor: ?scalar.Type = if (request.parameter_descriptors.len != 0) request.parameter_descriptors[index] else if (expected) |type_| .{ .kind = type_ } else null;
-            var program = try scalar.bindTypedExpectedWithSettings(alloc, compiled.expression, &.{}, &.{}, descriptor, .{}, null);
+            const work = request.workContext(alloc);
+            var program = try scalar.bindTypedExpectedWithSettings(alloc, compiled.expression, &.{}, &.{}, descriptor, .{
+                .checkpoint = work.checkpoint,
+                .checkpoint_context = work.ptr,
+            }, null);
             defer program.deinit();
-            const evaluated = try program.evaluate(alloc, &.{}, &.{}, .{});
+            const evaluated = try program.evaluate(alloc, &.{}, &.{}, .{
+                .checkpoint = work.checkpoint,
+                .checkpoint_context = work.ptr,
+                .regex_checkpoint = work.checkpoint,
+                .regex_context = work.ptr,
+            });
             var retained = evaluated;
             if (retained.patterns() != null) {
                 retained.extension_kind = .none;
@@ -4238,19 +4247,20 @@ test "SQL pgwire dispatch preserves imported executor authority including unavai
 test "SQL pgwire preparation uses the wire deadline for warm and cold plans" {
     var api: http.ApiHttpServer = undefined;
     api.cfg = .{};
-    api.sql_plan_cache = plans.Cache.init(std.testing.allocator, .{});
+    api.sql_plan_cache = plans.Cache.init(std.testing.allocator, .{ .max_entries = 1 });
     defer api.sql_plan_cache.deinit(api.sqlPlanCacheIo());
     var canceled: std.atomic.Value(bool) = .init(false);
     var request: wire.Request = .{ .statement = "SELECT 1", .limit = 1, .io = std.testing.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &canceled };
     var diagnostic: compiler.Diagnostic = .{};
     var warm = try preparePlan(&api, &request, .{ .statement = request.statement }, &diagnostic);
     warm.release(api.sqlPlanCacheIo());
+    const before = api.sql_plan_cache.stats(api.sqlPlanCacheIo());
     request.deadline.raw = request.deadline.clock.now(request.io);
     for ([_][]const u8{ request.statement, "SELECT 2" }) |statement| {
         try std.testing.expectError(error.QueryCanceled, preparePlan(&api, &request, .{ .statement = statement }, &diagnostic));
     }
     const stats = api.sql_plan_cache.stats(api.sqlPlanCacheIo());
-    try std.testing.expectEqual(@as(usize, 1), stats.entries);
+    try std.testing.expectEqualDeep(before, stats);
     try std.testing.expectEqual(@as(usize, 0), stats.leases);
     try std.testing.expectEqual(@as(usize, 0), stats.compiling);
 }

@@ -8015,11 +8015,15 @@ pub const MetadataService = struct {
     }
 
     fn proposeTransitionCommandWithReceiptInExpectedTerm(self: *MetadataService, command: metadata_storage.TransitionCommand, expected_term: ?u64, activation_admission: ?CoordinatedDecoderAdmission, submitted: ?*bool) !MetadataProposalReceipt {
-        const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmission(self, &.{command});
+        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{});
+    }
+
+    fn proposeTransitionCommandWithReceiptInContext(self: *MetadataService, command: metadata_storage.TransitionCommand, expected_term: ?u64, activation_admission: ?CoordinatedDecoderAdmission, submitted: ?*bool, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmissionWithContext(self, &.{command}, request);
         var owned_legacy_store: ?metadata_table_manager.StoreRecord = null;
         defer if (owned_legacy_store) |record| metadata_table_manager.freeStore(self.alloc, record);
         const safe_command = try runtimeStatusProtocolSafeCommand(self, command, &owned_legacy_store);
-        self.lockRuntime();
+        try lockProposalRuntime(self, request);
         defer self.unlockRuntime();
         try validateCoordinatedDecoderAdmissionLocked(self, decoder);
         try metadata_storage.validateTransitionCommandDataGroupIds(safe_command);
@@ -8038,6 +8042,7 @@ pub const MetadataService = struct {
         try self.raft.host.host.prepareProposalReceiptTracking(self.metadata_group_id);
         var accepted_index: ?u64 = null;
         var dispatch_error: ?anyerror = null;
+        try request.ensureDeadlineActive();
         self.raft.host.host.proposeWithReceipt(self.metadata_group_id, encoded, &accepted_index) catch |err| {
             dispatch_error = err;
         };
@@ -15826,19 +15831,7 @@ pub const MetadataHttpService = struct {
     }
 
     fn lockRuntimeForRequest(self: *MetadataHttpService, request: api_operation.RequestContext) !void {
-        if (!hasRequestControl(request)) {
-            self.lockRuntime();
-            return;
-        }
-        try request.ensureActive();
-        while (!self.runtime_mutex.tryLock()) {
-            try request.ensureActive();
-            platform_time.yieldBriefly();
-        }
-        errdefer self.unlockRuntime();
-        // Cancellation callbacks can consult metadata leadership and take
-        // this same lock. Only the clock is sampled after acquisition.
-        try request.ensureDeadlineActive();
+        try lockProposalRuntime(self, request);
     }
 
     fn lockRuntime(self: *MetadataHttpService) void {
@@ -26936,6 +26929,22 @@ test "SQL command fence decoder admission dominates legacy catalog and counter f
     try std.testing.expectEqual(metadata_topology_protocol.sql_lock_authority_version, (try baseRequiredCoordinatedDecoderVersion(std.heap.page_allocator, .{ .apply_sql_lock_scope = "{\"admission\":{\"command_fence\":null}}" })));
 }
 
+fn lockProposalRuntime(self: anytype, request: api_operation.RequestContext) !void {
+    if (!MetadataHttpService.hasRequestControl(request)) {
+        self.lockRuntime();
+        return;
+    }
+    try request.ensureActive();
+    while (!self.runtime_mutex.tryLock()) {
+        try request.ensureActive();
+        platform_time.yieldBriefly();
+    }
+    errdefer self.unlockRuntime();
+    // Cancellation callbacks can consult metadata leadership and take
+    // this same lock. Only the clock is sampled after acquisition.
+    try request.ensureDeadlineActive();
+}
+
 fn proposalWithContextResult(comptime ProposalResult: type) type {
     const proposal = @typeInfo(ProposalResult).error_union;
     const admission = @typeInfo(@TypeOf(@as(api_operation.RequestContext, .{}).ensureActive())).error_union;
@@ -26944,6 +26953,10 @@ fn proposalWithContextResult(comptime ProposalResult: type) type {
 
 pub fn proposeCatalogWithContext(service: anytype, context: api_operation.RequestContext, command: metadata_storage.TransitionCommand) proposalWithContextResult(@TypeOf(service.proposeTransitionCommandWithReceipt(command))) {
     try context.ensureActive();
+    if (comptime @TypeOf(service.*) == MetadataHttpService)
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true);
+    if (comptime @TypeOf(service.*) == MetadataService)
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context);
     if (comptime @hasDecl(@TypeOf(service.*), "proposeTransitionCommandWithReceiptObserved"))
         return service.proposeTransitionCommandWithReceiptObserved(command, context.sql_completion_submission);
     // Foreign/test services without an admission witness remain conservative.

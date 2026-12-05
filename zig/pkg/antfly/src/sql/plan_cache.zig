@@ -130,6 +130,7 @@ pub const Cache = struct {
         if (key.principal.len > 4096 or key.database.len > 4096 or key.namespace.len > 4096)
             return error.SqlLimitExceeded;
         const digest = try hash(key, control);
+        if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         var locked = true;
         defer if (locked) self.mutex.unlock(io);

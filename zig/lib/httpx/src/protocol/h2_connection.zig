@@ -240,53 +240,47 @@ pub const H2Connection = struct {
             // Enforce MAX_FRAME_SIZE (RFC 7540 §4.2).
             if (hdr.length > self.local_settings.max_frame_size) return error.FrameSizeError;
 
-            const payload = try self.allocator.alloc(u8, hdr.length);
-            var transfer_payload = false;
-            defer if (!transfer_payload) self.allocator.free(payload);
-            try readExact(reader, payload);
+            if (self.continuation_stream_id) |stream_id| {
+                if (hdr.frame_type != .continuation or hdr.stream_id != stream_id) return error.ProtocolError;
+                try self.readHeaderFragment(reader, hdr.length);
+                if (hdr.flags & FLAG_END_HEADERS == 0) continue;
 
-            // CONTINUATION reassembly (RFC 7540 §6.10).
-            if (self.continuation_stream_id) |cont_id| {
-                if (hdr.frame_type != .continuation or hdr.stream_id != cont_id) {
-                    return error.ProtocolError;
-                }
-                // Cap reassembly to prevent CONTINUATION bombs.
-                if (self.continuation_buf.items.len + payload.len > max_continuation_size) {
-                    return error.HeaderBlockTooLarge;
-                }
-                try self.continuation_buf.appendSlice(self.allocator, payload);
-
-                if (hdr.flags & FLAG_END_HEADERS != 0) {
-                    const assembled = try self.continuation_buf.toOwnedSlice(self.allocator);
-                    const stream_id = cont_id;
-                    const flags = self.continuation_flags | FLAG_END_HEADERS;
-                    self.continuation_stream_id = null;
-                    self.continuation_flags = 0;
-                    return .{
-                        .header = .{
-                            .length = @intCast(assembled.len),
-                            .frame_type = .headers,
-                            .flags = flags,
-                            .stream_id = stream_id,
-                        },
-                        .payload = assembled,
-                    };
-                }
-                continue;
+                const assembled = try self.continuation_buf.toOwnedSlice(self.allocator);
+                const flags = self.continuation_flags | FLAG_END_HEADERS;
+                self.resetContinuation();
+                return .{
+                    .header = .{ .length = @intCast(assembled.len), .frame_type = .headers, .flags = flags, .stream_id = stream_id },
+                    .payload = assembled,
+                };
             }
-
-            // Check if this HEADERS frame needs CONTINUATION reassembly.
             if (hdr.frame_type == .headers and hdr.flags & FLAG_END_HEADERS == 0) {
+                try self.readHeaderFragment(reader, hdr.length);
+                const padded = hdr.flags & FLAG_PADDED != 0;
+                const prefix: usize = @as(usize, @intFromBool(padded)) + @as(usize, if (hdr.flags & FLAG_PRIORITY != 0) 5 else 0);
+                if (hdr.length < prefix) return error.InvalidFrame;
+                if (padded) {
+                    // Padding belongs to the first frame. Keep its length field
+                    // and priority bytes valid when subsequent HPACK bytes arrive.
+                    const padding = self.continuation_buf.items[0];
+                    if (padding > hdr.length - prefix) return error.InvalidFrame;
+                    self.continuation_buf.items.len -= padding;
+                    self.continuation_buf.items[0] = 0;
+                }
                 self.continuation_stream_id = hdr.stream_id;
                 self.continuation_flags = hdr.flags;
-                self.continuation_buf.clearRetainingCapacity();
-                try self.continuation_buf.appendSlice(self.allocator, payload);
                 continue;
             }
 
-            transfer_payload = true;
+            const payload = try self.allocator.alloc(u8, hdr.length);
+            errdefer self.allocator.free(payload);
+            try readExact(reader, payload);
             return .{ .header = hdr, .payload = payload };
         }
+    }
+
+    fn readHeaderFragment(self: *Self, reader: anytype, length: usize) !void {
+        if (length > max_continuation_size - self.continuation_buf.items.len) return error.HeaderBlockTooLarge;
+        try readExact(reader, try self.continuation_buf.addManyAsSlice(self.allocator, length));
     }
 
     /// Writes a single frame (header + payload).
@@ -1579,6 +1573,23 @@ test "HEADERS with CONTINUATION reassembly" {
     try std.testing.expectEqualSlices(u8, "hello world", frame.payload);
 }
 
+test "CONTINUATION preserves padded HEADERS priority and strips first-frame padding" {
+    const a = std.testing.allocator;
+    var wire = std.ArrayListUnmanaged(u8).empty;
+    defer wire.deinit(a);
+    const writer = testWriter(&wire, a);
+    var conn = H2Connection.initServer(a, std.testing.io);
+    defer conn.deinit();
+    const flags = H2Connection.FLAG_PADDED | H2Connection.FLAG_PRIORITY | H2Connection.FLAG_END_STREAM;
+    try conn.writeFrame(writer, .headers, flags, 1, &.{ 2, 0, 0, 0, 0, 15, 0x82, 0, 0 });
+    try conn.writeFrame(writer, .continuation, H2Connection.FLAG_END_HEADERS, 1, &.{0x84});
+    var reader = TestReader{ .data = wire.items };
+    var frame = try conn.readFrame(&reader);
+    defer frame.deinit(a);
+    try std.testing.expectEqual(flags | H2Connection.FLAG_END_HEADERS, frame.header.flags);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 15, 0x82, 0x84 }, frame.payload);
+}
+
 test "single HEADERS frame (no CONTINUATION)" {
     const allocator = std.testing.allocator;
 
@@ -2543,6 +2554,15 @@ test "CONTINUATION reassembly rejects oversized header block" {
     // Verify continuation state was reset so connection can recover.
     try std.testing.expect(server.continuation_stream_id == null);
     try std.testing.expectEqual(@as(usize, 0), server.continuation_buf.items.len);
+
+    // The opening fragment has the same cap, even if a larger frame was negotiated.
+    var opening = cont_hdr;
+    opening.frame_type = .headers;
+    opening.flags = 0;
+    const header = opening.serialize();
+    var first = TestReader{ .data = &header };
+    try std.testing.expectError(error.HeaderBlockTooLarge, server.readFrame(&first));
+    try std.testing.expect(server.continuation_stream_id == null);
 
     _ = writer;
 }

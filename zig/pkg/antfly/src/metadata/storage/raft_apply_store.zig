@@ -74878,13 +74878,16 @@ fn interruptedMetadataProposal(a: std.mem.Allocator, store: *RaftApplyStore, gro
         cancelled: std.atomic.Value(bool) = .init(true),
         proposal: ?[]const u8 = null,
         interrupted: bool = false,
+        cancel_after_read: bool = false,
+        fail_observation: ?*std.testing.FailingAllocator = null,
         const Receipt = struct { term: u64 = 1, index: u64 = 1 };
 
         pub fn projectedStore(self: *@This()) ?*RaftApplyStore {
             return self.store;
         }
-        pub fn ensureLinearizableReadWithContext(_: *@This(), request: context_mod.RequestContext) !void {
+        pub fn ensureLinearizableReadWithContext(self: *@This(), request: context_mod.RequestContext) !void {
             try request.ensureActive();
+            if (self.cancel_after_read) self.cancelled.store(true, .release);
         }
         pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: TransitionCommand) !Receipt {
             try std.testing.expect(self.proposal == null);
@@ -74893,6 +74896,10 @@ fn interruptedMetadataProposal(a: std.mem.Allocator, store: *RaftApplyStore, gro
             return .{};
         }
         pub fn waitForTransitionAppliedWithContext(self: *@This(), _: Receipt, request: context_mod.RequestContext) !void {
+            if (self.fail_observation) |allocator| {
+                allocator.fail_index = allocator.alloc_index;
+                return;
+            }
             request.ensureActive() catch |err| {
                 self.interrupted = err == error.Canceled;
                 return err;
@@ -74908,6 +74915,20 @@ fn interruptedMetadataProposal(a: std.mem.Allocator, store: *RaftApplyStore, gro
     const domain = if (@TypeOf(write) == resolver.Write) resolver else lake;
     try std.testing.expectError(error.Canceled, domain.mutateOnService(&service, a, write, context));
     try std.testing.expect(service.proposal == null);
+    service.cancelled.store(false, .release);
+    service.cancel_after_read = true;
+    try std.testing.expectError(error.Canceled, domain.mutateOnService(&service, a, write, context));
+    try std.testing.expect(service.proposal == null);
+    service.cancel_after_read = false;
+    // Lose the read-back allocation after a successful receipt wait.
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    service.fail_observation = &failing;
+    service.cancelled.store(false, .release);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, domain.mutateOnService(&service, failing.allocator(), write, context));
+    try std.testing.expect(failing.has_induced_failure and service.proposal != null);
+    a.free(service.proposal.?);
+    service.proposal = null;
+    service.fail_observation = null;
     service.cancelled.store(false, .release);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, domain.mutateOnService(&service, a, write, context));
     try std.testing.expect(service.interrupted);

@@ -160,7 +160,8 @@ pub const Builder = struct {
             if (i % 4096 == 0) try cancellation.check();
             routing_extra = std.math.add(usize, routing_extra, wire.typeRunReservation(count[0], count[1], self.kinds.values.count())) catch return error.GraphSegmentTooLarge;
         }
-        size = std.math.add(usize, size, try wire.topologyExtensionSize(self.kinds.values.keys(), self.nodes.values.count(), local_edges, body_len, routing_extra)) catch return error.GraphSegmentTooLarge;
+        const layout = try wire.topologyLayout(self.kinds.values.keys(), self.nodes.values.count(), local_edges, body_len, routing_extra, cancellation);
+        size = std.math.add(usize, size, layout.extension) catch return error.GraphSegmentTooLarge;
         if (size > max_bytes) return error.GraphSegmentTooLarge;
         const positions = try self.alloc.alloc([2]usize, node_order.len);
         defer self.alloc.free(positions);
@@ -212,7 +213,7 @@ pub const Builder = struct {
                 try sortChecked([wire.edge_len]u8, records, {}, wireEdgeLess, cancellation);
             }
         }
-        try wire.finishEncoding(self.alloc, bytes, body_len, wire.topologyDirectorySize(self.kinds.values.keys(), self.nodes.values.count(), body_len + local_edges * 8, routing_extra), routing_extra, cancellation);
+        try wire.finishEncoding(self.alloc, bytes, body_len, layout.directory, routing_extra, cancellation);
         return bytes;
     }
 };
