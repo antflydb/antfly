@@ -1,0 +1,7 @@
+rep,mode,prefill_ms,decode_ms,wall_s,local_launches,matched_ids
+0,reviewed,1513,219,4.9646,50,16
+0,async-page-cg,1507,219,5.0172,50,16
+1,async-page-cg,1514,219,4.8933,50,16
+1,reviewed,1513,221,5.0092,50,16
+2,reviewed,1496,220,4.9728,50,16
+2,async-page-cg,1522,220,5.0593,50,16
