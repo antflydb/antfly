@@ -164,6 +164,16 @@ class LicenseHeaderTests(unittest.TestCase):
                     b"// source-sha256: " + hashlib.sha256(source).hexdigest().encode(),
                 )
 
+    def test_preserves_shader_comment_after_single_line_spdx_notice(self):
+        path = Path("example.wgsl")
+        body = "// K is divisible by four.\nstruct Params { k: u32 };\n"
+        notice = "// Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0\n"
+        header = policy.read_header("apache")
+        self.assertEqual(
+            policy.apply_header(notice + body, path, header),
+            policy.render_header(path, header) + body,
+        )
+
     def test_preserves_usage_comments_adjacent_to_full_notice(self):
         path = Path("example.sh")
         usage = "#\n# Usage: example.sh --help\n# More instructions.\n\nexit 0\n"
