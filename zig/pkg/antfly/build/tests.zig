@@ -4466,6 +4466,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // empty local-owner selection or importing a second copy of the engine.
     const run_ordered_rank_tests = addFilteredTestRunArtifactWithRuntimeFilters(b, ordered_tree_tests, &.{"rank cursors"});
     filtered_topk_step.dependOn(&run_ordered_rank_tests.step);
+    const lake_renewal_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/lake_renewal_benchmark.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    test_imports.configure(b, lake_renewal_mod, true, true);
+    const remote_renewals = b.addRunArtifact(b.addTest(.{
+        .root_module = lake_renewal_mod,
+        .filters = &.{"remote lake renewal benchmark"},
+    }));
+    remote_renewals.has_side_effects = true;
+    b.step("remote-lake-renewal-benchmark", "Measure lake renewals against ANTFLY_LAKE_BENCH_URI").dependOn(&remote_renewals.step);
     const lake_refinement_bench_mod = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/lake_refinement_bench_root.zig"),
         .target = target,
