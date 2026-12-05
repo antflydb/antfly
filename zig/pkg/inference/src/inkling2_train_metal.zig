@@ -484,10 +484,34 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
             }
         }
     }
-    const json = try std.json.Stringify.valueAlloc(a, results, .{ .whitespace = .indent_2 });
-    const file = try std.Io.Dir.cwd().createFile(io, output, .{ .exclusive = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, json);
+    try writeScoreReceipt(io, .cwd(), output, results);
+}
+
+fn writeScoreReceipt(io: std.Io, dir: std.Io.Dir, path: []const u8, rows: anytype) !void {
+    var receipt = try dir.createFileAtomic(io, path, .{});
+    defer receipt.deinit(io);
+    var buffer: [8192]u8 = undefined;
+    var stream = receipt.file.writer(io, &buffer);
+    try std.json.Stringify.value(rows, .{ .whitespace = .indent_2 }, &stream.interface);
+    try stream.interface.flush();
+    try receipt.link(io);
+}
+
+test "Inkling score receipt can be retried after failure and preserves a completed result" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const FailedCapture = struct {
+        pub fn jsonStringify(_: @This(), json: *std.json.Stringify) std.Io.Writer.Error!void {
+            try json.write("partial");
+            return error.WriteFailed;
+        }
+    };
+    try std.testing.expectError(error.WriteFailed, writeScoreReceipt(io, tmp.dir, "score.json", FailedCapture{}));
+    try writeScoreReceipt(io, tmp.dir, "score.json", @as(u32, 42));
+    try std.testing.expectError(error.PathAlreadyExists, writeScoreReceipt(io, tmp.dir, "score.json", @as(u32, 0)));
+    var bytes: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("42", try tmp.dir.readFile(io, "score.json", &bytes));
 }
 
 pub fn main(init: std.process.Init) !void {
