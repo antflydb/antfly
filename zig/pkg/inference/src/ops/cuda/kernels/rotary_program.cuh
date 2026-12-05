@@ -3,7 +3,7 @@
 #pragma once
 #include <cuda_bf16.h>
 #include "rotary_frequency_training.cuh"
-enum class antfly_rotary_products { f32, bf16, bf16_source };
+enum class antfly_rotary_products { f32, bf16, bf16_source, f32_fused_left };
 template<antfly_rotary_products Products=antfly_rotary_products::f32>
 __device__ __forceinline__ float antfly_rotary_component(float lo,float hi,float c,float s,bool upper) {
     if constexpr(Products==antfly_rotary_products::bf16_source){
@@ -16,6 +16,11 @@ __device__ __forceinline__ float antfly_rotary_component(float lo,float hi,float
         __nv_bfloat16 a=__float2bfloat16_rn((upper?hi:lo)*c);
         __nv_bfloat16 b=__float2bfloat16_rn((upper?lo:-hi)*s);
         return __bfloat162float(a)+__bfloat162float(b);
+    }else if constexpr(Products==antfly_rotary_products::f32_fused_left){
+        // Preserve the original per-component kernel's contraction when both
+        // halves are written together. Round the right product first.
+        return upper ? __fmaf_rn(lo, s, __fmul_rn(hi, c))
+                     : __fmaf_rn(lo, c, -__fmul_rn(hi, s));
     }else return upper?lo*s+hi*c:lo*c-hi*s;
 }
 

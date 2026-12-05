@@ -34586,11 +34586,16 @@ fn sdpaQwen3VlVision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize
 
 fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.VisionNormRopeParams) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const planned = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        (if (self.gemma4_native_plan) |plan| plan.vision_f16 else false);
-    if ((!self.gemma4_e4b_sm89_qualified and !planned) or self.kernels.gemma4_vision_norm_rope_f32 == null or
-        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
-    if (params.hidden != 768 or params.head_dim != 64 or params.rows == 0 or params.rows > 4 * 3136 or
+    const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
+    const planned = sm121 and (if (self.gemma4_native_plan) |plan| plan.vision_f16 else false);
+    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_NORM_ROPE", true)) return null;
+    const supported = switch (params.head_dim) {
+        64 => params.hidden == 768 and (self.gemma4_e4b_sm89_qualified or planned) and self.kernels.gemma4_vision_norm_rope_f32 != null,
+        72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
+            platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72"),
+        else => false,
+    };
+    if (!supported or params.rows == 0 or params.rows > 4 * 3136 or
         params.stride != 0 or params.start != 0 or params.rotate != 1 or params.weighted != 1 or params.cached_rotary != 0 or
         params.grid_x == 0 or params.grid_y == 0 or
         @as(u64, params.grid_x) * params.grid_y > 3136 or
@@ -34603,12 +34608,12 @@ fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.Visi
     if (source.dtype != .f32 or source.quant_type != null or w.dtype != .f32 or w.quant_type != null) return null;
     const count = try checkedMul(params.rows, params.hidden);
     try ensureCount(source, count);
-    try ensureCount(w, 64);
+    try ensureCount(w, params.head_dim);
     const shape = try dupeShape(self.allocator, source.shape);
     errdefer self.allocator.free(shape);
     var output = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
     errdefer releaseDeviceBuffer(self, &output);
-    try self.kernels.launchGemma4VisionNormRope(&self.ctx, output, source.buffer, w.buffer, params.rows, params.grid_x, params.grid_y, params.eps, params.theta, params.scale);
+    try self.kernels.launchSpatialRmsRopeF32(&self.ctx, output, source.buffer, w.buffer, params.rows, params.head_dim, params.grid_x, params.grid_y, params.eps, params.theta, params.scale);
     self.stats.gemma4_vision_norm_rope_calls += 1;
     return createTensor(self, output, shape, count);
 }

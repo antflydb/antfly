@@ -2930,6 +2930,7 @@ pub const KernelModule = struct {
     linear_q4_0_f32_tc_hmma_bf16: driver_mod.CUfunction = null,
     linear_q4_0_bf16_staged: driver_mod.CUfunction = null,
     gemma4_vision_norm_rope_f32: driver_mod.CUfunction = null,
+    spatial_rms_rope_f32_hd72: driver_mod.CUfunction = null,
     gemma4_vision_attention_registers: driver_mod.CUfunction = null,
     linear_gemma4_q4_0_bf16_raw: driver_mod.CUfunction = null,
     activation_multiply_fused_gate_up_f32: driver_mod.CUfunction = null,
@@ -3103,6 +3104,7 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "paged_score_f16_hd256_warp_per_key") or std.mem.eql(u8, field, "paged_score_f16_hd512_warp_per_key")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "group_routes_u32_tile4096_pad16") or std.mem.eql(u8, field, "routed_gate_up_q4_0_q8_1_mma16x8_f32") or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_mma16x8_f32")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "gemma4_vision_norm_rope_f32")) return "antfly_gemma4_vision_norm_rope_f32";
+        if (std.mem.eql(u8, field, "spatial_rms_rope_f32_hd72")) return "antfly_spatial_rms_rope_f32_hd72";
         if (std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return "antfly_gemma4_vision_attention_registers";
         if (std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return "antfly_linear_gemma4_q4_0_bf16_raw";
         if (std.mem.startsWith(u8, field, "sdpa_f32_hd72_")) return "antfly_" ++ field;
@@ -8458,12 +8460,17 @@ pub const KernelModule = struct {
         const window = @min(seq, radius *| 2 +| 1);
         try launchBlocksShared(self.gliner_encoder_attention_f32 orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(try checkedTensorElements(batch, seq), heads), 128, window * @sizeOf(f32), &params);
     }
-    pub fn launchGemma4VisionNormRope(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, grid_x: usize, grid_y: usize, eps: f32, theta: f32, scale: f32) driver_mod.Error!void {
+    pub fn launchSpatialRmsRopeF32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, head_dim: usize, grid_x: usize, grid_y: usize, eps: f32, theta: f32, scale: f32) driver_mod.Error!void {
         if (rows == 0 or grid_x == 0 or grid_y == 0) return error.InvalidCudaState;
-        const count = try checkedTensorElements(rows, 768);
+        const heads: usize = switch (head_dim) {
+            64 => 12,
+            72 => 16,
+            else => return error.InvalidCudaState,
+        };
+        const count = try checkedTensorElements(rows, heads * head_dim);
         try checkBytes(dst, count);
         try checkBytes(input, count);
-        try checkBytes(weight, 64);
+        try checkBytes(weight, head_dim);
         var dst_ptr = dst.ptr;
         var input_ptr = input.ptr;
         var weight_ptr = weight.ptr;
@@ -8474,7 +8481,12 @@ pub const KernelModule = struct {
         var base = theta;
         var multiplier = scale;
         var params = [_]?*anyopaque{ @ptrCast(&dst_ptr), @ptrCast(&input_ptr), @ptrCast(&weight_ptr), @ptrCast(&rows_u32), @ptrCast(&x), @ptrCast(&y), @ptrCast(&epsilon), @ptrCast(&base), @ptrCast(&multiplier) };
-        try launchBlocks(self.gemma4_vision_norm_rope_f32 orelse return error.CudaKernelUnavailable, ctx, try checkedTensorElements(rows, 12), 64, &params);
+        const chunks = try checkedTensorElements(rows, heads);
+        if (head_dim == 72) {
+            try launchBlocks(self.spatial_rms_rope_f32_hd72 orelse return error.CudaKernelUnavailable, ctx, chunks / 4, 128, &params);
+        } else {
+            try launchBlocks(self.gemma4_vision_norm_rope_f32 orelse return error.CudaKernelUnavailable, ctx, chunks, 64, &params);
+        }
     }
 
     pub fn launchGemma4VisionRegisterAttention(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, mask: buffer_mod.DeviceBuffer, batch: usize, seq: usize) driver_mod.Error!void {
