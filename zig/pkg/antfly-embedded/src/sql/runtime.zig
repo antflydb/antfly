@@ -9964,12 +9964,14 @@ test "SQL constrained partition join preserves every row across shared memory li
     defer compiled.deinit();
     for ([_]usize{ 256 * 1024, 384 * 1024, 512 * 1024 }) |retained_bytes| {
         var quota: MemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 2 * retained_bytes };
-        defer std.debug.assert(quota.live == 0);
-        var result = try execute(quota.allocator(), backend, &compiled, &.{}, .{ .retained_bytes = retained_bytes, .page_rows = 16 });
-        defer result.deinit();
-        try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
-        try std.testing.expectEqualStrings("2000", result.output.rows[0][0].string);
-        try std.testing.expectEqualStrings("1999000", result.output.rows[0][1].string);
-        try std.testing.expect(result.state.budget.peak <= retained_bytes);
+        {
+            var result = try execute(quota.allocator(), backend, &compiled, &.{}, .{ .retained_bytes = retained_bytes, .page_rows = 16 });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.output.rows.len);
+            try std.testing.expectEqualStrings("2000", result.output.rows[0][0].string);
+            try std.testing.expectEqualStrings("1999000", result.output.rows[0][1].string);
+            try std.testing.expect(result.state.budget.peak <= retained_bytes);
+        }
+        try std.testing.expectEqual(@as(usize, 0), quota.live);
     }
 }

@@ -2547,7 +2547,10 @@ const StatefulDistributedShuffleEngine = struct {
         );
         defer coordinator.deinit(self.alloc);
 
-        if (try coordinator.maybeLoadImportedCachedResult(self.job_store, self.alloc, self.source, self.join.right_table)) |cached| {
+        if (try coordinator.maybeLoadImportedCachedResult(self.job_store, self.alloc, self.source, self.join.right_table)) |value| {
+            var cached = value;
+            errdefer cached.deinit(self.alloc);
+            try self.ctx.ensureExecutionDeadline();
             return cached;
         }
 
@@ -2623,7 +2626,11 @@ const StatefulDistributedShuffleEngine = struct {
         };
 
         switch (prepared) {
-            .cached_result => |result| return result,
+            .cached_result => |*result| {
+                errdefer result.deinit(self.alloc);
+                try self.ctx.ensureExecutionDeadline();
+                return result.*;
+            },
             else => {},
         }
 
@@ -4597,6 +4604,7 @@ fn applyNestedJoinToRightHits(
     const plan = try planSupportedJoinExecution(ctx, alloc, parent_table_name, nested_join.*, right_hits, foreign_sources);
     var nested_result = try executeSupportedRightJoinQuery(ctx, job_store, alloc, source, nested_join.*, right_hits, plan, foreign_sources);
     defer nested_result.deinit(alloc);
+    try ctx.ensureExecutionDeadline();
 
     var equality_index: ?EqualityJoinIndex = if (nested_join.operator == .eq and nested_result.hits.len >= 16)
         try EqualityJoinIndex.init(alloc, nested_result.hits, nested_join.right_field, ctx.nativeExecutionDeadline(), ctx.cancellation)
@@ -4619,6 +4627,7 @@ fn applyNestedJoinToRightHits(
         if (source_value.* != .object) return error.InvalidQueryRequest;
         try mergeRightHitIntoSource(alloc, source_value, nested_join.*, effective_matched_right);
     }
+    try ctx.ensureExecutionDeadline();
 }
 
 fn estimateForeignJoinTableStats(
