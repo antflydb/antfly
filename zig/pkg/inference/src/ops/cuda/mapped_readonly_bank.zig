@@ -22,6 +22,9 @@ const HostAdmission = @import("load_plan.zig").PlaneHostAdmission;
 /// Managed loads retain their independently funded host charge until unmap.
 pub const Funding = union(enum) {
     run: *memory.RunBudget,
+    /// The constructor already excluded possible maps from its GPU weight
+    /// estimate. After preparing all maps it reserves the remaining uploads.
+    unplaced: *memory.RunBudget,
     managed: HostAdmission,
 
     fn acquire(self: Funding, bank_bytes: usize, mapped_bytes: usize) ?Charge {
@@ -30,6 +33,12 @@ pub const Funding = union(enum) {
                 if (budget.backend_weight_bytes < bank_bytes) return null;
                 var candidate = budget.*;
                 candidate.release(.{ .kind = .weight, .tier = .backend, .bytes = bank_bytes });
+                const host = candidate.tryReserveWeight(.host, mapped_bytes) catch return null;
+                budget.* = candidate;
+                break :blk .{ .run = .{ .budget = budget, .host = host } };
+            },
+            .unplaced => |budget| blk: {
+                var candidate = budget.*;
                 const host = candidate.tryReserveWeight(.host, mapped_bytes) catch return null;
                 budget.* = candidate;
                 break :blk .{ .run = .{ .budget = budget, .host = host } };
@@ -150,4 +159,23 @@ test "CUDA read-only BF16 bank reclassifies an admitted upload within a unified 
     try std.testing.expectEqual(@as(usize, 4096), budget.host_weight_bytes);
     charge.release();
     try std.testing.expectEqual(@as(usize, 0), budget.host_weight_bytes);
+}
+
+test "CUDA read-only BF16 bank pressure charges cached host pages before fallback uploads" {
+    // Driver free space is 2 pages. Two other pages of model data are already
+    // in the file cache and can be addressed by the GPU without allocating.
+    const page: usize = 4096;
+    var budget = memory.RunBudget.init(.{ .host_limit_bytes = 2 * page, .backend_limit_bytes = 2 * page, .combined_limit_bytes = 4 * page });
+    _ = try budget.tryReserveWeight(.backend, page);
+    const funding: Funding = .{ .unplaced = &budget };
+    var cached = funding.acquire(2 * page, 2 * page).?;
+    try std.testing.expect(funding.acquire(page, page) == null);
+    const fallback = try budget.tryReserveWeight(.backend, page);
+    try std.testing.expectEqual(2 * page, budget.backendTotalBytes());
+    try std.testing.expectEqual(2 * page, budget.hostTotalBytes());
+    try std.testing.expectError(error.MemoryBudgetExceeded, budget.tryReserveWeight(.backend, 1));
+    cached.release();
+    budget.release(fallback);
+    try std.testing.expectEqual(@as(usize, 0), budget.hostTotalBytes());
+    try std.testing.expectEqual(page, budget.backendTotalBytes());
 }

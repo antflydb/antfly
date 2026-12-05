@@ -203,6 +203,30 @@ pub fn cudaGroupedExpertActivation() bool {
     return cudaGroupedExpertTransfers() and arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION");
 }
 
+pub fn cudaMappedBf16ExpertSources() bool {
+    return cudaResidentBf16ExpertSources() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE");
+}
+
+/// Both passes use the same descriptor geometry. The first counts weights
+/// awaiting placement. The second opens eligible mappings before admission
+/// checks driver free memory for the remaining uploads.
+pub fn visitMappedExpertBanks(store: stores.TensorStore, placement: ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.Bf16BankPlacement, compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute) !usize {
+    const primary = store.primaryGgufMapping() orelse return 0;
+    const gguf = store.ggufFile() orelse return error.InvalidCheckpoint;
+    var total: usize = 0;
+    for (gguf.tensors) |tensor| {
+        if (tensor.tensor_type != .known or tensor.tensor_type.known != .BF16 or tensor.dimensions.len != 3) continue;
+        if (!std.mem.endsWith(u8, tensor.name, ".ffn_gate_up_exps.weight") and !std.mem.endsWith(u8, tensor.name, ".ffn_down_exps.weight")) continue;
+        const length = @import("../gguf/tensor_types.zig").byteLen(tensor.tensor_type, tensor.dimensions) orelse return error.InvalidTensorShape;
+        const end = try std.math.add(u64, tensor.data_offset, length);
+        if (end > primary.bytes.len) return error.InvalidCheckpoint;
+        const source = primary.bytes[@intCast(tensor.data_offset)..@intCast(end)];
+        total = try std.math.add(usize, total, source.len);
+        if (placement) |slots| try slots.add(compute, source, primary.bytes, primary.fd, tensor.data_offset);
+    }
+    return total;
+}
+
 const ExpertMatrix = struct {
     resident: ?CT = null,
     bytes: []const u8,

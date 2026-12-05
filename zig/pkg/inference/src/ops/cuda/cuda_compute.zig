@@ -7241,6 +7241,7 @@ pub const CudaCompute = struct {
     decoder_runtime_next_dynamic_slot: usize = 1,
     decoder_runtime_family_state: CudaDecoderRuntimeFamilyState = .{},
     mapped_bf16_funding: ?readonly_bank.Funding = null,
+    prepared_bf16_banks: ?*Bf16BankPlacement = null,
     run_budget: ?*run_memory.RunBudget = null,
     /// Execution scope distinguishes decode cohorts from prefill matrices.
     cooperative_decode_rows: usize = 0,
@@ -12348,13 +12349,46 @@ pub const CudaCompute = struct {
         return result;
     }
 
+    /// Exact immutable banks admitted ahead of a driver-memory check. The CLI
+    /// releases unclaimed entries if media, limits or another weight fails.
+    pub const Bf16BankPlacement = struct {
+        by_source: std.AutoHashMapUnmanaged(usize, CT) = .empty,
+        bytes: usize = 0,
+
+        pub fn add(self: *Bf16BankPlacement, compute: *CudaCompute, source: []const u8, mapping: []const u8, fd: std.posix.fd_t, offset: u64) !void {
+            const key = @intFromPtr(source.ptr);
+            if (self.by_source.contains(key)) return error.InvalidCheckpoint;
+            try self.by_source.ensureUnusedCapacity(compute.allocator, 1);
+            const bank = (try compute.tryMapBf16Bank(source, mapping, fd, offset)) orelse return;
+            self.by_source.putAssumeCapacity(key, bank);
+            self.bytes += source.len;
+        }
+
+        pub fn clear(self: *Bf16BankPlacement, compute: *CudaCompute) void {
+            var iter = self.by_source.valueIterator();
+            while (iter.next()) |bank| freeTensor(compute, bank.*);
+            self.by_source.deinit(compute.allocator);
+            self.* = .{};
+        }
+    };
+
+    pub fn supportsMappedBf16Banks(self: *const CudaCompute) bool {
+        return self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and self.supportsPageableWeightAddresses();
+    }
+
     /// A mapped expert bank requires the same read-only range as the tensor
     /// store, a budgeted source and a coherent host-address-capable CUDA device.
     pub fn tryMapBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: []const u8, fd: std.posix.fd_t, file_offset: u64) !?CT {
         const funding = self.mapped_bf16_funding orelse return null;
-        if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or !self.supportsPageableWeightAddresses()) return null;
         const offset = c_file.mappedSliceOffset(mapping, bytes) orelse return null;
         if (offset != file_offset or bytes.len == 0 or bytes.len % 2 != 0) return null;
+        if (self.prepared_bf16_banks) |placement| {
+            const entry = placement.by_source.get(@intFromPtr(bytes.ptr)) orelse return null;
+            if (tensorFromCt(entry).buffer.len != bytes.len) return error.InvalidCheckpoint;
+            _ = placement.by_source.remove(@intFromPtr(bytes.ptr));
+            return entry;
+        }
+        if (!self.supportsMappedBf16Banks()) return null;
         const count = bytes.len / 2;
         const shape = try dupeShape(self.allocator, &.{@intCast(count)});
         var published = false;
@@ -71419,7 +71453,17 @@ test "CUDA read-only BF16 bank retains a mapped root until the final view retire
     const src = origin.data;
     try std.testing.expect((try compute.tryMapBf16Bank(src, src, origin.fd, 16)) == null);
     const h2d = compute.stats.h2d_bytes;
+    var placement: CudaCompute.Bf16BankPlacement = .{};
+    defer placement.clear(&compute);
+    try placement.add(&compute, src, src, origin.fd, 0);
+    try std.testing.expectEqual(@as(usize, 8), placement.bytes);
+    try std.testing.expectEqual(@as(usize, 0), budget.backend_weight_bytes);
+    try std.testing.expect(placement.by_source.contains(@intFromPtr(src.ptr)));
+    compute.prepared_bf16_banks = &placement;
+    defer compute.prepared_bf16_banks = null;
     const root = (try compute.tryMapBf16Bank(src, src, origin.fd, 0)).?;
+    try std.testing.expectEqual(@as(usize, 0), placement.by_source.count());
+    try std.testing.expect((try compute.tryMapBf16Bank(src, src, origin.fd, 0)) == null);
     var root_live = true;
     defer if (root_live) cb.free(root);
     try std.testing.expectEqual(h2d, compute.stats.h2d_bytes);

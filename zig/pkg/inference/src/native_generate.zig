@@ -8406,8 +8406,33 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
             defer compute.deinit();
             var device = try compute.deviceMemoryInfo();
-            var budget = try admitDiffusionText(plan, opts, device.total_bytes);
-            compute.mapped_bf16_funding = .{ .run = &budget };
+            const decoder = @import("architectures/diffusion_gemma.zig");
+            var placement: @TypeOf(compute).Bf16BankPlacement = .{};
+            var admission_plan = plan;
+            const candidate_bytes = if (decoder.cudaMappedBf16ExpertSources() and compute.supportsMappedBf16Banks())
+                try decoder.visitMappedExpertBanks(store, null, &compute)
+            else
+                0;
+            admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
+            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes);
+            defer {
+                compute.prepared_bf16_banks = null;
+                placement.clear(&compute);
+                compute.mapped_bf16_funding = null;
+            }
+            if (candidate_bytes != 0) {
+                compute.mapped_bf16_funding = .{ .unplaced = &budget };
+                _ = try decoder.visitMappedExpertBanks(store, &placement, &compute);
+                const upload = try std.math.sub(usize, candidate_bytes, placement.bytes);
+                if (budget.tryReserveWeight(.backend, upload)) |_| {} else |_| {
+                    // Rounded host pages can exhaust a tight combined cap.
+                    // Retry the exact-size ordinary plan before rejecting it.
+                    placement.clear(&compute);
+                    budget = try admitDiffusionText(plan, opts, device.total_bytes);
+                }
+                compute.prepared_bf16_banks = &placement;
+                std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
+            }
             if (budget.backendTotalBytes() > device.free_bytes and @import("builtin").os.tag == .linux and
                 @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
                 (try compute.ctx.driver.defaultDeviceMemory()).unified)
@@ -8420,6 +8445,11 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                     remaining -= 1;
                     const tensor = gguf.parsed.tensors[remaining];
                     if (!std.mem.endsWith(u8, tensor.name, "_exps.weight") or tensor.tensor_type != .known or tensor.tensor_type.known != .BF16) continue;
+                    if (placement.by_source.count() != 0) {
+                        const primary = store.ggufMappedArtifactBytes() orelse return error.InvalidCheckpoint;
+                        if (tensor.data_offset >= primary.len) return error.InvalidCheckpoint;
+                        if (placement.by_source.contains(@intFromPtr(primary.ptr + @as(usize, @intCast(tensor.data_offset))))) continue;
+                    }
                     gguf.discardTensorFileCache(tensor.name);
                     device = try compute.deviceMemoryInfo();
                 }
