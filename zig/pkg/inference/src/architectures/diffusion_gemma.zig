@@ -315,10 +315,18 @@ const ExpertMatrix = struct {
             break :blk (try @import("../gguf/quant_codec.zig").materializeDense(allocator, "expert", self.dtype, &shape, raw)) orelse return error.UnsupportedTensorType;
         };
         defer tensor.deinit();
-        const weight = try uploadWeightF32(cb, allocator, &tensor);
-        if (@import("build_options").enable_metal and cb.kind() == .metal)
-            @import("../ops/metal_compute.zig").MetalCompute.markStreamedProjection(weight);
-        return weight;
+        if (@import("build_options").enable_metal and cb.kind() == .metal) {
+            const metal = @import("../ops/metal_compute.zig").MetalCompute;
+            const weight = if (tensor.dtype == .bf16 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_SHARED_EXPERT_WIDEN")) shared: {
+                // Widen the checkpoint bytes into the final Metal allocation.
+                // This removes the second full F32 extent from each expert read.
+                const compute: *metal = @ptrCast(@alignCast(cb.ptr));
+                break :shared try compute.uploadBf16AsSharedF32(&tensor);
+            } else try uploadWeightF32(cb, allocator, &tensor);
+            metal.markStreamedProjection(weight);
+            return weight;
+        }
+        return uploadWeightF32(cb, allocator, &tensor);
     }
 };
 
