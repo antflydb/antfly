@@ -49,6 +49,29 @@ FIXTURES = {
     ),
 }
 
+# Resident GB10 configuration used by the paired 24-second video comparison.
+LONG_VIDEO_PROMPT_SHA256 = (
+    "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3"
+)
+LONG_VIDEO_CUDA_ENV = {
+    "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": "2560",
+    "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS": "1",
+    "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY": "1",
+    "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC": "1",
+    "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY": "required",
+    "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
+    "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "1",
+    "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION": "0",
+    "ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK": "32",
+    "ANTFLY_INFERENCE_CUDA_F16_GQA16_WARP_SPLIT": "1",
+    "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL": "1",
+    "ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL_MIN_ROWS": "256",
+    "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL": "0",
+    "ANTFLY_INFERENCE_CUDA_BF16_MIRROR_MIN_ROWS_DIAGNOSTIC": "256",
+    "ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL": "both",
+    "ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR": "1",
+}
+
 
 def token_digest(ids):
     return hashlib.sha256(
@@ -72,6 +95,13 @@ def token_lines(log):
         if re.fullmatch(r"[0-9 ]+", line)
         for token in line.split()
     ]
+
+
+def llama_timestamp_us(log, event):
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)\.(\d+) I qualify " + event, log)
+    if match:
+        minutes, seconds, millis, micros = map(int, match.groups())
+        return ((60 * minutes + seconds) * 1000 + millis) * 1000 + micros
 
 
 def llama_receipt(log, modality, expected_prompt_sha256=None):
@@ -115,6 +145,10 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
         )
     if language := re.search(r"qualify language_sync_us=(\d+)", log):
         stage_timings["language_sync_us"] = int(language[1])
+    first_chunk = llama_timestamp_us(log, "chunk=0 ")
+    expanded_at = llama_timestamp_us(log, "expanded_positions=")
+    if first_chunk is not None and expanded_at is not None:
+        stage_timings["vision_prefill_us"] = expanded_at - first_chunk
     return dict(
         tokens=len(generated),
         first_token_id=generated[0] if generated else None,
@@ -129,6 +163,7 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
 
 def command(args, engine, kind, n, timing):
     prompt, limit, _ = FIXTURES[kind]
+    long_video = getattr(args, "gb10_24_frame_video", False)
     if kind == "video" and getattr(args, "video_prompt", None) is not None:
         prompt = args.video_prompt
     media = [f"--{kind}", str(getattr(args, kind))]
@@ -165,7 +200,7 @@ def command(args, engine, kind, n, timing):
             "--image-max-tokens",
             str(limit),
             "-c",
-            "4096",
+            "2560" if long_video else "4096",
             "-b",
             "2048",
             "-ub",
@@ -188,6 +223,22 @@ def command(args, engine, kind, n, timing):
     public = entrypoint == "public" or (
         entrypoint == "auto" and args.antfly.name == "antfly"
     )
+    budget = []
+    if long_video:
+        budget = [
+            "--kv-budget-mb",
+            "5120",
+            "--a4b-kv-budget-mb",
+            "2048",
+            "--host-budget-mb",
+            "16384",
+            "--scratch-budget-mb",
+            "16384",
+            "--prefill-chunk-size",
+            "2048",
+            "--a4b-scratch-reserve-mb",
+            "512",
+        ]
     return [
         str(args.antfly),
         *(["inference"] if public else []),
@@ -207,6 +258,7 @@ def command(args, engine, kind, n, timing):
         str(args.backend_mb),
         "--combined-budget-mb",
         str(args.combined_mb),
+        *budget,
         "--temperature",
         "0",
         "--max-tokens",
@@ -228,6 +280,39 @@ def warm_model_files(args):
         with path.open("rb", buffering=0) as source:
             while source.readinto(buffer):
                 pass
+
+
+def verify_long_video_input(args, env):
+    prefix = args.output / "native-video-input"
+    cmd = command(args, "antfly", "video", 1, prefix.with_suffix(".json"))
+    log = prefix.with_suffix(".log")
+    with log.open("w") as target:
+        subprocess.run(
+            cmd,
+            stdout=target,
+            stderr=subprocess.STDOUT,
+            env={**env, "TERMITE_GEN_STAGE_DEBUG": "1"},
+            check=True,
+        )
+    trace = log.read_text()
+    prompt = re.search(
+        r"native_work_ids: .*?kind=prompt count=(\d+) i64le_sha256=([a-f0-9]{64})",
+        trace,
+    )
+    frames = re.search(
+        r"visual prefill expanded_tokens=(\d+) .*?timestamps_us=\{([^}]+)\}", trace
+    )
+    if (
+        not prompt
+        or prompt[2] != args.video_prompt_sha256
+        or not frames
+        or frames[1] != prompt[1]
+        or [int(x) for x in frames[2].split(",")] != [i * 1_000_000 for i in range(24)]
+    ):
+        raise ValueError(
+            f"{log}: native expanded prompt or sampled timestamps differ from the 24-frame fixture"
+        )
+    return {"prompt_positions": int(prompt[1]), "prompt_sha256": prompt[2]}
 
 
 def run_visible(cmd, logfile, diagnostic, env, kind):
@@ -295,8 +380,14 @@ def run_visible(cmd, logfile, diagnostic, env, kind):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("antfly", "llama", "decoder", "projector", "image", "video", "output"):
+    for key in ("antfly", "llama", "decoder", "projector", "video", "output"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--image", type=Path)
+    parser.add_argument(
+        "--gb10-24-frame-video",
+        action="store_true",
+        help="Run only the 24-frame resident CUDA fixture, with a 2560-position KV cache and four-frame projection",
+    )
     parser.add_argument("--backend", choices=("cuda", "metal"), required=True)
     parser.add_argument(
         "--antfly-entrypoint",
@@ -313,8 +404,8 @@ def main():
         "--residency", choices=("resident", "streamed"), default="resident"
     )
     parser.add_argument("--memory-mb", type=int, required=True)
-    parser.add_argument("--backend-mb", type=int, default=20480)
-    parser.add_argument("--combined-mb", type=int, default=40960)
+    parser.add_argument("--backend-mb", type=int)
+    parser.add_argument("--combined-mb", type=int)
     parser.add_argument(
         "--llama-gpu-layers",
         type=int,
@@ -345,6 +436,23 @@ def main():
         help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
+    if args.backend_mb is None:
+        args.backend_mb = 57344 if args.gb10_24_frame_video else 20480
+    if args.combined_mb is None:
+        args.combined_mb = 92160 if args.gb10_24_frame_video else 40960
+    if args.gb10_24_frame_video:
+        if (
+            args.backend != "cuda"
+            or args.residency != "resident"
+            or args.first_visible_token
+        ):
+            parser.error(
+                "--gb10-24-frame-video requires resident CUDA with ordinary timing"
+            )
+        if not args.video_prompt and not args.video_prompt_sha256:
+            args.video_prompt_sha256 = LONG_VIDEO_PROMPT_SHA256
+    elif not args.image:
+        parser.error("--image is required for the image and video fixture suite")
     if args.video_prompt is not None:
         if not args.video_prompt.strip() or not args.video_prompt_sha256:
             parser.error(
@@ -365,6 +473,7 @@ def main():
             parser.error(f"{executable} must be in PATH for llama.cpp video decoding")
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
+    native_env = {**env, **LONG_VIDEO_CUDA_ENV} if args.gb10_24_frame_video else env
     path = args.output / "runs.jsonl"
     completed = {}
     if args.resume:
@@ -374,23 +483,29 @@ def main():
                 raise ValueError(f"duplicate receipt for {record['case']}")
             completed[record["case"]] = record
     with path.open("a" if args.resume else "x") as records:
+        native_input = (
+            verify_long_video_input(args, native_env)
+            if args.gb10_24_frame_video
+            else {}
+        )
         for n in dict.fromkeys(args.output_tokens):
             for rep in range(args.rounds):
-                for kind in FIXTURES:
+                for kind in ("video",) if args.gb10_24_frame_video else FIXTURES:
                     for engine in (
                         ("antfly", "llama") if rep % 2 == 0 else ("llama", "antfly")
                     ):
                         case = f"{kind}-{n}-{rep}-{engine}"
                         timing = args.output / (case + ".json")
                         cmd = command(args, engine, kind, n, timing)
+                        process_env = native_env if engine == "antfly" else env
                         if args.first_visible_token and engine == "antfly":
                             cmd.append("--stream")
                         if case in completed:
                             record = completed[case]
                             if (
-                                engine == "llama"
+                                (engine == "llama" or args.gb10_24_frame_video)
                                 and kind == "video"
-                                and record["prompt_sha256"]
+                                and record.get("prompt_sha256")
                                 != (args.video_prompt_sha256 or FIXTURES[kind][2])
                             ):
                                 raise ValueError(
@@ -416,7 +531,7 @@ def main():
                         visibility = {}
                         if args.first_visible_token:
                             elapsed, visibility = run_visible(
-                                cmd, logfile, diagnostic, env, kind
+                                cmd, logfile, diagnostic, process_env, kind
                             )
                         else:
                             with logfile.open("w") as out, diagnostic.open("w") as err:
@@ -425,7 +540,7 @@ def main():
                                     cmd,
                                     stdout=out,
                                     stderr=err if engine == "llama" else out,
-                                    env=env,
+                                    env=process_env,
                                 )
                                 elapsed = time.monotonic() - start
                             run.check_returncode()
@@ -439,6 +554,7 @@ def main():
                         else:
                             data = json.loads(timing.read_text())
                             metrics = dict(
+                                **native_input,
                                 tokens=len(data["token_ids"]),
                                 first_token_id=next(iter(data["token_ids"]), None),
                                 timing_ms=data["timing_ms"],
