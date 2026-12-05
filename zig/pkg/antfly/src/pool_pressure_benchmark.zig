@@ -355,9 +355,7 @@ test "storage contention benchmark SQL leased output" {
             try producer.await(io);
             us.* = micros(io, start);
             try std.testing.expectEqual(@as(usize, 8), rows);
-            if (distinct) {
-                try std.testing.expect(pipe.json_hash_bytes >= 8 * 65536);
-            } else try std.testing.expectEqual(@as(usize, 65536), pipe.json_hash_bytes);
+            try std.testing.expectEqual(@as(usize, if (distinct) 8 * 65536 else 65536), pipe.json_hash_bytes);
         }
         std.mem.sort(i64, &times, {}, std.sort.asc(i64));
         std.debug.print("leased-output distinct={} rows=8 cell_bytes=65536 median_us={d} allocs_per_batch={d} allocated_bytes_per_batch={d}\n", .{ distinct, times[15], meter.allocations / times.len, meter.allocated_bytes / times.len });

@@ -110,56 +110,63 @@ pub const Pipe = struct {
         if (values.len() != keys.len() or values.len() != ordinals.len) return error.InvalidSqlBackendResponse;
         var begin: usize = 0;
         while (begin < values.len()) {
+            const end = begin + @min(64, values.len() - begin);
+            try self.appendWindow(values, keys, ordinals, begin, end);
+            begin = end;
+        }
+    }
+    /// Source identities remain valid across block flushes within this
+    /// immutable producer window. Destination payload pointers do not.
+    fn appendWindow(self: *Pipe, values: Batch, keys: Batch, ordinals: []const u64, start: usize, end: usize) !void {
+        const control: @import("typed_store.zig").WidenControl = .{ .ptr = self.manager.context, .check = self.manager.checkpoint };
+        var value_memo = Store.JsonLease.initControlled(self.manager.allocator(), control);
+        defer value_memo.deinit();
+        var key_memo = Store.JsonLease.initControlled(self.manager.allocator(), control);
+        defer key_memo.deinit();
+        defer self.json_hash_bytes +|= value_memo.hashed_bytes +| key_memo.hashed_bytes;
+        var work = std.heap.ArenaAllocator.init(self.manager.allocator());
+        defer work.deinit();
+        var begin = start;
+        while (begin < end) {
             try self.manager.check();
             if (self.pending == null) {
                 self.pending = try Block.create(self.manager.allocator());
                 self.pending.?.target = self.block_bytes;
             }
-            const count = try self.appendCohort(values, keys, ordinals, begin);
-            begin += count;
-            if (begin < values.len() or self.pending.?.bytes >= self.pending.?.target or self.pending.?.ordinals.items.len >= 64) try self.flush();
-        }
-    }
-    /// A memo is scoped to both this producer lease and destination block.
-    /// Counting generations are fresh for each fitting-prefix attempt, while
-    /// hash resolutions and accepted owned payloads survive within the cohort.
-    fn appendCohort(self: *Pipe, values: Batch, keys: Batch, ordinals: []const u64, begin: usize) !usize {
-        const block = self.pending.?;
-        var work = std.heap.ArenaAllocator.init(self.manager.allocator());
-        defer work.deinit();
-        var value_memo = Store.JsonLease.initControlled(self.manager.allocator(), .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
-        defer value_memo.deinit();
-        var key_memo = Store.JsonLease.initControlled(self.manager.allocator(), .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
-        defer key_memo.deinit();
-        defer self.json_hash_bytes +|= value_memo.hashed_bytes +| key_memo.hashed_bytes;
-        var consumed: usize = 0;
-        while (begin + consumed < values.len() and block.ordinals.items.len < 64) {
-            var count = @min(values.len() - begin - consumed, 64 - block.ordinals.items.len);
-            while (true) {
-                _ = work.reset(.retain_capacity);
-                const a = work.allocator();
-                const positions = try a.alloc(usize, count);
-                for (positions, begin + consumed..) |*position, row| position.* = row;
-                const selected = try values.select(a, positions);
-                const selected_keys = try keys.select(a, positions);
-                const bytes = try block.appendBytes(selected, selected_keys, count, &value_memo, &key_memo);
-                if (bytes > block.target -| block.bytes) {
-                    if (count > 1) {
-                        count = @max(1, count / 2);
-                        continue;
+            const block = self.pending.?;
+            fill: while (begin < end and block.ordinals.items.len < 64 and block.bytes < block.target) {
+                var count = @min(end - begin, 64 - block.ordinals.items.len);
+                while (true) {
+                    _ = work.reset(.retain_capacity);
+                    const a = work.allocator();
+                    const positions = try a.alloc(usize, count);
+                    for (positions, begin..) |*position, row| position.* = row;
+                    const selected = try values.select(a, positions);
+                    const selected_keys = try keys.select(a, positions);
+                    const bytes = try block.appendBytes(selected, selected_keys, count, &value_memo, &key_memo);
+                    if (bytes > block.target -| block.bytes) {
+                        if (count > 1) {
+                            count = @max(1, count / 2);
+                            continue;
+                        }
+                        if (block.ordinals.items.len != 0) break :fill;
+                        // Permit one oversized row plus a bounded metadata window;
+                        // duplicates can share it, distinct payloads cannot grow it.
+                        block.target = bytes +| self.block_bytes;
                     }
-                    if (block.ordinals.items.len != 0) return consumed;
-                    // Permit one oversized row plus a bounded metadata window;
-                    // duplicates can share it, distinct payloads cannot grow it.
-                    block.target = bytes +| self.block_bytes;
+                    try block.appendBatch(selected, selected_keys, ordinals[begin..][0..count], bytes, &value_memo, &key_memo);
+                    begin += count;
+                    break;
                 }
-                try block.appendBatch(selected, selected_keys, ordinals[begin + consumed ..][0..count], bytes, &value_memo, &key_memo);
-                consumed += count;
-                break;
             }
-            if (block.bytes >= block.target) break;
+            if (begin < end or block.bytes >= block.target or block.ordinals.items.len >= 64) {
+                if (begin < end) {
+                    value_memo.forgetOwned();
+                    key_memo.forgetOwned();
+                }
+                try self.flush();
+            }
         }
-        return consumed;
     }
     /// Join padding is written column by column; concatenated Datum rows are
     /// needed only when a residual expression actually evaluates them.
@@ -386,16 +393,16 @@ test "SQL native worker cohorts share oversized payloads and bound distinct rows
             const key_rows: [64][]const @import("scalar.zig").Datum = @splat(&.{});
             const ordinals: [64]u64 = @splat(0);
             if (distinct) {
-                pipe.pending = try Block.create(manager.allocator());
-                pipe.pending.?.target = pipe.block_bytes;
-                const consumed = try pipe.appendCohort(values, .{ .rows = &key_rows }, &ordinals, 0);
-                try std.testing.expectEqual(@as(usize, 1), consumed);
-                try std.testing.expectEqual(@as(usize, 1), pipe.pending.?.ordinals.items.len);
-                try std.testing.expect(pipe.pending.?.bytes <= pipe.pending.?.target);
+                try pipe.appendBatch(values, .{ .rows = &key_rows }, &ordinals);
                 pipe.finish(null);
-                const view = (try pipe.nextBatch(64)).?;
-                defer view.deinit();
-                try std.testing.expectEqual(@as(usize, 1), view.count);
+                const first = (try pipe.nextBatch(64)).?;
+                defer first.deinit();
+                try std.testing.expectEqual(@as(usize, 1), first.count);
+                const second = (try pipe.nextBatch(64)).?;
+                defer second.deinit();
+                try std.testing.expectEqual(@as(usize, 63), second.count);
+                try std.testing.expectEqualStrings(fixture.distinct.?, (try second.values().encodedJson(0, 0)).?);
+                try std.testing.expectEqual(fixture.text.len * 2, pipe.json_hash_bytes);
             } else {
                 try pipe.appendBatch(values, .{ .rows = &key_rows }, &ordinals);
                 pipe.finish(null);
