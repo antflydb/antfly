@@ -59,6 +59,35 @@
         ],
         "median": 0.11973055839538574
       }
+    },
+    "explicit_cublas_abi": {
+      "symbol": "cublasSgemmStridedBatched",
+      "library": "libcublas.so.13",
+      "math_mode": 0,
+      "workspace_bytes": 33554432,
+      "ops": [
+        "N",
+        "T"
+      ],
+      "mnk": [
+        1152,
+        70,
+        630
+      ],
+      "leading_dimensions": [
+        1152,
+        70,
+        1152
+      ],
+      "stride_elements": [
+        725760,
+        44100,
+        80640
+      ],
+      "batches": 4,
+      "different_upstream": 0,
+      "different_native": 305,
+      "published_sha256": "e6ae8e432a975b5743d72f8ea395e37b260c6e847cb4288c2c6944a08b10ed28"
     }
   },
   "native_qualification": {}
