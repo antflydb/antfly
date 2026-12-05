@@ -3942,7 +3942,7 @@ fn appendGroupLocalUnmatchedRightJoinHits(
             scanned_hits += search_result.hits.len;
             if (search_result.total_hits_relation == .exact and scanned_hits >= search_result.total_hits) break;
             try requireStampedJoinFollowupRequest(query_req);
-            query_req.offset = @intCast(scanned_hits);
+            query_req.offset = std.math.cast(u32, scanned_hits) orelse return error.UnsupportedQueryRequest;
             continue;
         }
 
@@ -3966,9 +3966,10 @@ fn appendGroupLocalUnmatchedRightJoinHits(
         scanned_hits += hits_ptr.items.len;
         if (page_total_hits.relation == .exact and scanned_hits >= page_total_hits.value) break;
         try requireStampedJoinFollowupRequest(query_req);
-        query_req.offset = @intCast(scanned_hits);
+        query_req.offset = std.math.cast(u32, scanned_hits) orelse return error.UnsupportedQueryRequest;
     }
 
+    if (scanned_hits < (total_hits orelse 0)) return error.DistributedQueryUnavailable;
     return total_hits orelse 0;
 }
 
@@ -4538,16 +4539,15 @@ fn loadRightJoinQueryAlloc(
         var parsed = try executeRightJoinQueryParsedAlloc(ctx, alloc, source, join, query_value.*, nested_foreign_leaf_join);
         errdefer parsed.deinit();
         const rows = try queryHitsArrayPtr(&parsed.value);
-        if (!followup) {
-            const total = try queryExactTotalHits(parsed.value);
-            if (!explicit_limit and rows.items.len < total) {
-                if (query_value.* != .object) return error.InternalFailure;
-                const limit = query_value.object.getPtr("limit") orelse return error.InternalFailure;
-                limit.* = .{ .integer = @intCast(total) };
-                parsed.deinit();
-                followup = true;
-                continue;
-            }
+        const total = try queryExactTotalHits(parsed.value);
+        if (!explicit_limit and rows.items.len < total) {
+            if (followup) return error.DistributedQueryUnavailable;
+            if (query_value.* != .object) return error.InternalFailure;
+            const limit = query_value.object.getPtr("limit") orelse return error.InternalFailure;
+            limit.* = .{ .integer = @intCast(total) };
+            parsed.deinit();
+            followup = true;
+            continue;
         }
         if (nested_foreign_leaf_join) {
             try applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, parsed.arena.allocator(), rows.items, join.nested_join.?, foreign_sources);
@@ -6698,7 +6698,8 @@ fn appendGroupLocalJoinHits(
         var result = value;
         defer result.deinit();
         if (!explicit_limit and result.total_hits_relation != .exact) return error.UnsupportedQueryRequest;
-        if (!followup and !explicit_limit and result.hits.len < result.total_hits) {
+        if (!explicit_limit and result.hits.len < result.total_hits) {
+            if (followup) return error.DistributedQueryUnavailable;
             if (query_req.identity_read_generation == null) query_req.identity_read_generation = result.identity_read_generation;
             try requireStampedJoinFollowupRequest(query_req);
             query_req.limit = result.total_hits;
@@ -6714,14 +6715,13 @@ fn appendGroupLocalJoinHits(
         var parsed = value;
         defer parsed.deinit();
         const rows = try queryHitsArrayPtr(&parsed.value);
-        if (!followup) {
-            const total = try queryExactTotalHits(parsed.value);
-            if (!explicit_limit and rows.items.len < total) {
-                try requireStampedJoinFollowupRequest(query_req);
-                query_req.limit = std.math.cast(u32, total) orelse return error.UnsupportedQueryRequest;
-                followup = true;
-                continue;
-            }
+        const total = try queryExactTotalHits(parsed.value);
+        if (!explicit_limit and rows.items.len < total) {
+            if (followup) return error.DistributedQueryUnavailable;
+            try requireStampedJoinFollowupRequest(query_req);
+            query_req.limit = std.math.cast(u32, total) orelse return error.UnsupportedQueryRequest;
+            followup = true;
+            continue;
         }
         try appendClonedJsonHitsToArray(alloc, hits, rows.items);
         return true;
@@ -7640,6 +7640,7 @@ test "distributed join unmatched worker pages group-local right hits" {
 
     const FakeReads = struct {
         calls: usize = 0,
+        truncate: bool = false,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
@@ -7688,7 +7689,7 @@ test "distributed join unmatched worker pages group-local right hits" {
 
             const total_hits: usize = unmatched_right_join_group_chunk_limit + 2;
             const start: usize = req.offset;
-            const end: usize = @min(total_hits, start + req.limit);
+            const end: usize = if (self.truncate and start > 0) start else @min(total_hits, start + req.limit);
 
             const hits = try alloc.alloc(db_mod.types.SearchHit, end - start);
             var initialized: usize = 0;
@@ -7740,6 +7741,9 @@ test "distributed join unmatched worker pages group-local right hits" {
         "User 129",
         extractJoinValueFromHit(response.hits[response.hits.len - 1], "customers.name").?.string,
     );
+    reads = .{ .truncate = true };
+    try std.testing.expectError(error.DistributedQueryUnavailable, executeJoinUnmatchedLocal(ctx_source.ctx(), alloc, reads.source(), 201, "customers", body));
+    try std.testing.expectEqual(@as(usize, 2), reads.calls);
 }
 
 test "distributed join follow-up pagination requires stamped identity request" {
@@ -7751,6 +7755,7 @@ test "distributed join group-local hit pagination reuses structured search gener
     const FakeReads = struct {
         calls: usize = 0,
         fail_followup: bool = false,
+        short_followup: bool = false,
         query_fallback_called: bool = false,
 
         fn source(self: *@This()) table_reads.TableReadSource {
@@ -7799,7 +7804,7 @@ test "distributed join group-local hit pagination reuses structured search gener
             self.calls += 1;
 
             const total_hits: usize = 12;
-            const count: usize = if (req.limit >= total_hits) total_hits else 10;
+            const count: usize = if (req.limit >= total_hits and !self.short_followup) total_hits else 10;
             const hits = try alloc.alloc(db_mod.types.SearchHit, count);
             var initialized: usize = 0;
             errdefer {
@@ -7849,24 +7854,29 @@ test "distributed join group-local hit pagination reuses structured search gener
     try std.testing.expectEqualStrings("User 11", hits.items[11].object.get("_source").?.object.get("name").?.string);
     reads = .{ .fail_followup = true };
     try std.testing.expectError(error.ReadFailed, appendGroupLocalJoinHits(.{ .ptr = &reads, .vtable = undefined }, alloc, reads.source(), 301, "customers", .{}, false, &hits));
+    reads = .{ .short_followup = true };
+    try std.testing.expectError(error.DistributedQueryUnavailable, appendGroupLocalJoinHits(.{ .ptr = &reads, .vtable = undefined }, alloc, reads.source(), 301, "customers", .{}, false, &hits));
     try std.testing.expectEqual(@as(usize, 12), hits.items.len);
 }
 
 test "distributed join group-local hit pagination releases partial JSON on a failed follow-up" {
     const Fixture = struct {
         calls: usize = 0,
+        short_followup: bool = false,
         fn query(raw: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
-            if (self.calls == 1) return .{
+            if (self.calls > 1) {
+                try std.testing.expectEqual(@as(?u64, 9), req.identity_read_generation);
+                try std.testing.expectEqual(@as(u32, 12), req.limit);
+                if (!self.short_followup) return .{ .json = try a.dupe(u8, "{") };
+            }
+            return .{
                 .identity_read_generation = 9,
                 .json = try a.dupe(u8,
                     \\{"responses":[{"hits":{"total":{"value":12,"relation":"exact"},"hits":[{}]}}]}
                 ),
             };
-            try std.testing.expectEqual(@as(?u64, 9), req.identity_read_generation);
-            try std.testing.expectEqual(@as(u32, 12), req.limit);
-            return .{ .json = try a.dupe(u8, "{") };
         }
     };
     const a = std.testing.allocator;
@@ -7875,6 +7885,9 @@ test "distributed join group-local hit pagination releases partial JSON on a fai
     var hits = std.json.Array.init(a);
     defer hits.deinit();
     try std.testing.expectError(error.InternalFailure, appendGroupLocalJoinHits(.{ .ptr = &fixture, .vtable = undefined }, a, source, 1, "right", .{}, false, &hits));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture = .{ .short_followup = true };
+    try std.testing.expectError(error.DistributedQueryUnavailable, appendGroupLocalJoinHits(.{ .ptr = &fixture, .vtable = undefined }, a, source, 1, "right", .{}, false, &hits));
     try std.testing.expectEqual(@as(usize, 2), fixture.calls);
     try std.testing.expectEqual(@as(usize, 0), hits.items.len);
 }
