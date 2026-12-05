@@ -2577,6 +2577,7 @@ pub const KernelModule = struct {
     add_weighted_scalars_f32: driver_mod.CUfunction = null,
     linear_f32: driver_mod.CUfunction = null,
     linear_f32_tree_k2816: driver_mod.CUfunction = null,
+    linear_f32_m32n32k32_k2816_n128: driver_mod.CUfunction = null,
     linear_f32_tiled: driver_mod.CUfunction = null,
     linear_bf16_weight_f32_tiled: driver_mod.CUfunction = null,
     linear_f16_weight_f32_tiled: driver_mod.CUfunction = null,
@@ -3087,7 +3088,7 @@ pub const KernelModule = struct {
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
-        if (std.mem.eql(u8, field, "linear_f32_tree_k2816")) return "antfly_" ++ field;
+        if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "rms_norm_f32_register_2816") or std.mem.eql(u8, field, "rms_norm_add_f32_register_2816") or
             std.mem.eql(u8, field, "rms_norm_triple_f32_register_2816") or
@@ -3269,6 +3270,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
+        if (std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
@@ -4953,6 +4955,16 @@ pub const KernelModule = struct {
         var arguments: launch_abi.ArgumentsFor("LINEAR_F32") = .{ .dst = dst.ptr, .input = input.ptr, .weight = weight.ptr, .rows = try toU32(rows), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("LINEAR_F32", &arguments);
         try launch1d(self.linear_f32, ctx, out_count, &params);
+    }
+
+    pub fn launchLinearF32M32N32K32(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize) driver_mod.Error!void {
+        const function = self.linear_f32_m32n32k32_k2816_n128 orelse return error.CudaKernelUnavailable;
+        try checkBytes(dst, try checkedTensorElements(rows, 128));
+        try checkBytes(input, try checkedTensorElements(rows, 2816));
+        try checkBytes(weight, 128 * 2816);
+        var args: launch_abi.ArgumentsFor("LINEAR_F32") = .{ .dst = dst.ptr, .input = input.ptr, .weight = weight.ptr, .rows = try toU32(rows), .in_dim = 2816, .out_dim = 128 };
+        var params = launch_abi.fieldsFor("LINEAR_F32", &args);
+        try launch2d(function, ctx, 4, (rows + 31) / 32, 256, &params);
     }
 
     pub fn launchLinearF32Tiled(

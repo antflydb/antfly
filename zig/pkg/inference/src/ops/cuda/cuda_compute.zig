@@ -1332,6 +1332,7 @@ pub const RuntimeStats = struct {
     a4b_decode_calls: u64 = 0,
     a4b_prefill_calls: u64 = 0,
     a4b_prefill_plane_calls: u64 = 0,
+    a4b_router_f32_prefill_calls: u64 = 0,
     a4b_compact_down_hits: u64 = 0,
     a4b_compact_down_fallbacks: u64 = 0,
     a4b_exact_lm_head_hits: u64 = 0,
@@ -29114,6 +29115,13 @@ fn linearF32NoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, inpu
         const blas = try trainingBlas(self);
         try blas.linear(self.ctx.stream, @ptrFromInt(device.ptr), @ptrFromInt(input_tensor.buffer.ptr), @ptrFromInt(weight_tensor.buffer.ptr), rows, in_dim, out_dim, false);
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_blas, .none, .none, rows, in_dim, out_dim, 0);
+    } else if (self.a4b_runtime != null and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        rows >= 256 and in_dim == 2816 and out_dim == 128 and self.kernels.linear_f32_m32n32k32_k2816_n128 != null and
+        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F32_ROUTER_PREFILL"))
+    {
+        try self.kernels.launchLinearF32M32N32K32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows);
+        self.stats.a4b_router_f32_prefill_calls +|= 1;
+        self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .f32_cuda, .none, .none, rows, in_dim, out_dim, 0);
     } else if (try tryCublasLtF32Linear(self, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim)) {
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
     } else if (cudaF32LinearTiledEnabled() and rows <= 16 and in_dim >= 512 and
