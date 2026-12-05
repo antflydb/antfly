@@ -238,6 +238,12 @@
       "different_words": 36265,
       "native_sha256": "b95135be4fd4a0b5db8913a595e2d3369f151d20f1dbff4f9d848d3a03e20539",
       "upstream_sha256": "580fad995be0ee7adc0802a48b081908843c4bdcc77acd61cb96f01780716f94"
+    },
+    "reverse": {
+      "count": 720896,
+      "different_words": 36265,
+      "native_sha256": "39d3db593190a24207509dd17a28431db4b152e60599b41d882595a465354a1c",
+      "upstream_sha256": "14fee55ee2fde060c02899dc49b07a54c9196c8afdd0750b4808c8243307f71e"
     }
   },
   "timing_scope": "Focused cold process. First-refinement elapsed includes checkpoint loading, projection, one refinement, full 67M-logit comparison and teardown. Process RSS excludes uncounted device buffers. Hardware timings in kernel_resources are CUDA-event medians over seven alternating trials.",
@@ -893,6 +899,7 @@
       }
     },
     "reverse": {
+      "projector_relative_l2": 0.000645,
       "elements": 67108864,
       "differing_elements": 66421854,
       "max_abs": 15.060159683227539,
