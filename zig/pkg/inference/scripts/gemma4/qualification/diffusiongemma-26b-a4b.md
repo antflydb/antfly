@@ -890,6 +890,21 @@ ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT="$FIXTURE" \
 
 The production CUDA model repeated the canonical test using the single opt-in. All 67,108,864 FP32 logits matched Transformers bit-for-bit, including 256/256 matching argmaxes. Both arrays had SHA-256 `ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76`. The focused test exercised the real model loader, prompt cache and refinement method with native cuBLAS and Antfly CUDA kernels. The whole test process, including checkpoint loading and comparison, took 99.58 s and peaked at 5,378,924 KiB RSS. [Executable and numerical receipt](diffusiongemma-cuda-native-reference.json)
 
+### Public CUDA CLI first refinement
+
+The combined public `antfly` on Glowworm (SHA-256 `d13d40f64b60afed2d09a93add2e0b8045d25ea9e6daaab17c20d5ba57726649`) answered the Paris prompt using native BF16 and source arithmetic. The 22-token prompt and initial 256-token canvas came directly from the CLI. Transformers ran the same IDs through the original sharded Google checkpoint on the same GPU. All **67,108,864 FP32 words** matched (relative L2 0, SHA-256 `0ad7d94c351237c8f046de03b95278424d4e7eef7dd2ffb681ed56cecbf8be70`). The CLI committed five IDs on the second pass and stopped at EOS. Including model load and the 256 MiB diagnostic dump, internal total time was 67.556 s and process peak RSS was 5.607 GB. The preceding public binary on its ordinary path returned the same five IDs and all 256 first-pass argmaxes, with relative logit error 0.235606. [Logit hashes, output IDs, memory and per-stage receipts](diffusiongemma-cuda-public-first-pass.json)
+
+```sh
+ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1 \
+TERMITE_METAL_DUMP_GENERATE_LOGITS_F32="$scratch/paris" \
+  antfly inference generate "$model_dir" 'What is the capital of France? Give just the city name.' \
+    --backend cuda --mode eager --max-tokens 16 --print-token-ids \
+    --print-prompt-token-ids --print-finish-reason --json-timing "$scratch/timing.json"
+python3 zig/pkg/inference/scripts/gemma4/capture_diffusiongemma_streamed_reference.py \
+  "$checkpoint" "$checkpoint" "$scratch/paris.0.diffusion-ids.json" "$scratch/reference.safetensors" \
+  --device cuda:0 --native-logits "$scratch/paris.0.diffusion.f32"
+```
+
 ### Same-device CUDA multimodal first refinements
 
 The source-arithmetic option passed the canonical text check. On the 287-token invoice the complete first-pass error was 0.259109 against the CUDA BF16 oracle, compared with 0.265191 in ordinary mode. Both matched all 256 argmaxes. Substituting the checkpoint's own 270 projected rows reduced the error to 0.192580. All 30 encoder layer outputs then matched bit-for-bit. The first differing decoder output was layer 5, where 17,614 of 720,896 values differed across 35 canvas positions. Within the first encoder layer all measured operands match, including all 1,317,904 attention scores and probabilities. [Reference tensors, hashes and numerical controls](diffusiongemma-cuda-multimodal-first-pass.json)
