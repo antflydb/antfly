@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const memory = @import("../runtime/tier/memory.zig");
 const Submission = @import("../execution/submission.zig").Scope;
 const PendingSubmission = @import("../execution/submission.zig").Pending;
 const std = @import("std");
@@ -371,6 +372,18 @@ pub fn encodeProjectedVideoWithSession(
     grow_automatic_scratch: bool,
     session: ?@import("../backends/session.zig").Session,
 ) !ProjectedVideo {
+    return encodeProjectedVideoWithBudget(cb, allocator, projector, bytes, grow_automatic_scratch, session, null);
+}
+
+pub fn encodeProjectedVideoWithBudget(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    projector: *ProjectorStore,
+    bytes: []const u8,
+    grow_automatic_scratch: bool,
+    session: ?@import("../backends/session.zig").Session,
+    run_budget: ?*memory.RunBudget,
+) !ProjectedVideo {
     if (comptime !@import("build_options").enable_cuda or @import("builtin").os.tag != .linux) return error.UnsupportedVideoBackend;
     if (cb.kind() != .cuda or !cb.supportsCopyRows2D()) return error.UnsupportedVideoBackend;
     const video = @import("../ops/cuda/video.zig");
@@ -387,18 +400,38 @@ pub fn encodeProjectedVideoWithSession(
     var cfg = try parseConfig(&projector.gguf.parsed);
     cfg.max_image_tokens = video_tokens_per_frame;
     const max_frames = @import("antfly_video").packet_sampling.gemma4_max_frames;
+    var batch_charge: ?memory.Estimate = null;
+    defer if (batch_charge) |estimate| run_budget.?.releaseEstimate(estimate);
     var batch_permit: ?@import("../backends/session.zig").RunPermit = null;
     defer if (batch_permit) |*permit| {
         compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         permit.deinit();
     };
+    const max_video_batch = 4;
+    var batch_capacity: usize = 1;
     if (session) |source| {
         if (!cfg.direct_unified and cudaNativePlanSelected(cb)) {
-            const patches = try std.math.mul(usize, cfg.maxPatchCount(), 2);
             const patch_width = try std.math.mul(usize, cfg.patch_size, cfg.patch_size * 3);
-            const ingress_bytes = try std.math.mul(usize, patches, try std.math.mul(usize, patch_width, 2 * @sizeOf(f32)));
-            const scratch = try std.math.add(usize, ingress_bytes, try imageScratchBytes(cfg, patches));
-            batch_permit = source.withAdmissionControl(cb.execution_control).admitRetainedMedia(0, scratch) catch null;
+            const bytes_per_patch = try std.math.mul(usize, patch_width, 2 * @sizeOf(f32));
+            var capacity: usize = if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR")) max_video_batch else 2;
+            while (capacity >= 2) : (capacity /= 2) {
+                const patches = try std.math.mul(usize, cfg.maxPatchCount(), capacity);
+                const ingress_bytes = try std.math.mul(usize, patches, bytes_per_patch);
+                const scratch = try std.math.add(usize, ingress_bytes, try imageScratchBytes(cfg, patches));
+                if (capacity > 2) if (run_budget) |budget| {
+                    const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = scratch, .scratch_tier = .backend };
+                    budget.reserveEstimate(estimate) catch continue;
+                    batch_charge = estimate;
+                };
+                batch_permit = source.withAdmissionControl(cb.execution_control).admitRetainedMedia(0, scratch) catch {
+                    if (batch_charge) |estimate| run_budget.?.releaseEstimate(estimate);
+                    batch_charge = null;
+                    try cb.checkExecutionControl();
+                    continue;
+                };
+                batch_capacity = capacity;
+                break;
+            }
         }
     }
     const State = struct {
@@ -414,7 +447,7 @@ pub fn encodeProjectedVideoWithSession(
         count: usize = 0,
         rows: usize = 0,
         planned_frames: usize = 0,
-        pending: [2]PendingFrame = undefined,
+        pending: [max_video_batch]PendingFrame = undefined,
         pending_count: usize = 0,
         geometry: ?Geometry = null,
         capacity: usize,
@@ -438,7 +471,7 @@ pub fn encodeProjectedVideoWithSession(
             const patch_rows = g.grid_x * g.grid_y;
             const patch_width = self.cfg.patch_size * self.cfg.patch_size * 3;
             const patches = if (count == 1) self.pending[0].patches else joined: {
-                const merged = (try self.cb.allocUninitF32Shape(&.{ @intCast(2 * patch_rows), @intCast(patch_width) })) orelse return error.UnsupportedVideoBackend;
+                const merged = (try self.cb.allocUninitF32Shape(&.{ @intCast(count * patch_rows), @intCast(patch_width) })) orelse return error.UnsupportedVideoBackend;
                 errdefer self.cb.free(merged);
                 for (self.pending[0..count], 0..) |entry, slot| {
                     if (!try self.cb.copyRows2D(self.allocator, merged, slot * patch_rows, entry.patches, 0, patch_rows, patch_width))
@@ -505,7 +538,7 @@ pub fn encodeProjectedVideoWithSession(
     };
     const staging_event = try compute.ctx.createStreamEvent();
     defer _ = compute.ctx.driver.fns.cuEventDestroy(staging_event);
-    var state = State{ .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = if (batch_permit != null) 2 else 1 };
+    var state = State{ .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = batch_capacity };
     defer if (state.preprocess) |*preprocess| preprocess.deinit();
     defer {
         for (state.pending[0..state.pending_count]) |entry| cb.free(entry.patches);

@@ -7962,6 +7962,9 @@ pub const NativeGenerationPipeline = struct {
         while (expanded_prompt_tokens < expanded_encoded.attention_mask.len and expanded_encoded.attention_mask[expanded_prompt_tokens] != 0) : (expanded_prompt_tokens += 1) {}
         if (expanded_prompt_tokens == 0) return error.EmptyPrompt;
 
+        if (projected_video) |video| debugGenerationStage("video projection frames={d} batches={d} max_batch={d}", .{
+            video.timestamps_us.len, video.images.batches_executed, video.images.max_batch_executed,
+        });
         if (image_rows) |rows| debugGenerationStage("visual prefill expanded_tokens={d} rows_per_input={any} timestamps_us={any}", .{
             expanded_prompt_tokens,
             rows.rows_per_item,
