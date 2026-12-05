@@ -75,11 +75,66 @@ export async function readModelManifest(files) {
   }
   return result;
 }
+function whisperControls(config, tokenizer) {
+  const { vocab_size: vocab } = config;
+  const valid = id => Number.isInteger(id) && id >= 0 && id < vocab;
+  const added = tokenizer.added_tokens ?? [];
+  if (!Array.isArray(added)) throw new Error('Invalid added_tokens in Whisper tokenizer.json');
+  const noTimestamps = config.no_timestamps_token_id ?? added.find(token => token?.content === '<|notimestamps|>')?.id;
+  const eos = new Set([config.eos_token_id].flat().filter(valid));
+  const prefix = [config.decoder_start_token_id];
+  const forced = config.forced_decoder_ids ?? [];
+  if (!Array.isArray(forced)) throw new Error('Invalid Whisper forced_decoder_ids in config.json');
+  for (const pair of forced) {
+    if (!Array.isArray(pair) || pair[0] !== prefix.length || !valid(pair[1])) {
+      throw new Error('Invalid Whisper forced_decoder_ids in config.json');
+    }
+    prefix.push(pair[1]);
+  }
+  if (valid(noTimestamps) && !prefix.includes(noTimestamps)) prefix.push(noTimestamps);
+  if (!prefix.every(valid) || !eos.size || !valid(noTimestamps) || prefix.length >= config.max_target_positions) {
+    throw new Error('Whisper requires valid start, EOS and no-timestamps tokens and room after the prompt; check config.json and tokenizer.json');
+  }
+  const suppressed = new Set([...(config.suppress_tokens ?? []), ...prefix]);
+  for (const token of added) if (token?.special || /^<\|.*\|>$/.test(token?.content)) suppressed.add(token.id);
+  // EOS remains valid before any text, even when listed in begin_suppress_tokens.
+  for (const id of eos) suppressed.delete(id);
+  const beginSuppressed = new Set((config.begin_suppress_tokens ?? []).filter(id => !eos.has(id)));
+  return { prefix, suppressed, beginSuppressed, eos, timestampStart: noTimestamps + 1 };
+}
+
+export async function inspectWhisperBundle(files, config, precision, signal, descriptor) {
+  signal?.throwIfAborted();
+  descriptor ??= resolveAdapter(config, config, await readModelManifest(files));
+  if (!descriptor.availability.available) throw Object.assign(new Error(descriptor.availability.reason), { code: descriptor.availability.code });
+  const tokenizer = await readJson(files, 'tokenizer.json', 32 * 1024 ** 2);
+  const vocabulary = tokenizer.model?.vocab;
+  let hasVocabulary = false;
+  if (vocabulary && typeof vocabulary === 'object' && !Array.isArray(vocabulary))
+    for (const token in vocabulary) { hasVocabulary = true; break; }
+  if (tokenizer.model?.type !== 'BPE' || !hasVocabulary)
+    throw new Error('Whisper requires a BPE tokenizer.json with a vocabulary');
+  const controls = whisperControls(config, tokenizer);
+  const file = files.get('model.safetensors');
+  if (!file) throw new Error('Whisper requires model.safetensors');
+  const tensors = await tensorDirectory(file, 'safetensors');
+  const selectedPrecision = tensors.some(t => t.kind === 30) ? 'bf16' : tensors.some(t => t.kind === 1) ? 'fp16' : 'fp32';
+  if (precision && precision !== selectedPrecision) throw new Error(`Whisper model.safetensors uses ${selectedPrecision}, not ${precision}`);
+  for (const name of ['model.encoder.conv1.weight', 'model.encoder.conv2.weight', 'model.encoder.embed_positions.weight', 'model.decoder.embed_tokens.weight', 'model.decoder.embed_positions.weight'])
+    if (!tensors.some(t => t.name === name)) throw new Error(`Whisper model.safetensors is missing ${name}`);
+  const receipt = files.has('antfly_inference_bundle.json')
+    ? await readJson(files, 'antfly_inference_bundle.json', 65536) : null;
+  if (receipt?.precision && receipt.precision !== selectedPrecision) throw new Error('Whisper receipt precision mismatch');
+  signal?.throwIfAborted();
+  integer(file.size, LIMITS.bundle);
+  return { ...descriptor, runtimeArchitecture: 'whisper', architecture: 'whisper', config, encoderConfig: config, precision: selectedPrecision, weights: ['model.safetensors'], bytes: file.size, files, controls, receipt, qualified: false };
+}
 export async function inspectBundle(input, precision, signal) {
   const files = normalizeFiles(input);
   // Accept both the native importer layout and the pinned upstream folder.
   const upstreamLaya = !files.has('config.json') && files.has('rl_agent_config.json') && files.has('encoder/config.json');
   let config = await readJson(files, upstreamLaya ? 'encoder/config.json' : 'config.json');
+  if (config.model_type === 'whisper') return inspectWhisperBundle(files, config, precision, signal);
   if (upstreamLaya) {
     const laya = await readJson(files, 'rl_agent_config.json');
     for (const name of ['tokenizer.json', 'tokenizer_config.json']) {

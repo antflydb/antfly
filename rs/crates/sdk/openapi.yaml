@@ -60241,6 +60241,9 @@ components:
         tool_call_id:
           type: string
           description: ID of the tool call this message is responding to (only for role=tool)
+        reasoning_content:
+          type: string
+          description: Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
     InferenceGenerateStreamOptions:
       type: object
       description: Options that apply only to streamed generation responses.
@@ -60511,6 +60514,13 @@ components:
         tool_choice:
           $ref: '#/components/schemas/InferenceToolChoice'
           description: Controls how the model uses tools
+        reasoning_effort:
+          description: Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2
+            also accepts a numeric effort.
+          oneOf:
+            - type: string
+            - type: number
+              format: double
     InferenceGenerateResponseFormat:
       type: object
       required:

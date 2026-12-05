@@ -5736,10 +5736,22 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         pub fn flushDurableReplicationOutboxesLocked(self: anytype) !void {
             if (!S.ownerField(self, "local_execution").*.durable_replication_outbox_maybe.load(.acquire)) return;
+            // Keep the existing per-flush record quota. Byte-limited pages only
+            // split capture into shorter apply-lock holds and release memory
+            // between deliveries.
+            var remaining: usize = @import("durable_outbox.zig").replication_outbox_recovery_batch_size;
+            while (remaining != 0) {
+                const consumed = try flushDurableReplicationPage(self, remaining);
+                if (consumed == 0) return;
+                remaining -= consumed;
+            }
+        }
+
+        fn flushDurableReplicationPage(self: anytype, limit: usize) !usize {
             try self.lockApplyForPortableRuntime();
             var apply_held = true;
             errdefer if (apply_held) S.ownerField(self, "core").*.unlockApply();
-            var page = try durable_outbox_store.readPending(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
+            var page = try durable_outbox_store.readPendingLimit(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store, limit);
             defer page.deinit(S.ownerField(self, "alloc").*);
             const batch_raw = page.legacy_batch;
             const replay_raw = page.legacy_replay;
@@ -5753,7 +5765,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             S.ownerField(self, "core").*.unlockApply();
             apply_held = false;
-            if (!any_pending) return;
+            if (!any_pending) return 0;
 
             const batch_outbox = if (batch_raw) |raw| try decodeDurableReplicationOutbox(raw) else null;
             const replay_outbox = if (replay_raw) |raw| try decodeDurableReplicationOutbox(raw) else null;
@@ -5806,6 +5818,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // replace the record which this recovery pass is about to remove.
                 try self.clearDurableReplicationOutbox(entry.key);
             }
+            return if (page.byte_limited) pending.len else 0;
         }
 
         pub fn flushTransactionReplicationOutbox(self: anytype, txn_id: transactions_mod.TxnId) !void {

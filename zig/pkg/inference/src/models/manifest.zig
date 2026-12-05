@@ -329,6 +329,8 @@ pub const ModelManifest = struct {
     // Borrowed from the native construction snapshot's authenticated paths.
     inkling2_shard_path: ?[]const u8 = null,
     inkling2_draft_path: ?[]const u8 = null,
+    inkling2_adapter_config_path: ?[]const u8 = null,
+    inkling2_adapter_weights_path: ?[]const u8 = null,
     gguf_path: ?[]const u8 = null,
     gguf_projector_path: ?[]const u8 = null,
     gliner_head_gguf_path: ?[]const u8 = null,
@@ -905,6 +907,10 @@ pub const ModelManifest = struct {
 
     pub fn isQwen3VlRerankerSafetensorsBundle(self: *const ModelManifest) bool {
         return std.mem.eql(u8, self.inference_bundle_family, qwen3_vl_reranker_safetensors_bundle_family);
+    }
+
+    pub fn isQwen4(self: *const ModelManifest) bool {
+        return std.mem.eql(u8, self.config_model_arch, "qwen4_moe") or std.mem.eql(u8, self.config_model_arch, "qwen4exp");
     }
 
     pub fn isInkling2(self: *const ModelManifest) bool {
@@ -2366,7 +2372,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         manifest.model_type_origin == .config;
     if (architecture_may_select_role and
         manifest.config_model_arch.len > 0 and
-        (manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
+        (manifest.isQwen4() or manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
     {
         manifest.model_type = .generator;
         manifest.model_type_origin = .config;
@@ -2664,7 +2670,7 @@ fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
     const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
-    if (std.mem.eql(u8, arch, inkling2_architecture)) {
+    if (std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, inkling2_architecture)) {
         manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
     } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
         manifest.gguf_generator_gemma4 = true;

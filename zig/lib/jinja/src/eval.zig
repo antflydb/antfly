@@ -608,7 +608,7 @@ pub const Eval = struct {
         }
         if (std.mem.eql(u8, name, "trim")) {
             if (val == .string) {
-                return Value.str(std.mem.trim(u8, val.string, &.{ ' ', '\t', '\n', '\r' }));
+                return Value.str(try trimWhitespace(val.string));
             }
         }
         if (std.mem.eql(u8, name, "length")) {
@@ -844,7 +844,7 @@ pub const Eval = struct {
                     const value = try self.evalExpr(args[0]);
                     if (value != .string) return error.InvalidArguments;
                     break :blk value.string;
-                } else " \t\n\r\x0b\x0c\u{1c}\u{1d}\u{1e}\u{1f}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+                } else python_whitespace;
                 return Value.str(try trimUnicodeString(obj.string, chars, !std.mem.eql(u8, method, "rstrip"), !std.mem.eql(u8, method, "lstrip")));
             }
             if (std.mem.eql(u8, method, "split")) {
@@ -859,25 +859,31 @@ pub const Eval = struct {
         return .undefined;
     }
 
+    const python_whitespace = " \t\n\r\x0b\x0c\u{1c}\u{1d}\u{1e}\u{1f}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+    pub fn trimWhitespace(text: []const u8) ![]const u8 {
+        // ASCII edges cover ordinary chat text without scanning the body.
+        const stripped = std.mem.trim(u8, text, " \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f");
+        if (stripped.len == 0 or (stripped[0] < 0x80 and stripped[stripped.len - 1] < 0x80)) return stripped;
+        return trimUnicodeString(stripped, python_whitespace, true, true);
+    }
+
     fn trimUnicodeString(text: []const u8, chars: []const u8, left: bool, right: bool) ![]const u8 {
-        const char_view = try std.unicode.Utf8View.init(chars);
+        _ = try std.unicode.Utf8View.init(chars);
         var iter = (try std.unicode.Utf8View.init(text)).iterator();
-        var first: ?usize = null;
-        var last: usize = 0;
-        var offset: usize = 0;
-        while (iter.nextCodepointSlice()) |codepoint| {
-            var candidates = char_view.iterator();
-            const matches = while (candidates.nextCodepointSlice()) |candidate| {
-                if (std.mem.eql(u8, candidate, codepoint)) break true;
-            } else false;
-            if (!matches) {
-                if (first == null) first = offset;
-                last = offset + codepoint.len;
-            }
-            offset += codepoint.len;
-        }
-        if (first == null) return text[0..0];
-        return text[if (left) first.? else 0..if (right) last else text.len];
+        var start: usize = 0;
+        if (left) while (iter.nextCodepointSlice()) |cp| {
+            if (std.mem.indexOf(u8, chars, cp) == null) break;
+            start += cp.len;
+        };
+        var end = text.len;
+        if (right) while (end > start) {
+            var pos = end - 1;
+            while (text[pos] & 0xc0 == 0x80) pos -= 1;
+            if (std.mem.indexOf(u8, chars, text[pos..end]) == null) break;
+            end = pos;
+        };
+        return text[start..end];
     }
 
     fn evalRange(self: *Eval, args: []const *ast.Expr) !Value {
@@ -1351,4 +1357,9 @@ test "eval is defined and is not defined" {
     var eval = Eval.init(a, &ctx);
     const result = try eval.exec(nodes);
     try std.testing.expectEqualStrings("AB", result);
+}
+
+test "trim filter follows Python whitespace for replayed chat messages" {
+    try std.testing.expectEqualStrings("你好", try Eval.trimWhitespace("\u{3000}你好\u{a0}\n"));
+    try std.testing.expectEqualStrings("a b", try Eval.trimWhitespace("\x1c a b\t"));
 }

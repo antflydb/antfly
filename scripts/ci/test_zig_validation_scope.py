@@ -402,7 +402,6 @@ class ZigValidationScopeTests(unittest.TestCase):
         ]
         base_jobs = [
             "zig-base-tests",
-            "zig-base-wasm",
             "zig-base-lite-models",
             "zig-base",
             "e2e-base-tests",
@@ -444,6 +443,33 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertTrue(
             selected("zig-base-wasm", **{"needs.changes.outputs.zig_tests": "false"})
         )
+        for aggregate, context in (
+            ("zig-base", {}),
+            ("zig-full", {"full": True}),
+            ("zig-full", {"pr": "", "event": "merge_group"}),
+            ("zig-full", {"pr": "", "event": "push"}),
+            ("zig-full", {"pr": ""}),
+            ("zig-full", {"pr": "", "event": "schedule", "github.event.schedule": "0 8 * * *"}),
+            ("zig-base", {"pr": "", "event": "schedule", "github.event.schedule": "0 3 * * 0"}),
+        ):
+            with self.subTest(wasm_selected=context):
+                self.assertTrue(selected(aggregate, **context))
+                self.assertTrue(selected("zig-base-wasm", **context))
+                self.assertFalse(
+                    selected("zig-base-wasm", **context, **{"needs.admission.result": "failure"})
+                )
+        for context in (
+            {"github.run_attempt": 2},
+            {"full": True, "github.run_attempt": 2},
+            {"needs.changes.result": "failure"},
+            {
+                "needs.changes.outputs.zig_tests": "false",
+                "needs.changes.outputs.model_check": "false",
+                "needs.changes.outputs.trace_validate": "false",
+            },
+        ):
+            with self.subTest(wasm_skipped=context):
+                self.assertFalse(selected("zig-base-wasm", **context))
         self.assertTrue(selected("e2e-base-build", full=True))
         self.assertTrue(selected("e2e-base-low-fd"))
         self.assertTrue(selected("e2e-base-low-fd", full=True))
@@ -719,6 +745,30 @@ class ZigValidationScopeTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_full_aggregate_requires_wasm_qualification(self):
+        workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
+        aggregate = workflow.split("\n  zig-full:\n", 1)[1].split("\n  e2e-base-build:\n", 1)[0]
+        self.assertIn("zig-full-tests, zig-base-wasm, zig-build-cache-tests", aggregate)
+        self.assertIn("WASM_RESULT: ${{ needs.zig-base-wasm.result }}", aggregate)
+        command = textwrap.dedent(aggregate.split("run: |\n", 1)[1])
+        for wasm in ("success", "failure", "skipped", "cancelled"):
+            with self.subTest(wasm=wasm):
+                result = subprocess.run(
+                    ["bash", "-c", command],
+                    env={
+                        **os.environ,
+                        "CHANGES_RESULT": "success",
+                        "X86_64_RESULT": "success",
+                        "BUILD_CACHE_RESULT": "success",
+                        "ARM64_CODEC_RESULT": "success",
+                        "GREP_RESULT": "success",
+                        "WASM_RESULT": wasm,
+                    },
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, wasm == "success", result.stderr)
 
     def test_codegen_and_laya_inputs_select_zig_validation(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()

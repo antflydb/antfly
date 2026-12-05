@@ -30,18 +30,27 @@ fn upload(allocator: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, d
     return result;
 }
 
+const Region = @import("../util/c_file.zig").MmapRegion;
+
+fn packedBytes(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, bytes: []const u8, region: ?Region) !Tensor {
+    const mapping = region orelse return upload(a, runtime, .u8, bytes);
+    const start = std.math.sub(usize, @intFromPtr(bytes.ptr), @intFromPtr(mapping.data.ptr)) catch return error.InvalidShape;
+    if (start > mapping.data.len or bytes.len > mapping.data.len - start) return error.InvalidShape;
+    return Tensor.mapPackedFileBytes(a, runtime, mapping.fd, start, bytes.len);
+}
+
 const PackedWeights = struct {
     values: Tensor,
     scales: Tensor,
     amax: ?Tensor,
     denominator: ?Tensor,
 
-    fn load(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: checkpoint.ExpertWeights) !PackedWeights {
+    fn load(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: checkpoint.ExpertWeights, region: ?Region) !PackedWeights {
         if (source.format == .nvfp4 and (source.outer_amax == null or source.outer_denominator == null))
             return error.InvalidShape;
-        var values = try upload(a, runtime, .u8, source.weights);
+        var values = try packedBytes(a, runtime, source.weights, region);
         errdefer values.deinit();
-        var scales = try upload(a, runtime, .u8, source.block_scales);
+        var scales = try packedBytes(a, runtime, source.block_scales, region);
         errdefer scales.deinit();
         var amax = if (source.outer_amax) |bytes| try upload(a, runtime, .f32, bytes) else null;
         errdefer if (amax) |*value| value.deinit();
@@ -64,7 +73,7 @@ const PackedWeights = struct {
         return bytes;
     }
 
-    fn bind(self: *const PackedWeights) Ffn.Weights {
+    pub fn bind(self: *const PackedWeights) Ffn.Weights {
         return .{
             .values = &self.values,
             .scales = &self.scales,
@@ -74,7 +83,7 @@ const PackedWeights = struct {
     }
 };
 
-pub fn geometryForShape(text: checkpoint.TextConfig, format: checkpoint.ExpertFormat, rows: u32) Ffn {
+pub fn geometryForShape(text: checkpoint.TextConfig, format: checkpoint.ExpertFormat, rows: u32, adapter_numerics: bool) Ffn {
     return .{
         .rows = rows,
         .hidden = text.hidden_size,
@@ -82,13 +91,26 @@ pub fn geometryForShape(text: checkpoint.TextConfig, format: checkpoint.ExpertFo
         .experts = text.n_routed_experts,
         .top_k = text.num_experts_per_tok,
         .format = format,
+        .weight_after_projection = adapter_numerics,
+        .ordered_dot = adapter_numerics and format != .q8_0,
+        .short_dot_rows = if (adapter_numerics and format != .q8_0 and text.hidden_size == 2304 and text.intermediate_size == 1152) 9 else 0,
         .route_scale = text.route_scale,
         .gate_cap = text.mlp_gate_softcap,
         .up_cap = text.mlp_up_softcap,
     };
 }
 
+// Eager MPS changes the contraction for these 2304-by-1152 experts at
+// 16 padded rows on M4 Max. The M4 Pro qualification uses the matrix path
+// starting at ten. Resolve this once when attaching or training an adapter.
+pub fn expertShortDotRows() u32 {
+    return if (metal.isM4Max()) 15 else 9;
+}
+
 pub const Layer = struct {
+    short_dot_rows: u32 = 9,
+    tuned_packed: bool = false,
+    adapter_numerics: bool = false,
     router_weight: Tensor,
     router_bias: Tensor,
     gate_up: PackedWeights,
@@ -100,18 +122,26 @@ pub const Layer = struct {
     }
 
     pub fn fromWeights(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, router: checkpoint.RouterWeights, gate: checkpoint.ExpertWeights, down: checkpoint.ExpertWeights) !Layer {
+        return fromStorage(a, runtime, router, gate, down, null);
+    }
+
+    pub fn loadFileBacked(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const checkpoint.Checkpoint, layer: usize) !Layer {
+        return fromStorage(a, runtime, try source.router(layer), try source.experts(layer, .w13), try source.experts(layer, .w2), source.reader.mmap_region);
+    }
+
+    fn fromStorage(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, router: checkpoint.RouterWeights, gate: checkpoint.ExpertWeights, down: checkpoint.ExpertWeights, region: ?Region) !Layer {
         if (gate.format != down.format) return error.InvalidShape;
         var router_weight = try upload(a, runtime, .i16, router.weight);
         errdefer router_weight.deinit();
         var router_bias = try upload(a, runtime, .f32, router.bias);
         errdefer router_bias.deinit();
-        var gate_up = try PackedWeights.load(a, runtime, gate);
+        var gate_up = try PackedWeights.load(a, runtime, gate, region);
         errdefer gate_up.deinit();
         return .{
             .router_weight = router_weight,
             .router_bias = router_bias,
             .gate_up = gate_up,
-            .down = try PackedWeights.load(a, runtime, down),
+            .down = try PackedWeights.load(a, runtime, down, region),
             .format = gate.format,
         };
     }
@@ -130,11 +160,16 @@ pub const Layer = struct {
     }
 
     pub fn geometry(self: *const Layer, text: checkpoint.TextConfig, rows: u32) Ffn {
-        return geometryForShape(text, self.format, rows);
+        var ffn = geometryForShape(text, self.format, rows, self.adapter_numerics);
+        if (ffn.short_dot_rows != 0) ffn.short_dot_rows = self.short_dot_rows;
+        ffn.tuned_packed = self.tuned_packed and !self.adapter_numerics;
+        return ffn;
     }
 
-    pub fn encode(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, input: *const Tensor, logits: *Tensor, scratch: Ffn.Workspace, output: *Tensor) !void {
-        try self.geometry(text, rows).encodeWithRouter(runtime, input, .{
+    pub fn encode(self: *const Layer, runtime: *metal.RawMetalDecodeRuntime, text: checkpoint.TextConfig, rows: u32, logical_rows: u32, input: *const Tensor, logits: *Tensor, scratch: Ffn.Workspace, output: *Tensor) !void {
+        var ffn = self.geometry(text, rows);
+        ffn.logical_rows = logical_rows;
+        try ffn.encodeWithRouter(runtime, input, .{
             .weight = &self.router_weight,
             .bias = &self.router_bias,
             .logits = logits,

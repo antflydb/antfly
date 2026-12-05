@@ -5284,7 +5284,7 @@ pub const Sort = struct {
     pub fn init(a: Allocator, manager: *Manager, orders: []const operators.Order, memory_bytes: usize) Sort {
         _ = a;
         const backing = manager.allocator();
-        return .{ .manager = manager, .a = backing, .orders = orders, .memory_bytes = memory_bytes, .arena = std.heap.ArenaAllocator.init(backing), .values = .init(backing), .keys = .init(backing) };
+        return .{ .manager = manager, .a = backing, .orders = orders, .memory_bytes = memory_bytes, .arena = std.heap.ArenaAllocator.init(backing), .values = .initControlled(backing, .{ .ptr = manager.context, .check = manager.checkpoint }), .keys = .initControlled(backing, .{ .ptr = manager.context, .check = manager.checkpoint }) };
     }
     pub fn deinit(self: *Sort) void {
         for (self.deferred_references[self.deferred_index..self.deferred_count]) |lease| lease.?.release();
@@ -5526,8 +5526,8 @@ pub const Sort = struct {
         }
         self.values.deinit();
         self.keys.deinit();
-        self.values = .init(self.a);
-        self.keys = .init(self.a);
+        self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+        self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
         self.rows.clearAndFree(self.a);
         _ = self.arena.reset(.free_all);
         self.estimated = 0;
@@ -5836,8 +5836,8 @@ pub const Sort = struct {
                 self.parallel_runs_started += 1;
                 self.arena = .init(self.a);
                 self.rows = .empty;
-                self.values = .init(self.a);
-                self.keys = .init(self.a);
+                self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+                self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
                 self.estimated = 0;
                 return;
             }
@@ -5853,8 +5853,8 @@ pub const Sort = struct {
         _ = self.arena.reset(.free_all);
         self.values.deinit();
         self.keys.deinit();
-        self.values = .init(self.a);
-        self.keys = .init(self.a);
+        self.values = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
+        self.keys = .initControlled(self.a, .{ .ptr = self.manager.context, .check = self.manager.checkpoint });
         self.rows.clearAndFree(self.a);
         self.estimated = 0;
         transferred = true;

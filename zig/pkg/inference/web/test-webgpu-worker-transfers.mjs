@@ -44,7 +44,8 @@ function workerBridge(payloadBytes = 22) {
           else new Uint8Array(shared, DATA_OFFSET, msg.size).set(pattern.subarray(msg.offsetBytes, msg.offsetBytes + msg.size));
         } else {
           assert.equal(msg.cmd, 'write_buffer_at_offset');
-          state.uploaded.set(new Uint8Array(shared, DATA_OFFSET, msg.sizeBytes), msg.offsetBytes);
+          if (msg.offsetBytes === state.failOffset) result = -1;
+          else state.uploaded.set(new Uint8Array(shared, DATA_OFFSET, msg.sizeBytes), msg.offsetBytes);
         }
         Atomics.store(control, 1, result);
         Atomics.store(control, 0, 1);
@@ -82,6 +83,19 @@ test('worker GPU transfers chunk by aligned actual SAB capacity and retain exact
   fixture.imports.gpu_write_buffer_at_offset(7, 4, 12n, 68);
   assert.deepEqual(fixture.state.messages.map(m => [m.offsetBytes, m.sizeBytes]), [[4, 20], [24, 20], [44, 20], [64, 8]]);
   assert.deepEqual(fixture.state.uploaded.subarray(4, 72), pattern.subarray(0, 68));
+
+  fixture.state.messages.length = 0;
+  fixture.imports.gpu_upload(7, 12n, 68);
+  assert.deepEqual(fixture.state.messages.map(m => [m.offsetBytes, m.sizeBytes]), [[0, 20], [20, 20], [40, 20], [60, 8]]);
+  assert.deepEqual(fixture.state.uploaded.subarray(0, 68), pattern.subarray(0, 68));
+});
+
+test('worker stops the upload at the first rejected chunk', () => {
+  const fixture = workerBridge();
+  fixture.state.failOffset = 20;
+  assert.throws(() => fixture.imports.gpu_upload(7, 12, 68),
+    error => error.fatal && /upload failed at byte offset 20/.test(error.message));
+  assert.equal(fixture.state.messages.length, 2);
 });
 
 test('worker GPU readback rejects a failed chunk without copying stale data and can retry', () => {
@@ -101,14 +115,17 @@ test('worker GPU transfers reject invalid geometry before blocking and skip empt
     const fixture = workerBridge(payload);
     fixture.imports.gpu_download(7, 0, 0);
     fixture.imports.gpu_write_buffer_at_offset(7, 0, 0, 0);
+    fixture.imports.gpu_upload(7, 0, 0);
     assert.throws(() => fixture.imports.gpu_download(7, 0, 4), /no aligned data capacity/);
     assert.throws(() => fixture.imports.gpu_write_buffer_at_offset(7, 0, 0, 4), /no aligned data capacity/);
+    assert.throws(() => fixture.imports.gpu_upload(7, 0, 4), /no aligned data capacity/);
     assert.equal(fixture.state.messages.length, 0);
   }
   const fixture = workerBridge();
   assert.throws(() => fixture.imports.gpu_download(7, 0, 6), /multiple of four/);
   assert.throws(() => fixture.imports.gpu_write_buffer_at_offset(7, 2, 0, 8), /multiple of four/);
   assert.throws(() => fixture.imports.gpu_write_buffer_at_offset(7, 0, 0, 6), /multiple of four/);
+  assert.throws(() => fixture.imports.gpu_upload(7, 0, 6), /multiple of four/);
   assert.equal(fixture.state.messages.length, 0);
 });
 
@@ -126,7 +143,10 @@ function hostBridge() {
       if (state.failure === 'allocation') throw new Error('allocation failure');
       const staging = {
         size, bytes: new Uint8Array(size), unmapped: 0, destroyed: 0,
-        async mapAsync() { if (state.failure === 'map') throw new Error('map failure'); },
+        async mapAsync() {
+          if (state.failure === 'map') throw new Error('map failure');
+          if (state.wait) await state.wait;
+        },
         getMappedRange() {
           if (state.failure === 'read') throw new Error('read failure');
           return this.bytes.buffer;
@@ -152,10 +172,9 @@ function hostBridge() {
       };
     },
     queue: {
-      submit(commands) { for (const command of commands) command(); },
-      async onSubmittedWorkDone() {
+      submit(commands) {
         if (state.failure === 'queue') throw new Error('queue failure');
-        if (state.wait) await state.wait;
+        for (const command of commands) command();
       },
     },
   };

@@ -25,6 +25,7 @@ pub fn loadTokenizer(
     json_bytes: []const u8,
 ) !u32 {
     const tok = try hf_tokenizer_mod.HfTokenizer.loadFromBytes(allocator, json_bytes);
+    errdefer tok.deinitSelf();
     return runtime.storeTokenizer(tok);
 }
 
@@ -46,6 +47,7 @@ pub fn loadTokenizerFromGguf(
         metadataTokenId(&parsed, "tokenizer.ggml.padding_token_id"),
         metadataTokenId(&parsed, "tokenizer.ggml.unknown_token_id"),
     );
+    errdefer tok.deinitSelf();
     return runtime.storeTokenizer(tok);
 }
 

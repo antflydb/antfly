@@ -275,7 +275,7 @@ legacy rows and unpublished tails; staging data is not exposed as a logical
 member. Parent authorization, retention, cursor validation and cancellation
 checks continue to apply.
 
-Antfly-grep searches available artifact content when the index is queryable. It
+grepaf searches available artifact content when the index is queryable. It
 retains the query snapshot across pages and checks the artifact binding before
 and after scanning. Incomplete source coverage emits a `coverage` JSON event with
 the observed incarnation and replay revisions, plus a human-readable warning.

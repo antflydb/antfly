@@ -167,6 +167,8 @@ pub const TextRun = struct {
     text: []const u8,
     raw_text: ?[]const u8 = null,
     font_index: ?u16 = null,
+    /// Page-local extraction font identity. Zero means overpaint is ambiguous.
+    overpaint_font: usize = 0,
     /// Render-time font resource for text nested inside a Form XObject. Form
     /// font indices are local to their resource dictionary and cannot be
     /// interpreted against the page font slice. This borrow is consumed and

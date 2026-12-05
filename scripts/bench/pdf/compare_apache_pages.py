@@ -20,7 +20,9 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from xml.etree import ElementTree
@@ -48,6 +50,26 @@ CONFIG = """<properties><parsers>
 </parsers></properties>"""
 
 
+def run_timed_group(args, *, check, timeout, capture_output=False):
+    pipe = subprocess.PIPE if capture_output else None
+    with subprocess.Popen(
+        args, stdout=pipe, stderr=pipe, start_new_session=True
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            # GNU time is the direct child. Its JVM also owns the output pipes.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
 def compare(java, binary, jars, out, tessdata=None):
     for name, jar in jars.items():
         with jar.open("rb") as source:
@@ -57,8 +79,25 @@ def compare(java, binary, jars, out, tessdata=None):
     config = out / "tika.xml"
     config.write_text(CONFIG)
 
+    peak_rss = {}
+
+    def measured(case, engine, args, *, check, **kwargs):
+        if sys.platform != "linux" or not Path("/usr/bin/time").is_file():
+            return subprocess.run(args, check=check, **kwargs)
+        # GNU time measures this child alone, including its JVM. RUSAGE_CHILDREN
+        # would leak a previous case's high-water mark into subsequent results.
+        usage = out / f"{case}-{engine}.rss"
+        result = run_timed_group(
+            ["/usr/bin/time", "-o", usage, "-f", "%M", *args], check=check, **kwargs
+        )
+        if result.returncode == 0:
+            peak_rss[case, engine] = int(usage.read_text().strip()) * 1024
+        return result
+
     def invoke(case, name, *args):
-        result = subprocess.run(
+        result = measured(
+            case,
+            name,
             [java, "-Xmx256m", "-Djava.awt.headless=true", "-jar", jars[name], *args],
             check=False,
             capture_output=True,
@@ -122,6 +161,10 @@ def compare(java, binary, jars, out, tessdata=None):
                 multilingual_page(),
                 [LOGICAL_LINE + " Invoice 391.62 café TOTAL"],
             ),
+            "untagged-overlay": (
+                multilingual_page(untagged=True),
+                [LOGICAL_LINE + " Invoice 391.62 café TOTAL cafe\u0301 TOTAL TOTAL"],
+            ),
             "mixed": (mixed_page("mixed"), [HEADER]),
             "tagged-fallback": (
                 tagged_page("loose"),
@@ -137,7 +180,9 @@ def compare(java, binary, jars, out, tessdata=None):
         (out / f"{case}-tika.log").write_bytes(b"")
         (out / f"{case}-pdfbox.log").write_bytes(b"")
         started = time.monotonic()
-        result = subprocess.run(
+        result = measured(
+            case,
+            "pdfbox",
             [
                 java,
                 "-Xmx256m",
@@ -173,8 +218,12 @@ def compare(java, binary, jars, out, tessdata=None):
         tika_seconds = time.monotonic() - started
         analysis = out / (case + ".json")
         started = time.monotonic()
-        subprocess.run(
-            [binary, "dump-analysis", path, analysis, "page"], check=True, timeout=30
+        measured(
+            case,
+            "antfly",
+            [binary, "dump-analysis", path, analysis, "page"],
+            check=True,
+            timeout=30,
         )
         analyzed = json.loads(analysis.read_text())["pages"]
         native = [page["text"] for page in analyzed]
@@ -196,11 +245,28 @@ def compare(java, binary, jars, out, tessdata=None):
                 assert (
                     span["output_bounds"] and span["run_end"] - span["run_start"] == 2
                 )
+        if case == "untagged-overlay":
+            [page] = analyzed
+            base, accent, left, overprint, right = page["runs"][-5:]
+            assert base["span"]["end"] == accent["span"]["start"]
+            assert (
+                page["text"]
+                .encode()[base["span"]["start"] : accent["span"]["end"]]
+                .decode()
+                == "cafe\u0301"
+            )
+            assert overprint["span"] is None and left["bbox"][2] < right["bbox"][0]
+            assert page["text"].endswith("TOTAL TOTAL\n")
         elapsed = {
             "antfly": time.monotonic() - started,
             "tika": tika_seconds,
         }
         report[case] = {"sha256": hashlib.sha256(data).hexdigest(), "engines": {}}
+        report[case]["oracle_pages"] = expected
+        report[case]["peak_rss_bytes"] = {
+            engine: peak_rss.get((case, engine))
+            for engine in ("antfly", "pdfbox", "tika")
+        }
         report[case]["pdfbox_page_count"] = count
         report[case]["pdfbox_elapsed_seconds"] = pdfbox_seconds
         for name, extracted in (
@@ -223,6 +289,12 @@ def compare(java, binary, jars, out, tessdata=None):
                     expected_behavior = [" ".join(p.split()) for p in extracted] == [
                         apache_line + " Invoice 391.62 café TOTAL"
                     ]
+            if case == "untagged-overlay" and name != "antfly":
+                ending = "TOTALTOTAL TOTAL" if name == "tika" else "TOTAL TOTAL"
+                expected_behavior = [" ".join(p.split()) for p in extracted] == [
+                    "𐐷 cafe\u0301 ةيبرعلا (A12) תירבע Invoice 391.62 café TOTAL cafe\u0301 "
+                    + ending
+                ]
             if case == "opposite-order":
                 ordered = "Bottom Top" if name != "pdfbox-position" else "Top Bottom"
                 expected_behavior = [" ".join(p.split()) for p in extracted] == [
@@ -246,6 +318,9 @@ def compare(java, binary, jars, out, tessdata=None):
         "cases": report,
     }
 
+    from qualify_render_geometry import compare as compare_geometry
+
+    result["render_geometry"] = compare_geometry(binary, java, jars["pdfbox"], out)
     if tessdata is not None:
         from qualify_pages import recognize
 
@@ -293,7 +368,8 @@ if __name__ == "__main__":
     print(json.dumps(result, indent=2))
     raise SystemExit(
         int(
-            any(
+            not all(v["passed"] for v in result["render_geometry"].values())
+            or any(
                 not row["expected_behavior"]
                 for case in result["cases"].values()
                 for row in case["engines"].values()

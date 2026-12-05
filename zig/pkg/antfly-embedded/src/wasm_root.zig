@@ -18,6 +18,7 @@ const embedded_db = @import("antfly_embedded_db");
 const embedded_api = @import("antfly_embedded_api");
 const termite = @import("inference_runtime");
 
+pub const panic = termite.panic;
 pub const std_options_debug_io: std.Io = .failing;
 
 comptime {

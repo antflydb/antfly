@@ -196,3 +196,98 @@ kernel void antfly_add_interpolated_grid_f32(device const float *input [[buffer(
     const float bottom = values.z * (1.0f - wx) + values.w * wx;
     output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));
 }
+
+// native-program:entry antfly_softcapped_sparse_nll_vjp_f32
+struct SoftcappedNllParams {
+    uint rows, width;
+    float cap;
+};
+
+// A threadgroup owns one supervised vocabulary row. Store tanh once so
+// the stable log-sum-exp and its adjoint use the same softcap rounding.
+kernel void antfly_softcapped_sparse_nll_vjp_f32(
+    device const float *logits [[buffer(0)]], device const uint *targets [[buffer(1)]],
+    device float *gradient [[buffer(2)]], device float *loss [[buffer(3)]],
+    constant SoftcappedNllParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]]
+) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    threadgroup float partials[8];
+    threadgroup uint maxima[8];
+    threadgroup float stripes[64];
+    const ulong start = ulong(row) * p.width;
+    float high = -INFINITY;
+    for (uint i = tid; i < p.width; i += 256u) {
+        float t = precise::tanh(precise::divide(logits[start + i], p.cap));
+        gradient[start + i] = t;
+        high = max(high, p.cap * t);
+    }
+    high = simd_max(high);
+    if (!lane) partials[warp] = high;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    high = simd_max(lane < 8 ? partials[lane] : -INFINITY);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    float sum = 0;
+    if (p.width == 200058u) {
+        // The Inkling vocabulary reduction uses 1024-class tiles. Each lane
+        // accumulates four independent columns before their horizontal sum.
+        // Preserve both reduction trees when the largest probability is near 1.
+        for (uint stripe = warp; stripe < 64u; stripe += 8u) {
+            float mass = 0;
+            for (uint base = stripe * 1024u; base < p.width; base += 64u * 1024u) {
+                float4 columns = 0;
+                const uint end = min(base + 1024u, p.width);
+                uint group = base;
+                for (; group + 128u <= end; group += 128u) {
+                    const uint first = group + 4u * lane;
+                    for (uint col = 0; col < 4u; ++col) {
+                        const float shifted = p.cap * gradient[start + first + col] - high;
+                        columns[col] += precise::exp(shifted);
+                    }
+                }
+                // An incomplete vector group feeds scalar columns into the
+                // first accumulator before the four per-lane sums are joined.
+                for (uint i = group + lane; i < end; i += 32u)
+                    columns.x += precise::exp(p.cap * gradient[start + i] - high);
+                float tile = ((columns.x + columns.y) + columns.z) + columns.w;
+                for (uint shift = 16u; shift; shift >>= 1u) tile += simd_shuffle_down(tile, shift);
+                mass += tile;
+            }
+            if (!lane) stripes[stripe] = mass;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = stripes[lane] + stripes[lane + 32u];
+        for (uint shift = 16u; shift; shift >>= 1u) total += simd_shuffle_down(total, shift);
+        sum = simd_broadcast_first(total);
+    } else {
+        // Accumulate the smaller masses before adding the maximal term(s).
+        // Adding them directly to 1 loses the gradient of a near-certain target.
+        uint count = 0;
+        for (uint i = tid; i < p.width; i += 256u) {
+            const float shifted = p.cap * gradient[start + i] - high;
+            if (shifted == 0.0f) ++count;
+            else sum += precise::exp(shifted);
+        }
+        sum = simd_sum(sum);
+        count = simd_sum(count);
+        if (!lane) {
+            partials[warp] = sum;
+            maxima[warp] = count;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        sum = simd_sum(lane < 8 ? partials[lane] : 0.0f) + float(simd_sum(lane < 8 ? maxima[lane] : 0u));
+    }
+    const float log_sum = precise::log(sum);
+    const float seed = precise::divide(-1.0f, float(p.rows));
+    const uint target = targets[row];
+    if (!tid) loss[row] = target < p.width ? log_sum - (p.cap * gradient[start + target] - high) : NAN;
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint i = tid; i < p.width; i += 256u) {
+        const float t = gradient[start + i];
+        const float log_probability = (p.cap * t - high) - log_sum;
+        const float upstream = (i == target ? seed : 0.0f) - precise::exp(log_probability) * seed;
+        gradient[start + i] = precise::divide((upstream * p.cap) * (1.0f - t * t), p.cap);
+    }
+}

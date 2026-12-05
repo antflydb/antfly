@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
@@ -121,6 +121,8 @@ class InferenceGenerateRequest:
             - "none": Model will not call any tools
             - "required": Model must call at least one tool
             - object: Force a specific function to be called
+        reasoning_effort (float | str | Unset): Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh.
+            Inkling2 also accepts a numeric effort.
     """
 
     model: str
@@ -156,6 +158,7 @@ class InferenceGenerateRequest:
     mode: InferenceGenerateRequestMode | Unset = UNSET
     compiled_target: InferenceGenerateRequestCompiledTarget | Unset = UNSET
     tool_choice: InferenceToolChoiceType0 | InferenceToolChoiceType1 | Unset = UNSET
+    reasoning_effort: float | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -261,6 +264,12 @@ class InferenceGenerateRequest:
         else:
             tool_choice = self.tool_choice.to_dict()
 
+        reasoning_effort: float | str | Unset
+        if isinstance(self.reasoning_effort, Unset):
+            reasoning_effort = UNSET
+        else:
+            reasoning_effort = self.reasoning_effort
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -331,6 +340,8 @@ class InferenceGenerateRequest:
             field_dict["compiled_target"] = compiled_target
         if tool_choice is not UNSET:
             field_dict["tool_choice"] = tool_choice
+        if reasoning_effort is not UNSET:
+            field_dict["reasoning_effort"] = reasoning_effort
 
         return field_dict
 
@@ -496,6 +507,13 @@ class InferenceGenerateRequest:
 
         tool_choice = _parse_tool_choice(d.pop("tool_choice", UNSET))
 
+        def _parse_reasoning_effort(data: object) -> float | str | Unset:
+            if isinstance(data, Unset):
+                return data
+            return cast(float | str | Unset, data)
+
+        reasoning_effort = _parse_reasoning_effort(d.pop("reasoning_effort", UNSET))
+
         inference_generate_request = cls(
             model=model,
             messages=messages,
@@ -530,6 +548,7 @@ class InferenceGenerateRequest:
             mode=mode,
             compiled_target=compiled_target,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
         )
 
         inference_generate_request.additional_properties = d

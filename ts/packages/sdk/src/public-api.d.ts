@@ -26731,6 +26731,8 @@ export interface components {
             tool_calls?: components["schemas"]["ToolCall"][];
             /** @description ID of the tool call this message is responding to (only for role=tool) */
             tool_call_id?: string;
+            /** @description Reasoning from an earlier assistant turn, when replaying Qwen4 chat history. */
+            reasoning_content?: string;
         };
         /** @description Options that apply only to streamed generation responses. */
         InferenceGenerateStreamOptions: {
@@ -26912,6 +26914,8 @@ export interface components {
             compiled_target?: "partitioned" | "whole-model";
             /** @description Controls how the model uses tools */
             tool_choice?: components["schemas"]["InferenceToolChoice"];
+            /** @description Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort. */
+            reasoning_effort?: string | number;
         };
         InferenceGenerateResponseFormat: {
             /**

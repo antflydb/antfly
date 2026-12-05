@@ -53,15 +53,24 @@ pub const OwnedFilter = struct {
         return try out.toOwnedSlice(allocator);
     }
 
+    pub const header_size = magic.len + 4 + 4 + 1 + 4;
+
+    pub fn encodedHeader(self: OwnedFilter) [header_size]u8 {
+        var header: [header_size]u8 = undefined;
+        @memcpy(header[0..magic.len], magic);
+        std.mem.writeInt(u32, header[magic.len..][0..4], version, .little);
+        std.mem.writeInt(u32, header[magic.len + 4 ..][0..4], self.bit_count, .little);
+        header[magic.len + 8] = self.hash_count;
+        std.mem.writeInt(u32, header[magic.len + 9 ..][0..4], @intCast(self.bytes.len), .little);
+        return header;
+    }
+
     pub fn encodeInto(self: OwnedFilter, allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)) ![]const u8 {
         out.clearRetainingCapacity();
-        try out.ensureTotalCapacity(allocator, encodedLen(self));
-        try out.appendSlice(allocator, magic);
-        try appendU32(allocator, out, version);
-        try appendU32(allocator, out, self.bit_count);
-        try out.append(allocator, self.hash_count);
-        try appendU32(allocator, out, @intCast(self.bytes.len));
-        try out.appendSlice(allocator, self.bytes);
+        const header = self.encodedHeader();
+        try out.ensureTotalCapacity(allocator, header.len + self.bytes.len);
+        out.appendSliceAssumeCapacity(&header);
+        out.appendSliceAssumeCapacity(self.bytes);
         return out.items;
     }
 
@@ -209,16 +218,6 @@ pub fn optimalHashCount(bits_per_key: usize, max_hash_count: u8) u8 {
     if (bits_per_key == 0) return 0;
     const estimate = @max(1, (bits_per_key * 69 + 50) / 100);
     return @intCast(@min(estimate, max_hash_count));
-}
-
-fn appendU32(allocator: std.mem.Allocator, bytes: *std.ArrayListUnmanaged(u8), value: u32) !void {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, value, .little);
-    try bytes.appendSlice(allocator, &buf);
-}
-
-fn encodedLen(self: OwnedFilter) usize {
-    return magic.len + 4 + 4 + 1 + 4 + self.bytes.len;
 }
 
 fn readByte(raw: []const u8, cursor: *usize) !u8 {

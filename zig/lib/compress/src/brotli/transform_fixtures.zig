@@ -14,7 +14,7 @@
 // limitations under the License.
 
 // Original test words, transformed by Google Brotli v1.2.0 (test oracle only).
-// Regenerate with zig/pkg/antfly-grep/tests/generate_brotli_serialized.py and an experimental oracle.
+// Regenerate with zig/pkg/grepaf/tests/generate_brotli_serialized.py and an experimental oracle.
 pub const cases = [_]struct { word: []const u8, operation: u8, parameter: u16, expected: []const u8 }{
     .{ .word = "\x61\x6e\x74\x66\x6c\x79", .operation = 0, .parameter = 0, .expected = "\x3c\x61\x6e\x74\x66\x6c\x79\x3e" },
     .{ .word = "\x61\x6e\x74\x66\x6c\x79", .operation = 1, .parameter = 0, .expected = "\x3c\x61\x6e\x74\x66\x6c\x3e" },

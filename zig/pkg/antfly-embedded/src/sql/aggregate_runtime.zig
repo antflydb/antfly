@@ -754,7 +754,7 @@ pub fn execute(context: anytype, statement: ast.Select) !@import("runtime.zig").
     if (limit == 0) return .{ .columns = context.binding.columns, .command_tag = "SELECT" };
     var scan: @TypeOf(context).ScanState = .{};
     defer scan.deinit();
-    var grouped = try operators.Grouped.create(context.alloc, bound.specs, .{ .groups = context.limits.scan_rows, .bytes = context.limits.retained_bytes / 2, .spill = context.spill });
+    var grouped = try operators.Grouped.create(context.alloc, bound.specs, .{ .groups = context.limits.scan_rows, .bytes = context.limits.retained_bytes / 2, .spill = context.spill, .widen_control = .{ .ptr = context.backend.ptr, .check = context.backend.vtable.checkpoint } });
     defer grouped.deinit();
     // Backends without an Io still support bounded in-memory execution. A
     // zero-byte manager rejects spill admission before touching the filesystem.

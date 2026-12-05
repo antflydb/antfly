@@ -18,11 +18,11 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 server="$repo/zig/zig-out/bin/antfly"
-grep_binary="$repo/zig/zig-out/bin/antfly-grep"
+grep_binary="$repo/zig/zig-out/bin/grepaf"
 port=${ANTFLY_SOURCE_SMOKE_PORT:-14389}
 [[ "$port" =~ ^[0-9]+$ ]] || { echo 'Invalid smoke port' >&2; exit 2; }
 [[ -x "$server" && -x "$grep_binary" ]] || {
-  echo 'Build antfly and antfly-grep in zig/zig-out first.' >&2; exit 2;
+  echo 'Build antfly and grepaf in zig/zig-out first.' >&2; exit 2;
 }
 if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
   echo "Smoke port $port is already in use" >&2; exit 2
@@ -70,7 +70,7 @@ done
 export ANTFLY_SOURCE_TEST_ENDPOINT="http://127.0.0.1:$port/db/v1"
 export ANTFLY_SOURCES_E2E_URL="$ANTFLY_SOURCE_TEST_ENDPOINT"
 export ANTFLY_SOURCES_E2E_RECORDS=${ANTFLY_SOURCES_E2E_RECORDS:-10}
-export ANTFLY_GREP_TEST_BINARY="$grep_binary"
+export GREPAF_TEST_BINARY="$grep_binary"
 export ANTFLY_SOURCE_TEST_VIDEO="$repo/zig/lib/media/testdata/video-audio.mp4"
 cd "$repo/go/pkg/sources"
 GOWORK=off GOEXPERIMENT=simd go test . \

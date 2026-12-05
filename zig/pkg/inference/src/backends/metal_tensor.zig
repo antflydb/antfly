@@ -95,6 +95,7 @@ const DeviceBufferRef = struct {
     /// An owned retain of external/runtime storage is not an allocation lease.
     /// Its final release must never make that storage available to the pool.
     recycle_on_drop: bool = true,
+    immutable_mapping: bool = false,
     initialization_pending: bool = false,
     // Only exported legacy allocations with a successfully installed charge
     // witness bypass pooling. Ordinary kernel intermediate reuse is unchanged.
@@ -699,6 +700,32 @@ pub const MetalTensor = struct {
         var tensor = deviceOwned(runtime, handle, byte_offset, byte_len, dims);
         tensor.device.?.ref.recycle_on_drop = false;
         return tensor;
+    }
+
+    /// Map immutable packed weights without copying them into anonymous memory.
+    /// The Metal buffer owns the mapping; releasing the original fd is safe.
+    pub fn mapPackedFileBytes(allocator: std.mem.Allocator, runtime: *anyopaque, fd: c_int, offset: usize, len: usize) !MetalTensor {
+        const abi = struct {
+            extern fn antfly_metal_map_file_buffer(rt: *anyopaque, file: c_int, start: usize, bytes: usize, prefix: *usize) ?*anyopaque;
+        };
+        const elements = std.math.cast(i32, len) orelse return error.InvalidTensorShape;
+        const ref = try allocator.create(DeviceBufferRef);
+        errdefer allocator.destroy(ref);
+        var prefix: usize = 0;
+        const handle = abi.antfly_metal_map_file_buffer(runtime, fd, offset, len, &prefix) orelse return error.MetalBufferMapFailed;
+        ref.* = .{
+            .handle = handle,
+            .runtime = runtime,
+            .byte_len = prefix + len,
+            .ref_count = .init(1),
+            .released = false,
+            .release_on_drop = true,
+            .recycle_on_drop = false,
+            .immutable_mapping = true,
+            .allocator = allocator,
+        };
+        noteDeviceOwnedCreate(handle, ref.byte_len, &.{elements});
+        return deviceView(ref, prefix, len, &.{elements}, .u8);
     }
 
     /// Wrap a runtime-owned device buffer without taking ownership of the
@@ -1359,6 +1386,7 @@ pub const MetalTensor = struct {
 
     pub fn isReadOnlyPhysical(self: *const MetalTensor) bool {
         const device = self.device orelse return false;
+        if ((device.ref.write_owner orelse device.ref).immutable_mapping) return true;
         const lease = device.ref.physical_lease orelse return false;
         return lease.isReadOnly();
     }
@@ -1386,7 +1414,7 @@ pub const MetalTensor = struct {
             .requested_bytes = if (allocation_owned) owner.byte_len else null,
             .backing_bytes = backing_bytes,
             .ownership = if (allocation_owned or lease != null) .allocation else .unknown,
-            .access = if (lease) |physical| (if (physical.accounting_class == .constant) .read_only else .writable) else (if (allocation_owned) .writable else .unknown),
+            .access = if (owner.immutable_mapping) .read_only else if (lease) |physical| (if (physical.accounting_class == .constant) .read_only else .writable) else (if (allocation_owned) .writable else .unknown),
         };
         if (lease) |physical| {
             if (physical.admission) |reserved| span.charged = .{ .identity = reserved.identity, .bytes = physical.admittedBytes() };

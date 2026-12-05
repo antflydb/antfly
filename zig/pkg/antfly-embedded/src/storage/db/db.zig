@@ -42477,8 +42477,8 @@ pub const DB = struct {
     /// lock, and after each merge, so no pass starts past it.
     pub fn drainScheduledTextMergesWithin(self: *DB, wait: derived_executor_mod.VisibilityWait) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        // A runtime without an Io still drains: it waits for the lock, and
-        // yields between passes, without timed slices.
+        // The browser can make progress inline, but cannot wait for work
+        // outside this call to release a lock or publish a newer snapshot.
         const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io();
         while (true) {
             try wait.check();
@@ -42495,6 +42495,7 @@ pub const DB = struct {
                 while (try self.core.index_manager.runTextMergeSchedulerWithin(1, budget) != 0) {}
             }
             if (!self.core.index_manager.textTipRefreshPending()) return;
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             if (io) |runtime_io| try runtime_io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
         }
     }
@@ -42517,6 +42518,7 @@ pub const DB = struct {
         try self.enforcePortableRuntimeGate();
         while (!self.core.tryLockApplyExclusive()) {
             try wait.check();
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             const io = maybe_io orelse {
                 std.Thread.yield() catch {};
                 continue;
@@ -42545,6 +42547,7 @@ pub const DB = struct {
                 try wait.check();
                 return held;
             }
+            if (comptime builtin.os.tag == .freestanding) return error.ResourceTemporarilyUnavailable;
             if (maybe_io) |io| try io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
         }
     }
@@ -120891,6 +120894,56 @@ test "db reopen replays pending derived embeddings from durable log" {
 
     const applied = try reopened.core.loadAppliedSequence(alloc, "dv_v1");
     try std.testing.expectEqual(appended_sequence, applied);
+}
+
+test "storage.hot_standby durable outbox flush keeps its record quota across byte-limited pages" {
+    const a = std.testing.allocator;
+    const Sink = struct {
+        completed: std.StaticBitSet(18) = .empty,
+        fn next(_: *anyopaque) u64 {
+            return 1;
+        }
+        fn identity(_: *anyopaque) replication_contract.Publisher.Identity {
+            return .{ .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+        }
+        fn publish(_: replication_contract.AsyncEffectMirror, _: durable_outbox.Kind, _: []const u8, _: DocIdentityNamespace) !u64 {
+            return error.UnexpectedPublish;
+        }
+        fn recover(_: replication_contract.AsyncEffectMirror, _: durable_outbox.Kind, intent: durable_outbox.DurableReplicationOutbox, _: DocIdentityNamespace) !u64 {
+            try std.testing.expectEqual(@as(usize, 1024 * 1024), intent.payload.len);
+            return intent.from_lsn;
+        }
+        fn preflight(_: replication_contract.AsyncEffectMirror, _: bool) !void {}
+        fn complete(mirror: replication_contract.AsyncEffectMirror, lsn: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
+            try std.testing.expect(lsn >= 1 and lsn <= 17 and !self.completed.isSet(@intCast(lsn)));
+            self.completed.set(@intCast(lsn));
+        }
+    };
+    var directory = try TestDirectory.init("outbox-flush-bytes");
+    defer directory.cleanup();
+    var sink: Sink = .{};
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    db.local_execution.replication_async_effect_mirror = .{ .publisher = .{ .ptr = &sink, .vtable = &.{ .next_lsn = Sink.next, .identity = Sink.identity, .publish = Sink.publish, .recover = Sink.recover, .preflight = Sink.preflight, .complete = Sink.complete } } };
+    const payload = try a.alloc(u8, 1024 * 1024);
+    defer a.free(payload);
+    @memset(payload, 79);
+    for (1..18) |lsn| {
+        const key = try durable_outbox.durableReplicationOutboxKeyAlloc(a, .primary_effect, lsn, 1, payload);
+        defer a.free(key);
+        const encoded = try durable_outbox.encodeDurableReplicationOutboxAlloc(a, lsn, payload);
+        defer a.free(encoded);
+        try db.core.store.putBatch(&.{.{ .key = key, .value = encoded }}, &.{});
+    }
+    db.local_execution.durable_replication_outbox_maybe.store(true, .release);
+    try db.flushDurableReplicationOutboxes();
+    try std.testing.expectEqual(@as(usize, 16), sink.completed.count());
+    try db.flushDurableReplicationOutboxes();
+    try std.testing.expectEqual(@as(usize, 17), sink.completed.count());
+    var pending = try durable_outbox_store.readPending(a, db.core.store);
+    defer pending.deinit(a);
+    try std.testing.expect(pending.isEmpty());
 }
 
 test "storage.hot_standby durable outbox cleanup is mutation scoped" {

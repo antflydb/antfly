@@ -410,7 +410,7 @@ remains authoritative and cancellation is checked between attempts.
 ## Adoption
 
 The native `/read` service owns PDF rendering, OCR and long-audio transcription.
-Antfly Sources supplies source references and provenance; Antfly Grep and
+Antfly Sources supplies source references and provenance; grepaf and
 Grepstein consume the resulting artifacts. They must not add another OCR stack
 or copy source data to compensate for native execution failures.
 

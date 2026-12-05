@@ -101,7 +101,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	}}
 	config, catalog := filepath.Join(root, "profile.json"), filepath.Join(root, "catalog.json")
 	require.NoError(t, writeJSON(config, profile, 1<<20))
-	cliEnv := append(os.Environ(), "SOURCE_E2E_DATABASE_TOKEN=local-e2e-token", "SOURCE_E2E_ACCESS=local-access", "SOURCE_E2E_SECRET=local-secret", "ANTFLY_GREP_TABLE_TOKEN=local-e2e-token", "ANTFLY_GREP_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=")
+	cliEnv := append(os.Environ(), "SOURCE_E2E_DATABASE_TOKEN=local-e2e-token", "SOURCE_E2E_ACCESS=local-access", "SOURCE_E2E_SECRET=local-secret", "GREPAF_TABLE_TOKEN=local-e2e-token", "GREPAF_CONFIG_PATH=", "RIPGREP_CONFIG_PATH=")
 	run := func(t *testing.T, expectSuccess bool) {
 		t.Helper()
 		command := exec.CommandContext(ctx, sourceCLI, "sync", "--config", config, "--state-dir", filepath.Join(root, "state"), "--catalog-out", catalog)
@@ -146,7 +146,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	require.Equal(t, initial.content, unchanged.content)
 	require.Equal(t, initial.cleanup+cleanupPerRun, unchanged.cleanup)
 	t.Logf("unchanged synchronization issued no content merges and %d required primary reconciliations", cleanupPerRun)
-	if grep := os.Getenv("ANTFLY_GREP_TEST_BINARY"); grep != "" {
+	if grep := os.Getenv("GREPAF_TEST_BINARY"); grep != "" {
 		for _, selector := range [][]string{{"--source-catalog", catalog}, {"--source-endpoint", profile.Endpoint}} {
 			args := append(append([]string{}, selector...), "--source", alias, "native_e2e_budget")
 			command := exec.CommandContext(ctx, grep, args...)
@@ -156,9 +156,9 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 			require.Equal(t, count, bytes.Count(output, []byte("native_e2e_budget")), "grep must return every source record across pages: %s", output)
 			require.NotContains(t, string(output), "other_source_guard")
 		}
-		t.Log("native antfly-grep searched both file and ordinary-table catalogs")
+		t.Log("native grepaf searched both file and ordinary-table catalogs")
 	} else {
-		t.Log("ANTFLY_GREP_TEST_BINARY unset: native grep executable not exercised")
+		t.Log("GREPAF_TEST_BINARY unset: native grep executable not exercised")
 	}
 	upstream.mu.Lock()
 	upstream.objects["docs/event-0000.txt"] = "native_e2e_budget revised_content\n"
@@ -249,7 +249,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 		require.NoError(t, err, "foreign row must survive source cleanup")
 	}
 	t.Log("mixed page changed one record; foreign source and application records survived")
-	if grep := os.Getenv("ANTFLY_GREP_TEST_BINARY"); grep != "" {
+	if grep := os.Getenv("GREPAF_TEST_BINARY"); grep != "" {
 		t.Run("replace publication between grep pages", func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			firstPage := make(chan struct{})

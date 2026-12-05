@@ -34,7 +34,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Condition
+from threading import Condition, Event, Lock
 from urllib.parse import urlsplit
 
 import conftest as harness
@@ -46,6 +46,7 @@ from test_pgwire_transactions import _wait_for_pool
 
 PORTAL_BODY = b"x" * 16384
 DENSITY_ROWS = 32
+PRESSURE_STATEMENT_TIMEOUT_MS = 100
 
 
 def thread_count(pid):
@@ -109,7 +110,7 @@ def frame(tag, payload=b""):
     return tag + struct.pack("!I", len(payload) + 4) + payload
 
 
-def read_portal(reader, stop):
+def read_portal(reader, stop, expected_body=PORTAL_BODY):
     rows = []
     while True:
         header = reader.read(5)
@@ -129,7 +130,7 @@ def read_portal(reader, stop):
             if columns != 2 or size < 0:
                 raise ValueError("expected two non-null text fields")
             tail = payload[6 + size :]
-            if tail != struct.pack("!I", len(PORTAL_BODY)) + PORTAL_BODY:
+            if tail != struct.pack("!I", len(expected_body)) + expected_body:
                 raise ValueError("slow reader lost row payload")
             rows.append(payload[6 : 6 + size].decode())
         if tag == stop:
@@ -240,7 +241,7 @@ def query_one(client):
         raise RuntimeError("unexpected SELECT result")
 
 
-def run_open_loop(workers, clients, queries, interval_ms, capacity):
+def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=None):
     """Offer queries independently of replies. One worker owns each connection."""
     pending = deque()
     ready = Condition()
@@ -259,6 +260,8 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity):
             started = time.perf_counter()
             waits.append(started - queued_at)
             accepted = True
+            if pressure is not None:
+                pressure.start_query()
             try:
                 query_one(client)
             except psycopg.Error as exc:
@@ -266,6 +269,9 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity):
                     raise
                 refused[exc.sqlstate] += 1
                 accepted = False
+            finally:
+                if pressure is not None:
+                    pressure.finish_query(refused=not accepted)
             last_reply = time.perf_counter()
             if accepted:
                 completions.append(last_reply - offered_at)
@@ -328,6 +334,76 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity):
         "max_offer_lag_ms": 1000 * max_offer_lag,
         "last_offer_to_drain_ms": 1000 * (drained_at - offered_at),
     }
+
+
+class CompletionPressure:
+    def __init__(self):
+        self.refusal = Event()
+        self.lock = Lock()
+        self.started = 0
+        self.finished = 0
+
+    def start_query(self):
+        with self.lock:
+            self.started += 1
+
+    def finish_query(self, refused):
+        with self.lock:
+            self.finished += 1
+            if refused:
+                self.refusal.set()
+
+    def time_command(self, cursor, sql):
+        with self.lock:
+            finished_before = self.finished
+            start = time.perf_counter()
+        cursor.execute(sql)
+        with self.lock:
+            elapsed = time.perf_counter() - start
+            # Includes arrivals already in flight and those started during SQL.
+            overlapping = self.started - finished_before
+        return elapsed * 1000, overlapping
+
+
+def complete_under_pressure(workers, held, peer, active, args):
+    # The held cursor and this peer own both transaction slots before arrivals.
+    with psycopg.ClientCursor(peer) as rollback:
+        rollback.execute("BEGIN")
+        rollback.execute("SELECT 1")
+        pressure = CompletionPressure()
+        arrivals = workers.submit(
+            run_open_loop,
+            workers,
+            active,
+            args.queries,
+            args.offer_interval_ms,
+            args.offer_queue,
+            pressure,
+        )
+        if not pressure.refusal.wait(2):
+            if arrivals.done():
+                arrivals.result()
+            raise TimeoutError(
+                "no admission refusal observed with both transaction slots occupied"
+            )
+        rollback_job = workers.submit(pressure.time_command, rollback, "ROLLBACK")
+        try:
+            commit_ms, commit_overlap = pressure.time_command(held, "COMMIT")
+        finally:
+            rollback_ms, rollback_overlap = rollback_job.result()
+        results = arrivals.result()
+        if not commit_overlap or not rollback_overlap:
+            raise RuntimeError(
+                "completion pressure needs SQL arrivals overlapping both COMMIT and ROLLBACK"
+            )
+        return {
+            "arrival_statement_timeout_ms": PRESSURE_STATEMENT_TIMEOUT_MS,
+            "commit_ms": commit_ms,
+            "peer_rollback_ms": rollback_ms,
+            "commit_overlapping_queries": commit_overlap,
+            "peer_rollback_overlapping_queries": rollback_overlap,
+            "arrivals": results,
+        }
 
 
 def measure(server, args, report):
@@ -408,6 +484,13 @@ def measure(server, args, report):
                     }
                     report["connection_failure"].update(sample())
                     break
+                if args.completion_pressure:
+                    # Only the arrivals used to prove saturation get a short deadline.
+                    for client in active:
+                        with psycopg.ClientCursor(client) as offered:
+                            offered.execute(
+                                f"SET statement_timeout = {PRESSURE_STATEMENT_TIMEOUT_MS}"
+                            )
                 if args.mixed:
                     cursor.execute("BEGIN")
                     cursor.execute(
@@ -416,7 +499,15 @@ def measure(server, args, report):
                     cursor.execute("FETCH 1 FROM held")
                     if cursor.fetchall() != [("00",)]:
                         raise ValueError("incorrect held cursor prefix")
-                    cursor.execute("COMMIT")
+                    if args.completion_pressure:
+                        completion = complete_under_pressure(
+                            workers, cursor, portal, active, args
+                        )
+                        for client in active:
+                            with psycopg.ClientCursor(client) as offered:
+                                offered.execute("RESET statement_timeout")
+                    else:
+                        cursor.execute("COMMIT")
                     open_portal(wire, reader)
                     http_reader = pressure.start_read()
                     retained_sample = retained_snapshot(
@@ -457,6 +548,8 @@ def measure(server, args, report):
                     "idle_clients": count,
                     "health": distribution(health),
                 }
+                if args.completion_pressure:
+                    level["held_cursor_completion"] = completion
                 if args.open_loop:
                     level["open_loop"] = arrivals.result()
                     level["offered_query"] = level["open_loop"]["offer_to_completion"]
@@ -583,7 +676,15 @@ def main():
         help="Interval per active client; arrivals are staggered across clients",
     )
     parser.add_argument("--reader-delay-ms", type=float, default=75)
+    parser.add_argument(
+        "--completion-pressure",
+        action="store_true",
+        help="Measure held-cursor COMMIT and a peer ROLLBACK with both slots occupied as SQL arrives",
+    )
     args = parser.parse_args()
+    if args.completion_pressure and args.slots != 2:
+        parser.error("--completion-pressure needs two slots, one per transaction")
+    args.mixed = args.mixed or args.completion_pressure
     args.open_loop = args.open_loop or args.mixed
     if args.offer_queue < 1:
         parser.error("offer queue capacity must be positive")

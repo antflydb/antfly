@@ -1,0 +1,453 @@
+{
+  "hardware": "Apple M4 Pro, 24 GB unified memory",
+  "os": "27.2.1",
+  "model": "thinkingmachines/Inkling-2-Mini",
+  "model_revision": "7a67ae2314b44ef05c87fd1d4d311c58aaeb18f6",
+  "zig": "0.17.0",
+  "reference": "Transformers 5.24.0 eager, FP32 LoRA and vocabulary readout, MPS packed expert decoder, PyTorch autograd and AdamW",
+  "model_shard_sha256": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+  "torch": "2.14.1",
+  "device": "mps",
+  "acceptance": {
+    "max_token_nll_nats": 0.01,
+    "max_gradient_relative_l2": 0.01,
+    "max_projection_gradient_relative_l2": 0.02,
+    "max_adapter_update_relative_l2": 0.01,
+    "max_warm_native_over_pytorch": 1
+  },
+  "base_git_commit": "818800ac24919533ead2a1345d10ef34d2c60c99",
+  "training_version": "metal-sequence-routed-lora-v9",
+  "archive": "inkling2-metal-m4-pro-20261203-eager-reductions/v9-final",
+  "executable_sha256": "ce8ade39cf5d4196f7fe5e562039818a5f20246afb08f4d158c054ea5e15bf89",
+  "qualification_script_sha256": "abdd04dbabce6d10ae7fceb3eb778ff423eca92b7ac40d592763f1c2c4343131",
+  "workloads": [
+    {
+      "input_tokens": 21,
+      "rank": 2,
+      "native": {
+        "targets": "all",
+        "backend": "metal",
+        "training_version": "metal-sequence-routed-lora-v9",
+        "target_modules": 97,
+        "nonzero_b_factors": 97,
+        "steps": 4,
+        "resumed_steps": 0,
+        "rank": 2,
+        "seed": 7,
+        "learning_rate": 0.0002,
+        "train_examples": 1,
+        "step_seconds": [
+          4.064477,
+          4.011487,
+          3.943682,
+          3.970168
+        ],
+        "training_input_tokens": 21,
+        "training_supervised_tokens": 3,
+        "eval_examples": 1,
+        "train_nll_before": 5.539710518346207,
+        "train_nll_after": 4.739519553836241,
+        "eval_nll_before": 2.5798345180184015,
+        "eval_nll_after": 2.5081388726698606,
+        "adapter_reload_exact": true
+      },
+      "reference": {
+        "packed_elements_verified": 49200,
+        "residual_replay": false,
+        "attention": "eager",
+        "input_tokens": [
+          21
+        ],
+        "supervised_tokens": [
+          3
+        ],
+        "torch": "2.14.1",
+        "transformers": "5.24.0",
+        "training_version": "metal-sequence-routed-lora-v9",
+        "device": "mps",
+        "expert_chunk": 8,
+        "steps": [
+          {
+            "seconds": 23.81607774994336,
+            "native_seconds": 4.064477,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              3.9823567867279053,
+              12.636632919311523,
+              0.00014184899919200689
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 0.0
+          },
+          {
+            "seconds": 8.333651666995138,
+            "native_seconds": 4.011487,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              3.4688961505889893,
+              12.931350708007812,
+              0.00015948931104503572
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 0.0
+          },
+          {
+            "seconds": 8.488693041028455,
+            "native_seconds": 3.943682,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              3.576018810272217,
+              12.650543212890625,
+              9.238292841473594e-05
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 0.0
+          },
+          {
+            "seconds": 8.302303957985714,
+            "native_seconds": 3.970168,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              3.275010824203491,
+              12.182172775268555,
+              0.0005689432728104293
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 0.0
+          }
+        ],
+        "matched_gradient_adamw": {
+          "update_relative_l2": 1.8424186976062629e-07,
+          "max_absolute_weight_error": 3.725290298461914e-09
+        },
+        "adapter_update_relative_l2": 0.0,
+        "passes_update_gate": true,
+        "warm_native_over_torch": 0.47640196142629543,
+        "passes_gradient_gate": true,
+        "max_token_nll_tolerance": 0.01,
+        "passes_token_nll_gate": true,
+        "passes_performance_gate": true
+      },
+      "capture_directory": "short-repeat",
+      "reference_sha256": "7670b67f7664931511c3555703c03ef57acb7eddc139cafbc2688714f44cdab1",
+      "train_fixture_sha256": "d2d44c4bf5f4a5038a6724d4fba357fe084e04a0ff736793127799f4f28a128f",
+      "initial_adapter_sha256": "8531ba1434f4b60cf15cbf0a09a368077ef2d8a886a6d7696369fa4c6f0b3261",
+      "adapter_sha256": "30e56422b466b28489060b93171c42c3c0c10d46088dad3316c5f41beacd42fc",
+      "warm_native_seconds": 3.970168,
+      "warm_pytorch_seconds": 8.333651666995138,
+      "direct_comparison": [
+        {
+          "update": 1,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 1240308,
+          "bitwise_different_gradient_elements": 0,
+          "bitwise_different_token_nll": 0
+        },
+        {
+          "update": 2,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 1240308,
+          "bitwise_different_gradient_elements": 0,
+          "bitwise_different_token_nll": 0
+        },
+        {
+          "update": 3,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 1240308,
+          "bitwise_different_gradient_elements": 0,
+          "bitwise_different_token_nll": 0
+        },
+        {
+          "update": 4,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 1240308,
+          "bitwise_different_gradient_elements": 0,
+          "bitwise_different_token_nll": 0
+        }
+      ],
+      "first_pair": {
+        "native_step_seconds": [
+          3.976619,
+          3.955828,
+          11.668435,
+          42.858222
+        ],
+        "pytorch_step_seconds": [
+          24.393982083071023,
+          9.562538499943912,
+          8.61398099991493,
+          8.219122291076928
+        ],
+        "reference_sha256": "487067bf507ecde4962431f03b9376c0469fab7094ece741b763398b543ebde3",
+        "warm_native_over_torch": 1.3545926094003733,
+        "passes_performance_gate": false,
+        "passes_gradient_gate": true,
+        "passes_update_gate": true,
+        "passes_token_nll_gate": true,
+        "identical_native_training_trajectory_and_final_adapter": true
+      }
+    },
+    {
+      "input_tokens": 128,
+      "rank": 8,
+      "native": {
+        "targets": "all",
+        "backend": "metal",
+        "training_version": "metal-sequence-routed-lora-v9",
+        "target_modules": 97,
+        "nonzero_b_factors": 97,
+        "steps": 3,
+        "resumed_steps": 0,
+        "rank": 8,
+        "seed": 7,
+        "learning_rate": 0.0002,
+        "train_examples": 1,
+        "step_seconds": [
+          7.641824,
+          7.635182,
+          7.368761
+        ],
+        "training_input_tokens": 128,
+        "training_supervised_tokens": 3,
+        "eval_examples": 1,
+        "train_nll_before": 4.729985434190894,
+        "train_nll_after": 3.218116521568542,
+        "eval_nll_before": 2.5798345180184015,
+        "eval_nll_after": 2.280044080674088,
+        "adapter_reload_exact": true
+      },
+      "reference": {
+        "packed_elements_verified": 49200,
+        "residual_replay": false,
+        "attention": "eager",
+        "input_tokens": [
+          128
+        ],
+        "supervised_tokens": [
+          3
+        ],
+        "torch": "2.14.1",
+        "transformers": "5.24.0",
+        "training_version": "metal-sequence-routed-lora-v9",
+        "device": "mps",
+        "expert_chunk": 8,
+        "steps": [
+          {
+            "seconds": 16.819953250000253,
+            "native_seconds": 7.641824,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              3.9220261573791504,
+              10.267831802368164,
+              9.83428253675811e-05
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 0.0
+          },
+          {
+            "seconds": 12.35313762491569,
+            "native_seconds": 7.635182,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              5.723055839538574,
+              10.348655700683594,
+              9.929640509653836e-05
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 9.917312526752653e-10
+          },
+          {
+            "seconds": 12.8989373750519,
+            "native_seconds": 7.368761,
+            "worst_projection_grad_relative_l2": 0.0,
+            "max_token_nll_error": 0.0,
+            "per_token_nll": [
+              3.5570878982543945,
+              9.920105934143066,
+              0.00019703354337252676
+            ],
+            "attention_gradient_relative_l2": 0.0,
+            "head_gradient_relative_l2": 3.137188642199362e-08
+          }
+        ],
+        "matched_gradient_adamw": {
+          "update_relative_l2": 2.158363940907293e-07,
+          "max_absolute_weight_error": 3.725290298461914e-09
+        },
+        "adapter_update_relative_l2": 1.6005698100229893e-08,
+        "passes_update_gate": true,
+        "warm_native_over_torch": 0.5941667367936796,
+        "passes_gradient_gate": true,
+        "max_token_nll_tolerance": 0.01,
+        "passes_token_nll_gate": true,
+        "passes_performance_gate": true
+      },
+      "capture_directory": ".",
+      "reference_sha256": "2bc5bafbdc3c593b3826535477d2de1c55db6c2f17f5adf78fa965f861ade401",
+      "train_fixture_sha256": "48764e81af079d24d84cd94e66ffa41062a7603739dcd0f947fda15242981853",
+      "initial_adapter_sha256": "2a08a014666600e6119134f0bb9f744fc816005eb5387d0b7e038f460f3d71f2",
+      "adapter_sha256": "b0cf284bf445581ea39a588f9ed3435936d6449fc21528d7435fa022d074e12b",
+      "warm_native_seconds": 7.5019715,
+      "warm_pytorch_seconds": 12.626037499983795,
+      "direct_comparison": [
+        {
+          "update": 1,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 4961232,
+          "bitwise_different_gradient_elements": 0,
+          "bitwise_different_token_nll": 0
+        },
+        {
+          "update": 2,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 4961232,
+          "bitwise_different_gradient_elements": 7807,
+          "bitwise_different_token_nll": 0
+        },
+        {
+          "update": 3,
+          "bitwise_different_attention_gradient_elements": 0,
+          "gradient_tensors": 194,
+          "compared_gradient_elements": 4961232,
+          "bitwise_different_gradient_elements": 222995,
+          "bitwise_different_token_nll": 0
+        }
+      ]
+    }
+  ],
+  "cached_serving": {
+    "reference": "Full-sequence eager MPS with identical exported rank-two weights",
+    "fixture": "testdata/finetune/inkling2/serving-panel.jsonl",
+    "fixture_sha256": "1d40108a358be9245674fc368c1b2949a48c7e3b974be97cf6964ca7c5ad61d7",
+    "adapter_sha256": "30e56422b466b28489060b93171c42c3c0c10d46088dad3316c5f41beacd42fc",
+    "examples": 8,
+    "scored_tokens": 40,
+    "examples_over_tolerance": 8,
+    "max_token_error": 0.3529597964462319,
+    "nll_tolerance": 0.01,
+    "passes_token_nll_gate": false,
+    "per_example_max_token_error": [
+      0.3529597964462319,
+      0.07661213301409475,
+      0.027505351615488394,
+      0.0562056279722114,
+      0.1364901306028301,
+      0.11885853731867257,
+      0.10656524332954476,
+      0.061402725014659154
+    ],
+    "native_sha256": "1ed9d36aa2b846f38c52dd01be18525ebd0a03d4067c2416b83a1c6d9234d327",
+    "reference_sha256": "5e042051257ddc24fba2bee047a2e1cf775c574c78bf197953a75967448ca257",
+    "packaged_session_matches_standalone_adapter": true
+  },
+  "heldout_full_sequence": {
+    "max_token_error": 0.2831592559814453,
+    "reference": "Same eight conversations and adapter. Both paths evaluate complete sequences.",
+    "per_example_max_token_error": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.2831592559814453,
+      0.0
+    ],
+    "examples_over_tolerance": 1
+  },
+  "training_qualified": true,
+  "qualified": false,
+  "eager_shape_controls": [
+    {
+      "input_tokens": 21,
+      "reference_archive": "inkling2-metal-m4-pro-20261203/final-control-21.json",
+      "archive_sha256": "7f5537a11dbadec6767d9a99fd35045c5d181c9d46d71316a3f088216090d991",
+      "identical_repeat_error": 0.0,
+      "one_future_token_error": 0.4548330307006836,
+      "cached_decode_error": 0.1815652847290039
+    },
+    {
+      "input_tokens": 128,
+      "reference_archive": "inkling2-metal-m4-pro-20261203/final-control-128.json",
+      "archive_sha256": "9cf352df4d8a92ae19a4e41c049a4d24a8bd978836de79f4cec50e427490e965",
+      "identical_repeat_error": 0.0,
+      "one_future_token_error": 0.5769596099853516,
+      "cached_decode_error": 0.851078987121582
+    }
+  ],
+  "source_patch_sha256": "56311e02d9104f61710287b153a47090930761ea1383727de459d03576d2c073",
+  "installed_executable_sha256": "78f61625404a480ba2e251391af76749e361c53f0f1a27beb849756b1820cbb3",
+  "installed_executable_macho_sections_match_qualified_binary": true,
+  "previous_qualification": {
+    "training_version": "metal-paged-routed-lora-v8",
+    "archive": "inkling2-metal-m4-pro-20261203-dot-reductions",
+    "git_commit": "818800ac24919533ead2a1345d10ef34d2c60c99",
+    "path": "zig/pkg/inference/scripts/inkling2/qualification-metal-m4-pro.json"
+  },
+  "source_files_sha256": {
+    "zig/pkg/inference/build/commands.zig": "d104bf3e48226275e4c5b96748474babb3ecaa7d8f28dec828be8309e46e48b5",
+    "zig/pkg/inference/scripts/inkling2/packed_experts.py": "4ab27fd248d5627a6313ace3f1ff8d8db0ab3aad29f87dfcc04cbd8266a041c2",
+    "zig/pkg/inference/scripts/inkling2/qualify_metal_training.py": "abdd04dbabce6d10ae7fceb3eb778ff423eca92b7ac40d592763f1c2c4343131",
+    "zig/pkg/inference/src/architectures/inkling2_adapter_metal.zig": "cabbe71e9480058768416058d2b0dd020172e06287ad098bcfdbce590697b6e8",
+    "zig/pkg/inference/src/architectures/inkling2_attention_metal.zig": "24983357410cd85580cf06249067bfe53f4461ef45c5be89d724655480e76153",
+    "zig/pkg/inference/src/architectures/inkling2_attention_weights.zig": "2088b2eedc1be3e2d8cb98ee96e67fcc677a0d02570c92a3774ddceeb4a2237f",
+    "zig/pkg/inference/src/architectures/inkling2_controller_metal.zig": "c03a3e8f53ac19128be5005195408aedb212bc52c3017b2d4349320d1e302c7a",
+    "zig/pkg/inference/src/architectures/inkling2_decoder_metal.zig": "e0f474c88fd1d6435a630897f3be9d6a2ca2f6df4a98e04dd4ec13b87fe12647",
+    "zig/pkg/inference/src/architectures/inkling2_endpoints_metal.zig": "e423e83981d7077120bcbaf9c3e859f762d93d146c2b4861ae86f4b8da6f0aaa",
+    "zig/pkg/inference/src/architectures/inkling2_moe_metal.zig": "f9f85b0da037aa9073c9eac23e93b10166f6803e92d75a29ad456707d6c4e88d",
+    "zig/pkg/inference/src/architectures/inkling2_residual_metal.zig": "2890f88f274154777d7abb9a9f45984ac077ab525123bcdf4bd07cf658303226",
+    "zig/pkg/inference/src/architectures/inkling2_session.zig": "e171d3544bcc7910e57427f9b30fbd8d93288f73f684091b4f494aafd34c5c25",
+    "zig/pkg/inference/src/architectures/inkling2_session_metal.zig": "e3d8cb219fe4922ed61a1340c07e640b7d4131e6b8eaa9312b97652a0540f65e",
+    "zig/pkg/inference/src/architectures/inkling2_state_metal.zig": "d5ba1d6b2088d82f1851d78dd6c6e0e12c920bc8e4d63c99671dd5966b98e47d",
+    "zig/pkg/inference/src/architectures/inkling2_training_metal.zig": "d02369a8509517170cedeabbd97d4e1c1a2ad39a2970ec32a289c636cf5f8079",
+    "zig/pkg/inference/src/backends/metal_kernels.m": "bd3525996ebd0f5656d35b6bb48b06e8081eb15cf2670b880b88a4a90d636c92",
+    "zig/pkg/inference/src/backends/metal_runtime.zig": "0e05c656dd82e6ce2c2343ee67191fd61b49cd2db6f24e77fc84246da853ec99",
+    "zig/pkg/inference/src/backends/metal_tensor.zig": "a87e861e6748519e4846d7a3a82db05bb29eb54c6b5189d9381f7bb09b54b599",
+    "zig/pkg/inference/src/finetune/inkling2_examples.zig": "bd10993a1c206d5e36ed0db64cb54c2e4738f2e6c540c988b6d28ce89302ab3e",
+    "zig/pkg/inference/src/finetune/inkling2_lora_metal.zig": "3658932e99a9003c90a02fa84e1aec12f0403434abe6e52fd2f7e3345ca670c8",
+    "zig/pkg/inference/src/finetune/inkling2_merge_metal.zig": "15f1c1d4e15310a8b1918d6d02302e2b51d4d7d8f44eb5f88b45907fef32c984",
+    "zig/pkg/inference/src/finetune/sequence_metal_tape.zig": "f3655087b9f212a60eb8b963aea375b168217d119ddd7da5753d950ce60937f4",
+    "zig/pkg/inference/src/inkling2_train.zig": "0e4826b64fae4f4a8cc7bde949694c2afb44a8a11fcf57ed5e7c18bb4809e5db",
+    "zig/pkg/inference/src/inkling2_train_metal.zig": "39c8e932ae4119025cab71e2f4fc4259825abeaafc9918ad3a0da6c5b732819a",
+    "zig/pkg/inference/src/models/manifest.zig": "041152b17cfb60c9d36665072325a7aa964346e8bb6bd124ad5851094c0e3e4d",
+    "zig/pkg/inference/src/models/session_loader.zig": "2cab5df0140d68fe69f683b0f146b33f728bf5130a7b47880fb81e2b79647ccd",
+    "zig/pkg/inference/src/ops/paged_relative_attention.zig": "383cf575daa13fbc60536372ed29046e3075af9d98e00cc061f7eb491194e662",
+    "zig/pkg/inference/src/tile/families/native.zig": "a992e0d9f36b3419aafcd734e42a8d3b63f22e1d9db4a4113e00cd09366757ee",
+    "zig/pkg/inference/src/tile/families/native/metal/causal_depthwise4_bf16.metal": "f03a5a4c6c8797ea0cd518acf54d9cf5dac4b1de5f39e8f6a5e501277f9f2fda",
+    "zig/pkg/inference/src/tile/families/native/metal/dense_bf16_projection.metal": "0d942f49cf20e07e39ba63a640b39691773c040449f59e26e675219b30012dea",
+    "zig/pkg/inference/src/tile/families/native/metal/elementwise_direct.metal": "7a921dd34148db13fc23c795ab5a4576ae2ebbfaa5c8578b4479791cccea3e8f",
+    "zig/pkg/inference/src/tile/families/native/metal/gated_residual_bf16.metal": "268312bc8d4270122b62162f82cc339ec75e5a86a264fbe580dd5805226abe49",
+    "zig/pkg/inference/src/tile/families/native/metal/head_norm_bf16.metal": "f020134c6c4e56030594c4df8b71ff3659b7e0c3606de92438ec4d557ac0bb0e",
+    "zig/pkg/inference/src/tile/families/native/metal/paged_relative_attention.metal": "99fd24ab1296a3ff0323d84d3f1e6cf2fac30746f52c033cb129895e1917a5a9",
+    "zig/pkg/inference/src/tile/families/native/metal/residual_mix_bf16.metal": "f2468743f9f594bbfe3a39a6911d85dce21724b79fb5b6a80711d40bf12ad984",
+    "zig/pkg/inference/src/tile/families/native/metal/routed_block_scaled_projection.metal": "4f2ef7c2d604f5f6b45614ba6c89528291f5b58c13113be817bac69c3be02b21",
+    "zig/pkg/inference/src/tile/families/native/metal/sequence_training.metal": "a0a9decf44b7d1aad49255143528a687977bcc0bca753db2532a2c23fe819666",
+    "zig/pkg/inference/src/tile/source_inputs.zig": "b822c78afe47cc73060484b480ff4ba85491ddd4a5016d13e9fa0a89671a8fd5"
+  },
+  "focused_metal_tests": {
+    "passed": 31,
+    "total": 31,
+    "log_sha256": "538d268f58eaaaaddd3f788dea850d91856d255eef3d43de622fca96aa47e5cd"
+  },
+  "kernel_ownership_check": {
+    "passed": true,
+    "log_sha256": "78dec930fd5e627c3844f699790f48710683f3105f963759bf4aecab0c76091f"
+  },
+  "real_checkpoint_decoder_tests": {
+    "passed": 93,
+    "total": 93,
+    "log_sha256": "13d9dd6415b102a6babea853b660bdae9042b5c4bab256505caf84619aacb012"
+  }
+}

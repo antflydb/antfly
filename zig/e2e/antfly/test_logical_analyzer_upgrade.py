@@ -15,7 +15,7 @@
 
 """Cross-version generation admission and public repair for named autocomplete.
 
-Set ANTFLY_GREP_UPGRADE_BASELINE_BIN to the preserved pre-witness binary.
+Set GREPAF_UPGRADE_BASELINE_BIN to the preserved pre-witness binary.
 The native unit fixture separately creates actual historical prefix-only terms;
 this test checks the process upgrade, public error/status and repair workflow.
 """
@@ -32,7 +32,7 @@ from conftest import finish_create_table
 
 
 @pytest.mark.skipif(
-    not os.environ.get("ANTFLY_GREP_UPGRADE_BASELINE_BIN"),
+    not os.environ.get("GREPAF_UPGRADE_BASELINE_BIN"),
     reason="requires a preserved pre-witness server binary",
 )
 def test_named_autocomplete_generation_upgrade_requires_public_repair(stateful_api):
@@ -40,7 +40,7 @@ def test_named_autocomplete_generation_upgrade_requires_public_repair(stateful_a
     server = api._server
     if not api.supports_restart or server is None:
         pytest.skip("requires a locally managed server for binary replacement")
-    baseline = str(Path(os.environ["ANTFLY_GREP_UPGRADE_BASELINE_BIN"]).resolve())
+    baseline = str(Path(os.environ["GREPAF_UPGRADE_BASELINE_BIN"]).resolve())
     assert Path(baseline).is_file(), baseline
     target = server.binary
     assert Path(target).resolve() != Path(baseline), "upgrade needs distinct binaries"
