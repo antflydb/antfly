@@ -513,7 +513,10 @@ pub const Store = struct {
         // Positional batches retain a read lease outside SourceLock. Copying
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
-        if (self.shared_catalog or self.usesPublishedReads()) try opened.shareSegmentCatalog();
+        if (self.shared_catalog or self.usesPublishedReads()) {
+            try opened.shareSegmentCatalog();
+            try opened.shareRecoveredWal();
+        }
     }
 
     fn prepareOpened(self: *Store, next: *native.Opened) !void {
@@ -5705,6 +5708,48 @@ fn checkSharedCatalogLeases(positional: bool) !void {
     const current = try Store.resolve(&reopened, alloc, "model-b", second_ref);
     defer alloc.free(current);
     try std.testing.expectEqualSlices(u8, second, current);
+}
+
+test "source vector payloads share recovered WAL bytes through snapshots and appends" {
+    const alloc = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const root = "/recovered-shared-wal";
+    var writer = try native.Store.open(alloc, memory.storage(), root);
+    defer writer.deinit();
+    try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float16 });
+    try writer.appendBatch(try writer.nextBatchId(), &.{
+        .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} },
+        .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{2} },
+        .{ .kind = .upsert, .key = "b", .source_sequence = 1, .revision = 1, .vector = &.{3} },
+    }, 1, .{});
+    var opened = try native.Store.openWithBlocks(alloc, memory.storage(), root);
+    defer opened.deinit();
+    const value = (try opened.get("a", 1, 1)).vector;
+    // Fail after one subtree was allocated. Both the records and their
+    // backing bytes must still be owned by the replay for a retry.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
+    opened.store.alloc = failing.allocator();
+    const failed = opened.shareRecoveredWal();
+    opened.store.alloc = alloc;
+    try std.testing.expectError(error.OutOfMemory, failed);
+    try std.testing.expect(!opened.wal_tree_initialized);
+    try opened.shareRecoveredWal();
+    try std.testing.expectEqual(@as(usize, 0), opened.wal_bytes.len);
+    var snapshot = try opened.clone(alloc);
+    defer snapshot.deinit();
+    try std.testing.expect(opened.wal_tree != null and snapshot.wal_tree == opened.wal_tree);
+    const recovered = (try snapshot.get("a", 1, 1)).vector;
+    try std.testing.expect(value.bytes.ptr == recovered.bytes.ptr);
+    var decoded: [1]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &.{2}, try recovered.decodeInto(&decoded));
+    const updates = [_]native.BatchRecord{.{ .kind = .upsert, .key = "a", .source_sequence = 2, .revision = 2, .vector = &.{4} }};
+    var encoded = try writer.encodeBatch(try writer.nextBatchId(), &updates, 2);
+    defer encoded.deinit();
+    var next = try opened.prepareWalSuccessor(alloc, &encoded, true);
+    defer next.deinit();
+    try std.testing.expectEqualSlices(f32, &.{4}, try (try next.get("a", 2, 2)).vector.decodeInto(&decoded));
+    try std.testing.expectEqualSlices(f32, &.{2}, try (try snapshot.get("a", 2, null)).vector.decodeInto(&decoded));
 }
 
 test "source vector payloads shared catalog allocation failures preserve original owners" {

@@ -2218,6 +2218,20 @@ pub const Opened = struct {
         self.shared_catalog = catalog;
     }
 
+    /// Called under exclusive ownership before publishing the first reader.
+    /// Recovered source payloads and their lookup tree then have one owner
+    /// shared by subsequent leases, checkpoint cuts, and the next append.
+    pub fn shareRecoveredWal(self: *Opened) !void {
+        if (self.wal_tree_initialized) return;
+        const alloc = self.store.alloc;
+        self.wal_tree = try wal_view.adoptReplay(alloc, &self.wal_bytes, self.wal.records.items, self.wal_order.items);
+        self.wal.deinit();
+        self.wal = .{ .alloc = alloc };
+        self.wal_order.deinit(alloc);
+        self.wal_order = .empty;
+        self.wal_tree_initialized = true;
+    }
+
     pub fn catalogMetadataBytes(self: *const Opened) u64 {
         return self.blocks.len * @sizeOf(RetainedBlock) + self.readers.len * @sizeOf(vector_block.Reader) +
             (self.reader_order.len + self.shard_offsets.len) * @sizeOf(usize) +

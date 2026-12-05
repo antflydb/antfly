@@ -216,6 +216,44 @@ fn order(a: Record, b: Record) std.math.Order {
     return if (revisions != .eq) revisions else std.math.order(a.batch_id, b.batch_id);
 }
 
+/// Build the first published tree directly from a validated replay's sorted
+/// mutation offsets. Equal versions within a transaction use the last record,
+/// as in put(). The original allocation remains with the caller on error.
+pub fn adoptReplay(alloc: Allocator, bytes: *[]u8, records: []const Record, sorted: []const usize) !?*Node {
+    if (sorted.len == 0) {
+        alloc.free(bytes.*);
+        bytes.* = &.{};
+        return null;
+    }
+    var unique: usize = 1;
+    for (sorted[1..], sorted[0 .. sorted.len - 1]) |next, prev| {
+        if (order(records[prev], records[next]) != .eq) unique += 1;
+    }
+    const chunk = try alloc.create(Chunk);
+    chunk.* = .{ .alloc = alloc, .bytes = &.{} };
+    defer chunk.release();
+    var cursor: usize = 0;
+    const root = try buildReplayTree(alloc, chunk, records, sorted, &cursor, unique);
+    std.debug.assert(cursor == sorted.len);
+    chunk.bytes = bytes.*;
+    bytes.* = &.{};
+    return root;
+}
+
+fn buildReplayTree(alloc: Allocator, chunk: *Chunk, records: []const Record, sorted: []const usize, cursor: *usize, count: usize) Allocator.Error!?*Node {
+    if (count == 0) return null;
+    const half = count / 2;
+    const left = try buildReplayTree(alloc, chunk, records, sorted, cursor, half);
+    defer if (left) |node| node.release();
+    const first = records[sorted[cursor.*]];
+    cursor.* += 1;
+    while (cursor.* < sorted.len and order(first, records[sorted[cursor.*]]) == .eq) cursor.* += 1;
+    const latest = records[sorted[cursor.* - 1]];
+    const right = try buildReplayTree(alloc, chunk, records, sorted, cursor, count - half - 1);
+    defer if (right) |node| node.release();
+    return try Node.create(alloc, chunk, latest, left, right);
+}
+
 pub fn extend(alloc: Allocator, base: ?*Node, committed: []const u8) !?*Node {
     if (committed.len == 0) return if (base) |node| node.retain() else null;
     const chunk = try Chunk.copy(alloc, committed);
