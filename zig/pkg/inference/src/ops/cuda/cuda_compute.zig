@@ -481,6 +481,7 @@ fn a4bPackedProjectionLayout(
 const RoutedQ8Workspace = @import("routed_block_scaled_projection.zig").Q8FfnLayout;
 
 const CudaA4bRuntime = struct {
+    packed_gate_up_min_rows: usize = 0,
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
     /// Owns the GPU-readable backing after the model loader releases its store.
@@ -11520,13 +11521,26 @@ pub const CudaCompute = struct {
         if (plane_scope != .off and (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or
             hidden != 2816 or intermediate != 704 or config.geometry.expert_count != 128 or config.geometry.top_k != 8 or
             !self.kernels.supportsRoutedPlanes(plane_scope))) return error.A4bCudaKernelUnavailable;
-        const plane_bytes = try checkedMul(config.geometry.moe_layer_count, plane_scope.layerBytes());
+        const gate_up_start: usize = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_START_LAYER")) |value| start: {
+            const layer = std.fmt.parseInt(usize, value, 10) catch return error.InvalidRoutedPlaneScope;
+            if (plane_scope != .both or layer > config.geometry.moe_layer_count) return error.InvalidRoutedPlaneScope;
+            break :start layer;
+        } else 0;
+        const down_only: kernels_mod.KernelModule.RoutedPlaneScope = .down;
+        const plane_bytes = try checkedAdd(
+            try checkedMul(gate_up_start, down_only.layerBytes()),
+            try checkedMul(config.geometry.moe_layer_count - gate_up_start, plane_scope.layerBytes()),
+        );
         const auxiliary_bytes = try checkedAdd(workspace_bytes, plane_bytes);
         const projected_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(source_bytes, auxiliary_bytes));
         const weight_limit: usize = @intCast(config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes);
         if (projected_weight_bytes > weight_limit) return error.A4bCudaResidentBudgetExceeded;
 
-        var runtime = CudaA4bRuntime{ .config = config };
+        const packed_gate_up_min_rows = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS")) |value| rows: {
+            if (plane_scope != .both) return error.InvalidRoutedPlaneScope;
+            break :rows std.fmt.parseInt(usize, value, 10) catch return error.InvalidRoutedPlaneScope;
+        } else 0;
+        var runtime = CudaA4bRuntime{ .config = config, .packed_gate_up_min_rows = packed_gate_up_min_rows };
         var runtime_live = true;
         errdefer if (runtime_live) runtime.deinit(self);
         runtime.workspace = try allocRetainedDeviceBuffer(self, workspace_bytes);
@@ -11566,7 +11580,8 @@ pub const CudaCompute = struct {
             runtime.layers[layer] = .{ .gate = projections[0], .up = projections[1], .down = projections[2] };
             if (plane_scope != .off) {
                 const plane = &runtime.layers[layer].?.prefill_planes;
-                plane.* = .{ .scope = plane_scope, .buffer = try allocRetainedDeviceBuffer(self, plane_scope.layerBytes()) };
+                const layer_scope = if (layer < gate_up_start) down_only else plane_scope;
+                plane.* = .{ .scope = layer_scope, .buffer = try allocRetainedDeviceBuffer(self, layer_scope.layerBytes()) };
                 try self.kernels.packRoutedPlanes(&self.ctx, plane.*, .{ try projections[0].view(), try projections[1].view(), try projections[2].view() }, .{ projections[0].expert_stride, projections[1].expert_stride, projections[2].expert_stride });
             }
         }
@@ -11580,7 +11595,7 @@ pub const CudaCompute = struct {
             upload_elapsed_ms,
         });
         self.stats.resident_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(runtime.loaded_source_bytes, auxiliary_bytes));
-        if (plane_bytes > 0) std.log.info("cuda_a4b: packed expert prefill planes scope={s} bytes={d}", .{ @tagName(plane_scope), plane_bytes });
+        if (plane_bytes > 0) std.log.info("cuda_a4b: packed expert prefill planes scope={s} bytes={d} down_only_prefix_layers={d}", .{ @tagName(plane_scope), plane_bytes, gate_up_start });
         std.log.info("cuda_a4b: resident load complete layers={d} sources={d} source_mib={d} workspace_mib={d} budget_mib={d} strategy={s} workers={d} staging_mib={d} chunks={d} plan_ms={d} host_stage_worker_ms={d} h2d_wall_ms={d} finalize_ms={d} total_ms={d}", .{
             config.geometry.moe_layer_count,
             runtime.sources.items.len,
@@ -40685,13 +40700,17 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
     errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
     var projection_routes = try self.kernels.prepareRoutedQ4Q8Tiles(&self.ctx, runtime.scratch.ids, output_buffer, request.total, request.num_experts, request.top_k, request.hidden_size, request.inter_size);
     projection_routes.planes = layer.prefill_planes;
+    // A short final chunk can use GGUF gate/up arithmetic while down still
+    // needs the original packed bank layout and expert stride.
+    var gate_routes = projection_routes;
+    if (request.total < runtime.packed_gate_up_min_rows) gate_routes.planes = .{};
     try self.kernels.launchRoutedGateUpQ4_0Q8_1F32(
         &self.ctx,
         runtime.scratch.dense,
         runtime.scratch.encoded,
         gate,
         up,
-        projection_routes,
+        gate_routes,
         layer.gate.expert_stride,
         layer.up.expert_stride,
         request.total,
