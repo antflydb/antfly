@@ -404,6 +404,11 @@ def main():
     )
     parser.add_argument("--backend", choices=("cuda", "metal"), required=True)
     parser.add_argument(
+        "--split-decode",
+        action="store_true",
+        help="Use warp-split F16 decode attention for the GB10 24-frame fixture",
+    )
+    parser.add_argument(
         "--antfly-entrypoint",
         choices=("auto", "public", "standalone"),
         default="auto",
@@ -455,6 +460,8 @@ def main():
         help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
+    if args.split_decode and not args.gb10_24_frame_video:
+        parser.error("--split-decode requires --gb10-24-frame-video")
     long_video = args.gb10_24_frame_video or args.metal_24_frame_video
     if args.prefill_chunk_size is not None and (
         not long_video or args.prefill_chunk_size < 1
@@ -501,6 +508,11 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
     native_env = {**env, **LONG_VIDEO_CUDA_ENV} if args.gb10_24_frame_video else env
+    if args.split_decode:
+        native_env.update(
+            ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK="0",
+            ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION="1",
+        )
     reuse_setting = {
         "cuda": "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH",
         "metal": "ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES",
@@ -537,6 +549,8 @@ def main():
                         if kind == "video":
                             video_settings["video_sha256"] = video_sha256
                             if engine == "antfly":
+                                if args.gb10_24_frame_video:
+                                    video_settings["split_decode"] = args.split_decode
                                 video_settings["video_reuse_setting"] = native_env.get(
                                     reuse_setting
                                 )
@@ -544,6 +558,12 @@ def main():
                             cmd.append("--stream")
                         if case in completed:
                             record = completed[case]
+                            if record.get("split_decode", False) != video_settings.get(
+                                "split_decode", False
+                            ):
+                                raise ValueError(
+                                    f"{case} resumed with different decode attention"
+                                )
                             if kind == "video" and (
                                 record.get("video_sha256", video_sha256) != video_sha256
                                 or record.get("video_reuse_setting")
@@ -603,6 +623,20 @@ def main():
                             )
                         else:
                             data = json.loads(timing.read_text())
+                            if args.split_decode:
+                                counts = data["cuda_generate"]
+                                launches = counts["launch_attention_gqa_decode"]
+                                if (
+                                    not launches
+                                    or counts["launch_attention_gqa_decode_fast"]
+                                    != launches
+                                    or counts[
+                                        "launch_attention_gqa_decode_score_prework"
+                                    ]
+                                ):
+                                    raise ValueError(
+                                        f"{case} missed the requested CUDA decode path"
+                                    )
                             metrics = dict(
                                 **native_input,
                                 tokens=len(data["token_ids"]),
