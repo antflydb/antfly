@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Source arithmetic for checkpoint qualification on an Apple GPU.
-//! The fixture scopes a provider to one thread. The provider takes only
+//! Opt-in source arithmetic for DiffusionGemma on an Apple GPU.
+//! A synchronous invocation scopes its provider to one thread. It takes only
 //! numerical operands and shapes, and has no access to reference tensors.
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
@@ -26,6 +26,20 @@ const DeviceMatrix = *const fn (*anyopaque, *anyopaque, *anyopaque, usize, usize
 const Vector = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize) callconv(.c) c_int;
 const Bmm = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize, usize, usize, usize, bool) callconv(.c) c_int;
 const Probabilities = *const fn ([*]const f32, [*]f32, usize, usize, usize) callconv(.c) c_int;
+
+pub fn configuredPath() ?[]const u8 {
+    if (comptime !@import("build_options").enable_metal) return null;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE") orelse return null;
+    return if (path.len > 0) path else null;
+}
+
+/// Additional peak workspace for the largest BF16 weight bank conversion
+/// and canvas output packing, plus the FP32 ranked expert contributions.
+pub fn reserveWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, width: usize, vocab: usize, ranks: usize) void {
+    const rows = @max(estimate.prompt_tokens, @import("../pipelines/block_diffusion.zig").canvas_length);
+    estimate.scratch_bytes +|= 2 *| (width *| vocab +| rows *| width +| rows *| vocab);
+    estimate.host_metadata_bytes +|= rows *| width *| ranks *| @sizeOf(f32);
+}
 
 pub const Provider = struct {
     allocator: std.mem.Allocator,
@@ -69,7 +83,7 @@ pub const Provider = struct {
 
 threadlocal var session: ?*Provider = null;
 pub inline fn active() bool {
-    return @import("builtin").is_test and @import("builtin").os.tag == .macos and session != null;
+    return @import("build_options").enable_metal and @import("builtin").os.tag == .macos and session != null;
 }
 
 pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
@@ -140,7 +154,7 @@ fn deviceRms(cb: *const ops.ComputeBackend, input: CT, weight: ?CT, width: usize
     defer if (w) |*v| v.deinit();
     if (x.dtype != .f32 or x.elemCount() % width != 0 or (if (w) |v| v.dtype != .f32 or v.elemCount() != width else false)) return null;
     const rows = x.elemCount() / width;
-    if (rows == 0 or (width == 2816 and rows > 504)) return error.InvalidShape;
+    if (rows == 0) return error.InvalidShape;
     const target = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return null;
     var owned = true;
     defer if (owned) cb.free(target);
@@ -184,7 +198,7 @@ fn splitNorm(cb: *const ops.ComputeBackend, x: CT, weight: ?CT, width: usize, ep
     const input = try cb.toFloat32(x, a);
     defer a.free(input);
     const rows = input.len / width;
-    if (rows == 0 or (width == 2816 and rows > 504)) return error.InvalidShape;
+    if (rows == 0) return error.InvalidShape;
     const w: []const f32 = if (weight) |v| try cb.toFloat32(v, a) else &.{};
     defer if (weight != null) a.free(w);
     const result = try a.alloc(f32, input.len);

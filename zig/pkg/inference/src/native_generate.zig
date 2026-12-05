@@ -8378,6 +8378,8 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
 
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
     var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
+    if (backend == .metal and source_arithmetic.configuredPath() != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
     plan.host_weights +|= media_inputs.host_bytes;
     plan.backend_weights +|= media_inputs.backend_bytes;
     plan.request.scratch_bytes +|= media_inputs.workspace_bytes;
@@ -8440,6 +8442,17 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
         if (ids.len > initial_ids.len + media_inputs.video_allowance) return error.PromptTooLong;
         if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
     }
+    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
+    var provider = if (cb.kind() == .metal) open: {
+        const path = source_arithmetic.configuredPath() orelse break :open null;
+        if (!std.fs.path.isAbsolute(path)) return error.InvalidReferenceProvider;
+        break :open try source_arithmetic.Provider.open(allocator, path);
+    } else null;
+    defer if (provider) |*loaded| loaded.close();
+    if (provider) |*loaded| {
+        if (loaded.device_matrix == null or loaded.device_rms == null) return error.InvalidReferenceProvider;
+        try loaded.activate();
+    }
     const weights = try diffusion.model.TextModel.loadGguf(cb, allocator, store);
     defer weights.deinit(cb);
     const Projection = @import("pipelines/gemma4_channels.zig").Projection;
@@ -8468,6 +8481,18 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
         first: ?u64 = null,
         visible: ?u64 = null,
 
+        logit_path: ?[]const u8 = null,
+
+        fn firstRefinement(context: *anyopaque, prompt: []const i64, canvas: *const diffusion.Tokens, logits: []const f32) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try dumpGenerateLogits(self.allocator, self.io, self.logit_path, "diffusion", 0, logits);
+            const path = try std.fmt.allocPrint(self.allocator, "{s}.0.diffusion-ids.json", .{self.logit_path.?});
+            defer self.allocator.free(path);
+            const ids_json = try std.json.Stringify.valueAlloc(self.allocator, .{ .prompt_ids = prompt, .canvas_ids = canvas[0..] }, .{});
+            defer self.allocator.free(ids_json);
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = ids_json });
+        }
+
         fn write(self: *@This(), finished: bool) !void {
             const public = if (self.projection) |projection| projection.publicTokens(self.ids.items) else self.ids.items;
             const tokens = try self.allocator.alloc(i32, public.len);
@@ -8495,12 +8520,13 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
         .allocator = allocator,
         .io = io,
         .tokenizer = tokenizer,
+        .logit_path = dumpGenerateLogitsPath(),
         .stream = opts.stream,
         .projection = if (private) |starts_in_thought| Projection.init(starts_in_thought, header[0], close[0], turn[0], header) else null,
     };
     defer sink.ids.deinit(allocator);
     const loaded_at = platform.time.monotonicNs();
-    var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish });
+    var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
     defer request.deinit();
     if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
     const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;

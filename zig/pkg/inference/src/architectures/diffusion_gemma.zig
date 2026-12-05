@@ -1862,6 +1862,15 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     std.debug.print("DiffusionGemma {s} first_logits relative_l2={d:.6}\n", .{ @tagName(cb.kind()), relative });
     try std.testing.expect(relative < 0.03);
 }
+test "DiffusionGemma Metal reference scratch includes packed projections and ranked experts" {
+    const Estimate = @import("../runtime/tier/memory.zig").Estimate;
+    var estimate = Estimate{ .prompt_tokens = 22, .retained_tokens = 278, .kv_bytes = 9, .kv_tier = .backend, .scratch_bytes = 13, .scratch_tier = .backend, .host_metadata_bytes = 17 };
+    mps_reference.reserveWorkspace(&estimate, 2816, 262144, 8);
+    try std.testing.expectEqual(@as(usize, 13 + 2 * (2816 * 262144 + 256 * 2816 + 256 * 262144)), estimate.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 17 + 256 * 2816 * 8 * 4), estimate.host_metadata_bytes);
+    try std.testing.expectEqual(@as(usize, 9), estimate.kv_bytes);
+}
+
 test "DiffusionGemma whole text model first refinement from real prompt and canvas IDs" {
     const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT") orelse return error.SkipZigTest;
     try checkOnDevice(fixture, compareFirstTextRefinement);

@@ -17,6 +17,7 @@
 """Capture a text first pass with upstream Transformers layers streamed from a BF16 GGUF."""
 
 import argparse
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -147,15 +148,58 @@ def capture(config, tensors, ids, device, layer_output_dir=None, layer_index=Non
     return ((logits / cap).tanh() * cap).cpu()
 
 
+def compare_native_logits(path, expected):
+    reference = expected.numpy().reshape(-1, expected.shape[-1])
+    if path.stat().st_size != reference.nbytes:
+        raise ValueError("native logit file length differs from the reference")
+    native = np.memmap(path, mode="r", dtype=np.float32, shape=reference.shape)
+    matches = 0
+    differences = 0
+    maximum = 0.0
+    squared_error = 0.0
+    squared_norm = 0.0
+    for observed, wanted in zip(native, reference, strict=True):
+        delta = observed.astype(np.float64) - wanted
+        squared_error += np.sum(delta * delta)
+        squared_norm += np.sum(np.square(wanted, dtype=np.float64))
+        maximum = max(maximum, float(np.max(np.abs(delta))))
+        matches += int(np.argmax(observed) == np.argmax(wanted))
+        differences += int(
+            np.count_nonzero(observed.view(np.uint32) != wanted.view(np.uint32))
+        )
+    relative = float(np.sqrt(squared_error / squared_norm))
+    print(
+        json.dumps(
+            dict(
+                positions=len(native),
+                logits=native.size,
+                argmax_matches=matches,
+                different_elements=differences,
+                max_abs=maximum,
+                relative_l2=relative,
+            )
+        )
+    )
+    if not relative < 0.03:
+        raise ValueError("first-refinement relative L2 exceeds the 0.03 gate")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Directory containing config.json")
     parser.add_argument("gguf", type=Path, help="Full BF16 DiffusionGemma text GGUF")
     parser.add_argument(
-        "fixture", type=Path, help="Safetensors with prompt_ids and canvas_ids"
+        "fixture",
+        type=Path,
+        help="Safetensors fixture or native CLI diffusion-ids.json with prompt_ids and canvas_ids",
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", default="mps")
+    parser.add_argument(
+        "--native-logits",
+        type=Path,
+        help="Check raw FP32 first-pass logits from the same native invocation",
+    )
     parser.add_argument(
         "--layer-output-dir", type=Path, help="Write native layer fixture files"
     )
@@ -171,8 +215,13 @@ def main():
         and not 0 <= args.layer_output_index < config.text_config.num_hidden_layers
     ):
         parser.error("--layer-output-index is outside the checkpoint layer range")
-    with safe_open(args.fixture, framework="pt") as reader:
-        ids = [reader.get_tensor(key) for key in ("prompt_ids", "canvas_ids")]
+    names = ("prompt_ids", "canvas_ids")
+    if args.fixture.suffix == ".json":
+        document = json.loads(args.fixture.read_text())
+        ids = [torch.tensor([document[name]], dtype=torch.long) for name in names]
+    else:
+        with safe_open(args.fixture, framework="pt") as reader:
+            ids = [reader.get_tensor(name) for name in names]
     if ids[1].numel() != config.canvas_length:
         parser.error("fixture must contain one complete canvas")
     tensors = {t.name: t for t in GGUFReader(args.gguf, mode="c").tensors}
@@ -187,6 +236,8 @@ def main():
     save_file(
         dict(prompt_ids=ids[0], canvas_ids=ids[1], first_logits=logits), args.output
     )
+    if args.native_logits is not None:
+        compare_native_logits(args.native_logits, logits)
 
 
 if __name__ == "__main__":

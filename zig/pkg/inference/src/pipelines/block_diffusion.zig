@@ -287,6 +287,7 @@ pub const TextRequest = struct {
         context: *anyopaque,
         control: ?*const @import("../execution_control.zig").InferenceExecutionControl = null,
         publish: *const fn (*anyopaque, []const u32) anyerror!void,
+        first_refinement: ?*const fn (*anyopaque, []const i64, *const Tokens, []const f32) anyerror!void = null,
     };
     allocator: std.mem.Allocator,
     cb: *const ops.ComputeBackend,
@@ -351,6 +352,10 @@ pub const TextRequest = struct {
         defer self.allocator.free(data);
         const vocab: usize = self.weights.cfg.vocab_size;
         if (data.len != self.signal.len) return error.InvalidShape;
+        if (self.sink.first_refinement) |observe| {
+            try observe(self.sink.context, self.prompt, canvas, data);
+            self.sink.first_refinement = null;
+        }
         var uniforms: [canvas_length]f32 = undefined;
         for (&uniforms, &pass.noise) |*uniform, *noise| {
             uniform.* = self.rng.random().float(f32);
