@@ -73,14 +73,12 @@ def read(image, port, model, cap, log):
         except HTTPError as e:
             item = {"status": f"HTTP {e.code}: {e.read(500).decode()}", "text": ""}
         elapsed = time.monotonic() - started
-        frames = [
-            int(ns)
-            for count, ns in re.findall(
-                rb"runtime_frames=(\d+) frame_gpu_ns=(\d+)", stream.read()
-            )
-            if int(count)
-        ]
-    return item, elapsed, sum(frames) / 1e9 if frames else None
+        gpu_ns = None
+        for line in stream:
+            timing = re.search(rb"runtime_frames=(\d+) frame_gpu_ns=(\d+)", line)
+            if timing and int(timing[1]):
+                gpu_ns = (gpu_ns or 0) + int(timing[2])
+    return item, elapsed, gpu_ns / 1e9 if gpu_ns is not None else None
 
 
 def prepare_pdf(path, image, heading, partial):
@@ -148,7 +146,10 @@ def main():
                     )
                     for box in boxes
                 ]
-                texts = [item["text"] for item, _, _ in outputs]
+                statuses = [item.get("status") for item, _, _ in outputs]
+                complete = all(status == "complete" for status in statuses)
+                texts = [item["text"] for item, _, _ in outputs] if complete else []
+                labels = {"body": body, "numbers": numbers}
                 times = [gpu for _, _, gpu in outputs]
                 print(
                     json.dumps(
@@ -156,29 +157,21 @@ def main():
                             "page": name,
                             "route": route,
                             "calls": len(outputs),
-                            "statuses": [item.get("status") for item, _, _ in outputs],
+                            "statuses": statuses,
                             "wall_s": round(sum(t for _, t, _ in outputs), 2),
-                            "decoder_gpu_s": round(sum(times), 2)
-                            if all(t is not None for t in times)
-                            else None,
-                            "scores": scores(
-                                "\n".join(texts), {"body": body, "numbers": numbers}
-                            )
-                            if all(
-                                item.get("status") == "complete"
-                                for item, _, _ in outputs
-                            )
-                            else None,
-                            "partial_native_plus_regions": scores(
-                                "\n".join([body[0], *texts]),
-                                {"body": body, "numbers": numbers},
-                            )
-                            if route == "regions"
-                            and all(
-                                item.get("status") == "complete"
-                                for item, _, _ in outputs
-                            )
-                            else None,
+                            "decoder_gpu_s": (
+                                round(sum(times), 2)
+                                if all(t is not None for t in times)
+                                else None
+                            ),
+                            "scores": (
+                                scores("\\n".join(texts), labels) if complete else None
+                            ),
+                            "partial_native_plus_regions": (
+                                scores("\\n".join([body[0], *texts]), labels)
+                                if route == "regions" and complete
+                                else None
+                            ),
                         }
                     ),
                     flush=True,

@@ -15,7 +15,15 @@
 
 """Conservative page-level experiment for direct, single-run H2/P leaves."""
 
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NumberObject
+from pypdf.errors import PdfReadError
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    FloatObject,
+    IndirectObject,
+    NullObject,
+    NumberObject,
+)
 
 
 def tagged_order(reader, page, native):
@@ -31,12 +39,18 @@ def tagged_order(reader, page, native):
     if not isinstance(tree, DictionaryObject):
         return decline("invalid structure tree")
     leaves = tree.get("/K")
-    if (
-        isinstance(leaves, IndirectObject)
-        and isinstance(leaves.get_object(), DictionaryObject)
-        and leaves.get_object().get("/S") == "/Document"
-    ):
-        return nested_document_order(tree, page, native)
+    if isinstance(leaves, IndirectObject):
+        try:
+            document = leaves.get_object()
+            if (
+                isinstance(document, DictionaryObject)
+                and document.get("/S") == "/Document"
+                and len(reader.pages) == 1
+            ):
+                return nested_document_order(tree, page, native)
+        except PdfReadError:
+            return decline("unresolved document tree")
+        return decline("unsupported structure")
     if not isinstance(leaves, ArrayObject) or not 2 <= len(leaves) <= 256:
         return decline("unsupported structure")
     parent_tree = tree.get("/ParentTree")
@@ -173,8 +187,15 @@ def nested_document_order(tree, page, native):
             and not native["has_unrendered_annotations"]
             and not native["outline_fallback"]
         )
-        nums = tree["/ParentTree"]["/Nums"]
-        require(len(nums) == 2 and nums[0] == page.get("/StructParents"))
+        parent_tree = tree["/ParentTree"]
+        nums = parent_tree["/Nums"]
+        require(
+            "/Kids" not in parent_tree
+            and isinstance(nums, ArrayObject)
+            and len(nums) == 2
+            and isinstance(nums[0], NumberObject)
+            and nums[0] == page.get("/StructParents")
+        )
         owners = nums[1].get_object()
         require(isinstance(owners, ArrayObject))
         order = {}
@@ -192,6 +213,7 @@ def nested_document_order(tree, page, native):
             require(
                 isinstance(obj, DictionaryObject)
                 and obj.get("/P") == parent
+                and obj.get("/Type", "/StructElem") == "/StructElem"
                 and set(obj) <= {"/K", "/S", "/P", "/Pg", "/Type"}
             )
             kids, role = obj["/K"], obj["/S"]
@@ -211,6 +233,13 @@ def nested_document_order(tree, page, native):
                     walk(child, ref, depth + 1)
 
         walk(tree.raw_get("/K"), tree.indirect_reference)
+        require(order)
+        require(
+            set(order)
+            == {
+                i for i, owner in enumerate(owners) if not isinstance(owner, NullObject)
+            }
+        )
         runs = defaultdict(list)
         for run in native["runs"]:
             runs[run["paint_order"]].append(run)
@@ -222,21 +251,47 @@ def nested_document_order(tree, page, native):
             if op == b"BDC":
                 require(key is None and len(args) == 2 and set(args[1]) == {"/MCID"})
                 key = args[1]["/MCID"]
-                require(key in order and key not in entered and args[0] == order[key])
+                require(
+                    isinstance(key, NumberObject)
+                    and key in order
+                    and key not in entered
+                    and args[0] == order[key]
+                )
                 entered.add(key)
             elif op == b"EMC":
                 require(key in entered and pieces[key])
                 key = None
             elif op in (b"Tj", b"TJ"):
                 require(key is not None and shows in runs)
-                values = args[0] if op == b"TJ" else args
+                require(len(args) == 1)
+                if op == b"TJ":
+                    values = args[0]
+                    require(
+                        isinstance(values, ArrayObject)
+                        and all(
+                            isinstance(v, (str, bytes, NumberObject, FloatObject))
+                            for v in values
+                        )
+                    )
+                else:
+                    require(isinstance(args[0], (str, bytes)))
+                    values = args
                 raw = b"".join(
                     v.original_bytes if hasattr(v, "original_bytes") else bytes(v)
                     for v in values
                     if isinstance(v, (bytes, str))
                 )
                 group = runs.pop(shows)
-                require(raw == b"".join(r["raw_text"].encode("latin1") for r in group))
+                # Zig serializes valid UTF-8 byte slices as JSON strings and
+                # other byte slices as arrays of unsigned bytes.
+                native_bytes = (r["raw_text"] for r in group)
+                require(
+                    raw
+                    == b"".join(
+                        v.encode("utf-8") if isinstance(v, str) else bytes(v)
+                        for v in native_bytes
+                    )
+                )
                 pieces[key].extend(group)
                 shows += 1
             else:
@@ -297,5 +352,5 @@ def nested_document_order(tree, page, native):
                 previous = b
             out.extend(b"\n")
         return {"text": out.decode(), "runs": regions}, "accepted"
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, PdfReadError):
         return native, "unsupported nested structure"

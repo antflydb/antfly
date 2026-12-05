@@ -30,41 +30,71 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.generic import NameObject, StreamObject
 
+# CMap programs use PostScript tokens. Skip quoted data without interpreting it.
+_CMAP_TOKEN = re.compile(
+    rb"%[^\r\n]*|\(|<~|<<|<|/?[^\x00\t\n\f\r ()<>\[\]{}/%]+|[^\x00\t\n\f\r ]"
+)
+_STRING_DELIMITER = re.compile(rb"\\[\s\S]|[()]")
+
+
+def program_bases(data):
+    pos = 0
+    previous = b""
+    while match := _CMAP_TOKEN.search(data, pos):
+        token, pos = match[0], match.end()
+        if token.startswith(b"%"):
+            continue
+        if token == b"(":
+            depth = 1
+            while depth:
+                delimiter = _STRING_DELIMITER.search(data, pos)
+                if delimiter is None:
+                    return
+                pos = delimiter.end()
+                depth += (delimiter[0] == b"(") - (delimiter[0] == b")")
+        elif token in (b"<", b"<~"):
+            close = b">" if token == b"<" else b"~>"
+            end = data.find(close, pos)
+            if end == -1:
+                return
+            pos = end + len(close)
+        elif token == b"usecmap" and previous.startswith(b"/") and len(previous) > 1:
+            yield previous.decode("ascii", errors="backslashreplace")
+        previous = token
+
 
 def named_maps(resources):
     names = set()
     visited = set()
 
-    def visit(ref, kind):
+    pending = [(resources, "resources")] if resources else []
+    while pending:
+        ref, kind = pending.pop()
         obj = ref.get_object()
         key = (kind, id(obj))
         if key in visited:
-            return
+            continue
         visited.add(key)
         if kind == "resources":
             for font in obj["/Font"].values() if "/Font" in obj else ():
-                visit(font, "font")
+                pending.append((font, "font"))
             for x in obj["/XObject"].values() if "/XObject" in obj else ():
                 form = x.get_object()
                 if form.get("/Subtype") == "/Form" and "/Resources" in form:
-                    visit(form["/Resources"], "resources")
+                    pending.append((form["/Resources"], "resources"))
         elif kind == "font":
             for field in ("/Encoding", "/ToUnicode"):
                 if field in obj and (
                     field == "/ToUnicode" or obj.get("/Subtype") == "/Type0"
                 ):
-                    visit(obj[field], "map")
+                    pending.append((obj[field], "map"))
         elif isinstance(obj, NameObject):
             names.add(str(obj))
         elif isinstance(obj, StreamObject):
             if "/UseCMap" in obj:
-                visit(obj["/UseCMap"], "map")
-            data = re.sub(rb"%[^\r\n]*", b"", obj.get_data())
-            for m in re.findall(rb"/([^\s/<>\[\](){}%]+)\s+usecmap\b", data):
-                names.add("/" + m.decode("ascii", errors="backslashreplace"))
+                pending.append((obj["/UseCMap"], "map"))
+            names.update(program_bases(obj.get_data()))
 
-    if resources:
-        visit(resources, "resources")
     return sorted(names - {"/Identity-H", "/Identity-V"})
 
 
@@ -106,9 +136,9 @@ def inventory(binary, path, out):
         "file": path.name,
         "acroform": "/AcroForm" in root,
         "xfa": "/XFA" in root["/AcroForm"] if "/AcroForm" in root else False,
-        "embedded_files": "/EmbeddedFiles" in root["/Names"]
-        if "/Names" in root
-        else False,
+        "embedded_files": (
+            "/EmbeddedFiles" in root["/Names"] if "/Names" in root else False
+        ),
         "pages": pages,
     }
 

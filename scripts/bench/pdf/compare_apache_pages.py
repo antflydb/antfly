@@ -20,6 +20,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -49,6 +50,26 @@ CONFIG = """<properties><parsers>
 </parsers></properties>"""
 
 
+def run_timed_group(args, *, check, timeout, capture_output=False):
+    pipe = subprocess.PIPE if capture_output else None
+    with subprocess.Popen(
+        args, stdout=pipe, stderr=pipe, start_new_session=True
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+        except BaseException:
+            # GNU time is the direct child. Its JVM also owns the output pipes.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+    result = subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+    if check:
+        result.check_returncode()
+    return result
+
+
 def compare(java, binary, jars, out, tessdata=None):
     for name, jar in jars.items():
         with jar.open("rb") as source:
@@ -66,7 +87,7 @@ def compare(java, binary, jars, out, tessdata=None):
         # GNU time measures this child alone, including its JVM. RUSAGE_CHILDREN
         # would leak a previous case's high-water mark into subsequent results.
         usage = out / f"{case}-{engine}.rss"
-        result = subprocess.run(
+        result = run_timed_group(
             ["/usr/bin/time", "-o", usage, "-f", "%M", *args], check=check, **kwargs
         )
         if result.returncode == 0:

@@ -733,6 +733,18 @@ def test_tagged_page_seed_reaches_native_chunks_and_search(
             owners = r.trailer["/Root"]["/StructTreeRoot"]["/ParentTree"]["/Nums"][
                 1
             ].get_object()
+            # A reverse binding in an otherwise empty MCID slot also
+            # contradicts the leaf tree, even when every painted leaf matches.
+            from pypdf.generic import NullObject
+
+            hole = next(
+                i for i, owner in enumerate(owners) if isinstance(owner, NullObject)
+            )
+            empty = owners[hole]
+            owners[hole] = owners[0]
+            declined, reason = tagged_order(r, r.pages[0], native)
+            assert reason != "accepted" and declined is native
+            owners[hole] = empty
             owners[0] = owners[1]
             declined, reason = tagged_order(r, r.pages[0], native)
             assert reason != "accepted" and declined is native

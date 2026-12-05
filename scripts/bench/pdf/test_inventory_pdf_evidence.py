@@ -30,7 +30,10 @@ def dictionary(**entries):
 class NamedMapsTest(unittest.TestCase):
     def test_form_resources_and_stream_bases_preserve_external_names(self):
         cmap = DecodedStreamObject()
-        cmap.set_data(b"% /CommentOnly usecmap\n/GBK-EUC-H usecmap")
+        cmap.set_data(
+            b"% /CommentOnly usecmap\n(quoted (nested) \\) /Literal usecmap) pop\n"
+            b"/Wrong usecmap-suffix\n/GBK-EUC-H % intervening comment\n usecmap"
+        )
         cmap[NameObject("/UseCMap")] = NameObject("/Adobe-GB1-UCS2")
         resource = dictionary(
             Font=dictionary(
@@ -44,6 +47,11 @@ class NamedMapsTest(unittest.TestCase):
         )
         form = dictionary(Subtype=NameObject("/Form"), Resources=resource)
         resource[NameObject("/XObject")] = dictionary(Loop=form)
+        for _ in range(1100):
+            form = dictionary(
+                Subtype=NameObject("/Form"),
+                Resources=dictionary(XObject=dictionary(F=form)),
+            )
         self.assertEqual(
             named_maps(dictionary(XObject=dictionary(F=form))),
             ["/Adobe-GB1-UCS2", "/GBK-EUC-H"],
