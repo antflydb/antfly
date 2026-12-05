@@ -47320,6 +47320,15 @@ fn implementationTests() type {
             }));
         }
 
+        fn expectRestoredResourceAccounting(db: *db_mod.DB, resources: *resource_manager_mod.ResourceManager) !void {
+            const manager = db.core.index_manager.resource_manager orelse return error.MissingResourceManager;
+            try std.testing.expect(manager == resources);
+            const before = resources.sliceStats(.graph_predicate_cache).used_bytes;
+            var charge = try manager.reserve(.graph_predicate_cache, 64);
+            defer charge.release();
+            try std.testing.expectEqual(before + 64, resources.sliceStats(.graph_predicate_cache).used_bytes);
+        }
+
         test "bound table write source backs up and restores a local table" {
             const alloc = std.testing.allocator;
             var tmp = std.testing.tmpDir(.{});
@@ -47335,7 +47344,10 @@ fn implementationTests() type {
             std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
             std.Io.Dir.cwd().deleteTree(io_impl.io(), backup_root) catch {};
 
+            var resources = resource_manager_mod.ResourceManager.init(.{});
+            defer resources.deinit(alloc);
             var db = try db_mod.DB.open(alloc, path, .{
+                .resource_manager = &resources,
                 // Exercise transfer of the runtime-owned filesystem authority across
                 // the close/restore/reopen boundary. Threaded runtimes own their
                 // executor internally and cannot expose a split-ownership regression.
@@ -47391,6 +47403,7 @@ fn implementationTests() type {
                 .source_location = "file:///bound-native-test",
             });
 
+            try expectRestoredResourceAccounting(&db, &resources);
             db.close();
             db = try db_mod.DB.open(alloc, path, .{});
 
@@ -47421,7 +47434,11 @@ fn implementationTests() type {
             std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
             std.Io.Dir.cwd().deleteTree(io_impl.io(), backup_root) catch {};
 
-            var db = try db_mod.DB.open(alloc, path, .{});
+            var resources = resource_manager_mod.ResourceManager.init(.{});
+            defer resources.deinit(alloc);
+            var db = try db_mod.DB.open(alloc, path, .{
+                .resource_manager = &resources,
+            });
             defer {
                 db.close();
                 std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
@@ -47492,6 +47509,7 @@ fn implementationTests() type {
                 .progress_fn = Progress.update,
             };
             try std.testing.expectError(error.Canceled, source.source().restoreTable(alloc, "docs", restore_plan));
+            try expectRestoredResourceAccounting(&db, &resources);
             try std.testing.expectEqual(@as(u64, 1), progress.rows);
             {
                 var unchanged = (try db.lookup(alloc, "doc:a", .{})).?;
@@ -47502,6 +47520,7 @@ fn implementationTests() type {
             progress.cancelled.store(false, .release);
             progress.rows = 0;
             _ = try source.source().restoreTable(alloc, "docs", restore_plan);
+            try expectRestoredResourceAccounting(&db, &resources);
             try std.testing.expectEqual(@as(u64, 1), progress.rows);
 
             var restored = (try db.lookup(alloc, "doc:a", .{})).?;

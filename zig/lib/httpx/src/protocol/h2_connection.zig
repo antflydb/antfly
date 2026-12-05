@@ -222,15 +222,16 @@ pub const H2Connection = struct {
     // ---------------------------------------------------------------
 
     /// Resets CONTINUATION reassembly state after an error.
-    /// payload is freed by the caller's errdefer, not here.
     fn resetContinuation(self: *Self) void {
         self.continuation_stream_id = null;
+        self.continuation_flags = 0;
         self.continuation_buf.clearRetainingCapacity();
     }
 
     /// Reads one HTTP/2 frame. Handles CONTINUATION reassembly.
     /// Returns the complete frame; caller owns the payload memory.
     pub fn readFrame(self: *Self, reader: anytype) !Frame {
+        errdefer self.resetContinuation();
         while (true) {
             var hdr_buf: [9]u8 = undefined;
             try readExact(reader, &hdr_buf);
@@ -240,26 +241,20 @@ pub const H2Connection = struct {
             if (hdr.length > self.local_settings.max_frame_size) return error.FrameSizeError;
 
             const payload = try self.allocator.alloc(u8, hdr.length);
-            errdefer self.allocator.free(payload);
+            var transfer_payload = false;
+            defer if (!transfer_payload) self.allocator.free(payload);
             try readExact(reader, payload);
 
             // CONTINUATION reassembly (RFC 7540 §6.10).
             if (self.continuation_stream_id) |cont_id| {
                 if (hdr.frame_type != .continuation or hdr.stream_id != cont_id) {
-                    // payload freed by errdefer above.
                     return error.ProtocolError;
                 }
                 // Cap reassembly to prevent CONTINUATION bombs.
                 if (self.continuation_buf.items.len + payload.len > max_continuation_size) {
-                    // payload freed by errdefer above.
-                    self.resetContinuation();
                     return error.HeaderBlockTooLarge;
                 }
-                self.continuation_buf.appendSlice(self.allocator, payload) catch |err| {
-                    self.resetContinuation();
-                    return err;
-                };
-                self.allocator.free(payload);
+                try self.continuation_buf.appendSlice(self.allocator, payload);
 
                 if (hdr.flags & FLAG_END_HEADERS != 0) {
                     const assembled = try self.continuation_buf.toOwnedSlice(self.allocator);
@@ -285,14 +280,11 @@ pub const H2Connection = struct {
                 self.continuation_stream_id = hdr.stream_id;
                 self.continuation_flags = hdr.flags;
                 self.continuation_buf.clearRetainingCapacity();
-                self.continuation_buf.appendSlice(self.allocator, payload) catch |err| {
-                    self.resetContinuation();
-                    return err;
-                };
-                self.allocator.free(payload);
+                try self.continuation_buf.appendSlice(self.allocator, payload);
                 continue;
             }
 
+            transfer_payload = true;
             return .{ .header = hdr, .payload = payload };
         }
     }
@@ -3381,7 +3373,6 @@ test "Frame.deinit frees zero-length payload" {
 test "CONTINUATION OOM resets state so connection can recover" {
     // Regression: OOM in continuation_buf.appendSlice left stale
     // continuation_stream_id and buffer, corrupting subsequent frames.
-    // Also verifies no double-free (errdefer handles payload free).
     const allocator = std.testing.allocator;
 
     // Build a HEADERS frame without END_HEADERS to trigger continuation mode.
@@ -3398,7 +3389,7 @@ test "CONTINUATION OOM resets state so connection can recover" {
     try c2s.appendSlice(allocator, &hdr1.serialize());
     try c2s.appendSlice(allocator, &headers_payload);
 
-    // CONTINUATION frame with a small payload (OOM will be on appendSlice).
+    // Complete the split header block so allocation checks reach final assembly.
     const cont_payload = [_]u8{ 0x84, 0x86 }; // two indexed headers
     const cont_hdr = Http2FrameHeader{
         .length = cont_payload.len,
@@ -3409,39 +3400,29 @@ test "CONTINUATION OOM resets state so connection can recover" {
     try c2s.appendSlice(allocator, &cont_hdr.serialize());
     try c2s.appendSlice(allocator, &cont_payload);
 
-    // Use a FailingAllocator that allows initial setup but fails on a
-    // later allocation (the continuation_buf.appendSlice).
-    // Count: H2Connection.initServer does some allocs for HPACK tables, etc.
-    // We need to find the right fail_index by trial — try from 0 upwards.
-    var fail_index: usize = 0;
-    while (fail_index < 100) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        const fa = failing.allocator();
-
-        var server = H2Connection.initServer(fa, std.testing.io);
-        defer server.deinit();
-
-        var reader = TestReader{ .data = c2s.items };
-        const result = server.readFrame(&reader);
-
-        if (result) |f| {
-            // Success — this fail_index didn't hit the right alloc. Clean up.
-            var frame = f;
-            frame.deinit(fa);
-            continue;
-        } else |err| {
-            if (err == error.OutOfMemory) {
-                // Hit OOM — verify state was cleaned up.
-                try std.testing.expect(server.continuation_stream_id == null);
+    // Force final assembly to allocate even when the backing allocator can shrink in place.
+    var no_resize = std.testing.FailingAllocator.init(allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), struct {
+        fn read(a: std.mem.Allocator, bytes: []const u8) !void {
+            var server = H2Connection.initServer(a, std.testing.io);
+            defer server.deinit();
+            var reader: TestReader = .{ .data = bytes };
+            var result = server.readFrame(&reader) catch |err| {
+                try std.testing.expectEqual(@as(?u31, null), server.continuation_stream_id);
                 try std.testing.expectEqual(@as(usize, 0), server.continuation_buf.items.len);
-                return; // Test passed.
-            }
-            // Other errors during init are fine, keep trying.
-            continue;
+                return err;
+            };
+            defer result.deinit(a);
+            try std.testing.expectEqualSlices(u8, &.{ 0x82, 0x84, 0x86 }, result.payload);
         }
-    }
-    // If we never hit OOM, something is wrong with the test setup.
-    return error.TestExpectedOom;
+    }.read, .{c2s.items});
+
+    var server = H2Connection.initServer(allocator, std.testing.io);
+    defer server.deinit();
+    var incomplete = TestReader{ .data = c2s.items[0 .. 9 + headers_payload.len] };
+    try std.testing.expectError(error.ConnectionClosed, server.readFrame(&incomplete));
+    try std.testing.expect(server.continuation_stream_id == null);
+    try std.testing.expectEqual(@as(usize, 0), server.continuation_buf.items.len);
 }
 
 test "sendGoaway is idempotent — second call is a no-op" {

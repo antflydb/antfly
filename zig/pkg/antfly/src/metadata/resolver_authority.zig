@@ -168,7 +168,7 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, context: local.api_oper
     const body = try std.json.Stringify.valueAlloc(a, write, .{});
     defer a.free(body);
     const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_resolver_authority = body });
-    svc.waitForTransitionApplied(receipt) catch return error.MetadataMutationOutcomeUnknown;
+    svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const receipt_id = try write.receipt(a);
     defer a.free(receipt_id);
