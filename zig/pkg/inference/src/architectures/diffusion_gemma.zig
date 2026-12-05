@@ -86,10 +86,18 @@ fn publishBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
     return roundBf16(cb, owned);
 }
 
+fn linearPublishedBf16(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
+    const output = try arithmetic.linear(cb, input, weight, rows, width, columns);
+    // sourceLinear widens a BF16 cuBLAS result into its F32 destination.
+    if (arithmetic.cudaActive(cb)) return output;
+    return publishBf16(cb, output);
+}
+
 fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
     const pair = try arithmetic.linearPair(cb, normalized, gate, up, rows, width, intermediate);
     defer cb.free(pair.first);
     defer cb.free(pair.second);
+    if (arithmetic.cudaActive(cb)) return gatedGeluDown(cb, pair.first, pair.second, down, rows, width, intermediate);
     const gate_bf16 = try roundBf16(cb, pair.first);
     defer cb.free(gate_bf16);
     const up_bf16 = try roundBf16(cb, pair.second);
@@ -100,9 +108,13 @@ fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, 
 fn gatedGeluDown(cb: *const ops.ComputeBackend, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
     const activated = try publishBf16(cb, try cb.geluNew(gate));
     defer cb.free(activated);
-    const product = try publishBf16(cb, try cb.multiply(activated, up));
+    const multiplied = try cb.multiply(activated, up);
+    defer cb.free(multiplied);
+    // Source projection packs its input to BF16 before the GEMM.
+    if (arithmetic.cudaActive(cb)) return arithmetic.linear(cb, multiplied, down, rows, intermediate, width);
+    const product = try roundBf16(cb, multiplied);
     defer cb.free(product);
-    return publishBf16(cb, try arithmetic.linear(cb, product, down, rows, intermediate, width));
+    return linearPublishedBf16(cb, product, down, rows, intermediate, width);
 }
 
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
@@ -348,7 +360,7 @@ pub const RoutedExperts = struct {
             const pair = pair: {
                 const weights = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 1);
                 defer cb.free(weights);
-                break :pair try publishBf16(cb, try arithmetic.linear(cb, input, weights, rows, width, self.gate_up.rows));
+                break :pair try linearPublishedBf16(cb, input, weights, rows, width, self.gate_up.rows);
             };
             defer cb.free(pair);
             const gate = try cb.sliceLastDim(pair, 0, inner);
@@ -960,7 +972,7 @@ pub const DecoderAttentionWeights = struct {
                 } })) orelse error.SourceArithmeticUnavailable;
             }
         }
-        return publishBf16(cb, try arithmetic.linear(cb, hidden, weight, rows, width, columns));
+        return linearPublishedBf16(cb, hidden, weight, rows, width, columns);
     }
 
     fn projectQuery(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, position_offset: usize) !CT {
@@ -1166,7 +1178,7 @@ fn projectAttentionOutput(cb: *const ops.ComputeBackend, query: CT, mixed: CT, o
     if (width != weight_shape[1]) return error.InvalidShape;
     const flat = try cb.primReshape(mixed, &.{ query_shape[1], width });
     defer cb.free(flat);
-    return publishBf16(cb, try arithmetic.linear(cb, flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0])));
+    return linearPublishedBf16(cb, flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0]));
 }
 
 pub const VisionPrompt = struct {
@@ -2102,7 +2114,7 @@ pub const TextModel = struct {
         // Each full-canvas F32 tensor is 256 MiB. Release each intermediate
         // after its last consumer so the backend can reuse the allocation.
         const input = input: {
-            const logits = try publishBf16(cb, try arithmetic.linear(cb, rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size));
+            const logits = try linearPublishedBf16(cb, rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size);
             defer cb.free(logits);
             break :input try scaled(cb, logits, 1.0 / self.cfg.final_logit_softcapping);
         };
