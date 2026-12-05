@@ -359,7 +359,8 @@ fn videoResample(cb: *const ComputeBackend, cfg: Config) image.Resample {
 }
 
 /// Decode one bounded MP4 clip and project each selected frame directly from
-/// CUDA memory. Only timestamp/count metadata is retained on the host.
+/// CUDA memory. An admitted request may also retain one batch of host patch
+/// values to identify exact repeated video projector inputs.
 pub fn encodeProjectedVideoResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, bytes: []const u8, grow_automatic_scratch: bool) !ProjectedVideo {
     return encodeProjectedVideoWithSession(cb, allocator, projector, bytes, grow_automatic_scratch, null);
 }
@@ -435,6 +436,20 @@ pub fn encodeProjectedVideoWithBudget(
             }
         }
     }
+    // Keep the previous joined input and the next comparison input at most.
+    // If the caller cannot admit both, ordinary resident projection still fits.
+    var reuse_charge: ?memory.Estimate = null;
+    defer if (reuse_charge) |estimate| run_budget.?.releaseEstimate(estimate);
+    if (run_budget) |budget| {
+        if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH")) {
+            const lanes = try std.math.mul(usize, cfg.maxPatchCount(), batch_capacity);
+            const pixels = try std.math.mul(usize, lanes, cfg.patch_size * cfg.patch_size * 3);
+            const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = try std.math.mul(usize, pixels, 2 * @sizeOf(f32)), .scratch_tier = .host };
+            if (budget.reserveEstimate(estimate)) |_| {
+                reuse_charge = estimate;
+            } else |_| {}
+        }
+    }
     const State = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -454,6 +469,12 @@ pub fn encodeProjectedVideoWithBudget(
         capacity: usize,
         batches: usize = 0,
         max_batch: usize = 0,
+
+        reuse_enabled: bool,
+        previous_pixels: ?[]f32 = null,
+        previous_geometry: Geometry = undefined,
+        previous_count: usize = 0,
+        previous_rows: [max_video_batch]usize = undefined,
 
         staging_event: @import("../ops/cuda/driver.zig").CUevent,
 
@@ -481,18 +502,28 @@ pub fn encodeProjectedVideoWithBudget(
                 break :joined merged;
             };
             defer if (count != 1) self.cb.free(patches);
-            const projected = try encodeResidentPatchBatch(self.cb, self.allocator, self.weights, self.cfg, patches, g, count, self.resample == .torchvision_bicubic);
-            var transferred = false;
-            defer if (!transferred) self.cb.free(projected.embeddings);
-            if (self.planned_frames == count and self.count == 0) {
-                self.output = projected.embeddings;
-                transferred = true;
-            }
+            var current_pixels: ?[]f32 = null;
+            defer if (current_pixels) |values| self.allocator.free(values);
+            const matches = if (self.reuse_enabled and patch_rows <= self.cfg.maxPatchCount() and (self.count != 0 or count < self.planned_frames)) same: {
+                current_pixels = try self.cb.toFloat32(patches, self.allocator);
+                const previous = self.previous_pixels orelse break :same false;
+                break :same count == self.previous_count and std.meta.eql(self.previous_geometry, g) and
+                    std.mem.eql(u8, std.mem.sliceAsBytes(previous), std.mem.sliceAsBytes(current_pixels.?));
+            } else false;
+            const projected: ResidentImage = if (matches)
+                .{ .embeddings = self.output.?, .tokens = self.tokens[0] }
+            else
+                try encodeResidentPatchBatch(self.cb, self.allocator, self.weights, self.cfg, patches, g, count, self.resample == .torchvision_bicubic);
+            const direct = self.planned_frames == count and self.count == 0;
+            defer if (!direct and !matches) self.cb.free(projected.embeddings);
+            if (direct) self.output = projected.embeddings;
             if (self.output == null) self.output = (try self.cb.allocUninitF32Shape(&.{ @intCast(self.planned_frames * projected.tokens), @intCast(self.cfg.text_hidden) })) orelse return error.UnsupportedVideoBackend;
             for (self.pending[0..count], 0..) |entry, slot| {
+                const source_row = if (matches) self.previous_rows[slot] else slot * projected.tokens;
+                if (!matches) self.previous_rows[slot] = self.rows;
                 if (entry.repetitions == 0 or entry.repetitions > self.planned_frames - self.count or (self.count != 0 and self.tokens[0] != projected.tokens)) return error.InvalidVideoGeometry;
                 for (0..entry.repetitions) |_| {
-                    if (!transferred and !try self.cb.copyRows2D(self.allocator, self.output.?, self.rows, projected.embeddings, slot * projected.tokens, projected.tokens, self.cfg.text_hidden))
+                    if (!direct and !try self.cb.copyRows2D(self.allocator, self.output.?, self.rows, projected.embeddings, source_row, projected.tokens, self.cfg.text_hidden))
                         return error.UnsupportedVideoBackend;
                     self.tokens[self.count] = projected.tokens;
                     self.timestamps[self.count] = entry.timestamp;
@@ -502,7 +533,14 @@ pub fn encodeProjectedVideoWithBudget(
             }
             for (self.pending[0..count]) |entry| self.cb.free(entry.patches);
             self.pending_count = 0;
-            self.batches += 1;
+            if (!matches) {
+                if (self.previous_pixels) |values| self.allocator.free(values);
+                self.previous_pixels = current_pixels;
+                current_pixels = null;
+                self.previous_geometry = g;
+                self.previous_count = count;
+                self.batches += 1;
+            }
             self.max_batch = @max(self.max_batch, count);
         }
 
@@ -539,7 +577,8 @@ pub fn encodeProjectedVideoWithBudget(
     };
     const staging_event = try compute.ctx.createStreamEvent();
     defer _ = compute.ctx.driver.fns.cuEventDestroy(staging_event);
-    var state = State{ .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = batch_capacity };
+    var state = State{ .reuse_enabled = reuse_charge != null, .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = batch_capacity };
+    defer if (state.previous_pixels) |values| allocator.free(values);
     defer if (state.preprocess) |*preprocess| preprocess.deinit();
     defer {
         for (state.pending[0..state.pending_count]) |entry| cb.free(entry.patches);
