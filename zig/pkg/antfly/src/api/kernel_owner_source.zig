@@ -213,6 +213,13 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     };
     try std.testing.expectError(error.SqlRelationOwnerUnavailable, source.validateNativeRoute(native_route));
     try Fixture.query(&source, 1, a_path);
+    // A's initial attempt saw a busy cold slot. A has since become warm,
+    // and B now owns the slot before the retry registers a waiter.
+    var retry = try source.acquireDescriptorAfterTransition(1, "docs", a_path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+    }, false, .resident, .forQuery(.{}), error.StorageKernelColdSlotBusy);
+    retry.deinit();
     try std.testing.expect(!gate.expired.load(.acquire));
     gate.proceed.set(io);
     try first.await(io);
@@ -285,14 +292,14 @@ test "query joins cold owner recovery with bounded cancellation and a foreground
     var recovery: Open = .{};
     const io = std.testing.io;
     var waiter: Open.Waiter = .{ .io = io };
-    try std.testing.expect(!recovery.subscribe(&waiter, null));
+    try std.testing.expect(!recovery.subscribe(&waiter, 7));
     recovery.begin(7);
-    try std.testing.expect(recovery.subscribe(&waiter, null));
+    try std.testing.expect(recovery.subscribe(&waiter, 7));
     var cancelled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Cancelled, Open.wait(&waiter, .{ .cancellation = .fromAtomic(&cancelled) }));
     recovery.unsubscribe(&waiter);
     try std.testing.expect(!recovery.hasPendingRechecks());
-    try std.testing.expect(recovery.subscribe(&waiter, null));
+    try std.testing.expect(recovery.subscribe(&waiter, 7));
     try std.testing.expectError(error.Timeout, Open.wait(&waiter, .{ .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }));
     recovery.finish();
     try Open.wait(&waiter, .{});
@@ -309,7 +316,7 @@ test "query joins cold owner recovery before another shard can start a backgroun
     defer source.deinit();
     var waiter: Source.ColdOwnerOpen.Waiter = .{ .io = std.testing.io };
     source.cold_open.begin(7);
-    try std.testing.expect(source.cold_open.subscribe(&waiter, null));
+    try std.testing.expect(source.cold_open.subscribe(&waiter, 7));
     defer source.cold_open.unsubscribe(&waiter);
     source.cold_open.finish();
     const other: descriptor_contract.Descriptor = .{
@@ -329,7 +336,7 @@ test "query joins cold owner recovery before another shard can start a backgroun
 
     // Another foreground open can be joined with the same claim.
     source.cold_open.begin(7);
-    try std.testing.expect(source.cold_open.subscribe(&waiter, null));
+    try std.testing.expect(source.cold_open.subscribe(&waiter, 7));
     try std.testing.expect(!waiter.done.isSet());
     source.cold_open.finish();
     source.cold_open.unsubscribe(&waiter);
@@ -4851,11 +4858,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             }
         }
 
-        fn subscribe(self: *@This(), waiter: *Waiter, group: ?u64) bool {
+        fn subscribe(self: *@This(), waiter: *Waiter, group: u64) bool {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            const active = self.active_group orelse return false;
-            if (group) |expected| if (expected != active) return false;
+            if (self.active_group != group) return false;
             // A different foreground query may already be opening another
             // owner. Keep one admission claim while joining its completion.
             if (!waiter.pending) self.pending_rechecks += 1;
@@ -8664,12 +8670,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
         while (true) {
             try controls.check();
-            // A collision on the state mutex alone is only evidence for this
-            // group. Once we inspected the registry and found no compatible
-            // warm owner, the caller really does need the single cold slot.
-            if (controls.recovery == .join and reason != error.StorageKernelOwnerTransitionRequired and
-                self.cold_open.subscribe(&waiter, if (reason == error.StorageKernelColdSlotBusy) null else group_id))
-            {
+            // A slot wait was registered while inspecting the registry. A
+            // lock collision can only join an open for this request's group.
+            // An initial miss has no waiter yet: retry admission to see whether
+            // the requested owner became warm before the slow path started.
+            const joined = switch (reason) {
+                error.StorageKernelColdSlotBusy => waiter.pending,
+                error.StorageKernelOwnerRegistryContended => controls.recovery == .join and self.cold_open.subscribe(&waiter, group_id),
+                else => false,
+            };
+            if (joined) {
                 // This request needs the cold-open reservation. Exclude only
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
@@ -8964,6 +8974,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         return handoff_until != 0 and platform_time.monotonicNs() < handoff_until;
     }
 
+    fn coldSlotBusyLocked(self: *ProvisionedKernelOwnerSource, controls: ReadControls) error{StorageKernelColdSlotBusy} {
+        // Register before this recovery can publish and release its slot. A
+        // later open on another group has no bearing on this admission check.
+        if (controls.cold_recheck) |waiter| {
+            const joined = self.cold_open.subscribe(waiter, self.mutex.opening_group.?);
+            std.debug.assert(joined);
+        }
+        return error.StorageKernelColdSlotBusy;
+    }
+
     fn acquireProjectedDescriptorOnce(
         self: *ProvisionedKernelOwnerSource,
         group_id: u64,
@@ -8998,7 +9018,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // before a background cold open starts, including on a failed fence.
         if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
-        if (self.mutex.opening_group == group_id) return error.StorageKernelColdSlotBusy;
+        if (self.mutex.opening_group == group_id) return self.coldSlotBusyLocked(controls);
         if (controls.apply_open) |request| {
             if (request.claimed or self.apply_control_stopping) return error.Canceled;
         }
@@ -9047,7 +9067,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (self.mutex.opening_group != null and (entry.retired or entry.closing or
                 controls.native_adoption != null or controls.historical_raft_apply or controls.require_historical_owner or
                 entry.opened_for_historical_apply or (controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
-                !descriptorMatches(entry, descriptor, true))) return error.StorageKernelColdSlotBusy;
+                !descriptorMatches(entry, descriptor, true))) return self.coldSlotBusyLocked(controls);
             // A cached owner opened before restore intent must drain as well.
             // Compare the admitted binding in memory; warm hits need no marker I/O.
             // Ordinary descriptor acquisition may inherit an admitted restore
@@ -9152,7 +9172,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A queued query gets one admission attempt before background work
         // takes the registry for another cold open. Warm leases and fences
         // above remain available to every caller during the handoff.
-        if (self.mutex.opening_group != null) return error.StorageKernelColdSlotBusy;
+        if (self.mutex.opening_group != null) return self.coldSlotBusyLocked(controls);
         if (controls.recovery != .join and self.cold_open.hasPendingRechecks())
             return error.StorageKernelOwnerTransitionRequired;
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
