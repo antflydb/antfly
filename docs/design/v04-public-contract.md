@@ -64,11 +64,15 @@ Use `task_type` in inference embedding requests. Map `query` or `search_query` t
 `RETRIEVAL_QUERY`, `document` or `search_document` to `RETRIEVAL_DOCUMENT`,
 and the classification and clustering roles to `CLASSIFICATION` and `CLUSTERING`.
 For new embedder configs put `query_input_type`, `document_input_type` and
-`query_instruction` under `retrieval`. When replacing a fixed Cohere `input_type`, set both
-`retrieval.query_input_type` and `retrieval.document_input_type` to its previous value.
-Reopening v0.3 recipes preserves their
-role settings and semantic producer identity. The server continues to accept
-`sync_level: "full_text"` so clients can use the same request across a v0.3.x upgrade.
+`query_instruction` under `retrieval`. When migrating a Cohere configuration, preserve
+each explicit query or document role under `retrieval`. Use the old `input_type`
+only for roles without an override. For example, `input_type: classification` with
+`document_input_type: search_document` becomes
+`retrieval: {query_input_type: classification, document_input_type: search_document}`.
+If the old configuration specified only `input_type`, use that value for both roles.
+Reopening v0.3 recipes preserves their role settings and semantic producer
+identity. The server continues to accept `sync_level: "full_text"` so clients can
+use the same request across a v0.3.x upgrade.
 
 Python query clients should pass `aggregations=` and read the buckets from
 `result.aggregations`. In Go use `SyncLevelFullIndex` for the former
