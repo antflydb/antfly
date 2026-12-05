@@ -1,0 +1,7 @@
+arm,wall,prefill,decode,stable_prefix,ffn_dispatched,attention_dispatched,output_sha256,stdout_sha256
+named0,15.260207999963313,8.334,6.58,512,False,False,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,
+ffn,15.559748334111646,8.347,6.909,512,True,False,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,
+attention,15.904173624934629,8.314,7.277,512,False,True,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,
+combined,16.30682925018482,8.316,7.645,512,True,True,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,
+named1,15.281033749924973,8.329,6.599,512,False,False,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,
+pinned0,9.616493999958038,3.08039,5.46505,,,,,6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81
