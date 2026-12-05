@@ -2525,33 +2525,49 @@ extern "C" __global__ void termite_attention_f32(ANTFLY_CUDA_DENSE_ATTENTION_PAR
 // tile-codegen:end attention.direct.0 family
 
 // tile-codegen:begin attention.direct.35 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// Keep each score in channel order while sharing its key across query accumulators.
+template<unsigned queries_per_lane>
+__device__ __forceinline__ void sdpa_f32_hd72_scores(float *scores, const float *query, const float *key,
+                                                     unsigned sequence, unsigned heads, unsigned head_dim,
+                                                     unsigned first_query, unsigned rows) {
+    constexpr unsigned query_tile = 8 * queries_per_lane;
+    __shared__ float queries[query_tile][72], keys[32][73];
+    const unsigned thread = threadIdx.x, warp = thread / 32, lane = thread % 32;
+    const unsigned query_start = blockIdx.y * query_tile, key_start = blockIdx.x * 32, head = blockIdx.z;
+    for (unsigned i = thread; i < query_tile * 72; i += 256) {
+        const unsigned row = i / 72, channel = i % 72;
+        queries[row][channel] = query_start + row < rows
+            ? query[((first_query + query_start + row) * heads + head) * 72 + channel] : 0;
+    }
+    for (unsigned i = thread; i < 32 * 72; i += 256) {
+        const unsigned row = i / 72, channel = i % 72;
+        keys[row][channel] = key_start + row < sequence ? key[((key_start + row) * heads + head) * 72 + channel] : 0;
+    }
+    __syncthreads();
+    if (key_start + lane >= sequence || query_start + warp >= rows) return;
+    float dot[queries_per_lane] = {};
+#pragma unroll
+    for (unsigned channel = 0; channel < 72; ++channel) {
+        const float k = keys[lane][channel];
+#pragma unroll
+        for (unsigned i = 0; i < queries_per_lane; ++i)
+            dot[i] = fmaf(queries[warp + 8 * i][channel], k, dot[i]);
+    }
+#pragma unroll
+    for (unsigned i = 0; i < queries_per_lane; ++i) {
+        const unsigned row = query_start + warp + 8 * i;
+        if (row < rows) scores[(row * heads + head) * sequence + key_start + lane] = dot[i] * rsqrtf((float)head_dim);
+    }
+}
 extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, const float *query, const float *key,
                                                              unsigned sequence, unsigned heads, unsigned head_dim,
                                                              unsigned first_query, unsigned rows) {
-    __shared__ float queries[8][72], keys[32][73];
-    const unsigned thread = threadIdx.x, query_start = blockIdx.y * 8, key_start = blockIdx.x * 32,
-                   head = blockIdx.z;
-    const unsigned row = thread / 32, column = thread % 32;
-    for (unsigned i = thread; i < 8 * 72; i += 256) {
-        unsigned source_row = i / 72, channel = i % 72;
-        queries[source_row][channel] =
-            query_start + source_row < rows
-                ? query[((first_query + query_start + source_row) * heads + head) * 72 + channel]
-                : 0;
-    }
-    for (unsigned i = thread; i < 32 * 72; i += 256) {
-        unsigned source_row = i / 72, channel = i % 72;
-        keys[source_row][channel] =
-            key_start + source_row < sequence ? key[((key_start + source_row) * heads + head) * 72 + channel] : 0;
-    }
-    __syncthreads();
-    if (query_start + row >= rows || key_start + column >= sequence)
-        return;
-    float dot = 0;
-#pragma unroll
-    for (unsigned channel = 0; channel < 72; ++channel)
-        dot = fmaf(queries[row][channel], keys[column][channel], dot);
-    scores[((query_start + row) * heads + head) * sequence + key_start + column] = dot * rsqrtf((float)head_dim);
+    sdpa_f32_hd72_scores<1>(scores, query, key, sequence, heads, head_dim, first_query, rows);
+}
+extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q64k32(float *scores, const float *query, const float *key,
+                                                             unsigned sequence, unsigned heads, unsigned head_dim,
+                                                             unsigned first_query, unsigned rows) {
+    sdpa_f32_hd72_scores<8>(scores, query, key, sequence, heads, head_dim, first_query, rows);
 }
 // tile-codegen:end attention.direct.35 family
 

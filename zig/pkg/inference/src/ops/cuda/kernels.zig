@@ -2891,6 +2891,7 @@ pub const KernelModule = struct {
     primitive_softmax_f32: driver_mod.CUfunction = null,
     row_softmax_f32_warp32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q8k32: driver_mod.CUfunction = null,
+    sdpa_f32_hd72_scores_q64k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered_q8: driver_mod.CUfunction = null,
     selected_token_logprobs_f32: driver_mod.CUfunction = null,
@@ -8570,7 +8571,11 @@ pub const KernelModule = struct {
     }
 
     pub fn launchOrderedAttentionHd72(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, scores: buffer_mod.DeviceBuffer, sequence: usize, heads: usize, first: usize, rows: usize) driver_mod.Error!void {
-        const score_kernel = self.sdpa_f32_hd72_scores_q8k32 orelse return error.CudaKernelUnavailable;
+        const wide_score = if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
+            heads == 16 and sequence == 567 and rows >= 128 and
+            platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_HD72_SCORE_Q64")) self.sdpa_f32_hd72_scores_q64k32 else null;
+        const score_kernel = wide_score orelse self.sdpa_f32_hd72_scores_q8k32 orelse return error.CudaKernelUnavailable;
+        const score_tile: u32 = if (wide_score != null) 64 else 8;
         const value_kernel = self.sdpa_f32_hd72_values_ordered orelse return error.CudaKernelUnavailable;
         if (rows == 0 or first > sequence or rows > sequence - first or sequence > 4096 or heads == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(try checkedTensorElements(sequence, heads), 72);
@@ -8588,7 +8593,7 @@ pub const KernelModule = struct {
         var active = try toU32(rows);
         var score_params = launch_abi.addresses(.{ &scratch, &query, &key, &n, &h, &dim, &offset, &active });
         try ctx.makeCurrent();
-        try ctx.launchKernel(score_kernel, (n + 31) / 32, (active + 7) / 8, h, 256, 1, 1, 0, ctx.stream, &score_params, null);
+        try ctx.launchKernel(score_kernel, (n + 31) / 32, (active + score_tile - 1) / score_tile, h, 256, 1, 1, 0, ctx.stream, &score_params, null);
         ctx.noteKernelLaunch();
         if (rows >= 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
             if (self.sdpa_f32_hd72_values_ordered_q8) |wide| {
