@@ -73,11 +73,13 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !Fixture {
         const line = std.mem.trim(u8, raw_line, " \t\r");
         if (line.len == 0) continue;
         if (line[0] == '#') {
-            try fixture.comments.append(allocator, try allocator.dupe(u8, line));
+            try fixture.comments.ensureUnusedCapacity(allocator, 1);
+            fixture.comments.appendAssumeCapacity(try allocator.dupe(u8, line));
             continue;
         }
         if (std.mem.startsWith(u8, line, "action ")) {
-            try fixture.actions.append(allocator, try allocator.dupe(u8, line["action ".len..]));
+            try fixture.actions.ensureUnusedCapacity(allocator, 1);
+            fixture.actions.appendAssumeCapacity(try allocator.dupe(u8, line["action ".len..]));
             continue;
         }
         if (std.mem.startsWith(u8, line, "crash_action ")) {
@@ -122,10 +124,7 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !Fixture {
             continue;
         }
 
-        try fixture.extra_fields.append(allocator, .{
-            .key = try allocator.dupe(u8, key),
-            .value = try allocator.dupe(u8, value),
-        });
+        try appendExtraField(allocator, &fixture, key, try allocator.dupe(u8, value));
     }
 
     if (fixture.mode == null) return error.InvalidFixture;
@@ -169,6 +168,26 @@ pub fn render(allocator: std.mem.Allocator, fixture: *const Fixture) ![]u8 {
     }
 
     return out.toOwnedSlice(allocator);
+}
+
+/// Publish a complete replay before either a fixture reader or --latest can see it.
+pub fn writeArtifact(io: std.Io, dir: std.Io.Dir, path: []const u8, contents: []const u8, replace: bool) !void {
+    var file = try dir.createFileAtomic(io, path, .{ .replace = replace });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, contents);
+    if (replace) try file.replace(io) else try file.link(io);
+}
+
+test "artifact publication preserves an existing fixture unless replacement is requested" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeArtifact(io, tmp.dir, "replay.fixture", "first", false);
+    try std.testing.expectError(error.PathAlreadyExists, writeArtifact(io, tmp.dir, "replay.fixture", "later", false));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("first", try tmp.dir.readFile(io, "replay.fixture", &buf));
+    try writeArtifact(io, tmp.dir, "replay.fixture", "later", true);
+    try std.testing.expectEqualStrings("later", try tmp.dir.readFile(io, "replay.fixture", &buf));
 }
 
 pub fn normalizeStem(allocator: std.mem.Allocator, stem: []const u8) ![]u8 {
@@ -222,6 +241,12 @@ pub fn parseOptionalEnumTagExtraField(
     return std.meta.stringToEnum(T, value) orelse error.InvalidFixture;
 }
 
+fn appendExtraField(allocator: std.mem.Allocator, fixture: *Fixture, key: []const u8, owned_value: []u8) !void {
+    errdefer allocator.free(owned_value);
+    try fixture.extra_fields.ensureUnusedCapacity(allocator, 1);
+    fixture.extra_fields.appendAssumeCapacity(.{ .key = try allocator.dupe(u8, key), .value = owned_value });
+}
+
 pub fn appendOptionalUnsignedExtraField(
     allocator: std.mem.Allocator,
     fixture: *Fixture,
@@ -229,10 +254,7 @@ pub fn appendOptionalUnsignedExtraField(
     value: anytype,
 ) !void {
     if (value) |unwrapped| {
-        try fixture.extra_fields.append(allocator, .{
-            .key = try allocator.dupe(u8, key),
-            .value = try std.fmt.allocPrint(allocator, "{d}", .{unwrapped}),
-        });
+        try appendExtraField(allocator, fixture, key, try std.fmt.allocPrint(allocator, "{d}", .{unwrapped}));
     }
 }
 
@@ -243,10 +265,7 @@ pub fn appendOptionalEnumTagExtraField(
     value: anytype,
 ) !void {
     if (value) |unwrapped| {
-        try fixture.extra_fields.append(allocator, .{
-            .key = try allocator.dupe(u8, key),
-            .value = try allocator.dupe(u8, @tagName(unwrapped)),
-        });
+        try appendExtraField(allocator, fixture, key, try allocator.dupe(u8, @tagName(unwrapped)));
     }
 }
 
@@ -288,8 +307,9 @@ fn appendFormat(
 }
 
 fn setOwnedField(allocator: std.mem.Allocator, field: *?[]u8, value: []const u8) !void {
+    const replacement = try allocator.dupe(u8, value);
     if (field.*) |prev| allocator.free(prev);
-    field.* = try allocator.dupe(u8, value);
+    field.* = replacement;
 }
 
 fn freeOptional(allocator: std.mem.Allocator, field: *?[]u8) void {
@@ -306,7 +326,7 @@ pub fn reduceFailingSequence(
     var best = try allocator.dupe(Action, original);
     errdefer allocator.free(best);
 
-    if (!sequenceFails(Action, best, replayer)) return best;
+    const failure = replayError(Action, best, replayer) orelse return best;
 
     var granularity: usize = 2;
     while (best.len > 1) {
@@ -319,7 +339,8 @@ pub fn reduceFailingSequence(
             if (end == start) break;
 
             const candidate = try removeRange(Action, allocator, best, start, end);
-            if (!sequenceFails(Action, candidate, replayer)) {
+            const candidate_failure = replayError(Action, candidate, replayer);
+            if (candidate_failure == null or candidate_failure.? != failure) {
                 allocator.free(candidate);
                 continue;
             }
@@ -339,9 +360,9 @@ pub fn reduceFailingSequence(
     return best;
 }
 
-fn sequenceFails(comptime Action: type, actions: []const Action, replayer: anytype) bool {
-    _ = replayer.replay(actions) catch return true;
-    return false;
+fn replayError(comptime Action: type, actions: []const Action, replayer: anytype) ?anyerror {
+    _ = replayer.replay(actions) catch |err| return err;
+    return null;
 }
 
 fn removeRange(
@@ -365,9 +386,8 @@ test "reduceFailingSequence removes unrelated actions" {
 
     const Replayer = struct {
         fn replay(_: @This(), candidate: []const Action) !void {
-            for (candidate) |action| {
-                if (action == 9) return error.ScheduleFailed;
-            }
+            if (std.mem.indexOfScalar(u8, candidate, 9) != null) return error.ScheduleFailed;
+            return error.InvalidFixture;
         }
     };
 
@@ -376,4 +396,16 @@ test "reduceFailingSequence removes unrelated actions" {
 
     try std.testing.expectEqual(@as(usize, 1), reduced.len);
     try std.testing.expectEqual(@as(Action, 9), reduced[0]);
+}
+
+test "fixture parsing releases partial fields at every allocation failure" {
+    const Runner = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var fixture = try parse(allocator, header ++ "\n# replay\nmode wal\nmode persistent\naction close\ncase_label example\ncustom extra\n");
+            defer fixture.deinit(allocator);
+            try appendOptionalUnsignedExtraField(allocator, &fixture, "count", @as(?u32, 1));
+            try appendOptionalEnumTagExtraField(allocator, &fixture, "kind", @as(?enum { replay }, .replay));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }

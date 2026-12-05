@@ -9289,16 +9289,6 @@ fn persistentReplayArtifactPath(buf: []u8, suffix: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{x}-{d}-{s}.fixture", .{ base, random, nonce, suffix }) catch unreachable;
 }
 
-fn writePersistentReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writePersistentReplayFixtureArtifact(
     alloc: Allocator,
     opts: PersistentIndexOptions,
@@ -9331,7 +9321,7 @@ fn writePersistentReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writePersistentReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 

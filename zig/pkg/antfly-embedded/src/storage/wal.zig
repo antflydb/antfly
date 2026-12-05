@@ -1456,13 +1456,17 @@ fn deinitWalSimModel(allocator: Allocator, model: *std.ArrayListUnmanaged(WalSim
     model.deinit(allocator);
 }
 
-fn appendWalSimEntry(
-    allocator: Allocator,
-    model: *std.ArrayListUnmanaged(WalSimEntry),
-    lsn: u64,
-    data: []u8,
-) !void {
-    try model.append(allocator, .{ .lsn = lsn, .data = data });
+fn expectedWalSummary(actions: []const WalSimAction) WalReplaySummary {
+    var last_lsn: u64 = 0;
+    var truncated: u64 = 0;
+    for (actions) |action| switch (action) {
+        .append => last_lsn += 1,
+        .append_batch => |count| last_lsn += count,
+        .concurrent_pair => last_lsn += 2,
+        .truncate_and_verify_from => |range| truncated = @max(truncated, @min(last_lsn, range.up_to_lsn)),
+        .verify_from, .reopen_and_verify_from => {},
+    };
+    return .{ .last_lsn = last_lsn, .visible_entries = @intCast(last_lsn - truncated) };
 }
 
 fn truncateWalSimModel(
@@ -1659,40 +1663,11 @@ fn applyWalSimAction(
     action: WalSimAction,
 ) !void {
     switch (action) {
-        .append => {
-            const payload = try walSimPayload(allocator, case_label, step, 0);
-            const lsn = wal.append(payload) catch |err| {
-                allocator.free(payload);
-                return err;
-            };
-            try std.testing.expectEqual(runtime_next_lsn.*, lsn);
-            try appendWalSimEntry(allocator, model, lsn, payload);
-            runtime_next_lsn.* += 1;
-        },
-        .append_batch => |batch_len| {
-            var payloads: [4][]u8 = undefined;
-            var batch: [4][]const u8 = undefined;
-            var made: usize = 0;
-            errdefer {
-                for (payloads[0..made]) |payload| allocator.free(payload);
-            }
-
-            while (made < batch_len) : (made += 1) {
-                payloads[made] = try walSimPayload(allocator, case_label, step, made);
-                batch[made] = payloads[made];
-            }
-
-            const result = try wal.appendBatch(batch[0..batch_len]);
-            try std.testing.expectEqual(runtime_next_lsn.*, result.first_lsn);
-            try std.testing.expectEqual(batch_len, result.count);
-            for (payloads[0..batch_len], 0..) |payload, idx| {
-                try appendWalSimEntry(allocator, model, result.lsnAt(idx), payload);
-            }
-            runtime_next_lsn.* += batch_len;
-        },
+        .append, .append_batch => try applyWalSimAppend(allocator, wal, case_label, step, action, model, runtime_next_lsn),
         .concurrent_pair => {
             const Worker = ConcurrentAppendWorker;
 
+            try model.ensureUnusedCapacity(allocator, 2);
             const left_payload = try walSimPayload(allocator, case_label, step, 0);
             errdefer allocator.free(left_payload);
             const right_payload = try walSimPayload(allocator, case_label, step, 1);
@@ -1709,15 +1684,15 @@ fn applyWalSimAction(
             if (left.err) |err| return err;
             if (right.err) |err| return err;
 
-            if (left.result < right.result) {
-                try appendWalSimEntry(allocator, model, left.result, left_payload);
-                try appendWalSimEntry(allocator, model, right.result, right_payload);
-            } else {
-                try appendWalSimEntry(allocator, model, right.result, right_payload);
-                try appendWalSimEntry(allocator, model, left.result, left_payload);
-            }
             try std.testing.expectEqual(runtime_next_lsn.*, @min(left.result, right.result));
             try std.testing.expectEqual(runtime_next_lsn.* + 1, @max(left.result, right.result));
+            if (left.result < right.result) {
+                model.appendAssumeCapacity(.{ .lsn = left.result, .data = left_payload });
+                model.appendAssumeCapacity(.{ .lsn = right.result, .data = right_payload });
+            } else {
+                model.appendAssumeCapacity(.{ .lsn = right.result, .data = right_payload });
+                model.appendAssumeCapacity(.{ .lsn = left.result, .data = left_payload });
+            }
             runtime_next_lsn.* += 2;
         },
         .reopen_and_verify_from => |from_lsn| {
@@ -1817,7 +1792,7 @@ fn replayModeledWalSimActions(
     );
 }
 
-fn applyPublicWalCrashAction(
+fn applyWalSimAppend(
     allocator: Allocator,
     wal: *WAL,
     case_label: []const u8,
@@ -1828,19 +1803,19 @@ fn applyPublicWalCrashAction(
 ) !void {
     switch (action) {
         .append => {
+            try model.ensureUnusedCapacity(allocator, 1);
             const payload = try walSimPayload(allocator, case_label, step, 0);
-            const lsn = wal.append(payload) catch |err| {
-                allocator.free(payload);
-                return err;
-            };
+            errdefer allocator.free(payload);
+            const lsn = try wal.append(payload);
             try std.testing.expectEqual(runtime_next_lsn.*, lsn);
-            try appendWalSimEntry(allocator, model, lsn, payload);
+            model.appendAssumeCapacity(.{ .lsn = lsn, .data = payload });
             runtime_next_lsn.* += 1;
         },
         .append_batch => |count| {
-            if (count > 4) return error.InvalidFixture;
-            var payloads: [4][]u8 = undefined;
-            var batch: [4][]const u8 = undefined;
+            if (count == 0 or count > wal_sim_fixture.max_batch) return error.InvalidFixture;
+            try model.ensureUnusedCapacity(allocator, count);
+            var payloads: [wal_sim_fixture.max_batch][]u8 = undefined;
+            var batch: [wal_sim_fixture.max_batch][]const u8 = undefined;
             var made: usize = 0;
             errdefer {
                 for (payloads[0..made]) |payload| allocator.free(payload);
@@ -1854,7 +1829,7 @@ fn applyPublicWalCrashAction(
             try std.testing.expectEqual(runtime_next_lsn.*, result.first_lsn);
             try std.testing.expectEqual(@as(usize, count), result.count);
             for (payloads[0..count], 0..) |payload, idx| {
-                try appendWalSimEntry(allocator, model, result.lsnAt(idx), payload);
+                model.appendAssumeCapacity(.{ .lsn = result.lsnAt(idx), .data = payload });
             }
             runtime_next_lsn.* += count;
         },
@@ -1936,7 +1911,7 @@ fn replayModeledWalCrashAfterAck(
         );
     }
 
-    try applyPublicWalCrashAction(
+    try applyWalSimAppend(
         allocator,
         &wal,
         case_label,
@@ -2003,7 +1978,7 @@ fn replayModeledWalCrashFixture(
             break :blk .previous;
         },
         .after_meta_write_before_meta_sync, .fully_published => blk: {
-            try applyPublicWalCrashAction(
+            try applyWalSimAppend(
                 allocator,
                 &wal,
                 case_label,
@@ -2058,14 +2033,7 @@ fn writeWalReplayFixtureArtifact(
     );
     defer allocator.free(normalized);
 
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(normalized);
-    try writer.end();
-
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 
@@ -2098,11 +2066,7 @@ fn reportReducedWalSchedule(
     );
     defer allocator.free(reduced);
 
-    const summary = replayWalSimActions(allocator, opts, case_label, reduced) catch |err| {
-        std.debug.print("failed to recompute WAL replay summary for {s}: {s}\n", .{ case_label, @errorName(err) });
-        return;
-    };
-
+    const summary = expectedWalSummary(reduced);
     const artifact_path = writeWalReplayFixtureArtifact(
         allocator,
         opts,
@@ -2826,6 +2790,7 @@ test "wal modeled replay runner uses virtual storage and time" {
         "modeled-replay",
         &actions,
     );
+    try std.testing.expectEqual(expectedWalSummary(&actions), summary);
     try std.testing.expectEqual(@as(usize, 3), summary.visible_entries);
     try std.testing.expectEqual(@as(u64, 4), summary.last_lsn);
 }
@@ -2929,6 +2894,8 @@ test "wal modeled storage commit delay uses injected virtual clock" {
 }
 
 test "wal replay fixtures stay green" {
+    try std.testing.expectError(error.InvalidFixture, wal_sim_fixture.parseAction("append_batch 5"));
+    try std.testing.expectError(error.InvalidFixture, wal_sim_fixture.parseAction("append_batch 0"));
     try runWalReplayFixtures(std.testing.allocator);
 }
 

@@ -78903,16 +78903,6 @@ fn ensureDbSplitSimIndexDir(alloc: Allocator, db_path: []const u8) !void {
     try ensureDirPath(path);
 }
 
-fn writeDbSplitReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writeDbSplitReplayFixtureArtifact(
     alloc: Allocator,
     case_label: []const u8,
@@ -78936,7 +78926,7 @@ fn writeDbSplitReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writeDbSplitReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 

@@ -43347,16 +43347,6 @@ fn cleanupIndexManagerDir(path: [*:0]const u8) void {
     std.Io.Dir.cwd().deleteTree(io_impl.io(), std.mem.span(path)) catch {};
 }
 
-fn writeIndexManagerReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writeIndexManagerReplayFixtureArtifact(
     alloc: Allocator,
     case_label: []const u8,
@@ -43380,7 +43370,7 @@ fn writeIndexManagerReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writeIndexManagerReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 

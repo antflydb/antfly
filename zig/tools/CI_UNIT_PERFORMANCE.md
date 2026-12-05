@@ -144,7 +144,7 @@ the elapsed benefit; no VOPR speedup is claimed from these graph checks.
 
 Sparse no longer reruns imported LSM integration tests. The explicit
 `storage-foundation-test` target retains the otherwise-uncovered common workers,
-backend runtime, simulator primitives, and LMDB lifecycle tests in
+backend runtime, and simulator primitives in
 `antfly-unit-test`. Comparing the old inventory with the new inventory plus
 existing owners left only `compaction phase handoff production scale` outside
 the unit union; `release-scale-test` owns that case. Tests made reachable only by

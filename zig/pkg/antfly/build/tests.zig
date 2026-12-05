@@ -7302,6 +7302,30 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const storage_vopr_runtime_test_step = b.step("storage-vopr-runtime-test", "Run storage VOPR runtime and modeled-device tests");
     storage_vopr_runtime_test_step.dependOn(&run_storage_vopr_runtime_tests.step);
 
+    const storage_fixture_promote_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/storage_fixture_promote.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fixture_format = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/sim_fixture.zig"),
+    });
+    storage_fixture_promote_mod.addImport("storage_sim_fixture", fixture_format);
+    const storage_fixture_promote = b.addExecutable(.{
+        .name = "storage_fixture_promote",
+        .root_module = storage_fixture_promote_mod,
+    });
+
+    const storage_fixture_promote_step = b.step("storage-fixture-promote", "Build and install storage_fixture_promote");
+    storage_fixture_promote_step.dependOn(&b.addInstallArtifact(storage_fixture_promote, .{}).step);
+
+    for ([_]*std.Build.Module{ fixture_format, storage_fixture_promote_mod }) |fixture_mod| {
+        const fixture_tests = b.addTest(.{ .root_module = fixture_mod });
+        storage_vopr_runtime_test_step.dependOn(&b.addRunArtifact(fixture_tests).step);
+    }
+
     const docstore_test_mod = makeStorageModule(b, "pkg/antfly/src/docstore_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
     antfly_imports.configureRuntimeContracts(docstore_test_mod);
     docstore_test_mod.addImport("bloom", bloom_mod);
@@ -7530,7 +7554,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const wal_soak_step = b.step("wal-workload-soak", "Run only the legacy WAL randomized workload soak");
     wal_soak_step.dependOn(&run_wal_soak_tests.step);
 
-    const storage_workload_soak_step = b.step("storage-workload-soak", "Run the WAL randomized workload soak");
+    const storage_workload_soak_step = b.step("storage-workload-soak", "Run the WAL and persistent-index randomized workload soaks");
     storage_workload_soak_step.dependOn(&run_wal_soak_tests.step);
 
     const persistent_test_mod = makeStorageModule(b, "pkg/antfly/src/persistent_test_root.zig", target, optimize, build_options, platform_mod, hash_mod);
@@ -7830,7 +7854,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     storage_workload_test_step.dependOn(&run_index_manager_workload_tests.step);
 
     const storage_vopr_step = b.step("storage-vopr-test", "Run deterministic storage modeled-time/model-I/O VOPR checks");
-    storage_vopr_step.dependOn(&run_storage_vopr_runtime_tests.step);
+    storage_vopr_step.dependOn(storage_vopr_runtime_test_step);
     storage_vopr_step.dependOn(&run_lib_lsm_vopr_tests.step);
     storage_vopr_step.dependOn(&run_wal_vopr_tests.step);
     storage_vopr_step.dependOn(&run_persistent_vopr_tests.step);

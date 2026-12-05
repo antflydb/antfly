@@ -566,22 +566,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     search_bench_build_step.dependOn(&install_search_benchmark_codec_bench.step);
     search_bench_build_step.dependOn(&install_search_benchmark_bitpack_bench.step);
 
-    const storage_fixture_promote_mod = b.createModule(.{
-        .root_source_file = b.path("pkg/antfly/src/storage_fixture_promote.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    storage_fixture_promote_mod.addAnonymousImport("storage_sim_fixture", .{
-        .root_source_file = b.path("pkg/antfly-embedded/src/storage/sim_fixture.zig"),
-    });
-    const storage_fixture_promote = b.addExecutable(.{
-        .name = "storage_fixture_promote",
-        .root_module = storage_fixture_promote_mod,
-    });
-
-    const storage_fixture_promote_step = b.step("storage-fixture-promote", "Build and install storage_fixture_promote");
-    storage_fixture_promote_step.dependOn(&b.addInstallArtifact(storage_fixture_promote, .{}).step);
-
     const merge_cycle_mod = b.createModule(.{
         .root_source_file = b.path("bench/full_text/merge_cycle_bench.zig"),
         .target = target,
