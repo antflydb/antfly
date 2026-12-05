@@ -713,3 +713,15 @@ PYTORCH_ENABLE_MPS_FALLBACK=0 python capture_diffusiongemma_streamed_reference.p
     /path/to/checkpoint-config /path/to/text-bf16.gguf \
     /path/to/reference-refinement.safetensors /path/to/reference-mps.safetensors
 ```
+
+A third capture recorded all 8,010 MPS router rows and every layer output and produced the identical full-logit artifact. Sorting by descending probability with lower expert IDs first on ties reproduced every ordered top-eight selection in the capture, including 1,192 rows with a tied eighth-place cutoff. The following paired native tests use the MPS capture as the reference throughout.
+
+| Native Metal arithmetic | Relative L2 | Argmax matches / 256 |
+|---|---:|---:|
+| Serving control | 0.227060 | 79 |
+| Serving arithmetic with MPS tie ordering | 0.351426 | 173 |
+| Joint arithmetic with CPU partition | 0.397090 | 63 |
+| Joint arithmetic with MPS tie ordering | 0.324535 | 178 |
+| Serving arithmetic with exact MPS expert IDs and weights injected | 0.033284 | 238 |
+
+The four autonomous rows used the same executable, SHA-256 `a97e5020385925f1a6f7739508f217a44efba02c85df69388d9a175815120621`. Joint arithmetic includes the BF16 dense projections and attention products, SIMD4 RMS, tested rotary frequencies and FP32 rank-order expert accumulation. The diagnostic route intervention used executable `48410987d4bcf978519e4d9b38aa2ac277f27c70f59681dcc46eb4405c22d007`. With serving arithmetic the MPS tie rule reduced the layer-zero decoder routed-branch error from 0.046577 to 0.022656. It also raised the full-logit relative L2 despite increasing argmax agreement. All five runs exceed 0.03. [Per-layer route and hidden-state errors](diffusiongemma-mps-reference-depth.csv)
