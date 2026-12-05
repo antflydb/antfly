@@ -432,6 +432,17 @@ fn noteGeneratedGqaScorePreworkConsumerEvent(
     }
 }
 
+// The SM121 packaged warp pair preserves both the QK reduction tree and
+// the chronological F32 value recurrence. The explicit serial route was
+// qualified with a 1,024-token KV allocation for long video generation.
+fn usePackagedWarpScore(mode: GeneratedGqaScorePreworkMode, consumer: GeneratedGqaScorePreworkConsumerMode, physical_capacity: usize) bool {
+    return switch (mode) {
+        .automatic => true,
+        .explicit => consumer == .serial and physical_capacity > 0 and physical_capacity <= 1024,
+        .disabled => false,
+    };
+}
+
 fn generatedGqaScorePreworkTiled64Eligible(
     request: GeneratedGqaScorePreworkRequest,
     selection: GeneratedGqaScorePreworkSelection,
@@ -10750,9 +10761,9 @@ pub const KernelModule = struct {
             else => unreachable,
         };
         // Eligibility above fixes the head geometry, row layout and score capacity.
-        // Keep explicit and runtime-compiled schedules on their selected producers.
+        // Runtime-compiled artifacts can have a different symbol inventory.
         const warp_score = if (cuda_artifact.is_fatbin and self.runtime_jit_module_count == 0 and
-            self.gqa_score_prework_mode == .automatic and r.num_heads == 16 and
+            usePackagedWarpScore(self.gqa_score_prework_mode, self.gqa_score_prework_consumer_mode, r.physical_token_capacity) and r.num_heads == 16 and
             ctx.info.compute_major == 12 and ctx.info.compute_minor == 1)
             switch (selection.route) {
                 .gemma4_f16_local => self.paged_score_f16_hd256_warp_per_key,
@@ -21924,6 +21935,11 @@ test "generated CUDA paged score prework selects exact Gemma 4 F16 boundaries" {
 }
 
 test "GB10 A4B paged score prework selects measured local and global F16 layouts" {
+    try std.testing.expect(usePackagedWarpScore(.explicit, .serial, 1024));
+    try std.testing.expect(!usePackagedWarpScore(.explicit, .serial, 1025));
+    try std.testing.expect(!usePackagedWarpScore(.explicit, .tiled64, 1024));
+    try std.testing.expect(!usePackagedWarpScore(.disabled, .serial, 1024));
+    try std.testing.expect(usePackagedWarpScore(.automatic, .serial, 5120));
     var request = GeneratedGqaScorePreworkRequest{
         .batch = 1,
         .q_seq_len = 1,
