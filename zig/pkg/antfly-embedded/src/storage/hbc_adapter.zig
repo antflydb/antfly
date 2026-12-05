@@ -5083,11 +5083,11 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            // A tiny delta can reopen directories and admission for a large
-            // retained base. Price the readers for the resulting checkpoint,
-            // independently of how many new segment bytes the worker wrote.
+            // Even a small delta can block the writer on a cold directory or
+            // admission rebuild. Open its retained readers while the worker
+            // owns the sealed segment, before taking the publication lane.
             if ((!postingCheckpointRunsInline(self.staging_store.storage) and
-                shouldStagePostingReaders(self.kind, self.staging_store.segment_bytes, value.result.segment_len)) or
+                shouldStagePostingReaders(self.kind, value.result.segment_len)) or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
@@ -5352,22 +5352,20 @@ pub const TopologyRebuildStats = struct {
     elapsed_ns: u64,
 };
 
-fn shouldStagePostingReaders(kind: ExperimentalPostingCheckpointKind, previous_bytes: u64, written_bytes: u64) bool {
+fn shouldStagePostingReaders(kind: ExperimentalPostingCheckpointKind, written_bytes: u64) bool {
     return switch (kind) {
         .full => written_bytes >= managedPostingIdleCheckpointWalBytes,
-        .delta => previous_bytes +| written_bytes >= managedPostingIdleCheckpointWalBytes,
-        .compact_deltas => true,
+        .delta, .compact_deltas => true,
     };
 }
 
-test "native posting delta reader staging accounts for the retained base" {
+test "native posting stages delta readers independently of segment size" {
     const limit = managedPostingIdleCheckpointWalBytes;
-    try std.testing.expect(shouldStagePostingReaders(.delta, limit, 1));
-    try std.testing.expect(shouldStagePostingReaders(.delta, limit - 1, 1));
-    try std.testing.expect(!shouldStagePostingReaders(.delta, limit - 2, 1));
-    try std.testing.expect(!shouldStagePostingReaders(.full, limit, 1));
-    try std.testing.expect(shouldStagePostingReaders(.full, 0, limit));
-    try std.testing.expect(shouldStagePostingReaders(.compact_deltas, 1, 1));
+    try std.testing.expect(shouldStagePostingReaders(.delta, 1));
+    try std.testing.expect(shouldStagePostingReaders(.delta, limit));
+    try std.testing.expect(!shouldStagePostingReaders(.full, limit - 1));
+    try std.testing.expect(shouldStagePostingReaders(.full, limit));
+    try std.testing.expect(shouldStagePostingReaders(.compact_deltas, 1));
 }
 
 fn postingCheckpointRunsInline(storage: lsm_backend.Storage) bool {
@@ -28043,7 +28041,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         fn checkpoint(idx: *HBCIndex, kind: ExperimentalPostingCheckpointKind) !void {
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
             idx.experimental_posting_checkpoint_build.?.awaitCompletion();
-            try idx.experimental_posting_checkpoint_build.?.stageReaders();
+            if (kind == .full) try idx.experimental_posting_checkpoint_build.?.stageReaders();
             try std.testing.expect(idx.experimental_posting_checkpoint_build.?.staged_readers != null);
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         }
