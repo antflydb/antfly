@@ -1268,9 +1268,12 @@ test "relational integrity accepted generation survives restart and bounded two-
         }
         try std.testing.expect(pages < 6);
         try std.testing.expect((try retirement.GcProgress.decode(try read.get(retirement.gc_progress_key))).complete);
+        const backend = db.core.primary_store_owner.lsmBackend().?;
+        const clone_calls = backend.snapshotMaintenanceStats().mutable_snapshot_clone_calls;
         var idle_lookup = (try db.lookup(alloc, &address.routing, .{ .relational_topology_json = "{\"mode\":\"generation_gc\"}" })) orelse return error.TestMissingGcPage;
         defer idle_lookup.deinit(alloc);
         try std.testing.expectEqualStrings("null", idle_lookup.json);
+        try std.testing.expectEqual(clone_calls, backend.snapshotMaintenanceStats().mutable_snapshot_clone_calls);
         try std.testing.expectError(error.NotFound, read.get(&old_key));
         try std.testing.expectError(error.NotFound, read.get(&retirement.activeKey(old.constraint_generation)));
         try std.testing.expectEqualDeep(@import("../../retirement_set_summary.zig").emptySummary(), try retirement.authenticatedSummary(&read));
