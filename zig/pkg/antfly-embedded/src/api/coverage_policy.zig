@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const producer_identity = @import("../inference/embedding_producer_identity.zig");
 const coverage_identity = @import("../storage/coverage_identity.zig");
 
 /// Private catalog identity for the desired index incarnation. It is assigned
@@ -95,7 +96,7 @@ pub const RecipeAdmission = union(enum) {
         if (value != .object) return;
         const kind = value.object.get("kind");
         if (value.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
-        if (value.object.get("producer")) |producer| try validateProducerRetrieval(kind, producer);
+        if (value.object.get("producer")) |producer| try validateProducerRetrieval(self, kind, producer);
         switch (self) {
             .request => {
                 if (value.object.contains("producer_json")) return error.UseTypedProducer;
@@ -108,11 +109,11 @@ pub const RecipeAdmission = union(enum) {
                 const recipe_kind = kind orelse return;
                 if (recipe_kind != .string or !(std.mem.eql(u8, recipe_kind.string, "asset") or
                     std.mem.eql(u8, recipe_kind.string, "embedding"))) return;
-                if (raw == .object) return validateProducerRetrieval(kind, raw);
+                if (raw == .object) return validateProducerRetrieval(self, kind, raw);
                 if (raw != .string or raw.string.len == 0) return;
                 const producer = try std.json.parseFromSlice(std.json.Value, alloc, raw.string, .{});
                 defer producer.deinit();
-                try validateProducerRetrieval(kind, producer.value);
+                try validateProducerRetrieval(self, kind, producer.value);
             },
         }
     }
@@ -140,10 +141,15 @@ pub fn validateIndexRecipeFields(value: std.json.Value) !void {
     return RecipeAdmission.validateIndex(.request, value);
 }
 
-fn validateProducerRetrieval(kind: ?std.json.Value, producer: std.json.Value) !void {
+fn validateProducerRetrieval(admission: RecipeAdmission, kind: ?std.json.Value, producer: std.json.Value) !void {
     if (producer != .object) return;
     if (kind) |k| {
-        if (k == .string and std.mem.eql(u8, k.string, "embedding")) try validateEmbedderRetrieval(producer);
+        if (k == .string and std.mem.eql(u8, k.string, "embedding")) {
+            // A package may pin an embedding to its executable index owner.
+            // The catalog verifies the parsed identity against that owner.
+            if (admission == .extension_package and try producer_identity.parse(producer) != null) return;
+            try validateEmbedderRetrieval(producer);
+        }
     }
     if (producer.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
     try validateDecisionProducer(producer);

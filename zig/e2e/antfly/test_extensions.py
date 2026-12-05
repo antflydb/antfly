@@ -310,10 +310,25 @@ def cohere_endpoint(monkeypatch):
             monkeypatch.setenv(
                 "COHERE_BASE_URL", f"http://127.0.0.1:{provider.server_port}"
             )
-            yield
+            yield f"http://127.0.0.1:{provider.server_port}/v2"
         finally:
             provider.shutdown()
             thread.join()
+
+
+def _write_table_package(store: Path, name: str, objects: list[dict]) -> None:
+    directory = store / name
+    directory.mkdir()
+    (directory / "extension.json").write_text(
+        json.dumps(
+            {
+                "name": name,
+                "version": "1.0.0",
+                "digest": f"sha256:{name}",
+                "install": {"scopes_supported": ["table"], "objects": objects},
+            }
+        )
+    )
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -333,20 +348,11 @@ def test_cohere_index_admission(tmp_path: Path, cohere_endpoint, legacy: bool) -
             **({"input_type": "classification"} if legacy else {"retrieval": roles}),
         },
     }
-    package = {
-        "name": "rolecheck",
-        "version": "1.0.0",
-        "digest": "sha256:rolecheck",
-        "install": {
-            "scopes_supported": ["table"],
-            "objects": [
-                {"kind": "index", "name": "packaged", "config_json": json.dumps(config)}
-            ],
-        },
-    }
-    directory = tmp_path / package["name"]
-    directory.mkdir()
-    (directory / "extension.json").write_text(json.dumps(package))
+    _write_table_package(
+        tmp_path,
+        "rolecheck",
+        [{"kind": "index", "name": "packaged", "config_json": json.dumps(config)}],
+    )
     server = _ExtensionProcess(
         _extension_binary(), "standalone", package_store=tmp_path
     )
@@ -358,7 +364,7 @@ def test_cohere_index_admission(tmp_path: Path, cohere_endpoint, legacy: bool) -
         install = requests.post(
             endpoint,
             json={
-                "version": package["version"],
+                "version": "1.0.0",
                 "scope": {"kind": "table", "table_name": "docs"},
                 "grants": [],
             },
@@ -377,6 +383,110 @@ def test_cohere_index_admission(tmp_path: Path, cohere_endpoint, legacy: bool) -
                 json.loads(members[0]["owner_metadata_json"])["embedder"]["retrieval"]
                 == roles
             )
+    finally:
+        server.stop()
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("mode", ["standalone", "distributed"])
+def test_packaged_embedding_producer_identity(
+    tmp_path: Path, cohere_endpoint: str, mode: str
+) -> None:
+    roles = {
+        "query_input_type": "search_query",
+        "document_input_type": "search_document",
+    }
+    identity = {
+        "version": 2,
+        "provider": "cohere",
+        "model": "embed-v4.0",
+        "endpoint": cohere_endpoint,
+        "region": "",
+        "request_format": "",
+        "sparse": False,
+        "input_type": "",
+        "truncate": "",
+        **roles,
+    }
+    owner = {
+        "type": "embeddings",
+        "dimension": 3,
+        "field": "body",
+        "embedding_name": "dense",
+        "embedder": {"provider": "cohere", "model": "embed-v4.0", "retrieval": roles},
+        "semantic_producer": json.dumps(identity),
+    }
+    producers = {
+        "pinned": json.dumps(identity),
+        "malformed": json.dumps({**identity, "sparse": "false"}),
+        "executable": json.dumps(
+            {
+                "provider": "cohere",
+                "model": "embed-v4.0",
+                "input_type": "classification",
+            }
+        ),
+    }
+    if mode == "distributed":
+        # The distributed lifecycle also validates the pin against the table's executable owner.
+        producers["mismatch"] = json.dumps(
+            {**identity, "query_input_type": "clustering"}
+        )
+    for name, producer in producers.items():
+        enrichment = {
+            "name": "dense",
+            "kind": "embedding",
+            "field": "body",
+            "expected_dims": 3,
+            "producer_json": producer,
+        }
+        _write_table_package(
+            tmp_path,
+            name,
+            [
+                {"kind": "index", "name": "vectors", "config_json": json.dumps(owner)},
+                {
+                    "kind": "enrichment",
+                    "name": "dense",
+                    "config_json": json.dumps(enrichment),
+                },
+            ],
+        )
+    server = _ExtensionProcess(_extension_binary(), mode, package_store=tmp_path)
+    try:
+        for name in producers:
+            _check_response(
+                requests.post(
+                    f"{server.api_url}/tables/{name}",
+                    json={"num_shards": 1},
+                    timeout=30,
+                )
+            )
+            endpoint = f"{server.url}/extensions/v1/installed/{name}"
+            installed = requests.post(
+                endpoint,
+                json={
+                    "version": "1.0.0",
+                    "scope": {"kind": "table", "table_name": name},
+                    "grants": [],
+                },
+                timeout=30,
+            )
+            if name == "pinned":
+                _check_response(installed)
+                members = _check_response(
+                    requests.get(f"{endpoint}/objects", timeout=10)
+                )
+                dense = next(m for m in members if m["object_name"] == "dense")
+                assert (
+                    json.loads(
+                        json.loads(dense["owner_metadata_json"])["producer_json"]
+                    )
+                    == identity
+                )
+            else:
+                assert installed.status_code == 400, (name, installed.text)
+                assert requests.get(endpoint, timeout=10).status_code == 404
     finally:
         server.stop()
 
