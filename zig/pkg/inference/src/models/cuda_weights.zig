@@ -637,6 +637,7 @@ pub const PreparedCudaWeights = struct {
 /// pointer or re-read from mutable process policy after the session is built.
 pub const LoadOptions = struct {
     glide_nf4: bool = false,
+    plane_host_admission: ?cuda_load_plan.PlaneHostAdmission = null,
     host_lease: ?*?runtime.tier.memory.AdmissionLease = null,
     allow_automatic_plan: bool = true,
 };
@@ -1013,6 +1014,7 @@ pub fn prepareWithOptions(
             &host_weights_owner.weights,
             model_path,
             model_manifest.gguf_path orelse return error.A4bCudaPackedStoreUnavailable,
+            options.plane_host_admission,
         );
         if (!a4b_inference.?.drop_host_cache_after_load) {
             if (host_weights_owner.weights.tensor_store) |store| {

@@ -171,7 +171,85 @@ const CudaA4bProjection = struct {
     }
 };
 
+// This storage is owned by the loader. Kernels see only its borrowed device view.
+const PageablePlane = struct {
+    bytes: []align(std.heap.page_size_min) u8,
+    host_lease: ?run_memory.AdmissionLease = null,
+    const Budget = @import("allocation_budget.zig").Budget;
+
+    fn prepare(bytes: usize) ?[]align(std.heap.page_size_min) u8 {
+        if (comptime @import("builtin").os.tag != .linux) return null;
+        const mapping = std.posix.mmap(null, bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return null;
+        std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.HUGEPAGE) catch {};
+        // MADV_POPULATE_WRITE (Linux 5.14) faults writable private pages before
+        // submitting work. Failure can leave a partially populated mapping.
+        std.posix.madvise(mapping.ptr, mapping.len, 23) catch {
+            std.posix.munmap(mapping);
+            return null;
+        };
+        return mapping;
+    }
+
+    fn allocate(budget: *Budget, bytes: usize, admission: ?load_plan.PlaneHostAdmission) !?PageablePlane {
+        // Managed loaders must have capacity for host-backed weights as well
+        // as the GPU view. A denied optional reservation uses device storage.
+        var host_lease: ?run_memory.AdmissionLease = if (admission) |policy| held: {
+            const controller = policy.controller orelse return null;
+            break :held controller.tryAcquire(.gpu, policy.limits, .{ .host_weight_bytes = bytes }, true) catch return null;
+        } else null;
+        defer if (host_lease) |*held| held.release();
+        try budget.reserve(bytes);
+        const mapping = prepare(bytes) orelse {
+            budget.release(bytes);
+            return null;
+        };
+        if (host_lease) |*held| held.retain(held.amounts) catch {
+            std.posix.munmap(mapping);
+            budget.release(bytes);
+            return null;
+        };
+        budget.allocatedWithPurpose(bytes, .model_cache);
+        const owned: PageablePlane = .{ .bytes = mapping, .host_lease = host_lease };
+        host_lease = null;
+        return owned;
+    }
+
+    fn release(self: *PageablePlane, budget: *Budget) void {
+        std.posix.munmap(self.bytes);
+        budget.freedWithPurpose(self.bytes.len, .model_cache);
+        if (self.host_lease) |*held| held.release();
+    }
+};
+
+test "CUDA pageable expert plane charges its mapped allocation until retirement" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var budget: PageablePlane.Budget = .{};
+    const bytes = 2 * std.heap.page_size_min;
+    try budget.setLimit(bytes - 1);
+    try std.testing.expectError(error.CudaMemoryLimitExceeded, PageablePlane.allocate(&budget, bytes, null));
+    try std.testing.expectEqual(@as(usize, 0), budget.snapshot().live);
+    try budget.setLimit(bytes);
+    try std.testing.expect((try PageablePlane.allocate(&budget, bytes, .{ .controller = null, .limits = .{} })) == null);
+    var controller: run_memory.AdmissionController = .{};
+    try std.testing.expect((try PageablePlane.allocate(&budget, bytes, .{ .controller = &controller, .limits = .{ .host_limit_bytes = bytes - 1 } })) == null);
+    var plane = (try PageablePlane.allocate(&budget, bytes, .{ .controller = &controller, .limits = .{ .host_limit_bytes = bytes } })) orelse return error.SkipZigTest;
+    try std.testing.expectEqual(bytes, controller.snapshot().host_weight_bytes);
+    plane.bytes[0] = 11;
+    plane.bytes[bytes - 1] = 29;
+    const active = budget.snapshot();
+    try std.testing.expectEqual(bytes, active.live);
+    try std.testing.expectEqual(bytes, active.physical_live);
+    try std.testing.expectEqual(bytes, active.purpose_live[@backingInt(@import("allocation_budget.zig").OwnedPurpose.model_cache)]);
+    plane.release(&budget);
+    const released = budget.snapshot();
+    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 0), released.physical_live);
+    try std.testing.expectEqual(@as(usize, 0), released.live);
+    try std.testing.expectEqual(@as(u64, 1), released.frees);
+}
+
 const CudaA4bLayer = struct {
+    pageable_plane: ?PageablePlane = null,
     prefill_planes: kernels_mod.KernelModule.RoutedPlaneBank = .{},
     gate: CudaA4bProjection,
     up: CudaA4bProjection,
@@ -496,10 +574,17 @@ const CudaA4bRuntime = struct {
     prefill_calls: u64 = 0,
 
     pub fn deinit(self: *CudaA4bRuntime, compute: *CudaCompute) void {
-        compute.ctx.synchronize() catch {};
+        const drained = if (compute.ctx.synchronize()) true else |_| false;
         self.workspace.free(&compute.ctx);
         for (&self.layers) |*slot| {
-            if (slot.*) |*layer| layer.prefill_planes.buffer.free(&compute.ctx);
+            if (slot.*) |*layer| {
+                if (layer.pageable_plane) |*mapped| {
+                    // The driver does not own these pages. Do not unmap while
+                    // an outstanding pack or projection could still use them.
+                    if (!drained) platform.inference_process_supervisor.restartWorker();
+                    mapped.release(&compute.ctx.device_allocations);
+                } else layer.prefill_planes.buffer.free(&compute.ctx);
+            }
         }
         for (self.sources.items) |*source| {
             source.buffer.free(&compute.ctx);
@@ -10902,6 +10987,18 @@ pub const CudaCompute = struct {
         try initDenseHostPrefetch(self);
     }
 
+    fn supportsPageableWeightAddresses(self: *const CudaCompute) bool {
+        if (comptime @import("builtin").os.tag != .linux) return false;
+        const attribute = self.ctx.driver.fns.cuDeviceGetAttribute orelse return false;
+        // Unified addressing, pageable access and host page tables are all
+        // necessary to pass ordinary host virtual addresses to this device.
+        for ([_]c_int{ 41, 88, 100 }) |kind| {
+            var supported: c_int = 0;
+            if (attribute(&supported, kind, self.ctx.device) != driver_mod.CUDA_SUCCESS or supported == 0) return false;
+        }
+        return true;
+    }
+
     fn a4bPackedStorage(
         store: *native_compute_mod.WeightStore,
         key: []const u8,
@@ -11172,13 +11269,7 @@ pub const CudaCompute = struct {
         const option = platform.env.getenv("ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS") orelse return false;
         const copy = std.mem.eql(u8, option, "copy");
         if (!copy and !platform.env.truthy(option)) return false;
-        const attribute = self.ctx.driver.fns.cuDeviceGetAttribute orelse return false;
-        // Unified addressing, coherent pageable access, and host page tables
-        // are all required to pass an ordinary file mapping to a device kernel.
-        for ([_]c_int{ 41, 88, 100 }) |kind| {
-            var enabled: c_int = 0;
-            if (attribute(&enabled, kind, self.ctx.device) != driver_mod.CUDA_SUCCESS or enabled == 0) return false;
-        }
+        if (!self.supportsPageableWeightAddresses()) return false;
         const tensor_store = store.tensor_store orelse return false;
         const model = tensor_store.primaryGgufMapping() orelse return false;
         var compact_bytes: usize = 0;
@@ -11500,6 +11591,7 @@ pub const CudaCompute = struct {
         store: *native_compute_mod.WeightStore,
         model_path: []const u8,
         source_artifact_path: []const u8,
+        plane_host_admission: ?load_plan.PlaneHostAdmission,
     ) !void {
         const total_started_ns = platform.time.monotonicNs();
         const config = self.a4b_inference orelse return;
@@ -11564,6 +11656,10 @@ pub const CudaCompute = struct {
         }
 
         const finalize_started_ns = platform.time.monotonicNs();
+        const allow_pageable_planes = plane_scope != .off and
+            platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PAGEABLE_EXPERT_PLANES") and
+            self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and self.supportsPageableWeightAddresses();
+        var pageable_plane_bytes: usize = 0;
         var key_buf: [160]u8 = undefined;
         for (0..config.geometry.moe_layer_count) |layer| {
             var projections: [3]CudaA4bProjection = undefined;
@@ -11583,7 +11679,13 @@ pub const CudaCompute = struct {
             if (plane_scope != .off) {
                 const plane = &runtime.layers[layer].?.prefill_planes;
                 const layer_scope = if (layer < gate_up_start) down_only else plane_scope;
-                plane.* = .{ .scope = layer_scope, .buffer = try allocRetainedDeviceBuffer(self, layer_scope.layerBytes()) };
+                const bytes = layer_scope.layerBytes();
+                const mapped = if (allow_pageable_planes) try PageablePlane.allocate(&self.ctx.device_allocations, bytes, plane_host_admission) else null;
+                runtime.layers[layer].?.pageable_plane = mapped;
+                plane.* = .{ .scope = layer_scope, .buffer = if (mapped) |m| blk: {
+                    pageable_plane_bytes += bytes;
+                    break :blk .{ .ptr = @intFromPtr(m.bytes.ptr), .len = bytes, .borrowed = true };
+                } else try allocRetainedDeviceBuffer(self, bytes) };
                 try self.kernels.packRoutedPlanes(&self.ctx, plane.*, .{ try projections[0].view(), try projections[1].view(), try projections[2].view() }, .{ projections[0].expert_stride, projections[1].expert_stride, projections[2].expert_stride });
             }
         }
@@ -11597,7 +11699,7 @@ pub const CudaCompute = struct {
             upload_elapsed_ms,
         });
         self.stats.resident_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(runtime.loaded_source_bytes, auxiliary_bytes));
-        if (plane_bytes > 0) std.log.info("cuda_a4b: packed expert prefill planes scope={s} bytes={d} down_only_prefix_layers={d}", .{ @tagName(plane_scope), plane_bytes, gate_up_start });
+        if (plane_bytes > 0) std.log.info("cuda_a4b: packed expert prefill planes scope={s} bytes={d} down_only_prefix_layers={d} pageable_bytes={d}", .{ @tagName(plane_scope), plane_bytes, gate_up_start, pageable_plane_bytes });
         std.log.info("cuda_a4b: resident load complete layers={d} sources={d} source_mib={d} workspace_mib={d} budget_mib={d} strategy={s} workers={d} staging_mib={d} chunks={d} plan_ms={d} host_stage_worker_ms={d} h2d_wall_ms={d} finalize_ms={d} total_ms={d}", .{
             config.geometry.moe_layer_count,
             runtime.sources.items.len,

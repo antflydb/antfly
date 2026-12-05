@@ -393,6 +393,7 @@ fn loadPreferredWithArtifactsImpl(
             resident_amounts = admission_plan.resident;
             serving_floor = admission_plan.serving_floor;
             resource_lease = reservation.lease;
+            backend_session_manager.cuda_load_options.plane_host_admission = .{ .controller = reservation.lease.controller, .limits = admission_limits };
             host_weight_lease = reservation.host_lease;
             mapped_host_bytes = if (host_weight_lease) |held| held.amounts.host_weight_bytes else 0;
         }
@@ -604,6 +605,7 @@ fn loadComponentImpl(
             };
             resident_amounts = admission_plan.resident;
             resource_lease = reservation.lease;
+            session_manager.cuda_load_options.plane_host_admission = .{ .controller = reservation.lease.controller, .limits = admission_limits };
             host_weight_lease = reservation.host_lease;
             mapped_host_bytes = if (host_weight_lease) |held| held.amounts.host_weight_bytes else 0;
         }
