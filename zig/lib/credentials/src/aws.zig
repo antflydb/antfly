@@ -437,7 +437,7 @@ fn credentialHttpRequest(
     options.follow_redirects = false;
     options.cancellation = context.httpCancellation();
     return http.request(method, url, options) catch |err| switch (err) {
-        error.Timeout, error.Cancelled, error.Canceled => err,
+        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => err,
         else => error.MissingAwsCredentials,
     };
 }
@@ -1111,6 +1111,13 @@ test "credential cache shutdown waits for an in-flight refresh" {
     try std.testing.expect(!cache.refreshing);
     try std.testing.expect(cache.cached == null);
     try std.testing.expectError(error.CredentialCacheClosed, cache.bindIo(io));
+}
+
+test "AWS credential discovery preserves HTTP allocation failure" {
+    var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var http = httpx.Client.initWithConfig(denied.allocator(), std.testing.io, .{ .base_url = "http://127.0.0.1" });
+    defer http.deinit();
+    try std.testing.expectError(error.OutOfMemory, credentialHttpRequest(&http, .{}, .GET, "/credentials", .{}));
 }
 
 test "AWS credential files use supplied filesystem authority" {

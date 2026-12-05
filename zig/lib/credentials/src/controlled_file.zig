@@ -20,6 +20,10 @@ pub fn readAlloc(alloc: std.mem.Allocator, io: std.Io, path: []const u8, max_byt
     try control.checkFileRead(io);
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
+    return readOpenFile(alloc, io, file, max_bytes, control);
+}
+
+fn readOpenFile(alloc: std.mem.Allocator, io: std.Io, file: anytype, max_bytes: usize, control: anytype) ![]u8 {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(alloc);
     var buffer: [16 * 1024]u8 = undefined;
@@ -28,11 +32,13 @@ pub fn readAlloc(alloc: std.mem.Allocator, io: std.Io, path: []const u8, max_byt
         const room = max_bytes - bytes.items.len;
         const dest = buffer[0..@min(buffer.len, room +| 1)];
         const count = file.readStreaming(io, &.{dest}) catch |err| switch (err) {
-            error.EndOfStream => 0,
+            error.EndOfStream => {
+                try control.checkFileRead(io);
+                return bytes.toOwnedSlice(alloc);
+            },
             else => return err,
         };
         try control.checkFileRead(io);
-        if (count == 0) return bytes.toOwnedSlice(alloc);
         if (count > room) return error.StreamTooLong;
         try bytes.appendSlice(alloc, dest[0..count]);
     }
@@ -64,4 +70,29 @@ test "credential file read observes cancellation between chunks" {
     try std.testing.expectEqual(@as(usize, 4), gate.calls);
     var expired: Gate = .{ .failure = error.Timeout };
     try std.testing.expectError(error.Timeout, readAlloc(a, io, path, data.len, &expired));
+}
+
+test "credential file read continues after a zero-byte read and enforces the exact limit" {
+    const File = struct {
+        reads: usize = 0,
+        fn readStreaming(self: *@This(), _: std.Io, dest: []const []u8) std.Io.File.ReadStreamingError!usize {
+            self.reads += 1;
+            switch (self.reads) {
+                1, 3 => return 0,
+                2, 4 => {
+                    dest[0][0] = if (self.reads == 2) 'a' else 'b';
+                    return 1;
+                },
+                else => return error.EndOfStream,
+            }
+        }
+        fn checkFileRead(_: *@This(), _: std.Io) !void {}
+    };
+    const a = std.testing.allocator;
+    var file: File = .{};
+    const contents = try readOpenFile(a, std.testing.io, &file, 2, &file);
+    defer a.free(contents);
+    try std.testing.expectEqualStrings("ab", contents);
+    file = .{};
+    try std.testing.expectError(error.StreamTooLong, readOpenFile(a, std.testing.io, &file, 1, &file));
 }

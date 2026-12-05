@@ -15,7 +15,6 @@
 
 """Exercise coordinated SQL writes with stock PostgreSQL logical replication."""
 
-import json
 import os
 import shutil
 import subprocess

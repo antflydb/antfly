@@ -118,7 +118,7 @@ pub const Pipe = struct {
     /// Source identities remain valid across block flushes within this
     /// immutable producer window. Destination payload pointers do not.
     fn appendWindow(self: *Pipe, values: Batch, keys: Batch, ordinals: []const u64, start: usize, end: usize) !void {
-        const control: @import("typed_store.zig").WidenControl = .{ .ptr = self.manager.context, .check = self.manager.checkpoint };
+        const control = self.manager.workControl();
         var value_memo = Store.JsonLease.initControlled(self.manager.allocator(), control);
         defer value_memo.deinit();
         var key_memo = Store.JsonLease.initControlled(self.manager.allocator(), control);

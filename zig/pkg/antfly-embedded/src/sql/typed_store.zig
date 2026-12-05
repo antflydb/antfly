@@ -1162,7 +1162,7 @@ pub const Store = struct {
     /// batch. Keys borrow the producer's immutable lease for this call only.
     /// Per-cell descriptors and allocator growth remain separate reservations.
     pub fn batchAppendBytes(self: *const Store, a: A, batch: @import("execution_batch.zig").Batch, maximum: usize) !usize {
-        var lease = JsonLease.init(a);
+        var lease = JsonLease.initControlled(a, self.widen_control);
         defer lease.deinit();
         return self.batchAppendBytesLeased(a, batch, maximum, &lease);
     }
@@ -1280,7 +1280,7 @@ pub const Store = struct {
     /// Column-major payload admission. No per-row Datum slices or arenas;
     /// primitive and dictionary state is retained directly in each column.
     pub fn appendBatch(self: *Store, batch: @import("execution_batch.zig").Batch) !void {
-        var lease = JsonLease.init(self.a);
+        var lease = JsonLease.initControlled(self.a, self.widen_control);
         defer lease.deinit();
         return self.appendBatchLeased(batch, &lease);
     }
@@ -2169,4 +2169,23 @@ test "SQL leased hashing matches unscoped keys across partial final chunks" {
     const control: WidenControl = .{ .ptr = &bytes, .check = Check.call };
     for ([_]usize{ WidenControl.chunk_bytes, WidenControl.chunk_bytes + 1, WidenControl.chunk_bytes * 2 - 1, WidenControl.chunk_bytes * 2, bytes.len }) |n|
         try std.testing.expectEqual(try WidenControl.hashBytes(null, 2, bytes[0..n]), try WidenControl.hashBytes(control, 2, bytes[0..n]));
+}
+
+test "SQL controlled store observes cancellation while sizing and retaining a single leased cell" {
+    const Stop = struct {
+        fn check(_: *anyopaque) !void {
+            return error.StatementCancelled;
+        }
+    };
+    const a = std.testing.allocator;
+    const text = try a.alloc(u8, WidenControl.chunk_bytes + 1);
+    defer a.free(text);
+    @memset(text, 'x');
+    var fixture: SharedJsonFixture = .{ .text = text };
+    const batch: @import("execution_batch.zig").Batch = .{ .reader = .{ .ptr = &fixture, .read = SharedJsonFixture.cell, .read_json = SharedJsonFixture.json, .count = 1, .width = 1 } };
+    var store = Store.initControlled(a, .{ .ptr = &fixture, .check = Stop.check });
+    defer store.deinit();
+    try std.testing.expectError(error.StatementCancelled, store.batchAppendBytes(a, batch, std.math.maxInt(usize)));
+    try std.testing.expectError(error.StatementCancelled, store.appendBatch(batch));
+    try std.testing.expectEqual(@as(usize, 0), store.len);
 }
