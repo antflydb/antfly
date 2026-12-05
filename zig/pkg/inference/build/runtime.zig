@@ -732,7 +732,13 @@ pub fn addStandaloneExecutable(b: *std.Build, graph: Graph, target: std.Build.Re
         options.enable_cuda and options.enable_metal and options.enable_pjrt and target.query.isNative() and
         b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
         target.result.os.tag == .macos and target.result.cpu.arch == .aarch64;
-    const default_compile_memory_mb: usize = if (measured_all_accelerators_arm_macos) 30720 else if (measured_cuda_pjrt_arm_linux) |profile| profile.cli_mib else if (darwin_linux_release) 14976 else if (native_linux_release) 12800 else if (target.result.os.tag == .macos) 14 * 1024 else 7 * 1024;
+    // Two unstripped CUDA-only GB10 builds of the default GNU baseline CLI
+    // peaked at 28,989,366,272 and 28,329,730,048 bytes on the pinned compiler.
+    const default_arm_linux: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu };
+    const measured_cuda_arm_linux = !options.strip and optimize == .fast and options.enable_cuda and
+        !options.enable_metal and !options.enable_pjrt and b.graph.host.result.os.tag == .linux and
+        b.graph.host.result.cpu.arch == .aarch64 and b.graph.host.result.abi == .gnu and target.query.eql(default_arm_linux);
+    const default_compile_memory_mb: usize = if (measured_cuda_arm_linux) measuredCompileMemoryMiB(28_989_366_272) catch unreachable else if (measured_all_accelerators_arm_macos) 30720 else if (measured_cuda_pjrt_arm_linux) |profile| profile.cli_mib else if (darwin_linux_release) 14976 else if (native_linux_release) 12800 else if (target.result.os.tag == .macos) 14 * 1024 else 7 * 1024;
     const compile_memory_mb = b.option(usize, "inference-compile-memory-mb", "Declared standalone inference compiler memory bound in MiB") orelse
         default_compile_memory_mb;
     if (compile_memory_mb == 0) @panic("inference compiler memory bound must be positive");
@@ -1139,6 +1145,7 @@ pub fn sourceDocumentsModule(b: *std.Build, original: *std.Build.Module, pdf: *s
 
 test "measured implicit baseline CUDA compiler bounds use exact byte peaks and checked headroom" {
     try std.testing.expectEqual(@as(usize, 31104), try measuredCompileMemoryMiB(26_062_315_520));
+    try std.testing.expectEqual(@as(usize, 34560), try measuredCompileMemoryMiB(28_989_366_272));
     try std.testing.expectEqual(@as(usize, 42176), try measuredCompileMemoryMiB(35_334_074_368));
     try std.testing.expectEqual(@as(usize, 70336), try measuredCompileMemoryMiB(58_988_552_192));
     try std.testing.expectEqual(@as(usize, 64), try measuredCompileMemoryMiB(1));
