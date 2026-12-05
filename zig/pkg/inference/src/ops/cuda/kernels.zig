@@ -11104,13 +11104,15 @@ pub const KernelModule = struct {
             null,
         );
         ctx.noteKernelLaunch();
-        // Reserve room for one physical-row index per visible key and a warp
-        // of prefix maxima. The kernel checks the live count on graph replay.
+        // Reserve room for one physical-row index per visible key and a maximum
+        // per group of 32 keys. The kernel checks the live count on graph replay.
         const parallel_coefficients = consumer == .serial and ctx.info.compute_major == 12 and
             ctx.info.compute_minor == 1 and r.num_heads == 16 and r.format == 2 and r.value_format == 2 and
             ((r.head_dim == 256 and r.num_kv_heads == 8 and r.sliding_window == 1024) or
                 (r.head_dim == 512 and r.num_kv_heads == 2 and r.sliding_window == 0));
-        const consumer_shared_bytes = if (parallel_coefficients) (1024 + 32) * @sizeOf(u32) else consume_launch.dynamic_shared_memory_bytes;
+        const coefficient_keys: u32 = if (r.head_dim == 512 and r.physical_token_capacity > 1024 and
+            r.physical_token_capacity <= 2560 and selection.score_capacity <= 4096) 2560 else 1024;
+        const consumer_shared_bytes = if (parallel_coefficients) (coefficient_keys + coefficient_keys / 32) * @sizeOf(u32) else consume_launch.dynamic_shared_memory_bytes;
         try ctx.launchKernel(
             warp_value orelse consume,
             consume_grid_x,

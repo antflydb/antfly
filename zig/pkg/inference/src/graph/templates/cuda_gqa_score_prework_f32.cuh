@@ -143,9 +143,15 @@ __device__ __forceinline__ void antfly_gqa_online_coefficients(
     }
     __syncthreads();
     if (warp == 0u) {
-        const float maximum = antfly_gqa_warp_prefix_max(lane < groups ? group_maxima[lane] : floor);
-        const float previous = __shfl_up_sync(0xffffffffu, maximum, 1);
-        group_maxima[lane] = lane == 0u ? floor : previous;
+        // Propagate the last group's maximum into the next 1,024 keys.
+        float carry = floor;
+        for (unsigned int base = 0u; base < groups; base += 32u) {
+            const unsigned int group = base + lane;
+            const float maximum = antfly_gqa_warp_prefix_max(fmaxf(carry, group < groups ? group_maxima[group] : floor));
+            const float previous = __shfl_up_sync(0xffffffffu, maximum, 1);
+            if (group < groups) group_maxima[group] = lane == 0u ? carry : previous;
+            carry = __shfl_sync(0xffffffffu, maximum, 31);
+        }
     }
     __syncthreads();
     for (unsigned int group = warp; group < groups; group += warps) {
@@ -196,7 +202,8 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
     unsigned int scratch_bytes = 0u;
     if (!Tiled) asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(scratch_bytes));
     const unsigned int count = key_end - key_start;
-    const bool parallel = !Tiled && count <= 1024u && scratch_bytes >= (count + 32u) * sizeof(unsigned int);
+    const unsigned int groups = (count + 31u) / 32u;
+    const bool parallel = !Tiled && count <= 2560u && scratch_bytes >= (count + groups) * sizeof(unsigned int);
     if (parallel) {
         for (unsigned int i = tile_lane; i < count; i += Threads)
             score_scratch[i] = termite_tq_physical_token(key_start + i, block_table, block_count, page_size_tokens, physical_token_capacity);
