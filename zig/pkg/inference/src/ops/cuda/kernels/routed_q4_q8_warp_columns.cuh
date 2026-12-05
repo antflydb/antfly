@@ -69,12 +69,8 @@ static __device__ __forceinline__ void antfly_routed_q4_q8_warp_columns(
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-static __device__ __forceinline__ void routed_q4_q8_mma_s8(int (&out)[4], uint32_t a0, uint32_t a1,
-                                                           uint32_t a2, uint32_t a3,
-                                                           const unsigned char *weight) {
-    // Q4_0 nibbles for K[0:16] and K[16:32] share the same byte.
-    const unsigned short *words = (const unsigned short *)(weight + 2 + 4 * (threadIdx.x % 4));
-    uint32_t packed = uint32_t(words[0]) | (uint32_t(words[1]) << 16);
+static __device__ __forceinline__ void routed_q4_q8_mma_word(int (&out)[4], uint32_t a0, uint32_t a1,
+                                                              uint32_t a2, uint32_t a3, uint32_t packed) {
     uint32_t lo = __vsub4(packed & 0x0f0f0f0f, 0x08080808);
     uint32_t hi = __vsub4((packed >> 4) & 0x0f0f0f0f, 0x08080808);
     int zero = 0;
@@ -82,6 +78,14 @@ static __device__ __forceinline__ void routed_q4_q8_mma_s8(int (&out)[4], uint32
                  "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
                  : "=r"(out[0]), "=r"(out[1]), "=r"(out[2]), "=r"(out[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(lo), "r"(hi), "r"(zero));
+}
+static __device__ __forceinline__ void routed_q4_q8_mma_s8(int (&out)[4], uint32_t a0, uint32_t a1,
+                                                           uint32_t a2, uint32_t a3,
+                                                           const unsigned char *weight) {
+    // Q4_0 nibbles for K[0:16] and K[16:32] share the same byte.
+    const unsigned short *words = (const unsigned short *)(weight + 2 + 4 * (threadIdx.x % 4));
+    uint32_t packed = uint32_t(words[0]) | (uint32_t(words[1]) << 16);
+    routed_q4_q8_mma_word(out, a0, a1, a2, a3, packed);
 }
 struct RoutedHalfBlockSums {
     float v[2][4];
@@ -181,4 +185,62 @@ routed_q4_q8_mma_projection(float *out, const unsigned char *x, const unsigned c
     }
 }
 
+// Eight adjacent Q4_0 columns share a 128-byte warp payload. Half scales
+// follow the payload array, indexed by the same column tile and K block.
+template <bool Paired>
+static __device__ __forceinline__ void routed_q4_q8_plane_projection(
+    float* out, const unsigned char* input, const unsigned char* bank, const unsigned char* up_bank,
+    const unsigned* tiles, unsigned width, unsigned columns, unsigned top_k, size_t expert_stride,
+    unsigned activation) {
+    const unsigned lane = threadIdx.x, row = lane / 4, sub = lane % 4;
+    const unsigned col = (blockIdx.y * blockDim.y + threadIdx.y) * 16;
+    const unsigned* tags = tiles + blockIdx.x * 16;
+    const unsigned first = tags[0];
+    if (first == ~0u || col >= columns) return;
+    const unsigned expert = first & 255u, blocks = width / 32;
+    const unsigned tags2[2] = {tags[row], tags[row + 8]};
+    const unsigned char* inputs[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned route = tags2[i] == ~0u ? 0u : tags2[i] >> 8;
+        inputs[i] = input + (size_t)(Paired ? route / top_k : route) * blocks * 36;
+    }
+    float sums[Paired ? 2 : 1][2][4] = {};
+    for (unsigned k = 0; k < blocks; ++k) {
+        const unsigned char* xl = inputs[0] + k * 36;
+        const unsigned char* xh = inputs[1] + k * 36;
+        const uint32_t* al = reinterpret_cast<const uint32_t*>(xl + 4);
+        const uint32_t* ah = reinterpret_cast<const uint32_t*>(xh + 4);
+        const float dl = termite_half_to_float(*reinterpret_cast<const unsigned short*>(xl));
+        const float dh = termite_half_to_float(*reinterpret_cast<const unsigned short*>(xh));
+#pragma unroll
+        for (unsigned tile = 0; tile < 2; ++tile) {
+            const size_t tile_k = (size_t)(col / 8 + tile) * blocks + k;
+#pragma unroll
+            for (unsigned part = 0; part < (Paired ? 2u : 1u); ++part) {
+                const unsigned char* plane = (part ? up_bank : bank) + expert * expert_stride;
+                const uint32_t packed = reinterpret_cast<const uint32_t*>(plane)[tile_k * 32 + lane];
+                const unsigned short* scales = reinterpret_cast<const unsigned short*>(plane + (size_t)columns * blocks * 16);
+                const float d = termite_half_to_float(scales[tile_k * 8 + row]);
+                const float even = __shfl_sync(~0u, d, sub * 8), odd = __shfl_sync(~0u, d, sub * 8 + 4);
+                int dot[4];
+                routed_q4_q8_mma_word(dot, al[sub], ah[sub], al[sub + 4], ah[sub + 4], packed);
+#pragma unroll
+                for (unsigned j = 0; j < 4; ++j)
+                    sums[part][tile][j] = __fmaf_rn(__fmul_rn((j & 1) ? odd : even, j >= 2 ? dh : dl),
+                                                     (float)dot[j], sums[part][tile][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned tile = 0; tile < 2; ++tile) {
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const unsigned tag = tags2[j / 2];
+            if (tag == ~0u) continue;
+            float v = sums[0][tile][j];
+            if constexpr (Paired) v = termite_decoder_activation_f32(v, activation) * sums[1][tile][j];
+            out[(size_t)(tag >> 8) * columns + col + tile * 8 + 2 * sub + j % 2] = v;
+        }
+    }
+}
 #endif

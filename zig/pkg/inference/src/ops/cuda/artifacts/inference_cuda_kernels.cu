@@ -12143,7 +12143,41 @@ extern "C" __global__ void antfly_routed_down_q4_0_q8_1_f32_tile2_w2(ANTFLY_CUDA
     }
 }
 #endif
+
 // tile-codegen:end expert.projection.direct.7 family
+// tile-codegen:begin expert.projection.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_pack_routed_q4_0_planes8(unsigned char* dest, const unsigned char* source,
+        size_t dst_stride, size_t src_stride, unsigned columns, unsigned blocks) {
+    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned lane = index % 32, tile_k = index / 32;
+    if (tile_k >= columns / 8 * blocks) return;
+    const unsigned col = (tile_k / blocks) * 8 + lane / 4;
+    const unsigned short* block = reinterpret_cast<const unsigned short*>(source + blockIdx.y * src_stride
+            + ((size_t)col * blocks + tile_k % blocks) * 18);
+    unsigned char* plane = dest + blockIdx.y * dst_stride;
+    const unsigned word = lane % 4;
+    reinterpret_cast<uint32_t*>(plane)[index] = (uint32_t)block[1 + word * 2] | ((uint32_t)block[2 + word * 2] << 16);
+    if (word == 0) reinterpret_cast<unsigned short*>(plane + (size_t)columns * blocks * 16)[tile_k * 8 + lane / 4] = block[0];
+}
+#endif
+
+// tile-codegen:end expert.projection.direct.8 family
+// tile-codegen:begin expert.projection.direct.9 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_GATE_UP_ROWS_Q8_1_F32_PARAMS) {
+    routed_q4_q8_plane_projection<true>(dst, q8_input, gate_base, up_base, route_ids, in_dim, out_dim, top_k, gate_expert_stride, activation);
+}
+#endif
+
+// tile-codegen:end expert.projection.direct.9 family
+// tile-codegen:begin expert.projection.direct.10 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+extern "C" __global__ void antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+    routed_q4_q8_plane_projection<false>(expert_output, q8_activated, down_base, nullptr, route_ids, in_dim, out_dim, top_k, down_expert_stride, 0);
+}
+#endif
+// tile-codegen:end expert.projection.direct.10 family
 
 // tile-codegen:begin expert.projection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_combine_rows_f32(

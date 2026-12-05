@@ -2670,6 +2670,9 @@ pub const KernelModule = struct {
     routed_down_q4_0_q8_1_mma16x8_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_gate_up_rows_q8_1_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32: driver_mod.CUfunction = null,
+    pack_routed_q4_0_planes8: driver_mod.CUfunction = null,
+    routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32: driver_mod.CUfunction = null,
+    routed_down_q4_0_planes8_q8_1_mma16x16_f32: driver_mod.CUfunction = null,
     routed_down_q4_0_q8_1_f32_tile2_w2: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32_compact: driver_mod.CUfunction = null,
     gemma4_a4b_combine_rows_f32: driver_mod.CUfunction = null,
@@ -3073,8 +3076,14 @@ pub const KernelModule = struct {
     rms_channel_source_bf16_values_f32: driver_mod.CUfunction = null,
     rms_channel_source_finish_bf16_values_f32: driver_mod.CUfunction = null,
 
+    fn isRoutedPlaneSymbol(comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "pack_routed_q4_0_planes8") or
+            std.mem.eql(u8, field, "routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32") or
+            std.mem.eql(u8, field, "routed_down_q4_0_planes8_q8_1_mma16x16_f32");
+    }
+
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
-        if (std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
+        if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "rms_norm_f32_register_2816") or std.mem.eql(u8, field, "rms_norm_add_f32_register_2816") or
@@ -3259,7 +3268,7 @@ pub const KernelModule = struct {
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
         if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
-        if (comptime std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
+        if (comptime isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
@@ -7510,7 +7519,77 @@ pub const KernelModule = struct {
         try launchBlocks(function, ctx, rows, if (single_row != null) 32 else 128, &params);
     }
 
+    pub const RoutedPlaneScope = enum {
+        off,
+        gate_up,
+        down,
+        both,
+
+        pub fn gateUp(self: @This()) bool {
+            return self == .gate_up or self == .both;
+        }
+        pub fn downProjection(self: @This()) bool {
+            return self == .down or self == .both;
+        }
+        pub fn expertStride(self: @This()) usize {
+            return RoutedPlaneBank.projection_bytes * @as(usize, switch (self) {
+                .off => 0,
+                .down => 1,
+                .gate_up => 2,
+                .both => 3,
+            });
+        }
+        pub fn layerBytes(self: @This()) usize {
+            return self.expertStride() * 128;
+        }
+    };
+
+    pub const RoutedPlaneBank = struct {
+        pub const projection_bytes: usize = (2816 / 32) * 704 * 18;
+        scope: RoutedPlaneScope = .off,
+        buffer: buffer_mod.DeviceBuffer = .{},
+
+        fn offset(self: @This(), projection: enum { gate, up, down }) usize {
+            return projection_bytes * @as(usize, switch (projection) {
+                .gate => 0,
+                .up => 1,
+                .down => if (self.scope.gateUp()) 2 else 0,
+            });
+        }
+    };
+
+    pub fn supportsRoutedPlanes(self: *const KernelModule, scope: RoutedPlaneScope) bool {
+        return self.pack_routed_q4_0_planes8 != null and self.group_routes_u32_tile4096_pad16 != null and
+            self.routed_gate_up_q4_0_q8_1_mma16x8_f32 != null and self.routed_down_q4_0_q8_1_mma16x8_f32 != null and
+            (!scope.gateUp() or self.routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32 != null) and
+            (!scope.downProjection() or self.routed_down_q4_0_planes8_q8_1_mma16x16_f32 != null);
+    }
+
+    pub fn packRoutedPlanes(self: *KernelModule, ctx: *context_mod.CudaContext, bank: RoutedPlaneBank, inputs: [3]buffer_mod.DeviceBuffer, strides: [3]usize) driver_mod.Error!void {
+        const function = self.pack_routed_q4_0_planes8 orelse return error.CudaKernelUnavailable;
+        try checkRawBytes(bank.buffer, bank.scope.layerBytes());
+        inline for (.{ .gate, .up, .down }, 0..) |p, i| {
+            if (if (i == 2) bank.scope.downProjection() else bank.scope.gateUp()) {
+                if (strides[i] < RoutedPlaneBank.projection_bytes or strides[i] % 2 != 0 or inputs[i].ptr % 2 != 0)
+                    return error.InvalidCudaState;
+                const last_offset = try checkedTensorElements(127, strides[i]);
+                const bytes = std.math.add(usize, last_offset, RoutedPlaneBank.projection_bytes) catch return error.InvalidCudaState;
+                try checkRawBytes(inputs[i], bytes);
+                var dest = bank.buffer.ptr + bank.offset(p);
+                var source = inputs[i].ptr;
+                var dst_stride = bank.scope.expertStride();
+                var src_stride = strides[i];
+                var columns: u32 = if (i == 2) 2816 else 704;
+                var blocks: u32 = if (i == 2) 22 else 88;
+                var args = launch_abi.addresses(.{ &dest, &source, &dst_stride, &src_stride, &columns, &blocks });
+                const warps = (columns / 8) * blocks;
+                try launch2d(function, ctx, (warps + 7) / 8, 128, 256, &args);
+            }
+        }
+    }
+
     pub const RoutedQ4Q8Rows = struct {
+        planes: RoutedPlaneBank = .{},
         ids: buffer_mod.DeviceBuffer,
         tile_count: ?usize = null,
     };
@@ -7586,6 +7665,17 @@ pub const KernelModule = struct {
             const mma = self.routed_gate_up_q4_0_q8_1_mma16x8_f32 orelse return error.CudaKernelUnavailable;
             if (out_dim % 32 != 0) return error.InvalidCudaState;
             try checkRawBytes(route_ids, try checkedTensorElements(tile_count, 16 * @sizeOf(u32)));
+            if (layout.planes.scope.gateUp()) {
+                if (in_dim != 2816 or out_dim != 704 or top_k != 8) return error.InvalidCudaState;
+                const planes = layout.planes;
+                try checkRawBytes(planes.buffer, planes.scope.layerBytes());
+                const fused = self.routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32 orelse return error.CudaKernelUnavailable;
+                arguments.gate_base = planes.buffer.ptr + planes.offset(.gate);
+                arguments.gate_expert_stride = planes.scope.expertStride();
+                arguments.up_base = planes.buffer.ptr + planes.offset(.up);
+                arguments.up_expert_stride = planes.scope.expertStride();
+                return launchRoutedWarpColumns(fused, ctx, tile_count, out_dim / 64, &params);
+            }
             return launchRoutedWarpColumns(mma, ctx, tile_count, out_dim / 32, &params);
         }
         const tiles = (out_dim + 3) / 4;
@@ -7638,6 +7728,15 @@ pub const KernelModule = struct {
             const mma = self.routed_down_q4_0_q8_1_mma16x8_f32 orelse return error.CudaKernelUnavailable;
             if (out_dim % 32 != 0) return error.InvalidCudaState;
             try checkRawBytes(route_ids, try checkedTensorElements(tile_count, 16 * @sizeOf(u32)));
+            if (layout.planes.scope.downProjection()) {
+                if (in_dim != 704 or out_dim != 2816 or top_k != 8) return error.InvalidCudaState;
+                const planes = layout.planes;
+                try checkRawBytes(planes.buffer, planes.scope.layerBytes());
+                const fused = self.routed_down_q4_0_planes8_q8_1_mma16x16_f32 orelse return error.CudaKernelUnavailable;
+                arguments.down_base = planes.buffer.ptr + planes.offset(.down);
+                arguments.down_expert_stride = planes.scope.expertStride();
+                return launchRoutedWarpColumns(fused, ctx, tile_count, out_dim / 64, &params);
+            }
             return launchRoutedWarpColumns(mma, ctx, tile_count, out_dim / 32, &params);
         }
         const tiles = (out_dim + 7) / 8;
@@ -24895,4 +24994,18 @@ test "Turbo3 automatic prefill launches a compatible kernel for each LightOn geo
         try ctx.synchronize();
         for (actual) |element| try std.testing.expectEqual(@as(f32, 1), element);
     }
+}
+
+test "routed Q4 plane projections charge each retained bank and preserve its addresses" {
+    const Scope = KernelModule.RoutedPlaneScope;
+    const Bank = KernelModule.RoutedPlaneBank;
+    try std.testing.expectEqual(@as(usize, 0), Scope.off.layerBytes());
+    try std.testing.expectEqual(@as(usize, 142737408), Scope.down.layerBytes());
+    try std.testing.expectEqual(@as(usize, 285474816), Scope.gate_up.layerBytes());
+    try std.testing.expectEqual(@as(usize, 428212224), Scope.both.layerBytes());
+    const all: Bank = .{ .scope = .both };
+    try std.testing.expectEqual(@as(usize, 0), all.offset(.gate));
+    try std.testing.expectEqual(Bank.projection_bytes, all.offset(.up));
+    try std.testing.expectEqual(2 * Bank.projection_bytes, all.offset(.down));
+    try std.testing.expectEqual(@as(usize, 0), (Bank{ .scope = .down }).offset(.down));
 }
