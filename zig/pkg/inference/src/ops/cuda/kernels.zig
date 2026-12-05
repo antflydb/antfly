@@ -2641,6 +2641,7 @@ pub const KernelModule = struct {
     routed_down_q4_0_q8_1_mma16x8_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_gate_up_rows_q8_1_f32: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32: driver_mod.CUfunction = null,
+    routed_down_q4_0_q8_1_f32_tile2_w2: driver_mod.CUfunction = null,
     gemma4_a4b_q4_0_down_rows_q8_1_f32_compact: driver_mod.CUfunction = null,
     gemma4_a4b_combine_rows_f32: driver_mod.CUfunction = null,
     gliner_gather_concat_relu_f32: driver_mod.CUfunction = null,
@@ -3041,6 +3042,7 @@ pub const KernelModule = struct {
     rms_channel_source_finish_bf16_values_f32: driver_mod.CUfunction = null,
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "rms_norm_f32_register_2816") or std.mem.eql(u8, field, "rms_norm_add_f32_register_2816") or
@@ -3222,7 +3224,7 @@ pub const KernelModule = struct {
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
         if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
-        if (comptime std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
+        if (comptime std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
@@ -7628,6 +7630,14 @@ pub const KernelModule = struct {
         try checkRawBytes(route_ids, try checkedTensorElements(routes, @sizeOf(u32)));
         var arguments: launch_abi.ArgumentsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32") = .{ .expert_output = dst.ptr, .q8_activated = q8_input.ptr, .down_base = down.ptr, .route_ids = route_ids.ptr, .down_expert_stride = down_expert_stride, .rows = try toU32(rows), .top_k = try toU32(top_k), .in_dim = try toU32(in_dim), .out_dim = try toU32(out_dim) };
         var params = launch_abi.fieldsFor("GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32", &arguments);
+        if (self.runtime_jit_module_count == 0) {
+            if (self.routed_down_q4_0_q8_1_f32_tile2_w2) |two_column| {
+                try ctx.makeCurrent();
+                try ctx.launchKernel(two_column, 8, 704, 1, 32, 2, 1, 0, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return;
+            }
+        }
         try launch2d(function, ctx, 352, routes, 64, &params);
     }
 
@@ -18595,14 +18605,14 @@ fn smokeGemma4A4BExactDown(
         const centered: i32 = @as(i32, @intCast(i % 17)) - 8;
         value.* = @as(f32, @floatFromInt(centered)) * 0.03125;
     }
-    const weight_host = try allocator.alloc(u8, expert_stride);
+    const weight_host = try allocator.alloc(u8, 2 * expert_stride);
     defer allocator.free(weight_host);
-    for (0..out_dim * row_blocks) |block| {
+    for (0..2 * out_dim * row_blocks) |block| {
         const value: i4 = @intCast(@as(i32, @intCast(block % 7)) - 3);
         const offset = block * q4_0_block_bytes;
         writeQ4_0SmokeRow(weight_host[offset .. offset + q4_0_block_bytes], 0.125, value);
     }
-    const route_ids_host = @as([routes]u32, @splat(0));
+    const route_ids_host = [routes]u32{ 1, 0, 1, 1, 0, 1, 0, 0 };
 
     var input = try buffer_mod.DeviceBuffer.alloc(ctx, input_host.len * @sizeOf(f32));
     defer input.free(ctx);
@@ -18654,6 +18664,26 @@ fn smokeGemma4A4BExactDown(
     try exact.copyToHost(ctx, std.mem.sliceAsBytes(exact_host));
     try ctx.synchronize();
     try expectApproxSlice(exact_host, generic_host, 0.0001);
+
+    if (module.routed_down_q4_0_q8_1_f32_tile2_w2) |loaded| {
+        module.routed_down_q4_0_q8_1_f32_tile2_w2 = null;
+        defer module.routed_down_q4_0_q8_1_f32_tile2_w2 = loaded;
+        try module.launchGemma4A4BDownRowsQ4_0Q8_1F32Compact(
+            ctx,
+            generic,
+            input_q8,
+            weight,
+            route_ids,
+            expert_stride,
+            rows,
+            top_k,
+            in_dim,
+            out_dim,
+        );
+        try generic.copyToHost(ctx, std.mem.sliceAsBytes(generic_host));
+        try ctx.synchronize();
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(exact_host), std.mem.sliceAsBytes(generic_host))) return error.CudaSmokeMismatch;
+    }
 }
 
 fn smokeGemma4A4BExactLmHead(
@@ -24203,6 +24233,9 @@ test "CUDA A4B baseline primitives execute on the loaded device without a GPU al
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
     try smokeGemma4A4BResidentQ4_0(std.testing.allocator, &ctx, &module);
+    if (cuda_artifact.is_fatbin and module.runtime_jit_module_count == 0 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1)
+        try std.testing.expect(module.routed_down_q4_0_q8_1_f32_tile2_w2 != null);
+    try smokeGemma4A4BExactDown(std.testing.allocator, &ctx, &module);
 }
 
 test "CUDA two-column A4B decode requires a qualified shape and a loaded kernel" {

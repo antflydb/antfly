@@ -11705,6 +11705,54 @@ extern "C" __global__ void termite_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(AN
 }
 // tile-codegen:end expert.projection.direct.2 family
 
+// tile-codegen:begin expert.projection.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+extern "C" __global__ void antfly_routed_down_q4_0_q8_1_f32_tile2_w2(ANTFLY_CUDA_GEMMA4_A4B_Q4_0_DOWN_ROWS_Q8_1_F32_PARAMS) {
+    if (rows != 1u || top_k != 8u || in_dim != 704u || out_dim != 2816u) return;
+    const unsigned int lane = threadIdx.x;
+    const unsigned int route = blockIdx.x;
+    const unsigned int column = (blockIdx.y * 2u + threadIdx.y) * 2u;
+    const unsigned int iqs = (lane & 1u) * 2u;
+    const unsigned char* weight = down_base + (size_t)route_ids[route] * down_expert_stride;
+    float sums[2] = {};
+
+    // Reduce the same two groups of 16 Q4 blocks as the compact dot.
+#pragma unroll
+    for (unsigned int group = 0; group < 2u; ++group) {
+        const unsigned int block = group * 16u + lane / 2u;
+        float partial[2] = {};
+        if (block < 22u) {
+            const unsigned char* q8_bp = q8_activated + ((size_t)route * 22u + block) * 36u;
+#include "../kernels/q4_q8_half_block_load.cuh"
+            int correction = __dp4a(q8_low0, 0x01010101, 0);
+            correction = __dp4a(q8_low1, 0x01010101, correction);
+            correction = __dp4a(q8_high0, 0x01010101, correction);
+            correction = -8 * __dp4a(q8_high1, 0x01010101, correction);
+#pragma unroll
+            for (unsigned int c = 0; c < 2u; ++c) {
+                const unsigned char* bp = weight + ((size_t)(column + c) * 22u + block) * 18u;
+                const unsigned short* packed = (const unsigned short*)(bp + 2u + 4u * iqs);
+                const unsigned int a = (unsigned int)packed[0] | ((unsigned int)packed[1] << 16);
+                const unsigned int b = (unsigned int)packed[2] | ((unsigned int)packed[3] << 16);
+                constexpr unsigned int mask = 0x0f0f0f0f;
+                int dot = __dp4a((int)(a & mask), q8_low0, correction);
+                dot = __dp4a((int)((a >> 4) & mask), q8_high0, dot);
+                dot = __dp4a((int)(b & mask), q8_low1, dot);
+                dot = __dp4a((int)((b >> 4) & mask), q8_high1, dot);
+                partial[c] = termite_half_to_float(*(const unsigned short*)bp) * q8_d * (float)dot;
+            }
+        }
+#pragma unroll
+        for (unsigned int c = 0; c < 2u; ++c) sums[c] += termite_warp_reduce_sum(partial[c]);
+    }
+    if (lane == 0u) {
+        expert_output[(size_t)route * out_dim + column] = sums[0];
+        expert_output[(size_t)route * out_dim + column + 1u] = sums[1];
+    }
+}
+#endif
+// tile-codegen:end expert.projection.direct.7 family
+
 // tile-codegen:begin expert.projection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void termite_gemma4_a4b_combine_rows_f32(
     float* dst,
