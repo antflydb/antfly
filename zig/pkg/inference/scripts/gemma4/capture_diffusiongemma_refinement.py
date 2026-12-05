@@ -17,6 +17,7 @@
 """Capture deterministic BF16 model outputs for native canvas refinement comparisons."""
 
 import argparse
+import json
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -387,8 +388,14 @@ def main():
         help="Save first-pass router probabilities, selected experts and scaled weights for every layer",
     )
     parser.add_argument("--seed", type=int, default=17)
-    parser.add_argument(
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument(
         "--prompt", default="Explain how a log-structured merge tree stores writes."
+    )
+    inputs.add_argument(
+        "--input-ids",
+        type=Path,
+        help="Use the exact prompt_ids and canvas_ids from a native first-pass JSON dump",
     )
     args = parser.parse_args()
 
@@ -397,7 +404,6 @@ def main():
     from safetensors.torch import save_file
     from transformers import AutoTokenizer, DiffusionGemmaForBlockDiffusion
 
-    tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
     model = DiffusionGemmaForBlockDiffusion.from_pretrained(
         args.checkpoint,
         dtype=torch.bfloat16,
@@ -415,13 +421,33 @@ def main():
             < model.config.text_config.num_hidden_layers
         ):
             parser.error("--layer-output-index is outside the checkpoint layer range")
-    prompt = tokenizer(args.prompt, return_tensors="pt").input_ids.to(args.device)
-    generator = torch.Generator().manual_seed(args.seed)
-    canvas = torch.randint(
-        model.config.text_config.vocab_size,
-        (1, model.config.canvas_length),
-        generator=generator,
-    ).to(args.device)
+    vocab_size = model.config.text_config.vocab_size
+    if args.input_ids:
+        document = json.loads(args.input_ids.read_text())
+        for key in ("prompt_ids", "canvas_ids"):
+            ids = document.get(key)
+            if (
+                not isinstance(ids, list)
+                or not ids
+                or not all(type(i) is int and 0 <= i < vocab_size for i in ids)
+            ):
+                parser.error(f"{key} must be a nonempty sequence of vocabulary IDs")
+        if len(document["canvas_ids"]) != model.config.canvas_length:
+            parser.error("canvas_ids must cover exactly one refinement block")
+        prompt, canvas = (
+            torch.tensor([document[key]], device=args.device, dtype=torch.long)
+            for key in ("prompt_ids", "canvas_ids")
+        )
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.checkpoint, local_files_only=True
+        )
+        prompt = tokenizer(args.prompt, return_tensors="pt").input_ids.to(args.device)
+        canvas = torch.randint(
+            vocab_size,
+            (1, model.config.canvas_length),
+            generator=torch.Generator().manual_seed(args.seed),
+        ).to(args.device)
     conditioning_rows = {}
     if args.conditioning_output:
         module = model.model.decoder.self_conditioning
@@ -501,7 +527,11 @@ def main():
                 "torch": str(torch.__version__),
                 "transformers": transformers.__version__,
                 "seed": str(args.seed),
-                "prompt": args.prompt,
+                **(
+                    {"input_ids": args.input_ids.name}
+                    if args.input_ids
+                    else {"prompt": args.prompt}
+                ),
                 "attention": model.config.text_config._attn_implementation,
                 "experts": model.config.text_config._experts_implementation,
             },
