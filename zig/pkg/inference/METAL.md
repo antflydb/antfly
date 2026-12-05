@@ -1077,10 +1077,10 @@ Antfly inference commands or long-running Metal executions.
 
 ## Inkling 2 Mini adapter training
 
-**Training parity on M4 Pro.** The 21-token rank-2 and 128-token rank-8
-workloads pass the independent eager PyTorch MPS token-loss, gradient and
-adapter-update gates. The serving gate compares each deployed token with cached
-PyTorch execution using the native input chunks. [Qualification results](#pytorch-mps-qualification)
+**Metal qualification.** The 21-token rank-2 and 128-token rank-8 fixtures cover
+token losses, attention and vocabulary gradients, adapter updates and warm training time.
+The serving panel compares each deployed reply token with PyTorch using the same prefill
+chunks and single-token cache updates. [Qualification results](#pytorch-mps-qualification)
 
 The native vocabulary trainer accepts the released ModelOpt SafeTensors directory
 and a JSONL dataset of text conversations. Each line has a `messages` array
@@ -1121,7 +1121,8 @@ Use a fresh output directory for each run. Attention and all-target training
 support periodic checkpoints and resume. `--steps` is the cumulative optimizer
 step count. With `--save-state`, the output includes the FP32 factors, both Adam
 moments and the completed step. Resumption checks the model, tokenized training
-examples, targets, seed, rank, and learning rate. The first checkpoint scan reads
+examples, targets, seed, rank, learning rate and numerical kernel version. Version 10
+also fingerprints the device-specific reduction order. The first checkpoint scan reads
 the complete base shard. The adapter is verified by reloading the saved tensors
 and rerunning training and held-out evaluation.
 
@@ -1198,7 +1199,7 @@ The December 3 qualification uses the released Inkling-2-Mini checkpoint at revi
 27.2.1. Both fixtures supervise three reply tokens and train all 97 FP32 adapter
 pairs. The 128-token fixture contains a repeated prompt token.
 
-The `metal-sequence-routed-lora-v9` trainer batches teacher-forced rows and
+The M4 Pro qualification used `metal-sequence-routed-lora-v9`. The trainer batches teacher-forced rows and
 rematerializes each decoder visit during backpropagation. It preserves BF16
 rounding at shared residual and controller edges, the reduction order of packed
 expert projections and the FP32 vocabulary softcap, cross-entropy and adapter
@@ -1241,6 +1242,22 @@ using the same deployed adapter, the recorded native prefill chunks and one inpu
 token per subsequent cache update. The tolerance is 0.01 nat for every token.
 The report also records the full-sequence PyTorch scores as a shape-sensitivity
 control. Teacher-forced training still uses the full-sequence reference.
+
+On December 4, the v10 trainer passed both training fixtures on a 36 GB M4 Max
+running macOS 26.3.1. Every supervised token loss and every attention-adapter
+gradient matched PyTorch MPS across the seven updates.
+
+| Tokens / rank | Warm Metal / PyTorch MPS | Worst vocabulary gradient relative L2 | Final adapter update relative L2 |
+| --- | ---: | ---: | ---: |
+| 21 / 2 | 2.80 s / 5.44 s | 0 | 0 |
+| 128 / 8 | 4.79 s / 7.53 s | 2.82e-08 | 2.33e-08 |
+
+Both rank-2 adapters passed all 40 reply tokens on the eight-chat serving panel.
+The maximum absolute NLL difference from cache-matched PyTorch was 2.03e-06 nat
+for the December 3 adapter and 2.07e-06 nat for the v10 adapter. The packaged
+and standalone December 3 adapters produced byte-identical native score files.
+The [M4 Max receipt](scripts/inkling2/qualification-metal-m4-max.json) records
+the adapter hashes, training step times and per-chat errors.
 
 To inspect local gradients, run the native scorer on one fixture using
 `--adapter INITIAL_ADAPTER --trace-routing DIRECTORY`. Pass that directory
