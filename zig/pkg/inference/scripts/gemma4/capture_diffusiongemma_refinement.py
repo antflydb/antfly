@@ -117,8 +117,14 @@ def capture_decoder_projections(directory):
         raise RuntimeError(f"incomplete decoder projection capture: {captured}")
 
 
-@contextmanager
 def capture_layer_outputs(network, directory, layer_index=None):
+    return capture_layer_modules(
+        network.modules(), network.config.text_config, directory, layer_index
+    )
+
+
+@contextmanager
+def capture_layer_modules(layers, text_config, directory, layer_index=None):
     if directory is None:
         yield
         return
@@ -177,7 +183,7 @@ def capture_layer_outputs(network, directory, layer_index=None):
         stack.enter_context(layer.register_forward_hook(save_output))
 
     with ExitStack() as stack:
-        for layer in network.modules():
+        for layer in layers:
             side = types.get(type(layer))
             if side is None or (
                 layer_index is not None and layer.self_attn.layer_idx != layer_index
@@ -193,7 +199,7 @@ def capture_layer_outputs(network, directory, layer_index=None):
     expected_kinds = (
         ("sliding_attention", "full_attention")
         if layer_index is None
-        else (network.config.text_config.layer_types[layer_index],)
+        else (text_config.layer_types[layer_index],)
     )
     if set(captures) != {
         (side, kind) for side in types.values() for kind in expected_kinds

@@ -20,6 +20,8 @@ import argparse
 from pathlib import Path
 from types import SimpleNamespace
 
+from capture_diffusiongemma_refinement import capture_layer_modules
+
 import numpy as np
 import torch
 from gguf import GGUFReader
@@ -71,7 +73,7 @@ def as_bf16(tensor):
 
 
 @torch.inference_mode()
-def capture(config, tensors, ids, device):
+def capture(config, tensors, ids, device, layer_output_dir=None, layer_index=None):
     config._attn_implementation = "eager"
     config._experts_implementation = "grouped_mm"
     if any(t.ndim != 2 or t.shape[0] != 1 or t.dtype != torch.int64 for t in ids):
@@ -120,14 +122,16 @@ def capture(config, tensors, ids, device):
         encoder.load_state_dict(state, assign=True)
         # Decoder layer i consumes only its own prefix KV. Interleaving the two
         # sides keeps the shared expert banks resident for one layer at a time.
-        for side, net in enumerate((encoder, decoder)):
-            hidden[side] = net.eval()(
-                hidden[side],
-                position_embeddings=embeddings[side][kind],
-                attention_mask=None if side else mask,
-                position_ids=positions[side],
-                cache=cache,
-            )
+        directory = layer_output_dir if i == layer_index else None
+        with capture_layer_modules((encoder, decoder), config, directory, i):
+            for side, net in enumerate((encoder, decoder)):
+                hidden[side] = net.eval()(
+                    hidden[side],
+                    position_embeddings=embeddings[side][kind],
+                    attention_mask=None if side else mask,
+                    position_ids=positions[side],
+                    cache=cache,
+                )
         cache.layers[i] = None
         del encoder, decoder, net, state
         if device.type == "mps":
@@ -152,14 +156,34 @@ def main():
     )
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", default="mps")
+    parser.add_argument(
+        "--layer-output-dir", type=Path, help="Write native layer fixture files"
+    )
+    parser.add_argument(
+        "--layer-output-index", type=int, help="Encoder and decoder layer to capture"
+    )
     args = parser.parse_args()
+    if (args.layer_output_dir is None) != (args.layer_output_index is None):
+        parser.error("supply --layer-output-dir and --layer-output-index together")
     config = DiffusionGemmaConfig.from_pretrained(args.config, local_files_only=True)
+    if (
+        args.layer_output_index is not None
+        and not 0 <= args.layer_output_index < config.text_config.num_hidden_layers
+    ):
+        parser.error("--layer-output-index is outside the checkpoint layer range")
     with safe_open(args.fixture, framework="pt") as reader:
         ids = [reader.get_tensor(key) for key in ("prompt_ids", "canvas_ids")]
     if ids[1].numel() != config.canvas_length:
         parser.error("fixture must contain one complete canvas")
     tensors = {t.name: t for t in GGUFReader(args.gguf, mode="c").tensors}
-    logits = capture(config.text_config, tensors, ids, torch.device(args.device))
+    logits = capture(
+        config.text_config,
+        tensors,
+        ids,
+        torch.device(args.device),
+        args.layer_output_dir,
+        args.layer_output_index,
+    )
     save_file(
         dict(prompt_ids=ids[0], canvas_ids=ids[1], first_logits=logits), args.output
     )

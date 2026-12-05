@@ -739,3 +739,5 @@ The next three differences were in normalization of the decoder heads. Of 1,048,
 | Plus head RMS and reference softmax | 0.311357 | 170 |
 
 Each adjacent pair ran from the same executable. The second binary reproduced the split-RMS control. The local fixes reproduce the measured attention and routing operations at layer zero. All three autonomous passes miss the 0.03 gate.
+
+The streamed reference accepts `--layer-output-dir` and `--layer-output-index` together. On MPS, selecting layer zero reproduced the same full-logit SHA-256 and all nine independently captured tensors on each side, including the residual, IDs, scaled route weights, routed FFN output and final layer output. The encoder fixture SHA-256 was `6658030f757f6184c8e396c09bf336d12fe4f7ce2c6deb06cbb6c9e659de1d07`. The decoder fixture was `db79d2fa74bd294ca7698aa0ce270775da8c282fc535096e876b5c1fbeca67f4`. Either safetensors file can be supplied directly to `ANTFLY_DIFFUSIONGEMMA_ISOLATED_EXPERT_FIXTURE` to exercise the native expert branch on an exact reference residual and exact routes.
