@@ -21,20 +21,42 @@ import asyncio
 import json
 from pathlib import Path
 import shlex
+import shutil
 import struct
+import subprocess
 import sys
 import time
+import tempfile
+import zipfile
 
 
-def on_host(host, command):
+def on_host(host, command, known_hosts=None):
     if host == "local":
         return command
-    return ["ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(command)]
+    verify = (
+        ["-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}"]
+        if known_hosts
+        else []
+    )
+    return [
+        "ssh",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        *verify,
+        "--",
+        host,
+        shlex.join(command),
+    ]
 
 
-async def file_digests(host, paths):
+async def file_digests(host, paths, known_hosts=None):
     proc = await asyncio.create_subprocess_exec(
-        *on_host(host, ["/usr/bin/openssl", "dgst", "-sha256", "-binary", *paths]),
+        *on_host(
+            host,
+            ["/usr/bin/openssl", "dgst", "-sha256", "-binary", *paths],
+            known_hosts,
+        ),
         stdout=asyncio.subprocess.PIPE,
     )
     try:
@@ -167,6 +189,7 @@ async def benchmark(args):
                 "streamed stage needs a unique zero-based index and positive MiB budget"
             )
         streamed[index] = budget
+    known_hosts = getattr(args, "worker_known_hosts", None)
     workers = []
     logs = []
     started = time.monotonic()
@@ -182,7 +205,7 @@ async def benchmark(args):
                 files.append(media_path)
         digests = await asyncio.gather(
             *(
-                file_digests(worker[0], files)
+                file_digests(worker[0], files, known_hosts)
                 for worker, files in zip(args.worker, paths)
             )
         )
@@ -255,7 +278,7 @@ async def benchmark(args):
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
             logs.append(log)
             proc = await asyncio.create_subprocess_exec(
-                *on_host(host, command),
+                *on_host(host, command, known_hosts),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=log,
@@ -384,6 +407,60 @@ async def benchmark(args):
             log.close()
 
 
+def run_on_selected_worker(args):
+    host = args.worker[args.coordinator_worker][0]
+    original_workers = args.worker
+    args.worker = [
+        ["local" if worker[0] == host else worker[0], *worker[1:]]
+        for worker in original_workers
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        args.out_dir = Path(tmp)
+        try:
+            result = asyncio.run(
+                asyncio.wait_for(benchmark(args), timeout=args.timeout)
+            )
+            result["workers"] = original_workers
+            result["coordinator_worker"] = args.coordinator_worker
+            (args.out_dir / "timing.json").write_text(
+                json.dumps(result, indent=2) + "\n"
+            )
+        finally:
+            # Preserve worker stderr on failed requests, too.
+            with zipfile.ZipFile(sys.stdout.buffer, "w") as receipt:
+                for path in sorted(args.out_dir.iterdir()):
+                    receipt.write(path, path.name)
+
+
+def delegate(args):
+    host = args.worker[args.coordinator_worker][0]
+    # Feed the exact caller-side coordinator to Python over the authenticated
+    # connection. The worker needs no installed coordinator or shared directory.
+    command = on_host(host, ["python3", "-", "--return-worker-logs", *sys.argv[1:]])
+    started = time.monotonic()
+    with Path(__file__).open("rb") as source, tempfile.TemporaryFile() as response:
+        completed = subprocess.run(
+            command, stdin=source, stdout=response, timeout=args.timeout + 30
+        )
+        response.seek(0)
+        with zipfile.ZipFile(response) as receipt:
+            names = set(receipt.namelist())
+            logs = [f"stage-{i}.log" for i in range(len(args.worker))]
+            for name in logs:
+                if name in names:
+                    with (
+                        receipt.open(name) as src,
+                        (args.out_dir / name).open("xb") as dest,
+                    ):
+                        shutil.copyfileobj(src, dest)
+            if completed.returncode or not {"timing.json", *logs}.issubset(names):
+                raise RuntimeError(f"coordinator on {host} failed; see worker logs")
+            with receipt.open("timing.json") as timing:
+                result = json.load(timing)
+                result["delegated_request_seconds"] = time.monotonic() - started
+                return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -396,6 +473,20 @@ def main():
     parser.add_argument(
         "--sha256",
         default="3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    )
+    parser.add_argument(
+        "--coordinator-worker",
+        type=int,
+        metavar="INDEX",
+        help="Run the relay on this remote worker and return timings and worker logs",
+    )
+    parser.add_argument(
+        "--worker-known-hosts",
+        metavar="FILE",
+        help="Verify worker SSH keys against this file on the machine running the relay",
+    )
+    parser.add_argument(
+        "--return-worker-logs", action="store_true", help=argparse.SUPPRESS
     )
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--budget-mb", type=int, default=14500)
@@ -463,15 +554,34 @@ def main():
         parser.error(
             "workers must cover layers 0 through 30 in order and generate at least two tokens"
         )
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    if args.coordinator_worker is not None:
+        if not 0 <= args.coordinator_worker < len(args.worker):
+            parser.error("--coordinator-worker needs a valid zero-based worker index")
+        if any(worker[0] == "local" for worker in args.worker):
+            parser.error(
+                "supply SSH host names for all workers when delegating the coordinator"
+            )
+    elif args.return_worker_logs:
+        parser.error("worker log transfer requires a coordinator worker")
     try:
-        result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=args.timeout))
+        if args.return_worker_logs:
+            run_on_selected_worker(args)
+            return
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        if args.coordinator_worker is not None:
+            result = delegate(args)
+        else:
+            result = asyncio.run(
+                asyncio.wait_for(benchmark(args), timeout=args.timeout)
+            )
     except (
         OSError,
         ValueError,
         RuntimeError,
         asyncio.IncompleteReadError,
         asyncio.TimeoutError,
+        subprocess.TimeoutExpired,
+        zipfile.BadZipFile,
     ) as exc:
         sys.exit(
             f"pipeline failed ({type(exc).__name__}): {exc}. See {args.out_dir}/stage-*.log"

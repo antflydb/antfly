@@ -19,6 +19,9 @@ import asyncio
 import hashlib
 import os
 from pathlib import Path
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -168,6 +171,64 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
             self.assertEqual(len(stages), 2)
             self.assertTrue(all(value > 0 for value in stages))
             self.assertAlmostEqual(sum(stages), result["decode_seconds"])
+
+            # Exercise the public SSH delegation entry point without a network
+            # dependency. Both workers live on the host selected for the relay.
+            ssh = root / "ssh"
+            ssh.write_text("""#!/usr/bin/env python3
+import os, shlex, sys
+assert sys.argv[sys.argv.index('--')+1] == 'relay.test'
+argv = shlex.split(sys.argv[-1])
+os.execvp(argv[0], argv)
+""")
+            ssh.chmod(0o755)
+            delegated = root / "delegated"
+            cli = [
+                sys.executable,
+                str(Path(__file__).with_name("benchmark_a4b_pipeline.py")),
+                "--coordinator-worker",
+                "0",
+                "--worker",
+                "relay.test",
+                str(public_binary),
+                str(model),
+                "15",
+                "--worker",
+                "relay.test",
+                str(worker),
+                str(model),
+                "30",
+                "--tokens",
+                "3",
+                "--prefill-chunk-size",
+                "7",
+                "--kv-budget-mb",
+                "5120",
+                "--prompt",
+                "test",
+                "--sha256",
+                args.sha256,
+                "--out-dir",
+                str(delegated),
+            ]
+            env = {**os.environ, "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            subprocess.run(cli, check=True, capture_output=True, env=env, timeout=20)
+            received = json.loads((delegated / "timing.json").read_text())
+            self.assertEqual(received["token_ids"], [1, 2, 3])
+            self.assertEqual(received["coordinator_worker"], 0)
+            self.assertEqual([w[0] for w in received["workers"]], ["relay.test"] * 2)
+            self.assertGreater(
+                received["delegated_request_seconds"], received["end_to_end_seconds"]
+            )
+            self.assertTrue((delegated / "stage-1.log").is_file())
+
+            failed = root / "failed"
+            cli[cli.index("--out-dir") + 1] = str(failed)
+            cli[cli.index("--kv-budget-mb") + 1] = "1"
+            failed_run = subprocess.run(cli, capture_output=True, env=env, timeout=20)
+            self.assertNotEqual(failed_run.returncode, 0)
+            self.assertIn("AssertionError", (failed / "stage-0.log").read_text())
+            self.assertFalse((failed / "timing.json").exists())
 
             media = [root / "first-copy", root / "second-copy"]
             for f in media:
