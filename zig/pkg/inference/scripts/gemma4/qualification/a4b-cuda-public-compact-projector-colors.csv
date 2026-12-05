@@ -1,0 +1,15 @@
+order,compact,clip_sha256,binary_sha256,prompt_positions,prompt_i64le_sha256,frame_count,timestamp_us_i32le_sha256,output_tokens,output_i32le_sha256,frozen_prefix,frozen_positions,correct,answer,multimodal_prepare_ms,prefill_ms,decode_ms,wall_s
+forward,0,92968f10e2fa5e5ed27c919a7fad30d3fa2257c3b21d6405d976240bf17bc3ea,f907c8c9e2cbfbe0de388440459ae9e851aa047d8dafa50277bd807a345d09ce,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,24,f1fd6b41b938b31f1ec5151fcfa8af5f3fab90e88f753a8192ccf7dd86f0e579,16,0b3d9efb477b7eaf562f9690a42c2f2df47d866efd449341e72104ea71c3a0ed,16,16,1,"Red, Blue, Yellow, Green<turn|><turn|>
+
+thought
+<channel|>Red,",2654,752,320,7.38798
+forward,1,92968f10e2fa5e5ed27c919a7fad30d3fa2257c3b21d6405d976240bf17bc3ea,f907c8c9e2cbfbe0de388440459ae9e851aa047d8dafa50277bd807a345d09ce,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,24,f1fd6b41b938b31f1ec5151fcfa8af5f3fab90e88f753a8192ccf7dd86f0e579,16,efdacdf7ed63c2207c5bfb8517382afdf012fa48a2c3a9dbf4d103f69ee1e3fa,2,7,1,"Red, blue, yellow, green<turn|><turn|>
+<eos><eos><eos><eos><eos><eos>",1935,675,304,6.63731
+reverse,1,1b3b35b226ac03e9c3556ee66c75f55403bcac868dc06d995560aa389af33916,f907c8c9e2cbfbe0de388440459ae9e851aa047d8dafa50277bd807a345d09ce,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,24,f1fd6b41b938b31f1ec5151fcfa8af5f3fab90e88f753a8192ccf7dd86f0e579,16,87081939daf3e8ad5df027973edf260f934ecff357ea9fa007fb7309860f6f23,16,16,1,"Green, Yellow, Blue, Red<turn|><turn|>
+
+thought
+<channel|>Green,",1992,680,309,6.6301
+reverse,0,1b3b35b226ac03e9c3556ee66c75f55403bcac868dc06d995560aa389af33916,f907c8c9e2cbfbe0de388440459ae9e851aa047d8dafa50277bd807a345d09ce,1757,66cd74aa09ff953003a332b873a55da60e103ec1e8dcfd0e0b4fecd06859aec7,24,f1fd6b41b938b31f1ec5151fcfa8af5f3fab90e88f753a8192ccf7dd86f0e579,16,87081939daf3e8ad5df027973edf260f934ecff357ea9fa007fb7309860f6f23,16,16,1,"Green, Yellow, Blue, Red<turn|><turn|>
+
+thought
+<channel|>Green,",2685,749,306,7.41556
