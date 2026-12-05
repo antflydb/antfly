@@ -203,6 +203,9 @@ pub const Bf16SourceOperation = union(enum) {
         source_rows: ?usize = null,
         /// Preserve each logical matrix's GEMM geometry in a shared bank.
         segments: []const usize = &.{},
+        /// A contiguous BF16 weight matrix per entry. Zero rows skip that
+        /// matrix. Each nonempty entry retains its individual GEMM geometry.
+        weight_bank_rows: []const usize = &.{},
         width: usize,
         columns: usize,
         /// Largest packed projection geometry expected in a shared scratch

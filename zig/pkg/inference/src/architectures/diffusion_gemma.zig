@@ -195,6 +195,10 @@ pub fn cudaDeviceExpertMix() bool {
     return cudaGroupedExpertTransfers() and cudaReferenceExpertMixEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX");
 }
 
+pub fn cudaPackExpertRows() bool {
+    return cudaGroupedExpertActivation() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS");
+}
+
 pub fn cudaGroupedExpertActivation() bool {
     return cudaGroupedExpertTransfers() and arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION");
 }
@@ -381,6 +385,43 @@ pub const RoutedExperts = struct {
     }
 
     fn projectExpertBank(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, bank: ExpertMatrix, input: CT, output: CT, ends: []const usize, control: ?*const Control) !void {
+        if (@import("build_options").enable_cuda and bank.resident != null and cudaPackExpertRows()) {
+            const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            // Pack adjacent routed activations once. Bound each submission so a
+            // cancelled request can stop between groups even on a full canvas.
+            const group_size = 8;
+            const matrix_bytes = @divExact(bank.bytes.len, self.experts);
+            var begin: usize = 0;
+            while (begin < ends.len) : (begin += group_size) {
+                if (control) |c| try c.check();
+                const end = @min(begin + group_size, ends.len);
+                const first_row = if (begin == 0) 0 else ends[begin - 1];
+                const rows = ends[end - 1] - first_row;
+                if (rows == 0) continue;
+                var counts: [group_size]usize = undefined;
+                var previous = first_row;
+                for (ends[begin..end], counts[0 .. end - begin]) |limit, *count| {
+                    count.* = limit - previous;
+                    previous = limit;
+                }
+                const x = try cb.sliceRows2D(allocator, input, first_row, rows, bank.columns);
+                defer cb.free(x);
+                const y = try cb.sliceRows2D(allocator, output, first_row, rows, bank.rows);
+                defer cb.free(y);
+                const weights = try compute.bf16BankSlice(bank.resident.?, begin * matrix_bytes, &.{ @intCast(end - begin), bank.rows, bank.columns }, .bf16);
+                defer cb.free(weights);
+                _ = (try cb.tryBf16SourceOperation(&.{ .linear = .{
+                    .input = x,
+                    .output = y,
+                    .weight = weights,
+                    .weight_bank_rows = counts[0 .. end - begin],
+                    .rows = rows,
+                    .width = bank.columns,
+                    .columns = bank.rows,
+                } })) orelse return error.SourceArithmeticUnavailable;
+            }
+            return;
+        }
         var first: usize = 0;
         for (ends, 0..) |end, expert| {
             const count = end - first;

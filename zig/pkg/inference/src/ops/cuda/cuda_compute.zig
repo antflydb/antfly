@@ -24793,14 +24793,23 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     const geometry = try SourceLinearGeometry.resolve(request.rows, request.source_rows, request.width, request.columns);
     const rows = geometry.rows;
     const whole = [_]usize{rows.physical};
-    const segments = if (request.segments.len == 0) &whole else partition: {
+    const bank_rows = request.weight_bank_rows;
+    const segments = if (bank_rows.len != 0) bank: {
+        if (request.segments.len != 0 or request.source_rows != null or request.reuse_projection != null or
+            request.bias != null or request.reference_input_layout != .row_major) return error.UnsupportedSourceArithmeticGeometry;
+        var total: usize = 0;
+        for (bank_rows) |count| total = try std.math.add(usize, total, count);
+        if (total != rows.physical) return error.InvalidShape;
+        break :bank bank_rows;
+    } else if (request.segments.len == 0) &whole else partition: {
         if (request.source_rows != null) return error.UnsupportedSourceArithmeticGeometry;
         try kernel_geometry.validateRowPartition(request.segments, rows.physical);
         break :partition if (self.embedding_gemma2_policy.source_grouped_gemm) request.segments else &whole;
     };
     const output_count = geometry.output_count;
     const input = try sourceScalarTensor(request.input, geometry.input_count);
-    const weight = try sourceScalarTensor(request.weight, geometry.weight_count);
+    const weight = try sourceScalarTensor(request.weight, try checkedMul(geometry.weight_count, @max(1, bank_rows.len)));
+    if (bank_rows.len != 0 and weight.dtype != .bf16) return error.UnsupportedTensorType;
     const bias = if (request.bias) |value| try sourceScalarTensor(value, request.columns) else null;
     const destination = if (request.output) |target| try sourceScalarTensor(target, output_count) else null;
     if (destination) |target| {
@@ -24882,7 +24891,12 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
         defer if (gemm_workspace) |*scope| scope.deinit();
         const output_stride = request.columns * @sizeOf(u16);
         var offset: usize = 0;
-        for (segments) |span| {
+        for (segments, 0..) |span, segment| {
+            if (span == 0) continue;
+            const matrix = if (bank_rows.len != 0)
+                try weight_buffer.borrowRange(segment * geometry.weight_count * 2, geometry.weight_count * 2)
+            else
+                weight_buffer;
             const x = try packed_input.borrowRange(offset * packed_stride, span * packed_stride);
             const y = try packed_output.borrowRange(offset * output_stride, span * output_stride);
             if (bias_epilogue) {
@@ -24891,7 +24905,7 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
                 try self.cublaslt.?.matmulBf16WeightBiasBf16Out(&self.ctx, y, x, weight_buffer, bias_buffer, bias_workspace, span, request.width, request.columns);
                 self.stats.source_bf16_bias_epilogues += 1;
                 self.stats.bf16_cublaslt_linear_calls += 1;
-            } else try gemm_workspace.?.linear(@ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(weight_buffer.ptr), span, request.width, request.columns, .{
+            } else try gemm_workspace.?.linear(@ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(matrix.ptr), span, request.width, request.columns, .{
                 .input_layout = if (column_major) .column_major else .row_major,
                 .addend = if (bias != null) .output else .zero,
             });

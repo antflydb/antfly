@@ -269,6 +269,11 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         estimate.host_metadata_bytes +|= routes *| (row_bytes +| @sizeOf(i64));
         if (model.cudaGroupedExpertActivation()) {
             estimate.scratch_bytes +|= routes *| cfg.expertIntermediateSize() *| 8 *| @sizeOf(f32);
+            if (model.cudaPackExpertRows()) {
+                // The gate/up projection has the larger packed output. A skewed
+                // router can put an entire canvas into a single weight group.
+                estimate.scratch_bytes +|= routes *| (@as(usize, cfg.hidden_size) +| 2 *| @as(usize, cfg.expertIntermediateSize())) *| @sizeOf(u16);
+            }
         }
         if (cfg.num_experts_per_tok == 8 and model.cudaDeviceExpertMix()) {
             estimate.scratch_bytes +|= rows *| (8 *| row_bytes +| @sizeOf(f32));
