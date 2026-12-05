@@ -89,6 +89,26 @@ test "DiffusionGemma resident video checks image attachments before projector ad
     }
 }
 
+test "DiffusionGemma resident video checks the real projector and MP4 before inference" {
+    const env = @import("antfly_platform").env;
+    const vision = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.SkipZigTest;
+    const clip_path = env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const source = try projector_mod.ProjectorStore.open(a, vision);
+    defer source.close();
+    source.gguf.tensorStore().preserveFileCacheOnDeinit();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
+    defer a.free(bytes);
+    for ([_]backends.BackendType{ .metal, .cuda }) |kind| {
+        var prepared = MediaRequest{};
+        defer prepared.deinit(a);
+        try prepared.prepare(a, &.{.{ .role = "user", .content = "Name the colors.", .video_bytes = bytes }}, source, kind, .{});
+        try std.testing.expectEqualSlices(u8, bytes, prepared.video.?);
+        try std.testing.expectEqual(@as(usize, 0), prepared.images.items.len);
+        try std.testing.expect(prepared.allowance > 0 and prepared.workspace > 0 and prepared.host >= bytes.len);
+    }
+}
+
 pub fn Runtime(comptime backend_kind: backends.BackendType) type {
     const Device = switch (backend_kind) {
         .metal => @import("../ops/metal_compute.zig").MetalCompute,
