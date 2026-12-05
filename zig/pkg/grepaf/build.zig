@@ -142,7 +142,6 @@ pub fn addConfigured(b: *std.Build, target: std.Build.ResolvedTarget, optimize: 
     const exe = b.addExecutable(.{ .name = "grepaf", .root_module = main });
     const install = b.addInstallArtifact(exe, .{});
     b.step("grepaf", "Build the native regex and decision-search CLI").dependOn(&install.step);
-    b.step("grep", "Build grepaf").dependOn(&install.step);
     b.getInstallStep().dependOn(&install.step);
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();

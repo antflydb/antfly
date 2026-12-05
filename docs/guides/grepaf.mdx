@@ -18,7 +18,7 @@ order: 17
 You type `grepaf` where you would type `grep`. It searches a directory tree with no server and no index, and prints matches in the familiar `path:line:text` form:
 
 ```bash
-grepaf -n --sort path deadline notes
+grepaf --no-heading -n --sort path deadline notes
 ```
 
 ```text
@@ -43,7 +43,7 @@ If that prints nothing, add `export PATH="$HOME/.local/bin:$PATH"` to your shell
 From a checkout of this project with Zig 0.17.0, build and install the executable directly:
 
 ```bash
-(cd zig && zig build -Dgrep-only=true --prefix "$HOME/.local" grepaf)
+(cd zig && zig build -Dgrep-only=true -Doptimize=fast --prefix "$HOME/.local" grepaf)
 grepaf --version
 ```
 
@@ -67,14 +67,14 @@ To install by hand on Apple silicon, choose a published `grepaf/v…` tag from t
   ARCHIVE="grepaf_${VERSION}_Darwin_arm64.tar.gz"
   BASE="https://github.com/antflydb/antfly/releases/download/grepaf/v${VERSION}"
   WORK=$(mktemp -d)
+  trap 'rm -rf "$WORK"' EXIT
   cd "$WORK"
   curl -fsSLO "$BASE/$ARCHIVE"
   curl -fsSLO "$BASE/SHA256SUMS"
   awk -v name="$ARCHIVE" '$2 == name' SHA256SUMS | shasum -a 256 --check
   tar -xzf "$ARCHIVE"
   ./install.sh --prefix "$HOME/.local"
-)
-grepaf --version
+) && grepaf --version
 ```
 
 On Linux, use the `Linux_x86_64` or `Linux_arm64` archive suffix (add `_gnu` for the glibc build) and verify with `sha256sum --check`.
@@ -103,7 +103,7 @@ EOF
 A pattern and a path search the tree recursively. Flags combine the way they do in grep, and the pattern is a regular expression unless you pass `-F`:
 
 ```bash
-grepaf -in 'RETRY|pricing' notes
+grepaf --no-heading -in 'RETRY|pricing' notes
 ```
 
 ```text
@@ -200,10 +200,6 @@ The same command searches other things once they are set up. Each needs configur
 `--source-list` prints each connected source's ID, alias, and publication status, and `--source-list --json` prints the same as a JSON array. Run it first to see what `--source` accepts. Without a model, `--ask` stops with `DecisionModelRequired` and exit status `2`.
 
 The hook in step 4 covers local files only. For an agent that should also search connected sources, add this to the project's agent instructions: "For connected content, run `grepaf --source-list --json`, then search the chosen ID with `grepaf --source ID PATTERN`. Use `--source all` when the user requests all sources."
-
-## Upgrading from an earlier beta
-
-Update scripts and hooks to invoke `grepaf` and use the `GREPAF_` prefix for tool-specific environment variables. If you previously saved a provider profile, run `grepaf auth` to configure it in the new location and `grepaf doctor` to check it.
 
 ## Next Steps
 

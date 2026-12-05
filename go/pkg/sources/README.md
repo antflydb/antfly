@@ -455,7 +455,7 @@ loopback-only standalone, and pass its API to the opt-in test:
 ```sh
 # From zig/, using the repository's supported compiler and worktree caches:
 make build
-zig build grep -Dgrep-only=true
+zig build grepaf -Dgrep-only=true
 # Start in a separate terminal; keep all server state inside this worktree.
 source_e2e_dir="$PWD/../.cache/source-e2e"
 mkdir -p "$source_e2e_dir"
@@ -1163,7 +1163,7 @@ No automatic deletion of old Grepstein projection tables or buckets occurs.
 Build the local server and grep in the worktree, then run:
 
 ```sh
-(cd zig && zig build antfly grep -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
+(cd zig && zig build antfly grepaf -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
 bash scripts/smoke_native_sources.sh
 ```
 

@@ -567,7 +567,7 @@ are retired. Existing projection tables/buckets are not automatically deleted.
 Build both binaries from the same checkout, then run the real PDF-to-grep path:
 
 ```sh
-(cd zig && zig build antfly grep -j2 -Doptimize=Debug)
+(cd zig && zig build antfly grepaf -j2 -Doptimize=Debug)
 (cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
   ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
   ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/grepaf" \

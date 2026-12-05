@@ -334,7 +334,7 @@ run_zig_build_steps_with_retry() {
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
   else
-    run_zig_build_steps_with_retry archive antfly libantfly grep
+    run_zig_build_steps_with_retry archive antfly libantfly grepaf
   fi
 )
 

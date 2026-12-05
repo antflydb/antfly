@@ -739,7 +739,7 @@ the separate initial capture allocation; branch snapshots retain their ownership
 and memory limits.
 
 ```sh
-zig build -Dgrep-only=true -Doptimize=ReleaseFast grep grep-profile
+zig build -Dgrep-only=true -Doptimize=ReleaseFast grepaf grep-profile
 python3 pkg/grepaf/bench/profile.py zig-out/bin/grepaf-regex-profile \
   --output .zig-cache/kernels.json
 python3 pkg/grepaf/bench/compare.py zig-out/bin/grepaf --extended \
@@ -880,18 +880,21 @@ local fixtures.
 
 ## Release qualification and indexed acceleration
 
-Build a versioned standalone release with the native toolchain, then package it:
+From `zig/`, build and package a versioned standalone archive. This example targets macOS on Apple silicon:
 
 ```sh
-zig build -Dgrep-only=true -Doptimize=ReleaseFast -Dstrip=true -Dantfly-version=VERSION grep
-python3 ../scripts/packaging/package_grep_release.py --binary zig-out/bin/grepaf --output zig-out/grepaf.tar.gz
+version=0.1.0-rc.1
+target=aarch64-macos.15.0
+zig build -Dgrep-only=true -Doptimize=fast -Dstrip=true -Dtarget="$target" -Dgrep-version="$version" grepaf
+python3 ../scripts/packaging/package_grep_release.py --binary zig-out/bin/grepaf \
+  --version "$version" --target "$target" --commit "$(git rev-parse HEAD)" \
+  --output "zig-out/grepaf_${version}_Darwin_arm64.tar.gz"
 ```
 
 The archive includes the executable, its SHA-256 manifest, Apache license,
 third-party notices, all four shell completion files, a man page, connection and
-document schemas, and compatibility documentation. Server archives also carry
-these grep assets. Cross-target archives copy generated tooling without executing
-the target binary. CLI regression tests compare every generated asset with the
+document schemas, and compatibility documentation. The server archive includes the executable.
+Cross-target archives copy generated tooling without executing the target binary. CLI regression tests compare every generated asset with the
 current CLI output. Regenerate `generated/` using `--generate` after flag changes.
 The server E2E artifact includes grep so real-server tests use the same checkout.
 

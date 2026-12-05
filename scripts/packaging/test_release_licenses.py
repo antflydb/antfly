@@ -194,21 +194,21 @@ pub fn build(b: *std.Build) void {
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grep"],
+                    ["antfly", "libantfly", "grepaf"],
                     "LICENSE",
                     False,
                 ),
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grep"],
+                    ["antfly", "libantfly", "grepaf"],
                     "LICENSE",
                     False,
                 ),
                 (
                     "server",
                     "aarch64-linux-musl",
-                    ["antfly", "libantfly", "grep"],
+                    ["antfly", "libantfly", "grepaf"],
                     "LICENSE",
                     False,
                 ),
@@ -222,7 +222,7 @@ pub fn build(b: *std.Build) void {
                 (
                     "server",
                     darwin_target,
-                    ["antfly", "libantfly", "grep"],
+                    ["antfly", "libantfly", "grepaf"],
                     "LICENSE",
                     True,
                 ),
@@ -267,7 +267,11 @@ pub fn build(b: *std.Build) void {
                     args = json.loads((build_dir / "build-args.json").read_text())
                     self.assertEqual(
                         steps,
-                        [arg for arg in args if arg in ("libantfly", "antfly", "grep")],
+                        [
+                            arg
+                            for arg in args
+                            if arg in ("libantfly", "antfly", "grepaf")
+                        ],
                     )
                     self.assertIn(
                         "-Dapple-providers=" + str(apple_enabled).lower(), args
