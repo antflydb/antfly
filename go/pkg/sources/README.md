@@ -88,8 +88,8 @@ for the hosted onboarding flow, scale limits, and qualification requirements.
 antfly-source sync --config sources.json \
   --state-dir /var/lib/antfly-sources --catalog-out ./catalog.json
 
-export ANTFLY_GREP_TABLE_TOKEN="$ANTFLY_READ_KEY"
-antfly-grep --source-catalog ./catalog.json --source manuals 'retry budget'
+export GREPAF_TABLE_TOKEN="$ANTFLY_READ_KEY"
+grepaf --source-catalog ./catalog.json --source manuals 'retry budget'
 ```
 
 ### Coverage reports and quarantine
@@ -267,7 +267,7 @@ runner also retains a private mirror in its state directory for recovery.
 
 ```sh
 antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources
-antfly-grep --source-endpoint https://antfly.example/db/v1 \
+grepaf --source-endpoint https://antfly.example/db/v1 \
   --source manuals 'retry budget'
 ```
 
@@ -363,7 +363,7 @@ Colony preserves its job manifests, attempt fences, and ownership ledger, retiri
 legacy rows only after their replacement is query-visible. Source IDs must remain
 stable, and overlapping writers for the same source must be serialized (the
 standalone state lock or Colony's job admission). Distinct sources can sync
-independently. `antfly-grep` continues to use the catalog and ordinary queries;
+independently. `grepaf` continues to use the catalog and ordinary queries;
 it does not schedule ingestion.
 
 
@@ -449,7 +449,7 @@ or authorized-user tokens without scope proof cannot authorize cached Drive data
 ## Local native end-to-end qualification
 
 The regular Go suite uses HTTP protocol fixtures. To exercise the real database,
-first build `antfly` and `antfly-grep` from the same checkout, start a dedicated
+first build `antfly` and `grepaf` from the same checkout, start a dedicated
 loopback-only standalone, and pass its API to the opt-in test:
 
 ```sh
@@ -471,7 +471,7 @@ EOF
 
 # From go/pkg/sources/:
 ANTFLY_SOURCES_E2E_URL=http://127.0.0.1:18080/db/v1 \
-ANTFLY_GREP_TEST_BINARY="$PWD/../../../zig/zig-out/bin/antfly-grep" \
+GREPAF_TEST_BINARY="$PWD/../../../zig/zig-out/bin/grepaf" \
 GOWORK=off GOEXPERIMENT=simd go test -v -run '^TestLocalAntflySourcePipeline$' -timeout 20m
 ```
 
@@ -761,7 +761,7 @@ versioned URL. For URL-based media embeddings use
 `template: "{{remoteMedia url=content.resource.uri}}"`. Model-aware chunking consumes the
 `content.resource` source-reference object through a JSON-producing source template.
 Do not configure the literal field name `content.resource.uri` as a field selector.
-Text-only consumers such as `antfly-grep` should continue selecting text sources.
+Text-only consumers such as `grepaf` should continue selecting text sources.
 Publication readiness proves the canonical row is query-visible; downstream
 embedding/extraction completion is observed through Antfly's normal index status.
 
@@ -1078,7 +1078,7 @@ its own error details. Successful sources are kept and can converge on rerun.
 
 ## Native source records and searchable artifacts
 
-Source runs now publish the consumer-independent [v3 envelope](../../../zig/pkg/antfly-grep/schema/document-v3.json):
+Source runs now publish the consumer-independent [v3 envelope](../../../zig/pkg/grepaf/schema/document-v3.json):
 
 ```json
 {

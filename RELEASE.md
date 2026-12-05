@@ -18,7 +18,7 @@ library tags remain independent release triggers. Go modules carry their
 versions in tags rather than a package manifest. Native CLI and embedded
 packaging still stamps the selected server release version into its package
 snapshots, so RC, nightly, and maintenance artifacts retain their exact release
-identity. `antfly-grep` keeps its independent release/version mechanism.
+identity. `grepaf` keeps its independent release/version mechanism.
 
 ## SDK releases
 
@@ -45,20 +45,20 @@ versions are skipped only when their checksums match; conflicts fail closed.
 Configure `antfly-sdk`'s crates.io trusted publisher for `antflydb/antfly`,
 workflow `rust-sdk-release.yml`, environment `crates-io` before publication.
 
-## Independent grep releases
+## Independent grepaf releases
 
-`antfly-grep` uses its own tags, versions and GitHub Releases:
-`antfly-grep/vX.Y.Z` for stable versions and
-`antfly-grep/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. It is not built or bundled
-by Antfly server or embedded-library releases. Historical source commits retain
-their original packaging behavior.
+`grepaf` uses its own tags, versions and GitHub Releases:
+`grepaf/vX.Y.Z` for stable versions and
+`grepaf/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. These tags publish the
+standalone CLI independently of the Antfly server and embedded library.
+Previously published prereleases keep their original tags and archive names.
 
 To request a release after these workflows have merged to `main`:
 
 ```sh
 git fetch origin main
-git tag -a antfly-grep/v0.1.0-rc.1 origin/main -m 'Antfly Grep 0.1.0-rc.1'
-git push origin refs/tags/antfly-grep/v0.1.0-rc.1
+git tag -a grepaf/v0.1.0-rc.1 origin/main -m 'grepaf 0.1.0-rc.1'
+git push origin refs/tags/grepaf/v0.1.0-rc.1
 ```
 
 The read-only `grep-release-request.yml` workflow emits a tag request. The
@@ -70,14 +70,14 @@ Only the final publication job has repository write permission, behind the
 existing `release-promotion` environment approval.
 
 Each release builds five standalone archives, named
-`antfly-grep_<version>_<OS>_<arch>[_gnu].tar.gz`: Linux x86-64/ARM64 in portable
+`grepaf_<version>_<OS>_<arch>[_gnu].tar.gz`: Linux x86-64/ARM64 in portable
 musl and glibc 2.28+ variants, plus macOS 15+ ARM64. Every archive is installed
 and executed on its native architecture before publication. Qualification checks
 its independent version, help output, a matching search, a nonmatching search's
 exit status, and installed manpage/completion/schema files. GNU builds support
 optional dynamically loaded local inference; portable musl builds do not.
 
-A complete release contains those five archives, `grep-release.json` (source,
+A complete release contains those five archives, `grepaf-release.json` (source,
 controller, build identity and per-platform digests), and `SHA256SUMS`. Publication
 requires the exact platform set and verified checksums. Existing release assets
 are verified and never overwritten. Publication reconciles server state after

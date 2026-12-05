@@ -18,7 +18,7 @@ set -euo pipefail
 
 prefix=${1:?supply an absolute installation directory}
 root=$(git rev-parse --show-toplevel)
-contract="$root/zig/pkg/antfly-grep/compatibility.json"
+contract="$root/zig/pkg/grepaf/compatibility.json"
 ripgrep=$(jq -er .target.ripgrep "$contract")
 pcre2=$(jq -er .target.pcre2 "$contract")
 mkdir -p "$prefix/src"

@@ -31,7 +31,7 @@ class GrepPackagingTests(unittest.TestCase):
     def test_archive_assets_hashes_and_reproducibility(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            binary = root / "antfly-grep.exe"
+            binary = root / "grepaf.exe"
             binary.write_bytes(b"cross-target fixture, must not execute")
             archives = [root / "a.tar.gz", root / "b.tar.gz"]
             for archive in archives:
@@ -51,34 +51,32 @@ class GrepPackagingTests(unittest.TestCase):
             self.assertEqual(archives[0].read_bytes(), archives[1].read_bytes())
             with tarfile.open(archives[0]) as archive:
                 for name in [
-                    "antfly-grep.exe",
+                    "grepaf.exe",
                     "install.sh",
                     "LICENSE",
                     "THIRD_PARTY_NOTICES.md",
                     "LICENSES/Apache-2.0.txt",
-                    "completions/antfly-grep.bash",
-                    "completions/antfly-grep.zsh",
-                    "completions/antfly-grep.fish",
-                    "completions/antfly-grep.ps1",
-                    "share/man/man1/antfly-grep.1",
-                    "share/antfly-grep/schema/document-v1.json",
-                    "share/antfly-grep/schema/document-v2.json",
-                    "share/antfly-grep/schema/workspace-request-v1.json",
-                    "share/antfly-grep/COMPATIBILITY.md",
+                    "completions/grepaf.bash",
+                    "completions/grepaf.zsh",
+                    "completions/grepaf.fish",
+                    "completions/grepaf.ps1",
+                    "share/man/man1/grepaf.1",
+                    "share/grepaf/schema/document-v1.json",
+                    "share/grepaf/schema/document-v2.json",
+                    "share/grepaf/schema/workspace-request-v1.json",
+                    "share/grepaf/COMPATIBILITY.md",
                 ]:
                     self.assertTrue(archive.getmember("./" + name).isfile(), name)
-                manifest = json.load(
-                    archive.extractfile("./share/antfly-grep/build.json")
-                )
+                manifest = json.load(archive.extractfile("./share/grepaf/build.json"))
                 self.assertEqual(
                     manifest["sha256"], hashlib.sha256(binary.read_bytes()).hexdigest()
                 )
-                self.assertEqual(manifest["binary"], "antfly-grep.exe")
+                self.assertEqual(manifest["binary"], "grepaf.exe")
 
     def test_release_identity_survives_cli_packaging(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            binary = root / "antfly-grep"
+            binary = root / "grepaf"
             binary.write_bytes(b"cross target")
             archive = root / "release.tar.gz"
             command = [
@@ -99,7 +97,7 @@ class GrepPackagingTests(unittest.TestCase):
             ]
             subprocess.run(command, check=True)
             with tarfile.open(archive) as tar:
-                metadata = json.load(tar.extractfile("./share/antfly-grep/build.json"))
+                metadata = json.load(tar.extractfile("./share/grepaf/build.json"))
                 self.assertEqual(metadata["version"], "0.1.0-rc.1")
                 self.assertEqual(metadata["target"], "aarch64-macos.15.0")
                 self.assertEqual(metadata["source_commit"], "a" * 40)

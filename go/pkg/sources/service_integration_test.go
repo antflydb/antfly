@@ -147,7 +147,7 @@ func TestSourceMediaArtifactIntegration(t *testing.T) {
 		}
 		return json.Unmarshal(raw, &result) == nil && len(result.Responses) > 0 && len(result.Responses[0].Hits.Hits) > 0
 	}, 60*time.Second, 250*time.Millisecond)
-	if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+	if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 		require.Eventually(t, func() bool {
 			raw, err := publisher.call(t.Context(), "GET", tablePath(table)+"/indexes/source_units", nil)
 			if err != nil {

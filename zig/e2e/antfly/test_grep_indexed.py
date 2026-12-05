@@ -37,14 +37,12 @@ auth_api = auth.auth_api
 def grep_binary():
     binary = Path(
         os.environ.get(
-            "ANTFLY_GREP_BIN",
-            str(Path(__file__).resolve().parents[2] / "zig-out/bin/antfly-grep"),
+            "GREPAF_BIN",
+            str(Path(__file__).resolve().parents[2] / "zig-out/bin/grepaf"),
         )
     )
     if not binary.is_file():
-        pytest.fail(
-            "Build antfly-grep or set ANTFLY_GREP_BIN before running this suite"
-        )
+        pytest.fail("Build grepaf or set GREPAF_BIN before running this suite")
     return str(binary.resolve())
 
 
@@ -92,13 +90,11 @@ def run_grep(
         )
     )
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("ANTFLY_GREP_", "RIPGREP_"))
+        k: v for k, v in os.environ.items() if not k.startswith(("GREPAF_", "RIPGREP_"))
     }
     env.update(HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path))
     if token:
-        env["ANTFLY_GREP_TABLE_TOKEN"] = token
+        env["GREPAF_TABLE_TOKEN"] = token
     return subprocess.run(
         [
             grep_binary(),
@@ -399,9 +395,7 @@ def test_native_grep_narrow_listing_and_content_projection(stateful_api, tmp_pat
         )
     )
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("ANTFLY_GREP_", "RIPGREP_"))
+        k: v for k, v in os.environ.items() if not k.startswith(("GREPAF_", "RIPGREP_"))
     }
     env.update(HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path))
     listing = subprocess.run(
@@ -455,9 +449,7 @@ def test_native_grep_json_projects_versioned_contract(stateful_api, tmp_path):
         )
     )
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.startswith(("ANTFLY_GREP_", "RIPGREP_"))
+        k: v for k, v in os.environ.items() if not k.startswith(("GREPAF_", "RIPGREP_"))
     }
     env.update(HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path))
     result = subprocess.run(

@@ -49,7 +49,7 @@ func grepCmd(args []string) error {
 	if err := atomicCorpusJSON(output, config); err != nil {
 		return err
 	}
-	fmt.Printf("Native artifact binding: %s\nSearch with antfly-grep --table-config %s PATTERN\n", output, output)
+	fmt.Printf("Native artifact binding: %s\nSearch with grepaf --table-config %s PATTERN\n", output, output)
 	return nil
 }
 func nativeGrepConfig(endpoint, table string) map[string]any {

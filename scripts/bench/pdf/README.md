@@ -225,7 +225,7 @@ selects the form that paints `CURRENT`. The incremental file retains the old
 `OBSOLETE` form bytes and frees its object in the latest revision.
 The native regression compares extracted text and rendered PNGs across all four.
 The API regression checks published text, glyph diagnostics, full-text hits and
-`antfly-grep` matches, including a complete no-match for the obsolete term.
+`grepaf` matches, including a complete no-match for the obsolete term.
 To check the independent baseline, run PDFBox 3.0.5 with
 `java -jar pdfbox-app-3.0.5.jar export:text -i <fixture> -o <text-file>`.
 

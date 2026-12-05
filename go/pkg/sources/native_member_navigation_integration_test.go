@@ -35,7 +35,7 @@ import (
 
 func TestNativeMemberNavigationIntegration(t *testing.T) {
 	endpoint := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT")
-	binary := os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	binary := os.Getenv("GREPAF_TEST_BINARY")
 	if endpoint == "" || binary == "" {
 		t.Skip("set native source endpoint and grep binary")
 	}
@@ -249,7 +249,7 @@ func TestNativeMemberSnapshotCompletionIntegration(t *testing.T) {
 }
 
 func TestNativeMemberBatchIntegration(t *testing.T) {
-	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("GREPAF_TEST_BINARY")
 	if endpoint == "" || binary == "" {
 		t.Skip("set native source endpoint and grep binary")
 	}
@@ -367,7 +367,7 @@ func TestNativeMemberBatchIntegration(t *testing.T) {
 }
 
 func TestNativeMemberSourceAuthorityIntegration(t *testing.T) {
-	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("GREPAF_TEST_BINARY")
 	if endpoint == "" || binary == "" {
 		t.Skip("set native source endpoint and grep binary")
 	}
@@ -452,7 +452,7 @@ func TestNativeMemberSourceAuthorityIntegration(t *testing.T) {
 // traversal cap. Candidate membership is an indexed-term operation, independent
 // of the original-value matcher used for the final source-text predicate.
 func TestNativeIndexedCertificateIntegration(t *testing.T) {
-	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("GREPAF_TEST_BINARY")
 	if endpoint == "" || binary == "" {
 		t.Skip("set native source endpoint and grep binary")
 	}
@@ -542,7 +542,7 @@ func nativeCertificateSchema() map[string]any {
 // Physical candidates must bound original-value work before source acquisition,
 // including uncertified revisions and a separately enforced source filter.
 func TestNativeCandidateBoundIntegration(t *testing.T) {
-	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("ANTFLY_GREP_TEST_BINARY")
+	endpoint, binary := os.Getenv("ANTFLY_SOURCE_TEST_ENDPOINT"), os.Getenv("GREPAF_TEST_BINARY")
 	if endpoint == "" || binary == "" {
 		t.Skip("set native source endpoint and grep binary")
 	}

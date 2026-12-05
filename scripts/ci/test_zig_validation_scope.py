@@ -219,7 +219,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                     else run.strip()
                 )
                 root = Path(tmp)
-                expected = {"zig-out/bin/antfly", "zig-out/bin/antfly-grep"}
+                expected = {"zig-out/bin/antfly", "zig-out/bin/grepaf"}
                 if full:
                     expected.add("zig-out/bin/antfly-inference-http-server")
                 # Ordinary base packaging must also work when the optimized

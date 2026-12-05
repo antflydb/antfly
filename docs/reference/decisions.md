@@ -97,7 +97,7 @@ and their combined expanded size is limited to 16 MiB before model admission.
 Model limits may reject smaller requests. Shared transport reduces request bytes;
 it does not imply shared model computation or lower billed token usage.
 
-`antfly-grep --decision-context shared-v1` opts into this format. Its default
+`grepaf --decision-context shared-v1` opts into this format. Its default
 `legacy` transport remains compatible with existing endpoints.
 
 ## Embedding similarity and multi-choice

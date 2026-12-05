@@ -70,5 +70,5 @@ The public API and grep test publishes a three-page PDF with an invalid middle c
 ```sh
 cd zig
 zig build antfly grep
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" uv run --project e2e/antfly pytest -q e2e/antfly/test_pdf_xref_publication.py
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" GREPAF_BIN="$PWD/zig-out/bin/grepaf" uv run --project e2e/antfly pytest -q e2e/antfly/test_pdf_xref_publication.py
 ```

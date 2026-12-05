@@ -1,0 +1,24 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "printf '%s\\n' 'For connected content, run grepaf --source-list --json to find source IDs, aliases and publication status. Use grepaf --source ALIAS -n PATTERN for exact search in one source. Use grepaf --source all -n PATTERN when the user requests all authorized sources. For behavioral search, use grepaf ask QUESTION PATH locally or grepaf ask QUESTION --source ALIAS for connected content, with a configured model or --model MODEL. If a Cloud command requires login, ask the user to run antfly-cloud login.'",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "python3 ~/.codex/hooks/grepaf_local_rg.py" }
+        ]
+      }
+    ]
+  }
+}
