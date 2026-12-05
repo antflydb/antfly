@@ -925,7 +925,6 @@ pub const Store = struct {
             while (entries.next()) |entry| entry.owned = null;
         }
         fn resolve(self: *JsonLease, store: *const Store, payload: JsonPayload) !*Resolution {
-            try WidenControl.poll(self.control);
             const bytes = if (payload.frozen) |value| value.bytes else payload.text.?;
             const representation: u8 = if (payload.frozen) |value| (if (value.lossless_text) @as(u8, 3) else 2) else 1;
             const identity: Identity = .{ .address = @intFromPtr(bytes.ptr), .len = bytes.len, .representation = representation };
@@ -965,14 +964,12 @@ pub const Store = struct {
         }
     };
     fn jsonGet(map: anytype, key: JsonKey, control: ?WidenControl) !@TypeOf(map.get(key)) {
-        try WidenControl.poll(control);
         var failure: ?anyerror = null;
         const result = map.getAdapted(key, JsonKeyAdapter{ .control = control, .failure = &failure });
         if (failure) |err| return err;
         return result;
     }
     fn jsonPut(map: anytype, a: A, key: JsonKey, value: anytype, control: ?WidenControl) !bool {
-        try WidenControl.poll(control);
         var failure: ?anyerror = null;
         const slot = map.getOrPutAdapted(a, key, JsonKeyAdapter{ .control = control, .failure = &failure }) catch |err| return failure orelse err;
         if (failure) |err| return err;
