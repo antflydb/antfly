@@ -14266,6 +14266,22 @@ test "storage repair lease downgrade admits readers while fencing configuration"
 
 test "owner descriptor changes close admission before draining existing readers" {
     const Source = ProvisionedKernelOwnerSource;
+    const bootstrap: @import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap = .{
+        .scope = .{
+            .plan_id = @splat(1),
+            .plan_digest = @splat(2),
+            .source_artifact_digest = @splat(3),
+            .target_schema_digest = @splat(4),
+            .source_namespace = .{ .table_id = 4, .shard_id = 5, .range_id = 6 },
+            .target_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        },
+        .table_name = "docs",
+        .schema_json = "{\"version\":1}",
+        .indexes_json = "{}",
+        .byte_range = .{ .start = "", .end = "" },
+    };
+    const bootstrap_json = try std.json.Stringify.valueAlloc(std.testing.allocator, bootstrap, .{});
+    defer std.testing.allocator.free(bootstrap_json);
     for ([_]Source.LeaseAdmission{ .shared, .exclusive, .exclusive_if_idle }) |admission| {
         var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
         defer source.entries.deinit(std.testing.allocator);
@@ -14274,7 +14290,7 @@ test "owner descriptor changes close admission before draining existing readers"
             .table_name = @constCast("docs"),
             .generation = 7,
             .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-            .schema_json = @constCast("old schema"),
+            .schema_json = @constCast(bootstrap.schema_json),
             .indexes_json = @constCast("{}"),
             .restore_bootstrap_json = @constCast(""),
             .initial_child_bootstrap_json = @constCast(""),
@@ -14286,7 +14302,7 @@ test "owner descriptor changes close admission before draining existing readers"
         const descriptor: descriptor_contract.Descriptor = .{
             .lsm_root_generation = entry.generation,
             .identity = entry.identity,
-            .schema_json = "new schema",
+            .schema_json = "{\"version\":2}",
             .indexes_json = entry.indexes_json,
         };
         try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", descriptor, admission, .resident, .{}));
@@ -14314,7 +14330,7 @@ test "owner descriptor changes close admission before draining existing readers"
         entry.catalog_drain_pending = false;
         var bootstrap_descriptor = descriptor;
         bootstrap_descriptor.schema_json = entry.schema_json;
-        bootstrap_descriptor.restore_bootstrap_json = "changed private bootstrap";
+        bootstrap_descriptor.restore_bootstrap_json = bootstrap_json;
         try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", bootstrap_descriptor, admission, .resident, .{}));
         try std.testing.expectEqual(admission != .exclusive_if_idle, entry.retired);
         try std.testing.expect(!entry.catalog_drain_pending);
@@ -14599,6 +14615,9 @@ test "owner descriptor catalog watermark fences index-only regressions across ow
     controls.historical_raft_apply = true;
     entry.active_users = 1;
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", "/unused", descriptor, .exclusive, .resident, controls));
+    try std.testing.expect(entry.catalog_drain_pending and !entry.retired);
+    entry.pending_apply_releases.store(1, .release);
+    source.reconcileApplyReleasesLocked();
     try std.testing.expect(entry.retired);
     try std.testing.expectEqual(@as(u64, 42), source.catalog_observations.get(1).?.revision);
     controls.historical_raft_apply = false;
