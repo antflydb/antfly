@@ -1,4 +1,30 @@
 {
+  "same_executable_ordinary_control": {
+    "executable_sha256": "d13d40f64b60afed2d09a93add2e0b8045d25ea9e6daaab17c20d5ba57726649",
+    "matches_earlier_ordinary": {
+      "paris.0.diffusion.f32": true,
+      "paris.0.diffusion-ids.json": true,
+      "stdout": true
+    },
+    "timing": {
+      "peak_process_rss_bytes": 5340459008,
+      "architecture": "diffusion-gemma",
+      "prompt_tokens": 22,
+      "output_tokens": 5,
+      "committed_blocks": 1,
+      "decoder_passes": 2,
+      "finish_reason": "eos",
+      "load_and_prompt_ns": 12100123206,
+      "media_projection_ns": 0,
+      "prompt_prefill_ns": 5311595297,
+      "refinement_ns": 22253961030,
+      "committed_block_encode_ns": 0,
+      "request_ns": 27565752839,
+      "total_ns": 39665876045,
+      "first_commit_ns": 39665704285,
+      "first_visible_ns": 39665861981
+    }
+  },
   "gpu": "NVIDIA GB10",
   "checkpoint_revision": "cd40195554d3cfcb56f34b9adfb66efc790ed5b6",
   "checkpoint": "google/diffusiongemma-26B-A4B-it",

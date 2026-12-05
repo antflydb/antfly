@@ -894,6 +894,8 @@ The production CUDA model repeated the canonical test using the single opt-in. A
 
 The combined public `antfly` on Glowworm (SHA-256 `d13d40f64b60afed2d09a93add2e0b8045d25ea9e6daaab17c20d5ba57726649`) answered the Paris prompt using native BF16 and source arithmetic. The 22-token prompt and initial 256-token canvas came directly from the CLI. Transformers ran the same IDs through the original sharded Google checkpoint on the same GPU. All **67,108,864 FP32 words** matched (relative L2 0, SHA-256 `0ad7d94c351237c8f046de03b95278424d4e7eef7dd2ffb681ed56cecbf8be70`). The CLI committed five IDs on the second pass and stopped at EOS. Including model load and the 256 MiB diagnostic dump, internal total time was 67.556 s and process peak RSS was 5.607 GB. The preceding public binary on its ordinary path returned the same five IDs and all 256 first-pass argmaxes, with relative logit error 0.235606. [Logit hashes, output IDs, memory and per-stage receipts](diffusiongemma-cuda-public-first-pass.json)
 
+The unified executable repeated the request with ordinary arithmetic: 39.666 s and 5.340 GB peak RSS including the first-logit dump. Its raw FP32 buffer, prompt/canvas JSON and visible text were byte-identical to the preceding public ordinary control. On this one fresh-process comparison the source path took 67.556 s and reduced the relative logit error from 0.235606 to zero.
+
 ```sh
 ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1 \
 TERMITE_METAL_DUMP_GENERATE_LOGITS_F32="$scratch/paris" \
