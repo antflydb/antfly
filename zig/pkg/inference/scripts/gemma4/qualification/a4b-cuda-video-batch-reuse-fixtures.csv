@@ -1,0 +1,5 @@
+case,encoded_size,encoded_sha256,frame_width,frame_height,sampled_1fps_frames,distinct_1fps_rgb_frames,distinct_four_frame_batches,same_previous_four_frame_batches
+repeat,40622,8796391887e6baa100b8dbcf98f2e972f494abf10998992da6d71696b2751598,640,480,24,2,1,5
+distinct,1328526,04695044a4767b1b409b75a222d549a9b6f6936350fffe817b06ebc0195055d6,640,480,24,24,6,0
+forward,4802,92968f10e2fa5e5ed27c919a7fad30d3fa2257c3b21d6405d976240bf17bc3ea,640,480,24,4,6,0
+reverse,4802,1b3b35b226ac03e9c3556ee66c75f55403bcac868dc06d995560aa389af33916,640,480,24,4,6,0
