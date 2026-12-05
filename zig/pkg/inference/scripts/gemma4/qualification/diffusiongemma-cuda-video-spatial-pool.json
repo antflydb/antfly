@@ -129,7 +129,21 @@
       },
       "reverse": {
         "projector": {},
-        "first_refinement": {}
+        "first_refinement": {
+          "load_ms": 5935,
+          "prefill_ms": 25816,
+          "refine_ms": 19409,
+          "elements": 67108864,
+          "differing_elements": 0,
+          "max_abs": 0.0,
+          "relative_l2": 0.0,
+          "elapsed_s": 89.04,
+          "peak_rss_kib": 6054844,
+          "matching_argmax": 256,
+          "actual_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+          "reference_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+          "passed": true
+        }
       }
     },
     "executable_sha256": "00cdfa351f6d3960b0be645fbb44e3f4aa5d72a432fb29af0c8d7ee54ac034bc",
