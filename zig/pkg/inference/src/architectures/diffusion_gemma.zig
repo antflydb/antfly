@@ -201,14 +201,8 @@ const ExpertMatrix = struct {
         if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaResidentBf16ExpertSources() and
             t.tensor_type == .known and t.tensor_type.known == .BF16)
         {
-            const staging = if (matrix.fd != null) try allocator.alloc(u8, matrix.bytes.len) else null;
-            defer if (staging) |owned| allocator.free(owned);
-            const raw = if (staging) |owned| blk: {
-                try @import("../util/c_file.zig").readRegionFromFd(matrix.fd.?, owned, matrix.file_offset);
-                break :blk owned;
-            } else matrix.bytes;
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-            matrix.resident = try compute.uploadBf16Bank(raw);
+            matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping);
         }
         return matrix;
     }

@@ -202,7 +202,10 @@ pub const CheckpointMemory = struct {
                 if (retain_experts and t.tensor_type == .known and t.tensor_type.known == .BF16) {
                     const bank_bytes = size / 2;
                     dense = try std.math.add(usize, dense, bank_bytes);
-                    if (store.streamedGgufDescriptor() != null) largest_upload = @max(largest_upload, bank_bytes);
+                    if (comptime @import("build_options").enable_cuda) {
+                        if (store.streamedGgufDescriptor() != null)
+                            largest_upload = @max(largest_upload, @min(bank_bytes, @import("../ops/cuda/cuda_compute.zig").mapped_weight_upload_chunk_bytes));
+                    }
                 }
                 if (store.streamedGgufDescriptor() != null and
                     (std.mem.endsWith(u8, t.name, ".ffn_gate_up_exps.weight") or std.mem.endsWith(u8, t.name, ".ffn_down_exps.weight")))

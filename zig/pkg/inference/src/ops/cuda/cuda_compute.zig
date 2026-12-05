@@ -12227,15 +12227,21 @@ pub const CudaCompute = struct {
     }
 
     /// Keep an immutable BF16 weight bank on device across execution scopes.
-    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8) !CT {
+    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8) !CT {
         if (bytes.len == 0 or bytes.len % @sizeOf(u16) != 0) return error.InvalidShape;
         const count = bytes.len / @sizeOf(u16);
         const shape = try dupeShape(self.allocator, &.{@intCast(count)});
         errdefer self.allocator.free(shape);
         var compact = try allocRetainedDeviceBuffer(self, bytes.len);
         errdefer discardUnpublishedDeviceBuffer(self, &compact);
-        try copyFromHostTracked(self, compact, bytes);
-        try synchronizeAndDrainDeferredDeviceFrees(self);
+        if (mapping) |full| {
+            if (c_file.mappedSliceOffset(full, bytes) == null) return error.InvalidShape;
+            c_file.MmapRegion.adviseBytesSequential(bytes);
+            try copyMappedWeightChunks(self, compact, bytes);
+        } else {
+            try copyFromHostTracked(self, compact, bytes);
+            try synchronizeAndDrainDeferredDeviceFrees(self);
+        }
         return createTensorWithDType(self, compact, shape, count, .bf16);
     }
 
@@ -15218,15 +15224,19 @@ fn getDenseStreamWeight(self: *CudaCompute, name: []const u8) !?*CudaTensor {
 // particular, E4B's gather table is 2.3 GB: one pageable H2D transfer otherwise
 // faults that entire range alongside its full device allocation. Every slice
 // completes before its clean PTEs are discarded; file-cache bytes stay valid.
-const gemma4_mapped_upload_chunk_bytes: usize = 32 * 1024 * 1024;
+pub const mapped_weight_upload_chunk_bytes: usize = 32 * 1024 * 1024;
 fn copyMappedWeightFromHostTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8, mapping: ?[]const u8) !void {
     if (bytes.len > device.len) return error.InvalidCudaState;
     const proven_mapping = if (mapping) |full| c_file.mappedSliceOffset(full, bytes) != null else false;
-    if (self.capability_profile != .gemma4 or !self.gemma4_chunked_upload or !proven_mapping or bytes.len <= gemma4_mapped_upload_chunk_bytes)
+    if (self.capability_profile != .gemma4 or !self.gemma4_chunked_upload or !proven_mapping or bytes.len <= mapped_weight_upload_chunk_bytes)
         return copyFromHostTracked(self, device, bytes);
+    return copyMappedWeightChunks(self, device, bytes);
+}
+
+fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const count = @min(gemma4_mapped_upload_chunk_bytes, bytes.len - offset);
+        const count = @min(mapped_weight_upload_chunk_bytes, bytes.len - offset);
         const slice = bytes[offset..][0..count];
         const view = buffer_mod.DeviceBuffer{ .ptr = device.ptr + offset, .len = count, .borrowed = true };
         try copyFromHostTracked(self, view, slice);
@@ -71183,7 +71193,7 @@ test "Gemma4 CUDA projector cache preserves compact dtype and independent admiss
 test "Gemma4 CUDA chunked mapped uploads preserve bytes and reject short destinations" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const length = gemma4_mapped_upload_chunk_bytes + 137;
+    const length = mapped_weight_upload_chunk_bytes + 137;
     const input = try a.alloc(u8, length + 57);
     defer a.free(input);
     for (input, 0..) |*byte, i| byte.* = @truncate(i *% 29 +% (i >> 8));
