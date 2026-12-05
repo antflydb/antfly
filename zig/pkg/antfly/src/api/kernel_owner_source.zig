@@ -17051,10 +17051,22 @@ test "source owner privacy progress keeps writer and apply leases warm" {
         try std.testing.expect(!writer.entry.retired);
         try std.testing.expectEqual(@as(usize, 1), source.entries.items.len);
     }
+    const previous_descriptor = descriptor;
     resource.resource_version += 1;
     descriptor.indexes_json = try privacy.replaceResource(a, descriptor.indexes_json, resource);
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{}));
-    try std.testing.expect(writer.entry.retired);
+    // A semantic change closes admission immediately. The existing writer
+    // retains its physical owner until its own and deferred apply pins drain.
+    try std.testing.expect(writer.entry.catalog_drain_pending and !writer.entry.retired);
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", path, previous_descriptor, .shared, .resident, .{}));
+    writer.deinit();
+    ProvisionedKernelOwnerSource.lock(&source.mutex);
+    source.drainRetiredLocked(1, "docs");
+    source.mutex.unlock();
+    try std.testing.expectEqual(@as(usize, 0), source.ownerCountForTest());
+    var refreshed = try source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{});
+    defer refreshed.deinit();
+    try std.testing.expect(!refreshed.entry.catalog_drain_pending and !refreshed.entry.retired);
 }
 
 // A warm cut must remain usable even when no new allocation can succeed.
