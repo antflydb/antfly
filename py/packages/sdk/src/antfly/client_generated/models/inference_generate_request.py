@@ -42,8 +42,6 @@ class InferenceGenerateRequest:
         top_logprobs (int | Unset): Bounded alternatives per decoded token; retained evidence also has a hard byte
             ceiling. Default: 64.
         max_tokens (int | Unset): Maximum tokens to generate Default: 256. Example: 256.
-        reasoning_effort (float | str | Unset): Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh.
-            Inkling2 also accepts a numeric effort.
         temperature (float | Unset): Sampling temperature (0.0 = deterministic, higher = more random) Default: 0.0.
             Example: 0.7.
         top_p (float | Unset): Nucleus sampling probability Default: 0.0.
@@ -123,6 +121,8 @@ class InferenceGenerateRequest:
             - "none": Model will not call any tools
             - "required": Model must call at least one tool
             - object: Force a specific function to be called
+        reasoning_effort (float | str | Unset): Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh.
+            Inkling2 also accepts a numeric effort.
     """
 
     model: str
@@ -130,7 +130,6 @@ class InferenceGenerateRequest:
     logprobs: bool | Unset = False
     top_logprobs: int | Unset = 64
     max_tokens: int | Unset = 256
-    reasoning_effort: float | str | Unset = UNSET
     temperature: float | Unset = 0.0
     top_p: float | Unset = 0.0
     top_k: int | Unset = 0
@@ -159,6 +158,7 @@ class InferenceGenerateRequest:
     mode: InferenceGenerateRequestMode | Unset = UNSET
     compiled_target: InferenceGenerateRequestCompiledTarget | Unset = UNSET
     tool_choice: InferenceToolChoiceType0 | InferenceToolChoiceType1 | Unset = UNSET
+    reasoning_effort: float | str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -174,12 +174,6 @@ class InferenceGenerateRequest:
         top_logprobs = self.top_logprobs
 
         max_tokens = self.max_tokens
-
-        reasoning_effort: float | str | Unset
-        if isinstance(self.reasoning_effort, Unset):
-            reasoning_effort = UNSET
-        else:
-            reasoning_effort = self.reasoning_effort
 
         temperature = self.temperature
 
@@ -270,6 +264,12 @@ class InferenceGenerateRequest:
         else:
             tool_choice = self.tool_choice.to_dict()
 
+        reasoning_effort: float | str | Unset
+        if isinstance(self.reasoning_effort, Unset):
+            reasoning_effort = UNSET
+        else:
+            reasoning_effort = self.reasoning_effort
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -284,8 +284,6 @@ class InferenceGenerateRequest:
             field_dict["top_logprobs"] = top_logprobs
         if max_tokens is not UNSET:
             field_dict["max_tokens"] = max_tokens
-        if reasoning_effort is not UNSET:
-            field_dict["reasoning_effort"] = reasoning_effort
         if temperature is not UNSET:
             field_dict["temperature"] = temperature
         if top_p is not UNSET:
@@ -342,6 +340,8 @@ class InferenceGenerateRequest:
             field_dict["compiled_target"] = compiled_target
         if tool_choice is not UNSET:
             field_dict["tool_choice"] = tool_choice
+        if reasoning_effort is not UNSET:
+            field_dict["reasoning_effort"] = reasoning_effort
 
         return field_dict
 
@@ -371,13 +371,6 @@ class InferenceGenerateRequest:
         top_logprobs = d.pop("top_logprobs", UNSET)
 
         max_tokens = d.pop("max_tokens", UNSET)
-
-        def _parse_reasoning_effort(data: object) -> float | str | Unset:
-            if isinstance(data, Unset):
-                return data
-            return cast(float | str | Unset, data)
-
-        reasoning_effort = _parse_reasoning_effort(d.pop("reasoning_effort", UNSET))
 
         temperature = d.pop("temperature", UNSET)
 
@@ -514,13 +507,19 @@ class InferenceGenerateRequest:
 
         tool_choice = _parse_tool_choice(d.pop("tool_choice", UNSET))
 
+        def _parse_reasoning_effort(data: object) -> float | str | Unset:
+            if isinstance(data, Unset):
+                return data
+            return cast(float | str | Unset, data)
+
+        reasoning_effort = _parse_reasoning_effort(d.pop("reasoning_effort", UNSET))
+
         inference_generate_request = cls(
             model=model,
             messages=messages,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,
@@ -549,6 +548,7 @@ class InferenceGenerateRequest:
             mode=mode,
             compiled_target=compiled_target,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
         )
 
         inference_generate_request.additional_properties = d

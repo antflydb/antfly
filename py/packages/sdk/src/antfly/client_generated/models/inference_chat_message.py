@@ -32,17 +32,17 @@ class InferenceChatMessage:
             Message content. Supports two formats:
             - Simple string: "Hello, how are you?"
             - Array of content parts: [{"type": "text", "text": "Hello"}]
-        reasoning_content (str | Unset): Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
         tool_calls (list[ToolCall] | Unset): Tool calls made by the assistant (only for role=assistant)
         tool_call_id (str | Unset): ID of the tool call this message is responding to (only for role=tool)
+        reasoning_content (str | Unset): Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
     """
 
     role: InferenceRole
     extra_content: InferenceChatMessageExtraContent | Unset = UNSET
     content: list[ImageURLContentPart | MediaContentPart | SourceContentPart | TextContentPart] | str | Unset = UNSET
-    reasoning_content: str | Unset = UNSET
     tool_calls: list[ToolCall] | Unset = UNSET
     tool_call_id: str | Unset = UNSET
+    reasoning_content: str | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -85,8 +85,6 @@ class InferenceChatMessage:
         else:
             content = self.content
 
-        reasoning_content = self.reasoning_content
-
         tool_calls: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.tool_calls, Unset):
             tool_calls = []
@@ -95,6 +93,8 @@ class InferenceChatMessage:
                 tool_calls.append(tool_calls_item)
 
         tool_call_id = self.tool_call_id
+
+        reasoning_content = self.reasoning_content
 
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
@@ -107,12 +107,12 @@ class InferenceChatMessage:
             field_dict["extra_content"] = extra_content
         if content is not UNSET:
             field_dict["content"] = content
-        if reasoning_content is not UNSET:
-            field_dict["reasoning_content"] = reasoning_content
         if tool_calls is not UNSET:
             field_dict["tool_calls"] = tool_calls
         if tool_call_id is not UNSET:
             field_dict["tool_call_id"] = tool_call_id
+        if reasoning_content is not UNSET:
+            field_dict["reasoning_content"] = reasoning_content
 
         return field_dict
 
@@ -201,8 +201,6 @@ class InferenceChatMessage:
 
         content = _parse_content(d.pop("content", UNSET))
 
-        reasoning_content = d.pop("reasoning_content", UNSET)
-
         _tool_calls = d.pop("tool_calls", UNSET)
         tool_calls: list[ToolCall] | Unset = UNSET
         if _tool_calls is not UNSET:
@@ -214,13 +212,15 @@ class InferenceChatMessage:
 
         tool_call_id = d.pop("tool_call_id", UNSET)
 
+        reasoning_content = d.pop("reasoning_content", UNSET)
+
         inference_chat_message = cls(
             role=role,
             extra_content=extra_content,
             content=content,
-            reasoning_content=reasoning_content,
             tool_calls=tool_calls,
             tool_call_id=tool_call_id,
+            reasoning_content=reasoning_content,
         )
 
         inference_chat_message.additional_properties = d
