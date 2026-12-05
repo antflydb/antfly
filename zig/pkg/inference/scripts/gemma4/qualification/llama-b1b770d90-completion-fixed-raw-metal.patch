@@ -1,0 +1,63 @@
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include <clocale>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <ctime>
+ #include <fstream>
+@@ -95,6 +96,16 @@
+         return 1;
+     }
+ 
++    const bool qualification_raw = std::getenv("ANTFLY_QUALIFICATION_FIXED_RAW_GREEDY") != nullptr;
++    if (qualification_raw) {
++        if (params.n_predict <= 0 || params.sampling.temp != 0.0f || !params.sampling.ignore_eos) {
++            fprintf(stderr, "fixed raw greedy requires --temp 0 --ignore-eos and a positive token count\n");
++            return 1;
++        }
++        // Keep all logits eligible; fixed step count controls termination.
++        params.sampling.ignore_eos = false;
++        fprintf(stderr, "qualification_fixed_raw_greedy: EOG eligible, limit=%d\n", params.n_predict);
++    }
+     auto & sparams = params.sampling;
+ 
+     // save choice to use color for later
+@@ -284,6 +295,9 @@
+ 
+         LOG_DBG("prompt: \"%s\"\n", prompt.c_str());
+         LOG_DBG("tokens: %s\n", string_from(ctx, embd_inp).c_str());
++        fprintf(stderr, "qualification_prompt_ids:");
++        for (auto token : embd_inp) fprintf(stderr, " %d", (int) token);
++        fprintf(stderr, "\n");
+     }
+ 
+     // Should not run without any tokens
+@@ -665,6 +679,7 @@
+         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+ 
+             const llama_token id = common_sampler_sample(smpl, ctx, -1);
++            fprintf(stderr, "\nqualification_output_id %d\n", (int) id);
+ 
+             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
+ 
+@@ -774,7 +789,7 @@
+             }
+ 
+             // deal with end of generation tokens in interactive mode
+-            if (!waiting_for_first_input && llama_vocab_is_eog(vocab, common_sampler_last(smpl))) {
++            if (!qualification_raw && !waiting_for_first_input && llama_vocab_is_eog(vocab, common_sampler_last(smpl))) {
+                 LOG_DBG("found an EOG token\n");
+ 
+                 if (params.interactive) {
+@@ -925,7 +940,7 @@
+         }
+ 
+         // end of generation
+-        if (!embd.empty() && llama_vocab_is_eog(vocab, embd.back()) && !(params.interactive)) {
++        if (!qualification_raw && !embd.empty() && llama_vocab_is_eog(vocab, embd.back()) && !(params.interactive)) {
+             LOG(" [end of text]\n");
+             break;
+         }
