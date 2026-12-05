@@ -8400,7 +8400,10 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             defer compute.deinit();
             const device = try compute.deviceMemoryInfo();
             var budget = try admitDiffusionText(plan, opts, device.total_bytes);
-            if (budget.backendTotalBytes() > device.free_bytes) return error.MemoryBudgetExceeded;
+            if (budget.backendTotalBytes() > device.free_bytes) {
+                std.log.err("diffusion CUDA admission requires {d} bytes on the device, driver reports {d} free of {d}", .{ budget.backendTotalBytes(), device.free_bytes, device.total_bytes });
+                return error.MemoryBudgetExceeded;
+            }
             return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
         }
     } else if (comptime build_options.enable_metal) {
@@ -8427,6 +8430,10 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
     limits = mem.clampDiscreteDeviceLimits(limits, device_bytes, 0);
     limits = mem.clampUnifiedDeviceLimits(limits, capacity);
     var budget = mem.RunBudget.init(limits);
+    errdefer if (budget.last_denial != null) {
+        var message: [512]u8 = undefined;
+        std.log.err("diffusion admission: {s}", .{budget.lastDenialString(&message) catch "memory budget exceeded"});
+    };
     _ = try budget.tryReserveWeight(.host, plan.host_weights);
     _ = try budget.tryReserveWeight(.backend, plan.backend_weights);
     try budget.reserveEstimate(plan.request);
