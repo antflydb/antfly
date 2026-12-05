@@ -4998,10 +4998,11 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
             const cpu_ns: ?u64 = if (cpu_start != null and cpu_end != null and cpu_end.? >= cpu_start.?) cpu_end.? - cpu_start.? else null;
-            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={}", .{
+            std.log.info("dense checkpoint worker generation={} sequence={} kind={s} queue_ns={} admission_ns={} build_wall_ns={} build_thread_cpu_ns={?} readers_stage_ns={} success={} readers_staged={}", .{
                 self.segment_generation,      self.covered_source_sequence, @tagName(self.kind),
                 started_ns -| self.queued_ns, admitted_ns -| started_ns,    self.completed_ns -| admitted_ns,
                 cpu_ns,                       self.readers_stage_ns,        self.build_error == null,
+                self.staged_readers != null,
             });
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
@@ -5028,16 +5029,19 @@ const ExperimentalPostingCheckpointBuild = struct {
         if (built) |value| {
             self.staged = value.staged;
             self.result = value.result;
-            // Folding retains the base, but opening its directories and rebuilding
-            // admission still walks the base index. Prepare those readers off the writer.
-            if (((self.kind == .full and value.result.segment_len >= managedPostingIdleCheckpointWalBytes or self.kind == .compact_deltas) and
-                !postingCheckpointRunsInline(self.staging_store.storage)) or
+            // Even a small delta can block the writer on a cold directory or
+            // admission rebuild. Open its retained readers while the worker
+            // owns the sealed segment, before taking the publication lane.
+            if ((!postingCheckpointRunsInline(self.staging_store.storage) and
+                shouldStagePostingReaders(self.kind, value.result.segment_len)) or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_READERS") or
                 @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_STAGE_POSTING_REBASE"))
             {
                 const readers_started_ns = nowNs();
                 defer self.readers_stage_ns = nowNs() -| readers_started_ns;
-                self.stageReaders() catch |err| {
+                // Worker readers outlive the build and may be released by a query.
+                const read_alloc = if (builtin.is_test) self.owner_alloc else allocator();
+                self.stageReaders(read_alloc) catch |err| {
                     self.build_error = err;
                     return;
                 };
@@ -5048,15 +5052,19 @@ const ExperimentalPostingCheckpointBuild = struct {
     /// The immutable directory/index scan is independent of the writer's
     /// growing WAL. Keep it off the mutation lane, and retain its mappings
     /// until publication either validates them or discards this candidate.
-    fn stageReaders(self: *ExperimentalPostingCheckpointBuild) !void {
+    fn stageReaders(self: *ExperimentalPostingCheckpointBuild, read_alloc: Allocator) !void {
         if (self.staged_readers != null) return;
+        self.staged_readers = self.openReaders(read_alloc) catch |err| {
+            // Allocation pressure can be transient. Keep a sealed delta for
+            // ordinary installation after the worker releases its resources.
+            if (self.kind == .delta and (err == error.ResourceBudgetExceeded or err == error.OutOfMemory)) return;
+            return err;
+        };
+    }
+
+    fn openReaders(self: *ExperimentalPostingCheckpointBuild, read_alloc: Allocator) !*ExperimentalPostingReadGeneration {
         const staged = self.staged orelse return error.MissingPostingCheckpoint;
         const root = experimentalPostingRootState(self.source_generation) orelse return error.Corrupted;
-        // A caller's index allocator need not support concurrent mutations.
-        // Keep persistent worker-built readers on the process allocator; each
-        // root owns its allocator through the last query lease. Tests retain
-        // their checked allocator so staged/failing paths get leak coverage.
-        const read_alloc = if (builtin.is_test) self.owner_alloc else allocator();
         var opened = try self.staging_store.openStagedReadersReusing(
             read_alloc,
             staged,
@@ -5081,9 +5089,8 @@ const ExperimentalPostingCheckpointBuild = struct {
             state.deinit();
             read_alloc.destroy(state);
         }
-        self.staged_readers = try ExperimentalPostingReadGeneration.createRoot(read_alloc, state);
         state.inheritRowDebt(self.source_generation);
-        self.staged_readers.?.row_debt_deadline_ns = state.row_debt_deadline_ns;
+        return ExperimentalPostingReadGeneration.createRoot(read_alloc, state);
     }
 
     fn runRebase(self: *ExperimentalPostingCheckpointBuild) void {
@@ -5291,6 +5298,22 @@ pub const TopologyRebuildStats = struct {
     workspace_bytes: u64,
     elapsed_ns: u64,
 };
+
+fn shouldStagePostingReaders(kind: ExperimentalPostingCheckpointKind, written_bytes: u64) bool {
+    return switch (kind) {
+        .full => written_bytes >= managedPostingIdleCheckpointWalBytes,
+        .delta, .compact_deltas => true,
+    };
+}
+
+test "native posting stages delta readers independently of segment size" {
+    const limit = managedPostingIdleCheckpointWalBytes;
+    try std.testing.expect(shouldStagePostingReaders(.delta, 1));
+    try std.testing.expect(shouldStagePostingReaders(.delta, limit));
+    try std.testing.expect(!shouldStagePostingReaders(.full, limit - 1));
+    try std.testing.expect(shouldStagePostingReaders(.full, limit));
+    try std.testing.expect(shouldStagePostingReaders(.compact_deltas, 1));
+}
 
 fn postingCheckpointRunsInline(storage: lsm_backend.Storage) bool {
     return builtin.os.tag == .freestanding or storage.requiresForegroundPublication();
@@ -26981,9 +27004,19 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         }
         fn checkpoint(idx: *HBCIndex, kind: ExperimentalPostingCheckpointKind) !void {
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
-            idx.experimental_posting_checkpoint_build.?.awaitCompletion();
-            try idx.experimental_posting_checkpoint_build.?.stageReaders();
-            try std.testing.expect(idx.experimental_posting_checkpoint_build.?.staged_readers != null);
+            const build = idx.experimental_posting_checkpoint_build.?;
+            build.awaitCompletion();
+            if (kind == .full) try build.stageReaders(idx.alloc);
+            const readers = build.staged_readers orelse return error.TestMissingStagedReaders;
+            if (kind == .delta and idx.experimental_posting_write_store.?.deltaSegmentCount() == 0) {
+                // Retry the first delta's reader open under allocation pressure.
+                // The seal must still publish through the ordinary reader path.
+                readers.release();
+                build.staged_readers = null;
+                var failing = std.testing.FailingAllocator.init(idx.alloc, .{ .fail_index = 2 });
+                try build.stageReaders(failing.allocator());
+                try std.testing.expect(failing.has_induced_failure and build.staged_readers == null);
+            }
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         }
     };
@@ -27078,7 +27111,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(5, .{});
         if (idx.experimental_posting_checkpoint_build) |build| {
             build.awaitCompletion();
-            try build.stageReaders();
+            try build.stageReaders(idx.alloc);
             const staged = build.staged_readers.?;
             try std.testing.expectEqual(@as(u64, 4), staged.covered_source_sequence.load(.acquire));
             try std.testing.expect(staged.root.?.retained_segments[0].bytes().ptr == retained_base);
@@ -27105,6 +27138,9 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try std.testing.expect(idx.experimental_posting_write_store.?.wal_committed_bytes > 0);
         const after = idx.retainCurrentExperimentalPostingReadGeneration().?;
         defer after.release();
+        const published = &idx.experimental_posting_write_store.?;
+        try std.testing.expectEqual(published.wal_generation, after.wal_generation.load(.acquire));
+        try std.testing.expectEqual(published.wal_committed_bytes, after.wal_committed_bytes.load(.acquire));
         try std.testing.expectEqual(retained_base, experimentalPostingRootState(after).?.retained_segments[0].bytes().ptr);
         try std.testing.expectEqual(@as(?u64, 5), idx.experimentalPostingDurableAppliedSequence());
         try std.testing.expect((try idx.getMetadataInTxn(&pinned, 1)) == null);
@@ -27999,7 +28035,7 @@ test "native posting initial acceleration is distinct from later consolidation" 
         const fold = idx.experimental_posting_checkpoint_build.?;
         fold.awaitCompletion();
         defer idx.discardExperimentalPostingCheckpointBuild();
-        try fold.stageReaders();
+        try fold.stageReaders(idx.alloc);
         const staged = fold.staged_readers.?.root.?;
         var rows = staged.delta_scan_blocks.iterator();
         try std.testing.expect(staged.delta_scan_blocks.count() > 0);
@@ -31705,7 +31741,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
         fn checkpoint(idx: *HBCIndex, kind: ExperimentalPostingCheckpointKind) !void {
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, kind));
             idx.experimental_posting_checkpoint_build.?.awaitCompletion();
-            try idx.experimental_posting_checkpoint_build.?.stageReaders();
+            try idx.experimental_posting_checkpoint_build.?.stageReaders(idx.alloc);
             try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
         }
         fn check(idx: *HBCIndex, deleted: []const u64) !void {
@@ -31797,7 +31833,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .full));
             const concurrent_build = idx.experimental_posting_checkpoint_build.?;
             concurrent_build.awaitCompletion();
-            try concurrent_build.stageReaders();
+            try concurrent_build.stageReaders(idx.alloc);
             const PublishRace = struct {
                 index: *HBCIndex,
                 claimed: std.atomic.Value(bool) = .init(false),
@@ -31910,7 +31946,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
             try idx.persistExperimentalPostingSidecarAtAppliedSequence(67, .{});
             build.completed.store(true, .release);
             completion_gate = false;
-            try build.stageReaders();
+            try build.stageReaders(idx.alloc);
             // The old key remains as a small durable translation, not a copy
             // of the old payload. A newer WAL manifest must use the compact
             // rows even though it was written before their publication.
@@ -31981,7 +32017,7 @@ test "native posting row integration survives mutation checkpoint and reopen" {
                 try Fixture.check(&idx, &deleted);
                 pending.completed.store(true, .release);
                 held = false;
-                try pending.stageReaders();
+                try pending.stageReaders(idx.alloc);
                 const compact = (try pending.staged_readers.?.rowView(cycle_leaf)).?;
                 try std.testing.expectEqual(@as(usize, 1), compact.snapshot.chunk_count);
                 const serial = compact.snapshot.runs[0].chunk.serial;
@@ -36523,7 +36559,7 @@ fn testQuerySnapshotPublication(directory_mode: HBCConfig.CentroidDirectoryMode)
         try std.testing.expect(idx.captureQuerySnapshot() == null);
         try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .full));
         idx.experimental_posting_checkpoint_build.?.awaitCompletion();
-        try idx.experimental_posting_checkpoint_build.?.stageReaders();
+        try idx.experimental_posting_checkpoint_build.?.stageReaders(idx.alloc);
         try std.testing.expect(try idx.publishReadyExperimentalPostingCheckpointForRecovery());
     }
     var captured = idx.captureQuerySnapshot() orelse return error.MissingQuerySnapshot;

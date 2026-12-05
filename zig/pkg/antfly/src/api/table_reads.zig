@@ -241,6 +241,27 @@ fn benchQueryApiPhaseProfileEnabled() bool {
         std.c.getenv("ANTFLY_BENCH_QUERY_PROFILE_EVERY\x00") != null;
 }
 
+// One line per routed attempt, including an attempt that failed in preparation.
+// Benchmark diagnostics contain timings only, never query or tenant data.
+const RoutedQueryTimer = struct {
+    start: u64,
+    route_end: ?u64 = null,
+    prepare_end: ?u64 = null,
+
+    fn begin(profile: bool) ?RoutedQueryTimer {
+        return if (profile and benchQueryApiPhaseProfileEnabled()) .{ .start = platform_time.monotonicNs() } else null;
+    }
+
+    fn finish(self: RoutedQueryTimer) void {
+        const end = platform_time.monotonicNs();
+        const route = self.route_end orelse end;
+        const prepare = self.prepare_end orelse end;
+        std.debug.print("antfly_bench_routed_query route_us={d:.3} prepare_us={d:.3} execute_and_release_us={d:.3} total_us={d:.3}\n", .{
+            nsToUsFloat(route - self.start), nsToUsFloat(prepare - route), nsToUsFloat(end - prepare), nsToUsFloat(end - self.start),
+        });
+    }
+};
+
 const aggregationFullResultBudgetFromRaw = aggregation_plan.aggregationFullResultBudgetFromRaw;
 const default_aggregation_full_result_budget = aggregation_plan.default_aggregation_full_result_budget;
 const aggregationFullResultBudget = aggregation_plan.aggregationFullResultBudget;
@@ -5037,12 +5058,15 @@ pub const ProvisionedTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
+        var timing = RoutedQueryTimer.begin(req.profile);
+        defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
         try distributed_graph.validateIncomingStartIdentities(alloc, self.catalog, table_name, req);
         var routing_session = if (requiresAuthoritativeRoutingSession(req))
             try table_catalog.RoutingSession.init(alloc, self.catalog, queryRoutingDeadline(self.catalog, req))
         else
             try table_catalog.RoutingSession.initForRoute(alloc, self.catalog, table_name, .all_ranges, queryRoutingDeadline(self.catalog, req));
+        if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = self.*;
         routed_source.catalog = routing_session.catalog();
@@ -5050,6 +5074,7 @@ pub const ProvisionedTableReadSource = struct {
         var prepared = try routed.prepareRoutedSpanRead(alloc, table_name, "", "", .{ .search = req }, consistency, readPreparationKindForQuery(req));
         defer prepared.deinit();
         const group_ids = prepared.group_ids;
+        if (timing) |*timer| timer.prepare_end = platform_time.monotonicNs();
         if (group_ids.len == 0) return null;
         try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
         try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, routed.catalog, table_name, group_ids.len);
@@ -7693,12 +7718,15 @@ pub const HostedProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         var req = requested;
+        var timing = RoutedQueryTimer.begin(req.profile);
+        defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
         try distributed_graph.validateIncomingStartIdentities(alloc, hosted.catalog, table_name, req);
         var routing_session = if (requiresAuthoritativeRoutingSession(req))
             try table_catalog.RoutingSession.init(alloc, hosted.catalog, queryRoutingDeadline(hosted.catalog, req))
         else
             try table_catalog.RoutingSession.initForRoute(alloc, hosted.catalog, table_name, .all_ranges, queryRoutingDeadline(hosted.catalog, req));
+        if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
@@ -7715,6 +7743,7 @@ pub const HostedProvisionedTableReadSource = struct {
             req.prepared_read_table_id = route_snapshot.table_id;
         }
         const group_ids = route_snapshot.group_ids;
+        if (timing) |*timer| timer.prepare_end = platform_time.monotonicNs();
         if (group_ids.len == 0) return null;
         if (!(@import("builtin").is_test and self.testing_allow_non_global_graph_metric_fanout)) {
             try rejectNonGlobalGraphMetricFanout(group_ids.len, req);
