@@ -190,7 +190,7 @@ const PageablePlane = struct {
         return mapping;
     }
 
-    fn allocate(budget: *Budget, bytes: usize, admission: ?load_plan.PlaneHostAdmission) !?PageablePlane {
+    fn allocate(budget: *Budget, process_budget: *Budget, bytes: usize, admission: ?load_plan.PlaneHostAdmission) !?PageablePlane {
         // Managed loaders must have capacity for host-backed weights as well
         // as the GPU view. A denied optional reservation uses device storage.
         var host_lease: ?run_memory.AdmissionLease = if (admission) |policy| held: {
@@ -199,23 +199,31 @@ const PageablePlane = struct {
         } else null;
         defer if (host_lease) |*held| held.release();
         try budget.reserve(bytes);
+        process_budget.reserve(bytes) catch |err| {
+            budget.release(bytes);
+            return err;
+        };
         const mapping = prepare(bytes) orelse {
+            process_budget.release(bytes);
             budget.release(bytes);
             return null;
         };
         if (host_lease) |*held| held.retain(held.amounts) catch {
             std.posix.munmap(mapping);
+            process_budget.release(bytes);
             budget.release(bytes);
             return null;
         };
+        process_budget.allocatedWithPurpose(bytes, .model_cache);
         budget.allocatedWithPurpose(bytes, .model_cache);
         const owned: PageablePlane = .{ .bytes = mapping, .host_lease = host_lease };
         host_lease = null;
         return owned;
     }
 
-    fn release(self: *PageablePlane, budget: *Budget) void {
+    fn release(self: *PageablePlane, budget: *Budget, process_budget: *Budget) void {
         std.posix.munmap(self.bytes);
+        process_budget.freedWithPurpose(self.bytes.len, .model_cache);
         budget.freedWithPurpose(self.bytes.len, .model_cache);
         if (self.host_lease) |*held| held.release();
     }
@@ -224,15 +232,20 @@ const PageablePlane = struct {
 test "CUDA pageable expert plane charges its mapped allocation until retirement" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     var budget: PageablePlane.Budget = .{};
+    var process_budget: PageablePlane.Budget = .{};
     const bytes = 2 * std.heap.page_size_min;
     try budget.setLimit(bytes - 1);
-    try std.testing.expectError(error.CudaMemoryLimitExceeded, PageablePlane.allocate(&budget, bytes, null));
+    try std.testing.expectError(error.CudaMemoryLimitExceeded, PageablePlane.allocate(&budget, &process_budget, bytes, null));
     try std.testing.expectEqual(@as(usize, 0), budget.snapshot().live);
     try budget.setLimit(bytes);
-    try std.testing.expect((try PageablePlane.allocate(&budget, bytes, .{ .controller = null, .limits = .{} })) == null);
+    try process_budget.setLimit(bytes - 1);
+    try std.testing.expectError(error.CudaMemoryLimitExceeded, PageablePlane.allocate(&budget, &process_budget, bytes, null));
+    try std.testing.expectEqual(@as(usize, 0), budget.snapshot().live);
+    try process_budget.setLimit(bytes);
+    try std.testing.expect((try PageablePlane.allocate(&budget, &process_budget, bytes, .{ .controller = null, .limits = .{} })) == null);
     var controller: run_memory.AdmissionController = .{};
-    try std.testing.expect((try PageablePlane.allocate(&budget, bytes, .{ .controller = &controller, .limits = .{ .host_limit_bytes = bytes - 1 } })) == null);
-    var plane = (try PageablePlane.allocate(&budget, bytes, .{ .controller = &controller, .limits = .{ .host_limit_bytes = bytes } })) orelse return error.SkipZigTest;
+    try std.testing.expect((try PageablePlane.allocate(&budget, &process_budget, bytes, .{ .controller = &controller, .limits = .{ .host_limit_bytes = bytes - 1 } })) == null);
+    var plane = (try PageablePlane.allocate(&budget, &process_budget, bytes, .{ .controller = &controller, .limits = .{ .host_limit_bytes = bytes } })) orelse return error.SkipZigTest;
     try std.testing.expectEqual(bytes, controller.snapshot().host_weight_bytes);
     plane.bytes[0] = 11;
     plane.bytes[bytes - 1] = 29;
@@ -240,7 +253,9 @@ test "CUDA pageable expert plane charges its mapped allocation until retirement"
     try std.testing.expectEqual(bytes, active.live);
     try std.testing.expectEqual(bytes, active.physical_live);
     try std.testing.expectEqual(bytes, active.purpose_live[@backingInt(@import("allocation_budget.zig").OwnedPurpose.model_cache)]);
-    plane.release(&budget);
+    try std.testing.expectEqual(bytes, process_budget.snapshot().physical_live);
+    plane.release(&budget, &process_budget);
+    try std.testing.expectEqual(@as(usize, 0), process_budget.snapshot().live);
     const released = budget.snapshot();
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_weight_bytes);
     try std.testing.expectEqual(@as(usize, 0), released.physical_live);
@@ -582,7 +597,7 @@ const CudaA4bRuntime = struct {
                     // The driver does not own these pages. Do not unmap while
                     // an outstanding pack or projection could still use them.
                     if (!drained) platform.inference_process_supervisor.restartWorker();
-                    mapped.release(&compute.ctx.device_allocations);
+                    mapped.release(&compute.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations);
                 } else layer.prefill_planes.buffer.free(&compute.ctx);
             }
         }
@@ -11680,7 +11695,7 @@ pub const CudaCompute = struct {
                 const plane = &runtime.layers[layer].?.prefill_planes;
                 const layer_scope = if (layer < gate_up_start) down_only else plane_scope;
                 const bytes = layer_scope.layerBytes();
-                const mapped = if (allow_pageable_planes) try PageablePlane.allocate(&self.ctx.device_allocations, bytes, plane_host_admission) else null;
+                const mapped = if (allow_pageable_planes) try PageablePlane.allocate(&self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations, bytes, plane_host_admission) else null;
                 runtime.layers[layer].?.pageable_plane = mapped;
                 plane.* = .{ .scope = layer_scope, .buffer = if (mapped) |m| blk: {
                     pageable_plane_bytes += bytes;
