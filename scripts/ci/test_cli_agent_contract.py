@@ -401,6 +401,9 @@ def check_review_regressions(binary):
             str(result.stderr),
         )
 
+
+def check_store_root_proofs(binary):
+    diagnostic = {"error": "enrollment fixture"}
     # Synthetic, deterministic storage identity. No private production state or
     # external crypto executable is needed. The product verifies the Ed25519
     # pair while loading the checkpoint, then signs and verifies the proof.
@@ -1166,6 +1169,7 @@ def run(binary):
 
     check_sync_publication_errors(binary)
     check_review_regressions(binary)
+    check_store_root_proofs(binary)
 
     child = subprocess.Popen(
         [binary, "--agent", "capabilities"],
