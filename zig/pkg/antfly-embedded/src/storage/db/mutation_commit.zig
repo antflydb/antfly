@@ -463,6 +463,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         S.ownerField(self, "local_execution").*.row_policy_replication_outbox_pending.load(.acquire)) return error.PreparedReadSetChanged;
                 } else try self.ensureDurableReplicationStartupBarrier();
             }
+            var sync_targets: ManagedSyncTargets = .{};
+            defer sync_targets.deinit(S.ownerField(self, "alloc").*);
+            // Error delivery runs after mutation/apply guards and the foreground
+            // lease unwind, while the scoped target identities are still alive.
+            var replay_sequence: u64 = 0;
+            var replay_level: types.SyncLevel = .write;
+            var replay_durable = false;
+            var target_delivered = false;
+            var executor_delivered = false;
+            errdefer if (replay_durable and replay_sequence != 0) {
+                if (!target_delivered) notifyQueryVisibilityTargetAdvancedScoped(S.ownerField(self, "async_context").*, replay_sequence, sync_targets.target_identities, sync_targets.target_scope_known);
+                if (!executor_delivered and S.ownerField(self, "executor").*.hasWorkers()) notifyExecutorForSyncLevelWithDenseBulkDeferral(S.ownerField(self, "async_context").*, S.ownerField(self, "executor").*, replay_level, replay_sequence, sync_targets);
+                if (S.ownerField(self, "enrichment_runtime").*) |runtime| runtime.notifySequence(replay_sequence);
+                self.notifyResolverReplayRuntimes(replay_sequence);
+            };
             var replication_mutation = if (opts.checked_native_atomic) |checked| moved: {
                 const owned = checked.replication_owner.*;
                 checked.replication_owner.* = null;
@@ -2930,8 +2945,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 &write_buffers.owned_delete_keys,
             );
 
-            var sync_targets: ManagedSyncTargets = .{};
-            defer sync_targets.deinit(S.ownerField(self, "alloc").*);
             var split_shadow_ticket: ?u64 = null;
             var materialized_derived_batch: ?derived_types.DerivedBatch = null;
             defer if (materialized_derived_batch) |*materialized_batch| derived_types.deinitDerivedBatch(preparation_alloc, materialized_batch);
@@ -4863,10 +4876,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // below fails before the normal wait point, still wait here so
             // the ticket's heap state is freed and the apply order this
             // write was assigned is honored, surfacing the later error above it.
-            errdefer if (primary_ticket) |*ticket| ticket.wait() catch {};
-            // Same reasoning as `primary_ticket`'s errdefer immediately
-            // above, for the transaction-resolution commit's own ticket.
-            errdefer if (txn_ticket) |*ticket| ticket.wait() catch {};
+            if (transaction_applied.applied and append_derived_replay) {
+                replay_sequence = sequence;
+                replay_level = effective_req.sync_level;
+                replay_durable = primary_ticket == null and txn_ticket == null;
+            }
+            errdefer if (primary_ticket) |*ticket| {
+                if (ticket.wait()) |_| {
+                    replay_durable = true;
+                } else |_| {}
+            };
+            errdefer if (txn_ticket) |*ticket| {
+                if (ticket.wait()) |_| {
+                    replay_durable = true;
+                } else |_| {}
+            };
             if (inline_graph_publication) |prepared| prepared.markEnqueued();
             if (inline_sparse_publication) |prepared| prepared.markEnqueued();
             if (inline_dense_publication) |prepared| prepared.markEnqueued();
@@ -5036,6 +5060,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return err;
                 };
             }
+            replay_durable = true;
             if (opts.reprocess_sequence_out) |out| out.* = staged_reprocess_sequence;
             // WS4 phase 2: the primary commit is durable now, and every
             // inline text publication's mutations rode in that SAME
@@ -5156,7 +5181,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const continuation = if (execution_resources.replacementContinuationEligible(replacement_shape)) &replacement_continuation else null;
                 if (comptime @import("builtin").is_test) if (!finish_without_lane) if (execution_resources.test_before_indexed_resume) |test_hook|
                     test_hook.run(test_hook.ptr, continuation, committed_primary_sequence);
-                if (!finish_without_lane) _ = try hook.resume_after_indexed_wait.?(hook.ptr, false, continuation);
+                if (!finish_without_lane) _ = hook.resume_after_indexed_wait.?(hook.ptr, false, continuation) catch |err| {
+                    // Completion on a replacement belongs to the new runtime.
+                    if (err == error.EnrichmentSourceChanged) replay_durable = false;
+                    return err;
+                };
             }
             if (queued_index_publication and pending_identity_visibility_summary != null) {
                 try self.lockApplyForPortableRuntime();
@@ -5184,6 +5213,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     sync_targets.target_identities,
                     sync_targets.target_scope_known,
                 );
+            target_delivered = true;
             releaseReplicationMutationShared(&replication_mutation);
             if (builtin.is_test and opts.restore_staging != null and D.test_fail_restore_projection_apply.*) {
                 D.test_fail_restore_projection_apply.* = false;
@@ -5198,6 +5228,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 notifyExecutorForSyncLevelWithDenseBulkDeferral(S.ownerField(self, "async_context").*, S.ownerField(self, "executor").*, effective_req.sync_level, sequence, sync_targets);
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.executor_notify_ns, notify_executor_start_ns);
             }
+            executor_delivered = true;
             if (!opts.bypass_replication_write_gate) {
                 const replication_ctx = self.batchContext();
                 try deferred_replication_gates.waitForDurabilityAndAuthority(replication_ctx.replication_write_gate);

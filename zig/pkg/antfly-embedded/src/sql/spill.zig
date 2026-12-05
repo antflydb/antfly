@@ -810,9 +810,9 @@ pub const File = struct {
         const decoded: ?[]u8 = if (frame[24] & 2 != 0) blk: {
             const length = snappy.decodedLen(bytes) catch return error.InvalidSqlSpill;
             if (length > self.manager.max_record_bytes) return error.InvalidSqlSpill;
-            break :blk snappy.decode(a, bytes) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidSqlSpill,
+            break :blk snappy.decodeWithControl(a, bytes, self.manager) catch |err| switch (err) {
+                error.CorruptInput => return error.InvalidSqlSpill,
+                else => return err,
             };
         } else null;
         defer if (decoded) |value| a.free(value);
@@ -2635,9 +2635,9 @@ pub const JoinPayloads = struct {
             try self.file.readRaw(data_offset, encoded);
             const decoded_len = snappy.decodedLen(encoded) catch return error.InvalidSqlSpill;
             if (decoded_len > self.file.manager.max_record_bytes) return error.InvalidSqlSpill;
-            break :blk snappy.decode(owner.arena.allocator(), encoded) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return error.InvalidSqlSpill,
+            break :blk snappy.decodeWithControl(owner.arena.allocator(), encoded, self.file.manager) catch |err| switch (err) {
+                error.CorruptInput => return error.InvalidSqlSpill,
+                else => return err,
             };
         } else blk: {
             const encoded = try owner.arena.allocator().alloc(u8, @intCast(length));
@@ -3450,7 +3450,7 @@ pub const Sequential = struct {
             try file.readRaw(self.read_offset + header.len, encoded);
             const payload = if (header[16] != 0) blk: {
                 if (try snappy.decodedLen(encoded) > file.manager.max_record_bytes) return error.InvalidSqlSpill;
-                break :blk try snappy.decode(owned, encoded);
+                break :blk try snappy.decodeWithControl(owned, encoded, file.manager);
             } else encoded;
             if (std.hash.Wyhash.hash(0, payload) != std.mem.readInt(u64, header[8..16], .little)) return error.InvalidSqlSpill;
             var decoder: Decoder = .{ .borrow_compact = true, .manager = file.manager, .a = owned, .bytes = payload };
@@ -4190,7 +4190,7 @@ pub const Sequential = struct {
             try file.readRaw(physical.* + header.len, encoded);
             const payload = if (header[16] == 1) blk: {
                 if (try snappy.decodedLen(encoded) > file.manager.max_record_bytes) return error.InvalidSqlSpill;
-                break :blk try snappy.decode(owned, encoded);
+                break :blk try snappy.decodeWithControl(owned, encoded, file.manager);
             } else encoded;
             if (std.hash.Wyhash.hash(0, payload) != std.mem.readInt(u64, header[8..16], .little)) return error.InvalidSqlSpill;
             var json_scratch: JsonScratch = .{ .a = @import("memory_budget.zig").reclaimingAllocator(owned) };

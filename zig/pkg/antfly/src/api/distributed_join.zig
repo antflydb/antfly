@@ -2719,6 +2719,8 @@ const StatefulDistributedShuffleEngine = struct {
                 if (err == error.Cancelled) return error.Cancelled;
                 continue;
             };
+            errdefer if (out.result) |*result| result.deinit(self.alloc);
+            try self.ctx.ensureExecutionDeadline();
             try state.worker_attempts.append(self.alloc, .{
                 .partition_index = partition_index,
                 .worker_group_id = worker_group_id,
@@ -2797,6 +2799,8 @@ const StatefulDistributedShuffleEngine = struct {
                             continue;
                         return local_err;
                     };
+                    errdefer local_result.deinit(self.alloc);
+                    try self.ctx.ensureExecutionDeadline();
                     try coordinator.recordAttempt(self.alloc, finalizer_group_id, true);
                     try coordinator.finalizeResult(self.alloc, self.job_store, &local_result, finalizer_group_id, attempt, false);
                     return local_result;
@@ -2811,7 +2815,7 @@ const StatefulDistributedShuffleEngine = struct {
             if (response_opt) |response_value| {
                 var response = response_value;
                 defer response.deinit(self.alloc);
-                try coordinator.recordAttempt(self.alloc, finalizer_group_id, true);
+                try self.ctx.ensureExecutionDeadline();
                 var result = self.job_store.parseJoinPartitionResponse(self.alloc, response.json) catch |err| {
                     std.log.err("distributed join finalizer response parse failed finalizer_group_id={d} err={} body={s}", .{
                         finalizer_group_id,
@@ -2820,6 +2824,9 @@ const StatefulDistributedShuffleEngine = struct {
                     });
                     return err;
                 };
+                errdefer result.deinit(self.alloc);
+                try self.ctx.ensureExecutionDeadline();
+                try coordinator.recordAttempt(self.alloc, finalizer_group_id, true);
                 try coordinator.finalizeResult(self.alloc, self.job_store, &result, finalizer_group_id, attempt, false);
                 return result;
             }
@@ -3682,6 +3689,7 @@ fn dispatchJoinPartitionToWorker(
     if (partition_response_opt) |response_value| {
         var response = response_value;
         defer response.deinit(alloc);
+        try ctx.ensureExecutionDeadline();
         return job_store.parseJoinPartitionResponse(alloc, response.json) catch |err| {
             std.log.err("distributed join partition response parse failed worker_group_id={d} err={} body={s}", .{
                 worker_group_id,
@@ -4509,8 +4517,9 @@ fn loadRightJoinQueryAlloc(
     if (!explicit_right_limit and hits_ptr.items.len < total_hits) {
         if (query_value.* != .object) return error.InternalFailure;
         try putOwnedJsonField(alloc, &query_value.object, "limit", .{ .integer = @intCast(total_hits) });
+        const replacement = try executeRightJoinQueryParsedAlloc(ctx, alloc, source, join, query_value.*, nested_foreign_leaf_join);
         parsed.deinit();
-        parsed = try executeRightJoinQueryParsedAlloc(ctx, alloc, source, join, query_value.*, nested_foreign_leaf_join);
+        parsed = replacement;
         hits_ptr = try queryHitsArrayPtr(&parsed.value);
     }
 
@@ -4554,11 +4563,16 @@ fn executeRightJoinQueryParsedAlloc(
             return err;
         };
         defer right_result.deinit(alloc);
+        try ctx.ensureExecutionDeadline();
         break :blk try alloc.dupe(u8, right_result.json);
     };
     defer alloc.free(right_json);
 
-    return std.json.parseFromSlice(std.json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
+    try ctx.ensureExecutionDeadline();
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
+    errdefer parsed.deinit();
+    try ctx.ensureExecutionDeadline();
+    return parsed;
 }
 
 fn applyNestedJoinToRightHits(
@@ -9725,4 +9739,140 @@ test "distributed join lookup partition benchmark" {
         }
     }
     std.debug.print("JOIN_PARTITION_BENCH rows={d} groups={d} repeated_ns={any} partitioned_ns={any}\n", .{ row_count, group_count, repeated_ns, partitioned_ns });
+}
+
+test "distributed join rejects a delayed socket worker reply after the original request ends" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const httpx = @import("httpx");
+    const Fixture = struct {
+        const Self = @This();
+        const Mode = enum { cancel, timeout };
+        const partial = "{\"responses\":[{\"hits\":{\"total\":{\"value\":2,\"relation\":\"exact\"},\"hits\":[{\"_id\":\"a\",\"_source\":{}}]}}]}";
+        io: std.Io,
+        address: std.Io.net.IpAddress,
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(usize) = .init(0),
+        now_ns: std.atomic.Value(u64) = .init(0),
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn handle(self: *@This(), ctx: *httpx.Context) !httpx.Response {
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            return ctx.text(partial);
+        }
+
+        fn now(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.now_ns.load(.acquire);
+        }
+
+        fn plain(ptr: *anyopaque, alloc: std.mem.Allocator, _: table_reads.TableReadSource, _: []const u8, _: []const u8, _: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // The adapter converts this fixture's clock to the native query
+            // clock before handing the absolute deadline to transport.
+            try std.testing.expect(deadline != null);
+            try std.testing.expect(cancellation != null);
+            var socket = try httpx.Socket.connect(self.address, self.io);
+            defer socket.close();
+            try socket.setRecvTimeout(5_000);
+            try socket.sendAll("GET /worker HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+            var response: [8192]u8 = undefined;
+            var used: usize = 0;
+            while (true) {
+                if (used == response.len) return error.TestUnexpectedResult;
+                const received = try socket.recv(response[used..]);
+                if (received == 0) break;
+                used += received;
+            }
+            const start = (std.mem.indexOf(u8, response[0..used], "\r\n\r\n") orelse return error.TestUnexpectedResult) + 4;
+            return .{ .json = try alloc.dupe(u8, response[start..used]) };
+        }
+
+        const Coordinator = struct {
+            fixture: *Self,
+            result_error: ?anyerror = null,
+            published: bool = false,
+
+            fn run(self: *@This()) void {
+                const join = SupportedJoinRequest{
+                    .right_table = @constCast("right"),
+                    .left_field = @constCast("left_id"),
+                    .right_field = @constCast("right_id"),
+                };
+                var query_value = std.json.Value{ .object = std.json.ObjectMap.empty };
+                const ctx = JoinContext{
+                    .ptr = self.fixture,
+                    .vtable = &.{
+                        .acquire_planning = undefined,
+                        .execute_plain_query = Self.plain,
+                        .execute_query_dispatch = undefined,
+                        .build_owned_search_request = undefined,
+                        .ensure_foreign_registry = undefined,
+                        .monotonic_now_ns = Self.now,
+                    },
+                    .execution_deadline_ns = 100,
+                    .cancellation = CancellationToken.fromAtomic(&self.fixture.cancelled),
+                };
+                var loaded = loadRightJoinQueryAlloc(ctx, undefined, std.testing.allocator, undefined, join, &query_value, false, .{}) catch |err| {
+                    self.result_error = err;
+                    return;
+                };
+                defer loaded.deinit();
+                self.published = true;
+            }
+        };
+
+        fn runMode(mode: Mode) !void {
+            const alloc = std.testing.allocator;
+            var server_io = std.Io.Threaded.init(alloc, .{});
+            defer server_io.deinit();
+            var client_io = std.Io.Threaded.init(alloc, .{});
+            defer client_io.deinit();
+            var server = httpx.Server.initWithConfig(alloc, server_io.io(), .{ .host = "127.0.0.1", .port = 0, .max_connections = 2, .max_request_tasks = 2 });
+            defer server.deinit();
+            var fixture = Self{ .io = client_io.io(), .address = undefined };
+            try server.get("/worker", httpx.Handler.bind(&fixture, Self.handle));
+            var listener = httpx.ListenerTask.init(&server);
+            try listener.start();
+            defer {
+                fixture.release.store(true, .release);
+                listener.requestStop();
+                listener.join() catch {};
+            }
+            fixture.address = server.boundAddress() orelse return error.TestUnexpectedResult;
+            var coordinator = Coordinator{ .fixture = &fixture };
+            var future = try client_io.io().concurrent(Coordinator.run, .{&coordinator});
+            var awaited = false;
+            defer if (!awaited) {
+                fixture.release.store(true, .release);
+                future.await(client_io.io());
+            };
+            for (0..5_000) |_| {
+                if (fixture.entered.load(.acquire)) break;
+                try client_io.io().sleep(.fromMilliseconds(1), .awake);
+            }
+            try std.testing.expect(fixture.entered.load(.acquire));
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls.load(.acquire));
+            switch (mode) {
+                .cancel => fixture.cancelled.store(true, .release),
+                .timeout => fixture.now_ns.store(100, .release),
+            }
+            fixture.release.store(true, .release);
+            future.await(client_io.io());
+            awaited = true;
+            try std.testing.expectEqual(if (mode == .cancel) error.Cancelled else error.Timeout, coordinator.result_error orelse return error.TestUnexpectedResult);
+            try std.testing.expect(!coordinator.published);
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls.load(.acquire));
+            for (0..5_000) |_| {
+                if (server.runtimeStats().active_connections == 0 and server.runtimeStats().active_requests == 0) break;
+                try client_io.io().sleep(.fromMilliseconds(1), .awake);
+            }
+            try std.testing.expectEqual(@as(usize, 0), server.runtimeStats().active_connections);
+            try std.testing.expectEqual(@as(usize, 0), server.runtimeStats().active_requests);
+        }
+    };
+    try Fixture.runMode(.cancel);
+    try Fixture.runMode(.timeout);
 }

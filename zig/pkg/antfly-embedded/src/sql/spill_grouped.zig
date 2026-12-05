@@ -729,7 +729,9 @@ pub const Grouped = struct {
         defer bitmap.deinit();
         var distinct_ordinal: u64 = 0;
         var bitmap_ordinal: u64 = 0;
-        while (true) {
+        var reduced: usize = 0;
+        while (true) : (reduced += 1) {
+            if (reduced % 64 == 0) try self.sort.manager.check();
             ordinal = @min(ordinal, row.ordinal);
             if (row.values.len == 0) return error.InvalidSqlSpill;
             if (row.values[0].value == .integer) {
@@ -813,7 +815,9 @@ pub const Grouped = struct {
             var current = std.heap.ArenaAllocator.init(self.a);
             defer current.deinit();
             var last: ?[]const Datum = null;
-            while (true) {
+            var scanned: usize = 0;
+            while (true) : (scanned += 1) {
+                if (scanned % 64 == 0) try self.sort.manager.check();
                 _ = current.reset(.free_all);
                 const record = (try distinct.next(current.allocator())) orelse break;
                 if (last) |prior| if (try same(prior, record.keys)) continue;
@@ -832,7 +836,9 @@ pub const Grouped = struct {
             var current = std.heap.ArenaAllocator.init(self.a);
             defer current.deinit();
             var last: ?struct { slot: usize, key: i64, bits: u64 } = null;
-            while (true) {
+            var scanned: usize = 0;
+            while (true) : (scanned += 1) {
+                if (scanned % 64 == 0) try self.sort.manager.check();
                 _ = current.reset(.free_all);
                 const record = (try bitmap.next(current.allocator())) orelse break;
                 const slot: usize = @intCast(record.keys[0].value.integer);
@@ -1252,5 +1258,41 @@ test "SQL bitmap DISTINCT spill unions words with scalar and generic partials" {
         // One of every ingress form still crosses the external merge path.
         // Enumerate its allocations once; the stress run covers repeated runs.
         try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, bitmapSpillScenario, .{ exact, @as(usize, 1) });
+    }
+}
+
+test "SQL sorted hot group checks cancellation inside one resident group" {
+    const Fixture = struct {
+        remaining: ?usize = null,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.remaining) |*left| {
+                if (left.* == 0) return error.QueryCanceled;
+                left.* -= 1;
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |cancel| {
+        var fixture: Fixture = .{};
+        var manager: spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = Fixture.check };
+        defer manager.deinit();
+        var group = try Grouped.init(a, &manager, &.{.{ .kind = .count }}, 1, 4 * 1024 * 1024);
+        group.partitioned = false;
+        defer group.deinit();
+        const key = Datum.json(.{ .integer = 7 });
+        for (0..256) |i| try group.add(&.{key}, &.{key}, i);
+        try group.sort.finish();
+        try std.testing.expectEqual(@as(usize, 0), group.sort.output_count);
+        var out = std.heap.ArenaAllocator.init(a);
+        defer out.deinit();
+        if (cancel) {
+            fixture.remaining = 1;
+            try std.testing.expectError(error.QueryCanceled, group.next(out.allocator()));
+            try std.testing.expectEqual(@as(usize, 0), group.output_count);
+        } else {
+            const result = (try group.next(out.allocator())).?;
+            try std.testing.expectEqual(@as(i64, 256), result.aggregates[0].value.integer);
+        }
     }
 }
