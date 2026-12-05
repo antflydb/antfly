@@ -199,24 +199,20 @@ const Fixed = struct {
         self.values.deinit(a);
         self.scales.deinit(a);
     }
-    /// Scalar adapters borrow their result from the consumer's region. Shared
-    /// indexes must never grow persistent per-row NUMERIC memo tables on reads.
-    fn scratchCell(self: Fixed, a: A, row: usize) !Datum {
+    /// Construct a number in the caller's arena without changing the read cache.
+    fn materialize(self: Fixed, a: A, row: usize) !*const @import("numeric/value.zig").Value {
         var context: @import("numeric/value.zig").Context = .{ .alloc = a };
         var owned = try @import("numeric/value.zig").fromScaledInteger(&context, self.values.items[row], self.scales.items[row]);
         errdefer owned.deinit();
         const number = try a.create(@import("numeric/value.zig").Value);
         number.* = owned.value;
-        return Datum.typedNumeric(number);
+        return number;
     }
     fn cell(self: Fixed, a: A, row: usize) !Datum {
         if (self.cells.get(row)) |number| return Datum.typedNumeric(number);
-        var context: @import("numeric/value.zig").Context = .{ .alloc = a };
-        var owned = try @import("numeric/value.zig").fromScaledInteger(&context, self.values.items[row], self.scales.items[row]);
-        errdefer owned.deinit();
-        const number = try a.create(@import("numeric/value.zig").Value);
-        number.* = owned.value;
-        try self.cells.put(a, row, number);
+        try self.cells.ensureUnusedCapacity(a, 1);
+        const number = try self.materialize(a, row);
+        self.cells.putAssumeCapacity(row, number);
         return Datum.typedNumeric(number);
     }
 };
@@ -631,8 +627,10 @@ const Column = struct {
             // Widen once, retaining exact display scales and SQL NULLs.
             try self.numerics.ensureTotalCapacity(a, row);
             for (0..row) |i| {
-                const prior = if (self.isNull(i)) Datum{} else try fixed.cell(owned, i);
-                self.numerics.appendAssumeCapacity(if (prior.numeric != null) (try @import("operators.zig").cloneDatum(owned, prior)).numeric else null);
+                // Values converted in the store arena already have the required
+                // lifetime. Reuse previously read cells without growing their cache.
+                const number = if (self.isNull(i)) null else fixed.cells.get(i) orelse try fixed.materialize(owned, i);
+                self.numerics.appendAssumeCapacity(number);
             }
             fixed.deinit(a);
             self.fixed = null;
@@ -1268,7 +1266,7 @@ pub const Store = struct {
         if (self.columns[column].fixed) |fixed| {
             if (self.shared_reads) {
                 if (self.columns[column].isNull(index)) return .{};
-                return fixed.scratchCell(a, index);
+                return Datum.typedNumeric(try fixed.materialize(a, index));
             }
             const owner = @constCast(self);
             while (!owner.reader_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -1545,7 +1543,11 @@ fn nativeFixedScenario(a: A) !void {
     try std.testing.expectEqualStrings("1.2300", try @import("numeric/value.zig").format(&context, before.numeric.?.*));
     var work: @import("array/value.zig").Budget = .{};
     const wide = try scalar.numericTextLeaky(sa, "1e100", &work);
+    const read_cache = store.columns[0].fixed.?.cells;
+    const cached_rows = read_cache.count();
     _ = try store.append(&.{wide});
+    try std.testing.expectEqual(cached_rows, read_cache.count());
+    try std.testing.expectEqual(before.numeric, store.columns[0].numerics.items[0]);
     try std.testing.expect(store.columns[0].fixed == null);
     try std.testing.expectEqualStrings("1.2300", try @import("numeric/value.zig").format(&context, (try store.cell(budget.allocator(), 0, 0)).numeric.?.*));
     try std.testing.expect((try store.cell(budget.allocator(), 2, 0)).sql_null);

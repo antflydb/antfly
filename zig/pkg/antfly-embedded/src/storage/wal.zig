@@ -763,20 +763,20 @@ pub const WAL = struct {
 
         var entries = std.ArrayListUnmanaged(WalEntry).empty;
         defer entries.deinit(alloc);
+        errdefer for (entries.items) |entry| alloc.free(entry.data);
 
         var cur = try txn.cursor();
         defer cur.close();
 
         const start_key = std.mem.toBytes(std.mem.nativeToBig(u64, from_lsn));
         var maybe_entry = try cur.seekAtOrAfter(&start_key);
-        if (maybe_entry == null) return try alloc.dupe(WalEntry, entries.items);
-
         while (maybe_entry) |entry| {
             if (entry.key.len != 8) break;
             const lsn = std.mem.readInt(u64, entry.key[0..8], .big);
             const decoded = decodeWalValue(entry.value);
             if (decoded) |data| {
-                try entries.append(alloc, .{
+                try entries.ensureUnusedCapacity(alloc, 1);
+                entries.appendAssumeCapacity(.{
                     .lsn = lsn,
                     .data = try alloc.dupe(u8, data),
                 });
@@ -787,7 +787,7 @@ pub const WAL = struct {
             maybe_entry = try cur.next();
         }
 
-        return try alloc.dupe(WalEntry, entries.items);
+        return entries.toOwnedSlice(alloc);
     }
 
     /// Read one retained entry by exact LSN. Caller owns the returned data.
