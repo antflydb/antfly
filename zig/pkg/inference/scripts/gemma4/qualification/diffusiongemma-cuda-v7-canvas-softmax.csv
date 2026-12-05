@@ -1,0 +1,3 @@
+program,threads,rep,bf16_words,bf16_different,f32_different,ms
+antfly_row_softmax_f32_vec4_block1024,1024,0,67108864,0,0,4.744671821594238
+antfly_row_softmax_f32_vec4_block1024,1024,1,67108864,0,0,4.8230719566345215
