@@ -1416,6 +1416,7 @@ const LayoutTextRun = struct {
     y: f64,
     font_size: f64,
     horizontal_scale: f64,
+    font_index: ?u16 = null,
     a: f64 = 1,
     b: f64 = 0,
     c: f64 = 0,
@@ -19733,6 +19734,7 @@ fn appendTextRunDecodedString(
             errdefer alloc.free(text);
             try layout_out.append(alloc, .{
                 .text = text,
+                .font_index = if (state.current_font_index) |idx| @intCast(idx) else null,
                 .x = position[0],
                 .y = position[1],
                 .font_size = state.font_size,
@@ -20369,6 +20371,7 @@ fn propagateSemanticTextSpans(runs: anytype, spans: []SemanticTextSpan, items: [
         if (index % 256 == 0) try cancellation.check();
         if (item.semantic_span_index == no_semantic_span) {
             runs[item.source_index].output_span = item.output_span;
+            runs[item.source_index].policy_excluded = item.policy_excluded;
         } else spans[item.semantic_span_index].output_span = item.output_span;
     }
     for (runs, 0..) |*run, index| {
@@ -21439,6 +21442,24 @@ fn reconstructTextFromRunsCancelableAlloc(alloc: Allocator, runs: anytype, cance
     return reconstructTextItemsCancelableAlloc(alloc, runs, runs, &.{}, cancellation);
 }
 
+// Recognize adjacent overpainting in independent text objects. Small intentional
+// kerning, invisible OCR layers, semantic replacements and nearby cells retain
+// their own text. The first paint supplies the public region and byte span.
+fn duplicateVisiblePaint(first: anytype, second: @TypeOf(first), last_paint: usize) bool {
+    if (first.text_object_id == null or second.text_object_id == null or first.text_object_id == second.text_object_id or
+        first.semantic_span_index != no_semantic_span or second.semantic_span_index != no_semantic_span or
+        first.render_mode != 0 or second.render_mode != 0 or first.vertical or second.vertical or
+        first.alpha != 255 or second.alpha != 255 or first.group_alpha != 255 or second.group_alpha != 255 or
+        !first.ancestor_groups_visible or !second.ancestor_groups_visible or !std.meta.eql(first.clip_box, second.clip_box) or
+        first.font_index == null or first.font_index != second.font_index or first.font_size != second.font_size or
+        first.a != second.a or first.b != second.b or first.c != second.c or first.d != second.d or
+        first.advance_width != second.advance_width or first.horizontal_scale != second.horizontal_scale or
+        last_paint >= second.paint_order or second.paint_order - last_paint != 1) return false;
+    const tolerance = @min(1.25, @min(@abs(first.font_size) * textRunVerticalScale(first) * 0.10, @abs(first.advance_width) * textRunAxisLength(first) * 0.15));
+    return tolerance > 0 and @abs(first.x - second.x) <= tolerance and @abs(first.y - second.y) <= tolerance and
+        std.mem.eql(u8, first.text, second.text);
+}
+
 fn reconstructTextItemsCancelableAlloc(alloc: Allocator, runs: anytype, source_runs: anytype, spans: []const SemanticTextSpan, cancellation: CancellationProbe) ![]u8 {
     try cancellation.check();
     clearTextRunOutputSpans(runs);
@@ -21449,6 +21470,7 @@ fn reconstructTextItemsCancelableAlloc(alloc: Allocator, runs: anytype, source_r
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
     var previous_index: ?usize = null;
+    var last_paint: usize = 0;
     var deleted_content = false;
     var deletion_exit_index: ?usize = null;
     for (ordered_indices, 0..) |run_index, emitted_index| {
@@ -21469,6 +21491,11 @@ fn reconstructTextItemsCancelableAlloc(alloc: Allocator, runs: anytype, source_r
             continue;
         }
         if (previous_index) |prior_index| {
+            if (!deleted_content and duplicateVisiblePaint(runs[prior_index], run.*, last_paint)) {
+                run.policy_excluded = true;
+                last_paint = run.paint_order;
+                continue;
+            }
             const prior = textRunExitGeometry(runs[prior_index], source_runs, spans);
             const bridges_deletion = deleted_content and if (deletion_exit_index) |index|
                 textRunsShareLine(textRunExitGeometry(runs[index], source_runs, spans), run.*)
@@ -21518,6 +21545,7 @@ fn reconstructTextItemsCancelableAlloc(alloc: Allocator, runs: anytype, source_r
         const end = out.items.len;
         if (start < end) run.output_span = .{ .start = start, .end = end };
         previous_index = run_index;
+        last_paint = run.paint_order;
         deleted_content = false;
         deletion_exit_index = null;
     }
@@ -40402,5 +40430,33 @@ test "bounded xref correction requires the final revision and never recovers an 
         const torn = try std.mem.concat(a, u8, &.{ data, suffix });
         defer a.free(torn);
         try std.testing.expectError(error.MissingPdfEof, Reader.init(a, torn));
+    }
+}
+
+test "untagged synthetic bold keeps one citation and separate table cells" {
+    const a = std.testing.allocator;
+    const data = try buildTextOrderingTestPdfAlloc(a,
+        \\BT /F1 12 Tf 40 150 Td (TOTAL) Tj ET
+        \\BT /F1 12 Tf 40.5 150 Td (TOTAL) Tj ET
+        \\BT /F1 12 Tf 41 150 Td (TOTAL) Tj ET
+        \\BT /F1 12 Tf 210 150 Td (TOTAL) Tj ET
+        \\
+    );
+    defer a.free(data);
+    var reader = try Reader.init(a, data);
+    defer reader.deinit();
+    var analysis = try reader.extractPageTextAnalysisAlloc(1);
+    defer analysis.deinit(a);
+    const text = try reader.extractPageTextAlloc(1);
+    defer a.free(text);
+    try std.testing.expectEqualStrings(text, analysis.text);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "TOTAL"));
+    try std.testing.expectEqual(@as(usize, 4), analysis.runs.len);
+    for (analysis.runs, 0..) |run, i| {
+        if (i == 0 or i == 3) {
+            const span = run.output_span orelse return error.MissingCitation;
+            try std.testing.expectEqualStrings("TOTAL", text[span.start..span.end]);
+            try std.testing.expectEqual(@as(f64, if (i == 0) 40 else 210), run.x);
+        } else try std.testing.expect(run.policy_excluded and run.output_span == null);
     }
 }

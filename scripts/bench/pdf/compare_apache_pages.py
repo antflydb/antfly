@@ -122,6 +122,10 @@ def compare(java, binary, jars, out, tessdata=None):
                 multilingual_page(),
                 [LOGICAL_LINE + " Invoice 391.62 café TOTAL"],
             ),
+            "untagged-overlay": (
+                multilingual_page(untagged=True),
+                [LOGICAL_LINE + " Invoice 391.62 café TOTAL cafe\u0301 TOTAL TOTAL"],
+            ),
             "mixed": (mixed_page("mixed"), [HEADER]),
             "tagged-fallback": (
                 tagged_page("loose"),
@@ -196,6 +200,18 @@ def compare(java, binary, jars, out, tessdata=None):
                 assert (
                     span["output_bounds"] and span["run_end"] - span["run_start"] == 2
                 )
+        if case == "untagged-overlay":
+            [page] = analyzed
+            base, accent, left, overprint, right = page["runs"][-5:]
+            assert base["span"]["end"] == accent["span"]["start"]
+            assert (
+                page["text"]
+                .encode()[base["span"]["start"] : accent["span"]["end"]]
+                .decode()
+                == "cafe\u0301"
+            )
+            assert overprint["span"] is None and left["bbox"][2] < right["bbox"][0]
+            assert page["text"].endswith("TOTAL TOTAL\n")
         elapsed = {
             "antfly": time.monotonic() - started,
             "tika": tika_seconds,
@@ -223,6 +239,12 @@ def compare(java, binary, jars, out, tessdata=None):
                     expected_behavior = [" ".join(p.split()) for p in extracted] == [
                         apache_line + " Invoice 391.62 café TOTAL"
                     ]
+            if case == "untagged-overlay" and name != "antfly":
+                ending = "TOTALTOTAL TOTAL" if name == "tika" else "TOTAL TOTAL"
+                expected_behavior = [" ".join(p.split()) for p in extracted] == [
+                    "𐐷 cafe\u0301 ةيبرعلا (A12) תירבע Invoice 391.62 café TOTAL cafe\u0301 "
+                    + ending
+                ]
             if case == "opposite-order":
                 ordered = "Bottom Top" if name != "pdfbox-position" else "Top Bottom"
                 expected_behavior = [" ".join(p.split()) for p in extracted] == [
@@ -246,6 +268,9 @@ def compare(java, binary, jars, out, tessdata=None):
         "cases": report,
     }
 
+    from qualify_render_geometry import compare as compare_geometry
+
+    result["render_geometry"] = compare_geometry(binary, java, jars["pdfbox"], out)
     if tessdata is not None:
         from qualify_pages import recognize
 
@@ -293,7 +318,8 @@ if __name__ == "__main__":
     print(json.dumps(result, indent=2))
     raise SystemExit(
         int(
-            any(
+            not all(v["passed"] for v in result["render_geometry"].values())
+            or any(
                 not row["expected_behavior"]
                 for case in result["cases"].values()
                 for row in case["engines"].values()

@@ -600,3 +600,132 @@ def test_tagged_form_fallback_keeps_search_and_citations(
         )["responses"][0]["hits"]["hits"]
         assert {hit["_id"] for hit in hits} == {f"native-{page_no}", f"trial-{page_no}"}
         assert all(hit["_source"]["page_number"] == page_no for hit in hits)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_PDF_TAGGED_WORD") or not os.getenv("ANTFLY_PDF_BENCH_BIN"),
+    reason="requires pinned W3C PDF and native benchmark",
+)
+@pytest.mark.reuse_antfly_process
+def test_tagged_page_seed_reaches_native_chunks_and_search(
+    stateful_api, tmp_path, monkeypatch
+):
+    import hashlib
+    from test_artifacts import _provision_artifact_full_text, _manifest_ready
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "scripts/bench/pdf")
+    )
+    from qualify_pages import analyze
+    from tagged_order_trial import tagged_order
+    from page_fixtures import tagged_page
+
+    api = stateful_api
+    table = f"tagged_chunks_{time.time_ns()}"
+    api.create_table(table, num_shards=1)
+    _provision_artifact_full_text(api, table, chunk_size=40)
+    word = Path(os.environ["ANTFLY_PDF_TAGGED_WORD"]).read_bytes()
+    assert (
+        hashlib.sha256(word).hexdigest()
+        == "9a3a38c444fa165d2b33af41fb2c90502c52def5c560f5d543afe01d937d6e80"
+    )
+    for key, data, literal in (
+        ("word", word, "2. Nulla malesuada"),
+        ("accounts", tagged_page("complete"), "1042.75"),
+        ("native", tagged_page("complete"), "1042.75"),
+        ("fallback", tagged_page("loose"), "Loose footnote 17"),
+    ):
+        r, native = analyze(os.environ["ANTFLY_PDF_BENCH_BIN"], tmp_path, key, data)
+        candidate, status = tagged_order(r, r.pages[0], native)
+        if key == "fallback":
+            assert candidate is native
+        else:
+            assert status == "accepted"
+        if key == "native":
+            candidate = native
+        text = candidate["text"]
+        start = text.encode().index(literal.encode())
+        end = start + len(literal.encode())
+        spans = [r for r in candidate["runs"] if r["span"]]
+        regions = [
+            {"span": [s["span"]["start"], s["span"]["end"]], "bbox": s["bbox"]}
+            for s in spans
+        ]
+        hits = [s for s in regions if s["span"][0] < end and s["span"][1] > start]
+        assert hits
+        if key == "accounts":
+            assert text.index("West account") < start < text.index("East account")
+        if key == "word":
+            assert all(s["bbox"][0] > 300 for s in hits)
+        unit = {
+            "page_number": 1,
+            "text": text,
+            "page_bbox": list(map(float, r.pages[0].mediabox)),
+            "text_regions": regions,
+        }
+        doc = {
+            "filename": key + ".pdf",
+            "version": "1",
+            "mime_type": "application/pdf",
+            "url": "data:application/pdf;base64," + base64.b64encode(data).decode(),
+            "_artifacts": {
+                "document_units_v1": {"value": {"partial": True, "units": [unit]}}
+            },
+        }
+        written = api.batch_write(table, inserts={key: doc}, sync_level="write")
+        assert all(
+            item.get("outcome") == "accepted" for item in written.get("seeds", [])
+        ), written
+        manifest = wait_until(lambda: _manifest_ready(api, table, key), timeout_s=20)
+        assert manifest, written
+        term = {
+            "word": "malesuada",
+            "accounts": "West",
+            "native": "West",
+            "fallback": "footnote",
+        }[key]
+
+        def matching_chunks():
+            response = api.query_table(
+                table,
+                {
+                    "full_text_search": {"field": "text", "match": term},
+                    "fields": ["text"],
+                    "limit": 20,
+                },
+            )
+            return [
+                hit["_source"]["text"]
+                for hit in response["responses"][0]["hits"]["hits"]
+                if hit.get("hierarchy", {}).get("parent_doc_key") == key
+            ]
+
+        chunks = wait_until(matching_chunks, timeout_s=30)
+        assert chunks, manifest
+        query = {
+            "fields": ["text", "provenance"],
+            "hierarchy": {
+                "children": {"parent": {"level": "source", "id": key}, "level": "unit"}
+            },
+            "order_by": [{"field": "_hierarchy.position"}, {"field": "_id"}],
+            "limit": 2,
+        }
+        [published] = [
+            hit["_source"]
+            for hit in api.query_table(table, query)["responses"][0]["hits"]["hits"]
+        ]
+        assert published["provenance"]["page_number"] == 1
+        assert published["text"] == text
+        by_span = {
+            tuple(s["span"]): s["bbox"] for s in published["provenance"]["text_regions"]
+        }
+        for region in hits:
+            assert by_span[tuple(region["span"])] == pytest.approx(region["bbox"])
+        if key == "word":
+            assert any(literal in c for c in chunks), chunks
+        if key == "fallback":
+            assert any("footnote" in c for c in chunks), chunks
+        if key == "native":
+            assert not any("West account" in c and "1042.75" in c for c in chunks)
+        if key == "accounts":
+            assert any("West account" in c and "1042.75" in c for c in chunks)

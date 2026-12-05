@@ -285,7 +285,7 @@ def cid_page(flattened):
 LOGICAL_LINE = "עברית (A12) العربية 𐐷 cafe\u0301"
 
 
-def multilingual_page():
+def multilingual_page(*, untagged=False):
     # Each source character gets a distinct code. An explicit space (0x20)
     # retains word boundaries. The supplementary scalar uses a surrogate pair.
     alphabet = sorted(set(LOGICAL_LINE) - {" "})
@@ -328,6 +328,16 @@ def multilingual_page():
                 + line("TOTAL", 30, 480)
                 + line("TOTAL", 31, 480)
                 + b" EMC\n"
+                + (
+                    b"BT 0 Tr ET\n"
+                    + line("cafe", 30, 420)
+                    + b"BT /Logical 12 Tf 47 420 Td <%02x> Tj ET\n" % codes["\u0301"]
+                    + line("TOTAL", 30, 360)
+                    + line("TOTAL", 31, 360)
+                    + line("TOTAL", 240, 360)
+                    if untagged
+                    else b""
+                )
             ),
             FONT[:-2] + b" /ToUnicode 7 0 R >>",
             stream(cmap),
