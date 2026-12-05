@@ -19,6 +19,7 @@ const std = @import("std");
 const c = @import("pdf_native_contract");
 const pdf_values = c.pdf;
 const A = std.mem.Allocator;
+pub const isFatalTextExtractionError = pdf_values.isFatalTextExtractionError;
 pub const RenderedPageImage = pdf_values.RenderedPageImage;
 pub const RenderedPagePng = pdf_values.RenderedPagePng;
 pub const RenderedPageRaster = pdf_values.RenderedPageRaster;
@@ -142,6 +143,9 @@ pub const reader = struct {
         }
         pub fn extractPageTextAlloc(self: *Reader, page: usize) ![]u8 {
             return c.call("text", .{ self.handle, page });
+        }
+        pub fn wasStartXrefCorrected(self: *Reader) !bool {
+            return c.call("wasStartXrefCorrected", .{self.handle});
         }
         pub fn extractPlainTextAlloc(self: *Reader) ![]u8 {
             return c.call("plainText", .{self.handle});

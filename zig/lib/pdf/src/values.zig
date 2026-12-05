@@ -118,30 +118,38 @@ pub const PlainTextReport = struct {
 
 pub const PlainTextPolicy = enum { strict, best_effort, report };
 
+/// These errors apply to the extraction operation, even in best-effort mode.
+pub fn isFatalTextExtractionError(err: anyerror) bool {
+    return switch (err) {
+        error.Canceled,
+        error.Cancelled,
+        error.OutOfMemory,
+        error.DecodedStreamTooLarge,
+        error.ToUnicodeMapTooLarge,
+        error.PdfMetadataWorkLimit,
+        error.PdfDecodeWorkingSetTooLarge,
+        => true,
+        else => false,
+    };
+}
+
 /// A string-only strict consumer must never accept an incomplete document.
 /// Best effort and reporting preserve successful pages without hiding resource
 /// exhaustion or loss of authority. Only reporting allocates the page directory.
 pub fn collectPlainText(doc: anytype, comptime policy: PlainTextPolicy) !if (policy == .report) PlainTextReport else []u8 {
     const alloc = doc.alloc;
+    const cancellation = doc.cancellationProbe();
+    try cancellation.check();
     const count = try doc.pageCount();
     var out = std.ArrayList(u8).empty;
     defer out.deinit(alloc);
     const pages = if (policy == .report) try alloc.alloc(PlainTextPage, count) else {};
     errdefer if (policy == .report) alloc.free(pages);
     for (0..count) |i| {
+        try cancellation.check();
         const start = out.items.len;
         const text = doc.extractPageTextAlloc(i + 1) catch |err| {
-            if (policy == .strict) return err;
-            switch (err) {
-                error.Canceled,
-                error.Cancelled,
-                error.OutOfMemory,
-                error.DecodedStreamTooLarge,
-                error.PdfMetadataWorkLimit,
-                error.PdfDecodeWorkingSetTooLarge,
-                => return err,
-                else => {},
-            }
+            if (policy == .strict or isFatalTextExtractionError(err)) return err;
             if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = start, .failure = err };
             continue;
         };
@@ -149,6 +157,7 @@ pub fn collectPlainText(doc: anytype, comptime policy: PlainTextPolicy) !if (pol
         try out.appendSlice(alloc, text);
         if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = out.items.len, .failure = null };
     }
+    try cancellation.check();
     const text = try out.toOwnedSlice(alloc);
     if (policy == .report) return .{ .text = text, .pages = pages };
     return text;

@@ -141,6 +141,7 @@ pub const Methods = struct {
     setProbe: *const fn (doc: *Document, probe: Probe) anyerror!void,
     count: *const fn (doc: *Document) anyerror!usize,
     text: *const fn (doc: *Document, page: usize) anyerror![]u8,
+    wasStartXrefCorrected: *const fn (doc: *Document) anyerror!bool,
     plainText: *const fn (doc: *Document) anyerror![]u8,
     completeText: *const fn (doc: *Document) anyerror![]u8,
     emptyRuledGrid: *const fn (doc: *Document, page: usize) anyerror!?pdf.EmptyRuledGrid,

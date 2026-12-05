@@ -5326,7 +5326,7 @@ pub const Reader = struct {
         // Use the final EOF marker rather than requiring it to be the final
         // non-whitespace bytes. A number of otherwise valid scanned PDFs have
         // a bounded proxy/scanner diagnostic appended after the PDF body.
-        const eof_offset = (try lastIndexOfCancelable(bytes, "%%EOF", cancellation)) orelse return error.MissingPdfEof;
+        const eof_offset = try finalEofOffset(bytes, cancellation);
         if (bytes.len - (eof_offset + "%%EOF".len) > max_trailing_pdf_bytes) return error.TrailingPdfDataTooLarge;
         // A bounded diagnostic suffix is common. An unfinished incremental
         // revision must not expose the document from before that update.
@@ -5399,13 +5399,7 @@ pub const Reader = struct {
         errdefer reader.deinit();
         try reader.checkCancellation();
         try reader.initializeEncryption();
-        if (corrected) {
-            var catalog = try reader.resolveValue(reader.trailerGet("Root") orelse return error.MissingRoot);
-            defer catalog.deinit(alloc);
-            const kind = catalog.get("Type") orelse return error.InvalidPageTree;
-            if (!std.mem.eql(u8, kind.asName() orelse return error.InvalidPageTree, "Catalog")) return error.InvalidPageTree;
-            try reader.ensurePageIndex();
-        }
+        if (corrected) try reader.ensurePageIndex();
         try reader.checkCancellation();
         return reader;
     }
@@ -5872,6 +5866,10 @@ pub const Reader = struct {
     pub fn pageCount(self: *Reader) !usize {
         try self.ensurePageIndex();
         return self.page_index.?.len;
+    }
+
+    pub fn wasStartXrefCorrected(self: *const Reader) !bool {
+        return self.startxref_corrected;
     }
 
     pub fn sourceBytes(self: *const Reader) []const u8 {
@@ -7692,6 +7690,11 @@ pub const Reader = struct {
 
         var root = try self.resolveValue(self.trailerGet("Root") orelse return error.MissingRoot);
         defer root.deinit(self.alloc);
+        if (self.startxref_corrected) {
+            var kind = try self.resolveValue(root.get("Type") orelse return error.InvalidPageTree);
+            defer kind.deinit(self.alloc);
+            if (!std.mem.eql(u8, kind.asName() orelse return error.InvalidPageTree, "Catalog")) return error.InvalidPageTree;
+        }
         const pages_obj = root.get("Pages") orelse return error.MissingPages;
 
         var pages = std.ArrayList(PageIndexEntry).empty;
@@ -14718,6 +14721,19 @@ fn lastIndexOfCancelable(bytes: []const u8, needle: []const u8, cancellation: Ca
     return null;
 }
 
+fn finalEofOffset(bytes: []const u8, cancellation: CancellationProbe) !usize {
+    const last = (try lastIndexOfCancelable(bytes, "%%EOF", cancellation)) orelse return error.MissingPdfEof;
+    if (last == 0 or bytes[last - 1] == '\n' or bytes[last - 1] == '\r') return last;
+    // A scanner diagnostic may quote the marker. Prefer the actual EOF line
+    // within the permitted suffix, retaining support for an inline footer.
+    const start = last -| (max_trailing_pdf_bytes + "%%EOF".len);
+    if (try findLastLineCancelable(bytes[start..last], "%%EOF", cancellation)) |offset| {
+        const prior = start + offset;
+        if ((try findLastLineCancelable(bytes[prior..last], "startxref", cancellation)) == null) return prior;
+    }
+    return last;
+}
+
 fn findLastLineCancelable(bytes: []const u8, needle: []const u8, cancellation: CancellationProbe) !?usize {
     var i = bytes.len;
     while (i > 0) {
@@ -14757,10 +14773,16 @@ fn nextFooterWord(tail: []const u8, pos: *usize) []const u8 {
 fn startsPdfRevision(tail: []const u8) bool {
     var pos: usize = 0;
     const first = nextFooterWord(tail, &pos);
-    if (std.mem.eql(u8, first, "xref") or std.mem.eql(u8, first, "startxref")) return true;
+    if (std.mem.eql(u8, first, "xref") or std.mem.eql(u8, first, "startxref")) {
+        const next = nextFooterWord(tail, &pos);
+        if (next.len == 0) return pos == tail.len;
+        if (std.mem.eql(u8, first, "xref") and std.mem.eql(u8, next, "trailer")) return true;
+        return if (std.fmt.parseUnsigned(usize, next, 10)) |_| true else |_| false;
+    }
     _ = std.fmt.parseUnsigned(u32, first, 10) catch return false;
     _ = std.fmt.parseUnsigned(u16, nextFooterWord(tail, &pos), 10) catch return false;
-    return std.mem.eql(u8, nextFooterWord(tail, &pos), "obj");
+    const keyword = nextFooterWord(tail, &pos);
+    return std.mem.eql(u8, keyword, "obj") or (pos == tail.len and std.mem.startsWith(u8, "obj", keyword));
 }
 
 fn onlyPdfTrivia(bytes: []const u8, cancellation: CancellationProbe) !bool {
@@ -14934,7 +14956,7 @@ fn parseXrefRevision(
     defer scanner.deinit();
     // A trailer is a dictionary. Stream lookahead would consume the next
     // keyword and move the byte cursor past the end of the dictionary.
-    scanner.allow_stream = false;
+    scanner.allow_stream = required_footer == null;
     var trailer = try scanner.readObject();
     defer trailer.deinit(alloc);
     if (trailer != .dict) return error.ExpectedTrailerDict;
@@ -23882,7 +23904,7 @@ test "reader init accepts bounded bytes before header and after final eof" {
     const xref_offset = body.len;
     const sample = try std.fmt.allocPrint(
         alloc,
-        "{s}xref\r\n0 2\r\n0000000000 65535 f \r\n{d:0>10} 00000 n \r\ntrailer\r\n<< /Size 2 /Root 1 0 R >>\r\nstartxref\r\n{d}\r\n%%EOF\r\nError 500: null\r\n",
+        "{s}xref\r\n0 2\r\n0000000000 65535 f \r\n{d:0>10} 00000 n \r\ntrailer\r\n<< /Size 2 /Root 1 0 R >>\r\nstartxref\r\n{d}\r\n%%EOF\r\nxref validation stopped after %%EOF\r\n",
         .{ body, object_offset, xref_offset },
     );
     defer alloc.free(sample);
@@ -40304,6 +40326,36 @@ test "plain text report keeps page ownership and strict callers reject partial t
     try std.testing.expectError(error.PdfDecodeWorkingSetTooLarge, limited.extractPlainTextAlloc());
 }
 
+test "whole-document extraction propagates cached blank-page cancellation and Unicode map limits" {
+    const a = std.testing.allocator;
+    const source = @embedFile("../testdata/page-quality/multilingual.pdf");
+    const blank = try std.mem.replaceOwned(u8, a, source, "/Contents", "/NoStream");
+    defer a.free(blank);
+    var reader = try Reader.init(a, blank);
+    defer reader.deinit();
+    _ = try reader.pageCount();
+    reader.setCancellationProbe(.{ .is_cancelled_fn = struct {
+        fn cancelled(_: ?*const anyopaque) bool {
+            return true;
+        }
+    }.cancelled });
+    try std.testing.expectError(error.Canceled, reader.extractPlainTextAlloc());
+    try std.testing.expectError(error.Canceled, reader.extractPlainTextReportAlloc());
+    try std.testing.expectError(error.Canceled, reader.extractCompleteTextAlloc());
+
+    const limited = try a.dupe(u8, source);
+    defer a.free(limited);
+    const map_start = std.mem.indexOf(u8, limited, "24 beginbfchar").?;
+    const map_end = std.mem.indexOfPos(u8, limited, map_start, " endcmap").?;
+    @memset(limited[map_start..map_end], ' ');
+    const range = "1 beginbfrange <00000000> <00100000> <0041> endbfrange";
+    @memcpy(limited[map_start..][0..range.len], range);
+    var oversized = try Reader.init(a, limited);
+    defer oversized.deinit();
+    try std.testing.expectError(error.ToUnicodeMapTooLarge, oversized.extractPlainTextAlloc());
+    try std.testing.expectError(error.ToUnicodeMapTooLarge, oversized.extractPlainTextReportAlloc());
+}
+
 test "bounded xref correction requires the final revision and never recovers an older body" {
     const a = std.testing.allocator;
     const data = @embedFile("../testdata/xref-incremental.pdf");
@@ -40324,6 +40376,12 @@ test "bounded xref correction requires the final revision and never recovers an 
         try std.testing.expect(analysis.diagnostics.startxref_corrected);
         try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, analysis.text, &std.ascii.whitespace));
     }
+    const inline_eof = try std.fmt.allocPrint(a, "{s}startxref\n{d} %%EOF\n", .{ data[0..final], current });
+    defer a.free(inline_eof);
+    var inline_reader = try Reader.init(a, inline_eof);
+    defer inline_reader.deinit();
+    try std.testing.expectEqual(current, inline_reader.startxref_offset);
+
     const missing = try std.mem.concat(a, u8, &.{ data[0..final], "%%EOF\n" });
     defer a.free(missing);
     try std.testing.expectError(error.InvalidStartXref, Reader.init(a, missing));
@@ -40340,7 +40398,9 @@ test "bounded xref correction requires the final revision and never recovers an 
     try std.testing.expect(partial.pages[0].failure != null);
     try std.testing.expectEqualStrings("", partial.text);
 
-    const torn = try std.mem.concat(a, u8, &.{ data, "\n% update\n18 % comment\n0 obj<< /Type /ObjStm /Length 50 >>\nstream\n" });
-    defer a.free(torn);
-    try std.testing.expectError(error.MissingPdfEof, Reader.init(a, torn));
+    for ([_][]const u8{ "\n% update\n18 % comment\n0 obj<< /Type /ObjStm /Length 50 >>\nstream\n", "\n18 0 ", "\n18 0 ob", "\nxref\n0 2\n" }) |suffix| {
+        const torn = try std.mem.concat(a, u8, &.{ data, suffix });
+        defer a.free(torn);
+        try std.testing.expectError(error.MissingPdfEof, Reader.init(a, torn));
+    }
 }

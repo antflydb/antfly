@@ -97,6 +97,12 @@ def grep_config(api, table, tmp_path):
     return config
 
 
+def corrected_xref(data):
+    body, footer = data.rsplit(b"startxref\n", 1)
+    offset = int(footer.splitlines()[0])
+    return body + f"startxref\n{offset + 1}\n%%EOF\n".encode()
+
+
 @pytest.mark.reuse_antfly_process
 def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path):
     api = stateful_api
@@ -110,10 +116,7 @@ def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path
     for layout in layouts:
         filename = f"xref-{layout}.pdf"
         if layout == "corrected":
-            raw = (fixtures / "xref-incremental.pdf").read_bytes()
-            head, footer = raw.rsplit(b"startxref\n", 1)
-            offset = int(footer.splitlines()[0])
-            pdf = head + b"startxref\n%d\n%%%%EOF\n" % (offset + 1)
+            pdf = corrected_xref((fixtures / "xref-incremental.pdf").read_bytes())
         else:
             pdf = (fixtures / filename).read_bytes()
         docs[layout] = {
@@ -223,12 +226,15 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
                 if n != 1 or not broken
                 else b"42"
             )
+        pdf = _pdf_from_objects(objects)
+        if broken:
+            pdf = corrected_xref(pdf)
         api.batch_write(
             table,
             inserts={
                 "sample": {
                     "url": "data:application/pdf;base64,"
-                    + base64.b64encode(_pdf_from_objects(objects)).decode(),
+                    + base64.b64encode(pdf).decode(),
                     "filename": "sample.pdf",
                     "original_url": "gs://fixture/sample.pdf",
                     "metadata": {},
@@ -268,7 +274,7 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
             events[-1]["stats"],
         )
 
-    def page_ids():
+    def page_ids(*, corrected):
         hits = api.post(
             f"/tables/{table}/query",
             {
@@ -283,6 +289,9 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
                 "limit": 8,
             },
         )["responses"][0]["hits"]["hits"]
+        for hit in hits:
+            diagnostics = hit["_source"]["provenance"]["native_text_diagnostics"]
+            assert diagnostics.get("startxref_corrected", False) == corrected
         return [(h["_id"], h["_source"]["provenance"]["page_number"]) for h in hits]
 
     publish(True)
@@ -294,7 +303,7 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
         True,
         False,
     )
-    before = page_ids()
+    before = page_ids(corrected=True)
     assert [n for _, n in before] == [1, 2, 3]
     rc, matches, stats = grep("absent-token")
     assert (rc, matches, stats["scan_complete"], stats["coverage_complete"]) == (
@@ -305,7 +314,7 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
     )
     publish(False)
     assert wait_until(lambda: grep("Repaired")[:2] == (0, [2]), timeout_s=60)
-    assert page_ids() == before
+    assert page_ids(corrected=False) == before
     assert grep("marigold")[:2] == (0, [3])
     rc, matches, stats = grep("absent-token")
     assert (rc, matches, stats["scan_complete"], stats["coverage_complete"]) == (

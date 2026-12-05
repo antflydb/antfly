@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const minimum_direct_render_dpi: u16 = 1;
 const minimum_requested_render_dpi: u16 = 72;
 
+pub const isFatalTextExtractionError = @import("pdf_values").isFatalTextExtractionError;
 pub const RenderedPageImage = @import("pdf_values").RenderedPageImage;
 pub const RenderedPagePng = @import("pdf_values").RenderedPagePng;
 

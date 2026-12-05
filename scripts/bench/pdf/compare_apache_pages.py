@@ -106,6 +106,14 @@ def compare(java, binary, jars, out, tessdata=None):
                 many_pages(2, empty_last=True),
                 ["Searchable text from distinct page 1.", ""],
             ),
+            # The page tree contains two leaves, the second without content.
+            # A reader trusting the stale /Count would invent a third page.
+            "stale-page-count": (
+                many_pages(2)
+                .replace(b"/Count 2", b"/Count 3")
+                .replace(b"/Contents 10 0 R", b"/Unused__ 10 0 R"),
+                ["Searchable text from distinct page 1.", ""],
+            ),
             "three-pages": (
                 many_pages(3),
                 [f"Searchable text from distinct page {n}." for n in range(1, 4)],
@@ -191,11 +199,10 @@ def compare(java, binary, jars, out, tessdata=None):
         elapsed = {
             "antfly": time.monotonic() - started,
             "tika": tika_seconds,
-            "pdfbox-stream": pdfbox_seconds,
-            "pdfbox-position": pdfbox_seconds,
         }
         report[case] = {"sha256": hashlib.sha256(data).hexdigest(), "engines": {}}
         report[case]["pdfbox_page_count"] = count
+        report[case]["pdfbox_elapsed_seconds"] = pdfbox_seconds
         for name, extracted in (
             ("antfly", native),
             ("pdfbox-stream", pages),
@@ -223,7 +230,7 @@ def compare(java, binary, jars, out, tessdata=None):
                 ]
             report[case]["engines"][name] = {
                 "pages": extracted,
-                "elapsed_seconds": elapsed[name],
+                **({"elapsed_seconds": elapsed[name]} if name in elapsed else {}),
                 "matches_oracle": verdict,
                 "expected_behavior": expected_behavior,
             }

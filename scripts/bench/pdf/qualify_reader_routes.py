@@ -25,22 +25,23 @@ import tempfile
 import time
 from pathlib import Path
 
-from PIL import Image
-
 
 def scores(text, labels):
     flat = " ".join(text.split())
+
+    def occurrences(term):
+        # Reject fragments of a word or amount, including 391.62 in 1,391.62
+        # or 391.62.50. Sentence punctuation can still follow a label.
+        pattern = r"(?<!\w)(?<!\d[.,])" + re.escape(term) + r"(?!\w|[.,]\d)"
+        return len(re.findall(pattern, flat))
+
+    counts = [occurrences(term) for term in labels["body"]]
     return {
-        "labels_found": sum(term in flat for term in labels["body"]),
+        "labels_found": sum(count > 0 for count in counts),
         "body_labels": len(labels["body"]),
-        "exact_numbers": sum(
-            re.search(r"(?<!\w)" + re.escape(token) + r"(?!\w)", flat) is not None
-            for token in labels["numbers"]
-        ),
+        "exact_numbers": sum(occurrences(token) > 0 for token in labels["numbers"]),
         "number_labels": len(labels["numbers"]),
-        "duplicate_labels": sum(
-            max(0, flat.count(term) - 1) for term in labels["body"]
-        ),
+        "duplicate_labels": sum(max(0, count - 1) for count in counts),
     }
 
 
@@ -93,6 +94,8 @@ def read(binary, model, path, cap, backend):
 
 
 def trial(args):
+    from PIL import Image
+
     rows = []
     args.output.mkdir(exist_ok=True, parents=True)
     for page in json.loads(args.manifest.read_text())["pages"]:
@@ -139,9 +142,9 @@ def trial(args):
                     calls=len(durations),
                     failures=failures,
                     wall_seconds=sum(durations),
-                    decoder_gpu_seconds=sum(frames)
-                    if all(v is not None for v in frames)
-                    else None,
+                    decoder_gpu_seconds=(
+                        sum(frames) if all(v is not None for v in frames) else None
+                    ),
                 )
                 if name == "regions":
                     results["native_plus_regions"] = {

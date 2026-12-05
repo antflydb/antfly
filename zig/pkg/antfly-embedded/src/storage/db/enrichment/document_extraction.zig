@@ -166,6 +166,10 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
                     return 0;
                 }
 
+                pub fn wasStartXrefCorrected(_: *Reader) !bool {
+                    return false;
+                }
+
                 pub fn extractPageTextAlloc(_: *Reader, _: usize) anyerror![]u8 {
                     return error.PdfExtractionUnavailable;
                 }
@@ -3409,17 +3413,10 @@ const PdfPageTextCandidate = struct {
 
 fn extractPdfPageTextBestEffort(alloc: Allocator, parsed: *pdf.reader.Reader, page_num: usize) !PdfPageTextCandidate {
     var analysis = parsed.extractPageTextAnalysisAlloc(page_num) catch |err| {
-        switch (err) {
-            error.Canceled,
-            error.Cancelled,
-            error.PdfMetadataWorkLimit,
-            error.OutOfMemory,
-            error.DecodedStreamTooLarge,
-            error.PdfDecodeWorkingSetTooLarge,
-            => return err,
-            else => {},
-        }
+        if (@import("antfly_pdf").isFatalTextExtractionError(err)) return err;
+        const corrected = try parsed.wasStartXrefCorrected();
         var empty_analysis = pdf.reader.PageTextAnalysis{
+            .diagnostics = .{ .startxref_corrected = corrected },
             .text = try alloc.dupe(u8, ""),
             .runs = try alloc.alloc(pdf.reader.TextRun, 0),
         };
