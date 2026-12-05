@@ -435,11 +435,12 @@ class Upstream(BaseHTTPRequestHandler):
                     (
                         "metadata",
                         {
+                            "metrics": {"latencyMs": 1},
                             "usage": {
                                 "inputTokens": 2,
                                 "outputTokens": 40000,
                                 "totalTokens": 40002,
-                            }
+                            },
                         },
                     ),
                 ):
@@ -763,7 +764,9 @@ class Upstream(BaseHTTPRequestHandler):
                 bedrock_frame(
                     "messageStop", {"stopReason": "tool_use" if tools else "end_turn"}
                 ),
-                bedrock_frame("metadata", {"usage": usage}),
+                bedrock_frame(
+                    "metadata", {"metrics": {"latencyMs": 1}, "usage": usage}
+                ),
             ]
         self.image_stream(packets, "application/vnd.amazon.eventstream")
 

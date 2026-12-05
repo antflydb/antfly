@@ -244,7 +244,6 @@ pub const Options = struct {
         if (self.ask == null) return;
         if (@import("providers.zig").removed(self.provider_name)) return error.JevRequiresAntflyGateway;
         if (self.backend != .local) {
-            try @import("providers.zig").validateCustom(self.endpoint);
             self.endpoint = try @import("providers.zig").decisionEndpoint(a, self.endpoint);
         }
         if (self.explicit_token) |token| self.token = token;
