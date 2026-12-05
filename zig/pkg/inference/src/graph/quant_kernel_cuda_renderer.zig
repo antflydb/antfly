@@ -845,6 +845,12 @@ pub fn generatedFlashPrefillE4bDynamicSharedBytes(head_dim: u16) ?u32 {
         query_rows * key_rows * @sizeOf(f16) + (key_rows + 1) * @sizeOf(u32) + 3 * query_rows * @sizeOf(f32);
 }
 
+pub fn generatedFlashPrefillQ16DynamicSharedBytes(head_dim: u16) ?u32 {
+    const base = generatedFlashPrefillE4bDynamicSharedBytes(head_dim) orelse return null;
+    const residual_bytes = if (head_dim == 256) @as(u32, generated_flash_prefill_e4b_query_tile) * head_dim * @sizeOf(f16) else 0;
+    return base + residual_bytes;
+}
+
 pub const FlashPrefillLowering = struct {
     kind: quant_kernel_op.AttentionKind,
     head_dim: u16,
@@ -1799,7 +1805,7 @@ fn flashPrefillPlan(
             .output_rows_per_block = if (wide) generated_flash_prefill_e4b_query_tile else generated_flash_prefill_query_tile,
             .output_cols_per_block = head_dim,
             .static_shared_memory_bytes = 0,
-            .dynamic_shared_memory_bytes = if (wide) generatedFlashPrefillE4bDynamicSharedBytes(head_dim).? else generatedFlashPrefillDynamicSharedBytes(head_dim).?,
+            .dynamic_shared_memory_bytes = if (q16) generatedFlashPrefillQ16DynamicSharedBytes(head_dim).? else if (wide) generatedFlashPrefillE4bDynamicSharedBytes(head_dim).? else generatedFlashPrefillDynamicSharedBytes(head_dim).?,
             .rows = .{ .min = if (wide) 2 else 3, .max = if (q16) 2048 else if (wide) 8192 else 512 },
             .input_dim = .{ .min = head_dim, .max = head_dim, .fixed = head_dim },
             .output_dim = .{},
@@ -4572,4 +4578,11 @@ pub fn flashPrefillExecutionContract(kind: FlashPrefillKernelKind) CudaExecution
         .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => .wmma_fragment_sm89,
         .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32, .gqa_prefill_flash_sm89_e4b_hd512_global_f32, .gqa_prefill_flash_sm89_hd256_swa512_f32, .gqa_prefill_flash_sm89_hd512_global_f32 => .wmma_fragment_sm89,
     };
+}
+
+test "SM121 Q16 Flash accounts for the compensated query tile" {
+    const local = flashPrefillPlanFor(.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32);
+    const global = flashPrefillPlanFor(.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32);
+    try std.testing.expectEqual(@as(u32, 84_804), local.launch.dynamic_shared_memory_bytes);
+    try std.testing.expectEqual(@as(u32, 101_188), global.launch.dynamic_shared_memory_bytes);
 }

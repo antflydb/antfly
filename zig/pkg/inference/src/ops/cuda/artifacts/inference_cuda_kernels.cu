@@ -5955,6 +5955,19 @@ static __device__ bool validate_launch(
 }
 
 
+// Each fragment holds the lane's packed FP16 operands for an m16n8k16 MMA.
+static __device__ __forceinline__ void load_half_fragments(const half* shared, unsigned (&a)[4]) {
+    const unsigned address = __cvta_generic_to_shared(shared);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(address));
+}
+
+static __device__ __forceinline__ void accumulate_half_product(const unsigned (&a)[4], const unsigned (&b)[2], float (&sum)[4]) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(sum[0]), "+f"(sum[1]), "+f"(sum[2]), "+f"(sum[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
 template <int HeadDim, int SlidingWindow>
 static __device__ void flash_prefill_body(
     float* dst,
@@ -5994,7 +6007,9 @@ static __device__ void flash_prefill_body(
         // without padding; this fits separate K/V tiles below 99 KiB.
         constexpr unsigned pitch = HeadDim;
         half* q_shared = reinterpret_cast<half*>(storage);
-        half* kv_shared = q_shared + kQueryTile * pitch;
+        constexpr bool compensate = kHeads == 16u && kKvHeads == 8u && HeadDim == 256;
+        half* q_residual = q_shared + kQueryTile * pitch;
+        half* kv_shared = q_residual + (compensate ? kQueryTile * pitch : 0u);
         half* v_shared = kv_shared + kKeyTile * pitch;
         half* probabilities = v_shared + kKeyTile * pitch;
         unsigned* physical = reinterpret_cast<unsigned*>(probabilities + kQueryTile * kKeyTile);
@@ -6019,7 +6034,10 @@ static __device__ void flash_prefill_body(
         float running_denom[2] = {};
         for (unsigned i = tid; i < kQueryTile * HeadDim; i += kThreads) {
             const unsigned row = i / HeadDim, column = i % HeadDim;
-            q_shared[row * pitch + (column ^ ((row % 8u) * 8u))] = row < valid_rows ? __float2half_rn(q[size_t(tile_begin + row) * kHeads * HeadDim + head * HeadDim + column]) : __float2half_rn(0.0f);
+            const unsigned index = row * pitch + (column ^ ((row % 8u) * 8u));
+            const float value = row < valid_rows ? q[size_t(tile_begin + row) * kHeads * HeadDim + head * HeadDim + column] : 0.0f;
+            q_shared[index] = __float2half_rn(value);
+            if constexpr (compensate) q_residual[index] = __float2half_rn(value - __half2float(q_shared[index]));
         }
         __syncthreads();
         const unsigned first_pos = query_position_offset + tile_begin;
@@ -6051,23 +6069,28 @@ static __device__ void flash_prefill_body(
             }
             __syncthreads();
             float alpha[2], beta[2];
+            float scores[2][4] = {};
             if (output_half == 0u) {
-                float scores[2][4] = {};
         #pragma unroll
                 for (unsigned dim = 0; dim < HeadDim; dim += 16u) {
                     unsigned qa[4];
-                    const unsigned qa_addr = __cvta_generic_to_shared(q_shared + (query_group * 16u + lane % 16u) * pitch + ((dim + (lane / 16u) * 8u) ^ ((lane % 8u) * 8u)));
-                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(qa[0]),"=r"(qa[1]),"=r"(qa[2]),"=r"(qa[3]) : "r"(qa_addr));
+                    const unsigned q_index = (query_group * 16u + lane % 16u) * pitch + ((dim + (lane / 16u) * 8u) ^ ((lane % 8u) * 8u));
+                    load_half_fragments(q_shared + q_index, qa);
+                    unsigned q_low[4];
+                    if constexpr (compensate) load_half_fragments(q_residual + q_index, q_low);
         #pragma unroll
                     for (unsigned half = 0; half < 2u; ++half) {
                         unsigned kb[2];
                         const unsigned kb_addr = __cvta_generic_to_shared(kv_shared + (half * 8u + lane % 8u) * pitch + ((dim + ((lane / 8u) % 2u) * 8u) ^ ((lane % 8u) * 8u)));
                         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(kb[0]),"=r"(kb[1]) : "r"(kb_addr));
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                            : "+f"(scores[half][0]),"+f"(scores[half][1]),"+f"(scores[half][2]),"+f"(scores[half][3])
-                            : "r"(qa[0]),"r"(qa[1]),"r"(qa[2]),"r"(qa[3]),"r"(kb[0]),"r"(kb[1]));
+                        accumulate_half_product(qa, kb, scores[half]);
+                        if constexpr (compensate) accumulate_half_product(q_low, kb, scores[half]);
                     }
                 }
+            }
+            // The probability residual reuses the key tile after every warp finishes QK.
+            if constexpr (compensate) __syncthreads();
+            if (output_half == 0u) {
         #pragma unroll
                 for (unsigned r = 0; r < 2u; ++r) {
                     const unsigned row = query_group * 16u + lane / 4u + r * 8u;
@@ -6092,7 +6115,9 @@ static __device__ void flash_prefill_body(
                         denom += probability;
                         if (output_half == 0u) {
                             const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
-                            probabilities[row * 16u + column] = __float2half_rn(probability);
+                            const unsigned index = row * 16u + column;
+                            probabilities[index] = __float2half_rn(probability);
+                            if constexpr (compensate) kv_shared[index] = __float2half_rn(probability - __half2float(probabilities[index]));
                         }
                     }
                     denom += __shfl_xor_sync(0xffffffffu, denom, 2, 4);
@@ -6120,8 +6145,10 @@ static __device__ void flash_prefill_body(
                 running_denom[r] = row_state[row * 3u + 2u];
             }
             unsigned pa[4];
-            const unsigned pa_addr = __cvta_generic_to_shared(probabilities + (query_group * 16u + lane % 16u) * 16u + (lane / 16u) * 8u);
-            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(pa[0]),"=r"(pa[1]),"=r"(pa[2]),"=r"(pa[3]) : "r"(pa_addr));
+            const unsigned p_index = (query_group * 16u + lane % 16u) * 16u + (lane / 16u) * 8u;
+            load_half_fragments(probabilities + p_index, pa);
+            unsigned p_low[4];
+            if constexpr (compensate) load_half_fragments(kv_shared + p_index, p_low);
     #pragma unroll
             for (unsigned f = 0; f < fragments; ++f) {
                 unsigned vb[2]; float tile[4];
@@ -6131,6 +6158,7 @@ static __device__ void flash_prefill_body(
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                     : "=f"(tile[0]),"=f"(tile[1]),"=f"(tile[2]),"=f"(tile[3])
                     : "r"(pa[0]),"r"(pa[1]),"r"(pa[2]),"r"(pa[3]),"r"(vb[0]),"r"(vb[1]),"f"(0.0f));
+                if constexpr (compensate) accumulate_half_product(p_low, vb, tile);
     #pragma unroll
                 for (unsigned e = 0; e < 4u; ++e) output[f][e] = output[f][e] * alpha[e / 2u] + tile[e] * beta[e / 2u];
             }

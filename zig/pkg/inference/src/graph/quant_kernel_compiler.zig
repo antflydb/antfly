@@ -3174,6 +3174,7 @@ fn cudaFlashPrefillE4bSchedule(head_dim: u16) KernelSchedule {
 
 fn cudaFlashPrefillQ16Schedule(head_dim: u16) KernelSchedule {
     var schedule = cudaFlashPrefillE4bSchedule(head_dim);
+    schedule.attention_dynamic_shared_memory_bytes = cuda_renderer.generatedFlashPrefillQ16DynamicSharedBytes(head_dim).?;
     schedule.attention_query_heads_per_kv_head = if (head_dim == 256) 2 else 8;
     schedule.attention_required_compute_major = 12;
     schedule.attention_required_compute_minor = 1;
@@ -4641,7 +4642,7 @@ pub fn validateGeneratedArtifactRegistry() !void {
                             op.schedule.attention_query_tile != (if (wide) cuda_renderer.generated_flash_prefill_e4b_query_tile else cuda_renderer.generated_flash_prefill_query_tile) or
                             op.schedule.attention_key_tile != cuda_renderer.generated_flash_prefill_key_tile or
                             op.schedule.attention_page_size_tokens != cuda_renderer.generated_flash_prefill_page_size_tokens or
-                            op.schedule.attention_dynamic_shared_memory_bytes != ((if (wide) cuda_renderer.generatedFlashPrefillE4bDynamicSharedBytes(op.head_dim) else cuda_renderer.generatedFlashPrefillDynamicSharedBytes(op.head_dim)) orelse 0) or
+                            op.schedule.attention_dynamic_shared_memory_bytes != ((if (q16) cuda_renderer.generatedFlashPrefillQ16DynamicSharedBytes(op.head_dim) else if (wide) cuda_renderer.generatedFlashPrefillE4bDynamicSharedBytes(op.head_dim) else cuda_renderer.generatedFlashPrefillDynamicSharedBytes(op.head_dim)) orelse 0) or
                             op.schedule.attention_required_compute_major != @as(u8, if (q16) 12 else 8) or
                             op.schedule.attention_required_compute_minor != @as(u8, if (q16) 1 else 9) or
                             (!q16 and op.schedule.attention_query_length_policy != .gemma4_q512_or_q3_v1 and
