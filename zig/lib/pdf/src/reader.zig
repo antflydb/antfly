@@ -14746,21 +14746,21 @@ fn parseStartXref(bytes: []const u8, cancellation: CancellationProbe) !usize {
     return offset;
 }
 
+fn nextFooterWord(tail: []const u8, pos: *usize) []const u8 {
+    // PDF and Type 1 share PostScript whitespace, comments and token delimiters.
+    skipType1WhitespaceAndComments(tail, pos);
+    const start = pos.*;
+    while (pos.* < tail.len and !isType1Delimiter(tail[pos.*])) pos.* += 1;
+    return tail[start..pos.*];
+}
+
 fn startsPdfRevision(tail: []const u8) bool {
     var pos: usize = 0;
-    while (pos < tail.len) {
-        skipPdfWs(tail, &pos);
-        if (pos == tail.len or tail[pos] != '%') break;
-        pos += std.mem.indexOfAny(u8, tail[pos..], "\r\n") orelse return false;
-    }
-    const remaining = tail[pos..];
-    var words = std.mem.tokenizeAny(u8, remaining, " \r\n\t\x00\x0c");
-    const first = words.next() orelse return false;
+    const first = nextFooterWord(tail, &pos);
     if (std.mem.eql(u8, first, "xref") or std.mem.eql(u8, first, "startxref")) return true;
     _ = std.fmt.parseUnsigned(u32, first, 10) catch return false;
-    _ = std.fmt.parseUnsigned(u16, words.next() orelse return false, 10) catch return false;
-    const keyword = words.next() orelse return false;
-    return std.mem.eql(u8, keyword, "obj") or std.mem.startsWith(u8, keyword, "obj<");
+    _ = std.fmt.parseUnsigned(u16, nextFooterWord(tail, &pos), 10) catch return false;
+    return std.mem.eql(u8, nextFooterWord(tail, &pos), "obj");
 }
 
 fn onlyPdfTrivia(bytes: []const u8, cancellation: CancellationProbe) !bool {
@@ -40340,7 +40340,7 @@ test "bounded xref correction requires the final revision and never recovers an 
     try std.testing.expect(partial.pages[0].failure != null);
     try std.testing.expectEqualStrings("", partial.text);
 
-    const torn = try std.mem.concat(a, u8, &.{ data, "\n18 0 obj\n<< /Type /ObjStm /Length 50 >>\nstream\n" });
+    const torn = try std.mem.concat(a, u8, &.{ data, "\n% update\n18 % comment\n0 obj<< /Type /ObjStm /Length 50 >>\nstream\n" });
     defer a.free(torn);
     try std.testing.expectError(error.MissingPdfEof, Reader.init(a, torn));
 }

@@ -28,7 +28,7 @@
           1688
         ]
       ],
-      "observed_auto_route": "native",
+      "observed_auto_route": "full",
       "window_sha256": "8acd63b8c47d916973c15eda6c32b0a02036bc8b67a57e1083a848412cf7a9fa",
       "window_page": 9
     },
@@ -60,7 +60,7 @@
           1688
         ]
       ],
-      "observed_auto_route": "native",
+      "observed_auto_route": "full",
       "window_sha256": "79b9d8f183e309fcf59cfd86f10101e96788b1a03f513d614e030a484b210121",
       "window_page": 13
     },

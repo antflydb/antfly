@@ -46,31 +46,48 @@ def scores(text, labels):
 
 def read(binary, model, path, cap, backend):
     started = time.monotonic()
-    proc = subprocess.run(
-        [
-            binary,
-            "inference",
-            "read",
-            model,
-            path,
-            "--backend",
-            backend,
-            "--max-tokens",
-            str(cap),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=dict(os.environ, ANTFLY_BENCH_LIGHTONOCR3="1"),
-    )
+    try:
+        proc = subprocess.run(
+            [
+                binary,
+                "inference",
+                "read",
+                model,
+                path,
+                "--backend",
+                backend,
+                "--max-tokens",
+                str(cap),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            env=dict(os.environ, ANTFLY_BENCH_LIGHTONOCR3="1"),
+        )
+    except subprocess.TimeoutExpired:
+        return None, time.monotonic() - started, None, "deadline"
     elapsed = time.monotonic() - started
     # Only decoder frames have this counter. It excludes vision, load and host work.
-    gpu = re.findall(r"\bframe_gpu_ns=(\d+)", proc.stderr)
-    proc.check_returncode()
+    gpu = (
+        [
+            nanos
+            for frames, nanos in re.findall(
+                r"runtime_frames=(\d+) frame_gpu_ns=(\d+)", proc.stderr
+            )
+            if int(frames)
+        ]
+        if backend == "metal"
+        else []
+    )
+    failure = None
+    if proc.returncode:
+        names = re.findall(r"\berror\.(\w+)", proc.stderr)
+        failure = names[-1] if names else f"exit_{proc.returncode}"
     return (
-        json.loads(proc.stdout)["text"],
+        None if failure else json.loads(proc.stdout)["text"],
         elapsed,
         sum(map(int, gpu)) / 1e9 if gpu else None,
+        failure,
     )
 
 
@@ -93,7 +110,7 @@ def trial(args):
             tempfile.TemporaryDirectory(dir=args.output) as tmp,
         ):
             for name, boxes in (("full", [None]), ("regions", page["regions"])):
-                texts, durations, frames = [], [], []
+                texts, durations, frames, failures = [], [], [], []
                 for box in boxes:
                     if box is not None and not (
                         0 <= box[0] < box[2] <= image.width
@@ -107,15 +124,19 @@ def trial(args):
                     )
                     image_path = Path(tmp) / "input.png"
                     resized.save(image_path)
-                    text, seconds, gpu = read(
+                    text, seconds, gpu, failure = read(
                         args.binary, args.model, image_path, args.cap, args.backend
                     )
-                    texts.append(text)
+                    if failure:
+                        failures.append(failure)
+                    else:
+                        texts.append(text)
                     durations.append(seconds)
                     frames.append(gpu)
                 results[name] = dict(
-                    scores("\n".join(texts), page),
-                    calls=len(texts),
+                    {} if failures else scores("\n".join(texts), page),
+                    calls=len(durations),
+                    failures=failures,
                     wall_seconds=sum(durations),
                     decoder_gpu_seconds=sum(frames)
                     if all(v is not None for v in frames)
@@ -124,7 +145,11 @@ def trial(args):
                 if name == "regions":
                     results["native_plus_regions"] = {
                         **results[name],
-                        **scores("\n".join([native, *texts]), page),
+                        **(
+                            {}
+                            if failures
+                            else scores("\n".join([native, *texts]), page)
+                        ),
                     }
         route = page.get("observed_auto_route")
         if route is not None:

@@ -17,6 +17,7 @@
 
 import base64
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -431,17 +432,14 @@ def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
         assert events[-1]["stats"]["coverage_complete"]
 
 
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_PDF_BENCH_BIN"), reason="requires lib-pdf-bench and pypdf"
+)
 @pytest.mark.reuse_antfly_process
 def test_tagged_order_retrieves_heading_and_amount_in_same_chunk(
     stateful_api, tmp_path, monkeypatch
 ):
-    import os
-
-    binary = os.getenv("ANTFLY_PDF_BENCH_BIN")
-    if not binary:
-        pytest.skip(
-            "requires the native lib-pdf-bench and pypdf qualification environment"
-        )
+    binary = os.environ["ANTFLY_PDF_BENCH_BIN"]
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[3] / "scripts/bench/pdf")
     )
@@ -496,17 +494,16 @@ def test_tagged_order_retrieves_heading_and_amount_in_same_chunk(
         )
 
 
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_PDF_ROUTE_MANIFEST"),
+    reason="requires local labeled corpus pages",
+)
 @pytest.mark.reuse_antfly_process
 def test_labeled_corpus_auto_routing(stateful_api, pdf_ocr_e2e_server):
     """Capture actual selection without sending the private images to a remote reader."""
-    import os
-
     from test_artifacts import _document_units_asset_enrichment, _manifest_ready
 
-    manifest_path = os.getenv("ANTFLY_PDF_ROUTE_MANIFEST")
-    if not manifest_path:
-        pytest.skip("requires local labeled corpus pages")
-    path = Path(manifest_path)
+    path = Path(os.environ["ANTFLY_PDF_ROUTE_MANIFEST"])
     pages = json.loads(path.read_text())["pages"]
     table = f"reader_trial_{time.time_ns()}"
     api = stateful_api
@@ -539,18 +536,18 @@ def test_labeled_corpus_auto_routing(stateful_api, pdf_ocr_e2e_server):
         ), (page["id"], result)
 
 
+@pytest.mark.skipif(
+    not (os.getenv("ANTFLY_PDF_TAGGED_1040") and os.getenv("ANTFLY_PDF_BENCH_BIN")),
+    reason="requires the pinned 2024 Form 1040, lib-pdf-bench and pypdf",
+)
 @pytest.mark.reuse_antfly_process
 def test_tagged_form_fallback_keeps_search_and_citations(
     stateful_api, tmp_path, monkeypatch
 ):
     import hashlib
-    import os
 
-    binary = os.getenv("ANTFLY_PDF_BENCH_BIN")
-    sample = os.getenv("ANTFLY_PDF_TAGGED_1040")
-    if not binary or not sample:
-        pytest.skip("requires the qualification JAR-independent 2024 Form 1040 fixture")
-    path = Path(sample)
+    binary = os.environ["ANTFLY_PDF_BENCH_BIN"]
+    path = Path(os.environ["ANTFLY_PDF_TAGGED_1040"])
     assert (
         hashlib.sha256(path.read_bytes()).hexdigest()
         == "0a7a54354283044cb41373c6faabfa50955d44bdf91b4b76fa1ca2bf13f6d718"
@@ -578,13 +575,13 @@ def test_tagged_form_fallback_keeps_search_and_citations(
     stateful_api.create_table(table, num_shards=1)
     stateful_api.batch_write(table, inserts=docs, sync_level="full_text")
     for phrase, page_no in (
-        ("Department of the Treasury", 1),
-        ("Child tax credit or credit for other dependents", 2),
+        ("Individual Income Tax Return", 1),
+        ("Under penalties of perjury", 2),
     ):
         hits = stateful_api.query_table(
             table,
             {
-                "full_text_search": {"match_phrase": phrase, "field": "body"},
+                "full_text_search": {"query": f'body:"{phrase}"'},
                 "fields": ["page_number"],
                 "limit": 4,
             },

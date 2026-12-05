@@ -90,12 +90,13 @@ encoding, model loading and host work are outside that counter.
 
 | Arm, five pages | Reviewed labels recovered | Exact numeric tokens or IDs | Duplicate reviewed labels | Reader calls | Decoder GPU seconds |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| Automatic selection with measured reader outputs | 8/9 | 8/9 | 0 | 2 | 0.637 |
 | Native text | 8/9 | 8/9 | 0 | 0 | 0 |
 | Full-page LightOn | 9/9 | 9/9 | 0 | 5 | 1.500 |
 | LightOn on selected regions | 6/9 | 6/9 | 0 | 7 | 0.980 |
 | Native text followed by regional output | 9/9 | 9/9 | 5 | 7 | 0.980 |
 
-The additional recovered amount came from the synthetic invoice. Both corpus
+The local database selected full-page OCR for both sparse ledger pages and native text for all three controls. The automatic arm uses that observed decision and the measured reader output. The additional recovered amount came from the synthetic invoice. Both corpus
 pages already contained every reviewed label. Blindly appending crops repeated
 four labels on those pages and one on the hidden-text control. The decorative
 crop used a model call without improving recall. These observations support
