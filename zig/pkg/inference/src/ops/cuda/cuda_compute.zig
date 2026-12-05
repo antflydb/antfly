@@ -26139,6 +26139,43 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
     return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
 }
 
+pub const CategoricalPosition = extern struct { argmax: u32, sampled: u32, entropy: f32 };
+
+pub fn supportsCategoricalEntropyRows(cb: *const ops.ComputeBackend) bool {
+    if (cb.kind() != .cuda) return false;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return self.kernels.categorical_entropy_bf16_rows_256 != null and cb.vtable.sliceRows2D != null and
+        cb.vtable.copyRows2D != null and cb.vtable.allocUninitF32Shape != null;
+}
+
+/// Return independently owned widened BF16 conditioning. The original logits
+/// remain available to their owner. Only three words per row cross to the host.
+pub fn sampleCategoricalEntropyRows(cb: *const ops.ComputeBackend, logits: CT, uniforms: []const f32, positions: []CategoricalPosition, vocab: usize, temperature: f32) !CT {
+    if (!supportsCategoricalEntropyRows(cb)) return error.UnsupportedBackendOp;
+    if (uniforms.len == 0 or uniforms.len != positions.len or vocab == 0) return error.InvalidShape;
+    if (!std.math.isFinite(temperature) or temperature <= 0) return error.InvalidSamplingParameters;
+    for (uniforms) |u| if (!(u >= 0 and u < 1)) return error.InvalidSamplingParameters;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    const count = try checkedMul(uniforms.len, vocab);
+    const input = tensorFromCt(logits);
+    try ensureF32(input);
+    if (input.elem_count != count) return error.InvalidShape;
+    var signal = try OwnedF32Output.alloc2(self, uniforms.len, vocab, count);
+    defer signal.deinit();
+    const uniform_bytes = std.mem.sliceAsBytes(uniforms);
+    const result_bytes = std.mem.sliceAsBytes(positions);
+    var random = try allocRetainedDeviceBuffer(self, uniform_bytes.len);
+    defer releaseDeviceBuffer(self, &random);
+    var output = try allocRetainedDeviceBuffer(self, result_bytes.len);
+    defer releaseDeviceBuffer(self, &output);
+    try copyFromHostTracked(self, random, uniform_bytes);
+    errdefer synchronizeAndDrainDeferredDeviceFrees(self) catch {};
+    try self.kernels.launchCategoricalEntropyRows(&self.ctx, input.buffer, signal.buffer, random, output, uniforms.len, vocab, temperature);
+    try copyToHostTracked(self, output, result_bytes);
+    for (positions) |value| if (value.argmax >= vocab or value.sampled >= vocab or !std.math.isFinite(value.entropy)) return error.InvalidLogits;
+    return signal.intoTensor();
+}
+
 /// Normalize freshly produced, independently owned F32 score rows in place.
 /// The persistent and block schedules both finish the maximum before writes.
 pub fn sourceRowSoftmaxInPlace(cb: *const ops.ComputeBackend, scores: CT, width: usize) !void {

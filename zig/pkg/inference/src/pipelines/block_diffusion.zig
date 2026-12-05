@@ -272,7 +272,15 @@ pub const CheckpointMemory = struct {
     }
 };
 
+fn cudaDeviceSamplingRequested() bool {
+    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING");
+}
+
 pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+    if (cudaDeviceSamplingRequested()) {
+        // Widened BF16 conditioning, row uniforms and three-word sample results.
+        estimate.scratch_bytes +|= canvas_length *| (@as(usize, cfg.vocab_size) *| 4 +| 16);
+    }
     if (model.cudaGroupedExpertTransfers()) {
         const rows = @max(estimate.prompt_tokens, canvas_length);
         const routes = rows *| cfg.num_experts_per_tok;
@@ -368,6 +376,8 @@ pub const TextRequest = struct {
     rng: std.Random.DefaultPrng,
     signal: []u16,
     has_signal: bool = false,
+    device_sampling: bool = false,
+    device_signal: ?ops.CT = null,
     sink: Sink,
 
     pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *const model.TextModel, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
@@ -375,14 +385,17 @@ pub const TextRequest = struct {
         const cache = try allocator.alloc(model.EncoderLayerCache, weights.layers.len);
         errdefer allocator.free(cache);
         @memset(cache, .{});
-        const signal = try allocator.alloc(u16, try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
-        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .sink = sink };
+        const use_device = @import("build_options").enable_cuda and cudaDeviceSamplingRequested() and
+            @import("../ops/cuda/cuda_compute.zig").supportsCategoricalEntropyRows(cb);
+        const signal = try allocator.alloc(u16, if (use_device) 0 else try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
+        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .sink = sink };
     }
 
     pub fn deinit(self: *TextRequest) void {
         for (self.cache) |*entry| entry.deinit(self.cb);
         self.allocator.free(self.cache);
         self.allocator.free(self.signal);
+        self.clearDeviceSignal();
     }
 
     pub fn check(self: *TextRequest) !void {
@@ -393,7 +406,13 @@ pub const TextRequest = struct {
         try self.weights.encodePrompt(self.cb, self.prompt, self.cache, self.sink.control, self.vision);
     }
 
+    fn clearDeviceSignal(self: *TextRequest) void {
+        if (self.device_signal) |prior| self.cb.free(prior);
+        self.device_signal = null;
+    }
+
     pub fn beginCanvas(self: *TextRequest, canvas: *Tokens) !void {
+        self.clearDeviceSignal();
         self.has_signal = false;
         for (canvas) |*id| id.* = self.rng.random().uintLessThan(u32, self.weights.cfg.vocab_size);
     }
@@ -405,25 +424,36 @@ pub const TextRequest = struct {
     }
 
     pub fn emitCommitted(self: *TextRequest, ids: []const u32) !void {
+        self.clearDeviceSignal();
+        self.has_signal = false;
         try self.sink.publish(self.sink.context, ids);
     }
 
     pub fn decodePass(self: *TextRequest, canvas: *const Tokens, temperature_value: f32, pass: *Pass) !void {
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
-        const data = data: {
-            const soft = if (self.has_signal) try self.weights.projectSignalWithControl(self.cb, self.signal, self.sink.control) else null;
+        const logits = logits: {
+            const soft = if (self.device_signal) |signal|
+                try self.weights.projectDeviceSignal(self.cb, signal, canvas_length, self.sink.control)
+            else if (self.has_signal)
+                try self.weights.projectSignalWithControl(self.cb, self.signal, self.sink.control)
+            else
+                null;
             defer if (soft) |value| self.cb.free(value);
-            const logits = try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
-            defer self.cb.free(logits);
-            try self.check();
-            break :data try self.cb.toFloat32(logits, self.allocator);
+            self.clearDeviceSignal();
+            break :logits try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
         };
-        defer self.allocator.free(data);
-        const vocab: usize = self.weights.cfg.vocab_size;
-        if (data.len != self.signal.len) return error.InvalidShape;
+        var logits_live = true;
+        defer if (logits_live) self.cb.free(logits);
+        try self.check();
+        const data = if (!self.device_sampling or self.sink.first_refinement != null) try self.cb.toFloat32(logits, self.allocator) else null;
+        defer if (data) |values| self.allocator.free(values);
+        if (!self.device_sampling) {
+            self.cb.free(logits);
+            logits_live = false;
+        }
         if (self.sink.first_refinement) |observe| {
-            try observe(self.sink.context, self.prompt, canvas, data);
+            try observe(self.sink.context, self.prompt, canvas, data.?);
             self.sink.first_refinement = null;
         }
         var uniforms: [canvas_length]f32 = undefined;
@@ -431,7 +461,23 @@ pub const TextRequest = struct {
             uniform.* = self.rng.random().float(f32);
             noise.* = self.rng.random().uintLessThan(u32, self.weights.cfg.vocab_size);
         }
-        try sampleCanvas(data, self.signal, vocab, temperature_value, &uniforms, pass, self.sink.control);
+        const vocab = self.weights.cfg.vocab_size;
+        if (@import("build_options").enable_cuda and self.device_sampling) {
+            const cuda = @import("../ops/cuda/cuda_compute.zig");
+            var outcomes: [canvas_length]cuda.CategoricalPosition = undefined;
+            try self.check();
+            self.device_signal = try cuda.sampleCategoricalEntropyRows(self.cb, logits, &uniforms, &outcomes, vocab, temperature_value);
+            errdefer self.clearDeviceSignal();
+            try self.check();
+            for (outcomes, 0..) |position, row| {
+                pass.argmax[row] = position.argmax;
+                pass.sampled[row] = position.sampled;
+                pass.entropy[row] = position.entropy;
+            }
+        } else {
+            if (data.?.len != self.signal.len) return error.InvalidShape;
+            try sampleCanvas(data.?, self.signal, vocab, temperature_value, &uniforms, pass, self.sink.control);
+        }
         self.has_signal = true;
     }
 };
@@ -732,4 +778,88 @@ test "canvas sampler checks cancellation on the requesting thread" {
     var pass: Pass = undefined;
     try std.testing.expectError(error.Cancelled, sampleCanvas(&logits, &signal, 1, 1, &uniforms, &pass, &control));
     try std.testing.expect(probe.calls >= 2);
+}
+
+test "CUDA categorical entropy and BF16 conditioning match ordered host sampling" {
+    if (!@import("build_options").enable_cuda or !cudaDeviceSamplingRequested()) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const allocator = std.testing.allocator;
+    var compute = try cuda.CudaCompute.testing.init(allocator);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const width = 517; // Include a partial final lane and tied maxima.
+    const rows = 4;
+    var values: [rows * width]f32 = undefined;
+    for (&values, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 13)) / 9;
+    @memset(values[width..][0..width], 3);
+    const logits = try cb.fromFloat32Shape(&values, &.{ rows, width });
+    defer cb.free(logits);
+    const uniforms = [_]f32{ 0, 0.5, 0.99999994, 0.017 };
+    var positions: [rows]cuda.CategoricalPosition = undefined;
+    const signal = try cuda.sampleCategoricalEntropyRows(&cb, logits, &uniforms, &positions, width, 0.73);
+    defer cb.free(signal);
+    const actual_signal = try cb.toFloat32(signal, allocator);
+    defer allocator.free(actual_signal);
+    var scratch: [width]f32 = undefined;
+    var expected_signal: [width]u16 = undefined;
+    for (uniforms, positions, 0..) |uniform, actual, row| {
+        const expected = try Position.fromLogits(values[row * width ..][0..width], 0.73, uniform, &scratch, &expected_signal);
+        try std.testing.expectEqual(expected.argmax, actual.argmax);
+        try std.testing.expectEqual(expected.sampled, actual.sampled);
+        try std.testing.expectApproxEqAbs(expected.entropy, actual.entropy, 1e-6);
+        for (expected_signal, actual_signal[row * width ..][0..width]) |bf16, widened| {
+            try std.testing.expectEqual(@as(u32, bf16) << 16, @as(u32, @bitCast(widened)));
+        }
+    }
+    const invalid = try cb.fromFloat32Shape(&.{std.math.nan(f32)}, &.{ 1, 1 });
+    defer cb.free(invalid);
+    try std.testing.expectError(error.InvalidLogits, cuda.sampleCategoricalEntropyRows(&cb, invalid, uniforms[0..1], positions[0..1], 1, 1));
+}
+
+test "CUDA categorical entropy matches full captured refinement logits" {
+    if (!@import("build_options").enable_cuda or !cudaDeviceSamplingRequested()) return error.SkipZigTest;
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_SAMPLE_FIXTURE") orelse return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const allocator = std.testing.allocator;
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    var captured = try reader.readTensor("first_logits");
+    defer captured.deinit();
+    const values = captured.asFloat32();
+    if (values.len != canvas_length * 262144) return error.InvalidFixture;
+    const width = values.len / canvas_length;
+    var compute = try cuda.CudaCompute.testing.init(allocator);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const logits = try cb.fromFloat32Shape(values, &.{ canvas_length, @intCast(width) });
+    defer cb.free(logits);
+    var uniforms: [canvas_length]f32 = undefined;
+    var random = std.Random.DefaultPrng.init(17);
+    for (&uniforms) |*u| u.* = random.random().float(f32);
+    const scratch = try allocator.alloc(f32, width);
+    defer allocator.free(scratch);
+    const expected_signal = try allocator.alloc(u16, width);
+    defer allocator.free(expected_signal);
+    for ([_]f32{ 0.4, 0.8 }) |temperature| {
+        var positions: [canvas_length]cuda.CategoricalPosition = undefined;
+        const signal = try cuda.sampleCategoricalEntropyRows(&cb, logits, &uniforms, &positions, width, temperature);
+        defer cb.free(signal);
+        const actual_signal = try cb.toFloat32(signal, allocator);
+        defer allocator.free(actual_signal);
+        var argmax_errors: usize = 0;
+        var sample_errors: usize = 0;
+        var signal_errors: usize = 0;
+        var max_entropy_error: f32 = 0;
+        for (uniforms, positions, 0..) |uniform, position, row| {
+            const start = row * width;
+            const host = try Position.fromLogits(values[start..][0..width], temperature, uniform, scratch, expected_signal);
+            argmax_errors += @intFromBool(host.argmax != position.argmax);
+            sample_errors += @intFromBool(host.sampled != position.sampled);
+            max_entropy_error = @max(max_entropy_error, @abs(host.entropy - position.entropy));
+            for (expected_signal, actual_signal[start..][0..width]) |bits, actual| signal_errors += @intFromBool(@as(u32, bits) << 16 != @as(u32, @bitCast(actual)));
+        }
+        std.debug.print("CUDA categorical temperature={d} rows={d} values={d} argmax_errors={d} sample_errors={d} conditioning_errors={d} max_entropy_error={e}\n", .{ temperature, canvas_length, values.len, argmax_errors, sample_errors, signal_errors, max_entropy_error });
+        try std.testing.expectEqual(@as(usize, 0), argmax_errors + sample_errors + signal_errors);
+        try std.testing.expect(max_entropy_error <= 1e-5);
+    }
 }

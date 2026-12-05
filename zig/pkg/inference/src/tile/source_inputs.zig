@@ -52,6 +52,7 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/convolution_bindings.zig",
     "src/tile/families/native/cuda/attention_direct.cu",
     "src/tile/families/native/cuda/attention_prefix_bf16.cu",
+    "src/tile/families/native/cuda/categorical_entropy.cu",
     "src/tile/families/native/cuda/convolution.cu",
     "src/tile/families/native/cuda/cross_attention_split.cu",
     "src/tile/families/native/cuda/elementwise_direct.cu",

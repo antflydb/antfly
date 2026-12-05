@@ -2894,6 +2894,7 @@ pub const KernelModule = struct {
     sdpa_f32_hd72_scores_q64k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered_q8: driver_mod.CUfunction = null,
+    categorical_entropy_bf16_rows_256: driver_mod.CUfunction = null,
     selected_token_logprobs_f32: driver_mod.CUfunction = null,
     primitive_gather_f32: driver_mod.CUfunction = null,
     primitive_gather_bf16_f32: driver_mod.CUfunction = null,
@@ -3089,6 +3090,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledSymbol(comptime field: []const u8) ?[:0]const u8 {
+        if (std.mem.eql(u8, field, "categorical_entropy_bf16_rows_256")) return "antfly_" ++ field;
         if (isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_f32_tree_k2816") or std.mem.eql(u8, field, "linear_f32_m32n32k32_k2816_n128")) return "antfly_" ++ field;
         if (std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return "antfly_" ++ field;
@@ -11916,6 +11918,24 @@ pub const KernelModule = struct {
         var vocab_size_u32 = try toU32(vocab_size);
         var params = launch_abi.addresses(.{ &output_ptr, &logits_ptr, &row_indices_ptr, &token_ids_ptr, &selected_count_u32, &rows_u32, &vocab_size_u32 });
         try launchBlocks(function, ctx, selected_count, 256, &params);
+    }
+
+    pub fn launchCategoricalEntropyRows(self: *KernelModule, ctx: *context_mod.CudaContext, logits: buffer_mod.DeviceBuffer, signal: buffer_mod.DeviceBuffer, uniforms: buffer_mod.DeviceBuffer, results: buffer_mod.DeviceBuffer, rows: usize, width: usize, temperature: f32) !void {
+        const operation = self.categorical_entropy_bf16_rows_256 orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or width == 0 or !(temperature > 0) or !std.math.isFinite(temperature)) return error.InvalidShape;
+        const count = try checkedTensorElements(rows, width);
+        try checkBytes(logits, count);
+        try checkBytes(signal, count);
+        try checkBytes(uniforms, rows);
+        try checkBytes(results, try checkedTensorElements(rows, 3));
+        var logits_ptr = logits.ptr;
+        var signal_ptr = signal.ptr;
+        var uniforms_ptr = uniforms.ptr;
+        var results_ptr = results.ptr;
+        var columns = try toU32(width);
+        var scale = temperature;
+        var args = launch_abi.addresses(.{ &logits_ptr, &signal_ptr, &uniforms_ptr, &results_ptr, &columns, &scale });
+        try launchBlocks(operation, ctx, rows, 256, &args);
     }
 
     pub fn launchPrimitiveGatherF32(
