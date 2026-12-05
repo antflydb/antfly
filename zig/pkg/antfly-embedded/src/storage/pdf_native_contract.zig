@@ -142,6 +142,7 @@ pub const Methods = struct {
     count: *const fn (doc: *Document) anyerror!usize,
     text: *const fn (doc: *Document, page: usize) anyerror![]u8,
     plainText: *const fn (doc: *Document) anyerror![]u8,
+    completeText: *const fn (doc: *Document) anyerror![]u8,
     emptyRuledGrid: *const fn (doc: *Document, page: usize) anyerror!?pdf.EmptyRuledGrid,
     analysis: *const fn (doc: *Document, page: usize, limit: usize) anyerror!pdf.reader.PageTextAnalysis,
     runs: *const fn (doc: *Document, page: usize) anyerror![]pdf.reader.TextRun,

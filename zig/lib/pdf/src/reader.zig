@@ -4857,6 +4857,7 @@ pub const RenderForkTemplate = struct {
     text_extraction_policy: TextExtractionPolicy = .source,
     version_minor: u8,
     startxref_offset: usize,
+    startxref_corrected: bool = false,
     xref_entries: []XrefEntry,
     trailer: syntax.Object,
     page_index: []PageIndexEntry,
@@ -4898,6 +4899,7 @@ pub const RenderForkTemplate = struct {
             .decode_limits = self.decode_limits,
             .version_minor = self.version_minor,
             .startxref_offset = self.startxref_offset,
+            .startxref_corrected = self.startxref_corrected,
             .xref_entries = self.xref_entries,
             .trailer = self.trailer,
             .page_index = self.page_index,
@@ -4932,6 +4934,7 @@ pub const RenderForkTemplate = struct {
         self.text_extraction_policy = source.text_extraction_policy;
         self.version_minor = source.version_minor;
         self.startxref_offset = source.startxref_offset;
+        self.startxref_corrected = source.startxref_corrected;
         self.trailer = source.trailer;
         self.encryption = source.encryption;
 
@@ -5188,6 +5191,7 @@ pub const Reader = struct {
     decode_limits: DecodeLimits,
     version_minor: u8,
     startxref_offset: usize,
+    startxref_corrected: bool = false,
     xref_entries: []XrefEntry,
     trailer: syntax.Object,
     page_index: ?[]PageIndexEntry = null,
@@ -5324,11 +5328,17 @@ pub const Reader = struct {
         // a bounded proxy/scanner diagnostic appended after the PDF body.
         const eof_offset = (try lastIndexOfCancelable(bytes, "%%EOF", cancellation)) orelse return error.MissingPdfEof;
         if (bytes.len - (eof_offset + "%%EOF".len) > max_trailing_pdf_bytes) return error.TrailingPdfDataTooLarge;
+        // A bounded diagnostic suffix is common. An unfinished incremental
+        // revision must not expose the document from before that update.
+        if (startsPdfRevision(bytes[eof_offset + "%%EOF".len ..])) return error.MissingPdfEof;
         const trailer_slice = bytes[0 .. eof_offset + "%%EOF".len];
 
         const startxref_pos = (try findLastLineCancelable(trailer_slice, "startxref", cancellation)) orelse return error.MissingStartXref;
-        const startxref_offset = try parseStartXref(trailer_slice[startxref_pos..]);
-        if (startxref_offset >= bytes.len) return error.InvalidStartXref;
+        if (startxref_pos >= eof_offset) return error.InvalidStartXref;
+        const declared = try parseStartXref(trailer_slice[startxref_pos..eof_offset], cancellation);
+        if (declared >= startxref_pos) return error.InvalidStartXref;
+        const startxref_offset = correctClassicXrefToken(bytes, declared);
+        const corrected = startxref_offset != declared;
 
         var entries = std.ArrayList(XrefEntry).empty;
         defer entries.deinit(alloc);
@@ -5337,7 +5347,7 @@ pub const Reader = struct {
         errdefer if (trailer) |*value| value.deinit(alloc);
 
         try cancellation.check();
-        try parseXrefTable(alloc, bytes, startxref_offset, &entries, &trailer, decode_limits, cancellation);
+        try parseXrefTable(alloc, bytes, startxref_offset, &entries, &trailer, decode_limits, cancellation, if (corrected) startxref_pos else null);
         if (trailer == null) return error.MissingTrailer;
 
         // Revision precedence is settled. Share a single immutable lookup
@@ -5376,6 +5386,7 @@ pub const Reader = struct {
             .decode_limits = decode_limits,
             .version_minor = minor - '0',
             .startxref_offset = startxref_offset,
+            .startxref_corrected = corrected,
             .xref_entries = xref_entries,
             .trailer = owned_trailer,
             .page_index = null,
@@ -5388,6 +5399,13 @@ pub const Reader = struct {
         errdefer reader.deinit();
         try reader.checkCancellation();
         try reader.initializeEncryption();
+        if (corrected) {
+            var catalog = try reader.resolveValue(reader.trailerGet("Root") orelse return error.MissingRoot);
+            defer catalog.deinit(alloc);
+            const kind = catalog.get("Type") orelse return error.InvalidPageTree;
+            if (!std.mem.eql(u8, kind.asName() orelse return error.InvalidPageTree, "Catalog")) return error.InvalidPageTree;
+            try reader.ensurePageIndex();
+        }
         try reader.checkCancellation();
         return reader;
     }
@@ -5466,6 +5484,7 @@ pub const Reader = struct {
             .text_extraction_policy = self.text_extraction_policy,
             .version_minor = self.version_minor,
             .startxref_offset = self.startxref_offset,
+            .startxref_corrected = self.startxref_corrected,
             .xref_entries = self.xref_entries,
             .trailer = self.trailer,
             .page_index = self.page_index.?,
@@ -6208,7 +6227,7 @@ pub const Reader = struct {
             .outline_fallback = false,
             .has_unrendered_annotations = annotations,
             .has_nontext_visual = visible_annotations,
-            .diagnostics = .{ .glyph_mappings = if (include_page_metadata) .{} else null },
+            .diagnostics = .{ .startxref_corrected = self.startxref_corrected, .glyph_mappings = if (include_page_metadata) .{} else null },
         };
         const page_box = try self.extractPageBoxFromObject(&page);
         var stream_ranges: ?[]ContentStreamRange = null;
@@ -7364,21 +7383,17 @@ pub const Reader = struct {
         }
     }
 
+    /// Compatibility API for callers which explicitly accept surviving pages.
     pub fn extractPlainTextAlloc(self: *Reader) ![]u8 {
-        const count = try self.pageCount();
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(self.alloc);
+        return @import("pdf_values").collectPlainText(self, .best_effort);
+    }
 
-        for (1..count + 1) |page_num| {
-            const text = self.extractPageTextAlloc(page_num) catch |err| switch (err) {
-                std.mem.Allocator.Error.OutOfMemory, error.Canceled => return err,
-                else => continue,
-            };
-            defer self.alloc.free(text);
-            try out.appendSlice(self.alloc, text);
-        }
+    pub fn extractCompleteTextAlloc(self: *Reader) ![]u8 {
+        return @import("pdf_values").collectPlainText(self, .strict);
+    }
 
-        return try out.toOwnedSlice(self.alloc);
+    pub fn extractPlainTextReportAlloc(self: *Reader) !@import("pdf_values").PlainTextReport {
+        return @import("pdf_values").collectPlainText(self, .report);
     }
 
     fn extractDecodedTextRunsAlloc(self: *const Reader, decoded: []const u8, ranges: []const ContentStreamRange, fonts: []const PageFont, gstates: []const PageExtGState, forms: []const PageForm, color_spaces: []const PageColorSpace) ![]TextRun {
@@ -7969,7 +7984,7 @@ pub const Reader = struct {
             try text_parser.consume(decoded[range.start..range.end], fonts, forms, properties, 0);
         };
 
-        var diagnostics = NativeTextDiagnostics{ .glyph_mappings = if (positioned and !structure.incomplete) mappings else null, .actual_text_replacements = spans.items.len, .actual_text_incomplete = structure.incomplete };
+        var diagnostics = NativeTextDiagnostics{ .startxref_corrected = self.startxref_corrected, .glyph_mappings = if (positioned and !structure.incomplete) mappings else null, .actual_text_replacements = spans.items.len, .actual_text_incomplete = structure.incomplete };
         if (positioned or self.text_extraction_policy != .source) applyTextExtractionPolicy(runs.items, page_box, self.text_extraction_policy, &diagnostics);
         var owned_text = try text.toOwnedSlice(alloc);
         errdefer alloc.free(owned_text);
@@ -14713,7 +14728,7 @@ fn findLastLineCancelable(bytes: []const u8, needle: []const u8, cancellation: C
     return null;
 }
 
-fn parseStartXref(bytes: []const u8) !usize {
+fn parseStartXref(bytes: []const u8, cancellation: CancellationProbe) !usize {
     if (!std.mem.startsWith(u8, bytes, "startxref")) return error.MissingStartXref;
 
     var i: usize = "startxref".len;
@@ -14724,7 +14739,57 @@ fn parseStartXref(bytes: []const u8) !usize {
     while (i < bytes.len and std.ascii.isDigit(bytes[i])) : (i += 1) {}
     if (begin == i) return error.InvalidStartXref;
 
-    return try std.fmt.parseInt(usize, bytes[begin..i], 10);
+    const offset = try std.fmt.parseInt(usize, bytes[begin..i], 10);
+    // The final footer must own this pointer. Never cross an earlier EOF to
+    // reuse its startxref when a newer revision lost its marker.
+    if (!try onlyPdfTrivia(bytes[i..], cancellation)) return error.InvalidStartXref;
+    return offset;
+}
+
+fn startsPdfRevision(tail: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < tail.len) {
+        skipPdfWs(tail, &pos);
+        if (pos == tail.len or tail[pos] != '%') break;
+        pos += std.mem.indexOfAny(u8, tail[pos..], "\r\n") orelse return false;
+    }
+    const remaining = tail[pos..];
+    var words = std.mem.tokenizeAny(u8, remaining, " \r\n\t\x00\x0c");
+    const first = words.next() orelse return false;
+    if (std.mem.eql(u8, first, "xref") or std.mem.eql(u8, first, "startxref")) return true;
+    _ = std.fmt.parseUnsigned(u32, first, 10) catch return false;
+    _ = std.fmt.parseUnsigned(u16, words.next() orelse return false, 10) catch return false;
+    const keyword = words.next() orelse return false;
+    return std.mem.eql(u8, keyword, "obj") or std.mem.startsWith(u8, keyword, "obj<");
+}
+
+fn onlyPdfTrivia(bytes: []const u8, cancellation: CancellationProbe) !bool {
+    var i: usize = 0;
+    var comment = false;
+    while (i < bytes.len) {
+        if (i & 4095 == 0) try cancellation.check();
+        const ch = bytes[i];
+        if (comment) {
+            if (ch == '\r' or ch == '\n') comment = false;
+        } else if (ch == '%') {
+            if (std.mem.startsWith(u8, bytes[i..], "%%EOF")) return false;
+            comment = true;
+        } else if (!isPdfWhitespace(ch)) return false;
+        i += 1;
+    }
+    return !comment;
+}
+
+// Accept only a pointer landing inside the four-byte classic xref token.
+// Never search an older revision, object streams, or arbitrary nearby bytes.
+fn correctClassicXrefToken(bytes: []const u8, declared: usize) usize {
+    for (1..4) |delta| {
+        if (declared < delta) break;
+        const start = declared - delta;
+        if (start > 0 and bytes[start - 1] != '\n' and bytes[start - 1] != '\r') continue;
+        if (bytes.len - start > 4 and std.mem.startsWith(u8, bytes[start..], "xref") and isPdfWhitespace(bytes[start + 4])) return start;
+    }
+    return declared;
 }
 
 fn isPdfWhitespace(ch: u8) bool {
@@ -14739,6 +14804,7 @@ fn parseXrefTable(
     trailer_out: *?syntax.Object,
     decode_limits: DecodeLimits,
     cancellation: CancellationProbe,
+    required_footer: ?usize,
 ) anyerror!void {
     var index = XrefAssembly{ .entries = entries };
     defer index.by_id.deinit(alloc);
@@ -14758,7 +14824,7 @@ fn parseXrefTable(
         if (visited.count() + supplements.count() > 4096) return error.InvalidXref;
         index.priority = @intCast(2 * visited.count());
         next = if (std.mem.startsWith(u8, bytes[cursor..], "xref"))
-            try parseXrefRevision(alloc, bytes, cursor, &index, trailer_out, &supplements, cancellation)
+            try parseXrefRevision(alloc, bytes, cursor, &index, trailer_out, &supplements, cancellation, if (start == offset) required_footer else null)
         else
             try parseXrefStream(alloc, bytes, cursor, &index, trailer_out, decode_limits, cancellation);
     }
@@ -14837,6 +14903,7 @@ fn parseXrefRevision(
     trailer_out: *?syntax.Object,
     supplements: *std.AutoHashMapUnmanaged(usize, u16),
     cancellation: CancellationProbe,
+    required_footer: ?usize,
 ) !?usize {
     var cursor = offset;
     cursor += "xref".len;
@@ -14865,10 +14932,17 @@ fn parseXrefRevision(
     skipPdfWs(bytes, &cursor);
     var scanner = syntax.Scanner.init(alloc, bytes[cursor..]);
     defer scanner.deinit();
+    // A trailer is a dictionary. Stream lookahead would consume the next
+    // keyword and move the byte cursor past the end of the dictionary.
+    scanner.allow_stream = false;
     var trailer = try scanner.readObject();
     defer trailer.deinit(alloc);
     if (trailer != .dict) return error.ExpectedTrailerDict;
 
+    if (required_footer) |footer| {
+        const end = cursor + scanner.pos;
+        if (end > footer or !try onlyPdfTrivia(bytes[end..footer], cancellation)) return error.InvalidStartXref;
+    }
     if (trailer_out.* == null) {
         trailer_out.* = try trailer.clone(alloc);
     }
@@ -23854,7 +23928,7 @@ test "xref parser rejects a cyclic Prev chain" {
 
     try std.testing.expectError(
         error.CyclicXref,
-        parseXrefTable(alloc, bytes, 0, &entries, &trailer, .{}, .{}),
+        parseXrefTable(alloc, bytes, 0, &entries, &trailer, .{}, .{}, null),
     );
 }
 
@@ -25021,7 +25095,7 @@ test "xref trailer is deinitialized once when recursive Prev parsing fails" {
 
     try std.testing.expectError(
         error.ExpectedTrailerDict,
-        parseXrefTable(alloc, bytes, invalid_previous.len, &entries, &trailer, .{}, .{}),
+        parseXrefTable(alloc, bytes, invalid_previous.len, &entries, &trailer, .{}, .{}, null),
     );
 }
 
@@ -40014,7 +40088,7 @@ test "hybrid xref rejects a cyclic or invalid supplemental offset" {
     const end = std.mem.indexOfPos(u8, sample, start, " ").?;
     const original = sample[start - prefix.len .. end];
     const footer = std.mem.lastIndexOf(u8, sample, "startxref").?;
-    const back_edge = try std.fmt.allocPrint(alloc, prefix ++ "{d}", .{try parseStartXref(sample[footer..])});
+    const back_edge = try std.fmt.allocPrint(alloc, prefix ++ "{d}", .{try parseStartXref(sample[footer..std.mem.lastIndexOf(u8, sample, "%%EOF").?], .{})});
     defer alloc.free(back_edge);
     const cycle = try std.mem.replaceOwned(u8, alloc, sample, original, back_edge);
     defer alloc.free(cycle);
@@ -40087,7 +40161,7 @@ test "copied hybrid trailer keeps its supplemental stream in its original revisi
     const a = std.testing.allocator;
     const base = @embedFile("../testdata/xref-hybrid.pdf");
     const footer = std.mem.lastIndexOf(u8, base, "startxref").?;
-    const prev = try parseStartXref(base[footer..]);
+    const prev = try parseStartXref(base[footer..std.mem.lastIndexOf(u8, base, "%%EOF").?], .{});
     const key = "/XRefStm ";
     const start = std.mem.indexOf(u8, base, key).? + key.len;
     const end = std.mem.indexOfPos(u8, base, start, " ").?;
@@ -40199,4 +40273,74 @@ test "large disordered sparse xref directory preserves generations and object of
         try std.testing.expectEqual(n, entry.ptr.gen);
         try std.testing.expectEqual(n * 5, entry.offset);
     }
+}
+
+test "plain text report keeps page ownership and strict callers reject partial text" {
+    const a = std.testing.allocator;
+    const data = @embedFile("../testdata/page-quality/failed-middle.pdf");
+    var reader = try Reader.init(a, data);
+    defer reader.deinit();
+    var report = try reader.extractPlainTextReportAlloc();
+    defer report.deinit(a);
+    const partial = try reader.extractPlainTextAlloc();
+    defer a.free(partial);
+    try std.testing.expectEqualStrings(report.text, partial);
+    try std.testing.expectEqual(@as(usize, 3), report.pages.len);
+    for (report.pages, 1..) |page, n| {
+        try std.testing.expectEqual(n, page.number);
+        if (n == 2) {
+            try std.testing.expectEqual(error.NotAStream, page.failure.?);
+            try std.testing.expectEqual(page.start, page.end);
+        } else {
+            try std.testing.expect(page.failure == null);
+            const label = if (n == 1) "distinct page 1" else "distinct page 3";
+            try std.testing.expect(std.mem.indexOf(u8, report.text[page.start..page.end], label) != null);
+        }
+    }
+    try std.testing.expectError(error.NotAStream, reader.extractCompleteTextAlloc());
+    var limited = try Reader.initWithDecodeLimits(a, data, .{ .max_working_set_bytes = 1 });
+    defer limited.deinit();
+    try std.testing.expectError(error.PdfDecodeWorkingSetTooLarge, limited.extractPlainTextReportAlloc());
+    try std.testing.expectError(error.PdfDecodeWorkingSetTooLarge, limited.extractPlainTextAlloc());
+}
+
+test "bounded xref correction requires the final revision and never recovers an older body" {
+    const a = std.testing.allocator;
+    const data = @embedFile("../testdata/xref-incremental.pdf");
+    const final = std.mem.lastIndexOf(u8, data, "startxref\n").?;
+    const current = std.mem.lastIndexOf(u8, data[0..final], "\nxref\n").? + 1;
+    const previous = std.mem.indexOf(u8, data, "\nxref\n").? + 1;
+    for ([_]usize{ current + 1, current + 2, current + 3, previous + 1 }) |pointer| {
+        const repaired = try std.fmt.allocPrint(a, "{s}startxref\n{d}\n%%EOF\n", .{ data[0..final], pointer });
+        defer a.free(repaired);
+        if (pointer <= previous + 1) {
+            try std.testing.expectError(error.InvalidStartXref, Reader.init(a, repaired));
+            continue;
+        }
+        var reader = try Reader.init(a, repaired);
+        defer reader.deinit();
+        var analysis = try reader.extractPageTextAnalysisAlloc(1);
+        defer analysis.deinit(a);
+        try std.testing.expect(analysis.diagnostics.startxref_corrected);
+        try std.testing.expectEqualStrings("CURRENT", std.mem.trim(u8, analysis.text, &std.ascii.whitespace));
+    }
+    const missing = try std.mem.concat(a, u8, &.{ data[0..final], "%%EOF\n" });
+    defer a.free(missing);
+    try std.testing.expectError(error.InvalidStartXref, Reader.init(a, missing));
+
+    // Truncate the decoded resource dictionary in the latest object stream.
+    // The previous revision has a valid dictionary pointing to OBSOLETE.
+    const damaged = try std.mem.replaceOwned(u8, a, data, "/First 4 /Length 37", "/First 4 /Length 02");
+    defer a.free(damaged);
+    var broken = try Reader.init(a, damaged);
+    defer broken.deinit();
+    var partial = try broken.extractPlainTextReportAlloc();
+    defer partial.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), partial.pages.len);
+    try std.testing.expect(partial.pages[0].failure != null);
+    try std.testing.expectEqualStrings("", partial.text);
+
+    const torn = try std.mem.concat(a, u8, &.{ data, "\n18 0 obj\n<< /Type /ObjStm /Length 50 >>\nstream\n" });
+    defer a.free(torn);
+    try std.testing.expectError(error.MissingPdfEof, Reader.init(a, torn));
 }

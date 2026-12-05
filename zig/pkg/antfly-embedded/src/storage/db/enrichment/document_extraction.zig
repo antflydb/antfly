@@ -80,6 +80,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
 
             pub const GlyphMappings = @import("antfly_pdf").reader.GlyphMappings;
             pub const NativeTextDiagnostics = struct {
+                startxref_corrected: bool = false,
                 glyph_mappings: ?GlyphMappings = null,
                 actual_text_replacements: usize = 0,
                 outside_page_runs: usize = 0,
@@ -930,6 +931,7 @@ pub const NativeTextSemanticCoverage = enum {
 /// Native extraction completion is independent of semantic alignment and
 /// content heuristics. Policy-excluded runs remain reflected in the counters.
 pub const NativeTextDiagnostics = struct {
+    startxref_corrected: bool = false,
     glyph_mappings: ?pdf.reader.GlyphMappings = null,
     policy: NativeTextPolicy = .page,
     extraction_complete: bool = true,
@@ -3409,6 +3411,8 @@ fn extractPdfPageTextBestEffort(alloc: Allocator, parsed: *pdf.reader.Reader, pa
     var analysis = parsed.extractPageTextAnalysisAlloc(page_num) catch |err| {
         switch (err) {
             error.Canceled,
+            error.Cancelled,
+            error.PdfMetadataWorkLimit,
             error.OutOfMemory,
             error.DecodedStreamTooLarge,
             error.PdfDecodeWorkingSetTooLarge,
@@ -3457,6 +3461,7 @@ fn nativeTextDiagnostics(
             .partial
         else
             .text_only,
+        .startxref_corrected = diagnostics.startxref_corrected,
         .glyph_mappings = if (extraction_complete and !diagnostics.actual_text_incomplete) diagnostics.glyph_mappings else null,
         .actual_text_replacements = diagnostics.actual_text_replacements,
         .outside_page_runs = diagnostics.outside_page_runs,

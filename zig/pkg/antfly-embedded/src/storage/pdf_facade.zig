@@ -58,7 +58,7 @@ pub const Backend = struct {
     fn extract(_: *const anyopaque, a: A, bytes: []const u8) ![]u8 {
         var doc = try reader.Reader.init(a, bytes);
         defer doc.deinit();
-        return doc.extractPlainTextAlloc();
+        return doc.extractCompleteTextAlloc();
     }
     fn renderFirst(_: *const anyopaque, a: A, bytes: []const u8) ![]u8 {
         return renderPagePngAlloc(a, bytes, 1, 72, 40_000_000);
@@ -145,6 +145,12 @@ pub const reader = struct {
         }
         pub fn extractPlainTextAlloc(self: *Reader) ![]u8 {
             return c.call("plainText", .{self.handle});
+        }
+        pub fn extractCompleteTextAlloc(self: *Reader) ![]u8 {
+            return c.call("completeText", .{self.handle});
+        }
+        pub fn extractPlainTextReportAlloc(self: *Reader) !pdf_values.PlainTextReport {
+            return pdf_values.collectPlainText(self, .report);
         }
         pub fn emptyRuledGrid(self: *Reader, page: usize) !?pdf_values.EmptyRuledGrid {
             return c.call("emptyRuledGrid", .{ self.handle, page });

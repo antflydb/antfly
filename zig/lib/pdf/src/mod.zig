@@ -160,7 +160,7 @@ const native_backend: u8 = 0;
 fn extractTextNative(_: *const anyopaque, alloc: Allocator, pdf_bytes: []const u8) ![]u8 {
     var parsed = try reader.Reader.init(alloc, pdf_bytes);
     defer parsed.deinit();
-    return try parsed.extractPlainTextAlloc();
+    return try parsed.extractCompleteTextAlloc();
 }
 
 fn renderFirstPagePngNative(_: *const anyopaque, alloc: Allocator, pdf_bytes: []const u8) ![]u8 {

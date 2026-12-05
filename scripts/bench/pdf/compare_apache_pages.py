@@ -16,15 +16,27 @@
 """Compare pinned PDFBox/Tika page extraction on generated fixtures only."""
 
 import argparse
+import base64
 import hashlib
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
 from xml.etree import ElementTree
 
-from page_fixtures import HEADER, many_pages, mixed_page, tagged_page
-from xref_fixtures import fixture
+from page_fixtures import (
+    FONT,
+    HEADER,
+    LOGICAL_LINE,
+    line,
+    many_pages,
+    mixed_page,
+    multilingual_page,
+    pdf,
+    tagged_page,
+)
+from xref_fixtures import fixture, stream
 
 PINS = {
     "pdfbox": "ea05172dc4cd24ab914c006ef3bebc4c0e690c46e17de3bc2f9bb6ff616763fea903ff7b704f9d47c53c11c22f2241a2671b781d79fc4b8097827c56da790a0b",
@@ -38,8 +50,8 @@ CONFIG = """<properties><parsers>
 
 def compare(java, binary, jars, out, tessdata=None):
     for name, jar in jars.items():
-        with jar.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha512").hexdigest() != PINS[name]:
+        with jar.open("rb") as source:
+            if hashlib.file_digest(source, "sha512").hexdigest() != PINS[name]:
                 raise ValueError(f"unexpected {name} JAR")
     out.mkdir(parents=True, exist_ok=True)
     config = out / "tika.xml"
@@ -57,6 +69,20 @@ def compare(java, binary, jars, out, tessdata=None):
         result.check_returncode()
         return result.stdout.decode()
 
+    # Compile once and use the same pinned PDFBox classes for every case.
+    compiler = Path(java).with_name("javac") if os.path.dirname(str(java)) else "javac"
+    subprocess.run(
+        [
+            compiler,
+            "-cp",
+            jars["pdfbox"],
+            "-d",
+            out,
+            Path(__file__).with_name("PdfBoxPages.java"),
+        ],
+        check=True,
+        timeout=60,
+    )
     report = {}
     cases = {
         layout: (fixture(layout), ["CURRENT"])
@@ -64,9 +90,29 @@ def compare(java, binary, jars, out, tessdata=None):
     }
     cases.update(
         {
+            "opposite-order": (
+                pdf(
+                    [
+                        b"<< /Type /Catalog /Pages 2 0 R >>",
+                        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+                        FONT,
+                        stream(line("Bottom", 40, 100) + line("Top", 40, 600)),
+                    ]
+                ),
+                ["Top Bottom"],
+            ),
+            "trailing-blank": (
+                many_pages(2, empty_last=True),
+                ["Searchable text from distinct page 1.", ""],
+            ),
             "three-pages": (
                 many_pages(3),
                 [f"Searchable text from distinct page {n}." for n in range(1, 4)],
+            ),
+            "unicode": (
+                multilingual_page(),
+                [LOGICAL_LINE + " Invoice 391.62 café TOTAL"],
             ),
             "mixed": (mixed_page("mixed"), [HEADER]),
             "tagged-fallback": (
@@ -83,19 +129,29 @@ def compare(java, binary, jars, out, tessdata=None):
         (out / f"{case}-tika.log").write_bytes(b"")
         (out / f"{case}-pdfbox.log").write_bytes(b"")
         started = time.monotonic()
-        pages = []
-        for n in range(1, len(expected) + 1):
-            text_path = out / f"{case}-page-{n}.txt"
-            invoke(
-                case,
-                "pdfbox",
-                "export:text",
-                f"-o={text_path}",
-                f"-startPage={n}",
-                f"-endPage={n}",
-                f"-i={path}",
+        result = subprocess.run(
+            [
+                java,
+                "-Xmx256m",
+                "-Djava.awt.headless=true",
+                "-cp",
+                os.pathsep.join(map(str, [out, jars["pdfbox"]])),
+                "PdfBoxPages",
+                path,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        (out / f"{case}-pdfbox.log").write_bytes(result.stderr)
+        result.check_returncode()
+        count_line, *lines = result.stdout.splitlines()
+        count = int(count_line)
+        if len(lines) != 2 * count:
+            raise ValueError(
+                f"{case}: incomplete PDFBox output for {count} physical pages"
             )
-            pages.append(text_path.read_text())
+        decoded = [base64.b64decode(line, validate=True).decode() for line in lines]
+        pages, positional = decoded[:count], decoded[count:]
         pdfbox_seconds = time.monotonic() - started
         started = time.monotonic()
         xhtml = invoke(case, "tika", f"--config={config}", "-x", path)
@@ -111,22 +167,67 @@ def compare(java, binary, jars, out, tessdata=None):
         subprocess.run(
             [binary, "dump-analysis", path, analysis, "page"], check=True, timeout=30
         )
-        native = [p["text"] for p in json.loads(analysis.read_text())["pages"]]
+        analyzed = json.loads(analysis.read_text())["pages"]
+        native = [page["text"] for page in analyzed]
+        if case == "unicode":
+            (page,) = analyzed
+            encoded = page["text"].encode()
+
+            def slice_span(span):
+                return encoded[span["start"] : span["end"]].decode()
+
+            for run in page["runs"][:3]:
+                assert slice_span(run["span"]) == run["text"] and run["bbox"]
+            assert page["runs"][1]["bbox"][2] < page["runs"][2]["bbox"][0]
+            assert [slice_span(s["output_span"]) for s in page["semantic_spans"]] == [
+                "café",
+                "TOTAL",
+            ]
+            for span in page["semantic_spans"]:
+                assert (
+                    span["output_bounds"] and span["run_end"] - span["run_start"] == 2
+                )
         elapsed = {
             "antfly": time.monotonic() - started,
             "tika": tika_seconds,
-            "pdfbox": pdfbox_seconds,
+            "pdfbox-stream": pdfbox_seconds,
+            "pdfbox-position": pdfbox_seconds,
         }
         report[case] = {"sha256": hashlib.sha256(data).hexdigest(), "engines": {}}
-        for name, extracted in (("antfly", native), ("pdfbox", pages), ("tika", tika)):
+        report[case]["pdfbox_page_count"] = count
+        for name, extracted in (
+            ("antfly", native),
+            ("pdfbox-stream", pages),
+            ("pdfbox-position", positional),
+            ("tika", tika),
+        ):
             verdict = [" ".join(page.split()) for page in extracted] == expected
+            # Preserve a separately reported known reference divergence. A changed
+            # reference result should force review even if it improves fidelity.
+            expected_behavior = verdict
+            if case == "unicode":
+                if name == "antfly":
+                    expected_behavior = verdict = extracted == [
+                        LOGICAL_LINE + "\nInvoice 391.62\ncafé\nTOTAL\n"
+                    ]
+                else:
+                    apache_line = "𐐷 cafe\u0301 ةيبرعلا (A12) תירבע"
+                    expected_behavior = [" ".join(p.split()) for p in extracted] == [
+                        apache_line + " Invoice 391.62 café TOTAL"
+                    ]
+            if case == "opposite-order":
+                ordered = "Bottom Top" if name != "pdfbox-position" else "Top Bottom"
+                expected_behavior = [" ".join(p.split()) for p in extracted] == [
+                    ordered
+                ]
             report[case]["engines"][name] = {
                 "pages": extracted,
                 "elapsed_seconds": elapsed[name],
                 "matches_oracle": verdict,
+                "expected_behavior": expected_behavior,
             }
-    with binary.open("rb") as stream:
-        native_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+    with binary.open("rb") as source:
+        native_hash = hashlib.file_digest(source, "sha256").hexdigest()
     result = {
         "tools": {
             "antfly_sha256": native_hash,
@@ -185,7 +286,7 @@ if __name__ == "__main__":
     raise SystemExit(
         int(
             any(
-                not row["matches_oracle"]
+                not row["expected_behavior"]
                 for case in result["cases"].values()
                 for row in case["engines"].values()
             )

@@ -97,6 +97,63 @@ pub const CancellationProbe = struct {
     }
 };
 
+/// One-based page provenance. Offsets are UTF-8 byte offsets into the report's text.
+pub const PlainTextPage = struct {
+    number: usize,
+    start: usize,
+    end: usize,
+    failure: ?anyerror,
+};
+
+pub const PlainTextReport = struct {
+    text: []u8,
+    pages: []PlainTextPage,
+
+    pub fn deinit(self: *PlainTextReport, alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.pages);
+        self.* = undefined;
+    }
+};
+
+pub const PlainTextPolicy = enum { strict, best_effort, report };
+
+/// A string-only strict consumer must never accept an incomplete document.
+/// Best effort and reporting preserve successful pages without hiding resource
+/// exhaustion or loss of authority. Only reporting allocates the page directory.
+pub fn collectPlainText(doc: anytype, comptime policy: PlainTextPolicy) !if (policy == .report) PlainTextReport else []u8 {
+    const alloc = doc.alloc;
+    const count = try doc.pageCount();
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    const pages = if (policy == .report) try alloc.alloc(PlainTextPage, count) else {};
+    errdefer if (policy == .report) alloc.free(pages);
+    for (0..count) |i| {
+        const start = out.items.len;
+        const text = doc.extractPageTextAlloc(i + 1) catch |err| {
+            if (policy == .strict) return err;
+            switch (err) {
+                error.Canceled,
+                error.Cancelled,
+                error.OutOfMemory,
+                error.DecodedStreamTooLarge,
+                error.PdfMetadataWorkLimit,
+                error.PdfDecodeWorkingSetTooLarge,
+                => return err,
+                else => {},
+            }
+            if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = start, .failure = err };
+            continue;
+        };
+        defer alloc.free(text);
+        try out.appendSlice(alloc, text);
+        if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = out.items.len, .failure = null };
+    }
+    const text = try out.toOwnedSlice(alloc);
+    if (policy == .report) return .{ .text = text, .pages = pages };
+    return text;
+}
+
 pub const TextRun = struct {
     text: []const u8,
     raw_text: ?[]const u8 = null,
@@ -1101,6 +1158,7 @@ pub const GlyphMappings = struct {
 };
 
 pub const NativeTextDiagnostics = struct {
+    startxref_corrected: bool = false,
     glyph_mappings: ?GlyphMappings = null,
     actual_text_incomplete: bool = false,
     actual_text_replacements: usize = 0,
