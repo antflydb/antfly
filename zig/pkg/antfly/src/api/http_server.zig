@@ -8271,7 +8271,27 @@ pub const ApiHttpServer = struct {
         }
     };
 
-    fn applyPolicyRows(reg: *@import("agent_policy.zig").Registry, rows: []const @import("policy_store.zig").Row) void {
+    /// The leader records evidence only from nodes in the cluster's node and
+    /// store records. Every node holds the same internal credential, so this
+    /// keeps a sender from counting as nodes that do not exist; it cannot
+    /// stop one from posing as a node that does.
+    pub fn policyMembership(self: *ApiHttpServer) ?@import("policy_evidence.zig").Collector.Membership {
+        if (self.cfg.deployment_mode != .distributed) return null;
+        return .{ .ptr = self, .member = policyMember };
+    }
+
+    fn policyMember(ptr: *anyopaque, node: u64) bool {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        var snapshot = (self.source.cachedAdminSnapshot() catch null) orelse
+            // Without a catalog view, do not drop evidence.
+            return true;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        for (snapshot.nodes) |n| if (n.node_id == node) return true;
+        for (snapshot.stores) |st| if (st.node_id == node) return true;
+        return false;
+    }
+
+    fn applyPolicyRows(_: ?*anyopaque, reg: *@import("agent_policy.zig").Registry, rows: []const @import("policy_store.zig").Row) void {
         const store = &@import("policy_store.zig").shared;
         // Metadata nodes replay their own replica; only nodes without one
         // take the leader's rows.
@@ -8282,7 +8302,7 @@ pub const ApiHttpServer = struct {
     fn exchangePolicyEvidence(self: *ApiHttpServer, reg: *@import("agent_policy.zig").Registry) void {
         const executor = self.cfg.session_executor orelse return;
         var transport: PolicyEvidenceTransport = .{ .server = self, .executor = executor };
-        const answered = @import("policy_evidence.zig").exchanger.exchange(reg, self.localSessionNodeId(), self.cfg.policy_evidence_uris, .{ .ptr = &transport, .post = PolicyEvidenceTransport.post }, applyPolicyRows) catch |err| {
+        const answered = @import("policy_evidence.zig").exchanger.exchange(reg, self.localSessionNodeId(), self.cfg.policy_evidence_uris, .{ .ptr = &transport, .post = PolicyEvidenceTransport.post }, !@import("policy_store.zig").shared.replicated(), .{ .apply = applyPolicyRows }) catch |err| {
             std.log.warn("policy evidence exchange failed err={s}", .{@errorName(err)});
             return;
         };

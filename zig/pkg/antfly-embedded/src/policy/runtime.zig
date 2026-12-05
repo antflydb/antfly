@@ -29,6 +29,7 @@ const checker = @import("checker.zig");
 const Value = lang.Value;
 const Program = lang.Program;
 const Schema = lang.Schema;
+const stripe = @import("stripe.zig");
 
 pub const RuleDef = struct {
     name: []const u8,
@@ -50,6 +51,10 @@ pub const Definition = struct {
     /// Narrower scopes a policy may be installed at, besides the cluster.
     /// A scope is offered only where the mechanism knows it at decision time.
     scopes: Scopes = .{},
+    /// Shadow-only hooks evaluate one in this many observations: they gather
+    /// evidence, so a fair sample serves as well as every call. Set above 1
+    /// for mechanisms that report on every query.
+    sample_every: u32 = 1,
 };
 
 pub const Scopes = struct {
@@ -73,14 +78,23 @@ pub const Decision = struct {
     source: Source,
 };
 
+/// Decision counters, striped per thread so hot paths never share a cache
+/// line; a snapshot sums the stripes.
 pub const Counters = struct {
-    decisions: std.atomic.Value(u64) = .init(0),
-    policy_decisions: std.atomic.Value(u64) = .init(0),
-    violations: std.atomic.Value(u64) = .init(0),
-    default_violations: std.atomic.Value(u64) = .init(0),
-    shadow_evaluations: std.atomic.Value(u64) = .init(0),
-    shadow_disagreements: std.atomic.Value(u64) = .init(0),
-    shadow_violations: std.atomic.Value(u64) = .init(0),
+    stripes: [stripe.count]stripe.Line(field_count) = @splat(.{}),
+
+    const Field = enum(u3) {
+        decisions,
+        policy_decisions,
+        violations,
+        default_violations,
+        shadow_evaluations,
+        shadow_disagreements,
+        shadow_violations,
+        /// Calls seen by `sample`; not part of the snapshot.
+        ticks,
+    };
+    const field_count = std.enums.values(Field).len;
 
     pub const Snapshot = struct {
         decisions: u64,
@@ -92,27 +106,42 @@ pub const Counters = struct {
         shadow_violations: u64,
     };
 
+    fn sum(c: *const Counters, f: Field) u64 {
+        var n: u64 = 0;
+        for (&c.stripes) |*line| n +%= line.values[@intFromEnum(f)].load(.monotonic);
+        return n;
+    }
+
     pub fn snapshot(c: *const Counters) Snapshot {
         return .{
-            .decisions = c.decisions.load(.monotonic),
-            .policy_decisions = c.policy_decisions.load(.monotonic),
-            .violations = c.violations.load(.monotonic),
-            .default_violations = c.default_violations.load(.monotonic),
-            .shadow_evaluations = c.shadow_evaluations.load(.monotonic),
-            .shadow_disagreements = c.shadow_disagreements.load(.monotonic),
-            .shadow_violations = c.shadow_violations.load(.monotonic),
+            .decisions = c.sum(.decisions),
+            .policy_decisions = c.sum(.policy_decisions),
+            .violations = c.sum(.violations),
+            .default_violations = c.sum(.default_violations),
+            .shadow_evaluations = c.sum(.shadow_evaluations),
+            .shadow_disagreements = c.sum(.shadow_disagreements),
+            .shadow_violations = c.sum(.shadow_violations),
         };
     }
 
     /// Starts shadow evidence over, for a newly installed or promoted policy.
     pub fn resetShadow(c: *Counters) void {
-        c.shadow_evaluations.store(0, .monotonic);
-        c.shadow_disagreements.store(0, .monotonic);
-        c.shadow_violations.store(0, .monotonic);
+        for (&c.stripes) |*line| for ([_]Field{ .shadow_evaluations, .shadow_disagreements, .shadow_violations }) |f| {
+            line.values[@intFromEnum(f)].store(0, .monotonic);
+        };
     }
 
-    fn bump(v: *std.atomic.Value(u64)) void {
-        _ = v.fetchAdd(1, .monotonic);
+    /// Whether this call is one of every `every` calls on this thread's
+    /// stripe. Each stripe samples evenly, so the sampled calls are a fair
+    /// share of every thread's calls.
+    pub fn sample(c: *Counters, every: u32) bool {
+        if (every <= 1) return true;
+        const n = c.stripes[stripe.index()].values[@intFromEnum(Field.ticks)].fetchAdd(1, .monotonic);
+        return n % every == 0;
+    }
+
+    fn bump(c: *Counters, f: Field) void {
+        _ = c.stripes[stripe.index()].values[@intFromEnum(f)].fetchAdd(1, .monotonic);
     }
 };
 
@@ -209,32 +238,32 @@ pub const Hook = struct {
 
     /// Like `decide`, counting into `counters` (a scoped policy's own).
     pub fn decideCounting(h: *Hook, counters: *Counters, input: []const Value, active: ?*const Program, shadow: ?*const Program, extra: []const Program) Decision {
-        Counters.bump(&counters.decisions);
+        counters.bump(.decisions);
         var decision: Decision = undefined;
         decided: {
             if (active) |p| {
                 std.debug.assert(p.schema == h.def.schema);
                 const v = p.eval(input, 0);
                 if (h.satisfies(input, v, extra)) {
-                    Counters.bump(&counters.policy_decisions);
+                    counters.bump(.policy_decisions);
                     decision = .{ .value = v, .source = .policy };
                     break :decided;
                 }
-                Counters.bump(&counters.violations);
+                counters.bump(.violations);
                 decision = .{ .value = h.default.eval(input, 0), .source = .fallback_violation };
             } else {
                 decision = .{ .value = h.default.eval(input, 0), .source = .default };
             }
             // The default is checked when the hook is defined; a runtime
             // violation is a checker or definition bug worth counting.
-            if (!h.satisfies(input, decision.value, extra)) Counters.bump(&counters.default_violations);
+            if (!h.satisfies(input, decision.value, extra)) counters.bump(.default_violations);
         }
         if (shadow) |p| {
             std.debug.assert(p.schema == h.def.schema);
-            Counters.bump(&counters.shadow_evaluations);
+            counters.bump(.shadow_evaluations);
             const v = p.eval(input, 0);
-            if (!h.satisfies(input, v, extra)) Counters.bump(&counters.shadow_violations);
-            if (v != decision.value) Counters.bump(&counters.shadow_disagreements);
+            if (!h.satisfies(input, v, extra)) counters.bump(.shadow_violations);
+            if (v != decision.value) counters.bump(.shadow_disagreements);
         }
         return decision;
     }

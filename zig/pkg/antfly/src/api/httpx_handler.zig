@@ -3069,15 +3069,13 @@ pub const AntflyApiHandler = struct {
         const report = std.json.parseFromSliceLeaky(policy_evidence.Report, a, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch
             return textResponse(ctx, 400, "invalid policy evidence report");
         if (!self.api_server.policyLeader()) return metadataNotLeaderResponse(ctx);
-        const rows = @import("policy_store.zig").shared.committedRows(a) catch |err| switch (err) {
+        const reply = policy_evidence.answer(a, &policy_evidence.shared, &@import("policy_store.zig").shared, report, platform_time.monotonicNs(), self.api_server.policyMembership()) catch |err| switch (err) {
             error.OutOfMemory => return err,
+            error.InvalidPolicyEvidence => return textResponse(ctx, 400, "invalid policy evidence report"),
+            error.PolicyEvidenceFromUnknownNode => return textResponse(ctx, 403, "policy evidence from a node outside the cluster"),
             else => return metadataNotLeaderResponse(ctx),
         };
-        policy_evidence.shared.record(report, platform_time.monotonicNs()) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return textResponse(ctx, 400, "invalid policy evidence report"),
-        };
-        return ctx.json(policy_evidence.Reply{ .rows = rows });
+        return ctx.json(reply);
     }
 
     /// Replicated policy mutations run on the metadata leader only; a race

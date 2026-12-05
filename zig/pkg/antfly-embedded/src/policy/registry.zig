@@ -17,8 +17,12 @@
 //!
 //! Each hook has an optional active policy, an optional shadow policy, and
 //! optional project rules. Installing anything runs the checker first; nothing
-//! that fails is installed. Readers take reference-counted snapshots under a
-//! short spin lock, so replacing a policy never invalidates one in use.
+//! that fails is installed. Decisions read an immutable per-hook view inside
+//! a read section (`rcu.zig`) without taking a lock; a change builds a new
+//! view, publishes it and waits for readers of the old one before releasing
+//! it, so replacing a policy never invalidates one in use. If a view cannot be
+//! allocated, decisions on that hook take reference-counted snapshots under
+//! the registry lock until the next change succeeds.
 //!
 //! Policies may also be installed for one table or one agent kind, where the
 //! hook's mechanism knows it (`Definition.scopes`), and by extensions as well
@@ -32,6 +36,7 @@ const lang = @import("lang.zig");
 const checker = @import("checker.zig");
 const runtime = @import("runtime.zig");
 const hooks = @import("hooks.zig");
+const rcu = @import("rcu.zig");
 const Value = lang.Value;
 const Program = lang.Program;
 
@@ -248,6 +253,40 @@ const ScopedSlot = struct {
     }
 };
 
+/// What decisions on one hook read: the cluster pair and rules, and the
+/// hook's table, agent and extension installations. Immutable once
+/// published; holds a reference on each policy and rule set.
+const View = struct {
+    /// Decisions take the locked path: building the view failed.
+    slow: bool = false,
+    active: ?*Installed = null,
+    shadow: ?*Installed = null,
+    rules: ?*RuleSet = null,
+    scoped: []Entry = &.{},
+
+    /// Names point into the slot, which is not rewritten while a view
+    /// listing it may be read (see `publish`).
+    const Entry = struct {
+        slot: *ScopedSlot,
+        active: ?*Installed,
+        shadow: ?*Installed,
+    };
+
+    fn destroy(v: *View, gpa: Allocator) void {
+        if (v.active) |p| p.release(gpa);
+        if (v.shadow) |p| p.release(gpa);
+        if (v.rules) |p| p.release(gpa);
+        for (v.scoped) |e| {
+            if (e.active) |p| p.release(gpa);
+            if (e.shadow) |p| p.release(gpa);
+        }
+        gpa.free(v.scoped);
+        gpa.destroy(v);
+    }
+};
+
+var slow_view: View = .{ .slow = true };
+
 /// One installation at a non-default scope, as `scopedInfo` lists it.
 pub const ScopedInfo = struct {
     scope: Scope,
@@ -315,6 +354,12 @@ pub const Registry = struct {
     scoped: std.ArrayList(*ScopedSlot) = .empty,
     /// Scoped installations holding a policy, per hook.
     scoped_live: [hooks.count]u32 = @splat(0),
+    /// Per hook: null when nothing is installed, `&slow_view` when the
+    /// last change could not build a view.
+    views: [hooks.count]std.atomic.Value(?*View) = @splat(.init(null)),
+    reads: rcu.Domain = .{},
+    /// Per hook: observations evaluated, one in this many.
+    sample_every: [hooks.count]std.atomic.Value(u32) = @splat(.init(1)),
 
     pub fn init(gpa: Allocator) !Registry {
         var r: Registry = .{ .gpa = gpa, .hooks = undefined };
@@ -327,11 +372,13 @@ pub const Registry = struct {
                 return err;
             };
             initialized += 1;
+            r.sample_every[i] = .init(@max(1, hooks.definition(id).sample_every));
         }
         return r;
     }
 
     pub fn deinit(r: *Registry) void {
+        for (&r.views) |*view| if (view.raw) |v| if (v != &slow_view) v.destroy(r.gpa);
         for (&r.cache) |*entry| if (entry.*) |c| c.release(r.gpa);
         for (&r.slots) |*slot| {
             if (slot.active) |p| p.release(r.gpa);
@@ -352,8 +399,63 @@ pub const Registry = struct {
         return &r.hooks[@backingInt(id)];
     }
 
+    /// Writers and listings only; decisions do not take the lock. A writer
+    /// may hold it while waiting for readers, so waiters yield.
     fn acquire(r: *Registry) void {
-        while (!r.lock.tryLock()) std.atomic.spinLoopHint();
+        var spins: u32 = 0;
+        while (!r.lock.tryLock()) {
+            spins += 1;
+            if (spins < 64 or @import("builtin").single_threaded) {
+                std.atomic.spinLoopHint();
+            } else std.Thread.yield() catch std.atomic.spinLoopHint();
+        }
+    }
+
+    /// Replaces `id`'s view with one built from the slots and waits for
+    /// readers of the old view. Called with the lock held, after a change;
+    /// writers are serialized by the lock, so a slot emptied here is not
+    /// reused for another scope until readers of views listing it are gone.
+    fn publish(r: *Registry, id: hooks.Id) void {
+        const i = @backingInt(id);
+        const fresh: ?*View = r.buildView(id) catch &slow_view;
+        const old = r.views[i].swap(fresh, .seq_cst);
+        r.reads.synchronize();
+        if (old) |v| if (v != &slow_view) v.destroy(r.gpa);
+    }
+
+    fn buildView(r: *Registry, id: hooks.Id) Allocator.Error!?*View {
+        const slot = r.slots[@backingInt(id)];
+        const live = r.scoped_live[@backingInt(id)];
+        if (slot.active == null and slot.shadow == null and slot.rules == null and live == 0) return null;
+        const v = try r.gpa.create(View);
+        errdefer r.gpa.destroy(v);
+        const entries = try r.gpa.alloc(View.Entry, live);
+        var n: usize = 0;
+        for (r.scoped.items) |scoped| {
+            if (scoped.id != id or scoped.empty()) continue;
+            entries[n] = .{ .slot = scoped, .active = retain(scoped.active), .shadow = retain(scoped.shadow) };
+            n += 1;
+        }
+        std.debug.assert(n == live);
+        v.* = .{ .active = retain(slot.active), .shadow = retain(slot.shadow), .rules = if (slot.rules) |p| blk: {
+            _ = p.refs.fetchAdd(1, .monotonic);
+            break :blk p;
+        } else null, .scoped = entries };
+        return v;
+    }
+
+    fn retain(p: ?*Installed) ?*Installed {
+        if (p) |installed| _ = installed.refs.fetchAdd(1, .monotonic);
+        return p;
+    }
+
+    /// Sets how many observations of `id` produce one evaluation.
+    pub fn setSampleEvery(r: *Registry, id: hooks.Id, every: u32) void {
+        r.sample_every[@backingInt(id)].store(@max(1, every), .monotonic);
+    }
+
+    pub fn sampleEvery(r: *const Registry, id: hooks.Id) u32 {
+        return r.sample_every[@backingInt(id)].load(.monotonic);
     }
 
     const Snapshot = struct {
@@ -452,6 +554,49 @@ pub const Registry = struct {
 
     /// Like `decide`, with table and agent policies that match `ctx`.
     pub fn decideIn(r: *Registry, id: hooks.Id, input: []const Value, override: ?*const Program, ctx: Context) runtime.Decision {
+        const h = r.hook(id);
+        const guard = r.reads.enter();
+        const view = r.views[@backingInt(id)].load(.seq_cst) orelse {
+            r.reads.exit(guard);
+            return h.decideCounting(&h.counters, input, override, null, &.{});
+        };
+        if (view.slow) {
+            r.reads.exit(guard);
+            return r.decideLocked(id, input, override, ctx);
+        }
+        defer r.reads.exit(guard);
+        var active = view.active;
+        var shadow = view.shadow;
+        var counters: ?*runtime.Counters = null;
+        if (view.scoped.len != 0) {
+            var active_from: ?*ScopedSlot = null;
+            var shadow_from: ?*ScopedSlot = null;
+            var active_rank: u32 = if (view.active == null) std.math.maxInt(u32) else rank_cluster_operator;
+            var shadow_rank: u32 = if (view.shadow == null) std.math.maxInt(u32) else rank_cluster_operator;
+            for (view.scoped) |e| {
+                const rank = rankIn(e.slot, ctx) orelse continue;
+                if (e.active != null and better(rank, e.slot, active_rank, active_from)) {
+                    active_rank = rank;
+                    active_from = e.slot;
+                    active = e.active;
+                }
+                if (e.shadow != null and better(rank, e.slot, shadow_rank, shadow_from)) {
+                    shadow_rank = rank;
+                    shadow_from = e.slot;
+                    shadow = e.shadow;
+                }
+            }
+            counters = if (shadow != null)
+                (if (shadow_from) |slot| &slot.counters else null)
+            else if (active_from) |slot| &slot.counters else null;
+        }
+        const active_program: ?*const Program = override orelse if (active) |p| &p.program else null;
+        const shadow_program: ?*const Program = if (shadow) |p| &p.program else null;
+        return h.decideCounting(counters orelse &h.counters, input, active_program, shadow_program, RuleSet.programSlice(view.rules));
+    }
+
+    /// The decision path while a hook has no view: snapshots under the lock.
+    fn decideLocked(r: *Registry, id: hooks.Id, input: []const Value, override: ?*const Program, ctx: Context) runtime.Decision {
         const snap = r.snapshotIn(id, ctx);
         defer snap.release(r.gpa);
         const active: ?*const Program = override orelse if (snap.active) |p| &p.program else null;
@@ -600,6 +745,7 @@ pub const Registry = struct {
             },
         }
         r.refreshConfigured(id);
+        r.publish(id);
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
         report.setMessage("installed {s} policy {s} for {s}", .{ @tagName(mode), name, hooks.definition(id).name });
@@ -658,6 +804,7 @@ pub const Registry = struct {
             .shadow => place.shadow.* = null,
         }
         r.refreshConfigured(id);
+        r.publish(id);
         r.lock.unlock();
         if (previous) |p| {
             p.release(r.gpa);
@@ -689,6 +836,7 @@ pub const Registry = struct {
         place.shadow.* = null;
         place.counters.resetShadow();
         r.refreshConfigured(id);
+        r.publish(id);
         r.lock.unlock();
         if (previous) |p| p.release(r.gpa);
         return .promoted;
@@ -703,6 +851,7 @@ pub const Registry = struct {
 
     pub fn observeIn(r: *Registry, id: hooks.Id, input: []const Value, ctx: Context) void {
         if (!r.configured(id)) return;
+        if (!r.hook(id).counters.sample(r.sampleEvery(id))) return;
         _ = r.decideIn(id, input, null, ctx);
     }
 
@@ -782,6 +931,7 @@ pub const Registry = struct {
         const previous = slot.rules;
         slot.rules = if (defs.len == 0) null else set;
         r.rules_epoch += 1;
+        r.publish(id);
         r.lock.unlock();
         owned = defs.len != 0;
         if (previous) |p| p.release(r.gpa);
@@ -1109,4 +1259,77 @@ test "scoped shadow policies resolve independently of the active policy and prom
     try testing.expectEqual(@as(i64, 100), r.decide(ct, &in, null).value);
     try testing.expect(r.uninstallIn(research, ct, .active));
     try testing.expect(!r.configured(ct));
+}
+
+test "decisions read published views while policies change on another thread" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const id = hooks.Id.agent_compaction_target;
+    const T = hooks.CompactionTarget.T;
+    const in = T.encode(.{ .utilization_pct = 90, .growth_pct = 50, .messages_since_compaction = 5, .compactable_units = 3 });
+    var stop: std.atomic.Value(bool) = .init(false);
+    var bad: std.atomic.Value(bool) = .init(false);
+    const Reader = struct {
+        fn run(reg: *Registry, input: []const Value, done: *std.atomic.Value(bool), wrong: *std.atomic.Value(bool)) void {
+            const agents = [_][]const u8{"research"};
+            while (!done.load(.acquire)) {
+                // Every policy installed below decides 60 or 100 here.
+                const v = reg.decideIn(id, input, null, .{ .agents = &agents }).value;
+                if (v != 60 and v != 100) wrong.store(true, .release);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Reader.run, .{ &r, &in, &stop, &bad });
+    const early = "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100";
+    const agent: Scope = .{ .kind = .agent, .name = "research" };
+    for (0..50) |_| {
+        try testing.expect((try r.install(id, .active, "early", early)).ok());
+        try testing.expect((try r.installIn(agent, id, .shadow, "agent", early)).ok());
+        try testing.expectEqual(Registry.Promotion.promoted, r.promoteIn(agent, id));
+        try testing.expect((try r.setRules(id, &.{.{ .name = "floor", .source = "out >= 50" }})).ok());
+        _ = r.uninstall(id, .active);
+        _ = r.uninstallIn(agent, id, .active);
+        try testing.expect((try r.setRules(id, &.{})).ok());
+    }
+    stop.store(true, .release);
+    for (threads) |t| t.join();
+    try testing.expect(!bad.load(.acquire));
+    try testing.expect(r.hook(id).counters.snapshot().decisions > 0);
+}
+
+test "observations of a sampled hook evaluate one in every n calls" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const id = hooks.Id.storage_hbc_search_width;
+    try testing.expectEqual(@as(u32, 16), r.sampleEvery(id));
+    try testing.expectEqual(@as(u32, 1), r.sampleEvery(.storage_split_shard));
+    try testing.expect((try r.install(id, .shadow, "wider", "if s.explicit or s.filtered then 100 else 200")).ok());
+    const T = hooks.HbcSearchWidth.T;
+    const in = T.encode(hooks.HbcSearchWidth.input(64, false, 10, 50_000, false));
+    for (0..64) |_| r.observe(id, &in);
+    const sampled = r.hook(id).counters.snapshot();
+    try testing.expectEqual(@as(u64, 4), sampled.shadow_evaluations);
+    try testing.expectEqual(@as(u64, 4), sampled.shadow_disagreements);
+    r.setSampleEvery(id, 1);
+    for (0..3) |_| r.observe(id, &in);
+    try testing.expectEqual(@as(u64, 7), r.hook(id).counters.snapshot().shadow_evaluations);
+}
+
+test "a hook whose view cannot be built decides under the lock" {
+    var r = try Registry.init(testing.allocator);
+    defer r.deinit();
+    const id = hooks.Id.agent_compaction_target;
+    const T = hooks.CompactionTarget.T;
+    const in = T.encode(.{ .utilization_pct = 90, .growth_pct = 50, .messages_since_compaction = 5, .compactable_units = 3 });
+    try testing.expect((try r.install(id, .active, "early", "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
+    // Simulate a failed view allocation on the last change.
+    const built = r.views[@backingInt(id)].swap(&slow_view, .seq_cst).?;
+    built.destroy(r.gpa);
+    try testing.expectEqual(@as(i64, 60), r.decide(id, &in, null).value);
+    // The next change publishes a view again.
+    _ = r.uninstall(id, .active);
+    try testing.expect(r.views[@backingInt(id)].load(.seq_cst) == null);
+    try testing.expectEqual(@as(i64, 100), r.decide(id, &in, null).value);
 }

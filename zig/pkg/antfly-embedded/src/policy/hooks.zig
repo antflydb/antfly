@@ -396,6 +396,7 @@ pub const Materialize = struct {
         .schema = &T.schema,
         .default_policy = "if s.progress_pct >= 100 then recommend else observe",
         .shadow_only = true,
+        .sample_every = 4,
         .rules = &.{.{
             .name = "min_evidence",
             .source = "s.progress_pct < 50 => out == observe",
@@ -558,6 +559,7 @@ pub const HbcSearchWidth = struct {
         .schema = &T.schema,
         .default_policy = "100",
         .shadow_only = true,
+        .sample_every = 16,
         .rules = &.{
             .{
                 .name = "respect_explicit_width",

@@ -118,6 +118,7 @@ pub const distributed_query_vopr = @import("vopr/distributed_query.zig");
 pub const parquet_cache_vopr = @import("vopr/parquet_cache.zig");
 pub const provisioning_startup_vopr = @import("vopr/provisioning_startup.zig");
 pub const restore_admission_vopr = @import("vopr/restore_admission.zig");
+pub const policy_gate_vopr = @import("vopr/policy_gate.zig");
 pub const generation_lifecycle_vopr = @import("vopr/generation_lifecycle.zig");
 pub const backfill_marker_discovery_vopr = @import("vopr/backfill_marker_discovery.zig");
 pub const config_extension_lifecycle_vopr = @import("vopr/config_extension_lifecycle.zig");

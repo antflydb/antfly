@@ -29,8 +29,17 @@
 //! its shadow policy changes, so a report never mixes two policies'
 //! evidence. Promotion recommendations and the promotion gate read
 //! `gather`, which adds every fresh report to this node's own counters.
+//!
+//! The exchange sends little when little changes. A report carries only the
+//! entries that changed since the last report the leader acknowledged
+//! (`base`), and the entries removed since; the leader asks for a full report
+//! when its copy is not at that base, as after a leader change or a lost
+//! reply. A node holding the committed rows sends their digest and receives
+//! rows only when they changed. The leader accepts reports only from nodes it
+//! knows (`Collector.record`'s `member`).
 const std = @import("std");
 const agent_policy = @import("agent_policy.zig");
+const policy_store = @import("policy_store.zig");
 const platform_sync = @import("antfly_platform").sync;
 const platform_time = @import("antfly_platform").time;
 const policy = @import("antfly_local_sources").policy;
@@ -61,13 +70,31 @@ pub const Entry = struct {
 
 pub const Report = struct {
     node: u64,
+    /// This report's number, increasing per node process.
+    seq: u64 = 0,
+    /// The acknowledged report `entries` and `removed` are relative to;
+    /// 0 for a full report.
+    base: u64 = 0,
     entries: []const Entry = &.{},
+    /// Entries in the base report that are gone; only `hook` and the scope
+    /// fields are meaningful.
+    removed: []const Entry = &.{},
+    /// Whether the node takes the committed rows, and the digest of the rows
+    /// it holds.
+    wants_rows: bool = false,
+    rows_digest: []const u8 = "",
 };
 
 pub const Row = hooks.ReplicatedRow;
 
 pub const Reply = struct {
-    rows: []const Row = &.{},
+    /// The report was recorded.
+    accepted: bool = true,
+    /// The leader has no copy at the report's base: send a full report.
+    full_report: bool = false,
+    rows_digest: []const u8 = "",
+    /// The committed rows, when the node wants them and its digest differs.
+    rows: ?[]const Row = null,
 };
 
 pub const Digest = [16]u8;
@@ -132,34 +159,72 @@ pub const Collector = struct {
     const Node = struct {
         id: u64,
         at_ns: u64,
+        seq: u64,
         arena: std.heap.ArenaAllocator,
         entries: []const Entry,
     };
 
     const gpa = std.heap.page_allocator;
 
-    /// Replaces `report.node`'s previous report. Reports from node 0 are
-    /// ignored: the reporter does not know its identity.
-    pub fn record(self: *Collector, report: Report, now_ns: u64) !void {
-        if (report.node == 0) return;
-        if (report.entries.len > max_entries) return error.InvalidPolicyEvidence;
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
-        const entries = try arena.allocator().alloc(Entry, report.entries.len);
-        for (report.entries, entries) |e, *d| d.* = try copyEntry(arena.allocator(), e);
+    pub const Outcome = enum {
+        recorded,
+        /// A delta against a base this collector does not hold.
+        needs_full,
+        /// Node 0 (the reporter does not know its identity) or not a member.
+        ignored,
+    };
+
+    /// Whether `node` belongs to the cluster; null accepts every node.
+    pub const Membership = struct {
+        ptr: *anyopaque,
+        member: *const fn (ptr: *anyopaque, node: u64) bool,
+    };
+
+    /// Applies `report` to `report.node`'s copy: a full report replaces it,
+    /// a delta updates it if it is at the delta's base.
+    pub fn record(self: *Collector, report: Report, now_ns: u64, membership: ?Membership) !Outcome {
+        if (report.node == 0) return .ignored;
+        if (report.entries.len > max_entries or report.removed.len > max_entries) return error.InvalidPolicyEvidence;
+        if (membership) |m| if (!m.member(m.ptr, report.node)) return .ignored;
         platform_sync.lockYielding(&self.lock);
         defer self.lock.unlock();
         self.dropStale(now_ns);
+        var existing: ?*Node = null;
         for (self.nodes.items) |*n| if (n.id == report.node) {
-            n.arena.deinit();
-            n.* = .{ .id = report.node, .at_ns = now_ns, .arena = arena, .entries = entries };
-            return;
+            existing = n;
         };
+        const full = report.base == 0;
+        if (!full) {
+            const n = existing orelse return .needs_full;
+            if (n.seq != report.base) return .needs_full;
+        }
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var merged: std.ArrayList(Entry) = .empty;
+        if (!full) for (existing.?.entries) |e| {
+            if (findKey(report.removed, e) != null or findKey(report.entries, e) != null) continue;
+            try merged.append(a, try copyEntry(a, e));
+        };
+        for (report.entries) |e| try merged.append(a, try copyEntry(a, e));
+        if (merged.items.len > max_entries) return error.InvalidPolicyEvidence;
+        if (existing) |n| {
+            n.arena.deinit();
+            n.* = .{ .id = report.node, .at_ns = now_ns, .seq = report.seq, .arena = arena, .entries = merged.items };
+            return .recorded;
+        }
         if (self.nodes.items.len >= max_nodes) return error.InvalidPolicyEvidence;
-        try self.nodes.append(gpa, .{ .id = report.node, .at_ns = now_ns, .arena = arena, .entries = entries });
+        try self.nodes.append(gpa, .{ .id = report.node, .at_ns = now_ns, .seq = report.seq, .arena = arena, .entries = merged.items });
+        return .recorded;
     }
 
-    fn copyEntry(a: std.mem.Allocator, e: Entry) !Entry {
+    /// The entry in `entries` for the same hook and installation as `e`.
+    fn findKey(entries: []const Entry, e: Entry) ?Entry {
+        for (entries) |x| if (sameKey(x, e)) return x;
+        return null;
+    }
+
+    pub fn copyEntry(a: std.mem.Allocator, e: Entry) !Entry {
         var out = e;
         out.hook = try a.dupe(u8, e.hook);
         out.name = try a.dupe(u8, e.name);
@@ -251,6 +316,38 @@ pub const Transport = struct {
     post: *const fn (ptr: *anyopaque, arena: std.mem.Allocator, uri: []const u8, body: []const u8) anyerror!?[]const u8,
 };
 
+fn sameKey(a: Entry, b: Entry) bool {
+    return a.scope == b.scope and a.origin == b.origin and std.mem.eql(u8, a.hook, b.hook) and
+        std.mem.eql(u8, a.name, b.name) and std.mem.eql(u8, a.extension, b.extension);
+}
+
+fn sameEntry(a: Entry, b: Entry) bool {
+    return sameKey(a, b) and std.mem.eql(u8, a.policy, b.policy) and a.shadow_evaluations == b.shadow_evaluations and
+        a.shadow_disagreements == b.shadow_disagreements and a.shadow_violations == b.shadow_violations;
+}
+
+/// Applies the committed rows a leader sent.
+pub const Apply = struct {
+    ptr: ?*anyopaque = null,
+    apply: *const fn (ptr: ?*anyopaque, reg: *Registry, rows: []const Row) void,
+};
+
+/// The metadata leader's side of the exchange: records `report` in
+/// `collector` and answers with the committed rows from `store` when the
+/// node wants them and holds others. `error.NotLeader` when `store` cannot
+/// read through the leader.
+pub fn answer(arena: std.mem.Allocator, collector: *Collector, store: *policy_store.Store, report: Report, now_ns: u64, membership: ?Collector.Membership) !Reply {
+    const outcome = try collector.record(report, now_ns, membership);
+    if (outcome == .ignored) return error.PolicyEvidenceFromUnknownNode;
+    var reply: Reply = .{ .accepted = outcome == .recorded, .full_report = outcome == .needs_full };
+    if (report.wants_rows) {
+        const committed = try store.committedRows(arena, if (report.rows_digest.len > 0) report.rows_digest else null);
+        reply.rows_digest = try arena.dupe(u8, &committed.digest);
+        reply.rows = committed.rows;
+    }
+    return reply;
+}
+
 pub const Exchanger = struct {
     lock: std.atomic.Mutex = .unlocked,
     last_ns: std.atomic.Value(u64) = .init(0),
@@ -258,6 +355,14 @@ pub const Exchanger = struct {
     leader_hint: usize = 0,
     /// Whether any exchange ever succeeded.
     connected: std.atomic.Value(bool) = .init(false),
+    /// The last report a leader acknowledged, which the next one is a delta
+    /// against; `acked_seq` 0 means send a full report.
+    acked_arena: ?std.heap.ArenaAllocator = null,
+    acked: []const Entry = &.{},
+    acked_seq: u64 = 0,
+    next_seq: u64 = 1,
+    rows_digest: [16]u8 = @splat('0'),
+    has_rows: bool = false,
 
     pub fn due(self: *Exchanger, now_ns: u64) bool {
         const previous = self.last_ns.load(.acquire);
@@ -265,27 +370,87 @@ pub const Exchanger = struct {
         return self.last_ns.cmpxchgStrong(previous, now_ns, .acq_rel, .acquire) == null;
     }
 
+    pub fn deinit(self: *Exchanger) void {
+        if (self.acked_arena) |*a| a.deinit();
+        self.acked_arena = null;
+        self.acked = &.{};
+        self.acked_seq = 0;
+    }
+
+    /// The report to send: entries changed since the acknowledged report,
+    /// or all of them.
+    fn reportFor(self: *Exchanger, arena: std.mem.Allocator, current: Report, full: bool, wants_rows: bool) !Report {
+        var out = current;
+        out.seq = self.next_seq;
+        self.next_seq += 1;
+        out.wants_rows = wants_rows;
+        out.rows_digest = if (wants_rows and self.has_rows) try arena.dupe(u8, &self.rows_digest) else "";
+        if (full or self.acked_seq == 0) return out;
+        out.base = self.acked_seq;
+        var changed: std.ArrayList(Entry) = .empty;
+        for (current.entries) |e| {
+            const before = findIn(self.acked, e);
+            if (before == null or !sameEntry(before.?, e)) try changed.append(arena, e);
+        }
+        var removed: std.ArrayList(Entry) = .empty;
+        for (self.acked) |e| if (findIn(current.entries, e) == null) try removed.append(arena, e);
+        out.entries = changed.items;
+        out.removed = removed.items;
+        return out;
+    }
+
+    fn findIn(entries: []const Entry, e: Entry) ?Entry {
+        for (entries) |x| if (sameKey(x, e)) return x;
+        return null;
+    }
+
+    fn acknowledge(self: *Exchanger, current: Report, seq: u64) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        errdefer arena.deinit();
+        const entries = try arena.allocator().alloc(Entry, current.entries.len);
+        for (current.entries, entries) |e, *d| d.* = try Collector.copyEntry(arena.allocator(), e);
+        if (self.acked_arena) |*old| old.deinit();
+        self.acked_arena = arena;
+        self.acked = entries;
+        self.acked_seq = seq;
+    }
+
     /// Posts this node's report to each URI, starting with the last leader,
-    /// until one answers; applies the replicated rows it returns. Returns
-    /// whether a leader answered.
-    pub fn exchange(self: *Exchanger, reg: *Registry, node: u64, uris: []const []const u8, transport: Transport, apply: *const fn (*Registry, []const Row) void) !bool {
+    /// until one answers; applies the replicated rows it returns when
+    /// `wants_rows`. Returns whether a leader answered.
+    pub fn exchange(self: *Exchanger, reg: *Registry, node: u64, uris: []const []const u8, transport: Transport, wants_rows: bool, apply: Apply) !bool {
         if (uris.len == 0) return false;
         if (!self.lock.tryLock()) return false;
         defer self.lock.unlock();
         var arena_impl = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        const body = try std.json.Stringify.valueAlloc(arena, try localReport(arena, reg, node), .{});
+        const current = try localReport(arena, reg, node);
         for (0..uris.len) |attempt| {
             const i = (self.leader_hint + attempt) % uris.len;
             const uri = try std.fmt.allocPrint(arena, "{s}{s}", .{ std.mem.trimEnd(u8, uris[i], "/"), route });
-            const reply_body = (transport.post(transport.ptr, arena, uri, body) catch continue) orelse continue;
-            const reply = std.json.parseFromSliceLeaky(Reply, arena, reply_body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
-            apply(reg, reply.rows);
-            self.leader_hint = i;
-            self.connected.store(true, .release);
-            return true;
+            // A delta first; a full report if the leader is not at its base.
+            for ([_]bool{ false, true }) |full| {
+                const report = try self.reportFor(arena, current, full, wants_rows);
+                const body = try std.json.Stringify.valueAlloc(arena, report, .{});
+                const reply_body = (transport.post(transport.ptr, arena, uri, body) catch break) orelse break;
+                const reply = std.json.parseFromSliceLeaky(Reply, arena, reply_body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch break;
+                if (reply.full_report and !full) continue;
+                if (reply.accepted) try self.acknowledge(current, report.seq) else self.acked_seq = 0;
+                if (wants_rows) if (reply.rows) |rows| {
+                    apply.apply(apply.ptr, reg, rows);
+                    if (reply.rows_digest.len == self.rows_digest.len) {
+                        @memcpy(&self.rows_digest, reply.rows_digest);
+                        self.has_rows = true;
+                    }
+                };
+                self.leader_hint = i;
+                self.connected.store(true, .release);
+                return true;
+            }
         }
+        // No leader answered; the next report starts from what was last
+        // acknowledged, which a leader that recorded a lost report rejects.
         return false;
     }
 };
@@ -324,9 +489,9 @@ test "policy evidence sums every node's counters for the same shadow policy" {
     const now: u64 = 100 * std.time.ns_per_s;
     // The other node's report travels as JSON.
     const wire = try std.json.Stringify.valueAlloc(arena, try localReport(arena, &other, 2), .{});
-    try collector.record(try std.json.parseFromSliceLeaky(Report, arena, wire, .{ .allocate = .alloc_always }), now);
+    _ = try collector.record(try std.json.parseFromSliceLeaky(Report, arena, wire, .{ .allocate = .alloc_always }), now, null);
     // Its own report is not counted twice.
-    try collector.record(try localReport(arena, &reg, 1), now);
+    _ = try collector.record(try localReport(arena, &reg, 1), now, null);
 
     const evidence = try collector.gather(arena, &reg, 1, now);
     try testing.expectEqual(@as(usize, 2), evidence.len);
@@ -340,7 +505,7 @@ test "policy evidence sums every node's counters for the same shadow policy" {
     // A different shadow policy on the other node is not this one's evidence.
     try testing.expect((try other.install(id, .shadow, "cheaper", "if s.spend_room_pct < 60 then s.chain_links - 1 else 0")).ok());
     _ = other.decide(id, &high, null);
-    try collector.record(try localReport(arena, &other, 2), now + 1);
+    _ = try collector.record(try localReport(arena, &other, 2), now + 1, null);
     try testing.expectEqual(@as(u64, 1), (try collector.gather(arena, &reg, 1, now + 1))[0].evaluations);
 
     // Stale reports drop out.
@@ -348,7 +513,7 @@ test "policy evidence sums every node's counters for the same shadow policy" {
     try testing.expectEqual(@as(usize, 0), collector.reporting(now + stale_ns + 2));
     const too_many = try arena.alloc(Entry, max_entries + 1);
     @memset(too_many, .{ .hook = "x", .policy = "" });
-    try testing.expectError(error.InvalidPolicyEvidence, collector.record(.{ .node = 3, .entries = too_many }, now));
+    try testing.expectError(error.InvalidPolicyEvidence, collector.record(.{ .node = 3, .entries = too_many }, now, null));
 }
 
 test "policy evidence exchange tries each node until the leader answers and applies its rows" {
@@ -363,7 +528,7 @@ test "policy evidence exchange tries each node until the leader answers and appl
             _ = try std.json.parseFromSliceLeaky(Report, arena, body, .{ .allocate = .alloc_always });
             if (std.mem.startsWith(u8, uri, "http://down")) return error.ConnectionRefused;
             if (!std.mem.startsWith(u8, uri, "http://leader")) return null;
-            return "{\"rows\":[{\"key\":\"k\",\"value\":\"v\"}]}";
+            return "{\"rows_digest\":\"00112233445566ff\",\"rows\":[{\"key\":\"k\",\"value\":\"v\"}]}";
         }
     };
     var fake: Fake = .{ .gpa = testing.allocator };
@@ -373,19 +538,109 @@ test "policy evidence exchange tries each node until the leader answers and appl
     }
     const Applied = struct {
         var rows: usize = 0;
-        fn apply(_: *Registry, r: []const Row) void {
+        fn apply(_: ?*anyopaque, _: *Registry, r: []const Row) void {
             rows += r.len;
         }
     };
     var ex: Exchanger = .{};
+    defer ex.deinit();
     try testing.expect(ex.due(1));
     try testing.expect(!ex.due(2));
     const uris = [_][]const u8{ "http://down:1", "http://follower:1/", "http://leader:1" };
-    try testing.expect(try ex.exchange(&reg, 7, &uris, .{ .ptr = &fake, .post = Fake.post }, Applied.apply));
+    try testing.expect(try ex.exchange(&reg, 7, &uris, .{ .ptr = &fake, .post = Fake.post }, true, .{ .apply = Applied.apply }));
     try testing.expectEqual(@as(usize, 1), Applied.rows);
     try testing.expectEqualStrings("http://follower:1" ++ route, fake.calls.items[1]);
     // The leader is asked first next time.
-    try testing.expect(try ex.exchange(&reg, 7, &uris, .{ .ptr = &fake, .post = Fake.post }, Applied.apply));
+    try testing.expect(try ex.exchange(&reg, 7, &uris, .{ .ptr = &fake, .post = Fake.post }, true, .{ .apply = Applied.apply }));
     try testing.expectEqual(@as(usize, 4), fake.calls.items.len);
-    try testing.expect(!try ex.exchange(&reg, 7, &.{}, .{ .ptr = &fake, .post = Fake.post }, Applied.apply));
+    try testing.expectEqualStrings("00112233445566ff", &ex.rows_digest);
+    try testing.expect(!try ex.exchange(&reg, 7, &.{}, .{ .ptr = &fake, .post = Fake.post }, true, .{ .apply = Applied.apply }));
+}
+
+test "policy evidence reports send only changes against the acknowledged report" {
+    var reg = try Registry.init(testing.allocator);
+    defer reg.deinit();
+    const id = hooks.Id.agent_model_tier;
+    const research: registry.Scope = .{ .kind = .agent, .name = "research" };
+    try testing.expect((try reg.install(id, .shadow, "cheap", "if s.spend_room_pct < 50 then s.chain_links - 1 else 0")).ok());
+    try testing.expect((try reg.installIn(research, id, .shadow, "cheap", "if s.spend_room_pct < 50 then s.chain_links - 1 else 0")).ok());
+    const T = hooks.ModelTier.T;
+    const low = T.encode(.{ .role = .generation, .chain_links = 2, .calls = 1, .spend_room_pct = 10 });
+
+    // The leader side: a collector behind a fake transport, with a
+    // membership check and a switch that simulates a leader change.
+    const Leader = struct {
+        collector: Collector = .{},
+        now: u64 = 1,
+        bodies: usize = 0,
+        last_entries: usize = 0,
+        last_removed: usize = 0,
+        rows_sent: usize = 0,
+        fn member(_: *anyopaque, node: u64) bool {
+            return node == 7;
+        }
+        fn post(ptr: *anyopaque, arena: std.mem.Allocator, _: []const u8, body: []const u8) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.bodies += 1;
+            const report = try std.json.parseFromSliceLeaky(Report, arena, body, .{ .allocate = .alloc_always });
+            self.last_entries = report.entries.len;
+            self.last_removed = report.removed.len;
+            const outcome = try self.collector.record(report, self.now, .{ .ptr = self, .member = member });
+            const digest = "aaaaaaaaaaaaaaaa";
+            const send_rows = report.wants_rows and !std.mem.eql(u8, report.rows_digest, digest);
+            if (send_rows) self.rows_sent += 1;
+            const reply: Reply = .{
+                .accepted = outcome == .recorded,
+                .full_report = outcome == .needs_full,
+                .rows_digest = digest,
+                .rows = if (send_rows) &.{} else null,
+            };
+            return try std.json.Stringify.valueAlloc(arena, reply, .{});
+        }
+    };
+    var leader: Leader = .{};
+    defer leader.collector.reset();
+    const Applied = struct {
+        fn apply(_: ?*anyopaque, _: *Registry, _: []const Row) void {}
+    };
+    var ex: Exchanger = .{};
+    defer ex.deinit();
+    const uris = [_][]const u8{"http://leader:1"};
+    const transport: Transport = .{ .ptr = &leader, .post = Leader.post };
+
+    // First exchange: the node has no acknowledged base, so it is full.
+    _ = reg.decide(id, &low, null);
+    try testing.expect(try ex.exchange(&reg, 7, &uris, transport, true, .{ .apply = Applied.apply }));
+    try testing.expectEqual(@as(usize, 2), leader.last_entries);
+    try testing.expectEqual(@as(usize, 1), leader.rows_sent);
+
+    // Nothing changed: an empty delta, and no rows.
+    try testing.expect(try ex.exchange(&reg, 7, &uris, transport, true, .{ .apply = Applied.apply }));
+    try testing.expectEqual(@as(usize, 0), leader.last_entries);
+    try testing.expectEqual(@as(usize, 1), leader.rows_sent);
+
+    // One installation's counters changed; one shadow policy went away.
+    _ = reg.decide(id, &low, null);
+    _ = reg.uninstallIn(research, id, .shadow);
+    try testing.expect(try ex.exchange(&reg, 7, &uris, transport, true, .{ .apply = Applied.apply }));
+    try testing.expectEqual(@as(usize, 1), leader.last_entries);
+    try testing.expectEqual(@as(usize, 1), leader.last_removed);
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const evidence = try leader.collector.gather(arena_impl.allocator(), &reg, 1, leader.now);
+    try testing.expectEqual(@as(usize, 1), evidence.len);
+    // The local registry (node 1) and node 7's report: 2 + 2.
+    try testing.expectEqual(@as(u64, 4), evidence[0].evaluations);
+
+    // A new leader holds nothing: the delta is refused and a full report
+    // follows in the same exchange.
+    leader.collector.reset();
+    const before = leader.bodies;
+    try testing.expect(try ex.exchange(&reg, 7, &uris, transport, true, .{ .apply = Applied.apply }));
+    try testing.expectEqual(before + 2, leader.bodies);
+    try testing.expectEqual(@as(usize, 1), leader.last_entries);
+    try testing.expectEqual(@as(usize, 1), leader.collector.reporting(leader.now));
+
+    // A report from a node outside the cluster is not recorded.
+    try testing.expectEqual(Collector.Outcome.ignored, try leader.collector.record(.{ .node = 9 }, leader.now, .{ .ptr = &leader, .member = Leader.member }));
 }

@@ -36,6 +36,7 @@ const std = @import("std");
 const job_state = @import("../metadata/job_state.zig");
 const agent_policy = @import("agent_policy.zig");
 const platform_sync = @import("antfly_platform").sync;
+const platform_time = @import("antfly_platform").time;
 const policy = @import("antfly_local_sources").policy;
 const hooks = agent_policy.hooks;
 const Registry = agent_policy.Registry;
@@ -104,8 +105,19 @@ pub const Store = struct {
     /// leader instead of changing only this node.
     remote: std.atomic.Value(bool) = .init(false),
     applied: [hooks.count]?[32]u8 = @splat(null),
+    /// Bumped whenever a row may have changed; the leader's cached copy of
+    /// the committed rows (`committedRows`) is rebuilt when it moves.
+    generation: std.atomic.Value(u64) = .init(1),
+    rows_lock: std.atomic.Mutex = .unlocked,
+    rows_cache: ?RowsCache = null,
     error_buf: [hooks.count][message_cap]u8 = undefined,
     error_len: [hooks.count]u8 = @splat(0),
+
+    /// Frees the cached rows; for stores that are not the process global.
+    pub fn deinit(self: *Store) void {
+        if (self.rows_cache) |*c| c.arena.deinit();
+        self.rows_cache = null;
+    }
 
     pub fn attach(self: *Store, persistence: job_state.Persistence) void {
         if (!persistence.valid()) return;
@@ -115,6 +127,11 @@ pub const Store = struct {
     /// Called when this node becomes the metadata leader in `term`.
     pub fn setLeadership(self: *Store, term: u64) void {
         self.term.store(term, .release);
+        self.invalidate();
+    }
+
+    fn invalidate(self: *Store) void {
+        _ = self.generation.fetchAdd(1, .acq_rel);
     }
 
     pub fn replicated(self: *const Store) bool {
@@ -178,6 +195,7 @@ pub const Store = struct {
         self.lockState();
         self.applied[@backingInt(id)] = job_state.digest(value);
         self.state_lock.unlock();
+        self.invalidate();
     }
 
     /// Applies every committed row, read through the leader. Called when this
@@ -213,19 +231,65 @@ pub const Store = struct {
         return .ready;
     }
 
-    /// Every committed row, read through the leader; `error.NotLeader` on
-    /// a follower. For nodes without a replica (see `policy_evidence`).
-    pub fn committedRows(self: *Store, arena: std.mem.Allocator) ![]const Row {
+    /// The committed rows and their digest, read through the leader;
+    /// `error.NotLeader` on a follower. Rows are read once per change, not
+    /// per caller: nodes without a replica ask every few seconds. `rows` is
+    /// null when the caller already holds `held_digest`. Copies into `arena`.
+    pub fn committedRows(self: *Store, arena: std.mem.Allocator, held_digest: ?[]const u8) !Committed {
         const persistence = self.persistence orelse return error.NotLeader;
-        var rows: std.ArrayList(Row) = .empty;
-        for (std.enums.values(hooks.Id)) |id| {
-            var key_buf: [64]u8 = undefined;
-            const key = keyFor(&key_buf, id);
-            const value = (try persistence.get(arena, key)) orelse continue;
-            try rows.append(arena, .{ .key = try arena.dupe(u8, key), .value = value });
+        const now_ns = platform_time.monotonicNs();
+        platform_sync.lockYielding(&self.rows_lock);
+        defer self.rows_lock.unlock();
+        const generation = self.generation.load(.acquire);
+        const fresh = if (self.rows_cache) |c| c.generation == generation and now_ns -| c.at_ns < rows_cache_max_ns else false;
+        if (!fresh) {
+            var cache: RowsCache = .{ .generation = generation, .at_ns = now_ns, .arena = .init(std.heap.page_allocator) };
+            errdefer cache.arena.deinit();
+            const a = cache.arena.allocator();
+            var rows: std.ArrayList(Row) = .empty;
+            var h = std.crypto.hash.sha2.Sha256.init(.{});
+            for (std.enums.values(hooks.Id)) |id| {
+                var key_buf: [64]u8 = undefined;
+                const key = keyFor(&key_buf, id);
+                const value = (try persistence.get(a, key)) orelse continue;
+                try rows.append(a, .{ .key = try a.dupe(u8, key), .value = value });
+                h.update(key);
+                h.update(&.{0});
+                h.update(value);
+                h.update(&.{0});
+            }
+            var full: [32]u8 = undefined;
+            h.final(&full);
+            cache.digest = std.fmt.bytesToHex(full[0..8].*, .lower);
+            cache.rows = rows.items;
+            if (self.rows_cache) |*old| old.arena.deinit();
+            self.rows_cache = cache;
         }
-        return rows.items;
+        const cache = &self.rows_cache.?;
+        var out: Committed = .{ .digest = cache.digest };
+        if (held_digest) |held| if (std.mem.eql(u8, held, &cache.digest)) return out;
+        const rows = try arena.alloc(Row, cache.rows.len);
+        for (cache.rows, rows) |row, *copy| copy.* = .{ .key = try arena.dupe(u8, row.key), .value = try arena.dupe(u8, row.value) };
+        out.rows = rows;
+        return out;
     }
+
+    pub const Committed = struct {
+        digest: [16]u8,
+        rows: ?[]const Row = null,
+    };
+
+    const RowsCache = struct {
+        generation: u64,
+        at_ns: u64,
+        arena: std.heap.ArenaAllocator,
+        rows: []const Row = &.{},
+        digest: [16]u8 = undefined,
+    };
+
+    /// A cached copy is reread at least this often, in case a row changed
+    /// without passing through this node's store.
+    const rows_cache_max_ns: u64 = 30 * std.time.ns_per_s;
 
     pub fn abort(self: *Store) void {
         self.mutation_lock.unlock();
@@ -255,10 +319,12 @@ pub const Store = struct {
         self.applied[@backingInt(id)] = job_state.digest(value);
         self.state_lock.unlock();
         self.clearError(id);
+        self.invalidate();
         return .committed;
     }
 
     fn revert(self: *Store, reg: *Registry, arena: std.mem.Allocator, id: hooks.Id) void {
+        self.invalidate();
         self.lockState();
         self.applied[@backingInt(id)] = null;
         self.state_lock.unlock();
@@ -439,6 +505,7 @@ const FakeMetadata = struct {
     rows: std.StringHashMapUnmanaged([]u8) = .empty,
     leader: bool = true,
     cas_calls: usize = 0,
+    gets: usize = 0,
 
     fn deinit(self: *FakeMetadata) void {
         var it = self.rows.iterator();
@@ -451,6 +518,7 @@ const FakeMetadata = struct {
 
     fn get(raw: *anyopaque, a: std.mem.Allocator, key: []const u8) anyerror!?[]u8 {
         const self: *FakeMetadata = @ptrCast(@alignCast(raw));
+        self.gets += 1;
         if (!self.leader) return error.NotLeader;
         return if (self.rows.get(key)) |v| try a.dupe(u8, v) else null;
     }
@@ -634,6 +702,7 @@ test "policy store serves committed rows to nodes without a replica, which refus
     var leader_reg = try Registry.init(testing.allocator);
     defer leader_reg.deinit();
     var leader: Store = .{};
+    defer leader.deinit();
     leader.attach(meta.persistence());
     leader.setLeadership(3);
     try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, .storage_split_shard));
@@ -645,12 +714,30 @@ test "policy store serves committed rows to nodes without a replica, which refus
     var data_reg = try Registry.init(testing.allocator);
     defer data_reg.deinit();
     var data: Store = .{};
-    try testing.expectError(error.NotLeader, data.committedRows(arena));
+    try testing.expectError(error.NotLeader, data.committedRows(arena, null));
     try testing.expectEqual(Mutation.local, try data.prepare(&data_reg, arena, .agent_stop_check));
     data.remote.store(true, .release);
     try testing.expectEqual(Mutation.not_leader, try data.prepare(&data_reg, arena, .agent_stop_check));
 
     // The exchange reply carries the leader's committed rows.
-    data.sync(&data_reg, try leader.committedRows(arena));
+    const committed = try leader.committedRows(arena, null);
+    data.sync(&data_reg, committed.rows.?);
     try testing.expectEqualStrings("late", (try data_reg.info(arena, .storage_split_shard)).shadow.?.name);
+
+    // A node holding the current rows gets only the digest, without the
+    // leader reading them again.
+    const reads = meta.gets;
+    const again = try leader.committedRows(arena, &committed.digest);
+    try testing.expect(again.rows == null);
+    try testing.expectEqualStrings(&committed.digest, &again.digest);
+    try testing.expectEqual(reads, meta.gets);
+    // A change moves the digest.
+    try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, .storage_split_shard));
+    _ = leader_reg.uninstall(.storage_split_shard, .shadow);
+    try testing.expectEqual(Commit.committed, try leader.commit(&leader_reg, arena, .storage_split_shard));
+    const changed = try leader.committedRows(arena, &committed.digest);
+    try testing.expect(changed.rows != null);
+    try testing.expect(!std.mem.eql(u8, &committed.digest, &changed.digest));
+    data.sync(&data_reg, changed.rows.?);
+    try testing.expect((try data_reg.info(arena, .storage_split_shard)).shadow == null);
 }

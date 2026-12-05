@@ -80,7 +80,9 @@ status the table APIs already report. All of it is per node.
 hook's `scopes` and its `scoped` installations with their own counters. Policy counters are exported as
 `antfly_policy_{decisions,active_decisions,violations,default_violations,shadow_evaluations,shadow_disagreements,shadow_violations}_total{hook}`,
 and each scoped installation's counters as `antfly_policy_scoped_{decisions,...}_total` with `hook`, `scope`,
-`name`, `origin` and `extension` labels. An install whose `agent` is not a known agent kind, or whose `table` is
+`name`, `origin` and `extension` labels. To bound the series, an extension's installations of one hook are
+summed into one series with `scope="any"`, and past 256 scoped series a hook's remaining installations are
+summed into `name="other"`. An install whose `agent` is not a known agent kind, or whose `table` is
 not a table this node knows, is refused with 400. `GET /admin/v1/policies/automation` reports the automation
 below. The hook listing's `extension_errors` names each extension policy this node refused (it failed to resolve,
 or the checker or the project rules rejected it) with the reason, and a `rule_conflict` names the installed policy
@@ -116,7 +118,14 @@ metadata leader posts its shadow counters for every installation (hook, scope, n
 policy source) to `POST /internal/v1/policies/evidence` on the metadata nodes, trying the last leader first; the
 route requires the internal service principal. Metadata nodes post to their peers, and data-only nodes to their
 configured metadata API URIs. The leader keeps each node's latest report (at most 512 nodes, 1 MiB per report)
-and answers with the committed policy rows. Cluster-wide evidence for an installation is the leader's own counters
+and answers with the committed policy rows. Reports are deltas: each carries a sequence number, the acknowledged
+report it is relative to (`base`), the entries that changed since and the entries removed since. When the leader
+has no copy at that base (after a leader change, a restart or a lost reply) it answers `full_report`, and the
+node sends everything. A node that takes rows sends the digest of the rows it holds; the leader keeps the
+committed rows cached (rebuilt when a policy row changes, or after 30 seconds) and sends them only when the
+digest differs. The leader accepts a report only for a node id in its catalog snapshot (a metadata node or a
+store) and answers 403 otherwise. All nodes share one internal service credential, so this rejects stray and
+stale senders, not a node that lies about its id. Cluster-wide evidence for an installation is the leader's own counters
 plus every report less than 10 minutes old for the same digest and scope, so a node still running an older
 version of a policy does not count. A new leader starts with no reports and waits for the next exchange.
 
@@ -124,21 +133,35 @@ version of a policy does not count. A new leader starts with no reports and wait
 default). Only the metadata leader runs it, on the API maintenance tick, and it stops when the leadership term
 changes.
 
-- The *promotion gate* runs every `promotion.interval_s` (300). For each operator shadow policy on a hook that
+- The *promotion gate* runs every `promotion.interval_seconds` (300). For each operator shadow policy on a hook that
   accepts active policies, it promotes when the cluster-wide evidence has at least `min_evaluations` (1,000)
   evaluations from at least `min_nodes` (1) nodes and at most `max_disagreement_pct` (50) percent
   disagreements. A shadow policy that broke a rule is uninstalled when `uninstall_violators` (true) is set. Each
   change goes through the replicated store, checking that the shadow is still the one judged, so it is a normal
   policy change that every node replays. Storage hooks stay shadow-only: the gate never promotes them and never
   touches extension policies.
-- The *scheduled optimizer* runs every `optimizer.interval_s` (one day; the first run waits one interval) with
-  `optimizer.request`, a JSON `OptimizePoliciesRequest`. It installs proposals in shadow mode only, as the
+- The *scheduled optimizer* runs every `optimizer.interval_seconds` (one day; the first run waits one interval)
+  with the configured `chain`, `hooks` and limits, as the optimize endpoint takes them. It installs proposals in shadow mode only, as the
   endpoint does, and never promotes. The request's generator chain must not hold credentials: a string value
   under a key containing `key`, `token`, `secret`, `password` or `credential` must be a `${secret:...}`
   reference, or the config is rejected.
 
 The automation endpoint reports both settings, the last 64 decisions with their evidence, and the optimizer's
 last result or error.
+
+**Decision path** (`policy/registry.zig`, `rcu.zig`, `stripe.zig`). A decision takes no lock. Each hook has
+an immutable view, its compiled active and shadow policies, its rules and its scoped installations, published
+through an atomic pointer. A decision enters an epoch-based read section (a per-thread stripe counter), reads
+the view and leaves. A change builds the new view under the registry lock, swaps the pointer, waits for readers
+of the old epoch to leave, and frees the old view. A hook with nothing installed has no view, and the decision
+returns the default at once. If building a view runs out of memory, the hook falls back to the locked path
+until the next change. Counters are striped per thread on separate cache lines and summed when read.
+
+**Sampling.** Storage hooks on hot paths evaluate their shadow policy for a sample of observations:
+`storage.materialize` one in 4 and `storage.hbc_search_width` one in 16 (`Definition.sample_every`). Their
+`decisions` and `shadow_*` counters count sampled observations, so the promotion gate's `min_evaluations` and
+the optimizer's `min_shadow_evaluations` are in sampled evaluations for them. Since storage hooks are
+shadow-only, sampling never changes what a mechanism does.
 
 <a id="scopes"></a>**Scopes** (`policy/registry.zig`). Besides the cluster-wide pair, a hook may hold an active
 and a shadow policy per table and per agent kind, from an operator or from an extension. Each hook says which
@@ -177,7 +200,20 @@ and no fallback or default violation is ever counted.
 lake scheduler's observation have unit tests. Each storage mechanism's call site is tested through the policy
 observer with a real index: `storage.hbc_search_width` from HBC searches, `storage.materialize` from persisted
 algebraic query-shape observations, the split and merge hooks from the reconciler. The storage, lake and metadata
-suites build within 10 GiB per compiler process with `-Dstrip=true`.
+suites build within 10 GiB per compiler process with `-Dstrip=true`. The registry has tests that decide
+from many threads while policies change, and for sampling and the out-of-memory fallback.
+
+**Promotion across leadership changes** (`vopr/policy_gate.zig`, `zig build policy-gate-vopr-test`, part of
+`vopr-test`). Three metadata nodes and a data-only node share a fenced job-state store. Seeded runs interleave
+elections, traffic, evidence exchanges (some losing their replies), replica syncs and gate runs, and replay
+each seed exactly. Every run must keep four properties: a deposed leader's write is fenced, a promotion
+happens only on evidence that clears every threshold, a policy is promoted at most once, and no node runs an
+active policy that was not committed. A scripted history covers a promotion after a leader change, a lost
+reply, and the data node taking the promoted policy.
+
+**End to end** (`zig/e2e/antfly/test_policy_automation.py`). A metadata node with the promotion gate enabled
+and a data node: a shadow policy installed on the leader reaches the data node, evidence reported for the data
+node gets it promoted, the data node runs it as active, and a report from an unknown node id gets 403.
 
 ## Background
 

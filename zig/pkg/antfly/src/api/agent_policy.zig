@@ -306,21 +306,112 @@ pub fn appendMetrics(writer: *std.Io.Writer) !void {
     var arena_impl = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
-    var scoped: [hooks.count][]const policy.registry.ScopedInfo = undefined;
-    for (std.enums.values(hooks.Id), &scoped) |id, *list| list.* = try reg.scopedInfo(arena, id);
+    const series = try scopedSeries(arena, reg);
     inline for (families) |family| {
         const name = "antfly_policy_scoped_" ++ family.name["antfly_policy_".len..];
         try prom.appendPromMetricHeader(writer, name, "counter", family.help ++ " (table, agent and extension policies)");
-        for (std.enums.values(hooks.Id), scoped) |id, list| for (list) |entry| {
+        for (series) |entry| {
             try prom.appendPromSampleLabeled(writer, name, &.{
-                .{ .name = "hook", .value = hooks.definition(id).name },
-                .{ .name = "scope", .value = @tagName(entry.scope.kind) },
-                .{ .name = "name", .value = entry.scope.name },
-                .{ .name = "origin", .value = @tagName(entry.scope.origin) },
-                .{ .name = "extension", .value = entry.scope.extension },
+                .{ .name = "hook", .value = hooks.definition(entry.id).name },
+                .{ .name = "scope", .value = entry.scope },
+                .{ .name = "name", .value = entry.name },
+                .{ .name = "origin", .value = @tagName(entry.origin) },
+                .{ .name = "extension", .value = entry.extension },
             }, @field(entry.counters, family.field));
-        };
+        }
     }
+}
+
+/// Bound on scoped series per counter family. Operator installations get
+/// their own series up to it; an extension's installations of one hook share
+/// one series (`scope="any"`); what does not fit folds into one `other`
+/// series per hook. The policy API lists every installation.
+pub const max_scoped_metric_series = 256;
+
+const Series = struct {
+    id: hooks.Id,
+    scope: []const u8,
+    name: []const u8,
+    origin: policy.registry.Origin,
+    extension: []const u8,
+    counters: policy.runtime.Counters.Snapshot,
+};
+
+fn scopedSeries(arena: std.mem.Allocator, reg: *Registry) ![]const Series {
+    var out: std.ArrayList(Series) = .empty;
+    for (std.enums.values(hooks.Id)) |id| {
+        for (try reg.scopedInfo(arena, id)) |entry| {
+            const folded_extension = entry.scope.origin == .extension;
+            var key: Series = .{
+                .id = id,
+                .scope = if (folded_extension) "any" else @tagName(entry.scope.kind),
+                .name = if (folded_extension) "" else entry.scope.name,
+                .origin = entry.scope.origin,
+                .extension = entry.scope.extension,
+                .counters = entry.counters,
+            };
+            if (findSeries(out.items, key)) |existing| {
+                addCounters(&existing.counters, entry.counters);
+                continue;
+            }
+            if (out.items.len >= max_scoped_metric_series - hooks.count) {
+                key = .{ .id = id, .scope = "other", .name = "other", .origin = entry.scope.origin, .extension = "", .counters = entry.counters };
+                if (findSeries(out.items, key)) |existing| {
+                    addCounters(&existing.counters, entry.counters);
+                    continue;
+                }
+            }
+            try out.append(arena, key);
+        }
+    }
+    return out.items;
+}
+
+fn findSeries(items: []Series, key: Series) ?*Series {
+    for (items) |*s| {
+        if (s.id == key.id and s.origin == key.origin and std.mem.eql(u8, s.scope, key.scope) and
+            std.mem.eql(u8, s.name, key.name) and std.mem.eql(u8, s.extension, key.extension)) return s;
+    }
+    return null;
+}
+
+fn addCounters(into: *policy.runtime.Counters.Snapshot, from: policy.runtime.Counters.Snapshot) void {
+    into.decisions +|= from.decisions;
+    into.policy_decisions +|= from.policy_decisions;
+    into.violations +|= from.violations;
+    into.default_violations +|= from.default_violations;
+    into.shadow_evaluations +|= from.shadow_evaluations;
+    into.shadow_disagreements +|= from.shadow_disagreements;
+    into.shadow_violations +|= from.shadow_violations;
+}
+
+test "agent policy scoped metrics fold extension and overflow installations" {
+    var reg = try Registry.init(std.testing.allocator);
+    defer reg.deinit();
+    const id = hooks.Id.agent_stop_check;
+    const source = "if s.searches > 0 and s.round >= 5 and s.new_hits == 0 then stop else proceed";
+    // Two extension installations of one hook share a series.
+    for ([_][]const u8{ "retrieval", "research" }) |agent| {
+        try std.testing.expect((try reg.installIn(.{ .kind = .agent, .name = agent, .origin = .extension, .extension = "ext-a" }, id, .shadow, "x", source)).ok());
+    }
+    // More operator table installations than the series bound.
+    var name_buf: [32]u8 = undefined;
+    for (0..max_scoped_metric_series + 10) |i| {
+        const table = try std.fmt.bufPrint(&name_buf, "t{d}", .{i});
+        try std.testing.expect((try reg.installIn(.{ .kind = .table, .name = table }, .storage_split_shard, .shadow, "x", "if s.size_pct > 200 and s.shards_left > 0 then split else keep")).ok());
+    }
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const series = try scopedSeries(arena_impl.allocator(), &reg);
+    try std.testing.expect(series.len <= max_scoped_metric_series);
+    var extension_series: usize = 0;
+    var other: usize = 0;
+    for (series) |s| {
+        if (s.origin == .extension) extension_series += 1;
+        if (std.mem.eql(u8, s.name, "other")) other += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), extension_series);
+    try std.testing.expectEqual(@as(usize, 1), other);
 }
 
 test "agent policy context hooks are inert without policies" {
@@ -379,6 +470,9 @@ test "agent policy receives storage mechanism reports once a registry exists" {
     const report = try reg.install(id, .shadow, "eager", "if s.progress_pct >= 50 then recommend else observe");
     try std.testing.expect(report.ok());
     defer _ = reg.uninstall(id, .shadow);
+    // Count every report here; the hook samples by default.
+    reg.setSampleEvery(id, 1);
+    defer reg.setSampleEvery(id, hooks.definition(id).sample_every);
     const before = reg.hook(id).counters.snapshot();
     // What the algebraic index reports for a shape seen twice of three.
     const inputs = hooks.Materialize.T.encode(.{ .observations = 2, .progress_pct = 66, .lazy = false });

@@ -165,10 +165,15 @@ pub const Automation = struct {
     /// Promotes and uninstalls what `judge` decides. Stops when this node
     /// turns out not to lead. Returns the number of changes made.
     pub fn runGate(self: *Automation, arena: std.mem.Allocator, evidence: []const policy_evidence.Evidence, at_ms: i64) !usize {
+        return self.runGateOn(try policy_admin.Target.process(), arena, evidence, at_ms);
+    }
+
+    /// `runGate` against `target`'s registry and store.
+    pub fn runGateOn(self: *Automation, target: policy_admin.Target, arena: std.mem.Allocator, evidence: []const policy_evidence.Evidence, at_ms: i64) !usize {
         const verdicts = try judge(arena, evidence, self.settings().promotion);
         var changed: usize = 0;
         for (verdicts) |v| {
-            const outcome = try policy_admin.gateChange(arena, v.id, v.scope, .{ .name = v.shadow.name, .source = v.shadow.source }, v.action == .uninstall_shadow);
+            const outcome = try policy_admin.gateChangeOn(target, arena, v.id, v.scope, .{ .name = v.shadow.name, .source = v.shadow.source }, v.action == .uninstall_shadow);
             const label = switch (outcome) {
                 .done => "done",
                 .changed => "skipped: the shadow policy changed",

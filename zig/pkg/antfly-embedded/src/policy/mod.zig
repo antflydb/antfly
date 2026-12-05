@@ -40,5 +40,7 @@ test {
     _ = hooks;
     _ = registry;
     _ = observer;
+    _ = @import("rcu.zig");
+    _ = @import("stripe.zig");
     _ = @import("property_tests.zig");
 }

@@ -203,9 +203,24 @@ pub const conflict_status: u16 = 1409;
 /// Runs one registry mutation as a replicated change when policies are
 /// replicated (see `policy_store.zig`), or locally otherwise. `op` returns
 /// whether it changed the registry and the response for the caller.
+/// The registry and store a replicated change applies to: this process's,
+/// or a simulated node's.
+pub const Target = struct {
+    reg: *agent_policy.Registry,
+    store: *policy_store.Store,
+
+    pub fn process() !Target {
+        return .{ .reg = try agent_policy.registry(), .store = &policy_store.shared };
+    }
+};
+
 fn mutate(arena: std.mem.Allocator, id: hooks.Id, ctx: anytype, comptime op: fn (@TypeOf(ctx), *agent_policy.Registry) anyerror!MutationOutcome) !Result {
-    const reg = try agent_policy.registry();
-    const store = &policy_store.shared;
+    return mutateOn(try Target.process(), arena, id, ctx, op);
+}
+
+fn mutateOn(target: Target, arena: std.mem.Allocator, id: hooks.Id, ctx: anytype, comptime op: fn (@TypeOf(ctx), *agent_policy.Registry) anyerror!MutationOutcome) !Result {
+    const reg = target.reg;
+    const store = target.store;
     const prepared = switch (try store.prepare(reg, arena, id)) {
         .not_leader => return .{ .status = not_leader_status },
         .local => false,
@@ -309,8 +324,12 @@ pub const GateOutcome = enum { done, changed, not_leader, conflict };
 /// Promotes, or with `uninstall` removes, the shadow policy at `scope` only
 /// if it is still `expected`, through the replicated mutation path.
 pub fn gateChange(arena: std.mem.Allocator, id: hooks.Id, scope: policy.registry.Scope, expected: Expected, uninstall_shadow: bool) !GateOutcome {
+    return gateChangeOn(try Target.process(), arena, id, scope, expected, uninstall_shadow);
+}
+
+pub fn gateChangeOn(target: Target, arena: std.mem.Allocator, id: hooks.Id, scope: policy.registry.Scope, expected: Expected, uninstall_shadow: bool) !GateOutcome {
     const Ctx = struct { arena: std.mem.Allocator, id: hooks.Id, scope: policy.registry.Scope, expected: Expected, uninstall_shadow: bool };
-    const result = try mutate(arena, id, Ctx{ .arena = arena, .id = id, .scope = scope, .expected = expected, .uninstall_shadow = uninstall_shadow }, struct {
+    const result = try mutateOn(target, arena, id, Ctx{ .arena = arena, .id = id, .scope = scope, .expected = expected, .uninstall_shadow = uninstall_shadow }, struct {
         fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
             const current = try shadowAt(c.arena, reg, c.id, c.scope);
             const same = if (current) |p| std.mem.eql(u8, p.name, c.expected.name) and std.mem.eql(u8, p.source, c.expected.source) else false;
