@@ -179,6 +179,10 @@ pub fn cudaGroupedExpertTransfers() bool {
     return cudaResidentBf16ExpertSources() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS");
 }
 
+pub fn cudaDeviceExpertMix() bool {
+    return cudaGroupedExpertTransfers() and cudaReferenceExpertMixEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX");
+}
+
 const ExpertMatrix = struct {
     resident: ?CT = null,
     bytes: []const u8,
@@ -360,7 +364,7 @@ pub const RoutedExperts = struct {
         return gatedGeluProjection(cb, input, gate, up, down, rows, width, inner);
     }
 
-    fn projectGroupedRows(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, normalized: CT, indices: []const usize, ends: []const usize, top_k: usize, control: ?*const Control) ![]f32 {
+    fn projectGroupedRows(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, normalized: CT, indices: []const usize, ends: []const usize, top_k: usize, control: ?*const Control) !CT {
         const width = self.down.rows;
         const rows = try allocator.alloc(i64, indices.len);
         defer allocator.free(rows);
@@ -370,7 +374,7 @@ pub const RoutedExperts = struct {
         const gathered = try cb.embeddingLookup(rounded, rows, rows.len, width);
         defer cb.free(gathered);
         const outputs = (try cb.allocUninitF32Shape(&.{ @intCast(rows.len), @intCast(width) })) orelse return error.UnsupportedBackendOp;
-        defer cb.free(outputs);
+        errdefer cb.free(outputs);
         var first: usize = 0;
         for (ends, 0..) |end, expert| {
             if (first == end) continue;
@@ -383,7 +387,50 @@ pub const RoutedExperts = struct {
             if (!try cb.copyRows2D(allocator, outputs, first, output, 0, count, width)) return error.UnsupportedBackendOp;
             first = end;
         }
-        return cb.toFloat32(outputs, allocator);
+        return outputs;
+    }
+
+    fn weightedRank(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, grouped: CT, routes: ops.MoeRouteSelection, sorted_positions: []const i64, width: usize, rank: usize) !CT {
+        const positions = sorted_positions[rank * routes.rows ..][0..routes.rows];
+        const scores = try allocator.alloc(f32, routes.rows);
+        defer allocator.free(scores);
+        for (scores, 0..) |*score, row| score.* = routes.route_weights[row * routes.top_k + rank];
+        const weights = try cb.fromFloat32Shape(scores, &.{@intCast(routes.rows)});
+        defer cb.free(weights);
+        const expanded = try cb.primBroadcastInDim(weights, &.{ @intCast(routes.rows), @intCast(width) }, &.{0}, &.{@intCast(routes.rows)});
+        defer cb.free(expanded);
+        const selected = try cb.embeddingLookup(grouped, positions, routes.rows, width);
+        defer cb.free(selected);
+        const rounded = try roundBf16(cb, selected);
+        defer cb.free(rounded);
+        return cb.multiply(rounded, expanded);
+    }
+
+    fn mixGroupedRanks(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, grouped: CT, routes: ops.MoeRouteSelection, indices: []const usize) !CT {
+        const positions = try allocator.alloc(i64, indices.len);
+        defer allocator.free(positions);
+        for (indices, 0..) |route, slot| positions[(route % 8) * routes.rows + route / 8] = @intCast(slot);
+        var sum: ?CT = null;
+        defer if (sum) |tensor| cb.free(tensor);
+        // Preserve sumCudaExpertRanks' four two-lane sums and left-to-right accumulation.
+        for (0..4) |rank| {
+            const left = try weightedRank(cb, allocator, grouped, routes, positions, self.down.rows, rank);
+            defer cb.free(left);
+            const right = try weightedRank(cb, allocator, grouped, routes, positions, self.down.rows, rank + 4);
+            defer cb.free(right);
+            const pair = try cb.add(left, right);
+            if (sum) |previous| {
+                defer cb.free(pair);
+                const next = try cb.add(previous, pair);
+                cb.free(previous);
+                sum = next;
+            } else sum = pair;
+        }
+        const rounded = try roundBf16(cb, sum.?);
+        defer cb.free(rounded);
+        const post = try arithmetic.rmsNorm(cb, rounded, self.post_norm, self.down.rows, self.epsilon);
+        defer cb.free(post);
+        return roundBf16(cb, post);
     }
 
     pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection, control: ?*const Control) !CT {
@@ -414,10 +461,12 @@ pub const RoutedExperts = struct {
         }
         const normalized = try arithmetic.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
         defer cb.free(normalized);
-        const grouped = if (self.down.resident != null and self.gate_up.resident != null and cudaGroupedExpertTransfers())
-            try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control)
-        else
-            null;
+        const grouped = if (self.down.resident != null and self.gate_up.resident != null and cudaGroupedExpertTransfers()) readback: {
+            const projected = try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control);
+            defer cb.free(projected);
+            if (routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, indices);
+            break :readback try cb.toFloat32(projected, allocator);
+        } else null;
         defer if (grouped) |values| allocator.free(values);
         const input = if (grouped == null) try cb.toFloat32(normalized, allocator) else null;
         defer if (input) |values| allocator.free(values);
