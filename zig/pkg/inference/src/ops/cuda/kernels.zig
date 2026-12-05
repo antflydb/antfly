@@ -1490,13 +1490,13 @@ const GqaF16PrefillRequest = struct {
 };
 
 fn gqaF16PrefillEligibility(request: GqaF16PrefillRequest) GqaF16PrefillEligibility {
-    return gqaF16PrefillEligibilityForKvHeads(request, 1);
+    return gqaF16PrefillEligibilityForHeads(request, 8, 1);
 }
 
-fn gqaF16PrefillEligibilityForKvHeads(request: GqaF16PrefillRequest, kv_heads: usize) GqaF16PrefillEligibility {
+fn gqaF16PrefillEligibilityForHeads(request: GqaF16PrefillRequest, query_heads: usize, kv_heads: usize) GqaF16PrefillEligibility {
     if (request.batch != 1 or
         request.q_seq_len <= 1 or
-        request.num_heads != 8 or
+        request.num_heads != query_heads or
         request.num_kv_heads != kv_heads or
         (request.head_dim != 256 and request.head_dim != 512) or
         request.mask_len != 0 or
@@ -1611,6 +1611,35 @@ const GqaFlashPrefillRequest = struct {
     wide_single_kv: bool = false,
 };
 
+const Q16FlashPrefill = enum {
+    off,
+    hd256,
+    hd512,
+    both,
+
+    fn configured() Q16FlashPrefill {
+        const value = @import("antfly_platform").env.getenv("ANTFLY_INFERENCE_CUDA_Q16_FLASH_PREFILL") orelse return .off;
+        return std.meta.stringToEnum(Q16FlashPrefill, value) orelse .off;
+    }
+
+    fn select(self: Q16FlashPrefill, request: GqaFlashPrefillRequest) ?cuda_kernel_renderer.FlashPrefillKernelKind {
+        if (self == .off or request.compute_major != 12 or request.compute_minor != 1) return null;
+        const base = request.base;
+        const kind: cuda_kernel_renderer.FlashPrefillKernelKind = switch (base.head_dim) {
+            256 => if (self != .hd512) .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 else return null,
+            512 => if (self != .hd256) .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 else return null,
+            else => return null,
+        };
+        const plan = cuda_kernel_renderer.flashPrefillPlanFor(kind).lowering;
+        if (gqaF16PrefillEligibilityForHeads(base, plan.query_heads, plan.kv_heads) != .eligible or
+            base.page_size_tokens != plan.page_size_tokens or base.physical_token_capacity < base.kv_seq_len or
+            !plan.query_length_policy.accepts(base.q_seq_len, request.query_position_offset) or
+            request.kv_position_offset != 0 or base.kv_seq_len != request.query_position_offset + base.q_seq_len or
+            request.total_sequence_len != base.kv_seq_len or request.sliding_window != plan.sliding_window) return null;
+        return kind;
+    }
+};
+
 fn gqaFlashPrefillTargetSupported(major: i32, minor: i32, kv_heads: usize) bool {
     // E4B's page-16 F16 kernel is also qualified on GB10. The automatic
     // selector still excludes E4B, so this requires an explicit Flash profile.
@@ -1624,7 +1653,7 @@ fn gqaFlashPrefillEligibility(request: GqaFlashPrefillRequest) GqaFlashPrefillEl
         return .compute_capability_ineligible;
     }
     const kv_heads: usize = if (request.base.num_kv_heads == 2) 2 else 1;
-    const base = gqaF16PrefillEligibilityForKvHeads(request.base, kv_heads);
+    const base = gqaF16PrefillEligibilityForHeads(request.base, 8, kv_heads);
     if (base != .eligible) return .{ .base = base };
     // Flash qualification covers unique production-style pages, not an
     // aliased physical ring. The host cannot inspect device table entries at
@@ -2761,8 +2790,10 @@ pub const KernelModule = struct {
     gqa_attention_prefill_tiled_f16_exact_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_tiled_f16_warp_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_flash_sm89_hd256_f32: driver_mod.CUfunction = null,
+    gqa_attention_prefill_flash_sm121_q16_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_flash_sm89_e4b_hd256_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_flash_sm89_hd512_f32: driver_mod.CUfunction = null,
+    gqa_attention_prefill_flash_sm121_q16_hd512_f32: driver_mod.CUfunction = null,
     gqa_attention_prefill_flash_sm89_e4b_hd512_f32: driver_mod.CUfunction = null,
     gqa_repeat_hd256: driver_mod.CUfunction = null,
     gqa_repeat_hd512: driver_mod.CUfunction = null,
@@ -2782,6 +2813,7 @@ pub const KernelModule = struct {
     /// in the shared Flash selector, including explicit rollback profiles.
     grouped_f16_flash_prefill: bool = false,
     long_single_kv_flash_prefill: bool = false,
+    q16_flash_prefill: Q16FlashPrefill = .off,
     // Resolved once at module load: the score-prework decision runs per layer
     // per decoded token and getenv is a linear scan of environ.
     gqa_score_prework_mode: GeneratedGqaScorePreworkMode = .automatic,
@@ -3122,7 +3154,9 @@ pub const KernelModule = struct {
         if (std.mem.eql(u8, field, "linear_q4_0_generated_down_f32_e2b_12288_exact")) return quant_kernel_compiler.first_e2b_cuda_q4_0_down_f32_12288_exact_kernel_id;
         if (std.mem.eql(u8, field, "linear_q4_k_generated_mmv")) return null;
         if (std.mem.eql(u8, field, "linear_q4_k_generated_bias_gelu")) return null;
+        if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32")) return cuda_kernel_renderer.generated_flash_prefill_q16_hd256_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd256_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd256_kernel_id;
+        if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_q16_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm89_e4b_hd512_f32")) return cuda_kernel_renderer.generated_flash_prefill_e4b_hd512_kernel_id;
         if (std.mem.eql(u8, field, "gliner25_attention_softmax_f32")) return "termite_gliner25_attention_softmax_f32_v2";
         if (std.mem.eql(u8, field, "gliner25_attention_pointer_views_f32")) return "termite_gliner25_attention_pointer_views_f32_v1";
@@ -3223,6 +3257,7 @@ pub const KernelModule = struct {
     }
 
     fn bundledFunctionEnabled(comptime field: []const u8, major: i32, minor: i32) bool {
+        if (comptime std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd256_f32") or std.mem.eql(u8, field, "gqa_attention_prefill_flash_sm121_q16_hd512_f32")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime (std.mem.eql(u8, field, "paged_attention_f16_q2_f32") or std.mem.eql(u8, field, "paged_weights_f16_q2_f32") or std.mem.eql(u8, field, "paged_values_f16_q8_c128_f32"))) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
@@ -3371,6 +3406,7 @@ pub const KernelModule = struct {
                     &self.gqa_attention_prefill_flash_sm89_hd256_f32,
                     artifact.kernel_id,
                 ),
+                .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 => RuntimeJitFunctionMapping.one(&self.gqa_attention_prefill_flash_sm121_q16_hd256_f32, artifact.kernel_id),
                 .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 => RuntimeJitFunctionMapping.one(
                     &self.gqa_attention_prefill_flash_sm89_e4b_hd256_f32,
                     artifact.kernel_id,
@@ -3379,6 +3415,7 @@ pub const KernelModule = struct {
                     &self.gqa_attention_prefill_flash_sm89_hd512_f32,
                     artifact.kernel_id,
                 ),
+                .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => RuntimeJitFunctionMapping.one(&self.gqa_attention_prefill_flash_sm121_q16_hd512_f32, artifact.kernel_id),
                 .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => RuntimeJitFunctionMapping.one(
                     &self.gqa_attention_prefill_flash_sm89_e4b_hd512_f32,
                     artifact.kernel_id,
@@ -4069,6 +4106,7 @@ pub const KernelModule = struct {
         loaded.gqa_attention_decode_splitk_online_workspace = gqa_attention_decode_splitk_online_workspace;
         loaded.gqa_decode_profile = gqa_decode_profile;
         loaded.gqa_prefill_profile = gqa_prefill_profile_config.profile;
+        loaded.q16_flash_prefill = Q16FlashPrefill.configured();
         if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and ctx.info.driver_version >= 13000 and
             !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_TILED_CAUSAL_PREFILL"))
             loaded.paged_prefill_state = .cold;
@@ -10232,10 +10270,28 @@ pub const KernelModule = struct {
             r.mask_len == 0 and r.bias_mode == 0 and r.decode_scalars.ptr == 0;
     }
 
+    fn flashPrefillRequest(ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest, wide_single_kv: bool) GqaFlashPrefillRequest {
+        return .{
+            .base = r.eligibility(GqaF16PrefillRequest),
+            .wide_single_kv = wide_single_kv,
+            .compute_major = ctx.info.compute_major,
+            .compute_minor = ctx.info.compute_minor,
+            .query_position_offset = r.query_position_offset,
+            .kv_position_offset = r.kv_position_offset,
+            .sliding_window = r.sliding_window,
+            .total_sequence_len = r.total_sequence_len,
+        };
+    }
+
+    fn q16FlashFunction(self: *const KernelModule, head_dim: usize) driver_mod.CUfunction {
+        return if (head_dim == 256) self.gqa_attention_prefill_flash_sm121_q16_hd256_f32 else self.gqa_attention_prefill_flash_sm121_q16_hd512_f32;
+    }
+
     pub fn pagedPrefillWeightScratchBytes(self: *const KernelModule, ctx: *const context_mod.CudaContext, r: *const GqaAttentionRequest) usize {
         if (self.gqa_prefill_profile != .automatic or self.paged_weights_f16_q2_f32 == null or
             self.paged_values_f16_q8_c128_f32 == null or !pairedF16PrefillLayout(ctx, r) or
             r.q_seq_len < 128 or r.q_seq_len > 4096) return 0;
+        if (self.q16FlashFunction(r.head_dim) != null and self.q16_flash_prefill.select(flashPrefillRequest(ctx, r, false)) != null) return 0;
         return @min(32 * 1024 * 1024, r.q_seq_len * r.num_heads * (r.kv_seq_len + 1) * @sizeOf(f32));
     }
 
@@ -10302,22 +10358,18 @@ pub const KernelModule = struct {
             r.num_kv_heads == 1 and r.kv_seq_len > 8192;
         const wide_flash = r.num_kv_heads == 2 or wide_single_kv;
         const flash_prefill_profile: GqaPrefillProfile = if (wide_single_kv) .automatic else prefill_profile;
-        const flash_prefill_request = GqaFlashPrefillRequest{
-            .base = f16_prefill_request,
-            .wide_single_kv = wide_single_kv,
-            .compute_major = ctx.info.compute_major,
-            .compute_minor = ctx.info.compute_minor,
-            .query_position_offset = r.query_position_offset,
-            .kv_position_offset = r.kv_position_offset,
-            .sliding_window = r.sliding_window,
-            .total_sequence_len = r.total_sequence_len,
-        };
-        const flash_prefill_eligibility = gqaFlashPrefillEligibility(flash_prefill_request);
+        const flash_prefill_request = flashPrefillRequest(ctx, r, wide_single_kv);
+        // An explicit Q16 scope overlays automatic prefill only. Overrides requiring
+        // the exact, warp, or MMA path retain their existing dispatch semantics.
+        const q16_kind = if (prefill_profile == .automatic) self.q16_flash_prefill.select(flash_prefill_request) else null;
+        const flash_prefill_eligibility: GqaFlashPrefillEligibility = if (q16_kind != null) .eligible else gqaFlashPrefillEligibility(flash_prefill_request);
         const repeat_active = self.attention_match_repeat and r.q_seq_len > 1;
         if (repeat_active and (!attentionMatchRepeatEligible(flash_prefill_request) or
             prefill_profile != .tiled_f16_exact))
             return error.CudaKernelUnavailable;
-        const flash_prefill_function = switch (r.head_dim) {
+        const flash_prefill_function = if (q16_kind != null)
+            self.q16FlashFunction(r.head_dim)
+        else switch (r.head_dim) {
             256 => if (wide_flash) self.gqa_attention_prefill_flash_sm89_e4b_hd256_f32 else self.gqa_attention_prefill_flash_sm89_hd256_f32,
             512 => if (wide_flash) self.gqa_attention_prefill_flash_sm89_e4b_hd512_f32 else self.gqa_attention_prefill_flash_sm89_hd512_f32,
             else => null,
@@ -10325,7 +10377,7 @@ pub const KernelModule = struct {
         const flash_prefill_launch = selectGqaFlashPrefillLaunch(
             flash_prefill_profile,
             flash_prefill_eligibility,
-            flash_prefill_function != null and (r.num_kv_heads != 2 or prefill_profile != .automatic or self.grouped_f16_flash_prefill),
+            flash_prefill_function != null and (q16_kind != null or r.num_kv_heads != 2 or prefill_profile != .automatic or self.grouped_f16_flash_prefill),
         );
         const f16_prefill_launch = selectGqaF16PrefillLaunch(
             prefill_profile,
@@ -10602,7 +10654,7 @@ pub const KernelModule = struct {
             grid_x = try toU32(r.num_heads);
             grid_y = try toU32((r.q_seq_len + 15) / 16);
         } else if (launch_kind == .prefill_flash_f16_sm89) {
-            const plan = cuda_kernel_renderer.flashPrefillPlanFor(switch (r.head_dim) {
+            const plan = cuda_kernel_renderer.flashPrefillPlanFor(q16_kind orelse switch (r.head_dim) {
                 256 => if (wide_flash) .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 else .gqa_prefill_flash_sm89_hd256_swa512_f32,
                 512 => if (wide_flash) .gqa_prefill_flash_sm89_e4b_hd512_global_f32 else .gqa_prefill_flash_sm89_hd512_global_f32,
                 else => unreachable,
@@ -21728,6 +21780,50 @@ test "CUDA F16 GQA prefill identity-page contract is explicit and bounded" {
         "tiled-f16-warp-physical-capacity-ineligible",
         requiredGqaF16PrefillRejectionReason(.required_tiled_f16_warp, .physical_capacity_ineligible),
     );
+}
+
+test "SM121 Q16 Flash requires explicit head scope and packed causal page geometry" {
+    var request: GqaFlashPrefillRequest = .{
+        .base = .{ .batch = 1, .q_seq_len = 2048, .kv_seq_len = 2048, .num_heads = 16, .num_kv_heads = 8, .head_dim = 256, .mask_len = 0, .bias_mode = 0, .key_row_bytes = 4096, .base_key_row_bytes = 4096, .value_row_bytes = 4096, .block_count = 128, .page_size_tokens = 16, .format = 2, .value_format = 2, .physical_token_capacity = 4096, .block_table_present = true, .decode_scalars_present = false },
+        .compute_major = 12,
+        .compute_minor = 1,
+        .query_position_offset = 0,
+        .kv_position_offset = 0,
+        .sliding_window = 1024,
+        .total_sequence_len = 2048,
+    };
+    const Kind = cuda_kernel_renderer.FlashPrefillKernelKind;
+    try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.off.select(request));
+    try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.hd512.select(request));
+    try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, Q16FlashPrefill.hd256.select(request).?);
+    request.base.q_seq_len = 1702;
+    request.base.kv_seq_len = 3750;
+    request.base.block_count = 235;
+    request.query_position_offset = 2048;
+    request.total_sequence_len = 3750;
+    try std.testing.expect(Q16FlashPrefill.both.select(request) != null);
+    request.base.head_dim = 512;
+    request.base.num_kv_heads = 2;
+    request.base.key_row_bytes = 2048;
+    request.base.base_key_row_bytes = 2048;
+    request.base.value_row_bytes = 2048;
+    request.sliding_window = 0;
+    try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, Q16FlashPrefill.hd512.select(request).?);
+    try std.testing.expect(Q16FlashPrefill.hd256.select(request) == null);
+    request.base.block_table_present = false;
+    try std.testing.expect(Q16FlashPrefill.both.select(request) == null);
+    request.base.block_count = 0;
+    try std.testing.expect(Q16FlashPrefill.both.select(request) != null);
+    inline for (.{ .{ "page_size_tokens", 32 }, .{ "format", 1 }, .{ "value_format", 0 }, .{ "mask_len", 1 }, .{ "bias_mode", 1 }, .{ "num_heads", 8 }, .{ "num_kv_heads", 8 }, .{ "physical_token_capacity", 2048 }, .{ "key_row_bytes", 2046 }, .{ "base_key_row_bytes", 2046 }, .{ "value_row_bytes", 2046 }, .{ "q_seq_len", 1 }, .{ "batch", 2 }, .{ "decode_scalars_present", true } }) |entry| {
+        var bad = request;
+        @field(bad.base, entry[0]) = entry[1];
+        try std.testing.expect(Q16FlashPrefill.both.select(bad) == null);
+    }
+    inline for (.{ .{ "compute_minor", 0 }, .{ "kv_position_offset", 1 }, .{ "query_position_offset", 2049 }, .{ "sliding_window", 1024 }, .{ "total_sequence_len", 3751 } }) |entry| {
+        var bad = request;
+        @field(bad, entry[0]) = entry[1];
+        try std.testing.expect(Q16FlashPrefill.both.select(bad) == null);
+    }
 }
 
 test "CUDA SM89 Flash prefill selector enforces the qualified production ABI" {

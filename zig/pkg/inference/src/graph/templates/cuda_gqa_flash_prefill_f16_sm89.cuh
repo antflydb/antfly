@@ -79,22 +79,22 @@ using namespace nvcuda;
 
 // One source owner, with compile-time geometry per instantiation. A bundle
 // may contain both E2B and E4B; the first wrapper must not fix all later layouts.
-template <unsigned KvHeads>
+template <unsigned KvHeads, unsigned Heads = 8u>
 struct Geometry {
-static constexpr unsigned kHeads = 8u;
+static constexpr unsigned kHeads = Heads;
 static constexpr unsigned kKvHeads = KvHeads;
-static_assert(kKvHeads == 1u || kKvHeads == 2u, "Invalid paged Flash geometry");
+static_assert((Heads == 8u && (KvHeads == 1u || KvHeads == 2u)) || (Heads == 16u && (KvHeads == 8u || KvHeads == 2u)), "Invalid paged Flash geometry");
 static constexpr unsigned kPageTokens = 16u;
-static constexpr unsigned kQueryTile = kKvHeads == 2u ? 64u : 16u;
+static constexpr unsigned kQueryTile = kKvHeads != 1u ? 64u : 16u;
 static constexpr unsigned kKeyTile = 16u;
 static constexpr unsigned kThreads = 256u;
 static constexpr unsigned kWarps = kThreads / 32u;
 // The shared ABI retains the existing L4 envelope. Host dispatch further
 // restricts the expanded SM12 image to the physically qualified GB10 target.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
-static constexpr unsigned kMaxKvTokens = kKvHeads == 2u ? 131072u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 131072u : 4096u;
 #else
-static constexpr unsigned kMaxKvTokens = kKvHeads == 2u ? 32768u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 32768u : 4096u;
 #endif
 static constexpr unsigned kInvalidToken = 0xffffffffu;
 static constexpr float kNegativeInfinity = -3.402823466e+38F;
@@ -217,7 +217,7 @@ static __device__ bool validate_launch(
             bool supported_heads = num_kv_heads == kKvHeads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
             // On GB10 the 64-row schedule accepts either physical KV stride.
-            if constexpr (Flash && kKvHeads == 2u) {
+            if constexpr (Flash && kHeads == 8u && kKvHeads == 2u) {
                 supported_heads |= num_kv_heads == 1u;
             }
 #endif
@@ -227,11 +227,11 @@ static __device__ bool validate_launch(
             } else if (batch != 1u || num_heads != kHeads || !supported_heads ||
                 head_dim != static_cast<unsigned>(HeadDim) ||
                 (kKvHeads == 1u ? (q_seq_len != 512u && q_seq_len != 3u)
-                                  : (q_seq_len < 2u || q_seq_len > 8192u)) ||
+                                  : (q_seq_len < 2u || q_seq_len > (kHeads == 16u ? 2048u : 8192u))) ||
                 kv_seq_len == 0u || kv_seq_len > kMaxKvTokens) {
                 error = kStatusUnsupportedShape;
             } else {
-                const bool supported_prefix = kKvHeads == 2u ?
+                const bool supported_prefix = kKvHeads != 1u ?
                     (query_position_offset <= kMaxKvTokens - q_seq_len) : q_seq_len == 512u
                     ? (query_position_offset == 0u || query_position_offset == 512u ||
                           query_position_offset == 1024u || query_position_offset == 1536u)
@@ -286,7 +286,9 @@ static __device__ bool validate_launch(
         return false;
     }
 
-    if (block_table != nullptr) {
+    // Q16 follows the paged two-pass ABI: an absent or out-of-capacity
+    // page contributes neither a score nor a value for that logical token.
+    if (kHeads != 16u && block_table != nullptr) {
         const unsigned required_blocks = ceil_div_u32(kv_seq_len, kPageTokens);
         for (unsigned logical_block = threadIdx.x;
              logical_block < required_blocks;
@@ -338,7 +340,7 @@ static __device__ void flash_prefill_body(
     const unsigned* decode_scalars,
     unsigned char* storage
 ) {
-    if constexpr (kKvHeads == 2u) {
+    if constexpr (kKvHeads != 1u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         // Keep a compatibility symbol in the compute_75 bundle, but never
         // emit Ampere MMA instructions there. Host routing requires SM89.
@@ -361,7 +363,7 @@ static __device__ void flash_prefill_body(
                 block_count, page_size_tokens, format, value_format,
                 physical_token_capacity, decode_scalars, shared_error)) return;
         const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
-        const unsigned head = blockIdx.x, kv_head = num_kv_heads == 1u ? 0u : head / (kHeads / 2u);
+        const unsigned head = blockIdx.x, kv_head = num_kv_heads == 1u ? 0u : head / (kHeads / kKvHeads);
         const unsigned tile_begin = blockIdx.y * kQueryTile;
         const unsigned valid_rows = min(kQueryTile, q_seq_len - tile_begin);
         const unsigned query_group = warp / 2u;
@@ -431,6 +433,7 @@ static __device__ void flash_prefill_body(
                         const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
                         const unsigned token = key_begin + column;
                         visible[c] = row < valid_rows && token <= pos && token < kv_seq_len &&
+                            (kHeads != 16u || physical[column] != kInvalidToken) &&
                             (!SlidingWindow || pos - token < SlidingWindow);
                         value[c] = scores[c / 2u][r * 2u + c % 2u] * rsqrtf(float(HeadDim));
                         maximum = fmaxf(maximum, visible[c] ? value[c] : kNegativeInfinity);
@@ -885,11 +888,12 @@ static __device__ void reference_prefill_body(
     for (unsigned logical_token = range.begin;
          logical_token < range.end;
          ++logical_token) {
+        if (kHeads == 16u && physical_token(logical_token, block_table, block_count, page_size_tokens, physical_token_capacity) == kInvalidToken) continue;
         if (tid == 0u) {
             *shared_physical = physical_token(
                 logical_token, block_table, block_count,
                 page_size_tokens, physical_token_capacity);
-            if (*shared_physical == kInvalidToken) {
+            if (kHeads != 16u && *shared_physical == kInvalidToken) {
                 *shared_error = kStatusMappedPageOutOfBounds;
             }
         }
@@ -945,7 +949,10 @@ static __device__ void reference_prefill_body(
 #ifndef ANTFLY_FLASH_KV_HEADS
 #define ANTFLY_FLASH_KV_HEADS 1
 #endif
-using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>;
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
 
 #define ANTFLY_FLASH_ARGUMENTS \
     float* dst, \

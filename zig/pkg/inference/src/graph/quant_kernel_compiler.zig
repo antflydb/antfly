@@ -3103,6 +3103,10 @@ pub const first_prefill_flash_cuda_e4b_hd256_kernel_id = cuda_renderer.generated
 pub const first_prefill_flash_cuda_e4b_hd256_source_path = "src/ops/cuda/generated/attention_prefill_flash_sm89_e4b_hd256.cu";
 pub const first_prefill_flash_cuda_e4b_hd256_check_command = "nvcc -fatbin -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89 src/ops/cuda/generated/attention_prefill_flash_sm89_e4b_hd256.cu -o /tmp/antfly_gqa_attention_prefill_flash_sm89_e4b_hd256.fatbin";
 pub const first_prefill_flash_cuda_e4b_hd256_schedule = cudaFlashPrefillE4bSchedule(256);
+pub const first_prefill_flash_cuda_q16_hd256_kernel_id = cuda_renderer.generated_flash_prefill_q16_hd256_kernel_id;
+pub const first_prefill_flash_cuda_q16_hd256_source_path = "src/ops/cuda/generated/attention_prefill_flash_sm121_q16_kv8_hd256.cu";
+pub const first_prefill_flash_cuda_q16_hd256_check_command = "nvcc -fatbin -gencode=arch=compute_121,code=sm_121 -gencode=arch=compute_121,code=compute_121 src/ops/cuda/generated/attention_prefill_flash_sm121_q16_kv8_hd256.cu -o .zig-cache/antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256.fatbin";
+pub const first_prefill_flash_cuda_q16_hd256_schedule = cudaFlashPrefillQ16Schedule(256);
 pub const first_prefill_flash_cuda_hd512_kernel_id = cuda_renderer.generated_flash_prefill_hd512_kernel_id;
 pub const first_prefill_flash_cuda_hd512_source_path = "src/ops/cuda/generated/attention_prefill_flash_sm89_hd512.cu";
 pub const first_prefill_flash_cuda_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89 src/ops/cuda/generated/attention_prefill_flash_sm89_hd512.cu -o /tmp/antfly_gqa_attention_prefill_flash_sm89_hd512.fatbin";
@@ -3111,6 +3115,10 @@ pub const first_prefill_flash_cuda_e4b_hd512_kernel_id = cuda_renderer.generated
 pub const first_prefill_flash_cuda_e4b_hd512_source_path = "src/ops/cuda/generated/attention_prefill_flash_sm89_e4b_hd512.cu";
 pub const first_prefill_flash_cuda_e4b_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_89,code=compute_89 src/ops/cuda/generated/attention_prefill_flash_sm89_e4b_hd512.cu -o /tmp/antfly_gqa_attention_prefill_flash_sm89_e4b_hd512.fatbin";
 pub const first_prefill_flash_cuda_e4b_hd512_schedule = cudaFlashPrefillE4bSchedule(512);
+pub const first_prefill_flash_cuda_q16_hd512_kernel_id = cuda_renderer.generated_flash_prefill_q16_hd512_kernel_id;
+pub const first_prefill_flash_cuda_q16_hd512_source_path = "src/ops/cuda/generated/attention_prefill_flash_sm121_q16_kv2_hd512.cu";
+pub const first_prefill_flash_cuda_q16_hd512_check_command = "nvcc -fatbin -gencode=arch=compute_121,code=sm_121 -gencode=arch=compute_121,code=compute_121 src/ops/cuda/generated/attention_prefill_flash_sm121_q16_kv2_hd512.cu -o .zig-cache/antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512.fatbin";
+pub const first_prefill_flash_cuda_q16_hd512_schedule = cudaFlashPrefillQ16Schedule(512);
 
 // Qualified one-launch SM89 split-K decode candidates. They are generated and
 // runtime-wired for typed opt-in profiles, but remain production/default-off
@@ -3161,6 +3169,15 @@ fn cudaFlashPrefillE4bSchedule(head_dim: u16) KernelSchedule {
     schedule.attention_query_tile = cuda_renderer.generated_flash_prefill_e4b_query_tile;
     schedule.attention_dynamic_shared_memory_bytes = cuda_renderer.generatedFlashPrefillE4bDynamicSharedBytes(head_dim).?;
     schedule.attention_query_length_policy = .paged_f16_q2_to_8192_128k_v2;
+    return schedule;
+}
+
+fn cudaFlashPrefillQ16Schedule(head_dim: u16) KernelSchedule {
+    var schedule = cudaFlashPrefillE4bSchedule(head_dim);
+    schedule.attention_query_heads_per_kv_head = if (head_dim == 256) 2 else 8;
+    schedule.attention_required_compute_major = 12;
+    schedule.attention_required_compute_minor = 1;
+    schedule.attention_query_length_policy = .paged_f16_q2_to_2048_4k;
     return schedule;
 }
 
@@ -4339,6 +4356,20 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .backend = .cuda,
         .op = .{ .attention = .{
             .kind = .prefill_flash,
+            .head_dim = 256,
+            .schedule = first_prefill_flash_cuda_q16_hd256_schedule,
+        } },
+        .kernel_id = first_prefill_flash_cuda_q16_hd256_kernel_id,
+        .source_path = first_prefill_flash_cuda_q16_hd256_source_path,
+        .check_command = first_prefill_flash_cuda_q16_hd256_check_command,
+        .production_enabled = false,
+        .runtime_default_enabled = false,
+        .cuda_flash_prefill_kernel = .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32,
+    },
+    .{
+        .backend = .cuda,
+        .op = .{ .attention = .{
+            .kind = .prefill_flash,
             .head_dim = 512,
             .schedule = first_prefill_flash_cuda_hd512_schedule,
         } },
@@ -4365,6 +4396,20 @@ pub const first_generated_artifacts = [_]GeneratedArtifact{
         .production_enabled = false,
         .runtime_default_enabled = false,
         .cuda_flash_prefill_kernel = .gqa_prefill_flash_sm89_e4b_hd512_global_f32,
+    },
+    .{
+        .backend = .cuda,
+        .op = .{ .attention = .{
+            .kind = .prefill_flash,
+            .head_dim = 512,
+            .schedule = first_prefill_flash_cuda_q16_hd512_schedule,
+        } },
+        .kernel_id = first_prefill_flash_cuda_q16_hd512_kernel_id,
+        .source_path = first_prefill_flash_cuda_q16_hd512_source_path,
+        .check_command = first_prefill_flash_cuda_q16_hd512_check_command,
+        .production_enabled = false,
+        .runtime_default_enabled = false,
+        .cuda_flash_prefill_kernel = .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32,
     },
     .{
         .backend = .metal,
@@ -4585,20 +4630,21 @@ pub fn validateGeneratedArtifactRegistry() !void {
                             return error.GeneratedArtifactScheduleInvalid;
                         }
                     } else if (op.kind == .prefill_flash) {
-                        const e4b = op.schedule.attention_query_length_policy == .paged_f16_q2_to_8192_128k_v2;
+                        const q16 = op.schedule.attention_query_length_policy == .paged_f16_q2_to_2048_4k;
+                        const wide = q16 or op.schedule.attention_query_length_policy == .paged_f16_q2_to_8192_128k_v2;
                         if (op.schedule.threads_per_threadgroup != cuda_renderer.generated_flash_prefill_threads or
                             op.schedule.attention_serial_threads_per_threadgroup != 0 or
                             op.schedule.attention_stage2_threads_per_threadgroup != 0 or
                             op.schedule.attention_tiled64_threads_per_threadgroup != 0 or
                             op.schedule.attention_kv_splits != 1 or
-                            op.schedule.attention_query_heads_per_kv_head != @as(u8, if (op.schedule.attention_query_length_policy == .paged_f16_q2_to_8192_128k_v2) 4 else 8) or
-                            op.schedule.attention_query_tile != (if (e4b) cuda_renderer.generated_flash_prefill_e4b_query_tile else cuda_renderer.generated_flash_prefill_query_tile) or
+                            op.schedule.attention_query_heads_per_kv_head != @as(u8, if (q16) (if (op.head_dim == 256) 2 else 8) else if (wide) 4 else 8) or
+                            op.schedule.attention_query_tile != (if (wide) cuda_renderer.generated_flash_prefill_e4b_query_tile else cuda_renderer.generated_flash_prefill_query_tile) or
                             op.schedule.attention_key_tile != cuda_renderer.generated_flash_prefill_key_tile or
                             op.schedule.attention_page_size_tokens != cuda_renderer.generated_flash_prefill_page_size_tokens or
-                            op.schedule.attention_dynamic_shared_memory_bytes != ((if (e4b) cuda_renderer.generatedFlashPrefillE4bDynamicSharedBytes(op.head_dim) else cuda_renderer.generatedFlashPrefillDynamicSharedBytes(op.head_dim)) orelse 0) or
-                            op.schedule.attention_required_compute_major != 8 or
-                            op.schedule.attention_required_compute_minor != 9 or
-                            (op.schedule.attention_query_length_policy != .gemma4_q512_or_q3_v1 and
+                            op.schedule.attention_dynamic_shared_memory_bytes != ((if (wide) cuda_renderer.generatedFlashPrefillE4bDynamicSharedBytes(op.head_dim) else cuda_renderer.generatedFlashPrefillDynamicSharedBytes(op.head_dim)) orelse 0) or
+                            op.schedule.attention_required_compute_major != @as(u8, if (q16) 12 else 8) or
+                            op.schedule.attention_required_compute_minor != @as(u8, if (q16) 1 else 9) or
+                            (!q16 and op.schedule.attention_query_length_policy != .gemma4_q512_or_q3_v1 and
                                 op.schedule.attention_query_length_policy != .paged_f16_q2_to_8192_128k_v2) or
                             op.schedule.attention_storage != .f32 or
                             op.schedule.attention_key_storage != .paged_f16 or
@@ -5059,8 +5105,10 @@ const first_decode_attention_1x_cuda_split4_hd512_source = renderCudaAttentionSo
 const first_decode_attention_1x_cuda_score_prework_hd256_source = renderCudaAttentionSource(.gqa_decode_score_prework_hd256_f32);
 const first_decode_attention_1x_cuda_score_prework_hd512_source = renderCudaAttentionSource(.gqa_decode_score_prework_hd512_f32);
 const first_prefill_flash_cuda_hd256_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_hd256_swa512_f32);
+const first_prefill_flash_cuda_q16_hd256_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32);
 const first_prefill_flash_cuda_e4b_hd256_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_e4b_hd256_swa512_f32);
 const first_prefill_flash_cuda_hd512_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_hd512_global_f32);
+const first_prefill_flash_cuda_q16_hd512_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32);
 const first_prefill_flash_cuda_e4b_hd512_source = renderCudaFlashPrefillSource(.gqa_prefill_flash_sm89_e4b_hd512_global_f32);
 const first_decode_splitk_online_cuda_hd256_source = renderCudaSplitkOnlineDecodeSource(.gqa_decode_splitk_online_sm89_hd256_swa512_f16_f32);
 const first_decode_splitk_online_cuda_hd512_source = renderCudaSplitkOnlineDecodeSource(.gqa_decode_splitk_online_sm89_hd512_global_f16_f32);
@@ -5160,6 +5208,8 @@ pub fn cudaFlashPrefillArtifactRuntimeWired(artifact: GeneratedArtifact) bool {
         .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32,
         .gqa_prefill_flash_sm89_hd512_global_f32,
         .gqa_prefill_flash_sm89_e4b_hd512_global_f32,
+        .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32,
+        .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32,
         => true,
     };
 }
@@ -7743,6 +7793,7 @@ pub fn attentionArtifactPromotionTargetFingerprint(artifact: GeneratedArtifact) 
             .gqa_prefill_flash_sm89_hd512_global_f32,
             .gqa_prefill_flash_sm89_e4b_hd512_global_f32,
             => cuda_sm89_promotion_target_fingerprint,
+            .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => null,
         };
     }
     return null;
@@ -8095,7 +8146,7 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
     const second = try renderCudaRuntimeAttentionRegion(std.testing.allocator);
     defer std.testing.allocator.free(second);
     try std.testing.expectEqualStrings(first, second);
-    try std.testing.expectEqual(@as(usize, 17), first_generated_attention_artifacts.len);
+    try std.testing.expectEqual(@as(usize, 19), first_generated_attention_artifacts.len);
     const unfolded = try cuda_kernel_fold.unfold(std.testing.allocator, first);
     defer std.testing.allocator.free(unfolded);
 
@@ -8118,7 +8169,7 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
             // been promoted to the production/default routes.
             const promoted = switch (artifact.cuda_flash_prefill_kernel.?) {
                 .gqa_prefill_flash_sm89_hd256_swa512_f32, .gqa_prefill_flash_sm89_hd512_global_f32 => true,
-                .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32, .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => false,
+                .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32, .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32, .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => false,
             };
             try std.testing.expectEqual(promoted, artifact.production_enabled);
             try std.testing.expectEqual(promoted, artifact.runtime_default_enabled);
@@ -8130,7 +8181,7 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
             defer std.testing.allocator.free(body);
             const geometry_at = std.mem.indexOf(u8, body, "#define ANTFLY_FLASH_KV_HEADS ") orelse return error.MissingFlashGeometry;
             try std.testing.expect(std.mem.startsWith(u8, body[geometry_at..], geometry));
-            try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>"));
+            try std.testing.expect(std.mem.containsAtLeast(u8, body, 1, "antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>"));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, body));
         } else if (cudaSplitkOnlineDecodeRenderPlanForArtifact(artifact)) |plan| {
             const plan_id = try cuda_renderer.splitkOnlineDecodePlanId(plan, std.testing.allocator);
@@ -8158,7 +8209,7 @@ test "quant kernel compiler renders the runtime-wired CUDA attention region dete
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, unfolded, body));
         }
     }
-    try std.testing.expectEqual(@as(usize, 14), runtime_wired_count);
+    try std.testing.expectEqual(@as(usize, 16), runtime_wired_count);
     try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, first_decode_attention_1x_metal_kernel_id));
     for (cuda_renderer.attention_runtime_external_helpers) |helper| {
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, first, helper.source));
@@ -8258,7 +8309,7 @@ test "quant kernel compiler CUDA attention candidate stays in sync with the runt
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 14), runtime_cuda_attention_count);
+    try std.testing.expectEqual(@as(usize, 16), runtime_cuda_attention_count);
     try std.testing.expectEqual(@as(usize, 0), standalone_cuda_attention_count);
 }
 
@@ -8576,8 +8627,10 @@ fn cudaAttentionSourceForKind(kind: cuda_renderer.AttentionKernelKind) []const u
 fn cudaFlashPrefillSourceForKind(kind: cuda_renderer.FlashPrefillKernelKind) []const u8 {
     return switch (kind) {
         .gqa_prefill_flash_sm89_hd256_swa512_f32 => first_prefill_flash_cuda_hd256_source,
+        .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 => first_prefill_flash_cuda_q16_hd256_source,
         .gqa_prefill_flash_sm89_e4b_hd256_swa512_f32 => first_prefill_flash_cuda_e4b_hd256_source,
         .gqa_prefill_flash_sm89_hd512_global_f32 => first_prefill_flash_cuda_hd512_source,
+        .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 => first_prefill_flash_cuda_q16_hd512_source,
         .gqa_prefill_flash_sm89_e4b_hd512_global_f32 => first_prefill_flash_cuda_e4b_hd512_source,
     };
 }
@@ -12298,8 +12351,8 @@ test "quant kernel compiler attention artifacts carry typed render plans" {
             }
         }
     }
-    try std.testing.expectEqual(@as(usize, 14), cuda_artifact_count);
-    try std.testing.expectEqual(@as(usize, 14), runtime_cuda_artifact_count);
+    try std.testing.expectEqual(@as(usize, 16), cuda_artifact_count);
+    try std.testing.expectEqual(@as(usize, 16), runtime_cuda_artifact_count);
     try std.testing.expectEqual(@as(usize, 0), standalone_cuda_artifact_count);
 }
 

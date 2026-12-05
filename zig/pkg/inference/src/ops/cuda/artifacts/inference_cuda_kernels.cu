@@ -5724,22 +5724,22 @@ using namespace nvcuda;
 
 // One source owner, with compile-time geometry per instantiation. A bundle
 // may contain both E2B and E4B; the first wrapper must not fix all later layouts.
-template <unsigned KvHeads>
+template <unsigned KvHeads, unsigned Heads = 8u>
 struct Geometry {
-static constexpr unsigned kHeads = 8u;
+static constexpr unsigned kHeads = Heads;
 static constexpr unsigned kKvHeads = KvHeads;
-static_assert(kKvHeads == 1u || kKvHeads == 2u, "Invalid paged Flash geometry");
+static_assert((Heads == 8u && (KvHeads == 1u || KvHeads == 2u)) || (Heads == 16u && (KvHeads == 8u || KvHeads == 2u)), "Invalid paged Flash geometry");
 static constexpr unsigned kPageTokens = 16u;
-static constexpr unsigned kQueryTile = kKvHeads == 2u ? 64u : 16u;
+static constexpr unsigned kQueryTile = kKvHeads != 1u ? 64u : 16u;
 static constexpr unsigned kKeyTile = 16u;
 static constexpr unsigned kThreads = 256u;
 static constexpr unsigned kWarps = kThreads / 32u;
 // The shared ABI retains the existing L4 envelope. Host dispatch further
 // restricts the expanded SM12 image to the physically qualified GB10 target.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
-static constexpr unsigned kMaxKvTokens = kKvHeads == 2u ? 131072u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 131072u : 4096u;
 #else
-static constexpr unsigned kMaxKvTokens = kKvHeads == 2u ? 32768u : 4096u;
+static constexpr unsigned kMaxKvTokens = kHeads == 16u ? 4096u : kKvHeads != 1u ? 32768u : 4096u;
 #endif
 static constexpr unsigned kInvalidToken = 0xffffffffu;
 static constexpr float kNegativeInfinity = -3.402823466e+38F;
@@ -5862,7 +5862,7 @@ static __device__ bool validate_launch(
             bool supported_heads = num_kv_heads == kKvHeads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && __CUDA_ARCH__ < 1300
             // On GB10 the 64-row schedule accepts either physical KV stride.
-            if constexpr (Flash && kKvHeads == 2u) {
+            if constexpr (Flash && kHeads == 8u && kKvHeads == 2u) {
                 supported_heads |= num_kv_heads == 1u;
             }
 #endif
@@ -5872,11 +5872,11 @@ static __device__ bool validate_launch(
             } else if (batch != 1u || num_heads != kHeads || !supported_heads ||
                 head_dim != static_cast<unsigned>(HeadDim) ||
                 (kKvHeads == 1u ? (q_seq_len != 512u && q_seq_len != 3u)
-                                  : (q_seq_len < 2u || q_seq_len > 8192u)) ||
+                                  : (q_seq_len < 2u || q_seq_len > (kHeads == 16u ? 2048u : 8192u))) ||
                 kv_seq_len == 0u || kv_seq_len > kMaxKvTokens) {
                 error = kStatusUnsupportedShape;
             } else {
-                const bool supported_prefix = kKvHeads == 2u ?
+                const bool supported_prefix = kKvHeads != 1u ?
                     (query_position_offset <= kMaxKvTokens - q_seq_len) : q_seq_len == 512u
                     ? (query_position_offset == 0u || query_position_offset == 512u ||
                           query_position_offset == 1024u || query_position_offset == 1536u)
@@ -5931,7 +5931,9 @@ static __device__ bool validate_launch(
         return false;
     }
 
-    if (block_table != nullptr) {
+    // Q16 follows the paged two-pass ABI: an absent or out-of-capacity
+    // page contributes neither a score nor a value for that logical token.
+    if (kHeads != 16u && block_table != nullptr) {
         const unsigned required_blocks = ceil_div_u32(kv_seq_len, kPageTokens);
         for (unsigned logical_block = threadIdx.x;
              logical_block < required_blocks;
@@ -5983,7 +5985,7 @@ static __device__ void flash_prefill_body(
     const unsigned* decode_scalars,
     unsigned char* storage
 ) {
-    if constexpr (kKvHeads == 2u) {
+    if constexpr (kKvHeads != 1u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         // Keep a compatibility symbol in the compute_75 bundle, but never
         // emit Ampere MMA instructions there. Host routing requires SM89.
@@ -6006,7 +6008,7 @@ static __device__ void flash_prefill_body(
                 block_count, page_size_tokens, format, value_format,
                 physical_token_capacity, decode_scalars, shared_error)) return;
         const unsigned tid = threadIdx.x, warp = tid / 32u, lane = tid % 32u;
-        const unsigned head = blockIdx.x, kv_head = num_kv_heads == 1u ? 0u : head / (kHeads / 2u);
+        const unsigned head = blockIdx.x, kv_head = num_kv_heads == 1u ? 0u : head / (kHeads / kKvHeads);
         const unsigned tile_begin = blockIdx.y * kQueryTile;
         const unsigned valid_rows = min(kQueryTile, q_seq_len - tile_begin);
         const unsigned query_group = warp / 2u;
@@ -6076,6 +6078,7 @@ static __device__ void flash_prefill_body(
                         const unsigned column = (c / 2u) * 8u + (lane % 4u) * 2u + c % 2u;
                         const unsigned token = key_begin + column;
                         visible[c] = row < valid_rows && token <= pos && token < kv_seq_len &&
+                            (kHeads != 16u || physical[column] != kInvalidToken) &&
                             (!SlidingWindow || pos - token < SlidingWindow);
                         value[c] = scores[c / 2u][r * 2u + c % 2u] * rsqrtf(float(HeadDim));
                         maximum = fmaxf(maximum, visible[c] ? value[c] : kNegativeInfinity);
@@ -6530,11 +6533,12 @@ static __device__ void reference_prefill_body(
     for (unsigned logical_token = range.begin;
          logical_token < range.end;
          ++logical_token) {
+        if (kHeads == 16u && physical_token(logical_token, block_table, block_count, page_size_tokens, physical_token_capacity) == kInvalidToken) continue;
         if (tid == 0u) {
             *shared_physical = physical_token(
                 logical_token, block_table, block_count,
                 page_size_tokens, physical_token_capacity);
-            if (*shared_physical == kInvalidToken) {
+            if (kHeads != 16u && *shared_physical == kInvalidToken) {
                 *shared_error = kStatusMappedPageOutOfBounds;
             }
         }
@@ -6589,6 +6593,7 @@ static __device__ void reference_prefill_body(
 // kernel_id=antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1 plan_id=cuda/attention/prefill_flash/sm89/hd256/gqa8/page16/q512-or-q3/swa512/f32q-f16kv-hmma
 #define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm89_hd256_swa512_f32_v1
 #define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 8
 #define ANTFLY_FLASH_KV_HEADS 1
 #define ANTFLY_FLASH_HEAD_DIM 256
 #define ANTFLY_FLASH_SLIDING_WINDOW 512
@@ -6658,7 +6663,10 @@ static __device__ void reference_prefill_body(
 #ifndef ANTFLY_FLASH_KV_HEADS
 #define ANTFLY_FLASH_KV_HEADS 1
 #endif
-using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>;
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
 
 #define ANTFLY_FLASH_ARGUMENTS \
     float* dst, \
@@ -6743,6 +6751,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #undef ANTFLY_FORWARD_ARGUMENTS
 #undef ANTFLY_FLASH_ARGUMENTS
 #undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
 #undef ANTFLY_FLASH_KV_HEADS
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_KERNEL
@@ -6752,6 +6761,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // kernel_id=antfly_gqa_attention_prefill_flash_sm89_e4b_hd256_swa512_f32_v1 plan_id=cuda/attention/prefill_flash/sm89/e4b/hd256/gqa8-kv2/page16/q2-8192-kv128k/swa512/f32q-f16kv-hmma
 #define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm89_e4b_hd256_swa512_f32_v1
 #define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm89_e4b_hd256_swa512_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 8
 #define ANTFLY_FLASH_KV_HEADS 2
 #define ANTFLY_FLASH_HEAD_DIM 256
 #define ANTFLY_FLASH_SLIDING_WINDOW 512
@@ -6821,7 +6831,10 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #ifndef ANTFLY_FLASH_KV_HEADS
 #define ANTFLY_FLASH_KV_HEADS 1
 #endif
-using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>;
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
 
 #define ANTFLY_FLASH_ARGUMENTS \
     float* dst, \
@@ -6906,15 +6919,187 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #undef ANTFLY_FORWARD_ARGUMENTS
 #undef ANTFLY_FLASH_ARGUMENTS
 #undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
 #undef ANTFLY_FLASH_KV_HEADS
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_KERNEL
 #undef ANTFLY_FLASH_NAMESPACE
 
+// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
+// kernel_id=antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1 plan_id=cuda/attention/prefill_flash/sm121/hd256/gqa16-kv8/page16/q2-2048-kv4k/swa1024/f32q-f16kv-hmma
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm121_q16_kv8_hd256_swa1024_f32_v1
+#define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 16
+#define ANTFLY_FLASH_KV_HEADS 8
+#define ANTFLY_FLASH_HEAD_DIM 256
+#define ANTFLY_FLASH_SLIDING_WINDOW 1024
+// Copyright 2026 Antfly, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+// Runtime source supplies these phases before embedding the template.
+// Typed SM89 paged-GQA Flash prefill: qualified E2B and opt-in E4B.
+//
+// The typed CUDA renderer supplies a unique namespace, one production entry
+// point, head dimension, and attention policy before expanding this template.
+// The standalone qualification wrapper uses the same template and additionally
+// requests a scalar reference entry point, keeping qualification and runtime
+// code byte-identical below the exported ABI.
+//
+// Candidate algorithm:
+//   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
+//   * causal/SWA masking and online softmax are evaluated per query row;
+//   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
+//   * the output numerator and softmax denominator remain F32 across tiles.
+//
+// Supported contracts are deliberately narrow:
+//   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
+//   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * HD256 with sliding_window=512, or HD512 with global attention;
+//   * contiguous F32 Q and paged F16 K/V, F32 output;
+//   * 16-token pages, either null/identity or explicit page tables.
+//
+// The exported entry point uses the production 28-argument paged-GQA ABI. The
+// candidate never calls a fallback. Optional/required routing is host-owned.
+
+#include <cuda_fp16.h>
+#include <mma.h>
+#ifndef __CUDACC_RTC__
+#include <stdint.h>
+#include <stddef.h>
+#include <math.h>
+#endif
+
+#ifndef ANTFLY_FLASH_NAMESPACE
+#error "ANTFLY_FLASH_NAMESPACE must name a unique renderer-owned namespace"
+#endif
+#if !defined(ANTFLY_FLASH_KERNEL) && !defined(ANTFLY_FLASH_REFERENCE_KERNEL)
+#error "Flash template requires a production or reference entry point"
+#endif
+#ifndef ANTFLY_FLASH_HEAD_DIM
+#error "ANTFLY_FLASH_HEAD_DIM must be 256 or 512"
+#endif
+#ifndef ANTFLY_FLASH_SLIDING_WINDOW
+#error "ANTFLY_FLASH_SLIDING_WINDOW must be 512 for HD256 or 0 for HD512"
+#endif
+
+
+#ifndef ANTFLY_FLASH_KV_HEADS
+#define ANTFLY_FLASH_KV_HEADS 1
+#endif
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
+
+#define ANTFLY_FLASH_ARGUMENTS \
+    float* dst, \
+    const float* q, \
+    const unsigned char* k, \
+    const unsigned char* v, \
+    const unsigned* block_table, \
+    const unsigned char* attn_or_mask, \
+    const float* bias, \
+    unsigned batch, \
+    unsigned q_seq_len, \
+    unsigned kv_seq_len, \
+    unsigned num_heads, \
+    unsigned num_kv_heads, \
+    unsigned head_dim, \
+    unsigned query_position_offset, \
+    unsigned kv_position_offset, \
+    unsigned sliding_window, \
+    unsigned total_sequence_len, \
+    unsigned mask_len, \
+    unsigned bias_mode, \
+    unsigned key_row_bytes, \
+    unsigned base_key_row_bytes, \
+    unsigned value_row_bytes, \
+    unsigned block_count, \
+    unsigned page_size_tokens, \
+    unsigned format, \
+    unsigned value_format, \
+    unsigned physical_token_capacity, \
+    const unsigned* decode_scalars
+
+#define ANTFLY_FORWARD_ARGUMENTS \
+    dst, q, k, v, block_table, batch, q_seq_len, kv_seq_len, \
+    num_heads, num_kv_heads, head_dim, query_position_offset, \
+    kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, \
+    key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, \
+    page_size_tokens, format, value_format, physical_token_capacity, decode_scalars
+
+#ifdef ANTFLY_FLASH_KERNEL
+extern "C" __global__ void
+ANTFLY_FLASH_KERNEL(
+    ANTFLY_FLASH_ARGUMENTS
+) {
+    (void)attn_or_mask;
+    (void)bias;
+    extern __shared__ __align__(16) unsigned char storage[];
+    ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
+        ANTFLY_FLASH_HEAD_DIM,
+        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+}
+
+#endif
+
+#ifdef ANTFLY_FLASH_REFERENCE_KERNEL
+extern "C" __global__ void
+ANTFLY_FLASH_REFERENCE_KERNEL(
+    ANTFLY_FLASH_ARGUMENTS
+) {
+    (void)attn_or_mask;
+    (void)bias;
+    __shared__ unsigned shared_error;
+    __shared__ float warp_sums[16];
+    __shared__ unsigned shared_physical;
+    __shared__ float shared_max;
+    __shared__ float shared_denom;
+    __shared__ float shared_alpha;
+    __shared__ float shared_beta;
+    ANTFLY_FLASH_NAMESPACE::reference_prefill_body<
+        ANTFLY_FLASH_HEAD_DIM,
+        ANTFLY_FLASH_SLIDING_WINDOW>(
+        ANTFLY_FORWARD_ARGUMENTS,
+        &shared_error,
+        warp_sums,
+        &shared_physical,
+        &shared_max,
+        &shared_denom,
+        &shared_alpha,
+        &shared_beta);
+}
+#endif
+
+#undef ANTFLY_FORWARD_ARGUMENTS
+#undef ANTFLY_FLASH_ARGUMENTS
+#undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
+#undef ANTFLY_FLASH_KV_HEADS
+#undef ANTFLY_FLASH_HEAD_DIM
+#undef ANTFLY_FLASH_KERNEL
+#undef ANTFLY_FLASH_NAMESPACE
+#endif
+
 // Production generated attention route from graph/quant_kernel_compiler.zig.
 // kernel_id=antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1 plan_id=cuda/attention/prefill_flash/sm89/hd512/gqa8/page16/q512-or-q3/swa0/f32q-f16kv-hmma
 #define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm89_hd512_global_f32_v1
 #define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 8
 #define ANTFLY_FLASH_KV_HEADS 1
 #define ANTFLY_FLASH_HEAD_DIM 512
 #define ANTFLY_FLASH_SLIDING_WINDOW 0
@@ -6984,7 +7169,10 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #ifndef ANTFLY_FLASH_KV_HEADS
 #define ANTFLY_FLASH_KV_HEADS 1
 #endif
-using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>;
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
 
 #define ANTFLY_FLASH_ARGUMENTS \
     float* dst, \
@@ -7069,6 +7257,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #undef ANTFLY_FORWARD_ARGUMENTS
 #undef ANTFLY_FLASH_ARGUMENTS
 #undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
 #undef ANTFLY_FLASH_KV_HEADS
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_KERNEL
@@ -7078,6 +7267,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 // kernel_id=antfly_gqa_attention_prefill_flash_sm89_e4b_hd512_global_f32_v1 plan_id=cuda/attention/prefill_flash/sm89/e4b/hd512/gqa8-kv2/page16/q2-8192-kv128k/swa0/f32q-f16kv-hmma
 #define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm89_e4b_hd512_global_f32_v1
 #define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm89_e4b_hd512_global_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 8
 #define ANTFLY_FLASH_KV_HEADS 2
 #define ANTFLY_FLASH_HEAD_DIM 512
 #define ANTFLY_FLASH_SLIDING_WINDOW 0
@@ -7147,7 +7337,10 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #ifndef ANTFLY_FLASH_KV_HEADS
 #define ANTFLY_FLASH_KV_HEADS 1
 #endif
-using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS>;
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
 
 #define ANTFLY_FLASH_ARGUMENTS \
     float* dst, \
@@ -7232,10 +7425,181 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #undef ANTFLY_FORWARD_ARGUMENTS
 #undef ANTFLY_FLASH_ARGUMENTS
 #undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
 #undef ANTFLY_FLASH_KV_HEADS
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_KERNEL
 #undef ANTFLY_FLASH_NAMESPACE
+
+// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
+// kernel_id=antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1 plan_id=cuda/attention/prefill_flash/sm121/hd512/gqa16-kv2/page16/q2-2048-kv4k/swa0/f32q-f16kv-hmma
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+#define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm121_q16_kv2_hd512_global_f32_v1
+#define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm121_q16_kv2_hd512_global_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 16
+#define ANTFLY_FLASH_KV_HEADS 2
+#define ANTFLY_FLASH_HEAD_DIM 512
+#define ANTFLY_FLASH_SLIDING_WINDOW 0
+// Copyright 2026 Antfly, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+// Runtime source supplies these phases before embedding the template.
+// Typed SM89 paged-GQA Flash prefill: qualified E2B and opt-in E4B.
+//
+// The typed CUDA renderer supplies a unique namespace, one production entry
+// point, head dimension, and attention policy before expanding this template.
+// The standalone qualification wrapper uses the same template and additionally
+// requests a scalar reference entry point, keeping qualification and runtime
+// code byte-identical below the exported ABI.
+//
+// Candidate algorithm:
+//   * one CTA owns one query head and 16 E2B or 64 E4B query rows;
+//   * tensor-core MMA computes F16 QK^T into F32 score accumulators;
+//   * causal/SWA masking and online softmax are evaluated per query row;
+//   * tile probabilities are rounded to F16 and tensor-core MMA computes PV;
+//   * the output numerator and softmax denominator remain F32 across tiles.
+//
+// Supported contracts are deliberately narrow:
+//   * SM89, batch=1, query heads=8, KV heads=1 (E2B) or 2 (E4B);
+//   * E2B q512/q3 buckets; two-KV-head q2..8192 chunks through 128K on qualified SM12, 32K on SM89;
+//   * HD256 with sliding_window=512, or HD512 with global attention;
+//   * contiguous F32 Q and paged F16 K/V, F32 output;
+//   * 16-token pages, either null/identity or explicit page tables.
+//
+// The exported entry point uses the production 28-argument paged-GQA ABI. The
+// candidate never calls a fallback. Optional/required routing is host-owned.
+
+#include <cuda_fp16.h>
+#include <mma.h>
+#ifndef __CUDACC_RTC__
+#include <stdint.h>
+#include <stddef.h>
+#include <math.h>
+#endif
+
+#ifndef ANTFLY_FLASH_NAMESPACE
+#error "ANTFLY_FLASH_NAMESPACE must name a unique renderer-owned namespace"
+#endif
+#if !defined(ANTFLY_FLASH_KERNEL) && !defined(ANTFLY_FLASH_REFERENCE_KERNEL)
+#error "Flash template requires a production or reference entry point"
+#endif
+#ifndef ANTFLY_FLASH_HEAD_DIM
+#error "ANTFLY_FLASH_HEAD_DIM must be 256 or 512"
+#endif
+#ifndef ANTFLY_FLASH_SLIDING_WINDOW
+#error "ANTFLY_FLASH_SLIDING_WINDOW must be 512 for HD256 or 0 for HD512"
+#endif
+
+
+#ifndef ANTFLY_FLASH_KV_HEADS
+#define ANTFLY_FLASH_KV_HEADS 1
+#endif
+#ifndef ANTFLY_FLASH_QUERY_HEADS
+#define ANTFLY_FLASH_QUERY_HEADS 8
+#endif
+using ANTFLY_FLASH_NAMESPACE = antfly_flash_common::Geometry<ANTFLY_FLASH_KV_HEADS, ANTFLY_FLASH_QUERY_HEADS>;
+
+#define ANTFLY_FLASH_ARGUMENTS \
+    float* dst, \
+    const float* q, \
+    const unsigned char* k, \
+    const unsigned char* v, \
+    const unsigned* block_table, \
+    const unsigned char* attn_or_mask, \
+    const float* bias, \
+    unsigned batch, \
+    unsigned q_seq_len, \
+    unsigned kv_seq_len, \
+    unsigned num_heads, \
+    unsigned num_kv_heads, \
+    unsigned head_dim, \
+    unsigned query_position_offset, \
+    unsigned kv_position_offset, \
+    unsigned sliding_window, \
+    unsigned total_sequence_len, \
+    unsigned mask_len, \
+    unsigned bias_mode, \
+    unsigned key_row_bytes, \
+    unsigned base_key_row_bytes, \
+    unsigned value_row_bytes, \
+    unsigned block_count, \
+    unsigned page_size_tokens, \
+    unsigned format, \
+    unsigned value_format, \
+    unsigned physical_token_capacity, \
+    const unsigned* decode_scalars
+
+#define ANTFLY_FORWARD_ARGUMENTS \
+    dst, q, k, v, block_table, batch, q_seq_len, kv_seq_len, \
+    num_heads, num_kv_heads, head_dim, query_position_offset, \
+    kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, \
+    key_row_bytes, base_key_row_bytes, value_row_bytes, block_count, \
+    page_size_tokens, format, value_format, physical_token_capacity, decode_scalars
+
+#ifdef ANTFLY_FLASH_KERNEL
+extern "C" __global__ void
+ANTFLY_FLASH_KERNEL(
+    ANTFLY_FLASH_ARGUMENTS
+) {
+    (void)attn_or_mask;
+    (void)bias;
+    extern __shared__ __align__(16) unsigned char storage[];
+    ANTFLY_FLASH_NAMESPACE::flash_prefill_body<
+        ANTFLY_FLASH_HEAD_DIM,
+        ANTFLY_FLASH_SLIDING_WINDOW>(ANTFLY_FORWARD_ARGUMENTS, storage);
+}
+
+#endif
+
+#ifdef ANTFLY_FLASH_REFERENCE_KERNEL
+extern "C" __global__ void
+ANTFLY_FLASH_REFERENCE_KERNEL(
+    ANTFLY_FLASH_ARGUMENTS
+) {
+    (void)attn_or_mask;
+    (void)bias;
+    __shared__ unsigned shared_error;
+    __shared__ float warp_sums[16];
+    __shared__ unsigned shared_physical;
+    __shared__ float shared_max;
+    __shared__ float shared_denom;
+    __shared__ float shared_alpha;
+    __shared__ float shared_beta;
+    ANTFLY_FLASH_NAMESPACE::reference_prefill_body<
+        ANTFLY_FLASH_HEAD_DIM,
+        ANTFLY_FLASH_SLIDING_WINDOW>(
+        ANTFLY_FORWARD_ARGUMENTS,
+        &shared_error,
+        warp_sums,
+        &shared_physical,
+        &shared_max,
+        &shared_denom,
+        &shared_alpha,
+        &shared_beta);
+}
+#endif
+
+#undef ANTFLY_FORWARD_ARGUMENTS
+#undef ANTFLY_FLASH_ARGUMENTS
+#undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
+#undef ANTFLY_FLASH_KV_HEADS
+#undef ANTFLY_FLASH_HEAD_DIM
+#undef ANTFLY_FLASH_KERNEL
+#undef ANTFLY_FLASH_NAMESPACE
+#endif
 // quant-kernel-codegen:end generated CUDA attention kernels
 
 // Read the device count during execution, including each graph replay.

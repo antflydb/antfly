@@ -10,11 +10,13 @@
 
 #define ANTFLY_FLASH_NAMESPACE antfly_flash_prefill_sm89_hd512_global_f32_v1
 #define ANTFLY_FLASH_KERNEL antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1
+#define ANTFLY_FLASH_QUERY_HEADS 8
 #define ANTFLY_FLASH_KV_HEADS 1
 #define ANTFLY_FLASH_HEAD_DIM 512
 #define ANTFLY_FLASH_SLIDING_WINDOW 0
 #include "../../../graph/templates/cuda_gqa_flash_prefill_f16_sm89.cuh"
 #undef ANTFLY_FLASH_SLIDING_WINDOW
+#undef ANTFLY_FLASH_QUERY_HEADS
 #undef ANTFLY_FLASH_KV_HEADS
 #undef ANTFLY_FLASH_HEAD_DIM
 #undef ANTFLY_FLASH_KERNEL
