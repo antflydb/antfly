@@ -430,7 +430,10 @@ inline void antfly_paged_relative_short_bf16(
     const uint begin = max(p.visible_start, p.window && end > p.window ? end - p.window : 0u);
     const uint kv_head = head % p.q_heads / (p.q_heads / p.kv_heads);
     const device bfloat *q = query + ulong(head) * 128u;
-    for (uint pos = lane; pos <= length; pos += 32u) {
+    const bool single = p.query_rows == 1u;
+    // A single query uses four adjacent products per SIMD lane. A prefill
+    // matrix accumulates each key's products in increasing feature order.
+    for (uint pos = single ? 0u : lane; pos <= length; pos += single ? 1u : 32u) {
         float score = -INFINITY;
         if (pos == length) score = float(sinks[head]);
         else if (pos >= begin && pos < end) {
@@ -439,13 +442,20 @@ inline void antfly_paged_relative_short_bf16(
                 const ulong stored = (ulong(pages[page_index]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;
                 const device bfloat *k = reinterpret_cast<device const bfloat *>(keys) + stored * 128u;
                 float dot = 0;
-                for (uint d = 0; d < 128u; ++d) dot = fma(float(q[d]), float(k[d]), dot);
+                if (single) {
+                    for (uint d = lane * 4u; d < lane * 4u + 4u; ++d)
+                        dot = fma(float(q[d]), float(k[d]), dot);
+                    for (uint stride = 1; stride < 32u; stride *= 2u)
+                        dot += simd_shuffle_down(dot, stride);
+                } else {
+                    for (uint d = 0; d < 128u; ++d) dot = fma(float(q[d]), float(k[d]), dot);
+                }
                 const uint distance = end - pos - 1u;
                 const float bias = distance < p.relative_extent ? float(relative[ulong(head) * p.relative_extent + distance]) : 0.0f;
                 score = float(bfloat(antfly_relative_scaled_bf16(float(bfloat(dot)), p.score_scale) + bias));
             }
         }
-        scores[pos] = score;
+        if (!single || lane == 0u) scores[pos] = score;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float2 norm = {};
@@ -466,7 +476,28 @@ inline void antfly_paged_relative_short_bf16(
         scores[pos] = float(bfloat(precise::exp(scores[pos] - high) * inverse));
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float4 context = 0;
-    for (uint pos = begin; pos < end; ++pos) {
+    if (single) {
+        // Reduce the 32 interleaved key chains in adjacent pairs. Keep only
+        // one partial at each level while lanes load consecutive value channels.
+        float4 partials[5];
+        for (uint chain = 0; chain < 32u; ++chain) {
+            float4 sum = 0;
+            for (uint pos = chain; pos < end; pos += 32u) {
+                if (pos < begin) continue;
+                const uint page = pos / p.page_tokens - p.first_page;
+                if (page >= p.page_count || pages[page] >= p.physical_pages) continue;
+                const ulong stored = (ulong(pages[page]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;
+                sum = fma(float4(scores[pos]), antfly_relative_kv_head<false>(values, stored, lane), sum);
+            }
+            uint level = 0;
+            while ((chain >> level) & 1u) {
+                sum = partials[level] + sum;
+                ++level;
+            }
+            if (level == 5u) context = sum;
+            else partials[level] = sum;
+        }
+    } else for (uint pos = begin; pos < end; ++pos) {
         const uint page_index = pos / p.page_tokens - p.first_page;
         if (page_index >= p.page_count || pages[page_index] >= p.physical_pages) continue;
         const ulong stored = (ulong(pages[page_index]) * p.page_tokens + pos % p.page_tokens) * p.kv_heads + kv_head;

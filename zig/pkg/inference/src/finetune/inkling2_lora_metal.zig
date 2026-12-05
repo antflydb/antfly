@@ -173,11 +173,12 @@ const Model = struct {
         return loss;
     }
 };
-const training_version = "metal-sequence-routed-lora-v9";
+const training_version = "metal-sequence-routed-lora-v10";
 
 fn metadata(dec: *const ck.Checkpoint, examples: []const Example, opts: Options) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(training_version);
+    hash.update(&.{@intFromBool(metal.isM4Max())});
     hash.update(std.mem.asBytes(&opts.include_head));
     hash.update(std.mem.asBytes(&opts.rate));
     hash.update(std.mem.asBytes(&opts.rank));

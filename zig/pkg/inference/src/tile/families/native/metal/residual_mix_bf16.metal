@@ -35,18 +35,39 @@ inline float antfly_residual_mix_reduce(float value, uint tid, threadgroup float
 // At hidden width 2304 the eager reference splits a mean-square reduction
 // over short contiguous segments, then reduces the segment sums by lane.
 template<bool square>
-inline float antfly_residual_row_sum_2304(threadgroup const float *values,
+inline float antfly_row_term(float value) { return square ? value * value : value; }
+
+template<bool square, typename Input>
+inline float antfly_residual_row_sum_2304(Input values,
     uint rows, uint tid, threadgroup float *partials) {
     #pragma clang fp contract(off)
     #pragma clang fp reassociate(off)
     const uint lane = tid % 32u;
+    // A single output reduces eight adjacent elements per worker. Nine
+    // SIMD groups cover the row before the final reduction of their sums.
+    if (rows == 1u) {
+        for (uint group = tid / 32u; group < 9u; group += 4u) {
+            const uint start = (group * 32u + lane) * 8u;
+            float sum = 0.0f;
+            for (uint j = 0; j < 8u; ++j) {
+                const float x = values[start + j];
+                sum += antfly_row_term<square>(x);
+            }
+            sum = simd_sum(sum);
+            if (!lane) partials[group] = sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float result = simd_sum(lane < 9u ? partials[lane] : 0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return result;
+    }
     // With at least 64 eight-row groups the whole reduction stays within
     // one SIMD group per row. Each lane has eight independent accumulators.
     if ((rows + 7u) / 8u >= 64u) {
         float chains[8] = {};
         for (uint i = lane * 8u; i < 2304u; i += 256u)
             for (uint j = 0; j < 8u; ++j)
-                chains[j] += (square ? values[i + j] * values[i + j] : values[i + j]);
+                chains[j] += antfly_row_term<square>(float(values[i + j]));
         float sum = chains[0];
         for (uint j = 1; j < 8u; ++j) sum += chains[j];
         for (uint stride = 1; stride < 32u; stride *= 2u)
@@ -62,8 +83,8 @@ inline float antfly_residual_row_sum_2304(threadgroup const float *values,
         uint i = segment * segment_width + lane;
         for (; i + 96u < end; i += 128u)
             for (uint j = 0; j < 4u; ++j)
-                chains[j] += (square ? values[i + j * 32u] * values[i + j * 32u] : values[i + j * 32u]);
-        for (; i < end; i += 32u) chains[0] += (square ? values[i] * values[i] : values[i]);
+                chains[j] += antfly_row_term<square>(float(values[i + j * 32u]));
+        for (; i < end; i += 32u) chains[0] += antfly_row_term<square>(float(values[i]));
         float sum = (chains[0] + chains[1]) + (chains[2] + chains[3]);
         for (uint stride = 16u; stride; stride >>= 1u)
             sum += simd_shuffle_down(sum, stride);

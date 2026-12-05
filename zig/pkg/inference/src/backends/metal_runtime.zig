@@ -15299,6 +15299,12 @@ test "Metal required weighted tuning needs nonempty fully active winners" {
 }
 
 pub extern fn termite_metal_device_available() c_int;
+pub fn isM4Max() bool {
+    var name: [64]u8 = undefined;
+    const len = termite_metal_copy_device_name(&name, name.len);
+    return len <= name.len and std.mem.eql(u8, name[0..len], "Apple M4 Max");
+}
+
 pub extern fn termite_metal_copy_device_name(buffer: [*c]u8, capacity: usize) usize;
 pub extern fn termite_metal_copy_compiler_identity(buffer: [*c]u8, capacity: usize) usize;
 pub extern fn termite_metal_device_info_get(info: *MetalDeviceInfo) c_int;
@@ -53972,7 +53978,7 @@ test "Metal paged relative attention resolves shuffled pages with sink and gate"
     }
 }
 
-test "Metal paged relative attention rounds the sink tail before the first four scores" {
+test "Metal short paged attention rounds the prefill sink tail and decode value reductions" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     var provider = try @import("metal_native_provider.zig").MetalNativeProvider.create();
@@ -54012,6 +54018,31 @@ test "Metal paged relative attention rounds the sink tail before the first four 
     try tensors[7].downloadBytesInto(std.mem.asBytes(&actual));
     // Eager MPS gives 0.12548828125 before BF16 conversion, an exact midpoint.
     try std.testing.expectEqual(@as(u16, 0x3e00), actual[128]);
+
+    // A single cached query reduces the 32 interleaved value chains in
+    // adjacent pairs. Uniform 1/16 probabilities put both units below the
+    // FP32 ULP of the large values in channel zero. Channel one keeps a unit.
+    var decoded = attention;
+    decoded.query.rows = 1;
+    decoded.query.start = 14;
+    decoded.range.visible_end = 15;
+    values = zeros;
+    values[0] = 0x4f80; // 2^32
+    values[128] = 0x3f80;
+    values[256] = 0xcf80;
+    values[384] = 0x3f80;
+    values[385] = 0x3f80;
+    try tensors[1].uploadBytes(std.mem.asBytes(&values));
+    @memset(&relative, 0);
+    try tensors[2].uploadBytes(std.mem.asBytes(&relative));
+    try tensors[4].uploadBytes(std.mem.asBytes(&@as([rows]u16, @splat(0))));
+    try beginFrame(runtime);
+    try decoded.encode(runtime, .{ .query = &tensors[0], .keys = &tensors[0], .values = &tensors[1], .relative = &tensors[2], .page_ids = &tensors[3], .sinks = &tensors[4], .gates = &tensors[5] }, &tensors[6], &tensors[7]);
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    try tensors[7].downloadBytesInto(std.mem.asBytes(&actual));
+    try std.testing.expectEqual(@as(u16, 0), actual[0]);
+    try std.testing.expectEqual(@as(u16, 0x3d80), actual[1]);
 }
 
 test "Metal paged relative attention resolves the final token of a packed million-token window" {
@@ -54725,7 +54756,7 @@ test "Metal Q8_0 projections and indexed embeddings preserve materialized BF16 w
     for (buffers[0..2], 0..) |*table, i| {
         var output = try buffers[5].retainedView(i * count * 2, count * 2, &.{count});
         defer output.deinit();
-        try indexedRowRmsBf16(runtime, &ids, columns, width, 0.000001, table, &buffers[3], &output);
+        try indexedRowRmsBf16(runtime, &ids, columns, width, 0.000001, table, &buffers[3], &output, false);
     }
     try submitFrame(runtime);
     try waitFrame(runtime);
@@ -55318,7 +55349,7 @@ test "Metal BF16 residual sum handles a new block and in-place ordered updates" 
 }
 
 /// Normalize complete hidden rows and round once at the BF16 output boundary.
-pub fn rowRmsBf16(runtime: *RawMetalDecodeRuntime, rows: u32, width: u32, epsilon: f32, input: *const MetalTensor, gamma: *const MetalTensor, output: *MetalTensor) !void {
+pub fn rowRmsBf16(runtime: *RawMetalDecodeRuntime, rows: u32, width: u32, epsilon: f32, input: *const MetalTensor, gamma: *const MetalTensor, output: *MetalTensor, ordered: bool) !void {
     if (!hasActiveFrame(runtime)) return error.MetalFrameRequired;
     if (input.dtype != .f32 and input.dtype != .i16) return error.UnsupportedTensorType;
     if (output.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
@@ -55328,15 +55359,15 @@ pub fn rowRmsBf16(runtime: *RawMetalDecodeRuntime, rows: u32, width: u32, epsilo
         try .fromTensor(gamma, .i16),
         try .fromTensor(output, .i16),
     };
-    if (antfly_metal_dispatch_row_rms_bf16(runtime, &views, rows, width, epsilon, input.dtype == .f32) != 0)
+    if (antfly_metal_dispatch_row_rms_bf16(runtime, &views, rows, width, epsilon, input.dtype == .f32, ordered) != 0)
         return error.MetalKernelDispatchFailed;
     output.invalidateHostMirror();
 }
 
-extern fn antfly_metal_dispatch_row_rms_bf16(runtime: *RawMetalDecodeRuntime, views: *const [3]RoutedBlockScaledProjection.Buffer, rows: u32, width: u32, epsilon: f32, input_f32: bool) c_int;
+extern fn antfly_metal_dispatch_row_rms_bf16(runtime: *RawMetalDecodeRuntime, views: *const [3]RoutedBlockScaledProjection.Buffer, rows: u32, width: u32, epsilon: f32, input_f32: bool, ordered: bool) c_int;
 
 /// Gather immutable BF16 rows and normalize each row in the same dispatch.
-pub fn indexedRowRmsBf16(runtime: *RawMetalDecodeRuntime, ids: []const i32, table_rows: u32, width: u32, epsilon: f32, table: *const MetalTensor, gamma: *const MetalTensor, output: *MetalTensor) !void {
+pub fn indexedRowRmsBf16(runtime: *RawMetalDecodeRuntime, ids: []const i32, table_rows: u32, width: u32, epsilon: f32, table: *const MetalTensor, gamma: *const MetalTensor, output: *MetalTensor, ordered: bool) !void {
     if (!hasActiveFrame(runtime)) return error.MetalFrameRequired;
     if (ids.len == 0 or ids.len > 512) return error.InvalidShape;
     if (output.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
@@ -55346,12 +55377,12 @@ pub fn indexedRowRmsBf16(runtime: *RawMetalDecodeRuntime, ids: []const i32, tabl
         try .fromTensor(gamma, .i16),
         try .fromTensor(output, .i16),
     };
-    if (antfly_metal_dispatch_indexed_row_rms_bf16(runtime, &views, ids.ptr, @intCast(ids.len), width, table_rows, epsilon, table.dtype == .u8) != 0)
+    if (antfly_metal_dispatch_indexed_row_rms_bf16(runtime, &views, ids.ptr, @intCast(ids.len), width, table_rows, epsilon, table.dtype == .u8, ordered) != 0)
         return error.MetalKernelDispatchFailed;
     output.invalidateHostMirror();
 }
 
-extern fn antfly_metal_dispatch_indexed_row_rms_bf16(runtime: *RawMetalDecodeRuntime, views: *const [3]RoutedBlockScaledProjection.Buffer, ids: [*]const i32, rows: u32, width: u32, table_rows: u32, epsilon: f32, q8_0: bool) c_int;
+extern fn antfly_metal_dispatch_indexed_row_rms_bf16(runtime: *RawMetalDecodeRuntime, views: *const [3]RoutedBlockScaledProjection.Buffer, ids: [*]const i32, rows: u32, width: u32, table_rows: u32, epsilon: f32, q8_0: bool, ordered: bool) c_int;
 
 test "Metal full-width BF16 RMS accepts checkpoint rows and F32 residuals" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
@@ -55379,8 +55410,8 @@ test "Metal full-width BF16 RMS accepts checkpoint rows and F32 residuals" {
     try tensors[2].uploadBytes(std.mem.asBytes(&gamma));
     try beginFrame(runtime);
     errdefer cancelFrame(runtime) catch {};
-    try rowRmsBf16(runtime, rows, width, 0.000001, &tensors[0], &tensors[2], &tensors[3]);
-    try rowRmsBf16(runtime, rows, width, 0.000001, &tensors[1], &tensors[2], &tensors[4]);
+    try rowRmsBf16(runtime, rows, width, 0.000001, &tensors[0], &tensors[2], &tensors[3], false);
+    try rowRmsBf16(runtime, rows, width, 0.000001, &tensors[1], &tensors[2], &tensors[4], false);
     try submitFrame(runtime);
     try waitFrame(runtime);
     for (tensors[3..]) |*tensor| {

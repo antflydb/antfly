@@ -92,11 +92,11 @@ pub const Endpoints = struct {
     pub fn embed(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, token: u32, output: *Tensor) !void {
         if (token >= self.vocab) return error.InvalidInkling2Token;
         if (self.weights[0].dtype == .u8)
-            return metal.indexedRowRmsBf16(runtime, &.{@intCast(token)}, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output);
+            return metal.indexedRowRmsBf16(runtime, &.{@intCast(token)}, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output, self.adapter_numerics);
         const bytes = @as(usize, self.width) * 2;
         var source = try self.weights[0].retainedView(@as(usize, token) * bytes, bytes, &.{@intCast(self.width)});
         defer source.deinit();
-        try metal.rowRmsBf16(runtime, 1, self.width, self.epsilon, &source, &self.weights[1], output);
+        try metal.rowRmsBf16(runtime, 1, self.width, self.epsilon, &source, &self.weights[1], output, self.adapter_numerics);
     }
 
     pub fn embedRows(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, ids: []const i32, output: *Tensor) !void {
@@ -104,7 +104,7 @@ pub const Endpoints = struct {
             if (id < 0 or @as(u32, @intCast(id)) >= self.vocab) return error.InvalidInkling2Token;
         }
         if (ids.len == 1) return self.embed(runtime, @intCast(ids[0]), output);
-        try metal.indexedRowRmsBf16(runtime, ids, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output);
+        try metal.indexedRowRmsBf16(runtime, ids, self.vocab, self.width, self.epsilon, &self.weights[0], &self.weights[1], output, self.adapter_numerics);
     }
 
     pub fn features(self: *const Endpoints, runtime: *metal.RawMetalDecodeRuntime, rows: u32, blocks: ?*const Tensor, last: *const Tensor, sources: u32, block_stride_rows: u32, block_indices: u32, normalized: *Tensor) !void {

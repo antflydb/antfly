@@ -641,14 +641,14 @@ pub fn main(init: std.process.Init) !void {
         if (!std.math.isFinite(v)) return error.NonFiniteTrainingWeights;
     };
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDir(init.io, output, .default_dir);
-    errdefer cwd.deleteDir(init.io, output) catch {};
-    var dest = try cwd.openDir(init.io, output, .{});
+    var nonce: [16]u8 = undefined;
+    try std.Io.randomSecure(init.io, &nonce);
+    const stage = try std.fmt.allocPrint(a, "{s}.{s}.tmp", .{ output, std.fmt.bytesToHex(nonce, .lower) });
+    try cwd.createDir(init.io, stage, .default_dir);
+    errdefer cwd.deleteTree(init.io, stage) catch {};
+    var dest = try cwd.openDir(init.io, stage, .{});
     defer dest.close(init.io);
-    errdefer {
-        for ([_][]const u8{ "adapter_model.safetensors", "adapter_config.json", "result.json" }) |name| dest.deleteFile(init.io, name) catch {};
-    }
-    const weights = try std.fs.path.join(a, &.{ output, "adapter_model.safetensors" });
+    const weights = try std.fs.path.join(a, &.{ stage, "adapter_model.safetensors" });
     try writer.saveControlled(alloc, weights, &.{
         .{ .name = "base_model.model.lm_head.lora_A.weight", .shape = &.{ rank, width }, .data = ha },
         .{ .name = "base_model.model.lm_head.lora_B.weight", .shape = &.{ vocab, rank }, .data = hb },
@@ -691,6 +691,7 @@ pub fn main(init: std.process.Init) !void {
         .adapter_reload_exact = true,
     }, .{ .whitespace = .indent_2 });
     try dest.writeFile(init.io, .{ .sub_path = "result.json", .data = summary });
+    try std.Io.Dir.renamePreserve(cwd, stage, cwd, output, init.io);
 }
 
 test {
@@ -834,6 +835,30 @@ test "Metal softcapped vocabulary LoRA preserves the eager unpadded loss and tar
     for (targets, 0..) |target, row| {
         try std.testing.expectEqual(expected_nll[row], @as(u32, @bitCast(nll[row])));
         try std.testing.expectEqual(expected_gradient[row], @as(i32, @bitCast(values[row * width + target])));
+    }
+
+    // The last 122 vocabulary entries are scalar loads in the partial tile.
+    // Put a near-certain target there to expose a one-ULP change in its mass.
+    const tail_targets = [_]u32{ width - 121, width - 52, width - 1 };
+    @memset(values, -40);
+    for (tail_targets, 0..) |target, row| {
+        const tail = values[row * width ..][width - width % 1024 .. width];
+        for (tail, 0..) |*v, i| v.* = @as(f32, @floatFromInt((7 * i + 3 * row) % 31)) * 0.25 - 19;
+        values[row * width + target] = 0;
+    }
+    try source.uploadBytes(std.mem.sliceAsBytes(values));
+    try labels.uploadBytes(std.mem.asBytes(&tail_targets));
+    try metal.beginFrame(runtime);
+    errdefer metal.cancelFrame(runtime) catch {};
+    try metal.softcappedSparseNllVjp(runtime, rows, width, 30, &source, &labels, &gradient, &losses);
+    try metal.submitFrame(runtime);
+    try losses.downloadF32Into(&nll);
+    try gradient.downloadF32Into(values);
+    const tail_nll = [_]u32{ 982577019, 982480868, 982551447 };
+    const tail_gradient = [_]i32{ -1178524672, -1178652672, -1178558464 };
+    for (tail_targets, 0..) |target, row| {
+        try std.testing.expectEqual(tail_nll[row], @as(u32, @bitCast(nll[row])));
+        try std.testing.expectEqual(tail_gradient[row], @as(i32, @bitCast(values[row * width + target])));
     }
 }
 

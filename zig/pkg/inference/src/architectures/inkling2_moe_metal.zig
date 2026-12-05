@@ -100,7 +100,15 @@ pub fn geometryForShape(text: checkpoint.TextConfig, format: checkpoint.ExpertFo
     };
 }
 
+// Eager MPS changes the contraction for these 2304-by-1152 experts at
+// 16 padded rows on M4 Max. The M4 Pro qualification uses the matrix path
+// starting at ten. Resolve this once when attaching or training an adapter.
+pub fn expertShortDotRows() u32 {
+    return if (metal.isM4Max()) 15 else 9;
+}
+
 pub const Layer = struct {
+    short_dot_rows: u32 = 9,
     tuned_packed: bool = false,
     adapter_numerics: bool = false,
     router_weight: Tensor,
@@ -153,6 +161,7 @@ pub const Layer = struct {
 
     pub fn geometry(self: *const Layer, text: checkpoint.TextConfig, rows: u32) Ffn {
         var ffn = geometryForShape(text, self.format, rows, self.adapter_numerics);
+        if (ffn.short_dot_rows != 0) ffn.short_dot_rows = self.short_dot_rows;
         ffn.tuned_packed = self.tuned_packed and !self.adapter_numerics;
         return ffn;
     }

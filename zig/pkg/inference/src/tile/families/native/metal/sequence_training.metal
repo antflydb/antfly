@@ -192,7 +192,7 @@ kernel void antfly_training_matrix_product(device const uchar *a, device const u
     threadgroup float left[16][16], right[16][16];
     uint row = tile.y * 16 + t.y, col = tile.x * 16 + t.x;
     float sum = 0;
-    float chains[16] = {};
+    float chains[32] = {};
     for (uint k = 0; k < p.depth; k += 16) {
         uint ak = k + t.x, bk = k + t.y;
         ulong ai = (p.flags & 1) ? ulong(ak) * p.rows + row : ulong(row) * p.depth + ak;
@@ -207,16 +207,23 @@ kernel void antfly_training_matrix_product(device const uchar *a, device const u
                               : 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = 0; j < 16; ++j) {
-            if (p.flags & 256u) chains[j] = fma(left[t.y][j], right[j][t.x], chains[j]);
-            else sum = fma(left[t.y][j], right[j][t.x], sum);
+            if (p.flags & 256u) {
+                const uint chain = p.offset == 32u ? ((k + j) & 31u) : j;
+                chains[chain] = fma(left[t.y][j], right[j][t.x], chains[chain]);
+            } else sum = fma(left[t.y][j], right[j][t.x], sum);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (p.flags & 256u) {
         #pragma clang fp reassociate(off)
         // Vocabulary-to-feature products accumulate interleaved lanes.
-        for (uint step = 8; step; step /= 2)
-            for (uint j = 0; j < step; ++j) chains[j] += chains[j + step];
+        if (p.offset == 32u) {
+            for (uint stride = 1u; stride < 32u; stride *= 2u)
+                for (uint j = 0; j < 32u; j += 2u * stride) chains[j] += chains[j + stride];
+        } else {
+            for (uint step = 8; step; step /= 2)
+                for (uint j = 0; j < step; ++j) chains[j] += chains[j + step];
+        }
         sum = chains[0];
     }
     if (row < p.rows && col < p.width) {
@@ -725,7 +732,7 @@ kernel void antfly_routed_block_scaled_input_vjp_f32(device const float *dy, dev
         // The short output rows accumulate interleaved products. Medium
         // rows accumulate groups of four before reducing sixteen partials.
         const bool narrow = padded_rows && padded_rows < 8u;
-        const bool quartet = padded_rows >= 8u && padded_rows <= (p.width == 1152u ? 15u : 9u);
+        const bool quartet = padded_rows >= 8u && padded_rows <= (p.width == 1152u ? 15u : p.offset);
         if (narrow || quartet || (padded_rows >= 16u && padded_rows <= 19u && p.width == 1152u)) {
             #pragma clang fp contract(off)
             #pragma clang fp reassociate(off)

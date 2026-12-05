@@ -136,6 +136,7 @@ kernel void antfly_routed_biased_sigmoid_topk(
     device float *weights [[buffer(3)]],
     constant RoutedExpertSelectionParams &p [[buffer(4)]],
     uint row [[threadgroup_position_in_grid]],
+    uint grid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     float selected[8];
@@ -174,8 +175,13 @@ kernel void antfly_routed_biased_sigmoid_topk(
         // The gathered scores form a contiguous eight-element row. Match the
         // reference's adjacent-pair sum, division, and final scaling.
         float sum = lane < p.count ? selected[lane] : 0.0f;
-        for (uint stride = 1; stride < 8u; stride *= 2u)
-            sum += simd_shuffle_down(sum, stride);
+        if (grid == 1u) {
+            sum = 0.0f;
+            for (uint route = 0; route < p.count; ++route) sum += selected[route];
+        } else {
+            for (uint stride = 1; stride < 8u; stride *= 2u)
+                sum += simd_shuffle_down(sum, stride);
+        }
         const float denominator = simd_broadcast(sum, 0) + 1e-20f;
         if (lane < p.count)
             weights[ulong(row) * p.count + lane] = precise::divide(selected[lane], denominator) * p.scale;
@@ -533,11 +539,11 @@ inline void antfly_routed_matrix_projection(
     // For narrow expert batches each lane contracts four adjacent BF16
     // values, then merges its FP32 sum with adjacent lanes in a binary tree.
     // Decode each quartet once per output column across the routed rows.
-    if (!vector_q8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 9u) && !entry[16]) {
+    if (!vector_q8 && p.format != 2u && p.short_dot_rows && count <= min(p.short_dot_rows, 15u) && !entry[16]) {
         #pragma clang fp contract(off)
         #pragma clang fp reassociate(off)
         const uint lane = tid % 32u;
-        ulong source_row[9];
+        ulong source_row[15];
         for (uint r = 0; r < count; ++r) {
             const uint dest = count == 1u ? route : entry[1u + r];
             source_row[r] = ulong(dest / p.input_repeat) * p.input_width;
@@ -546,7 +552,7 @@ inline void antfly_routed_matrix_projection(
             const ulong wr = ulong(expert) * p.output_width + column + c;
             const device uchar *packed = values + wr * packed_width;
             const device uchar *scale = scales + wr * blocks;
-            float sums[9] = {};
+            float sums[15] = {};
             for (uint k = lane * 4u; k < p.input_width; k += 128u) {
                 float4 w;
                 if (vector_nvfp4) {

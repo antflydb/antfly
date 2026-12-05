@@ -16,13 +16,13 @@
 """Frozen ModelOpt expert weights with bounded BF16 forward/backward scratch."""
 
 import ctypes
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
-from safetensors import safe_open
 import torch
+from safetensors import safe_open
 from torch import nn
 from torch.nn.functional import grouped_mm
 
@@ -335,7 +335,15 @@ class PackedExperts(nn.Module):
         return weighted[inverse].reshape(tokens, top_k, -1).sum(dim=1).to(hidden.dtype)
 
 
-def load_packed_inkling(model_class, checkpoint, kernel, expert_chunk, *, device=0, experts_cls=PackedExperts):
+def load_packed_inkling(
+    model_class,
+    checkpoint,
+    kernel,
+    expert_chunk,
+    *,
+    device=0,
+    experts_cls=PackedExperts,
+):
     from transformers.models.inkling2_loop.modeling_inkling2_loop import (
         Inkling2LoopSparseMoeBlock,
     )

@@ -238,15 +238,19 @@ kernel void antfly_softcapped_sparse_nll_vjp_f32(
             float mass = 0;
             for (uint base = stripe * 1024u; base < p.width; base += 64u * 1024u) {
                 float4 columns = 0;
-                for (uint offset = 0; offset < 1024u; offset += 128u) {
-                    const uint first = base + offset + 4u * lane;
+                const uint end = min(base + 1024u, p.width);
+                uint group = base;
+                for (; group + 128u <= end; group += 128u) {
+                    const uint first = group + 4u * lane;
                     for (uint col = 0; col < 4u; ++col) {
-                        if (first + col < p.width) {
-                            const float shifted = p.cap * gradient[start + first + col] - high;
-                            columns[col] += precise::exp(shifted);
-                        }
+                        const float shifted = p.cap * gradient[start + first + col] - high;
+                        columns[col] += precise::exp(shifted);
                     }
                 }
+                // An incomplete vector group feeds scalar columns into the
+                // first accumulator before the four per-lane sums are joined.
+                for (uint i = group + lane; i < end; i += 32u)
+                    columns.x += precise::exp(p.cap * gradient[start + i] - high);
                 float tile = ((columns.x + columns.y) + columns.z) + columns.w;
                 for (uint shift = 16u; shift; shift >>= 1u) tile += simd_shuffle_down(tile, shift);
                 mass += tile;

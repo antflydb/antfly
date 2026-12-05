@@ -513,6 +513,10 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.max_token_nll_error) or args.max_token_nll_error < 0:
         parser.error("expected finite nonnegative token NLL tolerance")
+    if args.require_parity and args.max_token_nll_error > 0.01:
+        parser.error(
+            "release parity requires a token NLL tolerance of at most 0.01 nat"
+        )
     if args.require_parity and args.attention != "eager":
         parser.error("release parity requires the stock eager attention reference")
     if not torch.backends.mps.is_available() or args.steps < 1 or args.expert_chunk < 1:

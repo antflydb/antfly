@@ -234,9 +234,11 @@ pub const Decoder = struct {
     /// Training and its exported adapters share the shape-aware eager schedule.
     pub fn useAdapterNumerics(self: *Decoder) void {
         self.endpoints.adapter_numerics = true;
+        const short_dot_rows = moe.expertShortDotRows();
         for (&self.layers) |*layer| {
             layer.attention.adapter_numerics = true;
             layer.experts.adapter_numerics = true;
+            layer.experts.short_dot_rows = short_dot_rows;
         }
     }
 
@@ -722,7 +724,7 @@ pub const Request = struct {
             if (local and !looped and index != 0) break;
             const gamma = layer.weight(if (local) .q_norm else norm);
             if (op.weight_layer == 0) {
-                try metal.rowRmsBf16(runtime, work.stack.rows, text.hidden_size, eps, work.stack.current(), gamma, dest);
+                try metal.rowRmsBf16(runtime, work.stack.rows, text.hidden_size, eps, work.stack.current(), gamma, dest, work.stack.adapter_numerics);
                 continue;
             }
             if (!looped or !local or index == 0) {

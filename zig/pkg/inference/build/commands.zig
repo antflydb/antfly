@@ -171,7 +171,7 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         while (imports.next()) |entry| root.addImport(entry.key_ptr.*, entry.value_ptr.*);
         const train = b.addExecutable(.{ .name = "antfly-inference-inkling2-train-metal", .root_module = root });
         ctx.step("inkling2-train-metal", "Build the native Metal attention and vocabulary LoRA trainer").dependOn(&b.addInstallArtifact(train, .{}).step);
-        const tests = b.addTest(.{ .root_module = root, .filters = &.{ "Inkling score receipt", "Metal softcapped vocabulary LoRA", "Metal training weight mapping", "Metal sequence tape", "Metal routed block-scaled projection handles two-route", "Metal dense BF16 projection preserves short", "Metal BF16 residual mixing matches two-source", "Metal paged relative attention resolves shuffled pages", "Inkling Metal resident decoder executes the full visit schedule" } });
+        const tests = b.addTest(.{ .root_module = root, .filters = &.{ "Inkling score receipt", "Metal softcapped vocabulary LoRA", "Metal training weight mapping", "Metal sequence tape", "Metal routed block-scaled projection handles two-route", "Metal dense BF16 projection preserves short", "Metal BF16 residual mixing matches two-source", "Metal paged relative attention resolves shuffled pages", "Metal short paged attention", "Inkling Metal resident decoder executes the full visit schedule" } });
         ctx.step("test-inkling2-train-metal", "Check native Metal sequence and vocabulary training").dependOn(&ctx.addRunArtifact(tests).step);
     }
     return exe;

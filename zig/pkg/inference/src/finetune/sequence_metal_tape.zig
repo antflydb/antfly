@@ -223,7 +223,7 @@ pub const Tape = struct {
         const long_dot = back and !mma and !at and !bt and b.dtype == .i16 and k >= 65536;
         const flags = (if (long_dot) @as(u32, 256) else 0) | (if (mma) @as(u32, 32) else 0) | @as(u32, @intFromBool(at)) | (@as(u32, @intFromBool(bt)) << 1) | (if (a.dtype == .i16) @as(u32, 4) else 0) |
             (if (b.dtype == .i16) @as(u32, 8) else 0) | (if (store != .write) @as(u32, 16) else 0) | (if (store == .add_bf16) @as(u32, 64) else 0);
-        try t.emit(back, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = flags, .scale = scale, .offset = if (split > 1) split else 0 }, &.{ a, b, c }, .{ (n + 15) / 16, (m + 15) / 16 }, .{ 16, if (mma) 8 else @as(u32, 16) });
+        try t.emit(back, .matrix, .{ .rows = m, .width = n, .depth = k, .flags = flags, .scale = scale, .offset = if (long_dot and m == 3 and n == 2304 and k == 200058 and metal.isM4Max()) 32 else if (split > 1) split else 0 }, &.{ a, b, c }, .{ (n + 15) / 16, (m + 15) / 16 }, .{ 16, if (mma) 8 else @as(u32, 16) });
     }
     /// Project the base and FP32 adapter independently. Round or softcap once
     /// after adding the adapter contribution, as in the training readout.
@@ -623,7 +623,7 @@ pub const Tape = struct {
             }
             try t.point(true, .router_vjp, .{ .rows = rows, .width = ffn.experts, .depth = top, .scale = ffn.route_scale, .flags = @intFromBool(ffn.weight_after_projection) }, &.{ logits, original_ids, scratch.weights, dw, dl }, rows * ffn.experts);
             try t.product(true, dl, router, x.g.?, rows, h, ffn.experts, false, false, if (x.bf16) .add_bf16 else .add, 1);
-            try t.expertTranspose(.{ .rows = nr, .width = h, .depth = m * 2, .stride = 1, .flags = format | publish_bf16 }, dp, resident_gate, scratch.selected, transpose_groups, dh);
+            try t.expertTranspose(.{ .rows = nr, .width = h, .depth = m * 2, .stride = 1, .offset = ffn.short_dot_rows, .flags = format | publish_bf16 }, dp, resident_gate, scratch.selected, transpose_groups, dh);
             try t.point(true, .reduce, .{ .rows = rows, .width = h, .depth = top, .flags = if (x.bf16) 2 else 1 }, &.{ dh, x.g.? }, rows * h);
             // A composite VJP executes its internal launches in dependency order.
             std.mem.reverse(Launch, t.reverse.items[first..]);
@@ -695,6 +695,32 @@ test "Metal sequence tape contracts the vocabulary gradient at rank two and eigh
         try metal.waitFrame(rt);
         try latent_gradient.downloadF32Into(actual[0 .. 3 * rank]);
         for (actual[0 .. 3 * rank], 0..) |x, i| try std.testing.expectEqual(expected[i / rank], x);
+    }
+}
+
+test "Metal sequence tape preserves both vocabulary input gradient reduction orders" {
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
+    defer provider.deinitOwned();
+    const rt = provider.raw_decode_runtime.?;
+    var tape = Tape.init(rt, false);
+    defer tape.deinit();
+    const gradient = try tape.allocate(.f32, 64, .shared);
+    var upstream: [64]f32 = @splat(0);
+    upstream[0..4].* = .{ 0x1p26, 1, -0x1p26, 1 };
+    try gradient.uploadBytes(std.mem.asBytes(&upstream));
+    const weight = try tape.allocate(.i16, 64, .shared);
+    try weight.uploadBytes(std.mem.asBytes(&@as([64]u16, @splat(0x3f80))));
+    const feature = try tape.allocate(.f32, 1, .shared);
+    for ([_]u32{ 0, 32 }, [_]f32{ 2, 0 }) |offset, expected| {
+        try metal.beginFrame(rt);
+        errdefer metal.cancelFrame(rt) catch {};
+        try tape.emit(false, .matrix, .{ .rows = 1, .width = 1, .depth = 64, .offset = offset, .flags = 256 | 8, .scale = 1 }, &.{ gradient, weight, feature }, .{ 1, 1 }, .{ 16, 16 });
+        try metal.submitFrame(rt);
+        try metal.waitFrame(rt);
+        var actual: [1]f32 = undefined;
+        try feature.downloadF32Into(&actual);
+        try std.testing.expectEqual(expected, actual[0]);
     }
 }
 
