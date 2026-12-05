@@ -218,7 +218,7 @@ const ExpertMatrix = struct {
         if (@import("build_options").enable_cuda) {
             if (self.resident) |bank| {
                 const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-                return compute.widenBf16BankSlice(bank, start, &shape);
+                return compute.bf16BankSlice(bank, start, &shape, if (arithmetic.cudaActive(cb)) .bf16 else .f32);
             }
         }
         // A positional read keeps the much larger expert bank out of this

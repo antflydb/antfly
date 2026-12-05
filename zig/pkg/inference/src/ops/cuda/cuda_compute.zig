@@ -12251,9 +12251,9 @@ pub const CudaCompute = struct {
         return createTensorWithDType(self, compact, shape, count, .bf16);
     }
 
-    /// Materialize just the selected contiguous rows with the same widening
-    /// kernel as upload16BitAsF32. The projection's downstream GEMM is unchanged.
-    pub fn widenBf16BankSlice(self: *CudaCompute, bank: CT, byte_offset: usize, dimensions: []const i64) !CT {
+    /// A BF16 view borrows the bank for its lifetime. F32 callers get an
+    /// independently owned projection widened with the ordinary upload kernel.
+    pub fn bf16BankSlice(self: *CudaCompute, bank: CT, byte_offset: usize, dimensions: []const i64, dtype: tensor_mod.DType) !CT {
         const source = tensorFromCt(bank);
         const count = try elementCountFromShape(dimensions);
         const length = try checkedMul(count, @sizeOf(u16));
@@ -12261,6 +12261,15 @@ pub const CudaCompute = struct {
             byte_offset > source.buffer.len or length > source.buffer.len - byte_offset) return error.InvalidShape;
         const shape = try dupeShape(self.allocator, dimensions);
         errdefer self.allocator.free(shape);
+        if (dtype == .bf16) {
+            const view = try source.buffer.borrowRange(byte_offset, length);
+            const tensor = try createTensorWithDType(self, view, shape, count, .bf16);
+            tensorFromCt(tensor).owns_buffer = false;
+            tensorFromCt(tensor).resident_parent = source;
+            retainResidentTensor(source);
+            return tensor;
+        }
+        if (dtype != .f32) return error.UnsupportedTensorType;
         var device = try allocRetainedDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try self.scalar_clamp_kernel.widen16Bit(&self.ctx, source.buffer.ptr + byte_offset, device.ptr, count, true);
