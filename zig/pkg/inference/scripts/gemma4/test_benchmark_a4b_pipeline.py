@@ -23,10 +23,20 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from benchmark_a4b_pipeline import activation_blocks, benchmark
+from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
 
 
 class PipelineTest(unittest.TestCase):
+    def test_worker_returns_ordered_binary_digests_for_all_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / "model file", Path(tmp) / "image\nfile"]
+            contents = [b"decoder", b"visual input"]
+            for path, data in zip(paths, contents):
+                path.write_bytes(data)
+            digests = asyncio.run(file_digests("local", list(map(str, paths))))
+            expected = [hashlib.sha256(data).hexdigest() for data in contents]
+            self.assertEqual(digests, expected)
+
     def test_raw_read_ahead_fetches_the_entire_frame_before_forwarding(self):
         data = bytes(64 * 1024 + 16)
         reader = SimpleNamespace(readexactly=AsyncMock(return_value=data))

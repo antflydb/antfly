@@ -32,16 +32,16 @@ def on_host(host, command):
     return ["ssh", "-T", "-o", "BatchMode=yes", "--", host, shlex.join(command)]
 
 
-async def file_digest(host, path):
+async def file_digests(host, paths):
     proc = await asyncio.create_subprocess_exec(
-        *on_host(host, ["/usr/bin/openssl", "dgst", "-sha256", "-r", path]),
+        *on_host(host, ["/usr/bin/openssl", "dgst", "-sha256", "-binary", *paths]),
         stdout=asyncio.subprocess.PIPE,
     )
     try:
         output, _ = await proc.communicate()
-        if proc.returncode or not output.split():
-            raise ValueError(f"could not hash {path} on {host}")
-        return output.split()[0].decode("ascii")
+        if proc.returncode or len(output) != 32 * len(paths):
+            raise ValueError(f"could not hash {paths} on {host}")
+        return [output[i : i + 32].hex() for i in range(0, len(output), 32)]
     finally:
         if proc.returncode is None:
             proc.kill()
@@ -171,25 +171,26 @@ async def benchmark(args):
     logs = []
     started = time.monotonic()
     try:
-        checkpoints = await asyncio.gather(
-            *(file_digest(host, model) for host, _, model, _ in args.worker)
-        )
-        if any(digest != args.sha256 for digest in checkpoints):
-            raise ValueError("checkpoint verification failed")
         media = image_paths or video_paths
-        media_digest = None
+        if media and len(media) != len(args.worker):
+            raise ValueError("provide one media path per worker in stage order")
+        # Hash both files in one SSH session per worker. OpenSSL emits a
+        # 32-byte binary digest for each argument, in command-line order.
+        paths = [[worker[2]] for worker in args.worker]
         if media:
-            if len(media) != len(args.worker):
-                raise ValueError("provide one media path per worker in stage order")
-            digests = await asyncio.gather(
-                *(
-                    file_digest(worker[0], path)
-                    for worker, path in zip(args.worker, media)
-                )
+            for files, media_path in zip(paths, media):
+                files.append(media_path)
+        digests = await asyncio.gather(
+            *(
+                file_digests(worker[0], files)
+                for worker, files in zip(args.worker, paths)
             )
-            if len(set(digests)) != 1:
-                raise ValueError("media bytes differ across workers")
-            media_digest = digests[0]
+        )
+        if any(result[0] != args.sha256 for result in digests):
+            raise ValueError("checkpoint verification failed")
+        media_digest = digests[0][1] if media else None
+        if media and any(result[1] != media_digest for result in digests):
+            raise ValueError("media bytes differ across workers")
         verified = time.monotonic()
         begin = 0
         for idx, (host, binary, model, end) in enumerate(args.worker):
