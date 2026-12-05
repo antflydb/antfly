@@ -827,3 +827,17 @@ On an Apple M4 Max, the public Metal package built in 84/84 steps. With the BF16
 | Source-arithmetic opt-in | 1.3933511e-7 | 3.8146973e-6 | 88.536 s | 88.536 s | 13.727 GB |
 
 The opt-in passed the 0.03 logit gate. It used device buffers for all 9,566 projections and 995 RMS operations across the request. The source-arithmetic run was first and the ordinary run followed it, once each. Both timings include first-logit diagnostics. The opt-in’s 52,722,048 differing FP32 elements and exact logit hashes are recorded alongside timings, output IDs and process RSS. [Public CLI and Transformers receipts](diffusiongemma-metal-public-first-pass.json)
+
+### CUDA expert selection and normalization
+
+`ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_ROUTER=1` selects the persistent FP32 row softmax for 128 experts, CUDA top-eight tie ordering and a strided FP32 reduction of the eight selected probabilities. The eight ranks reduce at strides 4, 2 and 1. Each weight divides by that sum before multiplying by the checkpoint's per-expert scale.
+
+A CPU replay supplied the original Transformers CUDA probabilities to the compiled Zig selection and normalization code, using the scales from the BF16 GGUF. Across all 30 encoder and all 30 decoder layers, the code reproduced all **64,080 ordered expert IDs and all 64,080 FP32 weights** bit-for-bit. With reference IDs fixed, sequential eight-term addition disagreed on 26,061 weights. An adjacent-pairs tree disagreed on 16,355. This replay verifies ranking and normalization for frozen inputs. The first-pass logit gate remains relative L2 below 0.03.
+
+To rerun, capture the pinned CUDA refinement using `capture_diffusiongemma_refinement.py --router-output-dir "$TABLES"` alongside its ordinary arguments. From `zig/pkg/inference`, run the following test with the same GGUF and the absolute path to the 60 router tables. The test reads the checkpoint scales without creating a GPU context.
+
+```sh
+ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF="$MODEL" ANTFLY_DIFFUSIONGEMMA_ROUTER_TABLES="$TABLES" \
+  zig build test-inference-focused -Dpjrt=false -Doptimize=fast \
+  '-Dtest-filter=CUDA reference router weights against captured probabilities'
+```

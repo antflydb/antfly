@@ -382,6 +382,57 @@ test "partition top eight preserves pinned BF16 expert ties" {
     try std.testing.expectEqual([8]u32{ 107, 72, 37, 30, 23, 16, 121, 79 }, partitionTopEight(&scores));
 }
 
+test "DiffusionGemma CUDA reference router weights against captured probabilities" {
+    const env = @import("antfly_platform").env;
+    const directory = env.getenv("ANTFLY_DIFFUSIONGEMMA_ROUTER_TABLES") orelse return error.SkipZigTest;
+    const model = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const a = std.testing.allocator;
+    const gguf = try stores.GgufStore.initAbsolute(a, model);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const source = (try gguf.tensorStore().weightSource()) orelse return error.InvalidCheckpoint;
+    const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(a, gguf.tensorStore());
+    const router = @import("diffusion_gemma_cuda_router.zig");
+    for (0..cfg.num_hidden_layers) |layer| {
+        var name: [80]u8 = undefined;
+        var scales = try source.getTensor(try std.fmt.bufPrint(&name, "blk.{d}.ffn_down_exps.scale", .{layer}));
+        defer scales.deinit();
+        var dense = try weight_source.denseF32View(a, &scales.tensor);
+        defer dense.deinit();
+        const scale = dense.asFloat32();
+        try std.testing.expectEqual(128, scale.len);
+        for ([_][]const u8{ "encoder", "decoder" }) |side| {
+            const file = try std.fmt.allocPrint(a, "{s}/{s}-{d}.safetensors", .{ directory, side, layer });
+            defer a.free(file);
+            var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(a, file);
+            defer reader.deinit();
+            var p = try reader.readTensor("probabilities");
+            defer p.deinit();
+            var ids = try reader.readTensor("ids");
+            defer ids.deinit();
+            var weights = try reader.readTensor("weights");
+            defer weights.deinit();
+            const rows = p.asFloat32();
+            const expected_ids = ids.asInt64();
+            const expected_weights = weights.asFloat32();
+            try std.testing.expect(rows.len != 0 and rows.len % 128 == 0);
+            try std.testing.expectEqual(rows.len / 128 * 8, expected_ids.len);
+            try std.testing.expectEqual(expected_ids.len, expected_weights.len);
+            for (0..rows.len / 128) |row| {
+                const scores = rows[row * 128 ..][0..128];
+                const cutoff = scores[partitionTopEight(scores)[7]];
+                const chosen = router.ordered(scores, cutoff);
+                const total = router.total(scores, chosen);
+                for (chosen, 0..) |id, rank| {
+                    const index = row * 8 + rank;
+                    try std.testing.expectEqual(expected_ids[index], @as(i64, id));
+                    try std.testing.expectEqual(expected_weights[index], scores[id] / total * scale[id]);
+                }
+            }
+        }
+    }
+}
+
 pub const LayerFeedForward = struct {
     pub const Side = enum { encoder, decoder };
     attention_norm: CT,
