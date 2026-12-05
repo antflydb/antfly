@@ -18,6 +18,7 @@
 import os
 import socket
 import struct
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
@@ -31,7 +32,7 @@ from test_pgwire_transactions import _pool_client, _wait_for_pool
 @pytest.mark.parametrize("mode", ["cancel", "statement_timeout"])
 def test_queued_cancel_preserves_native_portals(mode):
     psycopg = pytest.importorskip("psycopg")
-    from bench_pgwire_density import PORTAL_BODY, frame, read_portal
+    from bench_pgwire_density import frame, read_portal
 
     server = harness.StandaloneAntflyServer(
         harness.resolve_binary_path(
@@ -48,24 +49,26 @@ def test_queued_cancel_preserves_native_portals(mode):
     )
     try:
         with ExitStack() as stack:
-            clients = [
-                stack.enter_context(_pool_client(psycopg, server.pgwire_port))
-                for _ in range(3)
-            ]
-            queued = clients[2]
+            queued = stack.enter_context(_pool_client(psycopg, server.pgwire_port))
             sql = stack.enter_context(psycopg.ClientCursor(queued))
             sql.execute("CREATE TABLE pooled_rows (id TEXT PRIMARY KEY, body TEXT)")
             keys = [f"{i:03}" for i in range(320)]
-            body = PORTAL_BODY.decode()
-            for begin in range(0, len(keys), 8):
-                rows = ",".join(
-                    f"('{key}','{body}')" for key in keys[begin : begin + 8]
-                )
-                sql.execute(f"INSERT INTO pooled_rows VALUES {rows}")
+            body = b"retained payload"
+            rows = ",".join(f"('{key}','{body.decode()}')" for key in keys)
+            # Schema publication can overlap the first write on a fresh server.
+            for attempt in range(5):
+                try:
+                    sql.execute(f"INSERT INTO pooled_rows VALUES {rows}")
+                    break
+                except psycopg.errors.SerializationFailure:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * 2**attempt)
             if mode == "statement_timeout":
                 sql.execute("SET statement_timeout = 12000")
             portals = []
-            for client in clients[:2]:
+            for _ in range(2):
+                client = stack.enter_context(_pool_client(psycopg, server.pgwire_port))
                 wire = stack.enter_context(
                     socket.fromfd(client.fileno(), socket.AF_INET, socket.SOCK_STREAM)
                 )
@@ -77,7 +80,7 @@ def test_queued_cancel_preserves_native_portals(mode):
                     + frame(b"E", b"p\0" + struct.pack("!I", 1))
                     + frame(b"H")
                 )
-                first = read_portal(reader, b"s")
+                first = read_portal(reader, b"s", body)
                 assert len(first) == 1
                 portals.append((wire, reader, first))
             with ThreadPoolExecutor(1) as worker:
@@ -92,7 +95,7 @@ def test_queued_cancel_preserves_native_portals(mode):
                 assert canceled.value.sqlstate == "57014"
             for i, (wire, reader, first) in enumerate(portals):
                 wire.sendall(frame(b"E", b"p\0" + struct.pack("!I", 0)) + frame(b"S"))
-                assert sorted(first + read_portal(reader, b"Z")) == keys
+                assert sorted(first + read_portal(reader, b"Z", body)) == keys
                 if i == 0:
                     if mode == "statement_timeout":
                         sql.execute("RESET statement_timeout")

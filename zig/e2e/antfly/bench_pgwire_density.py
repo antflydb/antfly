@@ -110,7 +110,7 @@ def frame(tag, payload=b""):
     return tag + struct.pack("!I", len(payload) + 4) + payload
 
 
-def read_portal(reader, stop):
+def read_portal(reader, stop, expected_body=PORTAL_BODY):
     rows = []
     while True:
         header = reader.read(5)
@@ -130,7 +130,7 @@ def read_portal(reader, stop):
             if columns != 2 or size < 0:
                 raise ValueError("expected two non-null text fields")
             tail = payload[6 + size :]
-            if tail != struct.pack("!I", len(PORTAL_BODY)) + PORTAL_BODY:
+            if tail != struct.pack("!I", len(expected_body)) + expected_body:
                 raise ValueError("slow reader lost row payload")
             rows.append(payload[6 : 6 + size].decode())
         if tag == stop:
