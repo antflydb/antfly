@@ -1,0 +1,48 @@
+name: Offline PDF reference comparison
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    env:
+      ZIG_GLOBAL_CACHE_DIR: ${{ github.workspace }}/zig/.zig-cache/global
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: policy
+        uses: ./.github/actions/load-toolchain-policy
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: ${{ steps.policy.outputs.zig_version }}
+          use-cache: false
+      - name: Build native reference binary and prepare tools
+        run: |
+          python3 scripts/ci/prepare_zig_dependencies.py
+          (cd zig && zig build lib-pdf-bench -j2)
+          python3 -m venv .pdf-reference
+          .pdf-reference/bin/pip install Pillow==13.0.0
+          mkdir -p .pdf-reference/jars pdf-reference-results
+          curl --fail --location --retry 3 -o .pdf-reference/jars/pdfbox.jar https://repo.maven.apache.org/maven2/org/apache/pdfbox/pdfbox-app/3.0.5/pdfbox-app-3.0.5.jar
+          curl --fail --location --retry 3 -o .pdf-reference/jars/tika.jar https://repo.maven.apache.org/maven2/org/apache/tika/tika-app/3.2.3/tika-app-3.2.3.jar
+      - name: Compare generated pages offline under resource limits
+        run: |
+          # The runner owns the report file.
+          # shellcheck disable=SC2024
+          sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -u)" \
+            -p PrivateNetwork=yes -p MemoryMax=2G -p MemorySwapMax=0 \
+            -p RuntimeMaxSec=300 -p "WorkingDirectory=$GITHUB_WORKSPACE" \
+            "$GITHUB_WORKSPACE/.pdf-reference/bin/python" scripts/bench/pdf/compare_apache_pages.py \
+            zig/zig-out/bin/lib-pdf-bench pdf-reference-results/cases \
+            --pdfbox .pdf-reference/jars/pdfbox.jar --tika .pdf-reference/jars/tika.jar \
+            >pdf-reference-results/pages.json
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pdf-reference-results
+          path: pdf-reference-results

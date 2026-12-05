@@ -1416,6 +1416,7 @@ const LayoutTextRun = struct {
     y: f64,
     font_size: f64,
     horizontal_scale: f64,
+    overpaint_font: usize = 0,
     a: f64 = 1,
     b: f64 = 0,
     c: f64 = 0,
@@ -1863,6 +1864,8 @@ fn appendOwnedValue(comptime T: type, alloc: Allocator, out: *std.ArrayList(T), 
 pub const PageRenderRuns = @import("pdf_values").PageRenderRuns;
 
 const TextRunState = struct {
+    text_font_base: usize = 0,
+    uncertain_clip: bool = false,
     ancestor_groups_visible: bool = true,
     current_font_index: ?usize = null,
     text_object_id: ?usize = null,
@@ -1908,6 +1911,7 @@ const TextVerticalMetrics = struct {
 };
 
 const TextRunStackEntry = struct {
+    uncertain_clip: bool,
     ancestor_groups_visible: bool,
     matrix: GraphicsMatrix,
     current_font_index: ?usize,
@@ -3038,6 +3042,7 @@ fn metadataScanControl(reader: *const Reader) syntax.ScanControl {
 }
 
 const TextResourceCache = struct {
+    text_font_count: usize = 0,
     budget: *DecodeBudgetAllocator,
     frames: MetadataObjectStreamCache = .{},
     scan_control: syntax.ScanControl = .{},
@@ -3645,6 +3650,7 @@ fn actualTextFromBdcImplAlloc(alloc: Allocator, operands: []const syntax.Object,
 }
 
 const PageForm = struct {
+    text_font_base: usize = 0,
     structure_parent: ?i64 = null,
     structure_object: bool = false,
     text_image: bool = false,
@@ -4079,6 +4085,10 @@ const SemanticTextContext = struct {
     }
 };
 
+fn axisAlignedTextBox(matrix: GraphicsMatrix) bool {
+    return (matrix.b == 0 and matrix.c == 0) or (matrix.a == 0 and matrix.d == 0);
+}
+
 /// Text extraction only needs a conservative bound for rectangular clips.
 /// Keep this constant-space and leave arbitrary paths unknown instead of
 /// retaining/vectorizing paint paths on the text-only hot path.
@@ -4088,6 +4098,7 @@ const TextClipPath = struct {
     paint_box: ?PageBox = null,
     box: ?PageBox = null,
     unknown: bool = false,
+    complex_rectangle: bool = false,
 
     fn consume(self: *@This(), state: *TextRunState, op: []const u8, operands: []const syntax.Object) void {
         if (std.mem.eql(u8, op, "re") and operands.len >= 4) {
@@ -4096,6 +4107,7 @@ const TextClipPath = struct {
             const w = numericObjectValue(&operands[operands.len - 2]) orelse return;
             const h = numericObjectValue(&operands[operands.len - 1]) orelse return;
             const rect = transformPageBox(.{ .min_x = @min(x, x + w), .min_y = @min(y, y + h), .max_x = @max(x, x + w), .max_y = @max(y, y + h) }, state.matrix);
+            self.complex_rectangle = self.has_path or !axisAlignedTextBox(state.matrix);
             self.has_path = true;
             // Degenerate rectangular subpaths have no fill area. Including
             // them in a union can fabricate on-page paint or a nonempty clip.
@@ -4110,6 +4122,7 @@ const TextClipPath = struct {
         } else if (std.mem.eql(u8, op, "n") or isShapePaintOperator(op)) {
             // W/W* take effect after the terminating paint (or n), not before
             // it. A known empty path establishes an empty clip.
+            if (self.pending_clip and (self.unknown or self.complex_rectangle)) state.uncertain_clip = true;
             if (self.pending_clip and !self.unknown) {
                 const box = self.box orelse PageBox{ .min_x = 0, .max_x = 0, .min_y = 0, .max_y = 0 };
                 state.clip_box = if (state.clip_box) |clip| intersectPageBoxes(clip, box) else box;
@@ -6261,6 +6274,7 @@ pub const Reader = struct {
             for (gstates) |*gstate| gstate.deinit(self.alloc);
             self.alloc.free(gstates);
         }
+        text_resources.text_font_count = fonts.len;
         const forms = try self.collectPageTextFormsForContentAlloc(&page, decoded_content, &text_resources);
         defer {
             for (forms) |*form| form.deinit(self.alloc);
@@ -7995,13 +8009,13 @@ pub const Reader = struct {
             const items = try semanticTextItemsAlloc(alloc, runs.items, spans.items, self.text_extraction_policy, self.cancellation);
             defer alloc.free(items);
             if (use_semantic_transcript or sameNonWhitespaceBytesAsTextRuns(owned_text, items) or self.text_extraction_policy != .source) {
-                const reconstructed = try reconstructTextItemsCancelableAlloc(alloc, items, runs.items, spans.items, self.cancellation);
+                const reconstructed = try reconstructTextItemsCancelableAlloc(alloc, items, runs.items, spans.items, page_box, self.cancellation);
                 alloc.free(owned_text);
                 owned_text = reconstructed;
                 try propagateSemanticTextSpans(runs.items, spans.items, items, self.cancellation);
             }
         } else if (runs.items.len > 0 and (use_semantic_transcript or sameNonWhitespaceBytesAsTextRuns(owned_text, runs.items) or self.text_extraction_policy != .source)) {
-            const reconstructed = try reconstructTextFromRunsCancelableAlloc(alloc, runs.items, self.cancellation);
+            const reconstructed = try reconstructTextItemsCancelableAlloc(alloc, runs.items, runs.items, &.{}, page_box, self.cancellation);
             alloc.free(owned_text);
             owned_text = reconstructed;
         }
@@ -10344,6 +10358,7 @@ pub const Reader = struct {
             errdefer if (name) |owned| self.alloc.free(owned);
 
             try out.append(self.alloc, .{
+                .text_font_base = cache.text_font_count,
                 .structure_parent = try self.structureParent(&xobj),
                 .structure_object = xobj.get("StructParent") != null,
                 .name = name.?,
@@ -10370,6 +10385,7 @@ pub const Reader = struct {
                 .text_properties = text_properties.?,
                 .forms = forms.?,
             });
+            cache.text_font_count += fonts.?.len;
             name = null;
             content = null;
             fonts = null;
@@ -17691,7 +17707,7 @@ fn applyTextRunOperator(
     op: []const u8,
     operands: []const syntax.Object,
 ) anyerror!void {
-    if (isShapePaintOperator(op) or std.mem.eql(u8, op, "sh")) paint_order.* += 1;
+    if (isShapePaintOperator(op) or std.mem.eql(u8, op, "sh") or std.mem.eql(u8, op, "BI")) paint_order.* += 1;
     if (std.mem.eql(u8, op, "Do") and
         (operands.len == 0 or operands[operands.len - 1] != .name or findPageForm(forms, operands[operands.len - 1].name) == null))
     {
@@ -17702,6 +17718,7 @@ fn applyTextRunOperator(
         errdefer if (clip_points) |points| alloc.free(points);
         try stack.append(alloc, .{
             .ancestor_groups_visible = state.ancestor_groups_visible,
+            .uncertain_clip = state.uncertain_clip,
             .matrix = state.matrix,
             .current_font_index = state.current_font_index,
             .font_size = state.font_size,
@@ -17743,6 +17760,7 @@ fn applyTextRunOperator(
             var entry = stack.pop().?;
             defer entry.deinit(alloc);
             state.ancestor_groups_visible = entry.ancestor_groups_visible;
+            state.uncertain_clip = entry.uncertain_clip;
             state.matrix = entry.matrix;
             state.current_font_index = entry.current_font_index;
             state.font_size = entry.font_size;
@@ -18175,6 +18193,7 @@ fn applyTextRunOperator(
             lookup.incomplete = true;
         };
         if (form.text_image) {
+            paint_order.* += 1;
             if (semantic.paint()) |evidence| evidence.add(transformPageBox(.{ .min_x = 0, .min_y = 0, .max_x = 1, .max_y = 1 }, state.matrix), state.clip_box, state.alpha != 0 and textGroupsVisible(state.*), semantic.page_box);
             return;
         }
@@ -19723,6 +19742,13 @@ fn appendTextRunDecodedString(
         .layout, .analysis => state.render_mode,
         .render => try effectiveTextRenderMode(state.*),
     };
+    // Only compare fonts in the same resource dictionary, including Form-local
+    // dictionaries whose render indexes are cleared on return to the page.
+    if (out.isTextOnly() and render_mode >= 4 and render_mode <= 7) state.uncertain_clip = true;
+    const overpaint_font = if (out.isTextOnly() and !state.uncertain_clip and state.current_font_index != null)
+        state.text_font_base + state.current_font_index.? + 1
+    else
+        0;
     // Invisible text is commonly the searchable OCR layer of a scanned PDF.
     // Extraction needs its positions to reconstruct spaces and line breaks;
     // only paint runs omit it. Otherwise the preservation check falls back to
@@ -19733,6 +19759,7 @@ fn appendTextRunDecodedString(
             errdefer alloc.free(text);
             try layout_out.append(alloc, .{
                 .text = text,
+                .overpaint_font = overpaint_font,
                 .x = position[0],
                 .y = position[1],
                 .font_size = state.font_size,
@@ -19779,7 +19806,8 @@ fn appendTextRunDecodedString(
             try render_out.append(alloc, .{
                 .text = text,
                 .raw_text = raw_text,
-                .font_index = if (state.current_font_index) |idx| @intCast(idx) else null,
+                .overpaint_font = overpaint_font,
+                .font_index = if (state.current_font_index) |idx| std.math.cast(u16, idx) else null,
                 .vectorizable = vectorizable,
                 .x = position[0],
                 .y = position[1],
@@ -20369,6 +20397,7 @@ fn propagateSemanticTextSpans(runs: anytype, spans: []SemanticTextSpan, items: [
         if (index % 256 == 0) try cancellation.check();
         if (item.semantic_span_index == no_semantic_span) {
             runs[item.source_index].output_span = item.output_span;
+            runs[item.source_index].policy_excluded = item.policy_excluded;
         } else spans[item.semantic_span_index].output_span = item.output_span;
     }
     for (runs, 0..) |*run, index| {
@@ -21436,12 +21465,52 @@ fn reconstructTextFromRunsAlloc(alloc: Allocator, runs: anytype) ![]u8 {
 }
 
 fn reconstructTextFromRunsCancelableAlloc(alloc: Allocator, runs: anytype, cancellation: CancellationProbe) ![]u8 {
-    return reconstructTextItemsCancelableAlloc(alloc, runs, runs, &.{}, cancellation);
+    return reconstructTextItemsCancelableAlloc(alloc, runs, runs, &.{}, null, cancellation);
 }
 
-fn reconstructTextItemsCancelableAlloc(alloc: Allocator, runs: anytype, source_runs: anytype, spans: []const SemanticTextSpan, cancellation: CancellationProbe) ![]u8 {
+// Recognize adjacent overpainting in independent text objects. Small intentional
+// kerning, invisible OCR layers, semantic replacements and nearby cells retain
+// their own text. The first paint supplies the public region and byte span.
+fn duplicateVisiblePaint(first: anytype, second: @TypeOf(first), last_paint: usize, page_box: ?PageBox) bool {
+    if (first.text_object_id == null or second.text_object_id == null or first.text_object_id == second.text_object_id or
+        first.semantic_span_index != no_semantic_span or second.semantic_span_index != no_semantic_span or
+        first.render_mode != 0 or second.render_mode != 0 or first.vertical or second.vertical or
+        first.alpha != 255 or second.alpha != 255 or first.group_alpha != 255 or second.group_alpha != 255 or
+        !first.ancestor_groups_visible or !second.ancestor_groups_visible or !std.meta.eql(first.clip_box, second.clip_box) or
+        first.overpaint_font == 0 or first.overpaint_font != second.overpaint_font or first.font_size != second.font_size or
+        first.a != second.a or first.b != second.b or first.c != second.c or first.d != second.d or
+        first.advance_width != second.advance_width or first.horizontal_scale != second.horizontal_scale or
+        last_paint >= second.paint_order or second.paint_order - last_paint != 1) return false;
+    const dx = @abs(first.x - second.x);
+    const dy = @abs(first.y - second.y);
+    if (dx > 1.25 or dy > 1.25 or first.text.len != second.text.len) return false;
+    const visible_box = if (page_box) |page| if (first.clip_box) |clip| intersectPageBoxes(page, clip) else page else first.clip_box;
+    if (visible_box) |clip| {
+        for ([_]@TypeOf(first){ first, second }) |run| {
+            const box = run.bounds() orelse return false;
+            if (box.min_x < clip.min_x or box.max_x > clip.max_x or box.min_y < clip.min_y or box.max_y > clip.max_y) return false;
+        }
+    }
+    const tolerance = @min(1.25, @min(@abs(first.font_size) * textRunVerticalScale(first) * 0.10, @abs(first.advance_width) * textRunAxisLength(first) * 0.15));
+    return tolerance > 0 and dx <= tolerance and dy <= tolerance and
+        std.mem.eql(u8, first.text, second.text);
+}
+
+fn reconstructTextItemsCancelableAlloc(alloc: Allocator, runs: anytype, source_runs: anytype, spans: []const SemanticTextSpan, page_box: ?PageBox, cancellation: CancellationProbe) ![]u8 {
     try cancellation.check();
     clearTextRunOutputSpans(runs);
+    // Decide in paint order, before column/line reconstruction can reorder the
+    // copies. Anchor geometry to the first copy, and require a new BT at each step.
+    var anchor: usize = 0;
+    for (runs, 0..) |*run, i| {
+        if (i % 256 == 0) try cancellation.check();
+        if (i > 0 and !runs[anchor].policy_excluded and !run.policy_excluded and
+            runs[i - 1].text_object_id != run.text_object_id and
+            duplicateVisiblePaint(runs[anchor], run.*, runs[i - 1].paint_order, page_box))
+        {
+            run.policy_excluded = true;
+        } else anchor = i;
+    }
     var boundary_storage: [2048]bool = @splat(false);
     const boundaries: ?[]bool = if (runs.len <= boundary_storage.len) boundary_storage[0..runs.len] else null;
     const ordered_indices = try orderedTextRunIndicesWithBreaksAlloc(alloc, runs, cancellation, boundaries);
@@ -21951,6 +22020,8 @@ fn enterTextTransparencyGroup(parent: TextRunState, nested: *TextRunState, form:
 
 fn buildFormTextState(state: TextRunState, form: *const PageForm) TextRunState {
     var next = TextRunState{
+        .text_font_base = form.text_font_base,
+        .uncertain_clip = state.uncertain_clip,
         .ancestor_groups_visible = state.ancestor_groups_visible,
         .current_font_index = null,
         .font_size = state.font_size,
@@ -21989,6 +22060,7 @@ fn buildFormTextState(state: TextRunState, form: *const PageForm) TextRunState {
         .clip_box = state.clip_box,
     };
     if (form.bbox) |bbox| {
+        if (!axisAlignedTextBox(next.matrix)) next.uncertain_clip = true;
         const transformed = transformPageBox(bbox, next.matrix);
         next.clip_box = if (next.clip_box) |current| intersectPageBoxes(current, transformed) else transformed;
     }
@@ -40403,4 +40475,98 @@ test "bounded xref correction requires the final revision and never recovers an 
         defer a.free(torn);
         try std.testing.expectError(error.MissingPdfEof, Reader.init(a, torn));
     }
+}
+
+test "untagged synthetic bold keeps one citation and separate table cells" {
+    const a = std.testing.allocator;
+    const data = try buildTextOrderingTestPdfAlloc(a,
+        \\BT /F1 12 Tf 40 150 Td (TOTAL) Tj ET
+        \\BT /F1 12 Tf 40.5 150 Td (TOTAL) Tj ET
+        \\BT /F1 12 Tf 41 150 Td (TOTAL) Tj ET
+        \\BT /F1 12 Tf 210 150 Td (TOTAL) Tj ET
+        \\
+    );
+    defer a.free(data);
+    var reader = try Reader.init(a, data);
+    defer reader.deinit();
+    var analysis = try reader.extractPageTextAnalysisAlloc(1);
+    defer analysis.deinit(a);
+    const text = try reader.extractPageTextAlloc(1);
+    defer a.free(text);
+    try std.testing.expectEqualStrings(text, analysis.text);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "TOTAL"));
+    try std.testing.expectEqual(@as(usize, 4), analysis.runs.len);
+    for (analysis.runs, 0..) |run, i| {
+        if (i == 0 or i == 3) {
+            const span = run.output_span orelse return error.MissingCitation;
+            try std.testing.expectEqualStrings("TOTAL", text[span.start..span.end]);
+            try std.testing.expectEqual(@as(f64, if (i == 0) 40 else 210), run.x);
+        } else try std.testing.expect(run.policy_excluded and run.output_span == null);
+    }
+}
+
+test "adjacent partially clipped labels and transparent copies retain independent text" {
+    const first = LayoutTextRun{ .text = "TOTAL", .overpaint_font = 1, .font_size = 12, .horizontal_scale = 1, .x = 40, .y = 150, .ascent = 9, .descent = 3, .advance_width = 30, .text_object_id = 1 };
+    var second = first;
+    second.x += 0.75;
+    second.text_object_id = 2;
+    second.paint_order = 1;
+    try std.testing.expect(duplicateVisiblePaint(first, second, 0, null));
+    second.alpha = 0;
+    try std.testing.expect(!duplicateVisiblePaint(first, second, 0, null));
+    second.alpha = 255;
+    var clipped = first;
+    clipped.clip_box = .{ .min_x = 50, .max_x = 65, .min_y = 0, .max_y = 300 };
+    second.clip_box = clipped.clip_box;
+    try std.testing.expect(!duplicateVisiblePaint(clipped, second, 0, null));
+}
+
+test "form overpaint uses scoped fonts and preserves the first citation in paint order" {
+    const a = std.testing.allocator;
+    const form_text = "BT /F1 12 Tf 40 100 Td (TOTAL) Tj ET BT /F1 12 Tf 39.5 100 Td (TOTAL) Tj ET";
+    const form = try std.fmt.allocPrint(a, "<< /Subtype /Form /BBox [0 0 400 300] /Resources << /Font << /F1 10 0 R >> >> /Length {d} >>\nstream\n{s}\nendstream", .{ form_text.len, form_text });
+    defer a.free(form);
+    const data = try buildObjectStreamFixtureAlloc(a, .{
+        .objects = &.{ "null", "null" },
+        .extra = &.{ form, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>" },
+        .resources = "<< /Font << /F1 5 0 R >> /XObject << /Fm 9 0 R >> >>",
+        .content = "0 0 400 300 re W n BT /F1 12 Tf 40 100 Td (TOTAL) Tj ET /Fm Do",
+    });
+    defer a.free(data);
+    var reader = try Reader.init(a, data);
+    defer reader.deinit();
+    var analysis = try reader.extractPageTextAnalysisAlloc(1);
+    defer analysis.deinit(a);
+    const plain = try reader.extractPageTextAlloc(1);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(plain, analysis.text);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, plain, "TOTAL"));
+    try std.testing.expect(analysis.runs[0].output_span != null and analysis.runs[1].output_span != null);
+    try std.testing.expect(analysis.runs[2].policy_excluded and analysis.runs[2].output_span == null);
+}
+
+test "overpaint leaves same-object repeats and uncertain clip paths independent" {
+    const a = std.testing.allocator;
+    const data = try buildTextOrderingTestPdfAlloc(a,
+        \\BT /F1 12 Tf 40 150 Td (A) Tj ET
+        \\BT /F1 12 Tf 40 150 Td (A) Tj 0 0 Td (A) Tj ET
+        \\q 0 0 m 70 170 l 0 170 l h W n
+        \\BT /F1 12 Tf 40 100 Td (B) Tj ET
+        \\BT /F1 12 Tf 40.5 100 Td (B) Tj ET Q
+        \\BT /F1 12 Tf 40 50 Td (C) Tj ET
+        \\BT /F1 12 Tf 40.5 50 Td (C) Tj ET
+        \\BT /F1 12 Tf 40 30 Td (D) Tj ET BI /W 1 /H 1 /BPC 8 /CS /G ID x EI
+        \\BT /F1 12 Tf 40.5 30 Td (D) Tj ET
+        \\BT /F1 12 Tf -1 15 Td (E) Tj ET BT /F1 12 Tf 0 15 Td (E) Tj ET
+        \\
+    );
+    defer a.free(data);
+    var reader = try Reader.init(a, data);
+    defer reader.deinit();
+    var analysis = try reader.extractPageTextAnalysisAlloc(1);
+    defer analysis.deinit(a);
+    const plain = try reader.extractPageTextAlloc(1);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings(plain, analysis.text);
+    try std.testing.expectEqualStrings("AA\nBB\nC\nDD\nEE\n", plain);
 }

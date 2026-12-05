@@ -15,7 +15,15 @@
 
 """Conservative page-level experiment for direct, single-run H2/P leaves."""
 
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NumberObject
+from pypdf.errors import PdfReadError
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    FloatObject,
+    IndirectObject,
+    NullObject,
+    NumberObject,
+)
 
 
 def tagged_order(reader, page, native):
@@ -31,6 +39,18 @@ def tagged_order(reader, page, native):
     if not isinstance(tree, DictionaryObject):
         return decline("invalid structure tree")
     leaves = tree.get("/K")
+    if isinstance(leaves, IndirectObject):
+        try:
+            document = leaves.get_object()
+            if (
+                isinstance(document, DictionaryObject)
+                and document.get("/S") == "/Document"
+                and len(reader.pages) == 1
+            ):
+                return nested_document_order(tree, page, native)
+        except PdfReadError:
+            return decline("unresolved document tree")
+        return decline("unsupported structure")
     if not isinstance(leaves, ArrayObject) or not 2 <= len(leaves) <= 256:
         return decline("unsupported structure")
     parent_tree = tree.get("/ParentTree")
@@ -151,3 +171,186 @@ def tagged_order(reader, page, native):
         output.extend(b"\n")
     # Trial result intentionally exposes only the reprojected text and regions.
     return {"text": output.decode(), "runs": regions}, "accepted"
+
+
+def nested_document_order(tree, page, native):
+    """Qualify a single-page Word-style structure against native paint and UTF-8 spans."""
+    from collections import defaultdict
+
+    def require(condition):
+        if not condition:
+            raise ValueError("incomplete tagged ownership")
+
+    try:
+        require(
+            not native["semantic_spans"]
+            and not native["has_unrendered_annotations"]
+            and not native["outline_fallback"]
+        )
+        parent_tree = tree["/ParentTree"]
+        nums = parent_tree["/Nums"]
+        require(
+            "/Kids" not in parent_tree
+            and isinstance(nums, ArrayObject)
+            and len(nums) == 2
+            and isinstance(nums[0], NumberObject)
+            and nums[0] == page.get("/StructParents")
+        )
+        owners = nums[1].get_object()
+        require(isinstance(owners, ArrayObject))
+        order = {}
+        visited = set()
+
+        def walk(ref, parent, depth=0):
+            require(
+                isinstance(ref, IndirectObject)
+                and ref not in visited
+                and depth < 12
+                and len(visited) < 256
+            )
+            visited.add(ref)
+            obj = ref.get_object()
+            require(
+                isinstance(obj, DictionaryObject)
+                and obj.get("/P") == parent
+                and obj.get("/Type", "/StructElem") == "/StructElem"
+                and set(obj) <= {"/K", "/S", "/P", "/Pg", "/Type"}
+            )
+            kids, role = obj["/K"], obj["/S"]
+            if isinstance(kids, NumberObject):
+                require(
+                    role in ("/H1", "/H2", "/P", "/LBody")
+                    and obj.get("/Pg") == page.indirect_reference
+                    and 0 <= kids < len(owners)
+                    and owners[kids] == ref
+                    and kids not in order
+                )
+                order[kids] = role
+            else:
+                require(role in ("/Document", "/L", "/LI") and "/Pg" not in obj)
+                raw = obj.raw_get("/K")
+                for child in kids if isinstance(kids, ArrayObject) else [raw]:
+                    walk(child, ref, depth + 1)
+
+        walk(tree.raw_get("/K"), tree.indirect_reference)
+        require(order)
+        require(
+            set(order)
+            == {
+                i for i, owner in enumerate(owners) if not isinstance(owner, NullObject)
+            }
+        )
+        runs = defaultdict(list)
+        for run in native["runs"]:
+            runs[run["paint_order"]].append(run)
+        pieces = defaultdict(list)
+        key = None
+        entered = set()
+        shows = 0
+        for args, op in page.get_contents().operations:
+            if op == b"BDC":
+                require(key is None and len(args) == 2 and set(args[1]) == {"/MCID"})
+                key = args[1]["/MCID"]
+                require(
+                    isinstance(key, NumberObject)
+                    and key in order
+                    and key not in entered
+                    and args[0] == order[key]
+                )
+                entered.add(key)
+            elif op == b"EMC":
+                require(key in entered and pieces[key])
+                key = None
+            elif op in (b"Tj", b"TJ"):
+                require(key is not None and shows in runs)
+                require(len(args) == 1)
+                if op == b"TJ":
+                    values = args[0]
+                    require(
+                        isinstance(values, ArrayObject)
+                        and all(
+                            isinstance(v, (str, bytes, NumberObject, FloatObject))
+                            for v in values
+                        )
+                    )
+                else:
+                    require(isinstance(args[0], (str, bytes)))
+                    values = args
+                raw = b"".join(
+                    v.original_bytes if hasattr(v, "original_bytes") else bytes(v)
+                    for v in values
+                    if isinstance(v, (bytes, str))
+                )
+                group = runs.pop(shows)
+                # Zig serializes valid UTF-8 byte slices as JSON strings and
+                # other byte slices as arrays of unsigned bytes.
+                native_bytes = (r["raw_text"] for r in group)
+                require(
+                    raw
+                    == b"".join(
+                        v.encode("utf-8") if isinstance(v, str) else bytes(v)
+                        for v in native_bytes
+                    )
+                )
+                pieces[key].extend(group)
+                shows += 1
+            else:
+                require(
+                    op
+                    in {
+                        b"BT",
+                        b"ET",
+                        b"Tf",
+                        b"Td",
+                        b"TD",
+                        b"Tm",
+                        b"Tc",
+                        b"Tw",
+                        b"cs",
+                        b"scn",
+                    }
+                )
+        require(key is None and not runs and entered == set(order))
+        source = native["text"].encode()
+        end = 0
+        for run in sorted(
+            native["runs"], key=lambda r: r["span"]["start"] if r["span"] else -1
+        ):
+            span = run["span"]
+            if span is None:
+                require(not run["text"].strip())
+                continue
+            a, b = span["start"], span["end"]
+            require(
+                end <= a < b <= len(source)
+                and not source[end:a].strip()
+                and source[a:b].strip() == run["text"].encode().strip()
+                and run["bbox"]
+            )
+            end = b
+        require(not source[end:].strip())
+        out = bytearray()
+        regions = []
+        for key in order:
+            previous = None
+            for run in sorted(
+                (r for r in pieces[key] if r["span"]), key=lambda r: r["span"]["start"]
+            ):
+                a, b = run["span"]["start"], run["span"]["end"]
+                if previous is not None:
+                    require(not source[previous:a].strip())
+                    out.extend(source[previous:a])
+                start = len(out)
+                out.extend(source[a:b])
+                regions.append(
+                    dict(
+                        run,
+                        text=source[a:b].decode(),
+                        span={"start": start, "end": len(out)},
+                    )
+                )
+                previous = b
+            out.extend(b"\n")
+        return {"text": out.decode(), "runs": regions}, "accepted"
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, PdfReadError):
+        return native, "unsupported nested structure"
