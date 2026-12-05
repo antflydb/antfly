@@ -3572,7 +3572,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = lite_native_test_mod,
         .filters = &.{"storage contention benchmark"},
     });
-    b.step("storage-contention-benchmark", "Measure Lite descriptors, HA outbox capture, NUMERIC widening and SSTable finalization")
+    b.step("storage-contention-benchmark", "Measure storage contention, retained SQL widening, lake renewals and HTTP response deadlines")
         .dependOn(&b.addRunArtifact(storage_contention_bench).step);
     const backup_preflight_tests = b.addTest(.{
         .root_module = lite_native_test_mod,

@@ -126,22 +126,46 @@ pub const Owner = struct {
     fn canceled(raw: *const anyopaque) bool {
         const self: *const Owner = @ptrCast(@alignCast(raw));
         if (self.stopping.load(.acquire)) return true;
-        self.parent.ensureActive() catch return true;
-        return false;
+        return self.parent.isCancelled() or self.expired();
+    }
+    fn expired(self: *const Owner) bool {
+        if (self.failed.load(.acquire)) return true;
+        const unix = platform.time.realtimeNs();
+        const authority = platform.time.authorityNs();
+        const deadline = self.unix_deadline.load(.acquire);
+        if (deadline == 0) return false; // Initial acquisition.
+        return unix == 0 or authority == 0 or unix >= deadline or authority >= self.authority_deadline.load(.acquire);
+    }
+    fn checkRenewal(self: *const Owner) !void {
+        if (self.stopping.load(.acquire)) return error.Canceled;
+        if (self.parent.deadline_ns) |end| if (platform.time.monotonicNs() >= end) return error.DeadlineExceeded;
+        if (self.parent.cancellation) |token| try token.check();
+        if (self.expired()) return error.LakeSnapshotReadLeaseExpired;
     }
     fn store(self: *Owner) Store {
-        return .{ .client = self.opened.client, .bucket = self.opened.bucket, .prefix = self.prefix, .context = .{ .io = self.io, .deadline_ns = platform.time.monotonicNs() +| 10 * std.time.ns_per_s, .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled } } };
+        return .{ .client = self.opened.client, .bucket = self.opened.bucket, .prefix = self.prefix, .context = .{ .io = self.io, .deadline_ns = @min(self.parent.deadline_ns orelse std.math.maxInt(u64), platform.time.monotonicNs() +| 10 * std.time.ns_per_s), .cancellation = .{ .ptr = self, .is_cancelled_fn = canceled } } };
     }
     fn renew(self: *Owner) !void {
         const now = platform.time.realtimeNs();
         const authority = platform.time.authorityNs();
-        if (authority == 0) return error.LakeSnapshotReadLeaseExpired;
-        const deadline_ns = try self.store().acquire(self.a, self.snapshot, now);
+        try self.checkRenewal();
+        if (now == 0 or authority == 0) return error.LakeSnapshotReadLeaseExpired;
+        const deadline_ns = self.store().acquire(self.a, self.snapshot, now) catch |err| {
+            try self.checkRenewal();
+            return err;
+        };
+        const new_authority = authority +| @min(duration_ns, deadline_ns -| now);
+        try self.checkRenewal();
+        const completed_unix = platform.time.realtimeNs();
+        const completed_authority = platform.time.authorityNs();
+        if (completed_unix == 0 or completed_authority == 0 or completed_unix >= deadline_ns or completed_authority >= new_authority) return error.LakeSnapshotReadLeaseExpired;
         self.unix_deadline.store(deadline_ns, .release);
-        self.authority_deadline.store(authority +| @min(duration_ns, deadline_ns -| now), .release);
+        self.authority_deadline.store(new_authority, .release);
     }
     pub fn start(self: *Owner) !local.serverless_lake_host.SnapshotPin {
+        try self.parent.ensureActive();
         try self.renew();
+        try self.parent.ensureActive();
         self.heartbeat = try self.io.concurrent(run, .{self});
         return .{ .ptr = self, .check = check, .deinit = destroy };
     }
@@ -157,9 +181,10 @@ pub const Owner = struct {
     fn check(raw: *anyopaque) !void {
         const self: *Owner = @ptrCast(@alignCast(raw));
         try self.parent.ensureActive();
-        const unix = platform.time.realtimeNs();
-        const authority = platform.time.authorityNs();
-        if (self.failed.load(.acquire) or unix == 0 or authority == 0 or unix >= self.unix_deadline.load(.acquire) or authority >= self.authority_deadline.load(.acquire)) return error.LakeSnapshotReadLeaseExpired;
+        if (self.expired()) {
+            self.failed.store(true, .release);
+            return error.LakeSnapshotReadLeaseExpired;
+        }
     }
     pub fn destroy(raw: *anyopaque) void {
         const self: *Owner = @ptrCast(@alignCast(raw));
@@ -184,4 +209,61 @@ test "external lake snapshot retirement fences new admission and protects durabl
     try std.testing.expectError(error.LakeSnapshotRetired, store.acquire(a, "100", deadline_ns + grace_ns + 1));
     try std.testing.expect(try store.retire(a, "101", now));
     try std.testing.expectError(error.LakeSnapshotRetired, store.acquire(a, "101", now));
+}
+
+test "snapshot heartbeat polls passively and cannot reacquire expired protection" {
+    const a = std.testing.allocator;
+    var mem = objectstore.MemoryClient.init(a);
+    defer mem.deinit();
+    var opened = try local.serverless_object_store_support.OpenedObjectStore.initWithExistingClient(a, mem.client(), "lake", "");
+    defer opened.deinit();
+    const Hook = struct {
+        fn run(raw: *anyopaque) !void {
+            const calls: *usize = @ptrCast(@alignCast(raw));
+            calls.* += 1;
+        }
+    };
+    var calls: usize = 0;
+    var owner: Owner = .{ .a = a, .opened = opened, .parent = .{ .checkpoint = .{ .ptr = &calls, .check = Hook.run } }, .io = std.testing.io, .prefix = @constCast("pins"), .snapshot = @constCast("one") };
+    try owner.renew();
+    try owner.renew();
+    try std.testing.expect(!Owner.canceled(&owner));
+    try std.testing.expectEqual(@as(usize, 0), calls);
+    try Owner.check(&owner);
+    try std.testing.expectEqual(@as(usize, 1), calls);
+    owner.authority_deadline.store(1, .release);
+    try std.testing.expect(Owner.canceled(&owner));
+    try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, owner.renew());
+    try std.testing.expectEqual(@as(u64, 1), owner.authority_deadline.load(.acquire));
+    try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, Owner.check(&owner));
+    owner.authority_deadline.store(std.math.maxInt(u64), .release);
+    try std.testing.expectError(error.LakeSnapshotReadLeaseExpired, owner.renew());
+}
+
+test "destroy joins a parked snapshot heartbeat before releasing owner memory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var memory = objectstore.MemoryClient.init(a);
+    defer memory.deinit();
+    const owner = try a.create(Owner);
+    owner.* = .{ .a = a, .opened = try local.serverless_object_store_support.OpenedObjectStore.initWithExistingClient(a, memory.client(), "lake", ""), .parent = .{}, .io = io, .prefix = try a.dupe(u8, "pins"), .snapshot = try a.dupe(u8, "snapshot") };
+    const Provider = struct {
+        entered: std.Io.Event = .unset,
+        parked: std.Io.Event = .unset,
+        stopped: bool = false,
+
+        fn wait(self: *@This(), live: *Owner) void {
+            self.entered.set(live.io);
+            self.parked.wait(live.io) catch {
+                self.stopped = Owner.canceled(live) and std.mem.eql(u8, live.snapshot, "snapshot");
+            };
+        }
+    };
+    var provider: Provider = .{};
+    {
+        defer Owner.destroy(owner);
+        owner.heartbeat = try io.concurrent(Provider.wait, .{ &provider, owner });
+        try provider.entered.wait(io);
+    }
+    try std.testing.expect(provider.stopped);
 }

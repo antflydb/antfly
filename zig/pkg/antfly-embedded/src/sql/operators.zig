@@ -1375,7 +1375,7 @@ pub const HashJoin = struct {
         }
     };
 
-    pub const Limits = struct { rows: usize = 100000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
+    pub const Limits = struct { widen_control: ?@import("typed_store.zig").WidenControl = null, rows: usize = 100000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
     const Entry = struct { next: ?usize, width: usize, matched: bool = false };
     pub const Match = struct {
         index: usize,
@@ -1797,8 +1797,8 @@ pub const HashJoin = struct {
         }
         self.value_columns.deinit();
         self.key_columns.deinit();
-        self.value_columns = .init(alloc);
-        self.key_columns = .init(alloc);
+        self.value_columns = .initControlled(alloc, self.limits.widen_control);
+        self.key_columns = .initControlled(alloc, self.limits.widen_control);
         self.entries.clearAndFree(alloc);
         self.heads.clearAndFree(alloc);
         self.disk_heads = heads;
@@ -1820,8 +1820,8 @@ pub const HashJoin = struct {
         if (limits.bytes < @sizeOf(HashJoin)) return error.SqlProgramLimitExceeded;
         const self = try alloc.create(HashJoin);
         self.* = .{ .backing = alloc, .budget = .{ .backing = alloc, .limit = limits.bytes - @sizeOf(HashJoin) }, .limits = limits, .value_columns = undefined, .key_columns = undefined };
-        self.value_columns = .init(self.budget.allocator());
-        self.key_columns = .init(self.budget.allocator());
+        self.value_columns = .initControlled(self.budget.allocator(), self.limits.widen_control);
+        self.key_columns = .initControlled(self.budget.allocator(), self.limits.widen_control);
         self.disk_arena = std.heap.ArenaAllocator.init(self.budget.allocator());
         return self;
     }
@@ -2221,7 +2221,7 @@ pub const HashJoin = struct {
 /// states, never the scanned rows. A stable heap owner keeps quota allocator
 /// pointers valid through map growth and result handoff.
 pub const Grouped = struct {
-    pub const Limits = struct { groups: usize = 10000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
+    pub const Limits = struct { widen_control: ?@import("typed_store.zig").WidenControl = null, groups: usize = 10000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
     pub const Reducers = struct { ptr: *anyopaque, groups: []const *Grouped, release: *const fn (*anyopaque) void };
     /// Already unique, fully reduced keys. Pulls own only a bounded output
     /// page; no hash table or second grouping/spill pass is required.
@@ -2303,7 +2303,7 @@ pub const Grouped = struct {
             column.clear(alloc);
         }
         self.key_columns.deinit();
-        self.key_columns = .init(alloc);
+        self.key_columns = .initControlled(alloc, self.limits.widen_control);
         _ = self.results.reset(.free_all);
         self.groups.clearAndFree(alloc);
         self.heads.clearAndFree(alloc);
@@ -2440,7 +2440,7 @@ pub const Grouped = struct {
         const self = try alloc.create(Grouped);
         errdefer alloc.destroy(self);
         self.* = .{ .backing = alloc, .budget = .{ .backing = alloc, .limit = limits.bytes - @sizeOf(Grouped) }, .specs = undefined, .limits = limits, .key_columns = undefined, .state_columns = &.{}, .results = .init(alloc) };
-        self.key_columns = .init(self.budget.allocator());
+        self.key_columns = .initControlled(self.budget.allocator(), self.limits.widen_control);
         self.specs = self.budget.allocator().dupe(AggregateSpec, specs) catch |err| return if (self.budget.exhausted) error.SqlProgramLimitExceeded else err;
         errdefer self.budget.allocator().free(self.specs);
         self.state_columns = try self.budget.allocator().alloc(@import("aggregate_state.zig").Column, specs.len);

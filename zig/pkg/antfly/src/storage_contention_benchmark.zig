@@ -146,22 +146,41 @@ test "storage contention benchmark keyed outbox recovery capture" {
 }
 
 test "storage contention benchmark retained numeric widening" {
-    var budget: src.sql_memory_budget = .{ .backing = std.heap.smp_allocator, .limit = 128 << 20 };
-    var store = src.sql_typed_store.Store.init(budget.allocator());
-    defer store.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var work: src.sql_array_value.Budget = .{};
-    const narrow = try src.sql_scalar.numericTextLeaky(arena.allocator(), "1.2300", &work);
-    const wide = try src.sql_scalar.numericTextLeaky(arena.allocator(), "1e100", &work);
-    for (0..32_768) |i| _ = try store.append(&.{if (i % 16 == 0) .{} else narrow});
-    const start = std.Io.Clock.awake.now(std.testing.io);
-    _ = try store.append(&.{wide});
-    const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
-    try std.testing.expect((try store.cell(arena.allocator(), 0, 0)).sql_null);
-    var context: src.sql_numeric_value.Context = .{ .alloc = arena.allocator() };
-    try std.testing.expectEqualStrings("1.2300", try src.sql_numeric_value.format(&context, (try store.cell(arena.allocator(), 32_767, 0)).numeric.?.*));
-    std.debug.print("numeric_widen rows=32768 peak_bytes={d} elapsed_us={d}\n", .{ budget.peak, @divTrunc(elapsed, 1000) });
+    const Counter = struct {
+        fn check(raw: *anyopaque) !void {
+            const checks: *usize = @ptrCast(@alignCast(raw));
+            checks.* += 1;
+        }
+    };
+    var timings: [2][12]i96 = undefined;
+    var peaks: [2]usize = undefined;
+    for (0..12) |trial| for (0..2) |order| {
+        const controlled = (trial + order) % 2 == 1;
+        var budget: src.sql_memory_budget = .{ .backing = std.heap.smp_allocator, .limit = 128 << 20 };
+        var store = src.sql_typed_store.Store.init(budget.allocator());
+        defer store.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        var work: src.sql_array_value.Budget = .{};
+        const narrow = try src.sql_scalar.numericTextLeaky(arena.allocator(), "1.2300", &work);
+        const wide = try src.sql_scalar.numericTextLeaky(arena.allocator(), "1e100", &work);
+        for (0..32_768) |i| _ = try store.append(&.{if (i % 16 == 0) .{} else narrow});
+        var checks: usize = 0;
+        if (controlled) store.widen_control = .{ .ptr = &checks, .check = Counter.check };
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        _ = try store.append(&.{wide});
+        const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+        try std.testing.expect((try store.cell(arena.allocator(), 0, 0)).sql_null);
+        var context: src.sql_numeric_value.Context = .{ .alloc = arena.allocator() };
+        try std.testing.expectEqualStrings("1.2300", try src.sql_numeric_value.format(&context, (try store.cell(arena.allocator(), 32_767, 0)).numeric.?.*));
+        timings[@intFromBool(controlled)][trial] = elapsed;
+        if (controlled) try std.testing.expect(checks >= 128) else try std.testing.expectEqual(@as(usize, 0), checks);
+        peaks[@intFromBool(controlled)] = budget.peak;
+    };
+    for (&timings, peaks, 0..) |*samples, peak, idx| {
+        std.mem.sort(i96, samples, {}, std.sort.asc(i96));
+        std.debug.print("numeric_widen controlled={} rows=32768 peak_bytes={} median_us={}\n", .{ idx == 1, peak, @divTrunc(samples[5] + samples[6], 2000) });
+    }
 }
 
 test "storage contention benchmark streaming SSTable finish" {
