@@ -8515,7 +8515,7 @@ fn prepareSpatialProjector(cb: *const ComputeBackend, allocator: std.mem.Allocat
                 scale = try deviceResidentFromFloat32(cb, sc.?.data, &.{@intCast(cfg.vision_hidden)});
             }
         }
-        if (try cb.spatialPoolPrepare(input, bias, scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = if (source_bf16) .bf16_mean_scaled else .full_f32, .physical_rows = @intCast(physical_rows orelse 0) })) |result| return result;
+        if (try cb.spatialPoolPrepare(input, bias, scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = if (source_bf16) .bf16_mean_scaled else .full_f32, .physical_rows = @intCast(physical_rows orelse 0), .batched_source_gemm = store.diffusionSource() and batch > 1 })) |result| return result;
     }
     // Never silently erase source eager-storage boundaries via the F32 fallback.
     if (source_bf16) return error.SourceArithmeticUnavailable;

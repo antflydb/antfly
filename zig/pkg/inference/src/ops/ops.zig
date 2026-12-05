@@ -470,7 +470,10 @@ pub const SpatialPoolParams = struct {
     publication: enum { full_f32, bf16_mean_scaled } = .full_f32,
     /// Physical source token extent; zero keeps the dense logical grid.
     physical_rows: u32 = 0,
+    /// Keep the reference FP32 strided-batched reduction across source video frames.
+    batched_source_gemm: bool = false,
     pub fn validate(p: @This()) !void {
+        if (p.batched_source_gemm and p.publication != .bf16_mean_scaled) return error.InvalidTensorShape;
         if (p.batch == 0 or p.grid_x == 0 or p.grid_y == 0 or p.merge == 0 or p.dim == 0 or p.grid_x % p.merge != 0 or p.grid_y % p.merge != 0) return error.InvalidTensorShape;
         const logical = @as(u64, p.grid_x) * p.grid_y;
         if (p.physical_rows != 0 and (p.publication != .bf16_mean_scaled or p.physical_rows < logical or @as(u64, p.physical_rows) % (@as(u64, p.merge) * p.merge) != 0)) return error.InvalidTensorShape;

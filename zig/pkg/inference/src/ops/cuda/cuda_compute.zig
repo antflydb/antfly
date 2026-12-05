@@ -34244,24 +34244,40 @@ fn sourceSpatialPool(self: *CudaCompute, input: *const CudaTensor, bias: buffer_
     defer output.deinit();
     var temporary = try SourceLinearTemporary.acquireDeclared(self, plan.bytes, plan.bytes, capture);
     defer temporary.deinit(self);
-    const weights = try temporary.bank.borrowRange(plan.weights.offset, plan.weights.bytes);
-    const values = try temporary.bank.borrowRange(plan.input.offset, plan.input.bytes);
-    const pooled = try temporary.bank.borrowRange(plan.result.offset, plan.result.bytes);
+    const weights = try temporary.bank.borrowRange(plan.weights.offset, plan.weights.bytes * plan.batches);
+    const values = try temporary.bank.borrowRange(plan.input.offset, plan.input.bytes * plan.batches);
+    const pooled = try temporary.bank.borrowRange(plan.result.offset, plan.result.bytes * plan.batches);
     const workspace = try temporary.bank.borrowRange(plan.workspace.offset, plan.workspace.bytes);
     var queued = false;
     errdefer if (queued) synchronizeAndDrainDeferredDeviceFrees(self) catch {};
     queued = true;
-    try module.launchSpatialPoolGemmPhase(&self.ctx, weights, .{}, .{}, .{}, plan, .weights);
-    const selected_bytes = try checkedMul(params.rows() / params.batch, try checkedMul(params.dim, 4));
-    for (0..params.batch) |image| {
-        const source = try input.buffer.borrowRange(try checkedMul(image, plan.input.bytes), plan.input.bytes);
-        const result = try output.buffer.borrowRange(try checkedMul(image, selected_bytes), selected_bytes);
-        try module.launchSpatialPoolGemmPhase(&self.ctx, values, source, .{}, .{}, plan, .input);
-        // Preserve the actual source single-SGEMM N/T ABI and token-major
-        // weight storage, not merely an equivalent M/N/K product.
-        try blas.singleF32WithWorkspace(self.ctx.stream, @ptrFromInt(pooled.ptr), @ptrFromInt(values.ptr), @ptrFromInt(weights.ptr), plan.layout(), @ptrFromInt(workspace.ptr), workspace.len);
+    for (0..plan.batches) |lane| {
+        const weight_plane = try weights.borrowRange(lane * plan.weights.bytes, plan.weights.bytes);
+        try module.launchSpatialPoolGemmPhase(&self.ctx, weight_plane, .{}, .{}, .{}, plan, .weights);
+    }
+    const selected_bytes = try checkedMul(plan.phaseElements(.publish), 4);
+    const layout = plan.layout();
+    for (0..params.batch / plan.batches) |group| {
+        for (0..plan.batches) |lane| {
+            const image = group * plan.batches + lane;
+            const source = try input.buffer.borrowRange(image * plan.input.bytes, plan.input.bytes);
+            const value_plane = try values.borrowRange(lane * plan.input.bytes, plan.input.bytes);
+            try module.launchSpatialPoolGemmPhase(&self.ctx, value_plane, source, .{}, .{}, plan, .input);
+        }
+        if (plan.batches == 1) {
+            try blas.singleF32WithWorkspace(self.ctx.stream, @ptrFromInt(pooled.ptr), @ptrFromInt(values.ptr), @ptrFromInt(weights.ptr), layout, @ptrFromInt(workspace.ptr), workspace.len);
+        } else {
+            var scope = try blas.beginF32Workspace(self.ctx.stream, @ptrFromInt(workspace.ptr), workspace.len);
+            defer scope.deinit();
+            try scope.stridedBatched(@ptrFromInt(pooled.ptr), @ptrFromInt(values.ptr), @ptrFromInt(weights.ptr), layout);
+        }
         module.noteCublasF32Matmul();
-        try module.launchSpatialPoolGemmPhase(&self.ctx, result, pooled, bias, scale, plan, .publish);
+        for (0..plan.batches) |lane| {
+            const image = group * plan.batches + lane;
+            const result = try output.buffer.borrowRange(image * selected_bytes, selected_bytes);
+            const pooled_plane = try pooled.borrowRange(lane * plan.result.bytes, plan.result.bytes);
+            try module.launchSpatialPoolGemmPhase(&self.ctx, result, pooled_plane, bias, scale, plan, .publish);
+        }
     }
     return output.intoTensor();
 }
