@@ -1,0 +1,11 @@
+fixture,kernel_group,instances,gpu_ms
+image,ordered values,270,381.541
+image,ordered scores,270,220.75
+image,SGEMM magma,82,152.121
+image,SIMT SGEMM cutlass,138,63.132
+image,Q4 weight packing,30,381.129
+video,ordered values,162,38.56
+video,ordered scores,162,25.167
+video,SGEMM magma,380,113.232
+video,SIMT SGEMM cutlass,30,4.611
+video,Q4 weight packing,30,379.217

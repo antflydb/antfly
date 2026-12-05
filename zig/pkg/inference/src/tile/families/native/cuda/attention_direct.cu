@@ -2061,6 +2061,65 @@ extern "C" __global__ void antfly_sdpa_f32_hd72_scores_q8k32(float *scores, cons
     scores[((query_start + row) * heads + head) * sequence + key_start + column] = dot * rsqrtf((float)head_dim);
 }
 // native-program:entry antfly_sdpa_f32_hd72_values_ordered
+// Each warp reuses one 72-channel value vector across eight query rows.
+// Keep both sums in logical key order to preserve the ordered value result.
+extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered_q8(
+    float *dst, const float *value, const float *scores, unsigned sequence, unsigned heads,
+    unsigned first_query, unsigned rows) {
+    constexpr unsigned queries = 8;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned head = blockIdx.y;
+    const unsigned first = (blockIdx.x * 4 + threadIdx.x / 32) * queries;
+    if (first >= rows) return;
+
+    float peak[queries], sum[queries] = {}, low[queries] = {}, mid[queries] = {}, high[queries] = {};
+    const float *score_rows[queries];
+#pragma unroll
+    for (unsigned q = 0; q < queries; ++q) {
+        score_rows[q] = scores + ((min(first + q, rows - 1) * heads + head) * sequence);
+        peak[q] = -3.402823466e38f;
+    }
+    for (unsigned key = lane; key < sequence; key += 32) {
+#pragma unroll
+        for (unsigned q = 0; q < queries; ++q)
+            peak[q] = fmaxf(peak[q], score_rows[q][key]);
+    }
+    for (unsigned shift = 16; shift; shift /= 2) {
+#pragma unroll
+        for (unsigned q = 0; q < queries; ++q)
+            peak[q] = fmaxf(peak[q], __shfl_xor_sync(0xffffffffu, peak[q], shift));
+    }
+
+    for (unsigned base = 0; base < sequence; base += 32) {
+        float weights[queries];
+#pragma unroll
+        for (unsigned q = 0; q < queries; ++q)
+            weights[q] = base + lane < sequence ? expf(score_rows[q][base + lane] - peak[q]) : 0;
+        const unsigned count = min(sequence - base, 32u);
+#pragma unroll 4
+        for (unsigned k = 0; k < count; ++k) {
+            const float *v = value + (((base + k) * heads + head) * 72);
+            const float x = v[lane], y = v[lane + 32], z = lane < 8 ? v[lane + 64] : 0;
+#pragma unroll
+            for (unsigned q = 0; q < queries; ++q) {
+                const float weight = __shfl_sync(0xffffffffu, weights[q], k);
+                sum[q] += weight;
+                low[q] = fmaf(weight, x, low[q]);
+                mid[q] = fmaf(weight, y, mid[q]);
+                high[q] = fmaf(weight, z, high[q]);
+            }
+        }
+    }
+#pragma unroll
+    for (unsigned q = 0; q < queries; ++q) {
+        if (first + q < rows) {
+            float *out = dst + (((first_query + first + q) * heads + head) * 72);
+            out[lane] = low[q] / sum[q];
+            out[lane + 32] = mid[q] / sum[q];
+            if (lane < 8) out[lane + 64] = high[q] / sum[q];
+        }
+    }
+}
 extern "C" __global__ void antfly_sdpa_f32_hd72_values_ordered(float *dst, const float *value,
                                                                const float *score_buffer, unsigned sequence,
                                                                unsigned heads, unsigned first_query) {

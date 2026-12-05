@@ -2841,6 +2841,7 @@ pub const KernelModule = struct {
     row_softmax_f32_warp32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_scores_q8k32: driver_mod.CUfunction = null,
     sdpa_f32_hd72_values_ordered: driver_mod.CUfunction = null,
+    sdpa_f32_hd72_values_ordered_q8: driver_mod.CUfunction = null,
     selected_token_logprobs_f32: driver_mod.CUfunction = null,
     primitive_gather_f32: driver_mod.CUfunction = null,
     primitive_gather_bf16_f32: driver_mod.CUfunction = null,
@@ -8404,6 +8405,14 @@ pub const KernelModule = struct {
         try ctx.makeCurrent();
         try ctx.launchKernel(score_kernel, (n + 31) / 32, (active + 7) / 8, h, 256, 1, 1, 0, ctx.stream, &score_params, null);
         ctx.noteKernelLaunch();
+        if (rows >= 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+            if (self.sdpa_f32_hd72_values_ordered_q8) |wide| {
+                var params = launch_abi.addresses(.{ &output, &value, &scratch, &n, &h, &offset, &active });
+                try ctx.launchKernel(wide, (active + 31) / 32, h, 1, 128, 1, 1, 0, ctx.stream, &params, null);
+                ctx.noteKernelLaunch();
+                return;
+            }
+        }
         var value_params = launch_abi.addresses(.{ &output, &value, &scratch, &n, &h, &offset });
         try launchBlocksShared(value_kernel, ctx, rows * heads, 128, sequence * 4, &value_params);
     }
