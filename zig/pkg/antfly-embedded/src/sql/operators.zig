@@ -339,13 +339,14 @@ pub const TopK = struct {
     }
     pub fn addBatch(self: *TopK, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, ordinals: []const u64) !void {
         if (batch.len() != keys.len or keys.len != ordinals.len or self.finished) return error.InvalidSqlBackendResponse;
-        var lease = @import("typed_store.zig").Store.JsonLease.init(self.alloc);
+        const control = if (self.spill_manager) |manager| manager.workControl() else null;
+        var lease = @import("typed_store.zig").Store.JsonLease.initControlled(self.alloc, control);
         defer lease.deinit();
         var index: usize = 0;
         while (index < batch.len()) : (index += 1) {
             if (index != 0 and index % 64 == 0) {
                 lease.deinit();
-                lease = .init(self.alloc);
+                lease = .initControlled(self.alloc, control);
             }
             if (self.external) |sort| {
                 const selection = try a.alloc(usize, batch.len() - index);
@@ -1875,7 +1876,7 @@ pub const HashJoin = struct {
         self.row_count += 1;
     }
     fn admitBatch(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !bool {
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         return self.admitBatchLeased(a, batch, keys, &payloads);
     }
@@ -1927,7 +1928,7 @@ pub const HashJoin = struct {
     /// failed reservation leaves retained state unchanged; descriptors are
     /// reclaimed between attempts and source leases remain pinned by callers.
     fn admitPrefix(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, begin: usize) !usize {
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         return self.admitPrefixLeased(a, batch, keys, begin, &payloads);
     }
@@ -1951,7 +1952,7 @@ pub const HashJoin = struct {
     pub fn addBatch(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !void {
         if (batch.len() != keys.len or self.sealed) return error.InvalidSqlBackendResponse;
         if (keys.len > self.limits.rows -| self.row_count) return error.SqlProgramLimitExceeded;
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         var begin: usize = 0;
         while (begin != keys.len) {
@@ -1993,7 +1994,7 @@ pub const HashJoin = struct {
     pub fn addBatchUntilFull(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !usize {
         if (batch.len() != keys.len or self.disk != null or self.sealed) return error.InvalidSqlBackendResponse;
         if (keys.len > self.limits.rows -| self.row_count) return error.SqlProgramLimitExceeded;
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         var begin: usize = 0;
         while (begin != keys.len) {

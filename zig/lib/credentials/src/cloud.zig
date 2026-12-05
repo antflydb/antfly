@@ -102,13 +102,25 @@ pub fn awsLoginKindFromConfig(data: []const u8, profile: []const u8) !AwsLoginKi
 
 /// The returned login_profile is owned by the caller.
 pub fn resolveAwsProfile(alloc: std.mem.Allocator, io: std.Io, profile: []const u8) !AwsProfile {
+    return resolveAwsProfileWithContext(alloc, io, profile, .{});
+}
+
+pub fn resolveAwsProfileWithContext(alloc: std.mem.Allocator, io: std.Io, profile: []const u8, context: @import("aws.zig").RequestContext) !AwsProfile {
+    try context.check(io);
+    const resolved = try resolveAwsProfileOnce(alloc, io, profile, context);
+    errdefer alloc.free(resolved.login_profile);
+    try context.check(io);
+    return resolved;
+}
+
+fn resolveAwsProfileOnce(alloc: std.mem.Allocator, io: std.Io, profile: []const u8, context: @import("aws.zig").RequestContext) !AwsProfile {
     try validateProfile(profile);
     const path = if (platform.env.getenv("AWS_CONFIG_FILE")) |value| try alloc.dupe(u8, value) else blk: {
         const home = platform.env.getenv("HOME") orelse return .{ .kind = .none, .login_profile = try alloc.dupe(u8, profile), .requires_export = false };
         break :blk try std.fs.path.join(alloc, &.{ home, ".aws", "config" });
     };
     defer alloc.free(path);
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| switch (err) {
+    const data = @import("controlled_file.zig").readAlloc(alloc, io, path, 1 << 20, context) catch |err| switch (err) {
         error.FileNotFound => return .{ .kind = .none, .login_profile = try alloc.dupe(u8, profile), .requires_export = false },
         else => return err,
     };

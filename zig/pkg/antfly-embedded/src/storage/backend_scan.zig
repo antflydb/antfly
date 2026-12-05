@@ -309,10 +309,7 @@ fn scanPrefixCursor(alloc: std.mem.Allocator, cur: *backend_erased.Cursor, prefi
     var entry = try cur.seekAtOrAfter(prefix);
     while (entry) |kv| {
         if (!std.mem.startsWith(u8, kv.key, prefix)) break;
-        try results.append(alloc, .{
-            .key = try alloc.dupe(u8, kv.key),
-            .value = try alloc.dupe(u8, kv.value),
-        });
+        try appendOwnedPair(alloc, &results, kv.key, kv.value);
         entry = try cur.next();
     }
 
@@ -418,12 +415,39 @@ fn scanRangeCursor(
     var entry = if (lower.len == 0) try cur.first() else try cur.seekAtOrAfter(lower);
     while (entry) |kv| {
         if (upper.len > 0 and std.mem.order(u8, kv.key, upper) != .lt) break;
-        try results.append(alloc, .{
-            .key = try alloc.dupe(u8, kv.key),
-            .value = try alloc.dupe(u8, kv.value),
-        });
+        try appendOwnedPair(alloc, &results, kv.key, kv.value);
         entry = try cur.next();
     }
 
     return try results.toOwnedSlice(alloc);
+}
+
+test "unpaged prefix and range scans unwind partially allocated results" {
+    const Fixture = struct {
+        fn run(a: std.mem.Allocator, store: *backend_erased.Store) !void {
+            inline for (.{ scanPrefix, scanPrefixCurrent }) |collect| {
+                const rows = try collect(a, store, "doc");
+                defer freeResults(a, rows);
+                try std.testing.expectEqual(@as(usize, 2), rows.len);
+            }
+            inline for (.{ scanRange, scanRangeCurrent }) |collect| {
+                const rows = try collect(a, store, "doc", "e");
+                defer freeResults(a, rows);
+                try std.testing.expectEqual(@as(usize, 2), rows.len);
+            }
+        }
+    };
+    const a = std.testing.allocator;
+    var db = @import("mem_backend.zig").Backend.init(a, .{});
+    defer db.close();
+    var store = try db.runtimeStore(a, .{});
+    defer store.deinit();
+    {
+        var writer = try store.beginWrite();
+        errdefer writer.abort();
+        try writer.put("doc1", "one");
+        try writer.put("doc2", "two");
+        try writer.commit();
+    }
+    try std.testing.checkAllAllocationFailures(a, Fixture.run, .{&store});
 }

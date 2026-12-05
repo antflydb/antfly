@@ -465,6 +465,9 @@ pub const Manager = struct {
         if (id >= self.patterns.items.len) return error.InvalidSqlSpill;
         return self.patterns.items[@intCast(id)];
     }
+    pub fn workControl(self: *const Manager) @import("typed_store.zig").WidenControl {
+        return .{ .ptr = self.context, .check = self.checkpoint };
+    }
     pub fn check(self: *Manager) !void {
         try self.checkpoint(self.context);
     }
@@ -5404,7 +5407,7 @@ pub const Sort = struct {
         var begin: usize = 0;
         while (begin < batch.len()) {
             const end = @min(batch.len(), begin + 64);
-            var lease = @import("typed_store.zig").Store.JsonLease.init(self.a);
+            var lease = @import("typed_store.zig").Store.JsonLease.initControlled(self.a, self.manager.workControl());
             defer lease.deinit();
             var scratch = std.heap.ArenaAllocator.init(self.a);
             defer scratch.deinit();

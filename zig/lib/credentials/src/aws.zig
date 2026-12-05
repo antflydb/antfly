@@ -94,6 +94,8 @@ pub const RequestContext = struct {
         return .{ .deadline_ns = deadline_ns, .cancellation = cancellation };
     }
 
+    pub const checkFileRead = check;
+
     pub fn isBounded(self: RequestContext) bool {
         return self.deadline_ns != null or self.cancellation != null;
     }
@@ -435,7 +437,7 @@ fn credentialHttpRequest(
     options.follow_redirects = false;
     options.cancellation = context.httpCancellation();
     return http.request(method, url, options) catch |err| switch (err) {
-        error.Timeout, error.Cancelled, error.Canceled => err,
+        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => err,
         else => error.MissingAwsCredentials,
     };
 }
@@ -461,54 +463,60 @@ fn resolveCredentialsUncachedWithContextAndIo(
     defer if (credential_http) |*client| client.deinit();
     const http = if (credential_http) |*client| client else provider_http;
     try context.check(http.io);
-    return switch (source) {
+    var credentials: Credentials = switch (source) {
         .profile => |profile| try credentialsFromProfile(alloc, http, filesystem_io, profile, context),
         .web_identity => |identity| try credentialsFromWebIdentity(alloc, http, filesystem_io, region, identity, context),
         .default => blk: {
-            if (getEnvOwned(alloc, "AWS_ACCESS_KEY_ID")) |access| {
+            if (try getEnvOwned(alloc, "AWS_ACCESS_KEY_ID")) |access| {
                 errdefer alloc.free(access);
-                const secret = getEnvOwned(alloc, "AWS_SECRET_ACCESS_KEY") orelse return error.MissingSecretAccessKey;
+                const secret = (try getEnvOwned(alloc, "AWS_SECRET_ACCESS_KEY")) orelse return error.MissingSecretAccessKey;
                 errdefer alloc.free(secret);
-                const token = getEnvOwned(alloc, "AWS_SESSION_TOKEN");
+                const token = try getEnvOwned(alloc, "AWS_SESSION_TOKEN");
                 break :blk .{ .access_key_id = access, .secret_access_key = secret, .session_token = token };
             }
             if (credentialsFromWebIdentityFromEnv(alloc, http, filesystem_io, region, context)) |creds| break :blk creds else |err| switch (err) {
-                error.Timeout, error.Cancelled, error.Canceled => return err,
+                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
                 else => {},
             }
-            const profile = getEnvOwned(alloc, "AWS_PROFILE") orelse try alloc.dupe(u8, "default");
+            const profile = (try getEnvOwned(alloc, "AWS_PROFILE")) orelse try alloc.dupe(u8, "default");
             defer alloc.free(profile);
             // A configured browser or role identity is authoritative. Never fall through
             // to instance metadata or a stale static key when its login expires.
             if (builtin.os.tag != .freestanding) {
-                const resolved = try cloud_credentials.resolveAwsProfile(alloc, filesystem_io orelse http.io, profile);
+                const resolved = try cloud_credentials.resolveAwsProfileWithContext(alloc, filesystem_io orelse http.io, profile, context);
                 defer alloc.free(resolved.login_profile);
                 if (resolved.requires_export)
                     break :blk try credentialsFromExportedProfile(alloc, http, filesystem_io, profile, context);
             }
-            if (credentialsFromSharedFiles(alloc, filesystem_io, profile, null)) |creds| break :blk creds else |_| {}
+            if (credentialsFromSharedFilesWithContext(alloc, filesystem_io, profile, null, context)) |creds| break :blk creds else |err| switch (err) {
+                error.Timeout, error.Cancelled, error.Canceled, error.OutOfMemory => return err,
+                else => {},
+            }
             try context.check(http.io);
             if (credentialsFromEcsMetadata(alloc, http, filesystem_io, context)) |creds| break :blk creds else |err| switch (err) {
-                error.Timeout, error.Cancelled, error.Canceled => return err,
+                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
                 else => {},
             }
             if (credentialsFromInstanceMetadata(alloc, http, context)) |creds| break :blk creds else |err| switch (err) {
-                error.Timeout, error.Cancelled, error.Canceled => return err,
+                error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
                 else => {},
             }
             return error.MissingAwsCredentials;
         },
     };
+    errdefer credentials.deinit(alloc);
+    try context.check(http.io);
+    return credentials;
 }
 
 fn credentialsFromProfile(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, profile: ProfileCredentialSource, context: RequestContext) !Credentials {
     if (builtin.os.tag != .freestanding and profile.shared_credentials_file == null) {
-        const resolved = try cloud_credentials.resolveAwsProfile(alloc, filesystem_io orelse http.io, profile.name);
+        const resolved = try cloud_credentials.resolveAwsProfileWithContext(alloc, filesystem_io orelse http.io, profile.name, context);
         defer alloc.free(resolved.login_profile);
         if (resolved.requires_export)
             return credentialsFromExportedProfile(alloc, http, filesystem_io, profile.name, context);
     }
-    return credentialsFromSharedFiles(alloc, filesystem_io, profile.name, profile.shared_credentials_file);
+    return credentialsFromSharedFilesWithContext(alloc, filesystem_io, profile.name, profile.shared_credentials_file, context);
 }
 
 fn credentialsFromExportedProfile(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, profile: []const u8, context: RequestContext) !Credentials {
@@ -541,8 +549,12 @@ pub fn testBrowserProfileCredentialExpiration() !void {
 }
 
 fn credentialsFromSharedFiles(alloc: std.mem.Allocator, filesystem_io: ?std.Io, profile: []const u8, explicit_path: ?[]const u8) !Credentials {
-    const path = if (explicit_path) |value| try alloc.dupe(u8, value) else getEnvOwned(alloc, "AWS_SHARED_CREDENTIALS_FILE") orelse blk: {
-        const home = getEnvOwned(alloc, "HOME") orelse return error.MissingAwsCredentials;
+    return credentialsFromSharedFilesWithContext(alloc, filesystem_io, profile, explicit_path, .{});
+}
+
+fn credentialsFromSharedFilesWithContext(alloc: std.mem.Allocator, filesystem_io: ?std.Io, profile: []const u8, explicit_path: ?[]const u8, context: RequestContext) !Credentials {
+    const path = if (explicit_path) |value| try alloc.dupe(u8, value) else (try getEnvOwned(alloc, "AWS_SHARED_CREDENTIALS_FILE")) orelse blk: {
+        const home = (try getEnvOwned(alloc, "HOME")) orelse return error.MissingAwsCredentials;
         defer alloc.free(home);
         break :blk try std.fmt.allocPrint(alloc, "{s}/.aws/credentials", .{home});
     };
@@ -550,7 +562,10 @@ fn credentialsFromSharedFiles(alloc: std.mem.Allocator, filesystem_io: ?std.Io, 
     var io_impl: ?std.Io.Threaded = if (filesystem_io == null) std.Io.Threaded.init(alloc, .{}) else null;
     defer if (io_impl) |*owned| owned.deinit();
     const io = filesystem_io orelse io_impl.?.io();
-    const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch return error.MissingAwsCredentials;
+    const data = @import("controlled_file.zig").readAlloc(alloc, io, path, 1 << 20, context) catch |err| {
+        try context.check(io);
+        return if (err == error.OutOfMemory or err == error.Canceled or err == error.Cancelled or err == error.Timeout) err else error.MissingAwsCredentials;
+    };
     defer alloc.free(data);
     return try parseProfileCredentials(alloc, data, profile);
 }
@@ -600,13 +615,13 @@ fn parseProfileCredentials(alloc: std.mem.Allocator, data: []const u8, profile: 
 }
 
 fn credentialsFromWebIdentityFromEnv(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, region: []const u8, context: RequestContext) !Credentials {
-    const role_arn = getEnvOwned(alloc, "AWS_ROLE_ARN") orelse return error.MissingAwsCredentials;
+    const role_arn = (try getEnvOwned(alloc, "AWS_ROLE_ARN")) orelse return error.MissingAwsCredentials;
     defer alloc.free(role_arn);
-    const token_file = getEnvOwned(alloc, "AWS_WEB_IDENTITY_TOKEN_FILE") orelse return error.MissingAwsCredentials;
+    const token_file = (try getEnvOwned(alloc, "AWS_WEB_IDENTITY_TOKEN_FILE")) orelse return error.MissingAwsCredentials;
     defer alloc.free(token_file);
-    const session_name = getEnvOwned(alloc, "AWS_ROLE_SESSION_NAME") orelse try alloc.dupe(u8, "antfly-bedrock");
+    const session_name = (try getEnvOwned(alloc, "AWS_ROLE_SESSION_NAME")) orelse try alloc.dupe(u8, "antfly-bedrock");
     defer alloc.free(session_name);
-    const sts_endpoint = getEnvOwned(alloc, "AWS_STS_ENDPOINT");
+    const sts_endpoint = try getEnvOwned(alloc, "AWS_STS_ENDPOINT");
     defer if (sts_endpoint) |value| alloc.free(value);
     return try credentialsFromWebIdentity(alloc, http, filesystem_io, region, .{
         .role_arn = role_arn,
@@ -618,7 +633,7 @@ fn credentialsFromWebIdentityFromEnv(alloc: std.mem.Allocator, http: *httpx.Clie
 
 fn credentialsFromWebIdentity(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, region: []const u8, identity: WebIdentityCredentialSource, context: RequestContext) !Credentials {
     try context.check(http.io);
-    const token = try webIdentityTokenFileAlloc(alloc, filesystem_io, identity.token_file);
+    const token = try webIdentityTokenFileAllocWithContext(alloc, filesystem_io, identity.token_file, context);
     defer alloc.free(token);
 
     const sts_endpoint = if (identity.sts_endpoint) |endpoint| try alloc.dupe(u8, endpoint) else try std.fmt.allocPrint(alloc, "https://sts.{s}.amazonaws.com", .{region});
@@ -649,16 +664,22 @@ fn webIdentityTokenFileAlloc(
     filesystem_io: ?std.Io,
     path: []const u8,
 ) ![]u8 {
+    return webIdentityTokenFileAllocWithContext(alloc, filesystem_io, path, .{});
+}
+
+fn webIdentityTokenFileAllocWithContext(alloc: std.mem.Allocator, filesystem_io: ?std.Io, path: []const u8, context: RequestContext) ![]u8 {
     var io_impl: ?std.Io.Threaded = if (filesystem_io == null) std.Io.Threaded.init(alloc, .{}) else null;
     defer if (io_impl) |*owned| owned.deinit();
     const io = filesystem_io orelse io_impl.?.io();
-    return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch
-        return error.MissingAwsCredentials;
+    return @import("controlled_file.zig").readAlloc(alloc, io, path, 1 << 20, context) catch |err| {
+        try context.check(io);
+        return if (err == error.OutOfMemory or err == error.Canceled or err == error.Cancelled or err == error.Timeout) err else error.MissingAwsCredentials;
+    };
 }
 
 fn credentialsFromEcsMetadata(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, context: RequestContext) !Credentials {
-    const full_uri = getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
-    const relative_uri = if (full_uri == null) getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") else null;
+    const full_uri = try getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    const relative_uri = if (full_uri == null) (try getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")) else null;
     defer if (full_uri) |value| alloc.free(value);
     defer if (relative_uri) |value| alloc.free(value);
 
@@ -670,7 +691,7 @@ fn credentialsFromEcsMetadata(alloc: std.mem.Allocator, http: *httpx.Client, fil
         return error.MissingAwsCredentials;
     defer alloc.free(url);
 
-    const auth_token = containerAuthorizationToken(alloc, filesystem_io);
+    const auth_token = try containerAuthorizationToken(alloc, filesystem_io, context);
     defer if (auth_token) |value| alloc.free(value);
     const headers = if (auth_token) |token| &[_]HeaderPair{.{ "authorization", token }} else &[_]HeaderPair{};
     var resp = try credentialHttpRequest(http, context, .GET, url, .{ .headers = headers });
@@ -682,22 +703,22 @@ fn credentialsFromEcsMetadata(alloc: std.mem.Allocator, http: *httpx.Client, fil
 
 fn credentialsFromInstanceMetadata(alloc: std.mem.Allocator, http: *httpx.Client, context: RequestContext) !Credentials {
     try context.check(http.io);
-    if (getEnvOwned(alloc, "AWS_EC2_METADATA_DISABLED")) |disabled| {
+    if (try getEnvOwned(alloc, "AWS_EC2_METADATA_DISABLED")) |disabled| {
         defer alloc.free(disabled);
         if (std.ascii.eqlIgnoreCase(disabled, "true")) return error.MissingAwsCredentials;
     }
-    const endpoint = getEnvOwned(alloc, "AWS_EC2_METADATA_SERVICE_ENDPOINT") orelse try alloc.dupe(u8, imds_default_endpoint);
+    const endpoint = (try getEnvOwned(alloc, "AWS_EC2_METADATA_SERVICE_ENDPOINT")) orelse try alloc.dupe(u8, imds_default_endpoint);
     defer alloc.free(endpoint);
     const base = try endpointBaseAlloc(alloc, endpoint);
     defer alloc.free(base);
 
     const token = imdsToken(alloc, http, base, context) catch |err| switch (err) {
-        error.Timeout, error.Cancelled, error.Canceled => return err,
+        error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
         else => null,
     };
     defer if (token) |value| alloc.free(value);
     if (token == null) {
-        if (getEnvOwned(alloc, "AWS_EC2_METADATA_V1_DISABLED")) |disabled| {
+        if (try getEnvOwned(alloc, "AWS_EC2_METADATA_V1_DISABLED")) |disabled| {
             defer alloc.free(disabled);
             if (std.ascii.eqlIgnoreCase(disabled, "true")) return error.MissingAwsCredentials;
         }
@@ -735,18 +756,25 @@ fn imdsToken(alloc: std.mem.Allocator, http: *httpx.Client, endpoint: []const u8
     return try alloc.dupe(u8, std.mem.trim(u8, body, " \t\r\n"));
 }
 
-fn containerAuthorizationToken(alloc: std.mem.Allocator, filesystem_io: ?std.Io) ?[]u8 {
-    if (getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN")) |token| return token;
-    const token_file = getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") orelse return null;
+fn containerAuthorizationToken(alloc: std.mem.Allocator, filesystem_io: ?std.Io, context: RequestContext) !?[]u8 {
+    if (try getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN")) |token| return token;
+    const token_file = (try getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")) orelse return null;
     defer alloc.free(token_file);
-    return containerAuthorizationTokenFileAlloc(alloc, filesystem_io, token_file) catch null;
+    return containerAuthorizationTokenFileAllocWithContext(alloc, filesystem_io, token_file, context) catch |err| switch (err) {
+        error.Timeout, error.Cancelled, error.Canceled, error.OutOfMemory => return err,
+        else => null,
+    };
 }
 
 fn containerAuthorizationTokenFileAlloc(alloc: std.mem.Allocator, filesystem_io: ?std.Io, token_file: []const u8) ![]u8 {
+    return containerAuthorizationTokenFileAllocWithContext(alloc, filesystem_io, token_file, .{});
+}
+
+fn containerAuthorizationTokenFileAllocWithContext(alloc: std.mem.Allocator, filesystem_io: ?std.Io, token_file: []const u8, context: RequestContext) ![]u8 {
     var io_impl: ?std.Io.Threaded = if (filesystem_io == null) std.Io.Threaded.init(alloc, .{}) else null;
     defer if (io_impl) |*owned| owned.deinit();
     const io = filesystem_io orelse io_impl.?.io();
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, token_file, alloc, .limited(1 << 20));
+    const raw = try @import("controlled_file.zig").readAlloc(alloc, io, token_file, 1 << 20, context);
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == raw.len) return raw;
     const out = alloc.dupe(u8, trimmed) catch |err| {
@@ -871,12 +899,12 @@ pub fn unixSecondsFromTimestamp(timestamp: std.Io.Timestamp) !u64 {
     return @intCast(@divTrunc(nanoseconds, std.time.ns_per_s));
 }
 
-fn getEnvOwned(alloc: std.mem.Allocator, name: [:0]const u8) ?[]u8 {
+fn getEnvOwned(alloc: std.mem.Allocator, name: [:0]const u8) !?[]u8 {
     if (!builtin.link_libc) return null;
     const value = std.c.getenv(name) orelse return null;
     const text = std.mem.span(value);
     if (text.len == 0) return null;
-    return alloc.dupe(u8, text) catch null;
+    return try alloc.dupe(u8, text);
 }
 
 pub fn testSharedCredentialsProfileParser() !void {
@@ -1083,6 +1111,13 @@ test "credential cache shutdown waits for an in-flight refresh" {
     try std.testing.expect(!cache.refreshing);
     try std.testing.expect(cache.cached == null);
     try std.testing.expectError(error.CredentialCacheClosed, cache.bindIo(io));
+}
+
+test "AWS credential discovery preserves HTTP allocation failure" {
+    var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var http = httpx.Client.initWithConfig(denied.allocator(), std.testing.io, .{ .base_url = "http://127.0.0.1" });
+    defer http.deinit();
+    try std.testing.expectError(error.OutOfMemory, credentialHttpRequest(&http, .{}, .GET, "/credentials", .{}));
 }
 
 test "AWS credential files use supplied filesystem authority" {

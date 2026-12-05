@@ -68,6 +68,10 @@ pub const RequestControl = struct {
         if (self.deadline_ns) |deadline| if (platform.time.monotonicNs() >= deadline) return error.Timeout;
     }
 
+    pub fn checkFileRead(self: RequestControl, _: std.Io) !void {
+        try self.check();
+    }
+
     fn waitForRefresh(self: RequestControl, io: ?std.Io) !void {
         try self.check();
         if (io) |lane| try lane.sleep(.fromMilliseconds(1), .awake) else platform.time.yieldNow();
@@ -614,7 +618,7 @@ pub const CachedTokenSource = struct {
         try control.check();
         const raw = if (account.subject_token_file) |path| blk: {
             const io = self.filesystem_io orelse return error.MissingIoRuntime;
-            break :blk try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1024 * 1024));
+            break :blk try credential_identity.controlled_file.readAlloc(alloc, io, path, 1024 * 1024, control);
         } else if (account.subject_token_url) |url| blk: {
             var response = try self.requestWithControl(
                 alloc,
@@ -720,11 +724,14 @@ pub const CredentialManager = struct {
     fn loadSource(self: *CredentialManager, credentials_path: ?[]const u8, scope: []const u8, control: RequestControl) !*CachedTokenSource {
         try control.check();
         var cfg = (if (credentials_path) |path|
-            configFromFileAlloc(self.alloc, path, scope)
+            configFromFileAllocWithIoAndControl(self.alloc, path, scope, null, control)
         else
-            configFromEnvAlloc(self.alloc, scope)) catch |err| {
+            configFromEnvWithIoAndControlAlloc(self.alloc, scope, null, control)) catch |err| {
             try control.check();
-            return if (err == error.OutOfMemory) err else error.MissingGoogleCredentials;
+            return switch (@as(anyerror, err)) {
+                error.OutOfMemory, error.Cancelled, error.Canceled, error.Timeout => err,
+                else => error.MissingGoogleCredentials,
+            };
         };
         errdefer cfg.deinit(self.alloc);
         try control.check();
@@ -1043,12 +1050,20 @@ pub fn configFromFileAlloc(alloc: Allocator, path: []const u8, scope: []const u8
 }
 
 pub fn configFromFileAllocWithIo(alloc: Allocator, path: []const u8, scope: []const u8, shared_io: ?std.Io) !Config {
+    return configFromFileAllocWithIoAndControl(alloc, path, scope, shared_io, .{});
+}
+
+pub fn configFromFileAllocWithIoAndControl(alloc: Allocator, path: []const u8, scope: []const u8, shared_io: ?std.Io, control: RequestControl) !Config {
+    try control.check();
     var io_impl: ?std.Io.Threaded = if (shared_io == null) std.Io.Threaded.init(std.heap.page_allocator, .{}) else null;
     defer if (io_impl) |*owned| owned.deinit();
     const io = shared_io orelse io_impl.?.io();
-    const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(4 * 1024 * 1024));
+    const raw = try credential_identity.controlled_file.readAlloc(alloc, io, path, 4 * 1024 * 1024, control);
     defer alloc.free(raw);
-    return try configFromJsonAlloc(alloc, raw, scope);
+    var cfg = try configFromJsonAlloc(alloc, raw, scope);
+    errdefer cfg.deinit(alloc);
+    try control.check();
+    return cfg;
 }
 
 fn configFromJsonAlloc(alloc: Allocator, raw: []const u8, scope: []const u8) !Config {
@@ -1103,18 +1118,31 @@ pub fn configFromEnvAlloc(alloc: Allocator, scope: []const u8) !Config {
 }
 
 pub fn configFromEnvWithIoAlloc(alloc: Allocator, scope: []const u8, filesystem_io: ?std.Io) !Config {
+    return configFromEnvWithIoAndControlAlloc(alloc, scope, filesystem_io, .{});
+}
+
+pub fn configFromEnvWithIoAndControlAlloc(alloc: Allocator, scope: []const u8, filesystem_io: ?std.Io, control: RequestControl) !Config {
+    try control.check();
+    var cfg = try configFromEnvOnce(alloc, scope, filesystem_io, control);
+    errdefer cfg.deinit(alloc);
+    try control.check();
+    return cfg;
+}
+
+fn configFromEnvOnce(alloc: Allocator, scope: []const u8, filesystem_io: ?std.Io, control: RequestControl) !Config {
     if (try envOwned(alloc, "GOOGLE_SERVICE_ACCOUNT_JSON")) |json| {
         defer alloc.free(json);
-        const account = try parseServiceAccountJsonAlloc(alloc, json);
+        var account = try parseServiceAccountJsonAlloc(alloc, json);
+        errdefer account.deinit(alloc);
         return try configFromServiceAccountAlloc(alloc, account, scope);
     }
     if (try envOwned(alloc, "GOOGLE_APPLICATION_CREDENTIALS")) |path| {
         defer alloc.free(path);
-        return try configFromFileAllocWithIo(alloc, path, scope, filesystem_io);
+        return try configFromFileAllocWithIoAndControl(alloc, path, scope, filesystem_io, control);
     }
     if (try defaultAdcPathAlloc(alloc)) |path| {
         defer alloc.free(path);
-        if (configFromFileAllocWithIo(alloc, path, scope, filesystem_io)) |cfg| {
+        if (configFromFileAllocWithIoAndControl(alloc, path, scope, filesystem_io, control)) |cfg| {
             return cfg;
         } else |err| switch (err) {
             error.FileNotFound => {},
@@ -1130,19 +1158,33 @@ pub fn projectIdFromDefaultCredentialsAlloc(alloc: Allocator) !?[]u8 {
 }
 
 pub fn projectIdFromDefaultCredentialsAllocWithControl(alloc: Allocator, control: RequestControl) !?[]u8 {
+    return projectIdFromDefaultCredentialsAllocWithIoAndControl(alloc, null, control);
+}
+
+pub fn projectIdFromDefaultCredentialsAllocWithIoAndControl(alloc: Allocator, io: ?std.Io, control: RequestControl) !?[]u8 {
     try control.check();
-    if ((try envOwned(alloc, "GOOGLE_CLOUD_PROJECT")) orelse (try envOwned(alloc, "GCLOUD_PROJECT"))) |value| return value;
-    var cfg = configFromEnvAlloc(alloc, default_scope) catch return null;
+    if ((try envOwned(alloc, "GOOGLE_CLOUD_PROJECT")) orelse (try envOwned(alloc, "GCLOUD_PROJECT"))) |value| {
+        errdefer alloc.free(value);
+        try control.check();
+        return value;
+    }
+    var cfg = configFromEnvWithIoAndControlAlloc(alloc, default_scope, io, control) catch |err| {
+        try control.check();
+        return switch (@as(anyerror, err)) {
+            error.OutOfMemory, error.Cancelled, error.Canceled, error.Timeout => err,
+            else => null,
+        };
+    };
     defer cfg.deinit(alloc);
-    return switch (cfg.credentials) {
+    const result: ?[]u8 = switch (cfg.credentials) {
         .service_account => if (cfg.projectId()) |value| try alloc.dupe(u8, value) else null,
         .authorized_user, .external_account => null,
         .metadata => |metadata| blk: {
-            var transport = HttpxTransport.init(alloc, null) catch break :blk null;
+            var transport = try HttpxTransport.init(alloc, io);
             defer transport.deinit();
             var response = HttpxTransport.request(&transport, alloc, .GET, metadata.project_id_url, &.{.{ "Metadata-Flavor", "Google" }}, null, null, control) catch |err| {
                 try control.check();
-                if (err == error.Cancelled or err == error.Timeout) return err;
+                if (err == error.Cancelled or err == error.Canceled or err == error.Timeout or err == error.OutOfMemory) return err;
                 break :blk null;
             };
             defer response.deinit(alloc);
@@ -1151,12 +1193,22 @@ pub fn projectIdFromDefaultCredentialsAllocWithControl(alloc: Allocator, control
             break :blk if (project.len > 0) try alloc.dupe(u8, project) else null;
         },
     };
+    errdefer if (result) |value| alloc.free(value);
+    try control.check();
+    return result;
 }
 
 pub fn projectIdFromFileAlloc(alloc: Allocator, path: []const u8) !?[]u8 {
-    var cfg = try configFromFileAlloc(alloc, path, default_scope);
+    return projectIdFromFileAllocWithIoAndControl(alloc, path, null, .{});
+}
+
+pub fn projectIdFromFileAllocWithIoAndControl(alloc: Allocator, path: []const u8, io: ?std.Io, control: RequestControl) !?[]u8 {
+    var cfg = try configFromFileAllocWithIoAndControl(alloc, path, default_scope, io, control);
     defer cfg.deinit(alloc);
-    return if (cfg.projectId()) |value| try alloc.dupe(u8, value) else null;
+    const result = if (cfg.projectId()) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (result) |value| alloc.free(value);
+    try control.check();
+    return result;
 }
 
 /// Compatibility alias. New code should use projectIdFromDefaultCredentialsAlloc.
@@ -1732,4 +1784,33 @@ test "google auth refresh followers use valid tokens and await expired ones" {
     try std.testing.expectEqualStrings("fresh", try follower.await(io));
     try std.testing.expectEqualStrings("fresh", try owner.await(io));
     try std.testing.expectEqual(@as(usize, 1), gate.calls.load(.monotonic));
+}
+
+test "google credential file discovery checks the request after local parsing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(io, .{ .sub_path = "adc", .data =
+        \\{"type":"authorized_user","client_id":"client","client_secret":"secret","refresh_token":"refresh"}
+    });
+    const path = try dir.dir.realPathFileAlloc(io, "adc", a);
+    defer a.free(path);
+    const Gate = struct {
+        calls: usize = 0,
+        refuse_at: usize = std.math.maxInt(usize),
+        fn probe(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            return self.calls >= self.refuse_at;
+        }
+    };
+    var gate: Gate = .{};
+    const control: RequestControl = .{ .cancellation = .{ .ptr = &gate, .is_cancelled_fn = Gate.probe } };
+    var parsed = try configFromFileAllocWithIoAndControl(a, path, default_scope, io, control);
+    parsed.deinit(a);
+    gate.refuse_at = gate.calls;
+    gate.calls = 0;
+    try std.testing.expectError(error.Cancelled, configFromFileAllocWithIoAndControl(a, path, default_scope, io, control));
+    try std.testing.expectError(error.Timeout, projectIdFromFileAllocWithIoAndControl(a, path, io, .{ .deadline_ns = 0 }));
 }

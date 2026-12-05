@@ -15,7 +15,6 @@
 
 """Exercise coordinated SQL writes with stock PostgreSQL logical replication."""
 
-import json
 import os
 import shutil
 import subprocess
@@ -29,38 +28,8 @@ import pytest
 import requests
 from helpers import wait_until
 from port_reservations import find_free_port
-from test_backup_restore import ThreeByThreeBackupCluster
+from test_backup_restore import PgwireBackupCluster
 from test_standalone_trusted_principal import _token
-
-
-class PgwireFailoverCluster(ThreeByThreeBackupCluster):
-    def __init__(self, binary, spool_config):
-        self.spool_config = spool_config
-        super().__init__(binary)
-
-    def _write_config(self):
-        super()._write_config()
-        self.pgwire_ports = self.port_reservations.reserve_many(3)
-        self.data_configs = []
-        for index, port in enumerate(self.pgwire_ports):
-            config = json.loads(self.config_path.read_text())
-            config["pgwire"] = {
-                "enabled": True,
-                "bind_port": port,
-                "replication_publication": "changes",
-                "replication_spool": self.spool_config,
-            }
-            path = self.root / f"pgwire-data-{index}.json"
-            path.write_text(json.dumps(config))
-            self.data_configs.append(path)
-
-    def _data_listener_ports(self, index):
-        return (*super()._data_listener_ports(index), self.pgwire_ports[index])
-
-    def _data_command(self, index):
-        command = super()._data_command(index)
-        command[command.index("--config") + 1] = str(self.data_configs[index])
-        return [*command, "--auth", "true"]
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -386,7 +355,10 @@ def test_pg_recvlogical_resume_after_restart(
         )
         monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
         monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", issuer)
-        server = PgwireFailoverCluster(binary, spool_config)
+        server = PgwireBackupCluster(
+            binary,
+            {"replication_publication": "changes", "replication_spool": spool_config},
+        )
         connection[3] = str(server.pgwire_ports[0])
         connection[5] = "__antfly_trusted_principal__"
         env["PGPASSWORD"] = _token(secret, issuer=issuer, subject="admin", admin=True)

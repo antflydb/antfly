@@ -1435,10 +1435,12 @@ pub const StreamingEncoder = struct {
     }
 
     fn setBlockSmallest(self: *StreamingEncoder, entry: Entry) !void {
+        const namespace = if (entry.namespace_name) |name| try self.allocator.dupe(u8, name) else null;
+        errdefer if (namespace) |name| self.allocator.free(name);
+        const key = try self.allocator.dupe(u8, entry.key);
         self.clearBlockSmallest();
-        self.block_smallest_namespace_name = if (entry.namespace_name) |name| try self.allocator.dupe(u8, name) else null;
-        errdefer if (self.block_smallest_namespace_name) |name| self.allocator.free(name);
-        self.block_smallest_key = try self.allocator.dupe(u8, entry.key);
+        self.block_smallest_namespace_name = namespace;
+        self.block_smallest_key = key;
     }
 
     fn clearBlockSmallest(self: *StreamingEncoder) void {
@@ -4001,9 +4003,9 @@ test "streaming table largest bounds clean up allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
-test "streaming table unnamed block publication cleans up allocation failures" {
+test "streaming table block publication cleans up allocation failures" {
     const Fixture = struct {
-        fn run(allocator: std.mem.Allocator) !void {
+        fn run(allocator: std.mem.Allocator, namespace: ?[]const u8) !void {
             var sink_impl = MemoryTableSink.init(std.testing.allocator);
             defer sink_impl.deinit();
             var sink = sink_impl.sink();
@@ -4011,7 +4013,7 @@ test "streaming table unnamed block publication cleans up allocation failures" {
             defer encoder.deinit();
             const value = @as([(default_block_size / 2)]u8, @splat('v'));
             for ([_][]const u8{ "", "aaaaaaaaaaaaaaaaaaaa", "b", "cc" }) |key| {
-                try encoder.appendEntry(.{ .key = key, .value = &value });
+                try encoder.appendEntry(.{ .namespace_name = namespace, .key = key, .value = &value });
             }
             var result = try encoder.finish();
             defer result.filter.deinit(allocator);
@@ -4019,7 +4021,8 @@ test "streaming table unnamed block publication cleans up allocation failures" {
             try std.testing.expectEqual(@as(usize, 4), encoder.blocks.items.len);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    for ([_]?[]const u8{ null, "docs" }) |namespace|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{namespace});
 }
 
 test "table file prefix full decoder reconstructs into output without key scratch" {

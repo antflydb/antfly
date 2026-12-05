@@ -29,6 +29,9 @@ pub const Pager = struct {
         live: bool = true,
         fresh: bool = true,
         busy: bool = false,
+        retiring: bool = false,
+        idle: bool = false,
+        pin_calls: usize = 0,
         previous: ?usize = null,
         next: ?usize = null,
     };
@@ -62,7 +65,9 @@ pub const Pager = struct {
             const page = &owner.pages.items[self.id];
             std.debug.assert(page.live and page.pins != 0 and !page.busy);
             page.pins -= 1;
-            if (page.pins == 0) owner.addIdle(self.id);
+            if (page.retiring) {
+                owner.finishRetirement(self.id);
+            } else if (page.pins == 0) owner.addIdle(self.id);
             owner.changed.broadcast(io);
         }
     };
@@ -70,6 +75,7 @@ pub const Pager = struct {
     // and retired slots never require directory-wide searches.
     fn addIdle(self: *Pager, id: usize) void {
         const page = &self.pages.items[id];
+        page.idle = true;
         page.previous = self.idle_tail;
         page.next = null;
         if (self.idle_tail) |tail| self.pages.items[tail].next = id else self.idle_head = id;
@@ -77,6 +83,7 @@ pub const Pager = struct {
     }
     fn removeIdle(self: *Pager, id: usize) void {
         const page = &self.pages.items[id];
+        page.idle = false;
         if (page.previous) |previous| self.pages.items[previous].next = page.next else self.idle_head = page.next;
         if (page.next) |next| self.pages.items[next].previous = page.previous else self.idle_tail = page.previous;
         page.previous = null;
@@ -130,9 +137,10 @@ pub const Pager = struct {
         defer {
             self.pages.items[id].busy = false;
             self.inflight -= 1;
+            self.finishRetirement(id);
             self.changed.broadcast(self.manager.io);
         }
-        errdefer self.addIdle(id);
+        errdefer if (!self.pages.items[id].retiring) self.addIdle(id);
         try self.manager.check();
         const data = self.pages.items[id].data.?;
         if (self.pages.items[id].dirty) {
@@ -151,8 +159,15 @@ pub const Pager = struct {
         try self.manager.check();
         try self.mutex.lock(io);
         defer self.mutex.unlock(io);
-        if (id >= self.pages.items.len or !self.pages.items[id].live) return error.InvalidSqlSpill;
-        while (self.pages.items[id].busy) try self.changed.wait(io, &self.mutex);
+        if (id >= self.pages.items.len or !self.pages.items[id].live or self.pages.items[id].retiring) return error.InvalidSqlSpill;
+        // A waiter keeps the directory slot alive across eviction and wakeup.
+        self.pages.items[id].pin_calls += 1;
+        defer {
+            self.pages.items[id].pin_calls -= 1;
+            self.finishRetirement(id);
+        }
+        while (self.pages.items[id].busy and !self.pages.items[id].retiring) try self.changed.wait(io, &self.mutex);
+        if (self.pages.items[id].retiring) return error.InvalidSqlSpill;
         if (self.pages.items[id].data == null) {
             self.pages.items[id].busy = true;
             self.inflight += 1;
@@ -164,6 +179,7 @@ pub const Pager = struct {
             while (self.resident +| page_bytes > self.limit or
                 (if (@import("memory_budget.zig").headroom(self.manager.allocator())) |available| available < page_bytes + 4096 else false))
             {
+                if (self.pages.items[id].retiring) return error.InvalidSqlSpill;
                 if (!try self.evict()) {
                     if (self.transfers != 0) {
                         try self.changed.wait(io, &self.mutex);
@@ -186,6 +202,7 @@ pub const Pager = struct {
                 @memset(data, 0);
                 self.pages.items[id].dirty = true;
             }
+            if (self.pages.items[id].retiring) return error.InvalidSqlSpill;
             self.pages.items[id].data = data;
             self.pages.items[id].fresh = false;
         } else if (self.pages.items[id].pins == 0) self.removeIdle(id);
@@ -197,15 +214,21 @@ pub const Pager = struct {
     }
     pub fn retire(self: *Pager, id: usize) void {
         const io = self.manager.io;
-        const protection = io.swapCancelProtection(.blocked);
-        defer _ = io.swapCancelProtection(protection);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        while (self.pages.items[id].busy) self.changed.wait(io, &self.mutex) catch unreachable;
         const page = &self.pages.items[id];
-        std.debug.assert(page.live and page.pins == 0);
+        std.debug.assert(page.live and !page.retiring);
+        page.retiring = true;
+        if (page.idle) self.removeIdle(id);
+        self.finishRetirement(id);
+        self.changed.broadcast(io);
+    }
+
+    // Transfers, waiting pins, and outstanding leases all own this slot.
+    fn finishRetirement(self: *Pager, id: usize) void {
+        const page = &self.pages.items[id];
+        if (!page.retiring or page.busy or page.pins != 0 or page.pin_calls != 0) return;
         if (page.data) |data| {
-            self.removeIdle(id);
             self.manager.allocator().free(data);
             self.resident -= page_bytes;
         }
@@ -495,4 +518,48 @@ test "SQL execution pager directory work is linear and disk transfers permit res
     for (ids) |id| pager.retire(id);
     for (&ids) |*id| id.* = try pager.create();
     try std.testing.expectEqual(@as(usize, ids.len), pager.pages.items.len);
+}
+
+test "SQL execution pager retires a slot during dirty transfer and reuses it only after completion" {
+    const Probe = struct {
+        pager: *Pager = undefined,
+        pending: ?usize = null,
+        intervening: ?usize = null,
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const id = self.pending orelse return;
+            if (self.pager.file_mutex.tryLock()) {
+                self.pager.file_mutex.unlock(self.pager.manager.io);
+                return;
+            }
+            self.pending = null;
+            self.pager.retire(id);
+            try std.testing.expectError(error.InvalidSqlSpill, self.pager.pin(id, false));
+            self.intervening = try self.pager.create();
+            try std.testing.expect(self.intervening.? != id);
+        }
+    };
+    var probe: Probe = .{};
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = &probe, .checkpoint = Probe.check };
+    defer manager.deinit();
+    var pager: Pager = .{ .manager = &manager, .limit = page_bytes };
+    defer pager.deinit();
+    probe.pager = &pager;
+    const first = try pager.create();
+    const next = try pager.create();
+    const dirty = try pager.pin(first, true);
+    dirty.data[0] = 42;
+    dirty.release();
+    probe.pending = first;
+    {
+        const survivor = try pager.pin(next, true);
+        defer survivor.release();
+        try std.testing.expect(probe.intervening != null);
+        try std.testing.expectEqual(first, try pager.create());
+        pager.retire(first);
+        pager.retire(probe.intervening.?);
+        pager.retire(next);
+        try std.testing.expectEqual(page_bytes, pager.resident);
+    }
+    try std.testing.expectEqual(@as(usize, 0), pager.resident);
 }
