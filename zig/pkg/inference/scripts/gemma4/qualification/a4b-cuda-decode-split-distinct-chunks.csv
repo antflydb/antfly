@@ -1,0 +1,4 @@
+requested_chunk,tokens,decode_ms,process_s,stock_prefix,stock_positions,generated_i32le_sha256,warp_split_activation_logged,persistent_replays
+128,128,1687,8.40006,81,105,5b62ab3b3e4d7117c57235cd6fc6dea3820390ea612b0d6ac3942962c31174cf,True,123
+256,128,1702,8.4053,81,105,5b62ab3b3e4d7117c57235cd6fc6dea3820390ea612b0d6ac3942962c31174cf,True,123
+512,128,1832,8.34926,63,64,42a24f8c4d824aef5ca6dbc56be607176b9c07681b41977a342166f9ab575581,True,123
