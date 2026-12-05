@@ -10122,6 +10122,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.uploadFloat32(data, shape);
     }
 
+    /// The buffer is fresh and unpublished until every BF16 word has been
+    /// widened. Only the F32 Metal allocation survives the upload.
+    pub fn uploadBf16AsSharedF32(self: *MetalCompute, tensor: *const tensor_mod.Tensor) !CT {
+        if (tensor.dtype != .bf16 or tensor.shape.len > metal_tensor_mod.max_dims) return error.InvalidTensorShape;
+        const count = try tensor.denseElementCount();
+        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
+        var dims: [metal_tensor_mod.max_dims]i32 = undefined;
+        for (tensor.shape, 0..) |dim, i| dims[i] = std.math.cast(i32, dim) orelse return error.InvalidTensorShape;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
+        var device = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, @ptrCast(runtime), bytes, .shared, dims[0..tensor.shape.len]);
+        errdefer self.retireFailedWorkspaceTensor(&device);
+        const mapped = metal_runtime.termite_metal_buffer_contents(device.deviceHandle()) orelse return error.InvalidPhysicalAllocation;
+        const words: [*]f32 = @ptrCast(@alignCast(mapped));
+        tensor_mod.widenBf16LittleEndian(tensor.data, words[0..count]);
+        @import("../execution/transfer_audit.zig").upload(bytes);
+        return self.ctFromOwnedMetalTensor(device);
+    }
+
     fn uploadFloat32(self: *MetalCompute, data: []const f32, shape: []const i32) !?CT {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (shape.len > metal_tensor_mod.max_dims) return error.InvalidTensorShape;
@@ -57381,6 +57399,36 @@ test "metal_compute: K V cache append preserves history across geometry declines
     try std.testing.expect(try compute.updateBackendKvLayerCache(key, &.{ 9, 10, 11 }, &.{ 12, 13, 14 }, 3, 3, 0, 1, 1));
     try std.testing.expectEqualSlices(f32, &.{ 9, 10, 11 }, try entry.k.toHostSlice());
     try std.testing.expectEqualSlices(f32, &.{ 12, 13, 14 }, try entry.v.toHostSlice());
+}
+
+test "fresh shared BF16 weight widening preserves bits and unwinds failed publication" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const Probe = struct {
+        fn run(allocator: std.mem.Allocator, target: *MetalCompute) !void {
+            const previous = target.allocator;
+            target.allocator = allocator;
+            defer target.allocator = previous;
+            const values = [_]u16{ 0x8000, 0, 1, 0x3f80, 0xbf81, 0x7f80, 0xff80, 0x7fc1, 0x0041, 0x4321 };
+            var bytes: [values.len * 2]u8 = undefined;
+            for (values, 0..) |value, i| std.mem.writeInt(u16, bytes[2 * i ..][0..2], value, .little);
+            const source = tensor_mod.Tensor{ .data = &bytes, .dtype = .bf16, .shape = &.{ 2, 5 }, .name = "weight", .allocator = allocator, .owns_shape = false, .owns_data = false };
+            const weight = try target.uploadBf16AsSharedF32(&source);
+            const backend = target.computeBackend();
+            defer backend.free(weight);
+            @memset(&bytes, 0xaa);
+            const output = try backend.toFloat32(weight, allocator);
+            defer allocator.free(output);
+            try std.testing.expectEqual(values.len, output.len);
+            for (values, output) |value, widened| try std.testing.expectEqual(@as(u32, value) << 16, @as(u32, @bitCast(widened)));
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Probe.run, .{compute});
 }
 
 test "Metal source BF16 rounding preserves shape and rounds ties to even" {

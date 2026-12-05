@@ -95,7 +95,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             self.* = .{ .allocator = a, .store = gguf.tensorStore(), .memory = undefined, .hosted = undefined, .device = undefined, .weights = undefined };
             self.store.preserveFileCacheOnDeinit();
             errdefer self.store.deinit();
-            self.memory = try diffusion.CheckpointMemory.inspect(self.store);
+            self.memory = try diffusion.CheckpointMemory.inspect(self.store, backend_kind);
             if (backend_kind == .metal) self.hosted = .{ .allocator = a, .prefix = "", .lazy_weights = .empty };
             errdefer if (backend_kind == .metal) self.hosted.lazy_weights.deinit(a);
             self.device = if (backend_kind == .metal) try Device.init(a, &self.hosted, null) else try Device.init(a);

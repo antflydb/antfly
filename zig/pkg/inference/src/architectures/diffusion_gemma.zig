@@ -107,6 +107,10 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     var loaded = try source.getTensor(name);
     defer loaded.deinit();
     if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
+    if (@import("build_options").enable_metal and cb.kind() == .metal and loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight")) {
+        const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        return compute.uploadBf16AsSharedF32(&loaded.tensor);
+    }
     return uploadWeightF32(cb, allocator, &loaded.tensor);
 }
 

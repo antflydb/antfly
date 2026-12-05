@@ -801,7 +801,7 @@ pub fn estimateBaseModelLoadAdmission(
         const store = gguf.tensorStore();
         store.preserveFileCacheOnDeinit();
         defer store.deinit();
-        const checkpoint = try @import("../pipelines/block_diffusion.zig").CheckpointMemory.inspect(store);
+        const checkpoint = try @import("../pipelines/block_diffusion.zig").CheckpointMemory.inspect(store, backend_runtime.backend);
         var host = checkpoint.host_weights;
         var backend = checkpoint.backend_weights;
         if (man.gguf_projector_path) |path| {

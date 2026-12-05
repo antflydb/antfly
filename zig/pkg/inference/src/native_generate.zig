@@ -8323,7 +8323,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     if (opts.print_prompt_token_ids and media_inputs.video == null) print("prompt_token_ids: {any}\n", .{ids});
 
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
-    var plan = try pipeline.estimateTextMemory(store, cfg, reserved_prompt, aligned_output);
+    var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
     plan.host_weights +|= media_inputs.host_bytes;
     plan.backend_weights +|= media_inputs.backend_bytes;
     plan.request.scratch_bytes +|= media_inputs.workspace_bytes;

@@ -185,7 +185,7 @@ pub const CheckpointMemory = struct {
     expert_slice: usize,
     vocab: usize,
 
-    pub fn inspect(store: @import("../models/tensor_store.zig").TensorStore) !CheckpointMemory {
+    pub fn inspect(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType) !CheckpointMemory {
         const file = store.ggufFile() orelse return error.InvalidCheckpoint;
         var dense: usize = 0;
         var largest_upload: usize = 0;
@@ -207,9 +207,12 @@ pub const CheckpointMemory = struct {
                 expert = @max(expert, size / @as(usize, @intCast(t.dimensions[2])));
             } else {
                 dense = try std.math.add(usize, dense, size);
-                largest_upload = @max(largest_upload, size);
-                if (@import("build_options").enable_cuda and t.tensor_type == .known and t.tensor_type.known == .BF16)
-                    compact_upload = @max(compact_upload, size / 2);
+                const bf16 = t.tensor_type == .known and t.tensor_type.known == .BF16;
+                // CUDA widens compact BF16 on-device. Metal initializes the
+                // token table directly in its final shared F32 allocation.
+                if (bf16 and backend == .cuda) compact_upload = @max(compact_upload, size / 2);
+                const direct_table = bf16 and (backend == .metal or backend == .cuda) and std.mem.eql(u8, t.name, "token_embd.weight");
+                if (!direct_table) largest_upload = @max(largest_upload, size);
             }
             if (std.mem.eql(u8, t.name, "token_embd.weight") and t.dimensions.len == 2) vocab = @intCast(t.dimensions[1]);
         }
@@ -249,8 +252,8 @@ pub const CheckpointMemory = struct {
 
 /// CLI admission spans upload and generation. A resident session can reserve
 /// request workspace separately after the one-time upload buffers retire.
-pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
-    const checkpoint = try CheckpointMemory.inspect(store);
+pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
+    const checkpoint = try CheckpointMemory.inspect(store, backend);
     var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output);
     request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
     request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
