@@ -91,7 +91,9 @@ def weight_reader(path):
 
 
 @torch.inference_mode()
-def capture(config, weight, ids, device, layer_output_dir=None, layer_index=None):
+def capture(
+    config, weight, ids, device, layer_output_dir=None, layer_index=None, media=None
+):
     config._attn_implementation = "eager"
     config._experts_implementation = "grouped_mm"
     if any(t.ndim != 2 or t.shape[0] != 1 or t.dtype != torch.int64 for t in ids):
@@ -123,6 +125,21 @@ def capture(config, weight, ids, device, layer_output_dir=None, layer_index=None
         ),
         diagonal=1,
     )
+    if media is not None:
+        placeholder, rows = media
+        slots = (ids[0] == placeholder).to(device)
+        count = int(slots.sum())
+        if not count or rows.shape != (count, config.hidden_size):
+            raise ValueError(
+                "projected rows must match every media placeholder in order"
+            )
+        hidden[0][slots] = rows.to(device=device, dtype=hidden[0].dtype)
+        if config.use_bidirectional_attention == "vision":
+            groups = model.get_block_sequence_ids_for_mask(slots.long(), device)
+            same_span = (groups[:, :, None] == groups[:, None, :]) & (
+                groups[:, :, None] >= 0
+            )
+            mask.masked_fill_(same_span[:, None], 0)
     cache = PrefixCache(config.num_hidden_layers)
     for i, kind in enumerate(config.layer_types):
         with torch.device("meta"):
@@ -235,7 +252,19 @@ def main():
     parser.add_argument(
         "--layer-output-index", type=int, help="Encoder and decoder layer to capture"
     )
+    parser.add_argument(
+        "--media-embeddings",
+        type=Path,
+        help="Safetensors with projected vision embeddings in prompt order",
+    )
+    parser.add_argument(
+        "--media-token-id",
+        type=int,
+        help="Image or video placeholder ID emitted by the processor",
+    )
     args = parser.parse_args()
+    if (args.media_embeddings is None) != (args.media_token_id is None):
+        parser.error("supply --media-embeddings and --media-token-id together")
     if (args.layer_output_dir is None) != (args.layer_output_index is None):
         parser.error("supply --layer-output-dir and --layer-output-index together")
     config = DiffusionGemmaConfig.from_pretrained(args.config, local_files_only=True)
@@ -253,6 +282,14 @@ def main():
             ids = [reader.get_tensor(name) for name in names]
     if ids[1].numel() != config.canvas_length:
         parser.error("fixture must contain one complete canvas")
+    media = None
+    if args.media_embeddings is not None:
+        with safe_open(args.media_embeddings, framework="pt") as reader:
+            if "prompt_ids" in reader.keys() and not torch.equal(
+                reader.get_tensor("prompt_ids"), ids[0]
+            ):
+                parser.error("projected media was captured for different prompt IDs")
+            media = args.media_token_id, reader.get_tensor("embeddings")
     logits = capture(
         config.text_config,
         weight_reader(args.weights),
@@ -260,6 +297,7 @@ def main():
         torch.device(args.device),
         args.layer_output_dir,
         args.layer_output_index,
+        media,
     )
     save_file(
         dict(prompt_ids=ids[0], canvas_ids=ids[1], first_logits=logits), args.output

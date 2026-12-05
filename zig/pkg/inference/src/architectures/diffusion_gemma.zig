@@ -2300,7 +2300,7 @@ test "DiffusionGemma video projector matches ordered checkpoint frame embeddings
     try checkOnDevice(fixture, compareVideoProjection);
 }
 
-fn compareVideoProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+fn projectFixtureVideo(cb: *const ops.ComputeBackend) !@import("gemma4_projector.zig").ProjectedVideo {
     const allocator = std.testing.allocator;
     const env = @import("antfly_platform").env;
     const projector = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.MissingCheckpoint;
@@ -2309,7 +2309,12 @@ fn compareVideoProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !v
     defer allocator.free(bytes);
     const store = try @import("gemma4_projector.zig").ProjectorStore.open(allocator, projector);
     defer store.close();
-    var video = try @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, bytes);
+    return @import("../pipelines/gemma4_video.zig").encode(cb, .{}, allocator, store, bytes);
+}
+
+fn compareVideoProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const allocator = std.testing.allocator;
+    var video = try projectFixtureVideo(cb);
     defer video.deinit();
     var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
     defer reader.deinit();
@@ -2324,4 +2329,52 @@ fn compareVideoProjection(cb: *const ops.ComputeBackend, fixture: []const u8) !v
     const data = try cb.toFloat32(video.images.embeddings, allocator);
     defer allocator.free(data);
     try compareReferenceValues(cb, data, expected.asFloat32(), "four_frame_video_embeddings", 0.03);
+}
+
+test "DiffusionGemma video conditioned first refinement" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_VIDEO_FIRST_REFINEMENT") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareVideoRefinement);
+}
+
+fn compareVideoRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    var video = try projectFixtureVideo(cb);
+    defer video.deinit();
+    try compareCheckpointRefinement(cb, fixture, .{ .start_id = 255999, .soft_id = 258884, .end_id = 258882, .rows = video.images.promptRows() });
+}
+
+test "DiffusionGemma media refinement with source projector rows" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_MEDIA_FIRST_REFINEMENT") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareSourceVisionRefinement);
+}
+
+fn compareSourceVisionRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const env = @import("antfly_platform").env;
+    const rows_path = env.getenv("ANTFLY_DIFFUSIONGEMMA_SOURCE_VISION_ROWS") orelse return error.MissingCheckpoint;
+    const Safetensors = @import("../models/safetensors.zig").MMapReader;
+    var source = try Safetensors.openFileAbsolute(allocator, rows_path);
+    defer source.deinit();
+    var embeddings = try source.readTensor("embeddings");
+    defer embeddings.deinit();
+    if (embeddings.shape.len != 2 or embeddings.shape[1] != 2816) return error.InvalidFixture;
+    var reference = try Safetensors.openFileAbsolute(allocator, fixture);
+    defer reference.deinit();
+    var prompt = try reference.readTensor("prompt_ids");
+    defer prompt.deinit();
+    const ids = prompt.asInt64();
+    const soft_id: i64 = if (std.mem.indexOfScalar(i64, ids, 258884) != null) 258884 else 258880;
+    var spans = std.ArrayList(usize).empty;
+    defer spans.deinit(allocator);
+    var index: usize = 0;
+    while (std.mem.indexOfScalarPos(i64, ids, index, soft_id)) |start| {
+        index = start + 1;
+        while (index < ids.len and ids[index] == soft_id) : (index += 1) {}
+        try spans.append(allocator, index - start);
+    }
+    if (spans.items.len == 0 or embeddings.shape[0] != std.mem.countScalar(i64, ids, soft_id)) return error.InvalidFixture;
+    try compareCheckpointRefinement(cb, fixture, .{ .start_id = 255999, .soft_id = soft_id, .end_id = 258882, .rows = .{
+        .rows_per_item = spans.items,
+        .width = 2816,
+        .source = .{ .host = embeddings.asFloat32() },
+    } });
 }
