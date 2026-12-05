@@ -206,6 +206,9 @@ pub const Bf16SourceOperation = union(enum) {
         /// A contiguous BF16 weight matrix per entry. Zero rows skip that
         /// matrix. Each nonempty entry retains its individual GEMM geometry.
         weight_bank_rows: []const usize = &.{},
+        /// Permit the ordinary backend scratch pool to retain the temporary
+        /// packed operands and vendor workspace between eager submissions.
+        cache_workspace: bool = false,
         width: usize,
         columns: usize,
         /// Largest packed projection geometry expected in a shared scratch

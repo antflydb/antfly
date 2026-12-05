@@ -24838,7 +24838,10 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     const capture = try SourceLinearTemporary.preflightCapture(self);
     var output: ?OwnedF32Output = if (destination == null) try OwnedF32Output.alloc2(self, rows.physical, request.columns, output_count) else null;
     defer if (output) |*owned| owned.deinit();
-    var temporary = try SourceLinearTemporary.acquireDeclared(self, layout.bytes, reuse_bytes, capture);
+    var temporary = if (request.cache_workspace and self.execution_scope == null and !self.source_linear_scratch.active)
+        try SourceLinearTemporary.acquireCachedOrDeclared(self, layout.bytes, capture)
+    else
+        try SourceLinearTemporary.acquireDeclared(self, layout.bytes, reuse_bytes, capture);
     defer temporary.deinit(self);
     const workspace = temporary.span(layout.workspace);
     const bias_workspace = if (bias_epilogue) try sourceBiasWorkspaceView(self.embedding_gemma2_policy.source_bias_workspace, workspace) else workspace;

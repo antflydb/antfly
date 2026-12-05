@@ -412,6 +412,7 @@ pub const RoutedExperts = struct {
                 defer cb.free(weights);
                 _ = (try cb.tryBf16SourceOperation(&.{ .linear = .{
                     .input = x,
+                    .cache_workspace = arithmetic.cacheCudaLinearWorkspace(),
                     .output = y,
                     .weight = weights,
                     .weight_bank_rows = counts[0 .. end - begin],
@@ -435,6 +436,7 @@ pub const RoutedExperts = struct {
             defer cb.free(weight);
             _ = (try cb.tryBf16SourceOperation(&.{ .linear = .{
                 .input = x,
+                .cache_workspace = arithmetic.cacheCudaLinearWorkspace(),
                 .weight = weight,
                 .output = y,
                 .rows = count,

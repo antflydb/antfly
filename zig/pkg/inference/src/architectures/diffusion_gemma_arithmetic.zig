@@ -22,6 +22,10 @@ pub fn cudaEnabled() bool {
     return @import("build_options").enable_cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE");
 }
 
+pub fn cacheCudaLinearWorkspace() bool {
+    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE");
+}
+
 pub fn cudaActive(cb: *const ops.ComputeBackend) bool {
     return cb.kind() == .cuda and cudaEnabled();
 }
@@ -30,6 +34,7 @@ pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize,
     if (!cudaActive(cb)) return mps.linear(cb, input, weight, rows, width, columns);
     return (try cb.tryBf16SourceOperation(&.{ .linear = .{
         .input = input,
+        .cache_workspace = cacheCudaLinearWorkspace(),
         .weight = weight,
         .rows = rows,
         .width = width,
