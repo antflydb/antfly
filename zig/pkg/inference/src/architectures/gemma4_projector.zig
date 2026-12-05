@@ -181,6 +181,7 @@ const Config = struct {
     direct_unified: bool = false,
     embedding_gemma2_f32_attention: bool = false,
     require_prepared_vision: bool = false,
+    video_batch_after_first: bool = false,
     image_size: usize,
     patch_size: usize,
     layer_norm_eps: f32,
@@ -358,6 +359,17 @@ fn videoResample(cb: *const ComputeBackend, cfg: Config) image.Resample {
     return .bilinear;
 }
 
+fn subsequentLongVideoBatch(projected_batches: usize, frames: usize, planned_frames: usize) bool {
+    return projected_batches > 0 and frames == 4 and planned_frames >= 24;
+}
+
+test "Gemma4 long video selects wide scores only after a full projection" {
+    try std.testing.expect(!subsequentLongVideoBatch(0, 4, 24));
+    try std.testing.expect(!subsequentLongVideoBatch(1, 2, 24));
+    try std.testing.expect(!subsequentLongVideoBatch(3, 4, 16));
+    try std.testing.expect(subsequentLongVideoBatch(1, 4, 24));
+}
+
 /// Decode one bounded MP4 clip and project each selected frame directly from
 /// CUDA memory. An admitted request may also retain one batch of host patch
 /// values to identify exact repeated video projector inputs.
@@ -510,10 +522,14 @@ pub fn encodeProjectedVideoWithBudget(
                 break :same count == self.previous_count and std.meta.eql(self.previous_geometry, g) and
                     std.mem.eql(u8, std.mem.sliceAsBytes(previous), std.mem.sliceAsBytes(current_pixels.?));
             } else false;
+            // A four-frame batch that really runs after the first repays the
+            // wider vision score schedule. Reused rows never enter the tower.
+            var batch_cfg = self.cfg;
+            batch_cfg.video_batch_after_first = subsequentLongVideoBatch(self.batches, count, self.planned_frames);
             const projected: ResidentImage = if (matches)
                 .{ .embeddings = self.output.?, .tokens = self.tokens[0] }
             else
-                try encodeResidentPatchBatch(self.cb, self.allocator, self.weights, self.cfg, patches, g, count, self.resample == .torchvision_bicubic);
+                try encodeResidentPatchBatch(self.cb, self.allocator, self.weights, batch_cfg, patches, g, count, self.resample == .torchvision_bicubic);
             const direct = self.planned_frames == count and self.count == 0;
             defer if (!direct and !matches) self.cb.free(projected.embeddings);
             if (direct) self.output = projected.embeddings;
@@ -8000,6 +8016,8 @@ fn selfAttentionBatch(
             try cb.scaledDotProductAttentionQwen3VlVision(q, k, v, batch, sequence, cfg.head_count, head_dim)
     else if (cfg.embedding_gemma2_f32_attention)
         try cb.scaledDotProductAttentionEmbeddingGemma2Vision(q, k, v, batch, sequence, cfg.head_count, head_dim)
+    else if (cb.kind() == .cuda and cfg.video_batch_after_first)
+        try cb.scaledDotProductAttentionUnmaskedVideoBatch(q, k, v, batch, sequence, cfg.head_count, head_dim)
     else if (cb.kind() == .cuda)
         try cb.scaledDotProductAttentionUnmaskedReduced(q, k, v, batch, sequence, cfg.head_count, head_dim)
     else

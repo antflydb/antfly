@@ -34805,7 +34805,7 @@ fn cudaF32TiledAttentionEnabled(qualified_default: bool) bool {
 /// Full-precision unmasked attention over strided BSHD views. Reuse the shared
 /// vendor GEMM and in-place row-softmax families; no Q/K/V or probability cast.
 /// This eager owner declares capture unsupported before acquiring resources.
-fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, sequence: usize, heads: usize, dim: usize) !?CT {
+fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, sequence: usize, heads: usize, dim: usize, video_batch_after_first: bool) !?CT {
     if (self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         (if (sequence <= 1024) self.kernels.gliner25_softmax_f32 == null else self.kernels.row_softmax_f32_warp32 == null) or
@@ -34846,7 +34846,7 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
             if (dim == 72) {
                 const item_query = buffer_mod.DeviceBuffer{ .ptr = q.buffer.ptr + base, .len = q.buffer.len - base };
                 const item_output = buffer_mod.DeviceBuffer{ .ptr = output.buffer.ptr + base, .len = output.buffer.len - base };
-                try self.kernels.launchOrderedAttentionHd72(&self.ctx, item_output, item_query, key, value, scores, sequence, heads, first, rows);
+                try self.kernels.launchOrderedAttentionHd72(&self.ctx, item_output, item_query, key, value, scores, sequence, heads, first, rows, video_batch_after_first);
                 self.stats.launch_attention += 2;
                 continue;
             }
@@ -34868,14 +34868,18 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
 }
 
 fn sdpaUnmaskedReduced(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, seq: usize, heads: usize, dim: usize) anyerror!CT {
-    return sdpaUnmaskedAttention(ctx, q, k, v, batch, seq, heads, dim, true);
+    return sdpaUnmaskedAttention(ctx, q, k, v, batch, seq, heads, dim, true, false);
+}
+
+fn sdpaUnmaskedVideoBatch(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, seq: usize, heads: usize, dim: usize) anyerror!CT {
+    return sdpaUnmaskedAttention(ctx, q, k, v, batch, seq, heads, dim, true, true);
 }
 
 fn sdpaUnmaskedF32(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) anyerror!CT {
-    return sdpaUnmaskedAttention(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false);
+    return sdpaUnmaskedAttention(ctx, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, false);
 }
 
-fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, allow_planned_f16: bool) anyerror!CT {
+fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, allow_planned_f16: bool, video_batch_after_first: bool) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const f16_shape = batch > 0 and batch <= 4 and seq_len > 0 and seq_len <= 3136 and num_heads == 12 and head_dim == 64 and self.kernels.gliner_encoder_attention_tc_f16 != null;
     const f16_requested = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true);
@@ -34886,7 +34890,7 @@ fn sdpaUnmaskedAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: u
     const sm121 = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
     const tiled_vision = allow_planned_f16 and num_heads == 16 and head_dim == 72;
     if (!planned_f16 and cudaF32TiledAttentionEnabled(sm121 and (self.gemma4_native_plan != null or tiled_vision)) and seq_len >= 512) {
-        if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim)) |result| return result;
+        if (try tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, video_batch_after_first)) |result| return result;
     }
     // Reuse the full-precision encoder kernel's warp-reduced scores. The
     // generic >512-patch path recomputes every QK dot for each output channel.
@@ -41661,6 +41665,7 @@ const vtable: ops.ComputeBackend.VTable = .{
             .unmaskedTensorCore = &sdpaQwen3VlVision,
             .unmaskedF32 = &sdpaUnmaskedF32,
             .unmaskedReduced = &sdpaUnmaskedReduced,
+            .unmaskedVideoBatch = &sdpaUnmaskedVideoBatch,
             .tryUnmaskedRetrieval = &sdpaEmbeddingGemma2Vision,
             .encoderTower = &runEmbeddingGemma2VisionTowerOp,
             .sourceGeometry = &sourceVisionGeometryOp,
@@ -70458,7 +70463,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
             const v = try cb.fromFloat32Shape(v_data, &shape);
             defer cb.free(v);
             const before_hits = compute.cublaslt.?.attention_plan_cache_hits;
-            const result = (try tryUnmaskedTiledF32Attention(&compute, q, k, v, c.batch, c.sequence, c.heads, c.dim)) orelse return error.MissingF32Attention;
+            const result = (try tryUnmaskedTiledF32Attention(&compute, q, k, v, c.batch, c.sequence, c.heads, c.dim, false)) orelse return error.MissingF32Attention;
             defer cb.free(result);
             const actual = try cb.toFloat32(result, a);
             defer a.free(actual);

@@ -8570,10 +8570,10 @@ pub const KernelModule = struct {
         try launchBlocks(self.laya_action_features_f32 orelse return error.CudaKernelUnavailable, ctx, batch, 128, &params);
     }
 
-    pub fn launchOrderedAttentionHd72(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, scores: buffer_mod.DeviceBuffer, sequence: usize, heads: usize, first: usize, rows: usize) driver_mod.Error!void {
+    pub fn launchOrderedAttentionHd72(self: *KernelModule, ctx: *context_mod.CudaContext, dst: buffer_mod.DeviceBuffer, q: buffer_mod.DeviceBuffer, k: buffer_mod.DeviceBuffer, v: buffer_mod.DeviceBuffer, scores: buffer_mod.DeviceBuffer, sequence: usize, heads: usize, first: usize, rows: usize, video_batch_after_first: bool) driver_mod.Error!void {
         const wide_score = if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
             heads == 16 and sequence == 567 and rows >= 128 and
-            platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_HD72_SCORE_Q64")) self.sdpa_f32_hd72_scores_q64k32 else null;
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_HD72_SCORE_Q64", video_batch_after_first)) self.sdpa_f32_hd72_scores_q64k32 else null;
         const score_kernel = wide_score orelse self.sdpa_f32_hd72_scores_q8k32 orelse return error.CudaKernelUnavailable;
         const score_tile: u32 = if (wide_score != null) 64 else 8;
         const value_kernel = self.sdpa_f32_hd72_values_ordered orelse return error.CudaKernelUnavailable;
