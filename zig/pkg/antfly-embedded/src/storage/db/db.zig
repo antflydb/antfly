@@ -526,9 +526,6 @@ const transform_mod = @import("transform.zig");
 const sim_fixture = @import("../sim_fixture.zig");
 const storage_sim = @import("../sim_runtime.zig");
 const db_split_sim_fixture = @import("db_split_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const sim = struct {};
-};
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 
@@ -4269,10 +4266,6 @@ pub const DB = struct {
             if (opts.sql_persistence) |descriptor| {
                 const context = opts.sql_persistence_context orelse return error.InvalidSqlRelationPersistence;
                 if (opts.identity_namespace == null) return error.InvalidSqlRelationPersistence;
-                // The derived journal contains source row text too. An
-                // explicitly selected LMDB journal would ignore the LSM
-                // no-WAL policy and create a second durable replay path.
-                if (opts.change_journal_backend) |backend| if (std.mem.eql(u8, @tagName(backend), "lmdb")) return error.InvalidSqlRelationPersistence;
                 try descriptor.requireHost(context);
                 const boot = opts.persistence_boot orelse return error.InvalidSqlRelationPersistence;
                 try boot.validate();
@@ -79027,7 +79020,7 @@ fn reportReducedDbSplitSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(DbSplitSimAction, alloc, actions, Replayer{
+    const reduced = try sim_fixture.reduceFailingSequence(DbSplitSimAction, alloc, actions, Replayer{
         .alloc = alloc,
         .case_label = case_label,
     });

@@ -59,7 +59,6 @@ pub const CommitBackend = enum {
 };
 
 pub const StorageBackend = enum {
-    lmdb,
     lsm,
     lsm_memory,
 };

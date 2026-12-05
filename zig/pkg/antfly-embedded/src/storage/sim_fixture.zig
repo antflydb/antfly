@@ -16,7 +16,6 @@
 const std = @import("std");
 
 pub const header = "storage-sim-fixture-v1";
-pub const legacy_header = "lmdb-sim-fixture-v1";
 
 pub const Fixture = struct {
     pub const Field = struct {
@@ -30,12 +29,7 @@ pub const Fixture = struct {
     origin_seed: ?[]u8 = null,
     phase: ?[]u8 = null,
     expectation: ?[]u8 = null,
-    max_dbs: ?[]u8 = null,
-    write_map: ?[]u8 = null,
-    map_async: ?[]u8 = null,
-    fixed_map: ?[]u8 = null,
     no_sync: ?[]u8 = null,
-    no_meta_sync: ?[]u8 = null,
     commit_backend: ?[]u8 = null,
     extra_fields: std.ArrayListUnmanaged(Field) = .empty,
     comments: std.ArrayListUnmanaged([]u8) = .empty,
@@ -49,12 +43,7 @@ pub const Fixture = struct {
         freeOptional(allocator, &self.origin_seed);
         freeOptional(allocator, &self.phase);
         freeOptional(allocator, &self.expectation);
-        freeOptional(allocator, &self.max_dbs);
-        freeOptional(allocator, &self.write_map);
-        freeOptional(allocator, &self.map_async);
-        freeOptional(allocator, &self.fixed_map);
         freeOptional(allocator, &self.no_sync);
-        freeOptional(allocator, &self.no_meta_sync);
         freeOptional(allocator, &self.commit_backend);
         freeOptional(allocator, &self.crash_action);
         for (self.extra_fields.items) |field| {
@@ -73,7 +62,7 @@ pub const Fixture = struct {
 pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !Fixture {
     var lines = std.mem.splitScalar(u8, raw, '\n');
     const fixture_header = std.mem.trim(u8, lines.next() orelse return error.InvalidFixture, " \t\r");
-    if (!std.mem.eql(u8, fixture_header, header) and !std.mem.eql(u8, fixture_header, legacy_header)) {
+    if (!std.mem.eql(u8, fixture_header, header)) {
         return error.InvalidFixture;
     }
 
@@ -124,28 +113,8 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !Fixture {
             try setOwnedField(allocator, &fixture.phase, value);
             continue;
         }
-        if (std.mem.eql(u8, key, "max_dbs")) {
-            try setOwnedField(allocator, &fixture.max_dbs, value);
-            continue;
-        }
-        if (std.mem.eql(u8, key, "write_map")) {
-            try setOwnedField(allocator, &fixture.write_map, value);
-            continue;
-        }
-        if (std.mem.eql(u8, key, "map_async")) {
-            try setOwnedField(allocator, &fixture.map_async, value);
-            continue;
-        }
-        if (std.mem.eql(u8, key, "fixed_map")) {
-            try setOwnedField(allocator, &fixture.fixed_map, value);
-            continue;
-        }
         if (std.mem.eql(u8, key, "no_sync")) {
             try setOwnedField(allocator, &fixture.no_sync, value);
-            continue;
-        }
-        if (std.mem.eql(u8, key, "no_meta_sync")) {
-            try setOwnedField(allocator, &fixture.no_meta_sync, value);
             continue;
         }
         if (std.mem.eql(u8, key, "commit_backend")) {
@@ -185,12 +154,7 @@ pub fn render(allocator: std.mem.Allocator, fixture: *const Fixture) ![]u8 {
     if (fixture.origin_seed) |seed| try appendFormat(allocator, &out, "origin_seed {s}\n", .{seed});
     if (fixture.phase) |phase| try appendFormat(allocator, &out, "phase {s}\n", .{phase});
     if (fixture.expectation) |expectation| try appendFormat(allocator, &out, "expectation {s}\n", .{expectation});
-    if (fixture.max_dbs) |value| try appendFormat(allocator, &out, "max_dbs {s}\n", .{value});
-    if (fixture.write_map) |value| try appendFormat(allocator, &out, "write_map {s}\n", .{value});
-    if (fixture.map_async) |value| try appendFormat(allocator, &out, "map_async {s}\n", .{value});
-    if (fixture.fixed_map) |value| try appendFormat(allocator, &out, "fixed_map {s}\n", .{value});
     if (fixture.no_sync) |value| try appendFormat(allocator, &out, "no_sync {s}\n", .{value});
-    if (fixture.no_meta_sync) |value| try appendFormat(allocator, &out, "no_meta_sync {s}\n", .{value});
     if (fixture.commit_backend) |value| try appendFormat(allocator, &out, "commit_backend {s}\n", .{value});
     for (fixture.extra_fields.items) |field| {
         try appendFormat(allocator, &out, "{s} {s}\n", .{ field.key, field.value });
@@ -331,4 +295,85 @@ fn setOwnedField(allocator: std.mem.Allocator, field: *?[]u8, value: []const u8)
 fn freeOptional(allocator: std.mem.Allocator, field: *?[]u8) void {
     if (field.*) |value| allocator.free(value);
     field.* = null;
+}
+
+pub fn reduceFailingSequence(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    original: []const Action,
+    replayer: anytype,
+) ![]Action {
+    var best = try allocator.dupe(Action, original);
+    errdefer allocator.free(best);
+
+    if (!sequenceFails(Action, best, replayer)) return best;
+
+    var granularity: usize = 2;
+    while (best.len > 1) {
+        const chunk_size = @max(@divFloor(best.len, granularity), 1);
+        var progress = false;
+        var start: usize = 0;
+
+        while (start < best.len) : (start += chunk_size) {
+            const end = @min(start + chunk_size, best.len);
+            if (end == start) break;
+
+            const candidate = try removeRange(Action, allocator, best, start, end);
+            if (!sequenceFails(Action, candidate, replayer)) {
+                allocator.free(candidate);
+                continue;
+            }
+
+            allocator.free(best);
+            best = candidate;
+            progress = true;
+            granularity = 2;
+            break;
+        }
+
+        if (progress) continue;
+        if (granularity >= best.len) break;
+        granularity = @min(best.len, granularity * 2);
+    }
+
+    return best;
+}
+
+fn sequenceFails(comptime Action: type, actions: []const Action, replayer: anytype) bool {
+    _ = replayer.replay(actions) catch return true;
+    return false;
+}
+
+fn removeRange(
+    comptime Action: type,
+    allocator: std.mem.Allocator,
+    actions: []const Action,
+    start: usize,
+    end: usize,
+) ![]Action {
+    const removed = end - start;
+    const out = try allocator.alloc(Action, actions.len - removed);
+    @memcpy(out[0..start], actions[0..start]);
+    @memcpy(out[start..], actions[end..]);
+    return out;
+}
+
+test "reduceFailingSequence removes unrelated actions" {
+    const allocator = std.testing.allocator;
+    const Action = u8;
+    const actions = [_]Action{ 1, 2, 9, 3, 4 };
+
+    const Replayer = struct {
+        fn replay(_: @This(), candidate: []const Action) !void {
+            for (candidate) |action| {
+                if (action == 9) return error.ScheduleFailed;
+            }
+        }
+    };
+
+    const reduced = try reduceFailingSequence(Action, allocator, &actions, Replayer{});
+    defer allocator.free(reduced);
+
+    try std.testing.expectEqual(@as(usize, 1), reduced.len);
+    try std.testing.expectEqual(@as(Action, 9), reduced[0]);
 }

@@ -60,18 +60,13 @@ const CommitStats = wal_mod.CommitStats;
 const storage_sim = @import("sim_runtime.zig");
 const sim_fixture = @import("sim_fixture.zig");
 const persistent_sim_fixture = @import("persistent_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const storage_sim_soak = false;
-    pub const is_zig_backend = false;
-    pub const sim = struct {};
-};
 const index_mod = @import("../index.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const segment_mod = @import("../segment.zig");
 const inverted_mod = @import("../section/inverted.zig");
 const introducer_mod = @import("../introducer.zig");
 const roaring = @import("../encoding/roaring.zig");
-const storage_sim_soak = zig_lmdb.storage_sim_soak;
+const storage_sim_soak = builtin.is_test and @hasDecl(build_options, "storage_sim_soak") and build_options.storage_sim_soak;
 
 var bench_persistent_publish_cache: std.atomic.Value(u8) = .init(0);
 
@@ -9368,7 +9363,7 @@ fn reportReducedPersistentSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(
+    const reduced = try sim_fixture.reduceFailingSequence(
         PersistentSimAction,
         alloc,
         actions,

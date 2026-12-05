@@ -43,11 +43,9 @@ def command(args):
     return result.stdout + result.stderr
 
 
-def records(output, allow_header=False):
+def records(output):
     result = []
     for line in output.splitlines():
-        if allow_header and line.startswith("LMDB benchmark "):
-            continue
         result.append(json.loads(line))
     if not result:
         raise ValueError("Benchmark produced no samples")
@@ -85,13 +83,9 @@ def main():
     parser.add_argument(
         "--docker-image", help="Run Linux executable on an anonymous disk-backed volume"
     )
-    parser.add_argument("--lmdb-threaded", type=Path)
-    parser.add_argument("--lmdb-evented", type=Path)
     args = parser.parse_args()
-    if args.samples < 3 or bool(args.lmdb_threaded) != bool(args.lmdb_evented):
-        parser.error("Use at least 3 samples and supply both LMDB executables together")
-    if args.docker_image and args.lmdb_threaded:
-        parser.error("LMDB comparison currently runs locally")
+    if args.samples < 3:
+        parser.error("Use at least 3 samples")
 
     host = {"platform": platform.platform(), "machine": platform.machine()}
     if platform.system() == "Darwin":
@@ -159,47 +153,6 @@ def main():
         ):
             raise ValueError("Unexpected operation count or elapsed time")
 
-    lmdb_rows = []
-    lmdb_flags = [
-        "--samples",
-        "1",
-        "--cycles",
-        "8",
-        "--keys",
-        "512",
-        "--dups",
-        "32",
-        "--named-keys",
-        "128",
-        "--async-io",
-        "--kv-only",
-    ]
-    if args.lmdb_threaded:
-        binaries = {"threaded": args.lmdb_threaded, "evented": args.lmdb_evented}
-        # Warm both binaries, then alternate independent process runs.
-        for binary in binaries.values():
-            command([str(binary.resolve())] + lmdb_flags)
-        for sample in range(args.samples):
-            order = (
-                ("threaded", "evented") if sample % 2 == 0 else ("evented", "threaded")
-            )
-            for backend in order:
-                current = records(
-                    command([str(binaries[backend].resolve())] + lmdb_flags),
-                    allow_header=True,
-                )
-                for row in current:
-                    if (
-                        row["backend"] != "zig"
-                        or row["async_runtime"] != backend
-                        or row["ns"] <= 0
-                    ):
-                        raise ValueError(
-                            "LMDB executable did not exercise the requested runtime"
-                        )
-                    row["sample"] = sample
-                lmdb_rows.extend(current)
-
     output = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "source_commit": command(["git", "-C", str(ROOT), "rev-parse", "HEAD"]).strip(),
@@ -226,18 +179,6 @@ def main():
         ),
         "positional_samples": rows,
     }
-    if lmdb_rows:
-        output.update(
-            lmdb_command_flags=lmdb_flags,
-            lmdb_summary=summaries(
-                lmdb_rows, "async_runtime", "ns", ("workload", "phase")
-            ),
-            lmdb_samples=lmdb_rows,
-            lmdb_binary_sha256={
-                name: hashlib.sha256(binary.read_bytes()).hexdigest()
-                for name, binary in binaries.items()
-            },
-        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2) + "\n")
     for row in output["positional_summary"]:

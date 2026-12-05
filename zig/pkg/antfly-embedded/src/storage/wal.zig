@@ -40,12 +40,8 @@ const platform_time = @import("antfly_platform").time;
 const storage_sim = @import("sim_runtime.zig");
 const sim_fixture = @import("sim_fixture.zig");
 const wal_sim_fixture = @import("wal_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const storage_sim_soak = false;
-    pub const is_zig_backend = false;
-};
 const large_entry_threshold = 4096;
-const storage_sim_soak = zig_lmdb.storage_sim_soak;
+const storage_sim_soak = builtin.is_test and @hasDecl(build_options, "storage_sim_soak") and build_options.storage_sim_soak;
 var wal_tmp_nonce: u64 = 0;
 
 fn lsmOpenDebugLogsEnabled() bool {
@@ -2090,7 +2086,7 @@ fn reportReducedWalSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(
+    const reduced = try sim_fixture.reduceFailingSequence(
         WalSimAction,
         allocator,
         actions,

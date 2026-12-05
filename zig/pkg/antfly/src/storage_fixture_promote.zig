@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const fixture_format = @import("antfly_local_sources").storage_sim_fixture;
+const fixture_format = @import("storage_sim_fixture");
 
 const DestinationSpec = struct {
     root_dir: []const u8,
@@ -127,18 +127,6 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn destinationSpec(mode: []const u8) !DestinationSpec {
-    if (std.mem.eql(u8, mode, "differential")) {
-        return .{
-            .root_dir = "lib/lmdb/fixtures",
-            .category = "differential",
-        };
-    }
-    if (std.mem.eql(u8, mode, "crash")) {
-        return .{
-            .root_dir = "lib/lmdb/fixtures",
-            .category = "crash",
-        };
-    }
     if (std.mem.eql(u8, mode, "wal")) {
         return .{
             .root_dir = "pkg/antfly-embedded/src/storage/wal_sim_fixtures",
@@ -210,7 +198,6 @@ fn findLatestFixturePath(allocator: std.mem.Allocator, io: anytype) ![]u8 {
 
 fn parseFixtureArtifactTimestamp(path: []const u8) ?u64 {
     const prefixes = [_][]const u8{
-        "antfly-lmdb-replay-",
         "antfly-wal-replay-",
         "antfly-persistent-replay-",
         "antfly-index-manager-replay-",

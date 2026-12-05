@@ -25,7 +25,6 @@ const wal = if (supports_native_derived_log) @import("../../wal.zig") else struc
         adaptive,
     };
     pub const StorageBackend = enum {
-        lmdb,
         lsm,
         lsm_memory,
     };

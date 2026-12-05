@@ -155,7 +155,7 @@ writes.
 | Ranked and explicitly budgeted counterfactual causality, persistent multiverse identities, clean-replay branching, and scriptable/interactive debug sessions | `causal.zig`, `multiverse.zig`, `debugger.zig`, `collector.zig`, `vopr-debug` | `zig build vopr-engine-test vopr-meta-test` |
 | Metadata and acknowledged distributed-data durability | real metadata/Raft paths plus modeled storage | `zig build lib-metadata-vopr-test lib-metadata-vopr-data-test` |
 | Per-group Raft scheduling | real `RawNode` message, persist, apply, restart, partition, proposal, and compaction choices | `zig build raft-vopr-test` |
-| Storage differential and real-backend campaigns | WAL, LMDB, LSM, persistent index, index manager, and DB split | `zig build storage-vopr-test` |
+| Storage differential and real-backend campaigns | WAL, LSM, persistent index, index manager, and DB split | `zig build storage-vopr-test` |
 | standby lifecycle | replication, fencing, promotion, retention, restart, and rejoin | `zig build standby-vopr-test antfly-storage-hot-standby-chaos-test` |
 | Independent application domains | distributed transaction, data plane, derived workflow, backup/restore, and clock faults | their five focused `*-vopr-test` gates |
 | Production public HTTP on deterministic I/O | `vopr/data_server.zig`, `vopr/http_lifecycle.zig`, borrowed `HttpRuntime` and `BackendRuntime` lanes, transport-neutral metadata executor; chunked upload, keep-alive pipeline, streaming response, and half-close | `zig build data-server-vopr-test` |
@@ -654,11 +654,10 @@ volatile monotonicity within an incarnation, durable term/commit and completed
 application across restarts, and each node's append and apply lane order
 against the async Raft storage contract. Gate: `raft-vopr-test`.
 
-### Storage: WAL, LMDB, LSM, Persistent, Index Manager, and DB Split
+### Storage: WAL, LSM, Persistent, Index Manager, and DB Split
 
 Storage scenarios adapt their real action vocabularies and oracles to the
-common choice, artifact, replay, campaign, and fault lifecycle: C-versus-Zig
-LMDB, memory-versus-real LSM, WAL publication and reopen, real
+common choice, artifact, replay, campaign, and fault lifecycle: memory-versus-real LSM, WAL publication and reopen, real
 PersistentIndex, split IndexManager, full DB split, maintenance, compaction,
 crash recovery, volatile/durable state, and typed storage faults. Aggregate:
 `storage-vopr-test`; exact fixture and legacy real-I/O commands are under
@@ -974,7 +973,7 @@ zig build vopr-benchmark
 Registered CLI scenario names: `metadata`, `transaction`, `distributed-data`,
 `distributed-transaction`, `data-plane`, `derived-workflow`, `backup-restore`,
 `clock-fault`, `wal`, `persistent`, `index-manager`, `db-split`, `raft`,
-`lmdb`, `lsm`, `standby`, and `standby-scaling`.
+`lsm`, `standby`, and `standby-scaling`.
 
 ## Test-Tier Policy
 
@@ -997,7 +996,7 @@ Registered CLI scenario names: `metadata`, `transaction`, `distributed-data`,
 ### `antfly-chaos-test`
 
 - Longer but transition- or history-bounded deterministic campaigns.
-- Independent labeled nodes for metadata, transaction, Raft, WAL, LMDB, LSM,
+- Independent labeled nodes for metadata, transaction, Raft, WAL, LSM,
   persistent index, index manager, DB split, standby, and application domains.
 - Every failure prints or stores an exact replay artifact.
 
@@ -1083,7 +1082,7 @@ Contracts the history relies on:
   the independent document-ID namespaces of the two original ranges.
 
 This is a bounded composition, not exhaustive fault coverage. Ancillary stores
-such as the unused API restore-job LMDB stay in a native temporary namespace,
+such as the unused API restore-job store stay in a native temporary namespace,
 which is not a power-loss model. Torn standby writes, disjoint placement,
 broader link/disk/resource combinations, retention pressure, and the Kubernetes
 operator/cloud provisioning loop remain follow-up; threshold and
@@ -1209,13 +1208,11 @@ python3 ../scripts/ci/zig_vopr_soak.py --binary zig-out/bin/vopr merge \
 
 - Real HTTP, native threads, processes, sockets, and local object stores remain
   focused integration differentials.
-- Deterministic storage workloads that still use real LMDB/WAL/files stay in
+- Deterministic storage workloads that still use real WAL/files stay in
   `storage-workload-test`; longer ones stay in `storage-workload-soak`.
 
 Legacy storage commands are:
 
-- LMDB: `storage-lmdb-test`, `storage-lmdb-test -Dlmdb_backend=c`,
-  `lmdb-replay-fixtures`, and `lmdb-workload-soak`.
 - WAL: `wal-test`, `wal-workload-test`, `wal-replay-fixtures`, and
   `wal-workload-soak`.
 - Persistent index: `persistent-test`, `persistent-workload-test`,
@@ -1227,15 +1224,12 @@ Legacy storage commands are:
   `storage-workload-soak`.
 
 Reduced legacy artifacts are written under `/tmp` with an
-`antfly-{lmdb,wal,persistent,index-manager,db-split}-replay-` prefix. Promote a
-reviewed artifact with `zig build storage-fixture-promote -- <artifact>`;
+`antfly-{wal,persistent,index-manager,db-split}-replay-` prefix. Promote a
+reviewed artifact with `zig build storage-fixture-promote` followed by
+`./zig-out/bin/storage_fixture_promote <artifact>`;
 `--latest`, an optional destination stem, and `--force` are supported. Fixture
 directories retain their existing `_sim_fixtures` names as checked-in format
-and path compatibility, just as trace ABI identifiers do. Fixed-map LMDB stays
-out of randomized reopen matrices because persisted addresses are host-layout
-sensitive. Crash-mode WAL, persistent, and index-manager fixtures require the
-Zig backend's publish-phase hooks; the C backend remains the differential
-oracle.
+and path compatibility, just as trace ABI identifiers do.
 
 PR gates use deterministic transition and history counts. Nightly/manual
 controllers may use a wall-clock allocation across independently replayable

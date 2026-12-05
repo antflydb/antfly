@@ -377,7 +377,6 @@ SOURCE_MODULES = {
         "zig/pkg/antfly-embedded/src/runtime_failure_identity.zig",
     ),
     "kernel_owner_abi": ("zig/pkg/antfly-embedded/src/storage/kernel_owner_abi.zig",),
-    "lmdb_engine": ("zig/lib/lmdb/src/root.zig",),
     "local_query_client": ("zig/pkg/antfly-embedded/src/storage/query_client.zig",),
     "local_query_abi": ("zig/pkg/antfly-embedded/src/storage/local_query_abi.zig",),
     "metal_jit_identity": ("zig/pkg/inference/tools/jit_identity.zig",),

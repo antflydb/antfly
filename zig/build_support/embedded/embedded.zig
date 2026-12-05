@@ -90,7 +90,6 @@ pub const AddEmbeddedOptions = struct {
     version: []const u8,
     server_integration_tests: bool = false,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     optimize: std.lang.Optimize,
     strip: bool,
     antfly_imports: AntflyRootImports,
@@ -213,8 +212,8 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     });
     // Server integration tests supply their own root. Independent tests and
     // the installed library own only local public C API sources.
-    const test_imports = @import("../antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
-    test_imports.configure(b, capi_root_mod, false, link_libc);
+    const test_imports = @import("../antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
+    test_imports.configure(b, capi_root_mod, link_libc);
     if (options.server_integration_tests) {
         const capi_usermgr_storage_mod = b.createModule(.{
             .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),

@@ -106,10 +106,6 @@ const introducer_mod = @import("../../../introducer.zig");
 const sim_fixture = @import("../../sim_fixture.zig");
 const storage_sim = @import("../../sim_runtime.zig");
 const index_manager_sim_fixture = @import("index_manager_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const is_zig_backend = false;
-    pub const sim = struct {};
-};
 
 pub const max_artifact_sources = 64;
 
@@ -43447,7 +43443,7 @@ fn reportReducedIndexManagerSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(IndexManagerSimAction, alloc, actions, Replayer{
+    const reduced = try sim_fixture.reduceFailingSequence(IndexManagerSimAction, alloc, actions, Replayer{
         .alloc = alloc,
         .case_label = case_label,
     });
