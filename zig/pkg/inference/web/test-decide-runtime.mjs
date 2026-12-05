@@ -73,7 +73,7 @@ test('real Decide WASM Q8: reference classification, typed tasks, limits and rep
     const before = instance.exports.extraction_live_bytes(session.handle);
     let first;
     for (const item of fixture.classification) {
-      const request = { schema_version: 2, model: 'decide', schema: { entities: [], relations: [], ...item.v2_schema }, inputs: [{ id: item.name, content: item.text }], options: { include_confidence: true } };
+      const request = { schema_version: 2, model: 'decide', schema: item.v2_schema, inputs: [{ id: item.name, content: item.text }], options: { include_confidence: true } };
       assert.equal(session.run(request, true).value.encoded_tokens, item.input_ids.length);
       const result = session.run(request).value;
       console.log(item.name, JSON.stringify(result.data[0].classifications));
@@ -92,8 +92,12 @@ test('real Decide WASM Q8: reference classification, typed tasks, limits and rep
     assert(instance.exports.extraction_live_bytes(session.handle) < before + 128 * 1024, 'request scratch must be released');
     const split = { ...first.request, schema: { classifications: Array.from({ length: 24 }, (_, i) => ({ ...first.request.schema.classifications[0], name: 'intent' + i })) } };
     assert(session.run(split, true).value.encoded_tokens > 512, 'oversized prompts must split into bounded sequences');
-    assert.throws(() => session.run({ ...first.request, schema: { entities: ['person'], ...first.request.schema, structures: { person: { fields: { name: { type: 'str' } } } } } }, true), /UnsupportedGlinerSpanV2Task/);
-    assert.throws(() => session.run({ ...first.request, options: { long_document: { mode: 'window' } } }, true), /UnsupportedGlinerSpanLongDocument/);
-    assert.throws(() => session.run({ ...first.request, inputs: [{ content: 'word '.repeat(600) }] }, true), /Token|Sequence/);
+    for (const unsupported of [{ entities: ['person'] }, { structures: { person: { fields: { name: { type: 'str' } } } } }]) {
+      assert.throws(() => session.run({ ...first.request, schema: { ...first.request.schema, ...unsupported } }, true), /UnsupportedExtractionFeature/);
+    }
+    const long = { ...first.request, inputs: [{ content: 'word '.repeat(600) }] };
+    assert.throws(() => session.run(long, true), /Token|Sequence/);
+    const windowed = session.run({ ...long, options: { long_document: { mode: 'window', window_words: 96, overlap_words: 8 } } }, true);
+    assert(windowed.value.encoded_tokens > 512, 'explicit windows must validate the entire long classification input');
   } finally { session.unload(); }
 });
