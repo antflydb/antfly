@@ -49158,15 +49158,17 @@ static id<MTLBuffer> antfly_metal_q4_grouped_directory(
     size_t n = 0;
     for (size_t first = 0; first < rows;) {
         const uint32_t expert = ids[first];
-        if (expert >= experts || (first > 0 && expert <= ids[first - 1])) return nil;
+        // The runtime appends each expert when first selected, so its runs
+        // are contiguous but their IDs need not be numerically ordered.
+        if (expert >= experts || planes[expert].linear.rows != 0) return nil;
         size_t end = first + 1;
         while (end < rows && ids[end] == expert) ++end;
         const size_t count = end - first;
+        planes[expert] = (antfly_q4_grouped_plane){
+            .linear = {.rows = (uint32_t)count, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim, .row_blocks = (uint32_t)(in_dim / 32)},
+            .first_row = (uint32_t)first, .expert = expert,
+        };
         if (count >= 9) {
-            planes[expert] = (antfly_q4_grouped_plane){
-                .linear = {.rows = (uint32_t)count, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim, .row_blocks = (uint32_t)(in_dim / 32)},
-                .first_row = (uint32_t)first, .expert = expert,
-            };
             for (uint32_t t = 0; t < (count + 31) / 32; ++t) tiles[n++] = (antfly_q4_grouped_tile){expert, t};
         }
         first = end;

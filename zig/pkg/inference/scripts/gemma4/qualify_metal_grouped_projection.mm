@@ -40,8 +40,9 @@ static void readAt(const char *path, uint64_t offset, void *dst, size_t n) {
 }
 int main(int argc, char **argv) {
   @autoreleasepool {
-    require(argc == 7, "usage: qualify shader.metal route.u32 hidden.f32 "
-                       "model.gguf tensor_offset gate|up|down");
+    const bool first_use_order = argc == 8 && strcmp(argv[7], "--first-use-order") == 0;
+    require(argc == 7 || first_use_order, "usage: qualify shader.metal route.u32 hidden.f32 "
+                       "model.gguf tensor_offset gate|up|down [--first-use-order]");
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     require(dev != nil, "device");
     NSError *err = nil;
@@ -86,8 +87,22 @@ int main(int argc, char **argv) {
     std::vector<uint32_t> ids(routes), perm(routes);
     readAt(argv[2], 0, ids.data(), routes * 4);
     std::iota(perm.begin(), perm.end(), 0);
+    std::array<unsigned, experts> rank;
+    rank.fill(experts);
+    std::vector<unsigned> order;
+    for (auto e : ids) {
+      require(e < experts, "expert index");
+      if (rank[e] == experts) {
+        rank[e] = unsigned(order.size());
+        order.push_back(e);
+      }
+    }
+    if (!first_use_order) {
+      std::sort(order.begin(), order.end());
+      for (auto e : order) rank[e] = e;
+    }
     std::stable_sort(perm.begin(), perm.end(),
-                     [&](auto a, auto b) { return ids[a] < ids[b]; });
+                     [&](auto a, auto b) { return rank[ids[a]] < rank[ids[b]]; });
     std::vector<float> hidden(size_t(down ? routes : rows) * in);
     readAt(argv[3], 0, hidden.data(), hidden.size() * 4);
     auto input = buf(size_t(routes) * in * 4);
@@ -103,13 +118,15 @@ int main(int argc, char **argv) {
              hidden.data() + (down ? route : route / topk) * in, in * 4);
     }
     unsigned active = 0, used = 0;
-    for (auto &e : params)
+    for (auto id : order) {
+      const auto &e = params[id];
       if (e.rows >= 9) {
         active++;
         used += e.rows;
         for (unsigned t = 0; t < (e.rows + 31) / 32; ++t)
           tiles.push_back({e.id, t});
       }
+    }
     auto weights = buf(weights_bytes);
     readAt(argv[4], strtoull(argv[5], nullptr, 10), weights.contents,
            weights_bytes);
