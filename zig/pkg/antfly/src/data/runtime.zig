@@ -31087,10 +31087,6 @@ pub const DataServer = struct {
             return stats;
         };
         defer collection.deinit(self.alloc);
-        // An exclusive startup catch-up owner may temporarily prevent a live
-        // observation. Preserve that producer wake until a later pass can
-        // replace the placeholder with authoritative storage-owner status.
-        refresh_retry_pending = budget.deferred_group_count != 0;
         const snapshots = collection.snapshots;
         stats.db_opens = @intCast(budget.db_opens);
         stats.skipped_db_opens = @intCast(budget.skipped_db_opens);
@@ -31125,9 +31121,12 @@ pub const DataServer = struct {
                 return stats;
             };
             defer retry_result.deinit();
-            refresh_retry_pending = refresh_retry_pending or retry_result.hasRejectedTables() or retry_result.removals_deferred;
+            refresh_retry_pending = retry_result.hasRejectedTables() or retry_result.removals_deferred;
         }
-        refresh_retry_pending = refresh_retry_pending or publish_result.removals_deferred;
+        // An exclusive startup catch-up owner may temporarily prevent a live
+        // observation. Preserve that producer wake until a later pass can
+        // replace the placeholder with authoritative storage-owner status.
+        refresh_retry_pending = refresh_retry_pending or publish_result.removals_deferred or budget.deferred_group_count != 0;
         // Runtime status is an observational producer of catch-up work, not
         // the owner of the scheduler's retry state. A synthetic or temporarily
         // unavailable runtime has no debt to report, but that absence must not
