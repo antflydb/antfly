@@ -981,6 +981,27 @@ const CausalTextMask = struct {
     }
 };
 
+pub fn cudaBf16AttentionEnabled() bool {
+    const selected = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_BF16_ATTENTION") orelse return false;
+    return std.mem.eql(u8, selected, "1");
+}
+
+fn attentionProduct(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, q: [3]i64, k: [3]i64, values: bool) !CT {
+    if (cb.kind() != .cuda or !cudaBf16AttentionEnabled()) return mps_reference.attentionDot(cb, lhs, rhs, q, k, values);
+    const groups = @divExact(q[0], k[0]);
+    const lhs_dims = [3]i64{ q[0], q[1], if (values) k[1] else k[2] };
+    const heads = try cb.primReshape(lhs, &lhs_dims);
+    defer cb.free(heads);
+    const repeated = try cb.primBroadcastInDim(rhs, &.{ k[0], groups, k[1], k[2] }, &.{ 0, 2, 3 }, &k);
+    defer cb.free(repeated);
+    const rhs_dims = [3]i64{ q[0], k[1], k[2] };
+    const full = try cb.primReshape(repeated, &rhs_dims);
+    defer cb.free(full);
+    const product = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = heads, .rhs = full, .transpose_rhs = !values } })) orelse return error.SourceArithmeticUnavailable;
+    defer cb.free(product);
+    return cb.primReshape(product, &.{ k[0], groups * q[1], if (values) k[2] else k[1] });
+}
+
 fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, causal: ?CausalTextMask) !CT {
     const q = (try cb.tensorShapeFixed(3, query)) orelse return error.InvalidShape;
     const k = (try cb.tensorShapeFixed(3, key)) orelse return error.InvalidShape;
@@ -995,13 +1016,13 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
     const grouped = try cb.primReshape(query, &grouped_shape);
     defer cb.free(grouped);
     // DiffusionGemma sets the QK scale to one for both attention types.
-    const scores = try mps_reference.attentionDot(cb, grouped, key, q, k, false);
+    const scores = try attentionProduct(cb, grouped, key, q, k, false);
     defer cb.free(scores);
     const masked = if (causal) |mask| try mask.apply(cb, scores, q[0], q[1], k[1]) else scores;
     defer if (causal != null) cb.free(masked);
     const weights = try publishBf16(cb, try mps_reference.softmax(cb, masked, key_count, q[0], q[1]));
     defer cb.free(weights);
-    const mixed = try mps_reference.attentionDot(cb, weights, value, q, v, true);
+    const mixed = try attentionProduct(cb, weights, value, q, v, true);
     defer cb.free(mixed);
     const heads = try cb.primReshape(mixed, &q);
     defer cb.free(heads);
@@ -1015,6 +1036,40 @@ fn fixtureTensor(reader: anytype, cb: *const ops.ComputeBackend, name: []const u
     var shape: [3]i32 = undefined;
     for (tensor.shape, 0..) |dim, i| shape[i] = std.math.cast(i32, dim) orelse return error.InvalidFixture;
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(tensor.asFloat32(), shape[0..tensor.shape.len]));
+}
+
+fn compareCudaAttentionProducts(cb: *const ops.ComputeBackend, directory: []const u8) !void {
+    if (cb.kind() != .cuda or !cudaBf16AttentionEnabled()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "encoder", "decoder" }) |side| {
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}.safetensors", .{ directory, side });
+        defer allocator.free(path);
+        var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, path);
+        defer reader.deinit();
+        const query = try fixtureTensor(&reader, cb, "attn_q");
+        defer cb.free(query);
+        const q = (try cb.tensorShapeFixed(3, query)).?;
+        inline for (.{ false, true }) |values| {
+            const lhs = if (values) try fixtureTensor(&reader, cb, "attn_probs") else query;
+            defer if (values) cb.free(lhs);
+            const rhs = try fixtureTensor(&reader, cb, if (values) "attn_v" else "attn_k");
+            defer cb.free(rhs);
+            const k = (try cb.tensorShapeFixed(3, rhs)).?;
+            const actual = try attentionProduct(cb, lhs, rhs, q, k, values);
+            defer cb.free(actual);
+            const observed = try cb.toFloat32(actual, allocator);
+            defer allocator.free(observed);
+            var expected = try reader.readTensor(if (values) "attn_mixed" else "raw_scores");
+            defer expected.deinit();
+            try std.testing.expectEqualSlices(f32, expected.asFloat32(), observed);
+            std.debug.print("CUDA BF16 {s} {s} exact {d}\n", .{ side, if (values) "values" else "scores", observed.len });
+        }
+    }
+}
+
+test "DiffusionGemma source CUDA BF16 batched attention products" {
+    const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_ATTENTION_FIXTURES") orelse return error.SkipZigTest;
+    try checkOnDevice(directory, compareCudaAttentionProducts);
 }
 
 fn compareFixture(cb: *const ops.ComputeBackend, path: []const u8) !void {

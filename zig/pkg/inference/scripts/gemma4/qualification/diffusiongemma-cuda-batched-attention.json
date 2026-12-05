@@ -1,0 +1,102 @@
+{
+  "backend": "CUDA",
+  "device": "NVIDIA GB10",
+  "model": "google/diffusiongemma-26B-A4B-it",
+  "format": "BF16",
+  "executable_sha256": "a57d2582e221ebbab52c21e337f5ab488b67c55c747b46b512504b4eb178df2f",
+  "first_refinement_fixture_sha256": "f34e529416f3953bc9ac2b9d18860e981795b5388a0bc541b11d4fb66b86d889",
+  "logit_relative_l2_gate": 0.03,
+  "native_frozen_products": {
+    "encoder": {
+      "scores": {
+        "compared": 1936,
+        "different": 0
+      },
+      "values": {
+        "compared": 45056,
+        "different": 0
+      }
+    },
+    "decoder": {
+      "scores": {
+        "compared": 1093632,
+        "different": 0
+      },
+      "values": {
+        "compared": 1048576,
+        "different": 0
+      }
+    }
+  },
+  "direct_vendor": {
+    "torch": "2.14.1+cu130",
+    "cublas_version": 130101,
+    "device": "NVIDIA GB10",
+    "sides": {
+      "encoder": {
+        "scores": {
+          "numel": 1936,
+          "torch_bmm": 0,
+          "fresh_algo_-1": 0,
+          "fresh_algo_99": 0,
+          "torch_handle_algo_-1": 0,
+          "torch_handle_algo_99": 0
+        },
+        "values": {
+          "numel": 45056,
+          "torch_bmm": 0,
+          "fresh_algo_-1": 0,
+          "fresh_algo_99": 0,
+          "torch_handle_algo_-1": 0,
+          "torch_handle_algo_99": 0
+        }
+      },
+      "decoder": {
+        "scores": {
+          "numel": 1093632,
+          "torch_bmm": 0,
+          "fresh_algo_-1": 0,
+          "fresh_algo_99": 0,
+          "torch_handle_algo_-1": 0,
+          "torch_handle_algo_99": 0
+        },
+        "values": {
+          "numel": 1048576,
+          "torch_bmm": 0,
+          "fresh_algo_-1": 0,
+          "fresh_algo_99": 0,
+          "torch_handle_algo_-1": 0,
+          "torch_handle_algo_99": 0
+        }
+      }
+    }
+  },
+  "autonomous_first_refinement": {
+    "control": {
+      "candidate_enabled": false,
+      "argmax_matching": 159,
+      "positions": 256,
+      "logit_elements": 67108864,
+      "different_fp32_elements": 66663537,
+      "max_abs": 12.891479015350342,
+      "relative_l2": 0.2606210570019925,
+      "logits_sha256": "730d9287b0b021cb809ea1549212e563c23dd6f3a4ab7360729f0ab37afe393b",
+      "reference_logits_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76",
+      "qualification_seconds": 86.78,
+      "peak_rss_kib": 5790572
+    },
+    "candidate": {
+      "candidate_enabled": true,
+      "argmax_matching": 159,
+      "positions": 256,
+      "logit_elements": 67108864,
+      "different_fp32_elements": 66777151,
+      "max_abs": 13.12195110321045,
+      "relative_l2": 0.35683222671944853,
+      "logits_sha256": "1e9ade52b30ed2f87992d2d5d52581ebae0bdf96efd5ec269eae2b09ec03c90a",
+      "reference_logits_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76",
+      "qualification_seconds": 58.82,
+      "peak_rss_kib": 6003028
+    }
+  }
+}

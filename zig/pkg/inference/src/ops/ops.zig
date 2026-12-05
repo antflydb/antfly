@@ -175,6 +175,8 @@ pub const SourceProjectionEpilogue = struct {
     silu: bool = false,
 };
 pub const Bf16SourceOperation = union(enum) {
+    /// Dense head-major batches with BF16 operands and BF16 publication.
+    batched_matmul: struct { lhs: CT, rhs: CT, transpose_rhs: bool },
     clamp: struct {
         input: CT,
         min: ?f32 = null,

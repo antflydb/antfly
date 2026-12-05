@@ -198,6 +198,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (limit > cfg.max_position_embeddings) return error.PromptTooLong;
             const reserved = @min(encoding.limit, try std.math.add(usize, prompt.len, prepared.allowance));
             var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length));
+            if (backend_kind == .cuda) diffusion.reserveCudaBf16Attention(&estimate, cfg);
             if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
             estimate.host_metadata_bytes +|= prepared.host;
             estimate.scratch_bytes +|= prepared.workspace;

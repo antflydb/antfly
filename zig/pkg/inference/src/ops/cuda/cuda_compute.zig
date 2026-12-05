@@ -7237,6 +7237,7 @@ pub const CudaCompute = struct {
     // Separate cold inference owner: training_blas presence changes unrelated
     // F32 physical routes and must never be used as an arithmetic-policy flag.
     bf16_blas: ?@import("libraries.zig").Cublas = null,
+    source_batched_blas: ?@import("libraries.zig").Cublas = null,
     source_reduction_threads_per_sm: u32 = 0,
     decoder_replay_scratch: DecoderReplayScratch = .{},
     source_linear_scratch: struct {
@@ -10099,6 +10100,7 @@ pub const CudaCompute = struct {
         self.embedding_gemma2_cudnn_attention_scratch.deinit(&self.ctx);
         if (self.bf16_blas) |*blas| blas.deinit();
         self.bf16_blas = null;
+        if (self.source_batched_blas) |*blas| blas.deinit();
         if (self.graph_blas) |*blas| blas.deinit();
         if (self.training_blas) |*blas| blas.deinit();
         self.training_blas = null;
@@ -24856,10 +24858,53 @@ const SourceRmsGeometry = struct {
     }
 };
 
+fn sourceBatchedMatmul(self: *CudaCompute, lhs_ct: CT, rhs_ct: CT, transpose_rhs: bool) !?CT {
+    const lhs = tensorFromCt(lhs_ct);
+    const rhs = tensorFromCt(rhs_ct);
+    if (lhs.shape.len != 3 or rhs.shape.len != 3 or lhs.shape[0] != rhs.shape[0] or lhs.shape[2] != rhs.shape[if (transpose_rhs) @as(usize, 2) else 1]) return error.InvalidShape;
+    const lhs_count = try elementCountFromShape(lhs.shape);
+    const rhs_count = try elementCountFromShape(rhs.shape);
+    _ = try sourceScalarTensor(lhs_ct, lhs_count);
+    _ = try sourceScalarTensor(rhs_ct, rhs_count);
+    try ensureF32(lhs);
+    try ensureF32(rhs);
+    const columns = rhs.shape[if (transpose_rhs) @as(usize, 1) else 2];
+    const shape = [3]i64{ lhs.shape[0], lhs.shape[1], columns };
+    const count = try elementCountFromShape(&shape);
+    if (@min(lhs_count, rhs_count, count) == 0 or @max(lhs_count, rhs_count, count) > std.math.maxInt(u32)) return error.InvalidShape;
+    const blas = if (self.bf16_blas) |*handle| handle else load: {
+        if (self.source_batched_blas == null) self.source_batched_blas = try @import("libraries.zig").Cublas.initWithLibrary(self.ctx.stream, null);
+        break :load &self.source_batched_blas.?;
+    };
+    var cursor: usize = 0;
+    const left = try appendWorkspaceRegion(&cursor, try checkedMul(lhs_count, 2));
+    const right = try appendWorkspaceRegion(&cursor, try checkedMul(rhs_count, 2));
+    const dest = try appendWorkspaceRegion(&cursor, try checkedMul(count, 2));
+    var arena = try allocDeviceBuffer(self, cursor);
+    defer releaseDeviceBuffer(self, &arena);
+    const x = try arena.borrowRange(left, lhs_count * 2);
+    const w = try arena.borrowRange(right, rhs_count * 2);
+    const y = try arena.borrowRange(dest, count * 2);
+    var output = try OwnedF32Output.alloc(self, &shape, count);
+    defer output.deinit();
+    const module = try self.encoderMultimodalModule();
+    try self.kernels.launchF32ToBf16(&self.ctx, x, lhs.buffer, lhs_count);
+    try self.kernels.launchF32ToBf16(&self.ctx, w, rhs.buffer, rhs_count);
+    try blas.stridedBatchedBf16(self.ctx.stream, @ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(w.ptr), @intCast(shape[0]), @intCast(shape[1]), @intCast(lhs.shape[2]), @intCast(columns), transpose_rhs);
+    try module.launchBf16ToF32(&self.ctx, output.buffer, y, @intCast(count));
+    self.stats.launch_linear += 1;
+    return output.intoTensor();
+}
+
 fn bf16SourceOperationOp(ctx: *anyopaque, request: *const ops.Bf16SourceOperation) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.* == .batched_matmul) {
+        const op = request.batched_matmul;
+        return sourceBatchedMatmul(self, op.lhs, op.rhs, op.transpose_rhs);
+    }
     if (sourceScalarStorageOp(ctx, .linear) != .bf16) return null;
     return switch (request.*) {
+        .batched_matmul => unreachable,
         .clamp => |value| result: {
             const input_tensor = tensorFromCt(value.input);
             const count = try elementCountFromShape(input_tensor.shape);

@@ -250,11 +250,24 @@ pub const CheckpointMemory = struct {
     }
 };
 
+pub fn reserveCudaBf16Attention(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+    if (!model.cudaBf16AttentionEnabled()) return;
+    var dim: usize = 0;
+    for (0..cfg.num_hidden_layers) |layer| dim = @max(dim, cfg.effectiveHeadDimForLayer(layer));
+    const heads: usize = cfg.num_attention_heads;
+    const rows = @max(estimate.prompt_tokens, canvas_length);
+    const keys = estimate.retained_tokens;
+    // Repeat K or V as F32, pack both operands and the result as BF16.
+    // Scores and value mixtures have the same three packed extents.
+    estimate.scratch_bytes +|= heads *| (6 *| keys *| dim +| 2 *| rows *| dim +| 2 *| rows *| keys) +| 1024;
+}
+
 /// CLI admission spans upload and generation. A resident session can reserve
 /// request workspace separately after the one-time upload buffers retire.
 pub fn estimateTextMemory(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType, cfg: @import("../models/gpt.zig").Config, prompt_tokens: usize, aligned_output: usize) !TextMemoryPlan {
     const checkpoint = try CheckpointMemory.inspect(store, backend);
     var request = try checkpoint.requestEstimate(cfg, prompt_tokens, aligned_output);
+    if (backend == .cuda) reserveCudaBf16Attention(&request, cfg);
     request.scratch_bytes = @max(request.scratch_bytes, checkpoint.compact_upload);
     request.host_metadata_bytes +|= checkpoint.largest_dense_upload;
     return .{ .host_weights = checkpoint.host_weights, .backend_weights = checkpoint.backend_weights, .request = request };
