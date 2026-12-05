@@ -266,6 +266,7 @@ fn routeErrorStatus(err: anyerror) ?u16 {
         error.DeadlineExceeded => 504,
         error.BodyTooLarge, error.StreamDataOverflow, error.StreamTooLong, error.ValueTooLong => 413,
         error.BodyCapacityExceeded => 429,
+        error.BodyBufferAllocationFailed => 503,
         error.EndOfStream,
         error.SyntaxError,
         error.UnexpectedEndOfInput,
@@ -283,6 +284,7 @@ fn routeErrorStatus(err: anyerror) ?u16 {
 fn h2BodyAdmissionErrorStatus(err: anyerror) ?u16 {
     return switch (err) {
         error.BodyCapacityExceeded => 429,
+        error.BodyBufferAllocationFailed => 503,
         error.StreamDataOverflow => 413,
         else => null,
     };
@@ -317,6 +319,7 @@ fn routeErrorBody(code: u16) []const u8 {
         413 => "{\"error\":\"PAYLOAD_TOO_LARGE\",\"message\":\"request payload is too large\"}",
         429 => "{\"error\":\"TOO_MANY_REQUESTS\",\"message\":\"request body capacity exhausted\"}",
         431 => "{\"error\":\"REQUEST_HEADER_FIELDS_TOO_LARGE\",\"message\":\"request headers are too large\"}",
+        503 => "{\"error\":\"SERVICE_UNAVAILABLE\",\"message\":\"service temporarily unavailable\"}",
         else => "{\"error\":\"INTERNAL_ERROR\",\"message\":\"internal server error\"}",
     };
 }
@@ -884,6 +887,7 @@ pub const Context = struct {
         h2_stream: *Stream,
         io: Io,
         data_event: *Io.Event,
+        mutex: ?*Io.Mutex = null,
         /// One absolute body deadline shared by every read. A duration timeout
         /// here would renew after each DATA frame and permit an endless
         /// trickle upload to retain application admission.
@@ -893,27 +897,27 @@ pub const Context = struct {
         /// Returns error.Timeout once the shared body deadline expires.
         pub fn read(self: *H2StreamReader, buf: []u8) !usize {
             while (true) {
-                const avail = self.h2_stream.data_buf.items.len - self.h2_stream.read_offset;
-                if (avail > 0) {
-                    const n = @min(avail, buf.len);
-                    const start = self.h2_stream.read_offset;
-                    @memcpy(buf[0..n], self.h2_stream.data_buf.items[start..][0..n]);
-                    self.h2_stream.read_offset += n;
-                    if (self.h2_stream.read_offset >= Stream.compact_threshold) {
-                        self.h2_stream.compactDataBuf();
+                {
+                    if (self.mutex) |mutex| mutex.lockUncancelable(self.io);
+                    defer if (self.mutex) |mutex| mutex.unlock(self.io);
+                    self.data_event.reset();
+                    if (self.h2_stream.stream_error) |err| {
+                        if (err == error.BodyBufferAllocationFailed) return err;
                     }
-                    return n;
+                    const avail = self.h2_stream.data_buf.items.len - self.h2_stream.read_offset;
+                    if (avail > 0) {
+                        const n = @min(avail, buf.len);
+                        const start = self.h2_stream.read_offset;
+                        @memcpy(buf[0..n], self.h2_stream.data_buf.items[start..][0..n]);
+                        self.h2_stream.read_offset += n;
+                        if (self.h2_stream.read_offset >= Stream.compact_threshold) {
+                            self.h2_stream.compactDataBuf();
+                        }
+                        return n;
+                    }
+                    if (self.h2_stream.stream_error) |err| return err;
+                    if (self.h2_stream.completed) return 0;
                 }
-                if (self.h2_stream.stream_error) |err| return err;
-                if (self.h2_stream.completed) return 0;
-
-                // Reset event, re-check (race guard), then wait with timeout.
-                self.data_event.reset();
-                const avail2 = self.h2_stream.data_buf.items.len - self.h2_stream.read_offset;
-                if (avail2 > 0) continue;
-                if (self.h2_stream.stream_error) |err| return err;
-                if (self.h2_stream.completed) return 0;
-
                 const timeout: Io.Timeout = if (self.deadline_ms > 0) blk: {
                     const remaining_ms = self.deadline_ms - milliTimestamp(self.io);
                     if (remaining_ms <= 0) return error.Timeout;
@@ -2993,7 +2997,7 @@ pub const Server = struct {
                     // every stream whose remote side remains open so rejected
                     // bodies stop consuming socket and flow-control capacity.
                     if (s.state != .idle and s.state != .closed and !s.end_stream_received) {
-                        const is_body_capacity = if (s.stream_error) |err| err == error.BodyCapacityExceeded else false;
+                        const is_body_capacity = s.bodyCapacityFailed();
                         const code: http.Http2ErrorCode = if (is_body_capacity)
                             .enhance_your_calm
                         else
@@ -3112,29 +3116,33 @@ pub const Server = struct {
         // stream is still owned by this handler. Errors that originate at the
         // peer or in protocol validation remain terminal and must not produce
         // additional response frames.
-        if (stream.stream_error) |err| {
+        var body_reader: ?Context.H2StreamReader = null;
+        const body_error = blk: {
+            h2.write_mutex.lockUncancelable(h2.io);
+            defer h2.write_mutex.unlock(h2.io);
+            if (stream.stream_error) |err| break :blk @as(?anyerror, err);
+            if (stream.completed) {
+                if (stream.data_buf.items.len != 0) {
+                    req.body = stream.data_buf.items;
+                    req.body_owned = false;
+                }
+            } else {
+                body_reader = .{
+                    .h2_stream = stream,
+                    .io = self.io,
+                    .mutex = &h2.write_mutex,
+                    .data_event = data_event,
+                    .deadline_ms = deadlineAfter(self.io, self.config.body_read_timeout_ms),
+                };
+            }
+            break :blk null;
+        };
+        if (body_error) |err| {
             if (h2BodyAdmissionErrorStatus(err)) |status| {
                 try self.sendH2ErrorLocked(h2, sock, stream_id, status);
                 return;
             }
             return err;
-        }
-
-        // If the body already arrived (stream completed before handler ran or
-        // headers-only request), set it directly. Otherwise provide a streaming reader.
-        var body_reader: ?Context.H2StreamReader = null;
-        if (stream.completed) {
-            if (stream.data_buf.items.len > 0) {
-                req.body = stream.data_buf.items;
-                req.body_owned = false;
-            }
-        } else {
-            body_reader = .{
-                .h2_stream = stream,
-                .io = self.io,
-                .data_event = data_event,
-                .deadline_ms = deadlineAfter(self.io, self.config.body_read_timeout_ms),
-            };
         }
 
         try self.routeAndRespondH2(h2, sock, stream_id, &req, if (body_reader != null) &body_reader.? else null);
@@ -4082,11 +4090,17 @@ test "routeErrorStatus maps oversized route errors to payload too large" {
 
 test "HTTP/2 pre-dispatch body admission errors retain client-visible status" {
     try std.testing.expectEqual(@as(?u16, 413), h2BodyAdmissionErrorStatus(error.StreamDataOverflow));
+    try std.testing.expectEqual(@as(?u16, 503), h2BodyAdmissionErrorStatus(error.BodyBufferAllocationFailed));
     try std.testing.expectEqual(@as(?u16, 429), h2BodyAdmissionErrorStatus(error.BodyCapacityExceeded));
     try std.testing.expectEqual(@as(?u16, null), h2BodyAdmissionErrorStatus(error.ProtocolError));
 }
 
-test "HTTP/2 oversized body before handler claim writes 413" {
+test "HTTP/2 pre-dispatch body admission errors write status and close only the stream" {
+    try expectH2BodyAdmissionResponse(error.StreamDataOverflow, 413, "413");
+    try expectH2BodyAdmissionResponse(error.BodyBufferAllocationFailed, 503, "503");
+}
+
+fn expectH2BodyAdmissionResponse(failure: anyerror, code: u16, expected_status: []const u8) !void {
     const allocator = std.testing.allocator;
     var server = Server.init(allocator, std.testing.io);
     defer server.deinit();
@@ -4095,7 +4109,7 @@ test "HTTP/2 oversized body before handler claim writes 413" {
     const stream = try h2.stream_manager.getOrCreateStream(1);
     try stream.open();
     stream.got_headers = true;
-    stream.stream_error = error.StreamDataOverflow;
+    stream.stream_error = failure;
     stream.completed = true;
 
     var wire = std.ArrayListUnmanaged(u8).empty;
@@ -4121,7 +4135,7 @@ test "HTTP/2 oversized body before handler claim writes 413" {
     defer stream_mod.freeDecodedHeaders(allocator, decoded.headers);
     var saw_status = false;
     for (decoded.headers) |header| {
-        if (mem.eql(u8, header.name, ":status") and mem.eql(u8, header.value, "413")) saw_status = true;
+        if (mem.eql(u8, header.name, ":status") and mem.eql(u8, header.value, expected_status)) saw_status = true;
     }
     try std.testing.expect(saw_status);
 
@@ -4129,7 +4143,7 @@ test "HTTP/2 oversized body before handler claim writes 413" {
     const data_len: usize = std.mem.readInt(u24, wire.items[data_offset..][0..3], .big);
     try std.testing.expectEqual(@backingInt(http.Http2FrameType.data), wire.items[data_offset + 3]);
     try std.testing.expect(wire.items[data_offset + 4] & H2Connection.FLAG_END_STREAM != 0);
-    try std.testing.expectEqualStrings(routeErrorBody(413), wire.items[data_offset + 9 ..][0..data_len]);
+    try std.testing.expectEqualStrings(routeErrorBody(code), wire.items[data_offset + 9 ..][0..data_len]);
 
     const reset_offset = data_offset + 9 + data_len;
     try std.testing.expect(wire.items.len >= reset_offset + 13);

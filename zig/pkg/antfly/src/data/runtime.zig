@@ -6704,6 +6704,13 @@ pub const DataServer = struct {
         catalog_token: runtime_status.TableRuntimeSnapshotCache.CatalogToken,
         snapshots: []runtime_status.TableRuntimeSnapshot,
 
+        fn publish(self: *@This(), alloc: std.mem.Allocator, cache: *runtime_status.TableRuntimeSnapshotCache) !runtime_status.TableRuntimeSnapshotCache.RefreshResult {
+            const snapshots = self.snapshots;
+            self.snapshots = &.{};
+            defer alloc.free(snapshots);
+            return cache.publishRefresh(&self.catalog_token, snapshots);
+        }
+
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             self.catalog_token.deinit();
             if (self.snapshots.len > 0) alloc.free(self.snapshots);
@@ -31094,18 +31101,12 @@ pub const DataServer = struct {
             if (runtimeStatusWorkPending(entry.statuses.items)) pending_runtime_work = true;
             if (runtimeStatusStartupCatchUpDebtPresent(entry.statuses.items)) startup_catch_up_debt_present = true;
         }
-        var publish_result = self.provisioned_storage.runtime_status_cache.publishRefresh(
-            &collection.catalog_token,
-            snapshots,
-        ) catch |err| {
+        var publish_result = collection.publish(self.alloc, &self.provisioned_storage.runtime_status_cache) catch |err| {
             _ = self.runtime_status_refresh_failed.fetchAdd(1, .monotonic);
             std.log.warn("runtime status refresh cache merge failed err={}", .{err});
             return stats;
         };
         defer publish_result.deinit();
-        // publishRefresh consumed all snapshot ownership.
-        if (collection.snapshots.len > 0) self.alloc.free(collection.snapshots);
-        collection.snapshots = &.{};
         if (publish_result.hasRejectedTables()) {
             const retry_names: []const []const u8 = publish_result.rejected_tables.items;
             var retry = self.collectOwnedRuntimeSnapshots(active_target_owned, &budget, status_generation, retry_names) catch |err| {
@@ -31118,18 +31119,13 @@ pub const DataServer = struct {
                 if (runtimeStatusWorkPending(entry.statuses.items)) pending_runtime_work = true;
                 if (runtimeStatusStartupCatchUpDebtPresent(entry.statuses.items)) startup_catch_up_debt_present = true;
             }
-            var retry_result = self.provisioned_storage.runtime_status_cache.publishRefresh(
-                &retry.catalog_token,
-                retry.snapshots,
-            ) catch |err| {
+            var retry_result = retry.publish(self.alloc, &self.provisioned_storage.runtime_status_cache) catch |err| {
                 logRuntimeStatusRefreshFailure("runtime status rejected-table retry publish failed err={}", err);
                 self.runtime_status_dirty.store(true, .release);
                 return stats;
             };
             defer retry_result.deinit();
-            if (retry.snapshots.len > 0) self.alloc.free(retry.snapshots);
-            retry.snapshots = &.{};
-            refresh_retry_pending = retry_result.hasRejectedTables() or retry_result.removals_deferred;
+            refresh_retry_pending = refresh_retry_pending or retry_result.hasRejectedTables() or retry_result.removals_deferred;
         }
         refresh_retry_pending = refresh_retry_pending or publish_result.removals_deferred;
         // Runtime status is an observational producer of catch-up work, not
@@ -31223,6 +31219,9 @@ pub const DataServer = struct {
         // Local status is collected below; fetching every store's diagnostic
         // payload here creates a polling feedback loop and can monopolize the
         // bounded diagnostic transfer lane. Use the fenced control authority.
+        const cache = &self.provisioned_storage.runtime_status_cache;
+        var catalog_token = try cache.beginCatalogRead(self.alloc, table_filter);
+        errdefer catalog_token.deinit();
         var snapshot = (try self.adminSnapshotForMaintenance()) orelse return error.UnsupportedOperation;
         defer self.status_source.freeAdminSnapshot(&snapshot);
 
@@ -31233,29 +31232,14 @@ pub const DataServer = struct {
             for (filter) |table_name| filter_map.putAssumeCapacity(table_name, {});
         }
 
-        const table_name_capacity = if (table_filter) |filter| filter.len else snapshot.tables.len;
-        const table_names = try self.alloc.alloc([]const u8, table_name_capacity);
-        defer self.alloc.free(table_names);
-        var table_name_count: usize = 0;
-        for (snapshot.tables) |table| {
-            if (table_filter != null and !filter_map.contains(table.name)) continue;
-            table_names[table_name_count] = table.name;
-            table_name_count += 1;
-        }
-        var catalog_token = try self.provisioned_storage.runtime_status_cache.captureCatalogToken(
+        var groups = try RuntimeStatusGroupIndex.init(
             self.alloc,
-            table_names[0..table_name_count],
-            table_filter == null,
+            snapshot.placement_intents,
+            registration.node_id,
+            hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id),
+            snapshot.ranges,
         );
-        errdefer catalog_token.deinit();
-
-        var local_group_ids = try collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id);
-        defer self.alloc.free(local_group_ids);
-        if (local_group_ids.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id)) {
-            const fallback_group_ids = try collectAllRangeGroupIds(self.alloc, snapshot.ranges);
-            self.alloc.free(local_group_ids);
-            local_group_ids = fallback_group_ids;
-        }
+        defer groups.deinit(self.alloc);
 
         var snapshots = std.ArrayListUnmanaged(runtime_status.TableRuntimeSnapshot).empty;
         errdefer {
@@ -31265,7 +31249,10 @@ pub const DataServer = struct {
 
         for (snapshot.tables) |table| {
             if (table_filter != null and !filter_map.contains(table.name)) continue;
-            if (try self.collectOwnedRuntimeSnapshotForTable(snapshot.tables, snapshot.ranges, local_group_ids, table, active_target, budget)) |entry| {
+            const local_groups = groups.forTable(table.table_id);
+            if (local_groups.len == 0) continue;
+            try cache.observeCatalogTable(&catalog_token, table.name);
+            if (try self.collectOwnedRuntimeSnapshotForTable(local_groups, table, active_target, budget)) |entry| {
                 var owned_entry = entry;
                 errdefer owned_entry.deinit(self.alloc);
                 annotateRuntimeSnapshotOwner(&owned_entry, registration, status_generation);
@@ -31293,22 +31280,18 @@ pub const DataServer = struct {
 
     fn collectOwnedRuntimeSnapshotForTable(
         self: *DataServer,
-        tables: []const antfly.metadata.table_manager.TableRecord,
-        ranges: []const antfly.metadata.table_manager.RangeRecord,
-        local_group_ids: []const u64,
+        local_groups: []const RuntimeStatusGroupIndex.Group,
         table: antfly.metadata.table_manager.TableRecord,
         active_target: ?ActiveStartupCatchUpTarget,
         budget: *RuntimeStatusRefreshBudget,
     ) !?runtime_status.TableRuntimeSnapshot {
-        _ = tables;
         var items = std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus).empty;
         errdefer {
             for (items.items) |*item| item.deinit(self.alloc);
             items.deinit(self.alloc);
         }
-        for (local_group_ids) |group_id| {
-            const range = findRangeByGroupId(ranges, group_id) orelse continue;
-            if (range.table_id != table.table_id) continue;
+        for (local_groups) |group| {
+            const group_id = group.group_id;
 
             // Startup catch-up owns a managed writer before it advertises its
             // target. Snapshot that existing owner first: this is an O(1)
@@ -38429,6 +38412,8 @@ fn progressMillis(progress: f64) u16 {
     const clamped = std.math.clamp(progress, 0.0, 1.0);
     return @intFromFloat(clamped * 1000.0);
 }
+
+const RuntimeStatusGroupIndex = @import("runtime_status_group_index.zig");
 
 fn collectLocalGroupIds(
     alloc: std.mem.Allocator,
@@ -71804,3 +71789,19 @@ const SourcePlanHttpFixture = struct {
         try @import("../api/source_destination_native_test.zig").verify(a2, origin_server, fence, original_owner);
     }
 };
+
+test "runtime status collection transfers row ownership on rejected publication" {
+    const a = std.testing.allocator;
+    var cache = runtime_status.TableRuntimeSnapshotCache.init(a);
+    defer cache.deinit();
+    var collection: DataServer.RuntimeStatusRefreshCollection = .{
+        .catalog_token = try cache.beginCatalogRead(a, null),
+        .snapshots = &.{},
+    };
+    defer collection.deinit(a);
+    const rows = try a.alloc(runtime_status.TableRuntimeSnapshot, 2);
+    for (rows) |*row| row.* = .{ .table_name = try a.dupe(u8, "duplicate"), .statuses = .{ .items = &.{} } };
+    collection.snapshots = rows;
+    try std.testing.expectError(error.DuplicateRuntimeStatusTable, collection.publish(a, &cache));
+    try std.testing.expectEqual(@as(usize, 0), collection.snapshots.len);
+}

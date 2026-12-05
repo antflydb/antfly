@@ -2332,6 +2332,7 @@ pub const Grouped = struct {
     pub fn nextResultBatch(self: *Grouped, a: Allocator, maximum: usize, exact: bool) !?GroupBatch {
         if (maximum == 0) return error.InvalidSqlLimit;
         if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) return self.nextFinalized(a, maximum, exact);
         if (self.reducers) |reducers| {
             while (self.reducer_cursor < reducers.groups.len) {
@@ -2380,6 +2381,8 @@ pub const Grouped = struct {
         };
     }
     pub fn nextResult(self: *Grouped, alloc: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             const batch = (try self.nextFinalized(alloc, 1, false)) orelse return null;
             return .{ .keys = try batch.keys.row(alloc, 0), .aggregates = try batch.aggregates.row(alloc, 0), .ordinal = batch.ordinals[0] };
@@ -2408,6 +2411,8 @@ pub const Grouped = struct {
         return result;
     }
     pub fn nextTypedPartialResult(self: *Grouped, a: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) return self.nextPartialResult(a);
         if (self.external) |external| {
             // Decode once at the spill boundary, before any compact join pair.
@@ -2424,6 +2429,8 @@ pub const Grouped = struct {
         return .{ .keys = try self.key_columns.row(a, index), .aggregates = &.{}, .typed_states = states, .ordinal = self.groups.items[index].ordinal };
     }
     pub fn nextPartialResult(self: *Grouped, a: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             const batch = (try self.nextFinalized(a, 1, true)) orelse return null;
             return .{ .keys = try batch.keys.row(a, 0), .aggregates = try batch.aggregates.row(a, 0), .ordinal = batch.ordinals[0] };
@@ -3715,6 +3722,7 @@ pub const Grouped = struct {
 
     pub fn resultAt(self: *Grouped, alloc: Allocator, index: usize) !GroupResult {
         if (self.failed or index >= self.groups.items.len) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         self.finished = true;
         const values = try alloc.alloc(Datum, self.specs.len);
         errdefer alloc.free(values);
@@ -3781,6 +3789,7 @@ pub const Grouped = struct {
     /// operator. Use a caller arena or individually free each aggregates slice.
     pub fn finish(self: *Grouped, alloc: Allocator) ![]GroupResult {
         if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             var rows: std.ArrayList(GroupResult) = .empty;
             errdefer rows.deinit(alloc);
@@ -7316,4 +7325,21 @@ test "SQL top K reader batches reuse scalar descriptors without page growth and 
     };
     try Fixture.run(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "grouped partial output failure is terminal across readers" {
+    for ([_]bool{ true, false }) |typed| {
+        const a = std.testing.allocator;
+        const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer group.deinit();
+        try group.add(&.{}, &.{.{}});
+        var empty: [0]u8 = .{};
+        var bounded = std.heap.FixedBufferAllocator.init(&empty);
+        const result = if (typed) group.nextTypedPartialResult(bounded.allocator()) else group.nextPartialResult(bounded.allocator());
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextTypedPartialResult(a));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextPartialResult(a));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResult(a));
+    }
 }
