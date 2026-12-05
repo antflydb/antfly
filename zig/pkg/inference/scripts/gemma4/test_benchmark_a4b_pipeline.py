@@ -57,10 +57,21 @@ if '--a4b-stage-forwarded-prompt' in sys.argv:
     assert begin and reader.read(40) == b'PFX1' + struct.pack('<I', 9) + bytes(32)
 writer.write(struct.pack('<4s7I32s', b'AFS1', begin, end, 30, 2816, 9, 7, 3, bytes(32)))
 writer.flush()
-assert reader.read(4) == b'RUN1'
+mode = reader.read(4)
+assert mode in (b'RUN1', b'RUNZ')
 for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
     frame = struct.pack('<2I', position, rows)
     activations = b''.join(bytes([(row + step) % 256]) * (2816 * 4) for row in range(rows))
+    if mode == b'RUNZ' and step < 2:
+        import zlib
+        stored = []
+        for offset in range(0, len(activations), 65536):
+            block = activations[offset:offset+65536]
+            low = b''.join(block[i:i+3] for i in range(0, len(block), 4))
+            encoded = low + zlib.compress(block[3::4], 1)
+            if len(encoded) >= len(block): encoded = block
+            stored.append(struct.pack('<I', len(encoded)) + encoded)
+        activations = b''.join(stored)
     if begin:
         assert reader.read(8) == frame
         assert reader.read(len(activations)) == activations
@@ -127,10 +138,17 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                     args.out_dir = root / kind
                     args.out_dir.mkdir()
                     args.share_media_prompt = kind == "video"
+                    args.compress_prefill = True
+                    args.prefill_read_ahead = kind == "video"
                     args.streamed_stage = [(0, 6144)] if kind == "video" else []
                     setattr(args, kind, list(map(str, media)))
                     result = asyncio.run(asyncio.wait_for(benchmark(args), timeout=10))
                     self.assertEqual(result["token_ids"], [1, 2, 3])
+                    self.assertTrue(result["compress_prefill"])
+                    frame = result["prefill_frames_by_stage"][0][0]
+                    self.assertLess(
+                        frame["wire_payload_bytes"], frame["raw_payload_bytes"]
+                    )
                     self.assertEqual(
                         result["media_sha256"],
                         hashlib.sha256(b"same-media").hexdigest(),

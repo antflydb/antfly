@@ -53,6 +53,20 @@ async def send(proc, data):
     await proc.stdin.drain()
 
 
+async def activation_blocks(reader, raw_bytes, compressed):
+    while raw_bytes:
+        size = min(raw_bytes, 64 * 1024)
+        raw_bytes -= size
+        if compressed:
+            prefix = await reader.readexactly(4)
+            stored = struct.unpack("<I", prefix)[0]
+            if not 0 < stored <= size:
+                raise ValueError("invalid stored activation block length")
+            yield prefix + await reader.readexactly(stored)
+        else:
+            yield await reader.readexactly(size)
+
+
 async def relay_stage(
     workers,
     idx,
@@ -64,6 +78,7 @@ async def relay_stage(
     boundaries,
     ready,
     prefill_read_ahead=False,
+    compress_prefill=False,
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
@@ -85,31 +100,33 @@ async def relay_stage(
             }
             prefill_frames.append(frame)
         if following is not None:
-            remaining = rows * width * 4
-            # Drain one prompt frame locally so the producer can compute its
-            # next chunk while this frame is still being sent over SSH.
-            buffered = None
-            if prefill_read_ahead and position <= prompt_len:
-                buffered = memoryview(await proc.stdout.readexactly(remaining))
-            offset = 0
-            while remaining:
-                size = min(remaining, 64 * 1024)
-                if buffered is None:
-                    data = await proc.stdout.readexactly(size)
-                else:
-                    data = buffered[offset : offset + size]
-                    offset += size
-                if position > prompt_len and remaining == size:
-                    arrived = time.monotonic()
-                    stage_seconds[idx] += arrived - boundaries[idx - 1]
-                    boundaries[idx] = arrived
-                if header:
-                    following.stdin.write(header)
-                await send(following, data)
-                header = b""
-                remaining -= size
-            del data, buffered
+            prefill = position <= prompt_len
+            blocks = activation_blocks(
+                proc.stdout, rows * width * 4, compress_prefill and prefill and rows > 1
+            )
+            wire_bytes = 0
+            if prefill and prefill_read_ahead:
+                buffered = [block async for block in blocks]
+                following.stdin.write(header)
+                for block in buffered:
+                    wire_bytes += len(block)
+                    await send(following, block)
+                del buffered
+            else:
+                async for block in blocks:
+                    wire_bytes += len(block)
+                    if not prefill:
+                        # A single decoded activation row fits one block.
+                        arrived = time.monotonic()
+                        stage_seconds[idx] += arrived - boundaries[idx - 1]
+                        boundaries[idx] = arrived
+                    if header:
+                        following.stdin.write(header)
+                        header = b""
+                    await send(following, block)
             if position <= prompt_len:
+                frame["raw_payload_bytes"] = rows * width * 4
+                frame["wire_payload_bytes"] = wire_bytes
                 frame["relay_finished_seconds"] = time.monotonic() - ready
         elif position >= prompt_len:
             token = await proc.stdout.readexactly(4)
@@ -250,7 +267,9 @@ async def benchmark(args):
         ):
             raise ValueError("invalid stage contract")
         ready = time.monotonic()
-        await asyncio.gather(*(send(p, b"RUN1") for p in workers))
+        compress_prefill = getattr(args, "compress_prefill", False)
+        run_mode = b"RUNZ" if compress_prefill else b"RUN1"
+        await asyncio.gather(*(send(p, run_mode) for p in workers))
         # Each link can accept the next prefill chunk while later stages
         # process earlier chunks. A sampled token still gates every decode step.
         stage_seconds = [0.0] * len(workers)
@@ -268,6 +287,7 @@ async def benchmark(args):
                     boundaries,
                     ready,
                     args.prefill_read_ahead,
+                    compress_prefill,
                 )
             )
             for idx in range(len(workers))
@@ -304,6 +324,7 @@ async def benchmark(args):
             "end_to_end_seconds": time.monotonic() - verified,
             "prefill_chunk": chunk,
             "prefill_read_ahead": args.prefill_read_ahead,
+            "compress_prefill": compress_prefill,
             "token_ids": generated,
             "verify_seconds": verified - started,
             "startup_seconds": ready - verified,
@@ -366,6 +387,11 @@ def main():
         "--prefill-read-ahead",
         action="store_true",
         help="Buffer one activation frame per link during prefill",
+    )
+    parser.add_argument(
+        "--compress-prefill",
+        action="store_true",
+        help="Use lossless compression for multi-row prefill frames (requires RUNZ-capable workers)",
     )
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument(

@@ -17,6 +17,7 @@
 //! The benchmark coordinator connects the workers' stdio over SSH. Log output
 //! remains on stderr. Framing checks the logical KV position before each stage.
 const std = @import("std");
+const wire = @import("activation_wire.zig");
 const gpt = @import("architectures/gpt.zig");
 const model = @import("models/gpt.zig");
 const ops = @import("ops/ops.zig");
@@ -89,7 +90,11 @@ pub fn run(
         try w.writeInt(u32, std.math.cast(u32, n) orelse return error.UnsupportedShape, .little);
     try w.writeAll(&digest);
     try w.flush();
-    if (!std.mem.eql(u8, try r.take(4), "RUN1")) return error.InvalidArguments;
+    const run_mode = try r.take(4);
+    const compressed = std.mem.eql(u8, run_mode, "RUNZ");
+    if (!compressed and !std.mem.eql(u8, run_mode, "RUN1")) return error.InvalidArguments;
+    const scratch = if (compressed) try allocator.create(wire.Scratch) else null;
+    defer if (scratch) |buffer| allocator.destroy(buffer);
 
     var generated: usize = 0;
     var consumed: usize = 0;
@@ -111,7 +116,9 @@ pub fn run(
         } else blk: {
             if (try r.takeInt(u32, .little) != seq or try r.takeInt(u32, .little) != rows) return error.InvalidArguments;
             const values = incoming[0 .. rows * cfg.hidden_size];
-            try r.readSliceAll(std.mem.sliceAsBytes(values));
+            if (prefill and rows > 1 and scratch != null) {
+                try scratch.?.read(r, std.mem.sliceAsBytes(values));
+            } else try r.readSliceAll(std.mem.sliceAsBytes(values));
             break :blk try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cfg.hidden_size) });
         };
         const result = try gpt.forwardA4bStage(cb, allocator, cfg, hidden, layers[0], layers[1], &context);
@@ -123,7 +130,9 @@ pub fn run(
             const output_rows = try cb.toFloat32(result, allocator);
             defer allocator.free(output_rows);
             if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
-            try w.writeAll(std.mem.sliceAsBytes(output_rows));
+            if (prefill and rows > 1 and scratch != null) {
+                try scratch.?.write(w, std.mem.sliceAsBytes(output_rows));
+            } else try w.writeAll(std.mem.sliceAsBytes(output_rows));
         } else if (consumed == prompt_len) {
             const normalized = try gpt.applyFinalNorm(cb, allocator, cfg, result);
             defer if (normalized != result) cb.free(normalized);
