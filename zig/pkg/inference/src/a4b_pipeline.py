@@ -723,9 +723,9 @@ def public_generate(argv):
         if getattr(opts, key):
             run.append("--" + key.replace("_", "-"))
     for key in ("image", "video"):
-        if getattr(opts, key):
-            for _ in opts.a4b_worker:
-                run.extend(["--" + key, getattr(opts, key)])
+        path = getattr(opts, key)
+        if path:
+            run.extend(["--" + key, *([path] * len(opts.a4b_worker))])
     with tempfile.TemporaryDirectory() as tmp:
         out = opts.a4b_out_dir or Path(tmp)
         sys.argv[1:] = [*run, "--out-dir", str(out)]

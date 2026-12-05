@@ -68,6 +68,10 @@ lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
 limit = int(args[args.index('--max-tokens') + 1])
 raw = '--raw-prompt' in args
 assert args[1] == 'generate' and '--disable-thinking' in args
+if '--image' in args or '--video' in args:
+    from pathlib import Path
+    media = '--image' if '--image' in args else '--video'
+    assert Path(args[args.index(media) + 1]).read_bytes() == b'fixture'
 w.write(struct.pack('<4s7I32s', b'AFS1', lo, hi, 30, 2816, 1, 1, limit, bytes(32)))
 w.flush()
 mode = r.read(4)
@@ -119,6 +123,8 @@ w.flush()
                 command += ["--a4b-worker", "local", str(worker), "-", end]
             for name, limit, extra, ids, reason, response in [
                 ("normal", 9, [], [0, 1, 2], "stop", "猫"),
+                ("image", 9, ["--image", str(model)], [0, 1, 2], "stop", "猫"),
+                ("video", 9, ["--video", str(model)], [0, 1, 2], "stop", "猫"),
                 ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
                 ("eos-at-limit", 4, [], [0, 1, 2], "stop", "猫"),
                 ("one-token", 1, [], [0], "length", "\ufffd"),
