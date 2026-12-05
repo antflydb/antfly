@@ -384,6 +384,12 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--image", type=Path)
     parser.add_argument(
+        "--reuse-video-batches",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable exact native video projection reuse (default: use the backend environment)",
+    )
+    parser.add_argument(
         "--gb10-24-frame-video",
         action="store_true",
         help="Run only the 24-frame resident CUDA fixture, with a 2560-position KV cache and four-frame projection",
@@ -474,6 +480,18 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, ANTFLY_INFERENCE_JSON_TOKEN_IDS="1")
     native_env = {**env, **LONG_VIDEO_CUDA_ENV} if args.gb10_24_frame_video else env
+    reuse_setting = {
+        "cuda": "ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH",
+        "metal": "ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES",
+    }[args.backend]
+    if args.reuse_video_batches is not None:
+        native_env = {**native_env, reuse_setting: str(int(args.reuse_video_batches))}
+    # Identical expanded ID layouts can describe videos with different pixels.
+    video_digest = hashlib.sha256()
+    with args.video.open("rb") as video:
+        while chunk := video.read(1 << 20):
+            video_digest.update(chunk)
+    video_sha256 = video_digest.hexdigest()
     path = args.output / "runs.jsonl"
     completed = {}
     if args.resume:
@@ -498,10 +516,25 @@ def main():
                         timing = args.output / (case + ".json")
                         cmd = command(args, engine, kind, n, timing)
                         process_env = native_env if engine == "antfly" else env
+                        video_settings = {}
+                        if kind == "video":
+                            video_settings["video_sha256"] = video_sha256
+                            if engine == "antfly":
+                                video_settings["video_reuse_setting"] = native_env.get(
+                                    reuse_setting
+                                )
                         if args.first_visible_token and engine == "antfly":
                             cmd.append("--stream")
                         if case in completed:
                             record = completed[case]
+                            if kind == "video" and (
+                                record.get("video_sha256", video_sha256) != video_sha256
+                                or record.get("video_reuse_setting")
+                                != video_settings.get("video_reuse_setting")
+                            ):
+                                raise ValueError(
+                                    f"{case} resume video or projection reuse differs from its receipt"
+                                )
                             if (
                                 (engine == "llama" or args.gb10_24_frame_video)
                                 and kind == "video"
@@ -580,6 +613,7 @@ def main():
                             wall_s=elapsed,
                             warm_files=args.warm_files,
                             cmd=cmd,
+                            **video_settings,
                             **metrics,
                             **visibility,
                         )
