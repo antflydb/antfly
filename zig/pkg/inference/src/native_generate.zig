@@ -8558,7 +8558,17 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
     const finished = platform.time.monotonicNs();
     if (opts.json_timing_path) |path| {
         const process = platform.process_memory.pressureSnapshot();
+        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.kind() == .cuda) peak: {
+            const compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            break :peak compute.ctx.device_allocations.snapshot().physical_peak;
+        } else null;
+        const metal_peak: ?u64 = if (build_options.enable_metal and cb.kind() == .metal)
+            @import("backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_peak_live_bytes
+        else
+            null;
         const timing = .{
+            .peak_cuda_owned_device_buffer_bytes = cuda_peak,
+            .peak_metal_owned_tensor_bytes = metal_peak,
             .peak_process_rss_bytes = if (process.available) process.peak_resident_bytes else null,
             .model_dir = opts.model_dir,
             .architecture = "diffusion-gemma",
