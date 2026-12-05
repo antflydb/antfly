@@ -985,3 +985,19 @@ Six isolated GPU launches alternated streamed, resident and resident-with-groupe
 | Repeat refinement | 14.994 | 7.963 | 7.166 |
 
 The grouped path uploads normalized activation rows together and reads back one expert-output buffer per layer. Keeping the expert banks on the device costs 45,675,970,560 bytes. The load times include the original host-staged upload. This focused debug executable measures individual exact-arithmetic phases. Public request timings, including the sampler and block commitment, are measured separately. [All six launches and full-logit digests](diffusiongemma-cuda-resident-grouped-refinement.csv)
+
+### Actual CUDA vision inputs and first-layer reconstruction
+
+On Glowworm, the BF16 source projector in `8df67ae2e2` applies checkpoint rounding at pixel, projection, normalization, axial rotary and residual boundaries. The matrix uses the original PNG and MP4 bytes, a 256-token canvas, GPU reference logits and the same 0.03 relative L2 gate for projection and refinement. All 1,572,864 decoded RGB bytes across the two clip orders matched the upstream frame inputs. CUDA source arithmetic is selected with `ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1`. [Measured stages, first logits, hashes and timings](diffusiongemma-cuda-vision-source.json)
+
+| Input | Previous projection L2 | Source projection L2 | Source first-logit L2 | Matching argmax |
+|---|---:|---:|---:|---:|
+| Invoice PNG | 0.088870 | 0.058877 | 0.248613 | 256/256 |
+| Forward MP4 | 0.104672 | 0.045351 | 0.249441 | 255/256 |
+| Reverse MP4 | 0.104672 | 0.045351 | 0.237244 | 254/256 |
+
+Each source projection and first refinement remains outside the 0.03 gate. Patch, position and rotated Q/K/V inputs matched at every sampled coefficient in layer zero. The first attention mix differed at 3 of 22,043 sampled invoice coefficients and 1 of 20,900 sampled forward-video coefficients. At the final encoder layer, sampled relative L2 reached 0.046986 on the invoice and 0.045315 on the forward video. [Per-stage coefficient counts](diffusiongemma-cuda-vision-source.json)
+
+The invoice reference reduced each 2,520-key row with 1,024 threads and three row-strided registers. Replaying that schedule with the same eager CUDA operations matched all 97,977,600 FP32 probabilities and 2,799,360 mixed coefficients. In the video reference, cropping 630 query rows to 576 changed 1,024 BF16 probabilities and 104 mixed coefficients. Preserving 630 query slots matched all 2,654,208 valid mixed coefficients. The existing native CUDA GELU kernel and the following BF16 product both matched all 10,458,720 invoice coefficients on exact upstream inputs. [Attention, projection and MLP controls](diffusiongemma-cuda-vision-source.json)
+
+For stage capture, pass `--device cuda:0 --stages stages.safetensors` to the image or ordered-frame reference script and set `ANTFLY_DIFFUSIONGEMMA_TEST_VISION_STAGES` to an existing directory for the native projector test. The sample stride is 127 across the valid flattened coefficients of each tensor. [Image capture](../capture_diffusiongemma_image.py) · [Video capture](../capture_diffusiongemma_video.py)
