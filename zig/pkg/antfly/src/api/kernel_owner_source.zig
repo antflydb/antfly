@@ -135,6 +135,72 @@ test "native index owner adapter rejects cancellation deadline and foreign group
     try std.testing.expectError(error.InvalidPrivateIndexInputs, source.admitNativeIndexOwner(std.testing.allocator, 7, "rows", undefined, "", .{}));
 }
 
+test "query joins cold owner recovery while a warm shard serves and releases" {
+    const Source = ProvisionedKernelOwnerSource;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/a", .{tmp.sub_path});
+    defer alloc.free(a_path);
+    const b_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/b", .{tmp.sub_path});
+    defer alloc.free(b_path);
+    var source = Source.init(alloc, a_path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    const Fixture = struct {
+        entered: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        opens: std.atomic.Value(usize) = .init(0),
+        expired: std.atomic.Value(bool) = .init(false),
+
+        fn pause(ptr: *anyopaque, group: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group != 2) return;
+            _ = self.opens.fetchAdd(1, .monotonic);
+            self.entered.set(std.testing.io);
+            self.proceed.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch self.expired.store(true, .release);
+        }
+
+        fn query(src: *Source, group: u64, path: []const u8) !void {
+            const desc: descriptor_contract.Descriptor = .{
+                .lsm_root_generation = table_reads.backend_current_root_generation,
+                .identity = .{ .table_id = group, .shard_id = group, .range_id = group },
+            };
+            var lease = try src.acquireDescriptorWithMode(group, "docs", path, desc, false, .resident, .{ .join_cold_open = true });
+            defer lease.deinit();
+            var response = try lease.owner().queryJson("docs", "{\"query\":{\"match_all\":{}},\"limit\":1}");
+            defer response.deinit();
+        }
+    };
+    try Fixture.query(&source, 1, a_path);
+    var gate: Fixture = .{};
+    source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause };
+    defer source.test_apply_control_hooks = null;
+    var first = try io.concurrent(Fixture.query, .{ &source, 2, b_path });
+    defer {
+        gate.proceed.set(io);
+        first.await(io) catch {};
+    }
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var second = try io.concurrent(Fixture.query, .{ &source, 2, b_path });
+    defer {
+        gate.proceed.set(io);
+        second.await(io) catch {};
+    }
+    const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!source.cold_open.hasPendingRechecks()) {
+        if (platform_time.monotonicNs() >= deadline) return error.ColdReaderDidNotJoin;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try Fixture.query(&source, 1, a_path);
+    try std.testing.expect(!gate.expired.load(.acquire));
+    gate.proceed.set(io);
+    try first.await(io);
+    try second.await(io);
+    try std.testing.expectEqual(@as(usize, 1), gate.opens.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), source.ownerCountForTest());
+}
+
 test "query joins cold owner recovery and rechecks admission on wake" {
     const Source = ProvisionedKernelOwnerSource;
     const Job = struct {
@@ -161,7 +227,7 @@ test "query joins cold owner recovery and rechecks admission on wake" {
     var source = Source.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
     Source.lock(&source.mutex);
-    source.cold_open.begin();
+    source.cold_open.begin(7);
     var checks = std.atomic.Value(usize).init(0);
     var job = io.concurrent(Job.run, .{ &source, &checks }) catch |err| {
         source.cold_open.finish();
@@ -199,14 +265,14 @@ test "query joins cold owner recovery with bounded cancellation and a foreground
     var recovery: Open = .{};
     const io = std.testing.io;
     var waiter: Open.Waiter = .{ .io = io };
-    try std.testing.expect(!recovery.subscribe(&waiter));
-    recovery.begin();
-    try std.testing.expect(recovery.subscribe(&waiter));
+    try std.testing.expect(!recovery.subscribe(&waiter, null));
+    recovery.begin(7);
+    try std.testing.expect(recovery.subscribe(&waiter, null));
     var cancelled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Cancelled, Open.wait(&waiter, .{ .cancellation = .fromAtomic(&cancelled) }));
     recovery.unsubscribe(&waiter);
     try std.testing.expect(!recovery.hasPendingRechecks());
-    try std.testing.expect(recovery.subscribe(&waiter));
+    try std.testing.expect(recovery.subscribe(&waiter, null));
     try std.testing.expectError(error.Timeout, Open.wait(&waiter, .{ .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }));
     recovery.finish();
     try Open.wait(&waiter, .{});
@@ -222,8 +288,8 @@ test "query joins cold owner recovery before another shard can start a backgroun
     var source = Source.init(std.testing.allocator, "unused", undefined, read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
     var waiter: Source.ColdOwnerOpen.Waiter = .{ .io = std.testing.io };
-    source.cold_open.begin();
-    try std.testing.expect(source.cold_open.subscribe(&waiter));
+    source.cold_open.begin(7);
+    try std.testing.expect(source.cold_open.subscribe(&waiter, null));
     defer source.cold_open.unsubscribe(&waiter);
     source.cold_open.finish();
     const other: descriptor_contract.Descriptor = .{
@@ -242,8 +308,8 @@ test "query joins cold owner recovery before another shard can start a backgroun
     try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
 
     // Another foreground open can be joined with the same claim.
-    source.cold_open.begin();
-    try std.testing.expect(source.cold_open.subscribe(&waiter));
+    source.cold_open.begin(7);
+    try std.testing.expect(source.cold_open.subscribe(&waiter, null));
     try std.testing.expect(!waiter.done.isSet());
     source.cold_open.finish();
     source.cold_open.unsubscribe(&waiter);
@@ -591,7 +657,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     context: client.Context = .{},
     owns_context: bool = true,
     context_init_mutex: std.atomic.Mutex = .unlocked,
-    mutex: std.atomic.Mutex = .unlocked,
+    mutex: OwnerRegistryMutex = .{},
     physical_catalogs: @import("owner_catalog_projection.zig").Cache = .{},
     cold_open: ColdOwnerOpen = .{},
     quiescing: bool = false,
@@ -624,6 +690,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     test_apply_control_hooks: ?ApplyControlTestHooks = null,
 
     const ApplyControlTestHooks = struct {
+        in_recovery: ?*const fn (*anyopaque, u64) void = null,
         ptr: *anyopaque,
         before_open: ?*const fn (*anyopaque) void = null,
         before_close: ?*const fn (*anyopaque) void = null,
@@ -4129,7 +4196,26 @@ pub const ProvisionedKernelOwnerSource = struct {
             table_reads.backend_current_root_generation;
     }
 
-    fn lock(mutex: *std.atomic.Mutex) void {
+    // A recovery reservation excludes lifecycle changes just as the original
+    // exclusive registry lock did. Only exact warm leases on other groups and
+    // normal lease releases enter the short-held state lock during native I/O.
+    const OwnerRegistryMutex = struct {
+        state: std.atomic.Mutex = .unlocked,
+        opening_group: ?u64 = null, // protected by state
+
+        pub fn tryLock(self: *@This()) bool {
+            if (!self.state.tryLock()) return false;
+            if (self.opening_group == null) return true;
+            self.state.unlock();
+            return false;
+        }
+
+        pub fn unlock(self: *@This()) void {
+            self.state.unlock();
+        }
+    };
+
+    fn lock(mutex: anytype) void {
         platform_sync.lockYielding(mutex);
     }
 
@@ -4703,12 +4789,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         } = null,
     };
 
-    // A cold open holds the registry mutex while storage recovers its indexes.
+    // One cold owner recovers at a time. Its group is reserved during native I/O.
     // Query waiters subscribe under a separate, short-held mutex. Completion
     // is only a wakeup: each query rechecks its descriptor and serving fences.
     const ColdOwnerOpen = struct {
         mutex: std.atomic.Mutex = .unlocked,
-        active: bool = false,
+        active_group: ?u64 = null,
         pending_rechecks: usize = 0,
         waiters: std.DoublyLinkedList = .{},
 
@@ -4719,27 +4805,28 @@ pub const ProvisionedKernelOwnerSource = struct {
             pending: bool = false,
         };
 
-        fn begin(self: *@This()) void {
+        fn begin(self: *@This(), group: u64) void {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            std.debug.assert(!self.active);
-            self.active = true;
+            std.debug.assert(self.active_group == null);
+            self.active_group = group;
         }
 
         fn finish(self: *@This()) void {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            self.active = false;
+            self.active_group = null;
             while (self.waiters.popFirst()) |node| {
                 const waiter: *Waiter = @fieldParentPtr("node", node);
                 waiter.done.set(waiter.io);
             }
         }
 
-        fn subscribe(self: *@This(), waiter: *Waiter) bool {
+        fn subscribe(self: *@This(), waiter: *Waiter, group: ?u64) bool {
             lock(&self.mutex);
             defer self.mutex.unlock();
-            if (!self.active) return false;
+            const active = self.active_group orelse return false;
+            if (group) |expected| if (expected != active) return false;
             // A different foreground query may already be opening another
             // owner. Keep one admission claim while joining its completion.
             if (!waiter.pending) self.pending_rechecks += 1;
@@ -8493,7 +8580,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const controls = try self.prepareDescriptorControls(descriptor, input);
         var lease = self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, controls) catch |err| switch (err) {
             error.StorageKernelOwnerStaleDescriptor => return err,
-            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended => try self.acquireDescriptorAfterTransition(
+            error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => try self.acquireDescriptorAfterTransition(
                 group_id,
                 table_name,
                 path,
@@ -8501,7 +8588,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 exclusive,
                 residency,
                 controls,
-                err == error.StorageKernelOwnerRegistryContended,
+                err,
             ),
             else => return err,
         };
@@ -8531,7 +8618,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         exclusive: bool,
         residency: Residency,
         controls: ReadControls,
-        initial_registry_contention: bool,
+        initial_error: anyerror,
     ) !Lease {
         errdefer if (exclusive) self.clearExclusivePending(group_id, table_name);
         var wait_io_impl = std.Io.Threaded.init(self.alloc, .{});
@@ -8539,15 +8626,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         const wait_io = wait_io_impl.io();
         const transition_wait_ns = 5 * std.time.ns_per_s;
         var deadline_ns = platform_time.monotonicNs() +| transition_wait_ns;
-        var registry_contended = initial_registry_contention;
+        var reason = initial_error;
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
         if (controls.join_cold_open) retry_controls.cold_recheck = &waiter;
         while (true) {
             try controls.check();
-            if (registry_contended and self.cold_open.subscribe(&waiter)) {
-                // A cold open owns the registry for every shard. Exclude only
+            // A collision on the state mutex alone is only evidence for this
+            // group. Once we inspected the registry and found no compatible
+            // warm owner, the caller really does need the single cold slot.
+            if (reason != error.StorageKernelOwnerTransitionRequired and
+                self.cold_open.subscribe(&waiter, if (reason == error.StorageKernelColdSlotBusy) null else group_id))
+            {
+                // This request needs the cold-open reservation. Exclude only
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
                 const start = platform_time.monotonicNs();
@@ -8559,8 +8651,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             try controls.check();
             return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, retry_controls) catch |err| switch (err) {
                 error.StorageKernelOwnerStaleDescriptor => return err,
-                error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended => {
-                    registry_contended = err == error.StorageKernelOwnerRegistryContended;
+                error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended, error.StorageKernelColdSlotBusy => {
+                    reason = err;
                     try controls.check();
                     if (platform_time.monotonicNs() >= deadline_ns) return error.StorageBusy;
                     continue;
@@ -8866,15 +8958,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         } else .{};
 
         const exclusive = admission != .shared;
-        if (!self.mutex.tryLock()) return if (controls.join_cold_open and admission == .shared)
-            error.StorageKernelOwnerRegistryContended
-        else
-            error.StorageKernelOwnerTransitionRequired;
+        const shared_query = controls.join_cold_open and admission == .shared;
+        if (shared_query) {
+            if (!self.mutex.state.tryLock()) return error.StorageKernelOwnerRegistryContended;
+        } else if (!self.mutex.tryLock()) return error.StorageKernelOwnerTransitionRequired;
         defer self.mutex.unlock();
         // Holding the registry guarantees this attempt can inspect admission
         // before a background cold open starts, including on a failed fence.
         if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
+        if (self.mutex.opening_group == group_id) return error.StorageKernelColdSlotBusy;
         if (controls.apply_open) |request| {
             if (request.claimed or self.apply_control_stopping) return error.Canceled;
         }
@@ -8917,6 +9010,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         var stale_index: ?usize = null;
         for (self.entries.items, 0..) |entry, index| {
             if (!std.meta.eql(entry.frozen_population_scope, scopes.frozen) or entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
+            // During another group's recovery, only an exact warm lease may
+            // bypass lifecycle serialization. Never initiate retirement or
+            // reconfiguration through this path. All normal fences below apply.
+            if (self.mutex.opening_group != null and (entry.retired or entry.closing or
+                controls.native_adoption != null or controls.historical_raft_apply or controls.require_historical_owner or
+                entry.opened_for_historical_apply or (controls.prepare_graph_indexes and !entry.graph_replay_indexes_prepared) or
+                !descriptorMatches(entry, descriptor, true))) return error.StorageKernelColdSlotBusy;
             // A cached owner opened before restore intent must drain as well.
             // Compare the admitted binding in memory; warm hits need no marker I/O.
             // Ordinary descriptor acquisition may inherit an admitted restore
@@ -9021,6 +9121,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // A queued query gets one admission attempt before background work
         // takes the registry for another cold open. Warm leases and fences
         // above remain available to every caller during the handoff.
+        if (self.mutex.opening_group != null) return error.StorageKernelColdSlotBusy;
         if (!controls.join_cold_open and self.cold_open.hasPendingRechecks())
             return error.StorageKernelOwnerTransitionRequired;
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
@@ -9093,9 +9194,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         else
             null;
         defer if (frozen_path) |owned| self.alloc.free(owned);
-        self.cold_open.begin();
-        defer self.cold_open.finish();
-        var owner = client.Owner.open(.{
+        const open_request: abi.OpenRequest = .{
             .context = self.context.handle,
             .path = abi.BorrowedBytes.fromSlice(frozen_path orelse path),
             .table_name = abi.BorrowedBytes.fromSlice(table_name),
@@ -9152,8 +9251,23 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .native_manifest_size_bytes = identity.native_manifest_size_bytes,
                 .native_manifest_sha256 = .fromSlice(identity.native_manifest_sha256),
             } else .{},
-        }) catch |err| {
-            return err;
+        };
+        self.cold_open.begin(group_id);
+        defer self.cold_open.finish();
+        self.mutex.opening_group = group_id;
+        self.mutex.unlock();
+        var owner = opened: {
+            // Reacquire on success and error before releasing the reserved
+            // insertion slot or unwinding any registry-owned state.
+            defer {
+                lock(&self.mutex.state);
+                std.debug.assert(self.mutex.opening_group == group_id);
+                self.mutex.opening_group = null;
+            }
+            if (@import("builtin").is_test) if (self.test_apply_control_hooks) |hooks| {
+                if (hooks.in_recovery) |pause| pause(hooks.ptr, group_id);
+            };
+            break :opened try client.Owner.open(open_request);
         };
         errdefer owner.deinit();
         entry.* = .{
