@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Capture a text first pass with upstream Transformers layers streamed from a BF16 GGUF."""
+
+import argparse
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from gguf import GGUFReader
+from safetensors import safe_open
+from safetensors.torch import save_file
+from transformers import DiffusionGemmaConfig
+from transformers.models.diffusion_gemma import modeling_diffusion_gemma as model
+
+
+TENSOR_NAMES = {
+    "experts.down_proj": "ffn_down_exps.weight",
+    "experts.gate_up_proj": "ffn_gate_up_exps.weight",
+    "input_layernorm.weight": "attn_norm.weight",
+    "layer_scalar": "layer_output_scale.weight",
+    "post_attention_layernorm.weight": "post_attention_norm.weight",
+    "post_feedforward_layernorm.weight": "post_ffw_norm.weight",
+    "pre_feedforward_layernorm.weight": "ffn_norm.weight",
+    "post_feedforward_layernorm_1.weight": "post_ffw_norm_1.weight",
+    "post_feedforward_layernorm_2.weight": "post_ffw_norm_2.weight",
+    "pre_feedforward_layernorm_2.weight": "pre_ffw_norm_2.weight",
+    "router.per_expert_scale": "ffn_down_exps.scale",
+    "router.proj.weight": "ffn_gate_inp.weight",
+    "router.scale": "ffn_gate_inp.scale",
+    "self_attn.o_proj.weight": "attn_output.weight",
+    **{f"mlp.{p}_proj.weight": f"ffn_{p}.weight" for p in ("gate", "up", "down")},
+    **{f"self_attn.{p}_proj.weight": f"attn_{p}.weight" for p in ("q", "k", "v")},
+    **{f"self_attn.{p}_norm.weight": f"attn_{p}_norm.weight" for p in ("q", "k")},
+}
+
+
+class PrefixCache:
+    is_compileable = False
+
+    def __init__(self, layer_count):
+        self.layers = [None] * layer_count
+
+    def update(self, keys, values, layer_idx, **kwargs):
+        self.layers[layer_idx] = SimpleNamespace(keys=keys, values=values)
+        return keys, values
+
+
+def as_bf16(tensor):
+    if tensor.tensor_type.name == "BF16":
+        return torch.from_numpy(tensor.data.view(np.uint16)).view(torch.bfloat16)
+    if tensor.tensor_type.name == "F32":
+        # GGUF expands the checkpoint's BF16 norms, router and scalar tensors.
+        return torch.from_numpy(tensor.data).to(torch.bfloat16)
+    raise ValueError(f"{tensor.name}: unsupported type {tensor.tensor_type.name}")
+
+
+@torch.inference_mode()
+def capture(config, tensors, ids, device):
+    config._attn_implementation = "eager"
+    config._experts_implementation = "grouped_mm"
+    if any(t.ndim != 2 or t.shape[0] != 1 or t.dtype != torch.int64 for t in ids):
+        raise ValueError("expected one unpadded int64 prompt and one canvas")
+    if sum(t.numel() for t in ids) > config.sliding_window:
+        raise ValueError("fixture exceeds the sliding window")
+    embedding = as_bf16(tensors["token_embd.weight"])
+    scale = torch.tensor(config.hidden_size**0.5, device=device, dtype=torch.bfloat16)
+    hidden = [embedding[t].to(device) * scale for t in ids]
+    hidden[1] = model.DiffusionGemmaRMSNorm(
+        config.hidden_size, config.rms_norm_eps, with_scale=False
+    ).to(device)(hidden[1])
+    prompt_length = ids[0].numel()
+    positions = [
+        torch.arange(t.numel(), device=device)[None, :] + offset
+        for t, offset in zip(ids, (0, prompt_length), strict=True)
+    ]
+    rotary = model.DiffusionGemmaTextRotaryEmbedding(config).to(device)
+    embeddings = [
+        {kind: rotary(h, pos, kind) for kind in set(config.layer_types)}
+        for h, pos in zip(hidden, positions, strict=True)
+    ]
+    mask = torch.triu(
+        torch.full(
+            (1, 1, prompt_length, prompt_length),
+            torch.finfo(torch.bfloat16).min,
+            device=device,
+            dtype=torch.bfloat16,
+        ),
+        diagonal=1,
+    )
+    cache = PrefixCache(config.num_hidden_layers)
+    for i, kind in enumerate(config.layer_types):
+        with torch.device("meta"):
+            encoder = model.DiffusionGemmaEncoderTextLayer(config, i)
+            decoder = model.DiffusionGemmaDecoderTextLayer(config, i)
+        prefix = f"blk.{i}."
+        state = {
+            name: as_bf16(tensors[prefix + TENSOR_NAMES[name]]).to(device)
+            for name in decoder.state_dict()
+        }
+        decoder.load_state_dict(state, assign=True)
+        state["layer_scalar"] = as_bf16(
+            tensors[prefix + "enc_layer_output_scale.weight"]
+        ).to(device)
+        encoder.load_state_dict(state, assign=True)
+        # Decoder layer i consumes only its own prefix KV. Interleaving the two
+        # sides keeps the shared expert banks resident for one layer at a time.
+        for side, net in enumerate((encoder, decoder)):
+            hidden[side] = net.eval()(
+                hidden[side],
+                position_embeddings=embeddings[side][kind],
+                attention_mask=None if side else mask,
+                position_ids=positions[side],
+                cache=cache,
+            )
+        cache.layers[i] = None
+        del encoder, decoder, net, state
+        if device.type == "mps":
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+
+    norm = model.DiffusionGemmaRMSNorm(config.hidden_size, config.rms_norm_eps)
+    norm.load_state_dict(
+        {"weight": as_bf16(tensors["output_norm.weight"]).to(device)}, assign=True
+    )
+    logits = torch.nn.functional.linear(norm(hidden[1]), embedding.to(device)).float()
+    cap = config.final_logit_softcapping
+    return ((logits / cap).tanh() * cap).cpu()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path, help="Directory containing config.json")
+    parser.add_argument("gguf", type=Path, help="Full BF16 DiffusionGemma text GGUF")
+    parser.add_argument(
+        "fixture", type=Path, help="Safetensors with prompt_ids and canvas_ids"
+    )
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--device", default="mps")
+    args = parser.parse_args()
+    config = DiffusionGemmaConfig.from_pretrained(args.config, local_files_only=True)
+    with safe_open(args.fixture, framework="pt") as reader:
+        ids = [reader.get_tensor(key) for key in ("prompt_ids", "canvas_ids")]
+    if ids[1].numel() != config.canvas_length:
+        parser.error("fixture must contain one complete canvas")
+    tensors = {t.name: t for t in GGUFReader(args.gguf, mode="c").tensors}
+    logits = capture(config.text_config, tensors, ids, torch.device(args.device))
+    save_file(
+        dict(prompt_ids=ids[0], canvas_ids=ids[1], first_logits=logits), args.output
+    )
+
+
+if __name__ == "__main__":
+    main()

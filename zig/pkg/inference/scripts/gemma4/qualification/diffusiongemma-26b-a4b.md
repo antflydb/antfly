@@ -693,3 +693,23 @@ The Metal trial used MPSGraph BF16 batched products for both query × key and at
 | Joint plus rotary plus batched products | 0.261301 | 132 |
 
 Both batched-product trials missed the 0.03 gate. The serving control, standalone trial and combined trial ran from executable SHA-256 `ebb75733e9b18d60ca7e52208ab02a0a67e3fe945e62590fd9283cc52ae9c7e9`. The joint-plus-rotary control is the paired rotary experiment above.
+
+#### First-pass reference on the same Metal device
+
+The M4 Max ran PyTorch 2.14.1 and Transformers 5.25.1 on MPS with eager attention, grouped expert matrix multiplication, BF16 weights and `PYTORCH_ENABLE_MPS_FALLBACK=0`. To fit in 36 GiB, the capture interleaves the upstream encoder and decoder at each of 30 layers. Decoder layer *i* needs only the prefix keys and values from encoder layer *i*. Each layer shares its expert banks between encoder and decoder and loads the checkpoint’s distinct output scalar for each side. The input contains the original 11 prompt and 256 canvas IDs and fits entirely inside the sliding window. [Streamed reference capture](../capture_diffusiongemma_streamed_reference.py)
+
+Both sides' initial scaled embeddings matched the original fixture bitwise. Shapes and source BF16 dtypes matched for all 687 mapped tensor names checked against Google’s safetensors revision `cd40195554d3cfcb56f34b9adfb66efc790ed5b6`. All 4,122 sampled scalar comparisons were exact. Two independent captures of all 67,108,864 first-pass logits produced the same safetensors SHA-256, `4ff9b6c2c26e0cec406d8b583f4b8027e9ccd65e904caf9e15af9a08a02d2b7c`. Capture times were 68.19 and 85.15 seconds. Peak process physical footprints were 4.46 and 4.43 GB. These figures cover the qualification utility.
+
+| Compared logits | Reference | Relative L2 | Argmax matches / 256 |
+|---|---|---:|---:|
+| Transformers MPS | Transformers CPU | 0.313320 | 118 |
+| Native Metal, serving arithmetic | Transformers MPS | 0.227060 | 79 |
+| Native Metal, serving arithmetic | Transformers CPU | 0.215644 | 165 |
+
+The native Metal first pass misses the 0.03 gate on both references. Relative L2 uses the norm of the reference column as its denominator.
+
+```sh
+PYTORCH_ENABLE_MPS_FALLBACK=0 python capture_diffusiongemma_streamed_reference.py \
+    /path/to/checkpoint-config /path/to/text-bf16.gguf \
+    /path/to/reference-refinement.safetensors /path/to/reference-mps.safetensors
+```
