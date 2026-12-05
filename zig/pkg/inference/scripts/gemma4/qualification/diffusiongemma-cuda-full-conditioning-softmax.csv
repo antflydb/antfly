@@ -1,0 +1,13 @@
+program,threads,rep,bf16_words,bf16_different,f32_different,ms
+termite_primitive_softmax_f32,256,0,67108864,430974,66583650,124.1753921508789
+termite_primitive_softmax_f32,256,1,67108864,430974,66583650,124.42034912109375
+termite_embedding_gemma2_training_softmax_f32,32,0,67108864,16792,66236132,12.73635196685791
+termite_embedding_gemma2_training_softmax_f32,32,1,67108864,16792,66236132,12.119839668273926
+termite_embedding_gemma2_training_softmax_f32,128,0,67108864,3740,65180989,6.4846720695495605
+termite_embedding_gemma2_training_softmax_f32,128,1,67108864,3740,65180989,6.479231834411621
+termite_embedding_gemma2_training_softmax_f32,256,0,67108864,1472,60518639,6.430912017822266
+termite_embedding_gemma2_training_softmax_f32,256,1,67108864,1472,60518639,6.424543857574463
+termite_embedding_gemma2_training_softmax_f32,512,0,67108864,1079,38977463,6.609792232513428
+termite_embedding_gemma2_training_softmax_f32,512,1,67108864,1079,38977463,6.364287853240967
+termite_embedding_gemma2_training_softmax_f32,1024,0,67108864,626,25106499,6.237152099609375
+termite_embedding_gemma2_training_softmax_f32,1024,1,67108864,626,25106499,6.226047992706299
