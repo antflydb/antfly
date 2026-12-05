@@ -1,0 +1,16 @@
+cohort,engine,rep,wall_s,prefill_ms,decode_ms,stock_equal,pinned_equal,checked_bytes,mismatch,validation_ms,int32le_sha256
+goal-exact-chunks-overlap-pinned,overlap,0,11.83856,1142,7211,512,493,,,,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-exact-chunks-overlap-pinned,llama,0,11.55278,1224.58,7367.73,,,,,,
+goal-exact-chunks-overlap-pinned,ordinary,0,11.88437,1144,7241,512,493,,,,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-exact-chunks-overlap-pinned,llama,1,11.45662,1210.99,7360.11,,,,,,
+goal-exact-chunks-overlap-pinned,ordinary,1,11.82128,1136,7214,512,493,,,,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-exact-chunks-overlap-pinned,overlap,1,11.92615,1160,7216,512,493,,,,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-exact-chunks-overlap-pinned,ordinary,2,11.77365,1157,7220,512,493,,,,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-exact-chunks-overlap-pinned,overlap,2,12.04835,1149,7222,512,493,,,,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-exact-chunks-overlap-pinned,llama,2,11.44968,1215.99,7355.48,,,,,,
+goal-runtime-verified-exact-chunks,verified,0,11.92946,1146,7211,512,493,12846366720,0,163.298,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-runtime-verified-exact-chunks,llama,0,11.74692,1221.31,7582.10,,,,,,
+goal-runtime-verified-exact-chunks,llama,1,11.52751,1220.53,7365.57,,,,,,
+goal-runtime-verified-exact-chunks,verified,1,12.30243,1135,7363,512,493,12846366720,0,247.373,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-runtime-verified-exact-chunks,verified,2,12.29517,1138,7349,512,493,12846366720,0,289.884,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+goal-runtime-verified-exact-chunks,llama,2,11.813,1215.38,7575.22,,,,,,
