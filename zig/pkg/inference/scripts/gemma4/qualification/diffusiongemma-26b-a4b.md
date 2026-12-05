@@ -664,3 +664,19 @@ Using the exact reference sum before scaling and the layer-zero scalar of 0.0688
 A hook on the pinned Transformers CUDA call verified eager attention, scaling 1.0, zero dropout and no attention softcap in both stacks. The encoder used its causal mask; the decoder attended to its current canvas and the encoder prefix. Torch repeated K/V across query heads, computed QK in BF16, applied the mask, calculated softmax in FP32 and cast back to BF16 before multiplying values. The captured probability matrix exactly matched an independent application of those operations.
 
 In the joint native encoder, the first differing attention operation was the probability/value dot (1/45,056 output values). In the decoder, the three head normalizations were bit-exact. Each 65,536-entry sine and cosine table differed in 32 places. This changed 220 rotated query values and 117 key values; the value tensor stayed exact. With exact reference operands supplied separately to each operation, the score dot differed in 113/1,093,632 values, softmax publication in 37/1,093,632 and the probability/value dot in 157/1,048,576. The BF16 output projection on an exact reference value mixture reproduced all 720,896 outputs. [Native and jointly changed operation counts and errors](diffusiongemma-cuda-attention-internals.csv)
+
+### Rotary frequency construction
+
+The pinned implementation computes a power in FP32, then takes its FP32 reciprocal. The 256-wide sliding layer uses a base of 10,000. The global layer uses 64 active frequency pairs and a base of 1,000,000, with exponent denominator 512. The native implementation computes its F32 power with Zig and uses an adjusted theta for the 128 active global lanes.
+
+A portable trial evaluated the power in F64 using the original base and physical frequency dimension, rounded the denominator to F32, then performed the F32 reciprocal. It reduced different inverse frequencies from 64/128 to 1/128 in sliding attention and from 19/64 to 1/64 in global attention. At positions 0–266 every resulting BF16 sine and cosine matched the reference for both attention types. Reusing the frozen reference frequencies with Zig’s normal trig functions also reproduced all observed CUDA coefficients at those positions. [Short positions and 14 extended positions](diffusiongemma-rotary-coefficients.csv)
+
+A separate CPU check applied the same Torch trig functions to the current, trial and original frequencies at every position from 0 to 262,143. In sliding attention the number of different BF16 cosines fell from 2,661,683 to 891 and sines from 2,663,048 to 971. In global attention the corresponding counts fell from 2,160,679 to 103,656 and 2,161,123 to 103,664. Counts include each active frequency once, before duplicating the rotary halves. [Counts over the full configured position range](diffusiongemma-rotary-context.csv)
+
+| Backend / arithmetic | Original full-logit L2 / argmax matches | Trial L2 / argmax matches |
+|---|---:|---:|
+| CUDA production arithmetic | 0.260621 / 159 | 0.267806 / 120 |
+| Metal production arithmetic | 0.215644 / 165 | 0.183682 / 140 |
+| Metal joint arithmetic | 0.297927 / 83 | 0.281778 / 118 |
+
+All argmax counts are out of 256. The CUDA and Metal production-arithmetic pairs used the same binary per backend. CUDA joint-plus-rotary failed twice during primary-context creation before model load. The portable change remains experimental. The rotary executables had SHA-256s `dd14c9f846dde412638807bb4843f68f3e0b22a7a3ab9d0b80bb73cd9cdcec57` (CUDA) and `54e26ec33d7b552343ab4810a3b55ffba2fe3885effdd5e7f37a305aa1889e2c` (Metal).

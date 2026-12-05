@@ -1,0 +1,7 @@
+kind,mode,inverse_differing,cos_first_267,sin_first_267,cos_14_long,sin_14_long
+sliding_attention,current,64,16,16,35,31
+sliding_attention,candidate,1,0,0,0,0
+sliding_attention,source_inverse,0,0,0,0,0
+full_attention,current,19,10,16,39,25
+full_attention,candidate,1,0,0,1,1
+full_attention,source_inverse,0,0,0,0,0
