@@ -51,6 +51,9 @@ pub const Node = struct {
     left: ?*Node,
     right: ?*Node,
     height: u8,
+    // A committed WAL is bounded to 512 MiB. Keep bitmap GC admission
+    // constant-time under the source lock, including after checkpoint cuts.
+    upsert_count: u32,
     min_batch: u64,
     max_batch: u64,
 
@@ -77,6 +80,8 @@ pub const Node = struct {
             .left = if (left) |n| n.retain() else null,
             .right = if (right) |n| n.retain() else null,
             .height = @max(h(left), h(right)) + 1,
+            .upsert_count = @as(u32, @intFromBool(record.kind == .upsert)) +
+                (if (left) |n| n.upsert_count else 0) + (if (right) |n| n.upsert_count else 0),
             .min_batch = @min(record.batch_id, @min(if (left) |n| n.min_batch else record.batch_id, if (right) |n| n.min_batch else record.batch_id)),
             .max_batch = @max(record.batch_id, @max(if (left) |n| n.max_batch else record.batch_id, if (right) |n| n.max_batch else record.batch_id)),
         };
@@ -216,6 +221,44 @@ fn order(a: Record, b: Record) std.math.Order {
     return if (revisions != .eq) revisions else std.math.order(a.batch_id, b.batch_id);
 }
 
+/// Build the first published tree directly from a validated replay's sorted
+/// mutation offsets. Equal versions within a transaction use the last record,
+/// as in put(). The original allocation remains with the caller on error.
+pub fn adoptReplay(alloc: Allocator, bytes: *[]u8, records: []const Record, sorted: []const usize) !?*Node {
+    if (sorted.len == 0) {
+        alloc.free(bytes.*);
+        bytes.* = &.{};
+        return null;
+    }
+    var unique: usize = 1;
+    for (sorted[1..], sorted[0 .. sorted.len - 1]) |next, prev| {
+        if (order(records[prev], records[next]) != .eq) unique += 1;
+    }
+    const chunk = try alloc.create(Chunk);
+    chunk.* = .{ .alloc = alloc, .bytes = &.{} };
+    defer chunk.release();
+    var cursor: usize = 0;
+    const root = try buildReplayTree(alloc, chunk, records, sorted, &cursor, unique);
+    std.debug.assert(cursor == sorted.len);
+    chunk.bytes = bytes.*;
+    bytes.* = &.{};
+    return root;
+}
+
+fn buildReplayTree(alloc: Allocator, chunk: *Chunk, records: []const Record, sorted: []const usize, cursor: *usize, count: usize) Allocator.Error!?*Node {
+    if (count == 0) return null;
+    const half = count / 2;
+    const left = try buildReplayTree(alloc, chunk, records, sorted, cursor, half);
+    defer if (left) |node| node.release();
+    const first = records[sorted[cursor.*]];
+    cursor.* += 1;
+    while (cursor.* < sorted.len and order(first, records[sorted[cursor.*]]) == .eq) cursor.* += 1;
+    const latest = records[sorted[cursor.* - 1]];
+    const right = try buildReplayTree(alloc, chunk, records, sorted, cursor, count - half - 1);
+    defer if (right) |node| node.release();
+    return try Node.create(alloc, chunk, latest, left, right);
+}
+
 pub fn extend(alloc: Allocator, base: ?*Node, committed: []const u8) !?*Node {
     if (committed.len == 0) return if (base) |node| node.retain() else null;
     const chunk = try Chunk.copy(alloc, committed);
@@ -287,6 +330,7 @@ fn testCheckpointFilter(alloc: Allocator, count: usize) !void {
         const tail = try Node.afterBatch(alloc, root, floor);
         defer if (tail) |n| n.release();
         try verifyBalance(tail);
+        try std.testing.expectEqual(count - floor, if (tail) |n| n.upsert_count else 0);
         for (0..count) |i| {
             var key_buf: [32]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buf, "key-{d}", .{(i * 17) % count});
@@ -333,6 +377,7 @@ test "vector WAL views retain old revisions and payload ownership" {
     try second.commit(2, 2);
     const newer = (try extend(alloc, old, second.bytes())).?;
     defer newer.release();
+    try std.testing.expectEqual(@as(u32, 1), newer.upsert_count);
     const hash = @import("antfly_vectorindex").vector_block.keyHash("key");
     try std.testing.expectEqual(wal.Kind.upsert, Node.lookup(old, "key", hash, 2).?.kind);
     try std.testing.expectEqual(wal.Kind.upsert, Node.lookup(newer, "key", hash, 1).?.kind);

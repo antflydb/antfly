@@ -2621,8 +2621,8 @@ test "hidden constrained lookup recovers cold compiled owner from exact plan aut
             try context.ensureActive();
             try std.testing.expectEqual(@as(u64, 7196), group_id);
             try std.testing.expectEqualStrings("hidden", name);
-            try std.testing.expectEqual(self.expected.digest(), digest);
-            try std.testing.expectEqual(self.expected.plan_id, plan_id);
+            if (!std.mem.eql(u8, &self.expected.plan_id, &plan_id) or
+                !std.mem.eql(u8, &self.expected.digest(), &digest)) return error.RestoreStagingScopeChanged;
             try std.testing.expectEqual(self.expected_use, use);
             self.reads += 1;
             if (self.denied) return error.RestoreStagingCanceled;
