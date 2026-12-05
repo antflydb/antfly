@@ -1438,6 +1438,7 @@ pub const Stream = struct {
             break;
         }
         const pending = try PendingColumns.create(self.projected_alloc orelse self.budget.allocator());
+        pending.values.widen_control = .{ .ptr = self.context.backend.ptr, .check = self.context.backend.vtable.checkpoint };
         errdefer pending.deinit();
         self.fillColumns(pending, max_rows) catch |err| {
             if (pending.values.failed or pending.len() == 0) return err;

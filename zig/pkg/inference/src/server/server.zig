@@ -13273,7 +13273,7 @@ pub const Node = struct {
         request: extracting_api.Request,
         control: InferenceExecutionControl,
     ) !extracting_api.Response {
-        try control.check();
+        try self.checkExtractionIngress(control, request.schema_version == 2);
         const definition = try self.documentDefinition(allocator, model_name, .extract);
         defer if (definition) |bytes| allocator.free(bytes);
         if (definition != null) {
@@ -13282,6 +13282,22 @@ pub const Node = struct {
             return .{ .allocator = allocator, .json = try self.extractDocumentsJsonWithControl(allocator, json, control) };
         }
         return self.extractWithAdmission(allocator, model_name, request, if (control.request_slot_admitted) .http_route else .direct, control);
+    }
+
+    fn checkExtractionIngress(self: *Node, control: InferenceExecutionControl, v2: bool) !void {
+        const started = @import("antfly_platform").time.monotonicNs();
+        control.check() catch |err| {
+            if (!control.request_slot_admitted) {
+                self.metrics.incRequest("extract.local");
+                defer self.metrics.decActive();
+                self.metrics.incError();
+                if (v2) {
+                    var trace = self.metrics.extraction_v2.beginAt(.direct, started);
+                    trace.finish(err);
+                }
+            }
+            return err;
+        };
     }
 
     const ExtractionAdmissionOwner = enum { direct, http_route };
@@ -13325,7 +13341,7 @@ pub const Node = struct {
         request_json: []const u8,
         control: ?InferenceExecutionControl,
     ) !extracting_api.Response {
-        if (control) |active| try active.check();
+        if (control) |active| try self.checkExtractionIngress(active, true);
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request_json, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         if (try self.isDocumentOperation(allocator, parsed.value, .extract, null)) return .{
@@ -31357,38 +31373,54 @@ test "document extraction reuses HTTP request admission and releases nested work
     }
 }
 
+test "gliner boundary v2 direct extraction pre-admission refusal counts without request allocation or parsing" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{ .max_concurrent_requests = 1 });
+    defer node.deinit();
+    const Refusal = struct {
+        cause: anyerror,
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.cause;
+        }
+    };
+    resetRequestWorkTestCounters();
+    var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    for ([_]anyerror{ error.Cancelled, error.DeadlineExceeded }) |cause| {
+        var refusal: Refusal = .{ .cause = cause };
+        const control: InferenceExecutionControl = .{ .ptr = &refusal, .check_fn = Refusal.check };
+        try std.testing.expectError(cause, node.extractDirectWithControl(denied.allocator(), "../unresolved", .{ .schema_version = 2, .inputs = &.{} }, control));
+        try std.testing.expectError(cause, node.extractV2DirectJsonWithControl(denied.allocator(), "not JSON", control));
+    }
+    var nested: Refusal = .{ .cause = error.Cancelled };
+    try std.testing.expectError(error.Cancelled, node.extractV2DirectJsonWithControl(denied.allocator(), "not JSON", .{ .ptr = &nested, .check_fn = Refusal.check, .request_slot_admitted = true }));
+    try std.testing.expectEqual(@as(usize, 0), denied.alloc_index);
+    try std.testing.expect(!denied.has_induced_failure);
+    try std.testing.expectEqual(@as(usize, 0), request_work_test_counters.model_resolution_attempts);
+    try std.testing.expectEqual(@as(usize, 0), request_work_test_counters.model_load_attempts);
+    try std.testing.expectEqual(@as(usize, 0), request_work_test_counters.media_fetch_attempts);
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+    try std.testing.expectEqual(@as(u64, 4), node.metrics.extract_requests.impl.count);
+    try std.testing.expectEqual(@as(u64, 4), node.metrics.errors_total.impl.count);
+    try std.testing.expectEqual(@as(u64, 4), node.metrics.extraction_v2.requests.get(.direct));
+    try std.testing.expectEqual(@as(u64, 2), node.metrics.extraction_v2.outcomes.get(.cancelled));
+    try std.testing.expectEqual(@as(u64, 2), node.metrics.extraction_v2.outcomes.get(.timeout));
+    try std.testing.expectEqual(@as(u64, 0), node.metrics.extraction_v2.parsed_items.impl.count);
+    try std.testing.expectEqual(@as(usize, 4), node.metrics.extraction_v2.duration.impl.count);
+    try std.testing.expectEqual(@as(i64, 0), node.metrics.requests_active.impl.value);
+    try std.testing.expectEqual(@as(i64, 0), node.metrics.extraction_v2.active.impl.value);
+}
+
 test "gliner boundary v2 direct cancellation and HTTP capacity use existing admission" {
     const allocator = std.testing.allocator;
     var node = try Node.init(allocator, .{ .max_concurrent_requests = 1 });
     defer node.deinit();
     const json = "{\"schema_version\":2,\"model\":\"demo\",\"schema\":{\"entities\":[\"person\"]},\"inputs\":[{\"content\":\"John\"}]}";
-    const Cancel = struct {
-        fn check(_: ?*anyopaque) !void {
-            return error.Cancelled;
-        }
-    };
     const direct = extracting_api.Request{
         .schema_version = 2,
         .inputs = &.{.{ .content_json = "\"John\"" }},
         .schema_json = "{\"entities\":[\"person\"]}",
     };
-    // A caller cancelled before public API entry never reaches dispatch,
-    // metrics, model resolution or admission. Preserve that early return.
-    resetRequestWorkTestCounters();
-    try std.testing.expectError(error.Cancelled, node.extractDirectWithControl(allocator, "demo", direct, .{ .check_fn = Cancel.check }));
-    try std.testing.expectError(error.Cancelled, node.extractV2DirectJsonWithControl(allocator, json, .{ .check_fn = Cancel.check }));
-    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
-    try std.testing.expectEqual(@as(usize, 0), request_work_test_counters.model_resolution_attempts);
-    try std.testing.expectEqual(@as(usize, 0), request_work_test_counters.model_load_attempts);
-    try std.testing.expectEqual(@as(usize, 0), request_work_test_counters.media_fetch_attempts);
-    try std.testing.expectEqual(@as(u64, 0), node.metrics.extraction_v2.requests.get(.direct));
-    try std.testing.expectEqual(@as(u64, 0), node.metrics.extraction_v2.outcomes.get(.cancelled));
-    try std.testing.expectEqual(@as(u64, 0), node.metrics.extract_requests.impl.count);
-    try std.testing.expectEqual(@as(u64, 0), node.metrics.errors_total.impl.count);
-    try std.testing.expectEqual(@as(usize, 0), node.metrics.extraction_v2.duration.impl.count);
-    try std.testing.expectEqual(@as(i64, 0), node.metrics.requests_active.impl.value);
-    try std.testing.expectEqual(@as(i64, 0), node.metrics.extraction_v2.active.impl.value);
-
     // Cancellation after public entry is an observed extraction request. Both
     // typed and JSON entry points must record its outcome and unwind admission.
     const CancelAfterEntry = struct {
@@ -31428,7 +31460,7 @@ test "gliner boundary v2 direct cancellation and HTTP capacity use existing admi
     try std.testing.expectEqual(@as(u16, 503), response.status.code);
     try std.testing.expectEqualStrings("1", response.headers.get("Retry-After").?);
     // Metrics retain the two observed direct cancellations above and add the
-    // HTTP capacity rejection. The two pre-entry cancellations stay unobserved.
+    // HTTP capacity rejection.
     try std.testing.expectEqual(@as(u64, 2), node.metrics.extraction_v2.requests.get(.direct));
     try std.testing.expectEqual(@as(u64, 1), node.metrics.extraction_v2.requests.get(.http));
     try std.testing.expectEqual(@as(u64, 2), node.metrics.extraction_v2.outcomes.get(.cancelled));

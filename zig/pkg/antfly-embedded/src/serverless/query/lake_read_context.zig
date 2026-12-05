@@ -426,7 +426,8 @@ test "external lake read ahead transport polling never invokes fallible lease ch
     const context: Context = .{ .checkpoint = .{ .ptr = &calls, .check = Hook.check } };
     try std.testing.expect(!context.isCancelled());
     var store: Store = .{ .base = memory.client(), .context = context, .extra_checkpoint = .{ .ptr = &calls, .check = Hook.check } };
-    try std.testing.expect(!Store.canceled(&store));
+    const combined: Store.Cancellation = .{ .store = &store, .caller = null };
+    try std.testing.expect(!combined.token().isCancelled());
     try std.testing.expectEqual(@as(usize, 0), calls);
     try store.ensureActive();
     try std.testing.expectEqual(@as(usize, 2), calls);
