@@ -123,7 +123,7 @@ export class WhisperSession {
     try {
       const bytes = encoder.encode(tokenizer);
       const tok = withBuffers(abi, alloc => abi.invoke('load_tokenizer', [alloc(bytes.length, Uint8Array, bytes), abi.size(bytes.length)]));
-      this.bundle = { model, tok, controls, config: info.config };
+      this.bundle = { model, tok, controls, config: { ...info.config } };
       progress?.({ stage: 'weights', file: 'model.safetensors', loaded: info.bytes, total: info.bytes });
       // File bytes and parsed assets remain on the owning thread.
       const { files: _, controls: _controls, ...publicInfo } = info;

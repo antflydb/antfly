@@ -677,11 +677,14 @@
         try {
           if (!(await embeddedGpu.init())) throw new Error('embedded WebGPU init failed');
           const embeddedImports = embeddedGpu.getImports(memory);
-          await runAttention({
+          const embedded = {
             createBuffer: embeddedImports.gpu_create_buffer,
             freeBuffer: embeddedImports.gpu_free_buffer,
             flush: () => embeddedGpu.flush(),
-          }, embeddedImports, 'embedded attention');
+          };
+          await runAttention(embedded, embeddedImports, 'embedded attention');
+          await runLongAttention(embedded, embeddedImports, 1500, true, true);
+          await runLongAttention(embedded, embeddedImports, 1, false, true);
         } finally {
           embeddedGpu.destroy();
         }

@@ -387,6 +387,9 @@ export class WebGPUOps {
   }
 
   _dispatchAttention(qId, kId, vId, maskId, outId, batch, seqLen, numHeads, headDim) {
+    if (seqLen > 512) {
+      return this._dispatchCrossAttention(qId, kId, vId, maskId, outId, batch, seqLen, seqLen, numHeads, headDim);
+    }
     const qBuf = this.buffers.get(qId), kBuf = this.buffers.get(kId);
     const vBuf = this.buffers.get(vId), maskBuf = maskId === 0 ? qBuf : this.buffers.get(maskId);
     const outBuf = this.buffers.get(outId);
@@ -519,6 +522,11 @@ export class WebGPUOps {
     const vBuf = this.buffers.get(vId), maskBuf = (maskId === 0 ? qBuf : this.buffers.get(maskId));
     const outBuf = this.buffers.get(outId);
     if (!qBuf || !kBuf || !vBuf || !maskBuf || !outBuf) return;
+
+    if (encSeq > 2048) throw new RangeError("cross attention supports at most 2048 keys");
+    if (maskId !== 0 && maskBuf.size < batch * encSeq * Uint32Array.BYTES_PER_ELEMENT) {
+      throw new RangeError(`attention mask requires ${batch * encSeq} u32 entries`);
+    }
 
     const ab = new ArrayBuffer(24);
     const u32 = new Uint32Array(ab);

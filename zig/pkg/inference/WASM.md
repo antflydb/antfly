@@ -504,7 +504,7 @@ Client-side speech-to-text.
 
 **New ops:** `conv1d` (mel frontend), `crossAttention` (asymmetric Q[dec_seq] × K/V[enc_seq] with encoder padding mask).
 
-**WASM exports:** `load_model_whisper`, `whisper_encode`, `whisper_decode`, `audio_whisper_mel_interleaved`, `audio_whisper_mel_size`. Whisper ABI version 2 takes the destination capacity in floats as the last argument of `whisper_encode` and `whisper_decode`. The decoder writes `batch * dec_seq * vocab_size` logits.
+**WASM exports:** `load_model_whisper`, `whisper_encode`, `whisper_decode`, `audio_whisper_mel_interleaved`, `audio_whisper_mel_size`. Whisper ABI version 3 takes the destination capacity in floats as the last argument of `whisper_encode` and `whisper_decode`. The raw decoder writes `batch * dec_seq * vocab_size` logits. For cached decoding, `whisper_request_create` encodes the audio once, `whisper_request_step` returns the final row of logits for the prompt or next token, and `whisper_request_free` releases the request.
 
 **JS API:** `loadWhisperBundle()` and `transcribe()` share one session in direct and worker mode. The installed `@antfly/web` client exposes transcription through `Inference.transcribe()`.
 
@@ -858,7 +858,7 @@ Architecture code (`bert.zig`, `clip.zig`, `whisper.zig`, `clap.zig`, `florence.
 | `web/index.html` | Demo page with embedding + reranking UI |
 | `web/test-rerank-wasm.mjs` | E2E test: BERT tokenization + reranking |
 | `web/test-clip-wasm.mjs` | E2E test: CLIP text/image embedding + cosine similarity |
-| `web/test-whisper-wasm.mjs` | E2E test: Whisper encoder + decoder + greedy decode loop |
+| `web/test-whisper-wasm.mjs` | Real-weight Whisper encoder, decoder capacity, and cached-logit parity |
 | `web/test-clap-wasm.mjs` | E2E test: CLAP text/audio embedding + cosine similarity |
 | `web/test-florence-wasm.mjs` | E2E test: Florence-2 encoder + decoder + greedy decode loop |
 | `web/test-gpt-wasm.mjs` | E2E test: GPT-2 model load + forward pass + multi-step greedy generation |

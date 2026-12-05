@@ -260,6 +260,9 @@ test("Whisper identifies missing inputs and unsupported audio frontends", async 
   const unsupported = resolveAdapter({ ...whisperConfig, num_mel_bins: 128 });
   assert.deepEqual(unsupported.execution.tasks, []);
   assert.match(unsupported.availability.reason, /num_mel_bins=80/);
+  for (const options of [{ scale_embedding: true }, { activation_function: "relu" }]) {
+    assert.deepEqual(resolveAdapter({ ...whisperConfig, ...options }).execution.tasks, []);
+  }
   const invalidHeads = resolveAdapter({ ...whisperConfig, decoder_attention_heads: 7 });
   assert.deepEqual(invalidHeads.execution.tasks, []);
   assert.match(invalidHeads.availability.reason, /divisible/);

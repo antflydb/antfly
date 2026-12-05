@@ -20,7 +20,7 @@ import { createReadStream, existsSync, mkdtempSync, rmSync, statSync } from 'nod
 import { once } from 'node:events';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, extname, join, normalize, resolve } from 'node:path';
+import { dirname, extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)));
@@ -75,7 +75,7 @@ function createStaticServer() {
     const staticRoot = embedded ? embeddedRoot : root;
     const filePath = normalize(join(staticRoot, embedded ? requested.slice('/embedded/'.length) : requested));
 
-    if (!filePath.startsWith(`${staticRoot}/`)) {
+    if (!filePath.startsWith(staticRoot + sep)) {
       send(res, 403, 'Forbidden\n', { 'Content-Type': 'text/plain; charset=utf-8' });
       return;
     }

@@ -19,6 +19,9 @@
 const limits = Object.freeze({ maxInputs: 1, maxTextBytes: 256 * 1024, maxRequestBytes: 512 * 1024, maxSchemaBytes: 64 * 1024 });
 const trainedKinds = Object.freeze(['choice', 'score', 'predicate']);
 function whisperReason(config) {
+  if (config.activation_function !== undefined && config.activation_function !== 'gelu')
+    return 'Whisper browser transcription requires GELU activation.';
+  if (config.scale_embedding === true) return 'Scaled Whisper token embeddings are unsupported.';
   for (const key of ['d_model', 'encoder_layers', 'decoder_layers', 'encoder_attention_heads', 'decoder_attention_heads', 'encoder_ffn_dim', 'decoder_ffn_dim', 'vocab_size', 'max_target_positions'])
     if (!Number.isSafeInteger(config[key]) || config[key] <= 0 || config[key] > 0xffffffff) return `Unsupported Whisper config.json: ${key} must be a positive unsigned 32-bit integer.`;
   if (config.num_mel_bins !== 80 || config.max_source_positions !== 1500)
