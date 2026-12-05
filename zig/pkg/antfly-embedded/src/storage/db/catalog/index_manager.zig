@@ -2020,7 +2020,7 @@ pub const IndexManager = struct {
         // index pending; the scheduler skips it until this monotonic time.
         // An inline publication that finishes clears it, so a deferred
         // refresh is retried as soon as the view can advance.
-        merge_retry_after_ns: std.atomic.Value(u64) = .init(0),
+        merge_retry_after_ns: platform.atomic.Value(u64) = .init(0),
         merge_refresh_failures: std.atomic.Value(u32) = .init(0),
         // The view is behind the tip: a merge was refused there and its
         // refresh did not run. The next plan refreshes first, and the index
@@ -2029,8 +2029,8 @@ pub const IndexManager = struct {
         // Requests and coverage are generations: a refused merge adds a
         // request, and a refresh covers the requests made before it read the
         // tip. A request made while a refresh prepares stays pending.
-        tip_refresh_requested: std.atomic.Value(u64) = .init(0),
-        tip_refresh_covered: std.atomic.Value(u64) = .init(0),
+        tip_refresh_requested: platform.atomic.Value(u64) = .init(0),
+        tip_refresh_covered: platform.atomic.Value(u64) = .init(0),
 
         // A merge's byte reservation is sized from a point-in-time estimate,
         // but deletion deltas that commit while the merge builds also compete
@@ -38738,7 +38738,7 @@ fn parsePublicExecutionConfig(alloc: Allocator, execution_json: []const u8) !typ
     const policy = try enrichment_types.parseExecutionPolicyJson(alloc, execution_json);
     return .{
         .max_output_tokens_per_item = policy.max_output_tokens_per_item,
-        .max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment,
+        .max_encoded_bytes_per_attachment = if (policy.max_encoded_bytes_per_attachment) |value| @as(u64, value) else null,
         .max_ocr_recovery_regions = policy.max_ocr_recovery_regions,
         .batch_items = if (policy.batch_items) |value| std.math.cast(u32, value) orelse return error.InvalidEnrichmentConfig else null,
         .batch_bytes = if (policy.batch_bytes) |value| std.math.cast(u64, value) orelse return error.InvalidEnrichmentConfig else null,

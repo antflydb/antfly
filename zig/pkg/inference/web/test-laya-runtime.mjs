@@ -58,7 +58,7 @@ test('tiny Laya tokenization rejects partial prefixes of unknown words', { skip:
   abi.copyBytesIn(jsonPtr, json);
   let tokenizer = 0;
   try {
-    tokenizer = wasm.load_tokenizer(jsonPtr, abi.size(json.length));
+    tokenizer = abi.invoke('load_tokenizer', [jsonPtr, abi.size(json.length)]);
     assert.notEqual(tokenizer, 0);
     // Independent tokenizers==0.21.4 WordPiece IDs. Known prefixes must be
     // rolled back when the suffix cannot be encoded, not retained before UNK.
@@ -69,7 +69,7 @@ test('tiny Laya tokenization rejects partial prefixes of unknown words', { skip:
       const bytes = new TextEncoder().encode(text), ptr = abi.alloc(bytes.length), out = abi.alloc(64 * 4);
       try {
         abi.copyBytesIn(ptr, bytes);
-        const count = wasm.tokenize_raw(tokenizer, ptr, abi.size(bytes.length), out, 64);
+        const count = abi.invoke('tokenize_raw', [tokenizer, ptr, abi.size(bytes.length), out, 64]);
         assert.deepEqual(Array.from(abi.readCopy(Int32Array, out, count)), expected, text);
       } finally { abi.free(out, 64 * 4); abi.free(ptr, bytes.length); }
     }

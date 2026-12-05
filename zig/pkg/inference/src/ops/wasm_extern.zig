@@ -43,6 +43,7 @@ extern "webgpu" fn gpu_matmul(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, 
 extern "webgpu" fn gpu_matmul_transb(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, m: u32, n: u32, k: u32) void;
 pub extern "webgpu" fn gpu_matmul_transb_f16(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, m: u32, n: u32, k: u32) void;
 pub extern "webgpu" fn gpu_modern_op(input: GpuBufferId, indices: GpuBufferId, out: GpuBufferId, len: u32, mode: u32, dim: u32, stride: u32, offset: u32, seq: u32, theta: f32) void;
+pub extern "webgpu" fn gpu_conv1d_im2col(input: GpuBufferId, out: GpuBufferId, len: u32, channels: u32, time: u32, kernel: u32, stride: u32, padding: u32, out_time: u32, time_major: u32) void;
 pub extern "webgpu" fn gpu_attention_local(q: GpuBufferId, k: GpuBufferId, v: GpuBufferId, mask: GpuBufferId, out: GpuBufferId, batch: u32, seq: u32, heads: u32, dim: u32, window: u32) void;
 extern "webgpu" fn gpu_add(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32) void;
 extern "webgpu" fn gpu_add_broadcast(a: GpuBufferId, b: GpuBufferId, out: GpuBufferId, len: u32, a_len: u32, b_len: u32) void;
