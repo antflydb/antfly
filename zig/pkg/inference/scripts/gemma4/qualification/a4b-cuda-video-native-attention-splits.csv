@@ -1,0 +1,7 @@
+variant,wall_s,media_ms,prefill_ms,decode_ms,native_prefix,llama_prefix,llama_matching_positions
+native_split32,5.5604,727,304,1708,28,28,28
+native_split64,7.9359,3123,303,1683,28,28,28
+native_split128,8.133,3176,311,1698,31,31,33
+native_split256,8.2492,3103,303,1749,28,28,28
+native_no_warp,9.4232,3050,302,3141,28,28,28
+native_ordered_fastscore,9.4602,3099,305,3190,128,50,50
