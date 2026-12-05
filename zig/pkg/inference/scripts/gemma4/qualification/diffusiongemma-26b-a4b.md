@@ -1036,3 +1036,7 @@ The public CUDA CLI identified invoice 12345 and correctly named the four colors
 ### CUDA grouped expert matrix multiplication
 
 On the first decoder layer's routed inputs, grouping the BF16 gate/up projections into one cuBLAS call changed 199,189 of 2,883,584 output words relative to the individual calls. All three group capacities produced the same mismatch count. The fastest capacity reduced the median projection time from 3.04 to 2.75 ms across four trials. The exact CUDA path retains individual matrix multiplications. [Per-trial measurements](diffusiongemma-cuda-grouped-cublas-projection.csv)
+
+### Warm CUDA refinement with resident BF16 expert banks
+
+Moving the routed output reduction to the GPU lowered median warm refinement time from 7.372 to 5.977 seconds in two alternating pairs. Grouping the elementwise activation across experts lowered the median from 6.430 to 5.835 seconds in a separate two-pair comparison. All eight launches matched every one of the 67,108,864 reference FP32 words, and the second refinement in each process reproduced its first pass. The timings cover one 256-position refinement in the focused executable on Glowworm. The fork used 29 refinements for the public 512-token LSM request, compared with 31 for Antfly's exact-source response. [All eight phase measurements and output hashes](diffusiongemma-cuda-exact-expert-refinement.csv)

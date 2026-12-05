@@ -1,0 +1,9 @@
+comparison,rep,arm,load_ms,prefill_ms,first_refine_ms,warm_refine_ms,total_s,peak_rss_kib,different_words,exact_sha256
+device-mix,0,device_mix,39137,4590,6477,6124,86.6181,5537948,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+device-mix,0,grouped_transfers,40773,4581,7186,7254,91.6414,4342328,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+device-mix,1,grouped_transfers,55237,6558,14737,7489,113.3922,6246652,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+device-mix,1,device_mix,52775,4382,7121,5829,99.5728,5625476,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+two-phase,0,device_mix_and_grouped_activation,37756,4088,5697,5645,82.652,6249996,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+two-phase,0,device_mix,39481,4968,6735,6625,89.9585,5269712,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+two-phase,1,device_mix,37514,4486,6275,6234,84.1792,5664908,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
+two-phase,1,device_mix_and_grouped_activation,50329,4395,6218,6024,96.871,6032152,0,ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76
