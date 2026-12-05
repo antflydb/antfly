@@ -1020,13 +1020,22 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
     defer cb.free(scores);
     const masked = if (causal) |mask| try mask.apply(cb, scores, q[0], q[1], k[1]) else scores;
     defer if (causal != null) cb.free(masked);
-    const weights = try publishBf16(cb, try mps_reference.softmax(cb, masked, key_count, q[0], q[1]));
+    const weights = try attentionProbabilities(cb, masked, key_count, q[0], q[1]);
     defer cb.free(weights);
     const mixed = try attentionProduct(cb, weights, value, q, v, true);
     defer cb.free(mixed);
     const heads = try cb.primReshape(mixed, &q);
     defer cb.free(heads);
     return cb.primTranspose(heads, &.{ 1, 0, 2 }, &q);
+}
+
+fn attentionProbabilities(cb: *const ops.ComputeBackend, scores: CT, width: u32, heads: i64, rows: i64) !CT {
+    const probabilities = if (@import("build_options").enable_cuda and cb.kind() == .cuda and width <= 1024 and
+        @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX"))
+        try @import("../ops/cuda/cuda_compute.zig").persistentRowSoftmaxF32(cb, scores, width)
+    else
+        try mps_reference.softmax(cb, scores, width, heads, rows);
+    return publishBf16(cb, probabilities);
 }
 
 fn fixtureTensor(reader: anytype, cb: *const ops.ComputeBackend, name: []const u8) !CT {
@@ -1049,6 +1058,19 @@ fn compareCudaAttentionProducts(cb: *const ops.ComputeBackend, directory: []cons
         const query = try fixtureTensor(&reader, cb, "attn_q");
         defer cb.free(query);
         const q = (try cb.tensorShapeFixed(3, query)).?;
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX")) {
+            const scores = try fixtureTensor(&reader, cb, "masked_scores");
+            defer cb.free(scores);
+            const dims = (try cb.tensorShapeFixed(3, scores)).?;
+            const probabilities = try attentionProbabilities(cb, scores, @intCast(dims[2]), dims[0], dims[1]);
+            defer cb.free(probabilities);
+            const observed = try cb.toFloat32(probabilities, allocator);
+            defer allocator.free(observed);
+            var expected = try reader.readTensor("attn_probs");
+            defer expected.deinit();
+            try std.testing.expectEqualSlices(f32, expected.asFloat32(), observed);
+            std.debug.print("CUDA BF16 {s} probabilities exact {d}\n", .{ side, observed.len });
+        }
         inline for (.{ false, true }) |values| {
             const lhs = if (values) try fixtureTensor(&reader, cb, "attn_probs") else query;
             defer if (values) cb.free(lhs);

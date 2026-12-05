@@ -25844,23 +25844,33 @@ fn primDotGeneralOp(
     return output;
 }
 
-fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, log_softmax: bool) anyerror!CT {
+fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, mode: enum { softmax, log_softmax, persistent }) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input = tensorFromCt(input_ct);
     try ensureF32(input);
     if (last_dim == 0 or input.elem_count % last_dim != 0) return error.InvalidShape;
     var output = try OwnedF32Output.alloc(self, input.shape, input.elem_count);
     defer output.deinit();
-    try self.kernels.launchPrimitiveSoftmaxF32(&self.ctx, output.buffer, input.buffer, input.elem_count, last_dim, log_softmax);
+    if (mode == .persistent and input.elem_count != 0) {
+        _ = try self.kernels.launchRowSoftmaxF32(&self.ctx, output.buffer, input.buffer, input.elem_count / last_dim, last_dim);
+    } else {
+        try self.kernels.launchPrimitiveSoftmaxF32(&self.ctx, output.buffer, input.buffer, input.elem_count, last_dim, mode == .log_softmax);
+    }
     return output.intoTensor();
 }
 
+/// Match the per-lane accumulation and XOR reduction of contiguous short rows.
+pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: u32) !CT {
+    if (cb.kind() != .cuda or width > 1024) return error.UnsupportedShape;
+    return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
+}
+
 fn primSoftmaxOp(ctx: *anyopaque, input: CT, last_dim: u32) anyerror!CT {
-    return primitiveSoftmaxOp(ctx, input, last_dim, false);
+    return primitiveSoftmaxOp(ctx, input, last_dim, .softmax);
 }
 
 fn primLogSoftmaxOp(ctx: *anyopaque, input: CT, last_dim: u32) anyerror!CT {
-    return primitiveSoftmaxOp(ctx, input, last_dim, true);
+    return primitiveSoftmaxOp(ctx, input, last_dim, .log_softmax);
 }
 
 fn selectedTokenLogprobsOp(
