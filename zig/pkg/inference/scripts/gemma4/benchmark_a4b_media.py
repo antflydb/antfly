@@ -74,7 +74,7 @@ def token_lines(log):
     ]
 
 
-def llama_receipt(log, modality):
+def llama_receipt(log, modality, expected_prompt_sha256=None):
     header = log.split("qualify expanded_positions", 1)[0]
     ids = token_lines(header)
     expanded = []
@@ -88,7 +88,7 @@ def llama_receipt(log, modality):
         else:
             raise ValueError(f"unexpected chunk type {kind}")
     digest = token_digest(expanded)
-    if ids or digest != FIXTURES[modality][2]:
+    if ids or digest != (expected_prompt_sha256 or FIXTURES[modality][2]):
         raise ValueError(
             f"{modality} decoder input mismatch ({len(expanded)} positions, {digest})"
         )
@@ -182,8 +182,13 @@ def command(args, engine, kind, n, timing):
         if args.backend == "metal"
         else ["--mode", "eager"]
     )
+    entrypoint = getattr(args, "antfly_entrypoint", "auto")
+    public = entrypoint == "public" or (
+        entrypoint == "auto" and args.antfly.name == "antfly"
+    )
     return [
         str(args.antfly),
+        *(["inference"] if public else []),
         "generate",
         str(args.decoder.parent),
         prompt,
@@ -292,6 +297,16 @@ def main():
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--backend", choices=("cuda", "metal"), required=True)
     parser.add_argument(
+        "--antfly-entrypoint",
+        choices=("auto", "public", "standalone"),
+        default="auto",
+        help="Auto uses 'inference generate' for antfly and 'generate' for standalone binaries",
+    )
+    parser.add_argument(
+        "--video-prompt-sha256",
+        help="Expected little-endian int64 ID digest from the native expanded video prompt",
+    )
+    parser.add_argument(
         "--residency", choices=("resident", "streamed"), default="resident"
     )
     parser.add_argument("--memory-mb", type=int, required=True)
@@ -327,6 +342,10 @@ def main():
         help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
+    if args.video_prompt_sha256 and not re.fullmatch(
+        r"[0-9a-f]{64}", args.video_prompt_sha256
+    ):
+        parser.error("--video-prompt-sha256 requires 64 lowercase hexadecimal digits")
     if args.llama_gpu_layers is not None and args.llama_gpu_layers < 0:
         parser.error("--llama-gpu-layers must be nonnegative")
     if args.rounds < 1:
@@ -358,6 +377,15 @@ def main():
                             cmd.append("--stream")
                         if case in completed:
                             record = completed[case]
+                            if (
+                                engine == "llama"
+                                and kind == "video"
+                                and record["prompt_sha256"]
+                                != (args.video_prompt_sha256 or FIXTURES[kind][2])
+                            ):
+                                raise ValueError(
+                                    f"{case} resume prompt digest differs from its receipt"
+                                )
                             if (
                                 ("first_visible_s" in record)
                                 != args.first_visible_token
@@ -394,7 +422,9 @@ def main():
                         log = logfile.read_text(errors="replace")
                         if engine == "llama":
                             metrics = llama_receipt(
-                                diagnostic.read_text(errors="replace"), kind
+                                diagnostic.read_text(errors="replace"),
+                                kind,
+                                args.video_prompt_sha256 if kind == "video" else None,
                             )
                         else:
                             data = json.loads(timing.read_text())
