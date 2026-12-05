@@ -4864,11 +4864,12 @@ pub const ApiHttpServer = struct {
         @import("policy_store.zig").shared.sync(reg, rows);
     }
 
-    /// Evaluates a mechanism-owned hook against this process's policy
-    /// registry so installed shadow policies count disagreements. Hooks not
-    /// in the catalog and malformed inputs are ignored.
-    pub fn observePolicy(_: *const ApiHttpServer, hook: u8, inputs: []const i64, table: []const u8) void {
-        @import("agent_policy.zig").observeIn(hook, inputs, .{ .table = if (table.len > 0) table else null });
+    /// Decides a mechanism-owned hook against this process's policy
+    /// registry: the active policy's output, or null for the mechanism to
+    /// decide. Shadow policies count disagreements. Hooks not in the catalog
+    /// and malformed inputs decide nothing.
+    pub fn decidePolicy(_: *const ApiHttpServer, hook: u8, inputs: []const i64, table: []const u8) ?i64 {
+        return @import("agent_policy.zig").decideLive(hook, inputs, .{ .table = if (table.len > 0) table else null }).policyValue();
     }
 
     pub fn pgwireStats(self: *ApiHttpServer) ?PgwireStats {
@@ -8337,6 +8338,7 @@ pub const ApiHttpServer = struct {
             const workload: @import("policy_optimizer.zig").Workload = .{
                 .compaction = self.compactionDebt(arena) catch null,
                 .tables = self.policyTableNames(arena),
+                .providers = if (self.cfg.node_config) |node| &node.registry else null,
             };
             policy_automation.shared.runOptimizer(arena, runner.iface(), workload, at_ms) catch |err| std.log.warn("scheduled policy optimizer failed err={s}", .{@errorName(err)});
         }

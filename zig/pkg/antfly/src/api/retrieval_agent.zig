@@ -823,6 +823,11 @@ fn executeInternal(
     // ledger (a research run) when there is one.
     const usage_budget = parsed.value.usage_budget orelse metadata_openapi.AgentUsageBudget{};
     var usage_ledger = agent_usage.Ledger.init(.retrieval, agent_usage.budgetFromApi(usage_budget.max_total_tokens, usage_budget.max_cost_micro_usd) catch return error.InvalidRetrievalAgentRequest, if (caller_generation_runner) |g| g.ledger else null);
+    // A run on its own is one experiment unit for canary policies; inside a
+    // research run the research run is (`finishRun` ignores child ledgers).
+    var run_failed = false;
+    defer usage_ledger.finishRun(run_failed);
+    errdefer run_failed = true;
     const generation_runner: ?GenerationRunner = if (caller_generation_runner) |g| blk: {
         var owned = g;
         owned.ledger = &usage_ledger;

@@ -2542,12 +2542,18 @@ pub const PolicyAutomationConfig = struct {
     }
 };
 
-/// Runs the policy optimizer on a schedule. Proposals are installed in shadow mode only. Credentials in the chain must be secret references (`${secret:...}`) or come from a managed connection.
+/// Runs the policy optimizer on a schedule. Proposals are installed in shadow mode only. The model is `chain`, else the named `chain_name` or `generator` from this configuration, else the node's default chain or generator. Credentials in an inline chain must be secret references (`${secret:...}`) or come from a managed connection.
 pub const PolicyOptimizerConfig = struct {
     enabled: ?bool = null,
     interval_seconds: ?i64 = null,
     /// Generation chain (ChainLink objects), as for the optimize endpoint.
     chain: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    /// A chain from `chains`.
+    chain_name: ?[]const u8 = null,
+    /// A generator from `generators`.
+    generator: ?[]const u8 = null,
+    /// Canary share for proposals on hooks that report outcomes.
+    canary_pct: ?i64 = null,
     hooks: ?[]const []const u8 = null,
     max_proposals: ?i64 = null,
     min_shadow_evaluations: ?i64 = null,
@@ -2559,6 +2565,9 @@ pub const PolicyOptimizerConfig = struct {
         .{ "enabled", "enabled", true },
         .{ "interval_seconds", "interval_seconds", true },
         .{ "chain", "chain", true },
+        .{ "chain_name", "chain_name", true },
+        .{ "generator", "generator", true },
+        .{ "canary_pct", "canary_pct", true },
         .{ "hooks", "hooks", true },
         .{ "max_proposals", "max_proposals", true },
         .{ "min_shadow_evaluations", "min_shadow_evaluations", true },
@@ -2588,6 +2597,18 @@ pub const PolicyOptimizerConfig = struct {
             try jw.objectField("chain");
             try jw.write(value);
         }
+        if (self.chain_name) |value| {
+            try jw.objectField("chain_name");
+            try jw.write(value);
+        }
+        if (self.generator) |value| {
+            try jw.objectField("generator");
+            try jw.write(value);
+        }
+        if (self.canary_pct) |value| {
+            try jw.objectField("canary_pct");
+            try jw.write(value);
+        }
         if (self.hooks) |value| {
             try jw.objectField("hooks");
             try jw.write(value);
@@ -2612,7 +2633,7 @@ pub const PolicyOptimizerConfig = struct {
     }
 };
 
-/// Promotes shadow policies on hooks that accept active policies once their cluster-wide evidence clears every threshold, and uninstalls shadow policies that broke a rule at run time. Shadow-only (storage) hooks and extension policies are never changed.
+/// Promotes shadow policies on hooks that accept active policies once their cluster-wide evidence clears every threshold, and uninstalls shadow policies that broke a rule at run time. Storage hooks are promoted only when listed in `storage_hooks`; shadow-only hooks and extension policies are never changed. A shadow policy running a canary (`canary_pct`) is promoted only once both arms have `min_canary_units` outcomes and the canary arm regresses no outcome by more than its threshold.
 pub const PolicyPromotionConfig = struct {
     enabled: ?bool = null,
     interval_seconds: ?i64 = null,
@@ -2622,6 +2643,18 @@ pub const PolicyPromotionConfig = struct {
     /// Nodes whose counters must be included.
     min_nodes: ?i64 = null,
     uninstall_violators: ?bool = null,
+    /// Storage hooks the gate may promote, for example `storage.split_shard`. A promoted storage policy decides for the mechanism it names on every node.
+    storage_hooks: ?[]const []const u8 = null,
+    /// Outcomes each arm of a canary needs before the gate judges it.
+    min_canary_units: ?i64 = null,
+    /// Largest increase in mean latency of the canary arm over the control arm.
+    max_latency_regression_pct: ?i64 = null,
+    /// Largest increase in mean priced cost (or tokens, when unpriced).
+    max_cost_regression_pct: ?i64 = null,
+    /// Largest increase, in percentage points, of the failure rate.
+    max_failure_regression_pct: ?i64 = null,
+    /// Largest increase in mean quality loss.
+    max_quality_regression_pct: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2631,6 +2664,12 @@ pub const PolicyPromotionConfig = struct {
         .{ "max_disagreement_pct", "max_disagreement_pct", true },
         .{ "min_nodes", "min_nodes", true },
         .{ "uninstall_violators", "uninstall_violators", true },
+        .{ "storage_hooks", "storage_hooks", true },
+        .{ "min_canary_units", "min_canary_units", true },
+        .{ "max_latency_regression_pct", "max_latency_regression_pct", true },
+        .{ "max_cost_regression_pct", "max_cost_regression_pct", true },
+        .{ "max_failure_regression_pct", "max_failure_regression_pct", true },
+        .{ "max_quality_regression_pct", "max_quality_regression_pct", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2665,6 +2704,30 @@ pub const PolicyPromotionConfig = struct {
         }
         if (self.uninstall_violators) |value| {
             try jw.objectField("uninstall_violators");
+            try jw.write(value);
+        }
+        if (self.storage_hooks) |value| {
+            try jw.objectField("storage_hooks");
+            try jw.write(value);
+        }
+        if (self.min_canary_units) |value| {
+            try jw.objectField("min_canary_units");
+            try jw.write(value);
+        }
+        if (self.max_latency_regression_pct) |value| {
+            try jw.objectField("max_latency_regression_pct");
+            try jw.write(value);
+        }
+        if (self.max_cost_regression_pct) |value| {
+            try jw.objectField("max_cost_regression_pct");
+            try jw.write(value);
+        }
+        if (self.max_failure_regression_pct) |value| {
+            try jw.objectField("max_failure_regression_pct");
+            try jw.write(value);
+        }
+        if (self.max_quality_regression_pct) |value| {
+            try jw.objectField("max_quality_regression_pct");
             try jw.write(value);
         }
         try jw.endObject();

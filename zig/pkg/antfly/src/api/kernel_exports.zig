@@ -242,9 +242,10 @@ pub fn agentUsageMetrics(context: *const CallContext) callconv(.c) abi.Status {
 }
 
 pub fn policyObserve(context: *const CallContext) callconv(.c) abi.Status {
-    if (validateCall(abi.PolicyObservation, void, context)) |failure| return failure;
+    if (validateCall(abi.PolicyObservation, abi.PolicyDecision, context)) |failure| return failure;
     const value = input(abi.PolicyObservation, context).*;
-    serverState(context).server.observePolicy(value.hook, value.inputs, value.table);
+    const decided = serverState(context).server.decidePolicy(value.hook, value.inputs, value.table);
+    output(abi.PolicyDecision, context).* = .{ .decided = decided != null, .value = decided orelse 0 };
     return .ok;
 }
 

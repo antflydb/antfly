@@ -50,17 +50,27 @@ const State = struct {
     last_result: ?[]const u8 = null,
     failures: u32 = 0,
     last_error: ?[]const u8 = null,
+    /// When the cycle a `storage.lake_maintenance` policy skipped first came
+    /// due; overdue time counts from here, so the policy's no_starvation
+    /// rule forces the stage a full interval later.
+    skipped_since_ms: ?u64 = null,
 };
+
+/// Omits unset optional fields, so a scheduler from before a field existed
+/// still reads the state.
+const state_json: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
 fn backlog(result: std.json.Value) bool {
     if (result != .object) return false;
     if (result.object.get("conflicted")) |value| if (value == .bool and value.bool) return false;
     const remaining = result.object.get("remaining_snapshots") orelse return false;
     return remaining == .integer and remaining.integer > 0;
 }
-/// Reports a stage about to be planned to `storage.lake_maintenance` for
-/// shadow evaluation. The scheduler still runs it.
-fn observePolicy(state: State, now_ms: u64, interval_ms: u64, table_name: []const u8) void {
-    @import("agent_policy.zig").observeLakeStage(state.stage, now_ms, state.next_ms, interval_ms, state.failures, table_name);
+/// Asks `storage.lake_maintenance` whether to run a stage about to be
+/// planned; without an active policy the scheduler runs it.
+fn skipStage(state: State, now_ms: u64, interval_ms: u64, table_name: []const u8) bool {
+    const due_since = state.skipped_since_ms orelse state.next_ms;
+    const action = @import("agent_policy.zig").decideLakeStage(state.stage, now_ms, due_since, interval_ms, state.failures, table_name) orelse return false;
+    return action == .skip;
 }
 
 fn beginClaim(state: *State, io: std.Io, now: u64) void {
@@ -76,7 +86,7 @@ fn beginClaim(state: *State, io: std.Io, now: u64) void {
 fn releaseClaim(a: A, client: *@import("objectstore").Client, bucket: []const u8, key: []const u8, revision: @import("objectstore").ObjectRevision, state: State, io: ?std.Io) void {
     var released = state;
     released.lease_until_ms = 0;
-    const bytes = std.json.Stringify.valueAlloc(a, released, .{}) catch return;
+    const bytes = std.json.Stringify.valueAlloc(a, released, state_json) catch return;
     defer a.free(bytes);
     const cleanup: catalog.types.Context = .{ .io = io, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s };
     var result = client.compareAndPut(bucket, key, bytes, revision, .{ .cancellation = catalog.types.contextCancellation(&cleanup) }) catch return;
@@ -104,7 +114,7 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
     };
     defer if (saved) |*value| value.deinit(client.allocator);
     if (saved) |value| if (value.body.len > 65536) return error.InvalidLakeMaintenanceLimits;
-    var state: State = if (saved) |value| try std.json.parseFromSliceLeaky(State, scratch, value.body, .{}) else .{};
+    var state: State = if (saved) |value| try std.json.parseFromSliceLeaky(State, scratch, value.body, .{ .ignore_unknown_fields = true }) else .{};
     if (state.stage > 3 or (state.request != null and state.request.?.len > 16384)) return error.InvalidLakeMaintenanceLimits;
     if (state.request != null) {
         const enabled = switch (state.stage) {
@@ -137,7 +147,21 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
             state.sequence = try std.math.add(u64, state.sequence, 1);
             state.next_ms = now +| policy.interval_ms;
         } else {
-            observePolicy(state, now, policy.interval_ms, table.name);
+            if (skipStage(state, now, policy.interval_ms, table.name)) {
+                // Skip the rest of this cycle and wait an interval, keeping
+                // the time it first came due.
+                if (state.skipped_since_ms == null) state.skipped_since_ms = state.next_ms;
+                state.stage = 0;
+                state.sequence = try std.math.add(u64, state.sequence, 1);
+                state.next_ms = now +| policy.interval_ms;
+                var skipped = client.compareAndPut(opened.bucket, key, try std.json.Stringify.valueAlloc(scratch, state, state_json), if (saved) |value| value.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = catalog.types.contextCancellation(&parent) }) catch |err| switch (err) {
+                    error.PreconditionFailed, error.ConditionalCheckFailed => return null,
+                    else => return err,
+                };
+                skipped.deinit(client.allocator);
+                return null;
+            }
+            state.skipped_since_ms = null;
             const action = switch (state.stage) {
                 0 => "compact",
                 1 => "wal_gc",
@@ -150,7 +174,7 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
     // Work has a shorter monotonic deadline than the ownership lease. Allow
     // clock skew using the same grace contract as reader leases.
     beginClaim(&state, parent.io orelse return error.UnsupportedOperation, now);
-    var claimed = client.compareAndPut(opened.bucket, key, try std.json.Stringify.valueAlloc(scratch, state, .{}), if (saved) |value| value.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = catalog.types.contextCancellation(&parent) }) catch |err| switch (err) {
+    var claimed = client.compareAndPut(opened.bucket, key, try std.json.Stringify.valueAlloc(scratch, state, state_json), if (saved) |value| value.metadata.writeRevision() orelse return error.MissingObjectRevision else null, .{ .cancellation = catalog.types.contextCancellation(&parent) }) catch |err| switch (err) {
         error.PreconditionFailed, error.ConditionalCheckFailed => return null,
         else => return err,
     };
@@ -195,7 +219,7 @@ pub fn run(a: A, server: *@import("http_server.zig").ApiHttpServer, table: local
         }
     }
     state.lease_until_ms = 0;
-    var completed = try client.compareAndPut(opened.bucket, key, try std.json.Stringify.valueAlloc(scratch, state, .{}), claimed_revision, .{ .cancellation = catalog.types.contextCancellation(&parent) });
+    var completed = try client.compareAndPut(opened.bucket, key, try std.json.Stringify.valueAlloc(scratch, state, state_json), claimed_revision, .{ .cancellation = catalog.types.contextCancellation(&parent) });
     completed.deinit(client.allocator);
     finished = true;
     return if (mutated) 0 else continuation_delay_ms;

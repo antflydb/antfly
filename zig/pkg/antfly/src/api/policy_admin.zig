@@ -79,8 +79,8 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
             .name = if (entry.scope.name.len > 0) entry.scope.name else null,
             .origin = @tagName(entry.scope.origin),
             .extension = if (entry.scope.extension.len > 0) entry.scope.extension else null,
-            .active = if (entry.active) |p| .{ .name = p.name, .source = p.source } else null,
-            .shadow = if (entry.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+            .active = installedToApi(entry.active),
+            .shadow = installedToApi(entry.shadow),
             .counters = countersToApi(entry.counters),
         });
         hook.* = .{
@@ -91,10 +91,12 @@ pub fn listHooks(arena: std.mem.Allocator) ![]const admin.PolicyHook {
             .output = try field(arena, schema, "out", schema.output, schema.output_min, schema.output_max),
             .default_policy = def.default_policy,
             .shadow_only = def.shadow_only,
+            .automatic_promotion = def.automatic_promotion and !def.shadow_only,
+            .canary = def.canary and !def.shadow_only,
             .replication_error = try policy_store.shared.replicationError(arena, id),
             .rules = rules.items,
-            .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
-            .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+            .active = installedToApi(info.active),
+            .shadow = installedToApi(info.shadow),
             .counters = countersToApi(info.counters),
             .scopes = scopes.items,
             .scoped = scoped.items,
@@ -112,6 +114,16 @@ fn extensionErrors(arena: std.mem.Allocator, hook: []const u8) !?[]const admin.E
     return out;
 }
 
+fn installedToApi(info: ?policy.registry.PolicyInfo) ?admin.InstalledPolicy {
+    const p = info orelse return null;
+    return .{ .name = p.name, .source = p.source, .canary_pct = if (p.canary_pct > 0) p.canary_pct else null };
+}
+
+fn armToApi(t: policy.runtime.Counters.ArmTotals) ?admin.PolicyArmOutcomes {
+    if (t.units == 0) return null;
+    return .{ .units = t.units, .failures = t.failures, .latency_us = t.latency_us, .cost_micro_usd = t.cost_micro_usd, .tokens = t.tokens, .quality_loss = t.quality_loss };
+}
+
 fn countersToApi(c: policy.runtime.Counters.Snapshot) admin.PolicyCounters {
     return .{
         .decisions = c.decisions,
@@ -121,6 +133,8 @@ fn countersToApi(c: policy.runtime.Counters.Snapshot) admin.PolicyCounters {
         .shadow_evaluations = c.shadow_evaluations,
         .shadow_disagreements = c.shadow_disagreements,
         .shadow_violations = c.shadow_violations,
+        .control = armToApi(c.control),
+        .canary = armToApi(c.canary),
     };
 }
 
@@ -178,6 +192,7 @@ fn parseSource(arena: std.mem.Allocator, body: []const u8) ?admin.PolicySource {
     const parsed = std.json.parseFromSliceLeaky(admin.PolicySource, arena, body, .{ .ignore_unknown_fields = true }) catch return null;
     if (parsed.source.len == 0 or parsed.source.len > max_source_bytes) return null;
     if (parsed.name) |n| if (n.len > 64) return null;
+    if (parsed.canary_pct) |pct| if (pct < 0 or pct > policy.registry.max_canary_pct) return null;
     return parsed;
 }
 
@@ -253,15 +268,20 @@ pub fn installPolicy(arena: std.mem.Allocator, id: hooks.Id, mode: policy.regist
 
 /// Like `installPolicy`, at an operator table or agent scope.
 pub fn installPolicyIn(arena: std.mem.Allocator, scope: policy.registry.Scope, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8) !Result {
-    const Ctx = struct { arena: std.mem.Allocator, scope: policy.registry.Scope, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8 };
-    return mutate(arena, id, Ctx{ .arena = arena, .scope = scope, .id = id, .mode = mode, .name = name, .source = source }, struct {
+    return installPolicyWith(arena, scope, id, mode, name, source, .{});
+}
+
+/// Like `installPolicyIn`, with a canary for a shadow policy.
+pub fn installPolicyWith(arena: std.mem.Allocator, scope: policy.registry.Scope, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8, options: policy.registry.InstallOptions) !Result {
+    const Ctx = struct { arena: std.mem.Allocator, scope: policy.registry.Scope, id: hooks.Id, mode: policy.registry.Mode, name: []const u8, source: []const u8, options: policy.registry.InstallOptions };
+    return mutate(arena, id, Ctx{ .arena = arena, .scope = scope, .id = id, .mode = mode, .name = name, .source = source, .options = options }, struct {
         fn op(c: Ctx, reg: *agent_policy.Registry) !MutationOutcome {
             if (!c.scope.isClusterOperator() and !try hasScope(c.arena, reg, c.id, c.scope) and
                 try policy_store.scopedCount(c.arena, reg, c.id) >= policy_store.max_scoped_per_hook)
             {
                 return .{ .changed = false, .result = .{ .status = 400 } };
             }
-            const report = try reg.installIn(c.scope, c.id, c.mode, c.name, c.source);
+            const report = try reg.installWith(c.scope, c.id, c.mode, c.name, c.source, c.options);
             return .{ .changed = report.ok(), .result = .{ .status = if (report.ok()) 200 else 422, .body = try reportToApi(c.arena, &report) } };
         }
     }.op);
@@ -283,7 +303,8 @@ pub fn install(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []con
     const scope = params.scope() orelse return .{ .status = 400 };
     if (scope.problem(id) == null) if (scopeProblem(id, params, tables)) |problem| return .{ .status = 400, .body = .{ .status = .unsupported_scope, .message = problem } };
     // A scope the hook does not offer is reported by the registry (422).
-    return installPolicyIn(arena, scope, id, mode, source.name orelse "unnamed", source.source);
+    const canary: u8 = @intCast(source.canary_pct orelse 0);
+    return installPolicyWith(arena, scope, id, mode, source.name orelse "unnamed", source.source, .{ .canary_pct = canary });
 }
 
 pub fn uninstall(arena: std.mem.Allocator, hook_name: []const u8, mode_name: []const u8, params: ScopeParams) !u16 {
@@ -481,15 +502,32 @@ test "policy admin lists hooks with schemas, checks, installs, promotes and sets
     try testing.expectEqual(@as(u16, 200), (try setRules(arena, "agent.stop_check", "{\"rules\":[]}")).status);
     try testing.expectEqual(@as(u16, 400), (try setRules(arena, "agent.stop_check", "{\"rules\":[{\"name\":\"search_first\",\"source\":\"true\"}]}")).status);
 
-    // Storage hooks accept shadow policies only.
+    // L0 compaction accepts shadow policies only; other storage hooks run
+    // live once promoted by an operator.
+    const l0_source = "{\"source\":\"if s.over_soft > 0 or s.over_hard > 0 then compact else wait\"}";
+    const active_l0 = try install(arena, "storage.l0_compaction", "active", l0_source, .{}, null);
+    try testing.expectEqual(@as(u16, 422), active_l0.status);
+    try testing.expectEqual(admin.PolicyCheckStatus.shadow_only, active_l0.body.?.status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.l0_compaction", "shadow", l0_source, .{}, null)).status);
+    try testing.expectEqual(@as(u16, 409), try promote(arena, "storage.l0_compaction", .{}));
+    try testing.expect(after[@backingInt(hooks.Id.storage_l0_compaction)].shadow_only.?);
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.l0_compaction", "shadow", .{}));
     const split_source = "{\"source\":\"if s.size_pct > 80 and s.shards_left > 0 then split else keep\"}";
-    const active_split = try install(arena, "storage.split_shard", "active", split_source, .{}, null);
-    try testing.expectEqual(@as(u16, 422), active_split.status);
-    try testing.expectEqual(admin.PolicyCheckStatus.shadow_only, active_split.body.?.status);
     try testing.expectEqual(@as(u16, 200), (try install(arena, "storage.split_shard", "shadow", split_source, .{}, null)).status);
-    try testing.expectEqual(@as(u16, 409), try promote(arena, "storage.split_shard", .{}));
-    try testing.expect(after[@backingInt(hooks.Id.storage_split_shard)].shadow_only.?);
-    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "shadow", .{}));
+    try testing.expectEqual(@as(u16, 204), try promote(arena, "storage.split_shard", .{}));
+    try testing.expect(!after[@backingInt(hooks.Id.storage_split_shard)].shadow_only.?);
+    try testing.expect(!after[@backingInt(hooks.Id.storage_split_shard)].automatic_promotion.?);
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "storage.split_shard", "active", .{}));
+    // A canary needs a hook that reports outcomes, and shadow mode.
+    const canary_split = try install(arena, "storage.split_shard", "shadow", "{\"source\":\"keep\",\"canary_pct\":10}", .{}, null);
+    try testing.expectEqual(admin.PolicyCheckStatus.unsupported_canary, canary_split.body.?.status);
+    const canary_active = try install(arena, "agent.stop_check", "active", "{\"source\":\"proceed\",\"canary_pct\":10}", .{}, null);
+    try testing.expectEqual(admin.PolicyCheckStatus.unsupported_canary, canary_active.body.?.status);
+    try testing.expectEqual(@as(u16, 400), (try install(arena, "agent.stop_check", "shadow", "{\"source\":\"proceed\",\"canary_pct\":51}", .{}, null)).status);
+    try testing.expectEqual(@as(u16, 200), (try install(arena, "agent.stop_check", "shadow", "{\"name\":\"c\",\"source\":\"proceed\",\"canary_pct\":25}", .{}, null)).status);
+    const canaried = try listHooks(arena);
+    try testing.expectEqual(@as(?i64, 25), canaried[@backingInt(hooks.Id.agent_stop_check)].shadow.?.canary_pct);
+    try testing.expectEqual(@as(u16, 204), try uninstall(arena, "agent.stop_check", "shadow", .{}));
 }
 
 test "policy admin renders query statistics" {

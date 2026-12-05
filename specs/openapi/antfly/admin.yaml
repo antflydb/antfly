@@ -3210,6 +3210,17 @@ components:
       properties:
         name: { type: string, maxLength: 64, description: Label for an installed policy. }
         source: { type: string, maxLength: 16384, description: Policy source in the policy language. }
+        canary_pct:
+          type: integer
+          minimum: 0
+          maximum: 50
+          default: 0
+          description: |
+            Shadow mode only, on hooks that report outcomes (`canary` on the
+            hook). The share of experiment units (agent runs, storage
+            searches) the shadow policy decides for, so the promotion gate
+            can compare their latency, cost, tokens and quality with the
+            control arm's. 0 keeps the shadow policy observing only.
     PolicyRule:
       type: object
       required: [name, source]
@@ -3220,7 +3231,7 @@ components:
         builtin: { type: boolean, description: Part of the hook definition; cannot be removed. }
     PolicyCheckStatus:
       type: string
-      enum: [ok, compile_error, violated, unproven, rule_conflict, shadow_only, unsupported_scope]
+      enum: [ok, compile_error, violated, unproven, rule_conflict, shadow_only, unsupported_scope, unsupported_canary]
     PolicyCheckResult:
       type: object
       required: [status, message]
@@ -3251,6 +3262,22 @@ components:
       properties:
         name: { type: string }
         source: { type: string }
+        canary_pct: { type: integer, minimum: 0, maximum: 50, description: Share of experiment units a shadow policy decides for. }
+    PolicyArmOutcomes:
+      type: object
+      description: Outcomes reported by experiment units of one arm since the shadow policy was installed.
+      required: [units, failures, latency_us, cost_micro_usd, tokens, quality_loss]
+      properties:
+        units: { type: integer, format: uint64, minimum: 0 }
+        failures: { type: integer, format: uint64, minimum: 0 }
+        latency_us: { type: integer, format: uint64, minimum: 0, description: Total latency in microseconds. }
+        cost_micro_usd: { type: integer, format: uint64, minimum: 0, description: Total priced cost. }
+        tokens: { type: integer, format: uint64, minimum: 0 }
+        quality_loss:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Total of a hook-specific loss (for HBC searches, the k-th result's distance in millionths); lower is better.
     PolicyCounters:
       type: object
       required: [decisions, policy_decisions, violations, default_violations, shadow_evaluations, shadow_disagreements, shadow_violations]
@@ -3262,15 +3289,26 @@ components:
         shadow_evaluations: { type: integer, format: uint64, minimum: 0 }
         shadow_disagreements: { type: integer, format: uint64, minimum: 0 }
         shadow_violations: { type: integer, format: uint64, minimum: 0 }
+        control: { $ref: "#/components/schemas/PolicyArmOutcomes" }
+        canary: { $ref: "#/components/schemas/PolicyArmOutcomes" }
     PolicyOptimizeRequest:
       type: object
       properties:
         chain:
           type: array
-          description: Generation chain (the agents' ChainLink objects). Without it the optimizer only recommends.
+          description: |
+            Generation chain (the agents' ChainLink objects). Takes precedence
+            over `chain_name` and `generator`. Without any of the three the
+            optimizer only recommends.
           items:
             type: object
             additionalProperties: true
+        chain_name:
+          type: string
+          description: A chain from the node's `chains` configuration.
+        generator:
+          type: string
+          description: A generator from the node's `generators` configuration.
         hooks:
           type: array
           description: Hooks to propose policies for. Defaults to every hook without a shadow policy.
@@ -3399,6 +3437,14 @@ components:
         shadow_only:
           type: boolean
           description: Policies may only be installed in shadow mode; the mechanism keeps deciding.
+        automatic_promotion:
+          type: boolean
+          description: |
+            The promotion gate may promote this hook's shadow policies without
+            an opt-in. Storage hooks need `promotion.storage_hooks`.
+        canary:
+          type: boolean
+          description: The mechanism reports per-unit outcomes, so shadow policies accept `canary_pct`.
         replication_error:
           type: string
           description: |
@@ -3461,6 +3507,14 @@ components:
         max_disagreement_pct: { type: integer }
         min_nodes: { type: integer }
         uninstall_violators: { type: boolean }
+        storage_hooks:
+          type: array
+          items: { type: string }
+        min_canary_units: { type: integer, format: int64 }
+        max_latency_regression_pct: { type: integer }
+        max_cost_regression_pct: { type: integer }
+        max_failure_regression_pct: { type: integer }
+        max_quality_regression_pct: { type: integer }
     PolicyOptimizerSchedule:
       type: object
       required: [enabled, interval_seconds]

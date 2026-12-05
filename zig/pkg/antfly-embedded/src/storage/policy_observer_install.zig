@@ -19,10 +19,10 @@
 //! roots (the API kernel) import this without any physical storage owner.
 const observer = @import("../policy/observer.zig");
 
-extern fn antfly_storage_engine_set_policy_observer_v1(table: ?*const observer.Observer) callconv(.c) void;
+extern fn antfly_storage_engine_set_policy_observer_v2(table: ?*const observer.Observer) callconv(.c) void;
 
 pub fn install(table: ?*const observer.Observer) void {
     if (comptime @import("engine_selection.zig").enabled) {
-        antfly_storage_engine_set_policy_observer_v1(table);
+        antfly_storage_engine_set_policy_observer_v2(table);
     } else observer.set(table);
 }

@@ -2598,7 +2598,7 @@ fn pipelineMetricsSnapshot(out: *pipeline_metrics.Snapshot) callconv(.c) void {
 
 comptime {
     @export(&pipelineMetricsSnapshot, .{ .name = "antfly_storage_engine_pipeline_metrics_v1", .visibility = .hidden });
-    @export(&setPolicyObserver, .{ .name = "antfly_storage_engine_set_policy_observer_v1", .visibility = .hidden });
+    @export(&setPolicyObserver, .{ .name = "antfly_storage_engine_set_policy_observer_v2", .visibility = .hidden });
     for (@typeInfo(engine.VTable).@"struct".field_names) |name| {
         const Accessor = struct {
             fn get() callconv(.c) *const anyopaque {

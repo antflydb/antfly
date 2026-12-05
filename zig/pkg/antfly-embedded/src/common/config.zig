@@ -114,6 +114,18 @@ pub const Config = struct {
                 max_disagreement_pct: u8 = 50,
                 min_nodes: u32 = 1,
                 uninstall_violators: bool = true,
+                /// Storage hooks the gate may promote; owned.
+                storage_hooks: []const []const u8 = &.{},
+                min_canary_units: u64 = 100,
+                max_latency_regression_pct: u32 = 10,
+                max_cost_regression_pct: u32 = 10,
+                max_failure_regression_pct: u32 = 0,
+                max_quality_regression_pct: u32 = 5,
+
+                pub fn allowsStorageHook(p: Promotion, name: []const u8) bool {
+                    for (p.storage_hooks) |h| if (std.mem.eql(u8, h, name)) return true;
+                    return false;
+                }
             };
 
             pub const Optimizer = struct {
@@ -136,23 +148,53 @@ pub const Config = struct {
                         .max_disagreement_pct = @intCast(try bounded(p.max_disagreement_pct, 0, 100, 50)),
                         .min_nodes = @intCast(try bounded(p.min_nodes, 1, 4096, 1)),
                         .uninstall_violators = p.uninstall_violators orelse true,
+                        .min_canary_units = try bounded(p.min_canary_units, 1, std.math.maxInt(i64), 100),
+                        .max_latency_regression_pct = @intCast(try bounded(p.max_latency_regression_pct, 0, 10_000, 10)),
+                        .max_cost_regression_pct = @intCast(try bounded(p.max_cost_regression_pct, 0, 10_000, 10)),
+                        .max_failure_regression_pct = @intCast(try bounded(p.max_failure_regression_pct, 0, 100, 0)),
+                        .max_quality_regression_pct = @intCast(try bounded(p.max_quality_regression_pct, 0, 10_000, 5)),
                     };
+                    if (p.storage_hooks) |names| {
+                        if (names.len > 16) return error.InvalidConfig;
+                        const owned = try alloc.alloc([]const u8, names.len);
+                        var built: usize = 0;
+                        errdefer {
+                            for (owned[0..built]) |n| alloc.free(n);
+                            alloc.free(owned);
+                        }
+                        for (names) |n| {
+                            if (!std.mem.startsWith(u8, n, "storage.") or n.len > 64) return error.InvalidConfig;
+                            owned[built] = try alloc.dupe(u8, n);
+                            built += 1;
+                        }
+                        out.promotion.storage_hooks = owned;
+                    }
                 }
+                errdefer out.freeOwned(alloc);
                 if (cfg.optimizer) |o| if (o.enabled orelse false) {
-                    const chain = o.chain orelse return error.InvalidConfig;
-                    if (chain.len == 0) return error.InvalidConfig;
-                    {
+                    // An inline chain, else a named chain or generator, else
+                    // the node's default chain or generator at run time.
+                    const chain = o.chain;
+                    if (chain) |c| if (c.len == 0) return error.InvalidConfig;
+                    if (o.chain_name) |n| if (n.len == 0) return error.InvalidConfig;
+                    if (o.generator) |n| if (n.len == 0) return error.InvalidConfig;
+                    if (chain) |c| {
                         var scratch = std.heap.ArenaAllocator.init(alloc);
                         defer scratch.deinit();
-                        const text = try std.json.Stringify.valueAlloc(scratch.allocator(), chain, .{});
+                        const text = try std.json.Stringify.valueAlloc(scratch.allocator(), c, .{});
                         const tree = std.json.parseFromSliceLeaky(std.json.Value, scratch.allocator(), text, .{}) catch return error.InvalidConfig;
                         try rejectLiteralCredentials(tree);
                     }
                     const max_proposals = try bounded(o.max_proposals, 1, 8, 3);
                     const min_shadow = try bounded(o.min_shadow_evaluations, 1, std.math.maxInt(i64), 200);
                     if ((o.max_total_tokens orelse 0) < 0 or (o.max_cost_micro_usd orelse 0) < 0) return error.InvalidConfig;
+                    const canary_pct = try bounded(o.canary_pct, 0, 50, 0);
                     const Request = struct {
-                        chain: []const std.json.ArrayHashMap(std.json.Value),
+                        chain: ?[]const std.json.ArrayHashMap(std.json.Value),
+                        chain_name: ?[]const u8,
+                        generator: ?[]const u8,
+                        default_model: bool,
+                        canary_pct: u64,
                         hooks: ?[]const []const u8,
                         max_proposals: u64,
                         min_shadow_evaluations: u64,
@@ -165,6 +207,10 @@ pub const Config = struct {
                         .interval_s = try bounded(o.interval_seconds, 300, std.math.maxInt(u32), 86400),
                         .request = try std.json.Stringify.valueAlloc(alloc, Request{
                             .chain = chain,
+                            .chain_name = o.chain_name,
+                            .generator = o.generator,
+                            .default_model = chain == null and o.chain_name == null and o.generator == null,
+                            .canary_pct = canary_pct,
                             .hooks = o.hooks,
                             .max_proposals = max_proposals,
                             .min_shadow_evaluations = min_shadow,
@@ -175,6 +221,13 @@ pub const Config = struct {
                     };
                 };
                 return out;
+            }
+
+            pub fn freeOwned(self: *PolicyAutomation, alloc: std.mem.Allocator) void {
+                for (self.promotion.storage_hooks) |n| alloc.free(n);
+                alloc.free(self.promotion.storage_hooks);
+                alloc.free(self.optimizer.request);
+                self.* = .{};
             }
 
             fn bounded(value: ?i64, min: i64, max: i64, default: u64) !u64 {
@@ -221,7 +274,10 @@ pub const Config = struct {
         fn fromOpenApi(alloc: std.mem.Allocator, value: ?common_openapi.AgentsConfig) !AgentsConfig {
             const cfg = value orelse return .{};
             const automation = try PolicyAutomation.fromOpenApi(alloc, cfg.policy_automation);
-            errdefer alloc.free(automation.optimizer.request);
+            errdefer {
+                var owned = automation;
+                owned.freeOwned(alloc);
+            }
             var prices_config = try pricesFromOpenApi(alloc, cfg.model_prices);
             prices_config.policy_automation = automation;
             return prices_config;
@@ -263,7 +319,7 @@ pub const Config = struct {
                 alloc.free(p.model);
             }
             alloc.free(self.model_prices);
-            alloc.free(self.policy_automation.optimizer.request);
+            self.policy_automation.freeOwned(alloc);
             self.* = .{};
         }
     };
@@ -1852,8 +1908,33 @@ test "common config parses policy automation and refuses literal credentials in 
         \\{ "agents": { "policy_automation": { "optimizer": { "enabled": true,
         \\  "chain": [{ "generator": { "provider": "openai", "model": "m", "api_key": "sk-live" } }] } } } }
     ));
+    // Without a model the optimizer uses the node's default chain or
+    // generator; a named one is carried to run time.
+    {
+        var defaults = try Config.parseFromSlice(std.testing.allocator,
+            \\{ "agents": { "policy_automation": {
+            \\  "promotion": { "storage_hooks": ["storage.split_shard"], "min_canary_units": 20, "max_latency_regression_pct": 15 },
+            \\  "optimizer": { "enabled": true, "canary_pct": 10 } } } }
+        );
+        defer defaults.deinit();
+        const p = defaults.agents.policy_automation;
+        try std.testing.expect(std.mem.indexOf(u8, p.optimizer.request, "\"default_model\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, p.optimizer.request, "\"canary_pct\":10") != null);
+        try std.testing.expect(p.promotion.allowsStorageHook("storage.split_shard"));
+        try std.testing.expect(!p.promotion.allowsStorageHook("storage.merge_shards"));
+        try std.testing.expectEqual(@as(u64, 20), p.promotion.min_canary_units);
+        try std.testing.expectEqual(@as(u32, 15), p.promotion.max_latency_regression_pct);
+        var named = try Config.parseFromSlice(std.testing.allocator,
+            \\{ "agents": { "policy_automation": { "optimizer": { "enabled": true, "generator": "fast" } } } }
+        );
+        defer named.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, named.agents.policy_automation.optimizer.request, "\"generator\":\"fast\",\"default_model\":false") != null);
+    }
     try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
-        \\{ "agents": { "policy_automation": { "optimizer": { "enabled": true } } } }
+        \\{ "agents": { "policy_automation": { "promotion": { "storage_hooks": ["agent.stop_check"] } } } }
+    ));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{ "agents": { "policy_automation": { "optimizer": { "enabled": true, "canary_pct": 51 } } } }
     ));
     try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
         \\{ "agents": { "policy_automation": { "promotion": { "max_disagreement_pct": 101 } } } }

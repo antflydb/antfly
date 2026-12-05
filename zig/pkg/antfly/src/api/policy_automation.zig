@@ -59,20 +59,59 @@ pub const Verdict = struct {
 pub fn judge(arena: std.mem.Allocator, evidence: []const policy_evidence.Evidence, cfg: Config.Promotion) ![]const Verdict {
     var out: std.ArrayList(Verdict) = .empty;
     for (evidence) |ev| {
-        // Storage hooks stay advisory, and an extension's policy changes
+        const def = hooks.definition(ev.id);
+        // Shadow-only hooks stay advisory, and an extension's policy changes
         // with its extension.
-        if (hooks.definition(ev.id).shadow_only or ev.scope.origin != .operator) continue;
+        if (def.shadow_only or ev.scope.origin != .operator) continue;
         if (ev.violations > 0) {
             if (!cfg.uninstall_violators) continue;
             try out.append(arena, .{ .id = ev.id, .scope = ev.scope, .shadow = ev.shadow, .action = .uninstall_shadow, .reason = try std.fmt.allocPrint(arena, "broke a rule {d} times at run time", .{ev.violations}) });
             continue;
         }
+        // Storage hooks change what the cluster does with data: the
+        // operator opts each one in.
+        if (!def.automatic_promotion and !cfg.allowsStorageHook(def.name)) continue;
         if (ev.evaluations < cfg.min_evaluations or ev.nodes < cfg.min_nodes) continue;
         const pct = ev.disagreements * 100 / ev.evaluations;
         if (pct > cfg.max_disagreement_pct) continue;
-        try out.append(arena, .{ .id = ev.id, .scope = ev.scope, .shadow = ev.shadow, .action = .promote, .reason = try std.fmt.allocPrint(arena, "{d} evaluations on {d} nodes, no violations, {d}% disagreement", .{ ev.evaluations, ev.nodes, pct }) });
+        var outcomes: []const u8 = "";
+        if (ev.shadow.canary_pct > 0) {
+            // A canary is judged on what its decisions did, not only on how
+            // often they differ.
+            if (ev.control.units < cfg.min_canary_units or ev.canary.units < cfg.min_canary_units) continue;
+            if (canaryRegression(ev.control, ev.canary, cfg) != null) continue;
+            outcomes = try std.fmt.allocPrint(arena, "; canary {d} units vs control {d}, no regression", .{ ev.canary.units, ev.control.units });
+        }
+        try out.append(arena, .{ .id = ev.id, .scope = ev.scope, .shadow = ev.shadow, .action = .promote, .reason = try std.fmt.allocPrint(arena, "{d} evaluations on {d} nodes, no violations, {d}% disagreement{s}", .{ ev.evaluations, ev.nodes, pct, outcomes }) });
     }
     return out.items;
+}
+
+pub const Regression = enum { failures, latency, cost, tokens, quality };
+
+/// The first outcome on which the canary arm is worse than the control arm
+/// by more than the configured share; null when none is. Both arms need
+/// units. Means are compared by cross-multiplying totals.
+pub fn canaryRegression(control: policy_evidence.Arm, canary: policy_evidence.Arm, cfg: Config.Promotion) ?Regression {
+    if (control.units == 0 or canary.units == 0) return null;
+    // Failure rate, in percentage points.
+    const cf = @as(u128, canary.failures) * control.units * 100;
+    const ff = (@as(u128, control.failures) * 100 + @as(u128, cfg.max_failure_regression_pct) * control.units) * canary.units;
+    if (cf > ff) return .failures;
+    if (worseMean(control.latency_us, control.units, canary.latency_us, canary.units, cfg.max_latency_regression_pct)) return .latency;
+    // Cost when both arms were priced, else tokens.
+    if (control.cost_micro_usd > 0 and canary.cost_micro_usd > 0) {
+        if (worseMean(control.cost_micro_usd, control.units, canary.cost_micro_usd, canary.units, cfg.max_cost_regression_pct)) return .cost;
+    } else if (worseMean(control.tokens, control.units, canary.tokens, canary.units, cfg.max_cost_regression_pct)) return .tokens;
+    if (worseMean(control.quality_loss, control.units, canary.quality_loss, canary.units, cfg.max_quality_regression_pct)) return .quality;
+    return null;
+}
+
+/// canary_total / canary_units > control_total / control_units * (100 + pct) / 100.
+fn worseMean(control_total: u64, control_units: u64, canary_total: u64, canary_units: u64, pct: u32) bool {
+    const lhs = @as(u256, canary_total) * control_units * 100;
+    const rhs = @as(u256, control_total) * canary_units * (100 + @as(u256, pct));
+    return lhs > rhs;
 }
 
 pub const max_decisions = 64;
@@ -256,6 +295,12 @@ pub const Automation = struct {
                 .max_disagreement_pct = cfg.promotion.max_disagreement_pct,
                 .min_nodes = cfg.promotion.min_nodes,
                 .uninstall_violators = cfg.promotion.uninstall_violators,
+                .storage_hooks = if (cfg.promotion.storage_hooks.len > 0) cfg.promotion.storage_hooks else null,
+                .min_canary_units = @intCast(@min(cfg.promotion.min_canary_units, std.math.maxInt(i64))),
+                .max_latency_regression_pct = cfg.promotion.max_latency_regression_pct,
+                .max_cost_regression_pct = cfg.promotion.max_cost_regression_pct,
+                .max_failure_regression_pct = cfg.promotion.max_failure_regression_pct,
+                .max_quality_regression_pct = cfg.promotion.max_quality_regression_pct,
             },
             .optimizer = .{
                 .enabled = cfg.optimizer.enabled,
@@ -307,7 +352,7 @@ test "promotion gate promotes only clean, well-evidenced operator policies on ho
         evidenceFor(.agent_model_tier, .cluster, 50, 0, 0, 3), // too few evaluations
         evidenceFor(.agent_model_tier, research, 1000, 0, 0, 1), // too few nodes
         evidenceFor(.agent_tool_output, .cluster, 10, 0, 2, 1), // violator
-        evidenceFor(.storage_split_shard, .cluster, 5000, 0, 0, 3), // advisory
+        evidenceFor(.storage_split_shard, .cluster, 5000, 0, 0, 3), // storage, not opted in
         evidenceFor(.agent_tool_output, .{ .origin = .extension, .extension = "tuning" }, 5000, 0, 0, 3), // extension
     };
     const verdicts = try judge(arena, &evidence, cfg);
@@ -316,6 +361,53 @@ test "promotion gate promotes only clean, well-evidenced operator policies on ho
     try testing.expectEqual(hooks.Id.agent_stop_check, verdicts[0].id);
     try testing.expectEqual(Action.uninstall_shadow, verdicts[1].action);
     try testing.expectEqual(@as(usize, 1), (try judge(arena, &evidence, .{ .enabled = true, .min_evaluations = 100, .max_disagreement_pct = 30, .min_nodes = 2, .uninstall_violators = false })).len);
+
+    // An operator opts storage hooks in one by one; L0 compaction stays
+    // shadow-only whatever the configuration says.
+    var opted = cfg;
+    opted.storage_hooks = &.{ "storage.split_shard", "storage.l0_compaction" };
+    const storage = [_]policy_evidence.Evidence{
+        evidenceFor(.storage_split_shard, .cluster, 5000, 0, 0, 3),
+        evidenceFor(.storage_merge_shards, .cluster, 5000, 0, 0, 3),
+        evidenceFor(.storage_l0_compaction, .cluster, 5000, 0, 0, 3),
+    };
+    const promoted = try judge(arena, &storage, opted);
+    try testing.expectEqual(@as(usize, 1), promoted.len);
+    try testing.expectEqual(hooks.Id.storage_split_shard, promoted[0].id);
+}
+
+fn arm(units: u64, failures: u64, latency_us: u64, cost: u64, tokens: u64, quality: u64) policy_evidence.Arm {
+    return .{ .units = units, .failures = failures, .latency_us = latency_us, .cost_micro_usd = cost, .tokens = tokens, .quality_loss = quality };
+}
+
+test "promotion gate judges canaries on their outcomes" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const cfg: Config.Promotion = .{ .enabled = true, .min_evaluations = 100, .max_disagreement_pct = 50, .min_canary_units = 50 };
+    const control = arm(400, 4, 400 * 1000, 400 * 50, 400 * 900, 0);
+    var canary_ev = evidenceFor(.agent_model_tier, .cluster, 1000, 200, 0, 1);
+    canary_ev.shadow.canary_pct = 20;
+    canary_ev.control = control;
+
+    // Too few canary units: wait.
+    canary_ev.canary = arm(10, 0, 10 * 900, 10 * 30, 10 * 600, 0);
+    try testing.expectEqual(@as(usize, 0), (try judge(arena, &.{canary_ev}, cfg)).len);
+    // Cheaper and no slower: promote.
+    canary_ev.canary = arm(100, 1, 100 * 1050, 100 * 30, 100 * 600, 0);
+    const verdicts = try judge(arena, &.{canary_ev}, cfg);
+    try testing.expectEqual(@as(usize, 1), verdicts.len);
+    try testing.expect(std.mem.indexOf(u8, verdicts[0].reason, "no regression") != null);
+
+    try testing.expect(canaryRegression(control, arm(100, 1, 100 * 1050, 100 * 30, 0, 0), cfg) == null);
+    try testing.expectEqual(Regression.latency, canaryRegression(control, arm(100, 1, 100 * 1200, 100 * 30, 0, 0), cfg).?);
+    try testing.expectEqual(Regression.cost, canaryRegression(control, arm(100, 1, 100 * 1000, 100 * 60, 0, 0), cfg).?);
+    try testing.expectEqual(Regression.failures, canaryRegression(control, arm(100, 5, 100 * 1000, 100 * 50, 0, 0), cfg).?);
+    // Unpriced: tokens stand in for cost.
+    try testing.expectEqual(Regression.tokens, canaryRegression(arm(100, 0, 0, 0, 100 * 900, 0), arm(100, 0, 0, 0, 100 * 1000, 0), cfg).?);
+    try testing.expectEqual(Regression.quality, canaryRegression(arm(100, 0, 0, 0, 0, 100 * 100), arm(100, 0, 0, 0, 0, 100 * 106), cfg).?);
+    canary_ev.canary = arm(100, 1, 100 * 1200, 100 * 30, 100 * 600, 0);
+    try testing.expectEqual(@as(usize, 0), (try judge(arena, &.{canary_ev}, cfg)).len);
 }
 
 test "promotion gate applies verdicts through the admin path and records them" {

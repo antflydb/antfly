@@ -83,7 +83,10 @@ pub fn resolve(
     }
     if (scope.problem(id) != null) return error.InvalidExtensionPolicy;
     if (scope.kind == .agent and std.meta.stringToEnum(agent_usage.Agent, scope.name) == null) return error.InvalidExtensionPolicy;
-    if (mode == .active and hooks.definition(id).shadow_only) return error.InvalidExtensionPolicy;
+    // Only an operator makes a storage hook decide: an extension's active
+    // policies are limited to hooks the gate may promote on its own.
+    const def = hooks.definition(id);
+    if (mode == .active and (def.shadow_only or !def.automatic_promotion)) return error.InvalidExtensionPolicy;
     return .{ .id = id, .mode = mode, .scope = scope, .source = config.source };
 }
 

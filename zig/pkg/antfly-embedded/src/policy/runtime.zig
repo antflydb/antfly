@@ -46,14 +46,23 @@ pub const Definition = struct {
     rules: []const RuleDef = &.{},
     /// Policies for this hook may only be installed in shadow mode: the
     /// mechanism keeps deciding and the shadow policy's disagreements are
-    /// counted. Storage hooks start here until their mechanisms consult them.
+    /// counted. For mechanisms whose decision a policy cannot steer.
     shadow_only: bool = false,
+    /// The mechanism reports the outcome of each experiment unit (an agent
+    /// run, a search), so a shadow policy may decide for a canary share of
+    /// units and its outcomes are compared with the rest.
+    canary: bool = false,
+    /// The promotion gate may promote this hook's shadow policies without
+    /// the operator naming the hook. Storage hooks need the operator's
+    /// opt-in (`promotion.storage_hooks`).
+    automatic_promotion: bool = true,
     /// Narrower scopes a policy may be installed at, besides the cluster.
     /// A scope is offered only where the mechanism knows it at decision time.
     scopes: Scopes = .{},
-    /// Shadow-only hooks evaluate one in this many observations: they gather
-    /// evidence, so a fair sample serves as well as every call. Set above 1
-    /// for mechanisms that report on every query.
+    /// While nothing can decide for the hook (no active policy, no canary),
+    /// one in this many observations is evaluated: shadow evidence needs a
+    /// fair sample, not every call. Set above 1 for mechanisms that report
+    /// on every query.
     sample_every: u32 = 1,
 };
 
@@ -67,6 +76,8 @@ pub const Scopes = struct {
 pub const Source = enum(u8) {
     /// The installed policy decided.
     policy,
+    /// The shadow policy decided, for a canary unit.
+    canary,
     /// No policy is installed.
     default,
     /// The installed policy broke a rule or its output range; the default decided.
@@ -76,14 +87,47 @@ pub const Source = enum(u8) {
 pub const Decision = struct {
     value: Value,
     source: Source,
+    /// Set when the decision belongs to a canary experiment: record the
+    /// unit's outcome against it.
+    experiment: ?Experiment = null,
+};
+
+/// Which side of a canary experiment a unit fell on.
+pub const Arm = enum(u8) { control, canary };
+
+/// What one experiment unit cost and how it went. Every field is a total
+/// for the unit; lower is better for all of them.
+pub const Outcome = struct {
+    latency_us: u64 = 0,
+    cost_micro_usd: u64 = 0,
+    tokens: u64 = 0,
+    /// A mechanism-defined loss, for example how far a search's k-th result
+    /// is from the query.
+    quality_loss: u64 = 0,
+    failed: bool = false,
+};
+
+/// One unit's place in an experiment. `counters` outlives the registry's
+/// installations; `epoch` stops outcomes reaching a policy installed later.
+pub const Experiment = struct {
+    counters: *Counters,
+    epoch: u32,
+    arm: Arm,
+
+    pub fn record(e: Experiment, o: Outcome) void {
+        e.counters.recordOutcome(e.epoch, e.arm, o);
+    }
 };
 
 /// Decision counters, striped per thread so hot paths never share a cache
 /// line; a snapshot sums the stripes.
 pub const Counters = struct {
     stripes: [stripe.count]stripe.Line(field_count) = @splat(.{}),
+    /// Bumped whenever the shadow evidence starts over; an experiment from
+    /// an earlier epoch records nothing.
+    epoch: std.atomic.Value(u32) = .init(1),
 
-    const Field = enum(u3) {
+    const Field = enum(u5) {
         decisions,
         policy_decisions,
         violations,
@@ -93,7 +137,21 @@ pub const Counters = struct {
         shadow_violations,
         /// Calls seen by `sample`; not part of the snapshot.
         ticks,
+        control_units,
+        control_failures,
+        control_latency_us,
+        control_cost_micro_usd,
+        control_tokens,
+        control_quality_loss,
+        canary_units,
+        canary_failures,
+        canary_latency_us,
+        canary_cost_micro_usd,
+        canary_tokens,
+        canary_quality_loss,
     };
+    const arm_fields = [_]Field{ .control_units, .control_failures, .control_latency_us, .control_cost_micro_usd, .control_tokens, .control_quality_loss };
+    const arm_width = arm_fields.len;
     const field_count = std.enums.values(Field).len;
 
     pub const Snapshot = struct {
@@ -104,7 +162,54 @@ pub const Counters = struct {
         shadow_evaluations: u64,
         shadow_disagreements: u64,
         shadow_violations: u64,
+        control: ArmTotals = .{},
+        canary: ArmTotals = .{},
     };
+
+    /// Totals over the units of one arm.
+    pub const ArmTotals = struct {
+        units: u64 = 0,
+        failures: u64 = 0,
+        latency_us: u64 = 0,
+        cost_micro_usd: u64 = 0,
+        tokens: u64 = 0,
+        quality_loss: u64 = 0,
+
+        pub fn add(a: *ArmTotals, b: ArmTotals) void {
+            a.units +|= b.units;
+            a.failures +|= b.failures;
+            a.latency_us +|= b.latency_us;
+            a.cost_micro_usd +|= b.cost_micro_usd;
+            a.tokens +|= b.tokens;
+            a.quality_loss +|= b.quality_loss;
+        }
+    };
+
+    fn armField(arm: Arm, i: usize) Field {
+        return @fromBackingInt(@intCast(@backingInt(arm_fields[i]) + @as(usize, @backingInt(arm)) * arm_width));
+    }
+
+    fn armTotals(c: *const Counters, arm: Arm) ArmTotals {
+        return .{
+            .units = c.sum(armField(arm, 0)),
+            .failures = c.sum(armField(arm, 1)),
+            .latency_us = c.sum(armField(arm, 2)),
+            .cost_micro_usd = c.sum(armField(arm, 3)),
+            .tokens = c.sum(armField(arm, 4)),
+            .quality_loss = c.sum(armField(arm, 5)),
+        };
+    }
+
+    /// Adds one unit's outcome to its arm, unless the evidence started over
+    /// since the unit's decision.
+    pub fn recordOutcome(c: *Counters, epoch: u32, arm: Arm, o: Outcome) void {
+        if (c.epoch.load(.acquire) != epoch) return;
+        const line = &c.stripes[stripe.index()];
+        const values = [arm_width]u64{ 1, @intFromBool(o.failed), o.latency_us, o.cost_micro_usd, o.tokens, o.quality_loss };
+        for (values, 0..) |v, i| if (v != 0) {
+            _ = line.values[@backingInt(armField(arm, i))].fetchAdd(v, .monotonic);
+        };
+    }
 
     fn sum(c: *const Counters, f: Field) u64 {
         var n: u64 = 0;
@@ -121,14 +226,19 @@ pub const Counters = struct {
             .shadow_evaluations = c.sum(.shadow_evaluations),
             .shadow_disagreements = c.sum(.shadow_disagreements),
             .shadow_violations = c.sum(.shadow_violations),
+            .control = c.armTotals(.control),
+            .canary = c.armTotals(.canary),
         };
     }
 
-    /// Starts shadow evidence over, for a newly installed or promoted policy.
+    /// Starts shadow evidence and experiment outcomes over, for a newly
+    /// installed or promoted policy.
     pub fn resetShadow(c: *Counters) void {
-        for (&c.stripes) |*line| for ([_]Field{ .shadow_evaluations, .shadow_disagreements, .shadow_violations }) |f| {
-            line.values[@backingInt(f)].store(0, .monotonic);
-        };
+        _ = c.epoch.fetchAdd(1, .acq_rel);
+        for (&c.stripes) |*line| {
+            for ([_]Field{ .shadow_evaluations, .shadow_disagreements, .shadow_violations }) |f| line.values[@backingInt(f)].store(0, .monotonic);
+            for (@backingInt(Field.control_units)..field_count) |f| line.values[f].store(0, .monotonic);
+        }
     }
 
     /// Whether this call is one of every `every` calls on this thread's
@@ -238,6 +348,14 @@ pub const Hook = struct {
 
     /// Like `decide`, counting into `counters` (a scoped policy's own).
     pub fn decideCounting(h: *Hook, counters: *Counters, input: []const Value, active: ?*const Program, shadow: ?*const Program, extra: []const Program) Decision {
+        return h.decideArm(counters, input, active, shadow, extra, .control);
+    }
+
+    /// Like `decideCounting`; on the canary arm the shadow policy decides
+    /// when it keeps every rule, and the active policy or the default
+    /// otherwise. Disagreements compare the shadow policy with what the
+    /// control would have decided, on either arm.
+    pub fn decideArm(h: *Hook, counters: *Counters, input: []const Value, active: ?*const Program, shadow: ?*const Program, extra: []const Program, arm: Arm) Decision {
         counters.bump(.decisions);
         var decision: Decision = undefined;
         decided: {
@@ -262,8 +380,10 @@ pub const Hook = struct {
             std.debug.assert(p.schema == h.def.schema);
             counters.bump(.shadow_evaluations);
             const v = p.eval(input, 0);
-            if (!h.satisfies(input, v, extra)) counters.bump(.shadow_violations);
+            const keeps = h.satisfies(input, v, extra);
+            if (!keeps) counters.bump(.shadow_violations);
             if (v != decision.value) counters.bump(.shadow_disagreements);
+            if (arm == .canary and keeps) return .{ .value = v, .source = .canary };
         }
         return decision;
     }

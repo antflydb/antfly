@@ -52,18 +52,39 @@ project rules per hook; installing or promoting a shadow policy resets its shado
 Agent context hooks also accept request-scoped policies in `context_management.policies`, checked once and cached
 by source. Agent hooks run only when a policy is installed; without one the code path is unchanged.
 
-**Storage hooks are shadow-only.** `storage.*` hooks refuse active policies (`shadow_only` status) and promotion
-(409); the mechanism keeps deciding and the hook counts shadow disagreements. `storage.split_shard` is evaluated
-by the leader's reconciler for each shard that passed its safety checks, through a new `policy_hooks` capability
-of the API-kernel ABI (`policy_observe`), because the reconciler and the registry live in different archives.
-The other storage hooks report from where their mechanism runs: `storage.merge_shards` from the
-same reconciler pass; `storage.materialize` after each persisted algebraic query-shape observation,
-`storage.l0_compaction` once per LSM maintenance step, and `storage.hbc_search_width` for each approximate HBC
-search, all from the storage-engine archive through `policy/observer.zig` (a C-ABI callback the API installs
-with the engine's `antfly_storage_engine_set_policy_observer_v1` export when it creates the registry); and
-`storage.lake_maintenance` from the lake maintenance scheduler before it plans a stage. Inputs that compare a
-value with a mechanism threshold are rounded so that the threshold stays exact (`size_pct > 100` exactly when the
-mechanism would split).
+**Storage hooks decide once promoted.** A shadow policy on a storage hook only observes. An active policy, which
+an operator installs or promotes, decides for the mechanism, after the mechanism's own safety checks and inside
+its built-in rules:
+
+| Hook | Where it decides | What an active policy changes |
+|------|------------------|-------------------------------|
+| `storage.split_shard` | leader reconciler, per shard past its safety checks | whether the shard splits |
+| `storage.merge_shards` | same pass | whether two shards merge; never into a shard at or over the maximum size |
+| `storage.materialize` | algebraic index, per persisted query-shape observation | when an observing shape is recommended for materialization |
+| `storage.hbc_search_width` | each approximate HBC search | the beam width, as 25-400% of the width the search uses |
+| `storage.lake_maintenance` | lake scheduler, per stage | skipping a stage; a skip is undone a full interval past due (`no_starvation`) |
+| `storage.l0_compaction` | LSM maintenance step | nothing: shadow only, because the compaction planner picks work from its own limits |
+
+The reconciler and the registry live in different archives, so the reconciler asks through the API-kernel ABI's
+`policy_hooks` capability (`policy_observe`, which returns `PolicyDecision{decided, value}`). The storage-engine
+archive asks through `policy/observer.zig`, a C-ABI table (`configured`, `decide`, `outcome`) the API installs
+with the engine's `antfly_storage_engine_set_policy_observer_v2` export when it creates the registry. Without an
+installed policy every path is unchanged. Inputs that compare a value with a mechanism threshold are rounded so
+that the threshold stays exact (`size_pct > 100` exactly when the mechanism would split). The promotion gate
+promotes a storage hook only when the operator lists it in `promotion.storage_hooks`
+(`Definition.automatic_promotion` is false for storage hooks).
+
+**Canaries and outcomes** (`policy/runtime.zig`, `registry.zig`). Disagreement counts say how often a shadow
+policy would decide differently, not whether that is better. On hooks whose mechanism reports outcomes
+(`Definition.canary`: the agent and research hooks and `storage.hbc_search_width`), a shadow policy may be
+installed with `canary_pct` (1-50). Each experiment unit hashes to an arm per hook: an agent run (the root
+ledger: a retrieval run inside a research run belongs to the research run) or an HBC search. On the canary arm
+the shadow policy decides, if it keeps every rule; on the control arm the active policy or the default does.
+When the unit ends it reports its outcome: wall time, priced cost (or tokens when unpriced), failure, and a
+hook-specific quality loss (for HBC searches, the k-th result's distance). Counters keep per-arm totals
+(`control`, `canary` in the listing). An epoch drops outcomes that arrive after the shadow policy changed. A
+research run resumed from a checkpoint, or stopped at one, reports nothing, since its parts could fall on
+different arms.
 
 **Statistics** (`api/query_stats.zig`). Per-table query patterns keyed by the request's top-level features, with
 counts, errors, latency percentiles and response bytes, plus a slow query log. Per (table, index) latency for
@@ -88,8 +109,10 @@ below. The hook listing's `extension_errors` names each extension policy this no
 or the checker or the project rules rejected it) with the reason, and a `rule_conflict` names the installed policy
 it conflicts with, including its scope and the extension that installed it.
 
-**Optimizer agent** (`api/policy_optimizer.zig`, `POST /admin/v1/policies/optimize`). Without a chain it only
-recommends promote, keep or uninstall for each shadow policy from its counters. With a chain it asks the model
+**Optimizer agent** (`api/policy_optimizer.zig`, `POST /admin/v1/policies/optimize`). Without a model it only
+recommends promote, keep or uninstall for each shadow policy from its counters, with each canary's per-arm
+means. The model is an inline `chain`, or a `chain_name` or `generator` from the node configuration; with
+`canary_pct` its proposals on hooks that report outcomes start as canaries. With a model it asks the model
 for policies, using the hook catalog, counters, query patterns, per-index latency and recall, compaction debt,
 and up to four `EXPLAIN ANALYZE` results the caller passes in `explain_analyze`; checks each proposal; gives the
 model one repair round with the checker's counterexample; and installs proven proposals in shadow mode on hooks
@@ -136,15 +159,22 @@ changes.
 - The *promotion gate* runs every `promotion.interval_seconds` (300). For each operator shadow policy on a hook that
   accepts active policies, it promotes when the cluster-wide evidence has at least `min_evaluations` (1,000)
   evaluations from at least `min_nodes` (1) nodes and at most `max_disagreement_pct` (50) percent
-  disagreements. A shadow policy that broke a rule is uninstalled when `uninstall_violators` (true) is set. Each
-  change goes through the replicated store, checking that the shadow is still the one judged, so it is a normal
-  policy change that every node replays. Storage hooks stay shadow-only: the gate never promotes them and never
-  touches extension policies.
+  disagreements. A canary is judged on its outcomes as well: it waits until both arms have `min_canary_units`
+  (100) outcomes, and is promoted only if the canary arm's mean latency, cost (tokens when unpriced) and quality
+  loss are at most `max_latency_regression_pct` (10), `max_cost_regression_pct` (10) and
+  `max_quality_regression_pct` (5) percent worse than the control arm's, and its failure rate at most
+  `max_failure_regression_pct` (0) points higher. Storage hooks are promoted only when listed in `storage_hooks`;
+  `storage.l0_compaction` never is. A shadow policy that broke a rule is uninstalled when `uninstall_violators`
+  (true) is set. Each change goes through the replicated store, checking that the shadow is still the one judged,
+  so it is a normal policy change that every node replays. The gate never touches extension policies.
 - The *scheduled optimizer* runs every `optimizer.interval_seconds` (one day; the first run waits one interval)
-  with the configured `chain`, `hooks` and limits, as the optimize endpoint takes them. It installs proposals in shadow mode only, as the
-  endpoint does, and never promotes. The request's generator chain must not hold credentials: a string value
-  under a key containing `key`, `token`, `secret`, `password` or `credential` must be a `${secret:...}`
-  reference, or the config is rejected.
+  with the configured `hooks` and limits, as the optimize endpoint takes them. Its model is the inline `chain`,
+  else the named `chain_name` or `generator` from the node's `chains` and `generators`, else the node's default
+  chain, else its default generator, so a named generator's credentials stay in the keystore with the rest of the
+  provider configuration. Proposals on hooks that report outcomes are installed with `canary_pct` (0). It
+  installs proposals in shadow mode only, as the endpoint does, and never promotes. An inline chain must not hold
+  credentials: a string value under a key containing `key`, `token`, `secret`, `password` or `credential` must be
+  a `${secret:...}` reference, or the config is rejected.
 
 The automation endpoint reports both settings, the last 64 decisions with their evidence, and the optimizer's
 last result or error.
@@ -160,8 +190,8 @@ until the next change. Counters are striped per thread on separate cache lines a
 **Sampling.** Storage hooks on hot paths evaluate their shadow policy for a sample of observations:
 `storage.materialize` one in 4 and `storage.hbc_search_width` one in 16 (`Definition.sample_every`). Their
 `decisions` and `shadow_*` counters count sampled observations, so the promotion gate's `min_evaluations` and
-the optimizer's `min_shadow_evaluations` are in sampled evaluations for them. Since storage hooks are
-shadow-only, sampling never changes what a mechanism does.
+the optimizer's `min_shadow_evaluations` are in sampled evaluations for them. Only observation is sampled: once
+a hook has an active policy or a canary, every call decides.
 
 <a id="scopes"></a>**Scopes** (`policy/registry.zig`). Besides the cluster-wide pair, a hook may hold an active
 and a shadow policy per table and per agent kind, from an operator or from an extension. Each hook says which

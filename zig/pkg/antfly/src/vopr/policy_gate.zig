@@ -24,7 +24,8 @@
 //! Properties: no policy change commits outside the current leader's term;
 //! a promotion is made only on cluster evidence meeting the thresholds; a
 //! shadow policy is promoted at most once; no node runs a promotion that was
-//! not committed. A scripted history checks that a promotion survives a
+//! not committed; a storage hook the operator did not opt in is never
+//! promoted, however clean its evidence. A scripted history checks that a promotion survives a
 //! leader change and reaches the data node, which has no replica.
 const std = @import("std");
 const vopr = @import("vopr");
@@ -40,6 +41,10 @@ const Registry = agent_policy.Registry;
 const hook: hooks.Id = .agent_model_tier;
 const candidate = "cheap";
 const candidate_source = "if s.spend_room_pct < 50 then s.chain_links - 1 else 0";
+/// A storage shadow policy that always agrees with the default; the gate
+/// configuration does not list its hook.
+const storage_hook: hooks.Id = .storage_split_shard;
+const storage_source = "if s.size_pct > 200 and s.shards_left > 0 then split else keep";
 const promotion: policy_automation.Config.Promotion = .{
     .enabled = true,
     .min_evaluations = 12,
@@ -118,16 +123,18 @@ const Node = struct {
 
 pub const Scenario = struct {
     pub const name: []const u8 = "policy-gate";
-    pub const version: u32 = 1;
+    pub const version: u32 = 2;
     const fenced_id = vopr.id.stable(name, "changes-commit-in-the-leaders-term");
     const evidence_id = vopr.id.stable(name, "promotion-meets-the-thresholds");
     const once_id = vopr.id.stable(name, "promoted-at-most-once");
     const committed_id = vopr.id.stable(name, "nodes-run-only-committed-promotions");
+    const storage_id = vopr.id.stable(name, "storage-hooks-promote-only-when-opted-in");
     pub const properties = &[_]vopr.property.Declaration{
         .{ .id = fenced_id, .name = name ++ ".changes-commit-in-the-leaders-term", .kind = .always },
         .{ .id = evidence_id, .name = name ++ ".promotion-meets-the-thresholds", .kind = .always },
         .{ .id = once_id, .name = name ++ ".promoted-at-most-once", .kind = .always },
         .{ .id = committed_id, .name = name ++ ".nodes-run-only-committed-promotions", .kind = .always },
+        .{ .id = storage_id, .name = name ++ ".storage-hooks-promote-only-when-opted-in", .kind = .always },
     };
 
     const Step = enum { elect, traffic, exchange, lossy_exchange, sync, gate };
@@ -178,6 +185,9 @@ pub const Scenario = struct {
         if (try leader.store.prepare(&leader.reg, arena.allocator(), hook) != .ready) return error.TestUnexpectedResult;
         if (!(try leader.reg.install(hook, .shadow, candidate, candidate_source)).ok()) return error.TestUnexpectedResult;
         if (try leader.store.commit(&leader.reg, arena.allocator(), hook) != .committed) return error.TestUnexpectedResult;
+        if (try leader.store.prepare(&leader.reg, arena.allocator(), storage_hook) != .ready) return error.TestUnexpectedResult;
+        if (!(try leader.reg.install(storage_hook, .shadow, "late", storage_source)).ok()) return error.TestUnexpectedResult;
+        if (try leader.store.commit(&leader.reg, arena.allocator(), storage_hook) != .committed) return error.TestUnexpectedResult;
         return .{ .state = state };
     }
 
@@ -256,8 +266,12 @@ pub const Scenario = struct {
     }
 
     fn committedActive(state: *State, a: std.mem.Allocator) !?[]const u8 {
+        return committedActiveOf(state, a, hook);
+    }
+
+    fn committedActiveOf(state: *State, a: std.mem.Allocator, id: hooks.Id) !?[]const u8 {
         for (try state.job.list(a)) |row| {
-            if (!std.mem.endsWith(u8, row.key, hooks.definition(hook).name)) continue;
+            if (!std.mem.endsWith(u8, row.key, hooks.definition(id).name)) continue;
             const record = try std.json.parseFromSliceLeaky(policy_store.Record, a, row.value, .{ .ignore_unknown_fields = true });
             return if (record.active) |p| p.name else null;
         }
@@ -281,6 +295,9 @@ pub const Scenario = struct {
                 const disagree = T.encode(.{ .role = .generation, .chain_links = 2, .calls = 1, .spend_room_pct = 10 });
                 for (0..3) |_| _ = n.reg.decide(hook, &agree, null);
                 _ = n.reg.decide(hook, &disagree, null);
+                // Shards the storage shadow and the default both keep.
+                const small = hooks.SplitShard.T.encode(.{ .size_pct = 50, .shards = 2, .shards_left = 6, .kdocs = 10 });
+                for (0..4) |_| _ = n.reg.decide(storage_hook, &small, null);
             },
             .exchange, .lossy_exchange => {
                 var transport: Transport = .{ .state = state };
@@ -363,6 +380,11 @@ pub const Scenario = struct {
             only_committed = false;
         };
         try sink.check(alloc, committed_id, only_committed);
+        var storage_promoted = try committedActiveOf(st, a, storage_hook) != null;
+        for (st.nodes) |n| if ((try n.reg.info(a, storage_hook)).active != null) {
+            storage_promoted = true;
+        };
+        try sink.check(alloc, storage_id, !storage_promoted);
     }
 
     pub fn healthSnapshot(world: *World) vopr.health.Snapshot {
@@ -421,6 +443,8 @@ test "policy gate VOPR scripted history promotes after a leader change and reach
     try Scenario.run(st, .gate, 2, alloc);
     try std.testing.expectEqualStrings(candidate, (try Scenario.committedActive(st, a)).?);
     try std.testing.expectEqual(@as(u8, 1), st.promotions);
+    // The storage shadow had clean evidence too, but its hook is not opted in.
+    try std.testing.expect(try Scenario.committedActiveOf(st, a, storage_hook) == null);
     try std.testing.expect(st.evidence_sound and !st.job.unfenced_write);
     // The data node receives the promotion in its next exchange's reply.
     try Scenario.run(st, .exchange, data_node, alloc);

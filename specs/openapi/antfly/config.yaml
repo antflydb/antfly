@@ -438,8 +438,12 @@ components:
       description: |
         Promotes shadow policies on hooks that accept active policies once
         their cluster-wide evidence clears every threshold, and uninstalls
-        shadow policies that broke a rule at run time. Shadow-only
-        (storage) hooks and extension policies are never changed.
+        shadow policies that broke a rule at run time. Storage hooks are
+        promoted only when listed in `storage_hooks`; shadow-only hooks and
+        extension policies are never changed. A shadow policy running a
+        canary (`canary_pct`) is promoted only once both arms have
+        `min_canary_units` outcomes and the canary arm regresses no outcome
+        by more than its threshold.
       properties:
         enabled: { type: boolean, default: false }
         interval_seconds: { type: integer, minimum: 10, default: 300 }
@@ -456,13 +460,49 @@ components:
           default: 1
           description: Nodes whose counters must be included.
         uninstall_violators: { type: boolean, default: true }
+        storage_hooks:
+          type: array
+          description: |
+            Storage hooks the gate may promote, for example
+            `storage.split_shard`. A promoted storage policy decides for the
+            mechanism it names on every node.
+          items: { type: string }
+        min_canary_units:
+          type: integer
+          format: int64
+          minimum: 1
+          default: 100
+          description: Outcomes each arm of a canary needs before the gate judges it.
+        max_latency_regression_pct:
+          type: integer
+          minimum: 0
+          default: 10
+          description: Largest increase in mean latency of the canary arm over the control arm.
+        max_cost_regression_pct:
+          type: integer
+          minimum: 0
+          default: 10
+          description: Largest increase in mean priced cost (or tokens, when unpriced).
+        max_failure_regression_pct:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Largest increase, in percentage points, of the failure rate.
+        max_quality_regression_pct:
+          type: integer
+          minimum: 0
+          default: 5
+          description: Largest increase in mean quality loss.
     PolicyOptimizerConfig:
       type: object
       additionalProperties: false
       description: |
         Runs the policy optimizer on a schedule. Proposals are installed
-        in shadow mode only. Credentials in the chain must be secret
-        references (`${secret:...}`) or come from a managed connection.
+        in shadow mode only. The model is `chain`, else the named
+        `chain_name` or `generator` from this configuration, else the
+        node's default chain or generator. Credentials in an inline chain
+        must be secret references (`${secret:...}`) or come from a managed
+        connection.
       properties:
         enabled: { type: boolean, default: false }
         interval_seconds: { type: integer, minimum: 300, default: 86400 }
@@ -473,6 +513,18 @@ components:
           items:
             type: object
             additionalProperties: true
+        chain_name:
+          type: string
+          description: A chain from `chains`.
+        generator:
+          type: string
+          description: A generator from `generators`.
+        canary_pct:
+          type: integer
+          minimum: 0
+          maximum: 50
+          default: 0
+          description: Canary share for proposals on hooks that report outcomes.
         hooks:
           type: array
           items: { type: string }

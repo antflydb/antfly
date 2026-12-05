@@ -304,8 +304,9 @@ pub const ReconciliationPlan = struct {
 pub const PolicyObserver = struct {
     ctx: *anyopaque,
     /// `table` names the table the decision is about, so table policies
-    /// apply to it.
-    observe: *const fn (ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) void,
+    /// apply to it. Returns the active policy's output when one decided;
+    /// null leaves the decision to the reconciler.
+    decide: *const fn (ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) ?i64,
 };
 
 /// `storage.split_shard` input for a shard that passed every safety check.
@@ -1161,7 +1162,7 @@ pub const Reconciler = struct {
 
                     const left_size = left_status.disk_bytes;
                     const right_size = right_status.disk_bytes;
-                    if (self.config.policy_observer) |observer| {
+                    const policy_merge: ?bool = if (self.config.policy_observer) |observer| blk: {
                         const encoded = policy_hooks.MergeShards.T.encode(mergeShardsInput(
                             left_size,
                             right_size,
@@ -1169,9 +1170,13 @@ pub const Reconciler = struct {
                             self.config.max_shard_size_bytes,
                             left_status.doc_count +| right_status.doc_count,
                         ));
-                        observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_merge_shards), &encoded, table.name);
-                    }
-                    if (!(left_size < min_shard_size_bytes or right_size < min_shard_size_bytes)) continue;
+                        const value = observer.decide(observer.ctx, @backingInt(policy_hooks.Id.storage_merge_shards), &encoded, table.name) orelse break :blk null;
+                        break :blk policy_hooks.MergeShards.T.decode(value) == .merge;
+                    } else null;
+                    // An active policy decides whether the pair merges; every
+                    // safety check above, and the size cap below, still holds.
+                    const wants_merge = policy_merge orelse (left_size < min_shard_size_bytes or right_size < min_shard_size_bytes);
+                    if (!wants_merge) continue;
                     const combined = std.math.add(u64, left_size, right_size) catch
                         continue;
                     if (combined >= self.config.max_shard_size_bytes) continue;
@@ -1242,7 +1247,7 @@ pub const Reconciler = struct {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
-                if (self.config.policy_observer) |observer| {
+                const policy_split: ?bool = if (self.config.policy_observer) |observer| blk: {
                     const encoded = policy_hooks.SplitShard.T.encode(splitShardInput(
                         status.disk_bytes,
                         self.config.max_shard_size_bytes,
@@ -1250,9 +1255,13 @@ pub const Reconciler = struct {
                         planned_shards,
                         max_shards_per_table,
                     ));
-                    observer.observe(observer.ctx, @backingInt(policy_hooks.Id.storage_split_shard), &encoded, table.name);
-                }
-                if (status.disk_bytes <= self.config.max_shard_size_bytes) continue;
+                    const value = observer.decide(observer.ctx, @backingInt(policy_hooks.Id.storage_split_shard), &encoded, table.name) orelse break :blk null;
+                    break :blk policy_hooks.SplitShard.T.decode(value) == .split;
+                } else null;
+                // An active policy decides whether the shard splits; its
+                // rules forbid splitting under half the maximum size or past
+                // the shard cap, and the checks above still hold.
+                if (!(policy_split orelse (status.disk_bytes > self.config.max_shard_size_bytes))) continue;
                 const lookup = self.config.median_key_lookup orelse {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
@@ -6987,12 +6996,12 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         registry: *policy.Registry,
         calls: usize = 0,
         last: [policy_hooks.SplitShard.T.field_count]i64 = undefined,
-        fn observe(ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) void {
+        fn decide(ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) ?i64 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (hook != @backingInt(policy_hooks.Id.storage_split_shard)) return;
+            if (hook != @backingInt(policy_hooks.Id.storage_split_shard)) return null;
             self.calls += 1;
             @memcpy(&self.last, inputs);
-            self.registry.observeIn(@fromBackingInt(@intCast(hook)), inputs, .{ .table = table });
+            return self.registry.decideLive(@fromBackingInt(@intCast(hook)), inputs, .{ .table = table }).value;
         }
     };
     var observer: Observer = .{ .registry = &registry };
@@ -7000,7 +7009,7 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         .max_shard_size_bytes = 100,
         .max_shards_per_table = 8,
         .median_key_lookup = lookup.iface(),
-        .policy_observer = .{ .ctx = &observer, .observe = &Observer.observe },
+        .policy_observer = .{ .ctx = &observer, .decide = &Observer.decide },
     });
     var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
         .tables = tables,
@@ -7023,6 +7032,61 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(u64, 1), counters.shadow_evaluations);
     try std.testing.expectEqual(@as(u64, 1), counters.shadow_disagreements);
     try std.testing.expectEqual(@as(u64, 0), counters.policy_decisions);
+
+    // Promoted, the late policy decides: the oversized shard stays whole.
+    // Each pass below plans afresh, without the first pass's stored intent.
+    const Forget = struct {
+        fn splits(m: *table_manager.TableManager) !void {
+            var ids: std.ArrayList(u64) = .empty;
+            defer ids.deinit(std.testing.allocator);
+            var it = m.split_intents.iterator();
+            while (it.next()) |e| try ids.append(std.testing.allocator, e.key_ptr.*);
+            for (ids.items) |id| _ = m.removeSplitIntent(id);
+        }
+    };
+    try Forget.splits(&manager);
+    try std.testing.expectEqual(policy.Registry.Promotion.promoted, registry.promote(.storage_split_shard));
+    var live_reconciler = Reconciler.initWithConfig(std.testing.allocator, .{
+        .max_shard_size_bytes = 100,
+        .max_shards_per_table = 8,
+        .median_key_lookup = lookup.iface(),
+        .policy_observer = .{ .ctx = &observer, .decide = &Observer.decide },
+    });
+    defer live_reconciler.deinit();
+    var kept = try live_reconciler.computePlan(&manager, &.{}, &.{}, .{
+        .tables = tables,
+        .ranges = ranges,
+        .placement_intents = &placements,
+        .stores = &stores,
+    });
+    defer kept.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), kept.split_admissions.len);
+    try std.testing.expectEqual(@as(u32, 0), manager.split_intents.count());
+    try std.testing.expectEqual(@as(u64, 1), registry.hook(.storage_split_shard).counters.snapshot().policy_decisions);
+
+    // A policy that splits earlier than the reconciler, within its rules,
+    // splits a shard the reconciler would keep.
+    try Forget.splits(&manager);
+    try std.testing.expect((try registry.install(.storage_split_shard, .active, "early", "if s.size_pct > 50 and s.shards_left > 0 then split else keep")).ok());
+    var early_reconciler = Reconciler.initWithConfig(std.testing.allocator, .{
+        .max_shard_size_bytes = 300,
+        .max_shards_per_table = 8,
+        .median_key_lookup = lookup.iface(),
+        .policy_observer = .{ .ctx = &observer, .decide = &Observer.decide },
+    });
+    defer early_reconciler.deinit();
+    var early = try early_reconciler.computePlan(&manager, &.{}, &.{}, .{
+        .tables = tables,
+        .ranges = ranges,
+        .placement_intents = &placements,
+        .stores = &stores,
+    });
+    defer early.deinit(std.testing.allocator);
+    // The policy decided, and the reconciler planned the split.
+    try std.testing.expectEqual(@as(u64, 2), registry.hook(.storage_split_shard).counters.snapshot().policy_decisions);
+    try std.testing.expectEqual(@as(u32, 1), manager.split_intents.count());
+    var planned = manager.split_intents.valueIterator();
+    try std.testing.expectEqual(@as(u64, 4001), planned.next().?.source_group_id);
 }
 
 test "metadata reconciler merge policy input keeps both mechanism thresholds exact" {

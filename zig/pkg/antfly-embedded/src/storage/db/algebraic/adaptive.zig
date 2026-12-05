@@ -203,6 +203,30 @@ pub fn materializeHookInput(policy: Policy, observation_count: u64, current: Lif
     };
 }
 
+/// The lifecycle after an observation when an active `storage.materialize`
+/// policy decided (`decision`): it decides whether a shape still observed
+/// becomes recommended. Every other transition, and every decision when no
+/// policy decided, is `nextLifecycle`'s.
+pub fn decidedLifecycle(policy: Policy, observation_count: u64, current: Lifecycle, decision: ?policy_hooks.MaterializeAction) Lifecycle {
+    const action = decision orelse return nextLifecycle(policy, observation_count, current);
+    if (current != .observing or !policy.observe) return nextLifecycle(policy, observation_count, current);
+    return switch (action) {
+        .observe => .observing,
+        .recommend => .recommended,
+    };
+}
+
+test "a materialize policy decides only when a shape leaves observing" {
+    const policy: Policy = .{ .min_observations = 4 };
+    try std.testing.expectEqual(Lifecycle.observing, decidedLifecycle(policy, 2, .observing, null));
+    try std.testing.expectEqual(Lifecycle.recommended, decidedLifecycle(policy, 2, .observing, .recommend));
+    try std.testing.expectEqual(Lifecycle.observing, decidedLifecycle(policy, 9, .observing, .observe));
+    // A shape already recommended stays so, whatever the policy says.
+    try std.testing.expectEqual(Lifecycle.recommended, decidedLifecycle(policy, 9, .recommended, .observe));
+    try std.testing.expectEqual(Lifecycle.ready, decidedLifecycle(policy, 9, .ready, .recommend));
+    try std.testing.expectEqual(Lifecycle.observing, decidedLifecycle(.{ .observe = false }, 9, .observing, .recommend));
+}
+
 test "materialize hook input agrees with the lifecycle threshold" {
     const policy: Policy = .{ .min_observations = 3 };
     try std.testing.expectEqual(@as(u32, 66), materializeHookInput(policy, 2, .observing).?.progress_pct);

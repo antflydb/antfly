@@ -242,6 +242,12 @@ pub const PolicyObservation = struct {
     table: []const u8 = "",
 };
 
+/// The active policy's output for an observation, when one decided.
+pub const PolicyDecision = struct {
+    decided: bool = false,
+    value: i64 = 0,
+};
+
 /// Replicated policy rows (`policies/<hook>`) read from a metadata replica.
 pub const PolicyRow = @import("antfly_local_sources").policy.hooks.ReplicatedRow;
 pub const PolicySync = struct { rows: []const PolicyRow };

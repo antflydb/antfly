@@ -140,12 +140,15 @@ const OpaqueApiHttpServer = struct {
         try callFallible(std.Io.Writer, void, self.functions.agent_usage_metrics, self.opaque_handle, writer, null);
     }
 
-    /// Records a mechanism's decision input against the API kernel's policy
-    /// registry; installed shadow policies count their disagreements.
-    pub fn observePolicy(self: *const OpaqueApiHttpServer, hook: u8, inputs: []const i64, table: []const u8) void {
-        if (!abi.validFunctionTable(self.functions, abi.Capability.policy_hooks)) return;
+    /// Asks the API kernel's policy registry about a mechanism's decision:
+    /// the active policy's output when one decided, else null and the
+    /// mechanism decides. Installed shadow policies count disagreements.
+    pub fn decidePolicy(self: *const OpaqueApiHttpServer, hook: u8, inputs: []const i64, table: []const u8) ?i64 {
+        if (!abi.validFunctionTable(self.functions, abi.Capability.policy_hooks)) return null;
         const value: abi.PolicyObservation = .{ .hook = hook, .inputs = inputs, .table = table };
-        callFallible(abi.PolicyObservation, void, self.functions.policy_observe, self.opaque_handle, &value, null) catch {};
+        var out: abi.PolicyDecision = .{};
+        callFallible(abi.PolicyObservation, abi.PolicyDecision, self.functions.policy_observe, self.opaque_handle, &value, &out) catch return null;
+        return if (out.decided) out.value else null;
     }
 
     /// Applies replicated policy rows read from the local metadata replica.

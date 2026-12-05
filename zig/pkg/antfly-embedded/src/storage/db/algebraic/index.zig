@@ -13546,8 +13546,14 @@ pub const Index = struct {
             PersistedObservationMeta{};
         const next_count = prior.count + 1;
         const adaptive_policy = self.config().adaptive.policy();
-        const lifecycle = adaptive_mod.nextLifecycle(adaptive_policy, next_count, prior.lifecycle);
+        // An active `storage.materialize` policy decides whether a shape
+        // still observed becomes recommended; otherwise the adaptive policy.
         const hook_input = if (policy_observer.wanted(.storage_materialize)) adaptive_mod.materializeHookInput(adaptive_policy, next_count, prior.lifecycle) else null;
+        const decision: ?policy_hooks.MaterializeAction = if (hook_input) |input| blk: {
+            const verdict = policy_observer.decide(.storage_materialize, &policy_hooks.Materialize.T.encode(input), 0);
+            break :blk if (verdict.policyValue()) |value| policy_hooks.Materialize.T.decode(value) else null;
+        } else null;
+        const lifecycle = adaptive_mod.decidedLifecycle(adaptive_policy, next_count, prior.lifecycle, decision);
         const encoded = try self.encodePersistedObservationAlloc(shape, next_count, reason, recommendation, lifecycle);
         defer self.alloc.free(encoded);
         try txn.put(key, encoded);
@@ -13563,8 +13569,6 @@ pub const Index = struct {
         defer wal_trace_scope.end();
         try raw_txn.commit();
         self.invalidateAdaptiveReadySpecCache();
-        // Shadow evaluation only: the lifecycle above is already decided.
-        if (hook_input) |input| policy_observer.observe(.storage_materialize, &policy_hooks.Materialize.T.encode(input));
     }
 
     fn persistObservationCount(
@@ -31101,17 +31105,21 @@ test "time series prepared scans bound empty and rejected preparation work" {
 test "algebraic index reports persisted query shape observations to storage.materialize" {
     const Recorder = struct {
         var calls: usize = 0;
+        /// Recommend once a shape reaches this many observations.
+        var recommend_at: ?i64 = null;
         var last: [policy_hooks.Materialize.T.field_count]i64 = undefined;
         fn configured(hook: u8) callconv(.c) bool {
             return hook == @backingInt(policy_hooks.Id.storage_materialize);
         }
-        fn observe(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
+        fn decide(hook: u8, inputs: [*]const i64, len: usize, _: u64, out: *policy_observer.Verdict) callconv(.c) void {
             if (hook != @backingInt(policy_hooks.Id.storage_materialize)) return;
             calls += 1;
             @memcpy(last[0..len], inputs[0..len]);
+            if (recommend_at) |at| out.* = .{ .decided = true, .value = policy_hooks.Materialize.T.encodeOutput(if (inputs[0] >= at) .recommend else .observe) };
         }
+        fn outcome(_: *const policy_observer.Verdict, _: *const policy_observer.OutcomeC) callconv(.c) void {}
     };
-    const table: policy_observer.Observer = .{ .configured = Recorder.configured, .observe = Recorder.observe };
+    const table: policy_observer.Observer = .{ .configured = Recorder.configured, .decide = Recorder.decide, .outcome = Recorder.outcome };
     policy_observer.set(&table);
     defer policy_observer.set(null);
 
@@ -31140,4 +31148,17 @@ test "algebraic index reports persisted query shape observations to storage.mate
     idx.recordObservedQueryShapeWithStore(&store, query, "no_materialization");
     try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
     try std.testing.expectEqualSlices(i64, &M.T.encode(.{ .observations = 2, .progress_pct = 50, .lazy = false }), &Recorder.last);
+
+    // Still observed at two of four observations; a policy that recommends
+    // at three moves the shape to recommended before the adaptive minimum.
+    const recommendation = try adaptive_mod.recommendationAlloc(alloc, query);
+    defer alloc.free(recommendation);
+    const state_key = try adaptive_mod.materializationStateKeyAlloc(alloc, idx.storage_namespace, recommendation);
+    defer alloc.free(state_key);
+    try std.testing.expectError(error.NotFound, store.get(alloc, state_key));
+    Recorder.recommend_at = 3;
+    defer Recorder.recommend_at = null;
+    idx.recordObservedQueryShapeWithStore(&store, query, "no_materialization");
+    const state = try store.get(alloc, state_key);
+    alloc.free(state);
 }

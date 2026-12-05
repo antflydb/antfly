@@ -30,6 +30,13 @@
 //! the most specific installation: agent, then table, then cluster, with an
 //! operator's policy ahead of an extension's at the same scope. Project rules
 //! stay per hook.
+//!
+//! A shadow policy may run as a canary experiment (`InstallOptions.canary_pct`)
+//! on hooks whose mechanism reports outcomes (`Definition.canary`): for that
+//! share of experiment units (`Context.unit`, an agent run or a search) the
+//! shadow policy decides, and each unit's outcome is added to its arm's
+//! totals in the installation's counters. Mechanisms that keep their own
+//! decision unless a policy decides call `decideLive`.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lang = @import("lang.zig");
@@ -53,7 +60,54 @@ pub const Status = enum {
     shadow_only,
     /// The hook does not offer this scope, or the scope is malformed.
     unsupported_scope,
+    /// A canary needs a shadow policy on a hook whose mechanism reports
+    /// outcomes, and at most `max_canary_pct` percent.
+    unsupported_canary,
 };
+
+/// Largest share of units a canary may decide for.
+pub const max_canary_pct = 50;
+
+pub const InstallOptions = struct {
+    /// Percent of experiment units the shadow policy decides for.
+    canary_pct: u8 = 0,
+};
+
+pub const Experiment = runtime.Experiment;
+pub const Outcome = runtime.Outcome;
+pub const Arm = runtime.Arm;
+
+/// The experiments one unit took part in, at most one per hook, so the
+/// unit's outcome can be recorded once it is known. A decision with
+/// `Context.experiments` set adds to it.
+pub const Experiments = struct {
+    lock: std.atomic.Mutex = .unlocked,
+    entries: [hooks.count]?Experiment = @splat(null),
+
+    fn add(self: *Experiments, id: hooks.Id, e: Experiment) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        const slot = &self.entries[@backingInt(id)];
+        if (slot.* == null) slot.* = e;
+    }
+
+    /// Records the unit's outcome against every experiment it joined, once.
+    pub fn finish(self: *Experiments, o: Outcome) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        for (&self.entries) |*slot| if (slot.*) |e| {
+            e.record(o);
+            slot.* = null;
+        };
+    }
+};
+
+/// The arm a unit falls on for one hook, the same for every decision the
+/// unit makes on that hook.
+pub fn armFor(unit: u64, id: hooks.Id, canary_pct: u8) Arm {
+    const bucket = std.hash.Wyhash.hash(@backingInt(id), std.mem.asBytes(&unit)) % 100;
+    return if (bucket < canary_pct) .canary else .control;
+}
 
 pub const ScopeKind = enum { cluster, table, agent };
 pub const Origin = enum { operator, extension };
@@ -100,6 +154,12 @@ pub const Context = struct {
     /// Agent kinds running the hook, innermost first (a retrieval run inside
     /// a research run is `{"retrieval", "research"}`).
     agents: []const []const u8 = &.{},
+    /// The experiment unit (an agent run, a search); 0 when the mechanism
+    /// reports no outcomes, which keeps the unit out of any canary.
+    unit: u64 = 0,
+    /// Where the unit's experiments are collected, for agent runs that
+    /// record their outcome at the end.
+    experiments: ?*Experiments = null,
 };
 
 /// Outcome of a check or install, with a human-readable explanation and, for
@@ -181,6 +241,8 @@ const Installed = struct {
     refs: std.atomic.Value(u32) = .init(1),
     name: []u8,
     program: Program,
+    /// Shadow policies only: percent of units it decides for.
+    canary_pct: u8 = 0,
 
     fn release(self: *Installed, gpa: Allocator) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
@@ -261,6 +323,8 @@ const View = struct {
     slow: bool = false,
     active: ?*Installed = null,
     shadow: ?*Installed = null,
+    /// The cluster counters' epoch when this view was built.
+    epoch: u32 = 0,
     rules: ?*RuleSet = null,
     scoped: []Entry = &.{},
 
@@ -270,6 +334,7 @@ const View = struct {
         slot: *ScopedSlot,
         active: ?*Installed,
         shadow: ?*Installed,
+        epoch: u32,
     };
 
     fn destroy(v: *View, gpa: Allocator) void {
@@ -298,6 +363,7 @@ pub const ScopedInfo = struct {
 pub const PolicyInfo = struct {
     name: []const u8,
     source: []const u8,
+    canary_pct: u8 = 0,
 };
 
 pub const HookInfo = struct {
@@ -345,6 +411,9 @@ pub const Registry = struct {
     /// Bit per hook with an active or shadow policy, kept in step with `slots`
     /// under the lock so `configured` can be read without it.
     configured_mask: std.atomic.Value(u64) = .init(0),
+    /// Bit per hook where some decision can be a policy's: an active policy
+    /// or a canary at any scope. Those hooks evaluate every observation.
+    live_mask: std.atomic.Value(u64) = .init(0),
     lock: std.atomic.Mutex = .unlocked,
     check_options: checker.Options = .{},
     cache: [cache_size]?*Cached = @splat(null),
@@ -433,11 +502,11 @@ pub const Registry = struct {
         var n: usize = 0;
         for (r.scoped.items) |scoped| {
             if (scoped.id != id or scoped.empty()) continue;
-            entries[n] = .{ .slot = scoped, .active = retain(scoped.active), .shadow = retain(scoped.shadow) };
+            entries[n] = .{ .slot = scoped, .active = retain(scoped.active), .shadow = retain(scoped.shadow), .epoch = scoped.counters.epoch.load(.acquire) };
             n += 1;
         }
         std.debug.assert(n == live);
-        v.* = .{ .active = retain(slot.active), .shadow = retain(slot.shadow), .rules = if (slot.rules) |p| blk: {
+        v.* = .{ .active = retain(slot.active), .shadow = retain(slot.shadow), .epoch = r.hook(id).counters.epoch.load(.acquire), .rules = if (slot.rules) |p| blk: {
             _ = p.refs.fetchAdd(1, .monotonic);
             break :blk p;
         } else null, .scoped = entries };
@@ -465,6 +534,8 @@ pub const Registry = struct {
         /// Where decisions are counted: the installation of the shadow
         /// policy if any, else of the active one, else the hook's.
         counters: ?*runtime.Counters = null,
+        /// The epoch of those counters, read under the lock.
+        epoch: u32 = 0,
 
         fn release(s: Snapshot, gpa: Allocator) void {
             if (s.active) |p| p.release(gpa);
@@ -515,6 +586,7 @@ pub const Registry = struct {
                 (if (shadow_from) |slot| &slot.counters else null)
             else if (active_from) |slot| &slot.counters else null;
         }
+        snap.epoch = (snap.counters orelse &r.hook(id).counters).epoch.load(.acquire);
         if (snap.active) |p| _ = p.refs.fetchAdd(1, .monotonic);
         if (snap.shadow) |p| _ = p.refs.fetchAdd(1, .monotonic);
         if (snap.rules) |p| _ = p.refs.fetchAdd(1, .monotonic);
@@ -568,6 +640,7 @@ pub const Registry = struct {
         var active = view.active;
         var shadow = view.shadow;
         var counters: ?*runtime.Counters = null;
+        var epoch = view.epoch;
         if (view.scoped.len != 0) {
             var active_from: ?*ScopedSlot = null;
             var shadow_from: ?*ScopedSlot = null;
@@ -584,6 +657,7 @@ pub const Registry = struct {
                     shadow_rank = rank;
                     shadow_from = e.slot;
                     shadow = e.shadow;
+                    epoch = e.epoch;
                 }
             }
             counters = if (shadow != null)
@@ -591,8 +665,23 @@ pub const Registry = struct {
             else if (active_from) |slot| &slot.counters else null;
         }
         const active_program: ?*const Program = override orelse if (active) |p| &p.program else null;
+        return r.decideWith(id, counters orelse &h.counters, epoch, input, active_program, shadow, RuleSet.programSlice(view.rules), ctx);
+    }
+
+    /// Decides on the control or the canary arm. A unit joins an experiment
+    /// when the resolved shadow policy runs a canary and the mechanism names
+    /// the unit; `epoch` is the counters' epoch when the policies were read.
+    fn decideWith(r: *Registry, id: hooks.Id, counters: *runtime.Counters, epoch: u32, input: []const Value, active: ?*const Program, shadow: ?*Installed, rules: []const Program, ctx: Context) runtime.Decision {
+        const h = r.hook(id);
         const shadow_program: ?*const Program = if (shadow) |p| &p.program else null;
-        return h.decideCounting(counters orelse &h.counters, input, active_program, shadow_program, RuleSet.programSlice(view.rules));
+        const pct: u8 = if (shadow) |p| p.canary_pct else 0;
+        if (pct == 0 or ctx.unit == 0) return h.decideArm(counters, input, active, shadow_program, rules, .control);
+        const arm = armFor(ctx.unit, id, pct);
+        var d = h.decideArm(counters, input, active, shadow_program, rules, arm);
+        const e: Experiment = .{ .counters = counters, .epoch = epoch, .arm = arm };
+        d.experiment = e;
+        if (ctx.experiments) |set| set.add(id, e);
+        return d;
     }
 
     /// The decision path while a hook has no view: snapshots under the lock.
@@ -600,9 +689,7 @@ pub const Registry = struct {
         const snap = r.snapshotIn(id, ctx);
         defer snap.release(r.gpa);
         const active: ?*const Program = override orelse if (snap.active) |p| &p.program else null;
-        const shadow: ?*const Program = if (snap.shadow) |p| &p.program else null;
-        const h = r.hook(id);
-        return h.decideCounting(snap.counters orelse &h.counters, input, active, shadow, RuleSet.programSlice(snap.rules));
+        return r.decideWith(id, snap.counters orelse &r.hook(id).counters, snap.epoch, input, active, snap.shadow, RuleSet.programSlice(snap.rules), ctx);
     }
 
     /// Compiles and checks a policy against the built-in and current project
@@ -640,12 +727,30 @@ pub const Registry = struct {
         const slot = r.slots[@backingInt(id)];
         const bit = @as(u64, 1) << @intCast(@backingInt(id));
         var live: u32 = 0;
-        for (r.scoped.items) |scoped| live += @intFromBool(scoped.id == id and !scoped.empty());
+        var deciding = slot.active != null or canary(slot.shadow);
+        for (r.scoped.items) |scoped| if (scoped.id == id and !scoped.empty()) {
+            live += 1;
+            deciding = deciding or scoped.active != null or canary(scoped.shadow);
+        };
         r.scoped_live[@backingInt(id)] = live;
         if (slot.active != null or slot.shadow != null or live != 0)
             _ = r.configured_mask.fetchOr(bit, .release)
         else
             _ = r.configured_mask.fetchAnd(~bit, .release);
+        if (deciding)
+            _ = r.live_mask.fetchOr(bit, .release)
+        else
+            _ = r.live_mask.fetchAnd(~bit, .release);
+    }
+
+    fn canary(p: ?*Installed) bool {
+        return if (p) |installed| installed.canary_pct > 0 else false;
+    }
+
+    /// Whether some decision on `id` can be a policy's rather than the
+    /// mechanism's. Lock-free.
+    pub fn isLive(r: *const Registry, id: hooks.Id) bool {
+        return r.live_mask.load(.acquire) & (@as(u64, 1) << @intCast(@backingInt(id))) != 0;
     }
 
     comptime {
@@ -700,7 +805,28 @@ pub const Registry = struct {
 
     /// Like `install`, at `scope`.
     pub fn installIn(r: *Registry, scope: Scope, id: hooks.Id, mode: Mode, name: []const u8, source: []const u8) Allocator.Error!Report {
+        return r.installWith(scope, id, mode, name, source, .{});
+    }
+
+    /// Like `installIn`, with a canary for a shadow policy.
+    pub fn installWith(r: *Registry, scope: Scope, id: hooks.Id, mode: Mode, name: []const u8, source: []const u8, options: InstallOptions) Allocator.Error!Report {
         var report: Report = .{};
+        if (options.canary_pct > 0) {
+            const def = hooks.definition(id);
+            const problem: ?[]const u8 = if (mode != .shadow)
+                "only a shadow policy runs as a canary"
+            else if (!def.canary or def.shadow_only)
+                "this hook's mechanism does not report outcomes, so it takes no canary"
+            else if (options.canary_pct > max_canary_pct)
+                "canary_pct must be at most 50"
+            else
+                null;
+            if (problem) |message| {
+                report.status = .unsupported_canary;
+                report.setMessage("{s}: {s}", .{ def.name, message });
+                return report;
+            }
+        }
         if (scope.problem(id)) |problem| {
             report.status = .unsupported_scope;
             report.setMessage("{s}: {s}", .{ hooks.definition(id).name, problem });
@@ -718,7 +844,7 @@ pub const Registry = struct {
             var p = program;
             p.deinit(r.gpa);
             return err;
-        }, .program = program };
+        }, .program = program, .canary_pct = if (mode == .shadow) options.canary_pct else 0 };
         r.acquire();
         const place = (r.placeFor(scope, id, true) catch |err| {
             r.lock.unlock();
@@ -776,7 +902,11 @@ pub const Registry = struct {
             r.scoped.appendAssumeCapacity(fresh);
             break :blk fresh;
         } else reusable orelse return error.TooManyScopedPolicies;
+        // A reused slot keeps counting epochs, so an experiment unit of its
+        // previous scope cannot record into this one.
+        const epoch = slot.counters.epoch.load(.acquire);
         slot.* = .{ .id = id, .kind = scope.kind, .origin = scope.origin };
+        slot.counters.epoch.store(epoch +% 1, .release);
         @memcpy(slot.name_buf[0..scope.name.len], scope.name);
         slot.name_len = @intCast(scope.name.len);
         @memcpy(slot.extension_buf[0..scope.extension.len], scope.extension);
@@ -850,9 +980,29 @@ pub const Registry = struct {
     }
 
     pub fn observeIn(r: *Registry, id: hooks.Id, input: []const Value, ctx: Context) void {
-        if (!r.configured(id)) return;
-        if (!r.hook(id).counters.sample(r.sampleEvery(id))) return;
-        _ = r.decideIn(id, input, null, ctx);
+        _ = r.decideLive(id, input, ctx);
+    }
+
+    /// A live decision for a mechanism that keeps its own unless a policy
+    /// decides: `value` is set when the active policy, or a canary, decided
+    /// and kept every rule. With nothing that can decide, a sample of calls
+    /// is evaluated for shadow evidence only.
+    pub const Live = struct {
+        value: ?Value = null,
+        experiment: ?Experiment = null,
+    };
+
+    pub fn decideLive(r: *Registry, id: hooks.Id, input: []const Value, ctx: Context) Live {
+        if (!r.configured(id)) return .{};
+        if (!r.isLive(id) and !r.hook(id).counters.sample(r.sampleEvery(id))) return .{};
+        const d = r.decideIn(id, input, null, ctx);
+        return .{
+            .value = switch (d.source) {
+                .policy, .canary => d.value,
+                .default, .fallback_violation => null,
+            },
+            .experiment = d.experiment,
+        };
     }
 
     /// Replaces the project rules. The default policy and every installed
@@ -986,7 +1136,7 @@ pub const Registry = struct {
                     .origin = slot.origin,
                     .extension = try arena.dupe(u8, slot.extension()),
                 },
-                .active = try copyInfo(arena, slot.active),
+                .active = try copyActive(arena, slot.active),
                 .shadow = try copyInfo(arena, slot.shadow),
                 .counters = slot.counters.snapshot(),
             });
@@ -994,21 +1144,22 @@ pub const Registry = struct {
         return out.items;
     }
 
+    /// An active policy runs no canary, even one promoted from a canary.
+    fn copyActive(a: Allocator, p: ?*Installed) Allocator.Error!?PolicyInfo {
+        var out = (try copyInfo(a, p)) orelse return null;
+        out.canary_pct = 0;
+        return out;
+    }
+
     fn copyInfo(a: Allocator, p: ?*Installed) Allocator.Error!?PolicyInfo {
         const installed = p orelse return null;
-        return .{ .name = try a.dupe(u8, installed.name), .source = try a.dupe(u8, installed.program.source) };
+        return .{ .name = try a.dupe(u8, installed.name), .source = try a.dupe(u8, installed.program.source), .canary_pct = installed.canary_pct };
     }
 
     /// Describes one hook. Strings are copied into `arena`.
     pub fn info(r: *Registry, arena: Allocator, id: hooks.Id) Allocator.Error!HookInfo {
         const snap = r.snapshot(id);
         defer snap.release(r.gpa);
-        const policyInfo = struct {
-            fn f(a: Allocator, p: ?*Installed) Allocator.Error!?PolicyInfo {
-                const installed = p orelse return null;
-                return .{ .name = try a.dupe(u8, installed.name), .source = try a.dupe(u8, installed.program.source) };
-            }
-        }.f;
         var names: []const []const u8 = &.{};
         var sources: []const []const u8 = &.{};
         if (snap.rules) |set| {
@@ -1023,8 +1174,8 @@ pub const Registry = struct {
         }
         return .{
             .id = id,
-            .active = try policyInfo(arena, snap.active),
-            .shadow = try policyInfo(arena, snap.shadow),
+            .active = try copyActive(arena, snap.active),
+            .shadow = try copyInfo(arena, snap.shadow),
             .rule_names = names,
             .rule_sources = sources,
             .counters = r.hook(id).counters.snapshot(),
@@ -1136,26 +1287,26 @@ test "registry compileChecked returns request-scoped programs" {
 test "shadow-only hooks refuse active policies and count shadow disagreements" {
     var r = try Registry.init(testing.allocator);
     defer r.deinit();
-    const T = hooks.SplitShard.T;
-    const id = hooks.Id.storage_split_shard;
-    const eager = "if s.size_pct > 80 and s.shards_left > 0 then split else keep";
+    const T = hooks.L0Compaction.T;
+    const id = hooks.Id.storage_l0_compaction;
+    const eager = "if s.over_soft > 0 or s.over_hard > 0 then compact else wait";
     try testing.expectEqual(Status.shadow_only, (try r.install(id, .active, "eager", eager)).status);
     try testing.expect(!r.configured(id));
 
     // Not configured: observing evaluates nothing.
-    const over = T.encode(.{ .size_pct = 120, .shards = 2, .shards_left = 6, .kdocs = 10 });
+    const over = T.encode(hooks.L0Compaction.input(13, 8, 12, null, false));
     r.observe(id, &over);
     try testing.expectEqual(@as(u64, 0), r.hook(id).counters.snapshot().decisions);
 
     try testing.expect((try r.install(id, .shadow, "eager", eager)).ok());
     try testing.expectEqual(Registry.Promotion.shadow_only, r.promote(id));
     r.observe(id, &over);
-    const near = T.encode(.{ .size_pct = 90, .shards = 2, .shards_left = 6, .kdocs = 10 });
+    const near = T.encode(hooks.L0Compaction.input(10, 8, 12, null, false));
     r.observe(id, &near);
     const c = r.hook(id).counters.snapshot();
     try testing.expectEqual(@as(u64, 2), c.decisions);
     try testing.expectEqual(@as(u64, 2), c.shadow_evaluations);
-    // Only the 90% shard disagrees with the default, which mirrors the reconciler.
+    // Only the run over the soft limit alone disagrees with the default.
     try testing.expectEqual(@as(u64, 1), c.shadow_disagreements);
     try testing.expectEqual(@as(u64, 0), c.shadow_violations);
     try testing.expectEqual(@as(u64, 0), c.policy_decisions);
@@ -1232,9 +1383,7 @@ test "scoped shadow policies resolve independently of the active policy and prom
     const id = hooks.Id.storage_split_shard;
     const docs = Scope{ .kind = .table, .name = "docs" };
     const eager = "if s.size_pct > 80 and s.shards_left > 0 then split else keep";
-    try testing.expectEqual(Status.shadow_only, (try r.installIn(docs, id, .active, "eager", eager)).status);
     try testing.expect((try r.installIn(docs, id, .shadow, "eager", eager)).ok());
-    try testing.expectEqual(Registry.Promotion.shadow_only, r.promoteIn(docs, id));
     try testing.expect(r.configured(id));
 
     const near = T.encode(.{ .size_pct = 90, .shards = 2, .shards_left = 6, .kdocs = 10 });
@@ -1246,6 +1395,12 @@ test "scoped shadow policies resolve independently of the active policy and prom
     const listed = try r.scopedInfo(arena.allocator(), id);
     try testing.expectEqual(@as(usize, 1), listed.len);
     try testing.expectEqual(@as(u64, 1), listed[0].counters.shadow_disagreements);
+
+    // Storage hooks run live once promoted, in their own scope only.
+    try testing.expectEqual(Registry.Promotion.promoted, r.promoteIn(docs, id));
+    const split = @intFromEnum(hooks.SplitAction.split);
+    try testing.expectEqual(@as(i64, split), r.decideLive(id, &near, .{ .table = "docs" }).value.?);
+    try testing.expect(r.decideLive(id, &near, .{ .table = "logs" }).value == null);
 
     // Promotion moves a scoped shadow to the scoped active slot.
     const ct = hooks.Id.agent_compaction_target;

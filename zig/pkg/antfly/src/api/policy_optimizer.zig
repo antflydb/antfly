@@ -33,6 +33,7 @@ const query_stats = @import("query_stats.zig");
 const retrieval_agent = @import("retrieval_agent.zig");
 const hooks = agent_policy.hooks;
 const registry = @import("antfly_local_sources").policy.registry;
+const provider_registry = @import("antfly_local_sources").common_provider_registry;
 
 pub const default_min_shadow_evaluations: u64 = 200;
 pub const default_max_proposals: usize = 3;
@@ -41,6 +42,12 @@ const max_query_patterns = 20;
 
 const Body = struct {
     chain: ?[]const generating_api_openapi.ChainLink = null,
+    chain_name: ?[]const u8 = null,
+    generator: ?[]const u8 = null,
+    /// Set by the node configuration when it names no model: use the
+    /// node's default chain, else its default generator.
+    default_model: bool = false,
+    canary_pct: ?i64 = null,
     hooks: ?[]const []const u8 = null,
     max_proposals: ?i64 = null,
     install_shadow: ?bool = null,
@@ -66,7 +73,50 @@ pub const Workload = struct {
     /// Shadow evidence; defaults to this node's view (cluster-wide on the
     /// metadata leader).
     evidence: ?[]const policy_evidence.Evidence = null,
+    /// The node's named generators and chains, for `chain_name`,
+    /// `generator` and the default model.
+    providers: ?*const provider_registry.Registry = null,
 };
+
+/// The model the request names: an inline chain, else a named chain or
+/// generator from the node configuration, else (for `default_model`) the
+/// node's default chain or generator. Null when it names none.
+fn resolveChain(arena: std.mem.Allocator, req: Body, providers: ?*const provider_registry.Registry) !union(enum) { none, chain: []const generating.ChainLink, bad: []const u8 } {
+    if (req.chain) |chain_api| {
+        if (chain_api.len == 0) return .{ .bad = "chain must not be empty" };
+        const chain = try arena.alloc(generating.ChainLink, chain_api.len);
+        for (chain_api, chain) |link, *dst| dst.* = generating.chainLinkFromOpenApi(arena, link) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .bad = "invalid chain" },
+        };
+        return .{ .chain = chain };
+    }
+    const named = req.chain_name != null or req.generator != null;
+    if (!named and !req.default_model) return .none;
+    const reg = providers orelse return .{ .bad = "this node has no generators or chains configured" };
+    if (req.generator) |name| {
+        const cfg = reg.getGeneratorConfig(name) catch return .{ .bad = "unknown generator" };
+        const chain = try arena.alloc(generating.ChainLink, 1);
+        chain[0] = .{ .generator = cfg };
+        return .{ .chain = chain };
+    }
+    const chain_name = req.chain_name orelse reg.defaultChainName();
+    if (chain_name) |name| {
+        const links = reg.getChain(name) catch return .{ .bad = "unknown chain" };
+        if (links.len == 0) return .{ .bad = "chain must not be empty" };
+        const chain = try arena.alloc(generating.ChainLink, links.len);
+        for (links, chain) |link, *dst| dst.* = .{
+            .generator = link.generator_config orelse (reg.getGeneratorConfig(link.generator_name orelse return .{ .bad = "invalid chain" }) catch return .{ .bad = "the chain names an unknown generator" }),
+            .condition = link.condition,
+            .retry = link.retry,
+        };
+        return .{ .chain = chain };
+    }
+    const cfg = reg.getGeneratorConfig(null) catch return .{ .bad = "this node has no default chain or generator" };
+    const chain = try arena.alloc(generating.ChainLink, 1);
+    chain[0] = .{ .generator = cfg };
+    return .{ .chain = chain };
+}
 
 pub const Outcome = union(enum) {
     ok: admin.PolicyOptimizeResult,
@@ -107,19 +157,21 @@ pub fn run(arena: std.mem.Allocator, runner: ?retrieval_agent.GenerationRunner, 
         .proposals = &.{},
         .recommendations = try recommendations(arena, evidence, min_evaluations),
     };
-    const chain_api = req.chain orelse return .{ .ok = result };
-    if (chain_api.len == 0) return .{ .bad_request = "chain must not be empty" };
-    const base_runner = runner orelse return .{ .bad_request = "this server cannot run generation" };
-    const chain = try arena.alloc(generating.ChainLink, chain_api.len);
-    for (chain_api, chain) |link, *dst| dst.* = generating.chainLinkFromOpenApi(arena, link) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .bad_request = "invalid chain" },
+    const canary_pct: u8 = if (req.canary_pct) |n|
+        (if (n < 0 or n > registry.max_canary_pct) return .{ .bad_request = "canary_pct must be 0-50" } else @intCast(n))
+    else
+        0;
+    const chain = switch (try resolveChain(arena, req, workload.providers)) {
+        .none => return .{ .ok = result },
+        .bad => |message| return .{ .bad_request = message },
+        .chain => |c| c,
     };
+    const base_runner = runner orelse return .{ .bad_request = "this server cannot run generation" };
 
     var ledger = agent_usage.Ledger.init(.policy_optimizer, budget, base_runner.ledger);
     var gen = base_runner;
     gen.ledger = &ledger;
-    const context: Context = .{ .workload = workload, .explains = explains, .explain_plans = explain_plans };
+    const context: Context = .{ .workload = workload, .explains = explains, .explain_plans = explain_plans, .canary_pct = canary_pct };
     try propose(arena, gen, chain, &targets, max_proposals, req.install_shadow orelse true, context, &result);
     result.usage = usage(&ledger);
     return .{ .ok = result };
@@ -188,7 +240,10 @@ fn propose(
             continue;
         }
         // Through the admin path, so the shadow policy replicates like any other.
-        const installed = try policy_admin.installPolicyIn(arena, scope, id, .shadow, p.name, p.source);
+        // A canary only where the mechanism reports outcomes.
+        const def = hooks.definition(id);
+        const canary: u8 = if (def.canary and !def.shadow_only) context.canary_pct else 0;
+        const installed = try policy_admin.installPolicyWith(arena, scope, id, .shadow, p.name, p.source, .{ .canary_pct = canary });
         p.installed = installed.status == 200;
         if (installed.body) |body| p.check = body;
         if (!p.installed and installed.body == null) {
@@ -263,6 +318,10 @@ pub fn recommendations(arena: std.mem.Allocator, evidence: []const policy_eviden
         } else {
             rec.action = "promote";
             rec.reason = try std.fmt.allocPrint(arena, "{d} evaluations on {d} nodes without a rule violation; it would have changed {d}% of decisions", .{ evaluations, ev.nodes, disagreements * 100 / evaluations });
+            if (!def.automatic_promotion) rec.reason = try std.fmt.allocPrint(arena, "{s}; a storage hook: promote it yourself or list it in promotion.storage_hooks", .{rec.reason});
+        }
+        if (ev.shadow.canary_pct > 0) {
+            rec.reason = try std.fmt.allocPrint(arena, "{s}; canary {d}%: {f}", .{ rec.reason, ev.shadow.canary_pct, ArmsSummary{ .control = ev.control, .canary = ev.canary } });
         }
         if (ev.scope.origin == .extension and !std.mem.eql(u8, rec.action, "keep_shadow")) {
             rec.reason = try std.fmt.allocPrint(arena, "{s}; extension {s} ships it, so change the extension rather than the policy", .{ rec.reason, ev.scope.extension });
@@ -271,6 +330,26 @@ pub fn recommendations(arena: std.mem.Allocator, evidence: []const policy_eviden
     }
     return out.items;
 }
+
+/// Per-unit means of a canary's arms, for recommendations and the model.
+pub const ArmsSummary = struct {
+    control: policy_evidence.Arm,
+    canary: policy_evidence.Arm,
+
+    pub fn format(self: ArmsSummary, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.control.units == 0 or self.canary.units == 0) {
+            try w.print("{d} canary and {d} control units so far", .{ self.canary.units, self.control.units });
+            return;
+        }
+        inline for (.{ "canary", "control" }) |name| {
+            const a = @field(self, name);
+            try w.print("{s} {d} units, mean latency {d} us, mean cost {d} micro-USD, mean tokens {d}, failures {d}, mean quality loss {d}", .{
+                name, a.units, a.latency_us / a.units, a.cost_micro_usd / a.units, a.tokens / a.units, a.failures, a.quality_loss / a.units,
+            });
+            if (comptime std.mem.eql(u8, name, "canary")) try w.writeAll("; ");
+        }
+    }
+};
 
 fn usage(ledger: *agent_usage.Ledger) ?admin.PolicyOptimizeUsage {
     const s = ledger.snapshot();
@@ -399,6 +478,8 @@ const Context = struct {
     explains: []const Explain = &.{},
     /// Serialized plans, parallel to `explains`.
     explain_plans: []const []const u8 = &.{},
+    /// Canary share for proposals on hooks that report outcomes.
+    canary_pct: u8 = 0,
 };
 
 const max_index_stats = 20;
@@ -546,8 +627,8 @@ test "policy optimizer recommends promotion from shadow counters" {
     const reg = try agent_policy.registry();
     try testing.expect((try reg.install(.agent_model_tier, .shadow, "cheap", "if s.spend_room_pct < 50 then s.chain_links - 1 else 0")).ok());
     defer _ = reg.uninstall(.agent_model_tier, .shadow);
-    try testing.expect((try reg.install(.storage_split_shard, .shadow, "late", "if s.size_pct > 200 and s.shards_left > 0 then split else keep")).ok());
-    defer _ = reg.uninstall(.storage_split_shard, .shadow);
+    try testing.expect((try reg.install(.storage_l0_compaction, .shadow, "eager", "if s.over_soft > 0 or s.over_hard > 0 then compact else wait")).ok());
+    defer _ = reg.uninstall(.storage_l0_compaction, .shadow);
 
     const T = hooks.ModelTier.T;
     for (0..4) |i| {
@@ -571,6 +652,69 @@ test "policy optimizer recommends promotion from shadow counters" {
     try testing.expectEqualStrings("promote", outcome.ok.recommendations[0].action);
     try testing.expect(run(arena, null, "{\"max_proposals\":0}", .{}) catch unreachable == .bad_request);
     try testing.expect((try run(arena, null, "{\"chain\":[{\"generator\":{\"provider\":\"antfly\",\"model\":\"m\"}}]}", .{})) == .bad_request);
+}
+
+test "policy optimizer uses a configured generator or chain and installs canaries" {
+    var arena_impl = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    const reg = try agent_policy.registry();
+    defer _ = reg.uninstall(.agent_stop_check, .shadow);
+    var providers = try provider_registry.Registry.parseFromSlice(testing.allocator,
+        \\{
+        \\  "generators": {
+        \\    "fast": { "provider": "antfly", "model": "fast-model" },
+        \\    "careful": { "provider": "antfly", "model": "careful-model" }
+        \\  },
+        \\  "chains": {
+        \\    "main": [
+        \\      { "generator": "careful" },
+        \\      { "generator_config": { "provider": "antfly", "model": "backup" }, "condition": "always" }
+        \\    ]
+        \\  }
+        \\}
+    );
+    defer providers.deinit();
+
+    const Recorder = struct {
+        models: [4][]const u8 = undefined,
+        links: usize = 0,
+        calls: usize = 0,
+        fn iface(self: *@This()) retrieval_agent.GenerationRunner {
+            return .{ .ptr = self, .vtable = &.{ .execute_chain = executeChain } };
+        }
+        fn executeChain(ptr: *anyopaque, alloc: std.mem.Allocator, chain: []const generating.ChainLink, _: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.links = chain.len;
+            for (chain[0..@min(chain.len, 4)], 0..) |link, i| self.models[i] = link.generator.model;
+            return .{
+                .content = try alloc.dupe(u8, "{\"proposals\":[{\"hook\":\"agent.stop_check\",\"name\":\"late\",\"source\":\"if s.searches > 0 and s.round >= 5 and s.new_hits == 0 then stop else proceed\"}]}"),
+                .usage = .{ .input_tokens = 10, .output_tokens = 10 },
+                .allocator = alloc,
+            };
+        }
+    };
+    var model: Recorder = .{};
+    const workload: Workload = .{ .evidence = &.{}, .providers = &providers };
+    const result = (try run(arena, model.iface(), "{\"generator\":\"fast\",\"hooks\":[\"agent.stop_check\"],\"canary_pct\":15}", workload)).ok;
+    try testing.expectEqual(@as(usize, 1), model.links);
+    try testing.expectEqualStrings("fast-model", model.models[0]);
+    try testing.expect(result.proposals[0].installed);
+    try testing.expectEqual(@as(u8, 15), (try reg.info(arena, .agent_stop_check)).shadow.?.canary_pct);
+
+    // A named chain resolves its generator names; the default model is the
+    // node's default chain.
+    for ([_]Body{ .{ .chain_name = "main" }, .{ .default_model = true } }) |req| {
+        const chain = (try resolveChain(arena, req, &providers)).chain;
+        try testing.expectEqual(@as(usize, 2), chain.len);
+        try testing.expectEqualStrings("careful-model", chain[0].generator.model);
+        try testing.expectEqualStrings("backup", chain[1].generator.model);
+    }
+    try testing.expect(try resolveChain(arena, .{}, &providers) == .none);
+    try testing.expect((try run(arena, model.iface(), "{\"generator\":\"missing\"}", workload)) == .bad_request);
+    try testing.expect((try run(arena, model.iface(), "{\"chain_name\":\"main\"}", .{ .evidence = &.{} })) == .bad_request);
+    try testing.expect((try run(arena, model.iface(), "{\"generator\":\"fast\",\"canary_pct\":60}", workload)) == .bad_request);
 }
 
 test "policy optimizer parses fenced and prose-wrapped replies" {

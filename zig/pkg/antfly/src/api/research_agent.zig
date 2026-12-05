@@ -1777,6 +1777,13 @@ pub fn run(
     const research_budget = request.budget orelse metadata.ResearchBudget{};
     run_state.usage = agent_usage.Ledger.init(.research, agent_usage.budgetFromApi(research_budget.max_total_tokens, research_budget.max_cost_micro_usd) catch return error.InvalidResearchAgentRequest, generator.ledger);
     run_state.generator.ledger = &run_state.usage;
+    // A run that completes in one call is one experiment unit for canary
+    // policies. A run resumed from, or stopped at, a checkpoint is not: its
+    // parts could fall on different arms.
+    var run_failed = false;
+    var run_measured = request.research_state == null;
+    defer if (run_measured) run_state.usage.finishRun(run_failed) else run_state.usage.abandonRun();
+    errdefer run_failed = true;
     if (request.research_state) |state| {
         // A client-carried checkpoint must be one this server issued,
         // unmodified; durable jobs hold theirs server-side.
@@ -1833,6 +1840,11 @@ pub fn run(
     }
     if (status == .completed and run_state.incomplete != null) status = .incomplete;
     if (status == .completed and run_state.phase != .done) status = .incomplete;
+    switch (status) {
+        .completed => {},
+        .incomplete => run_failed = true,
+        else => run_measured = false,
+    }
 
     var state = try run_state.snapshot();
     if (options.state_key) |key| state.signature = try signState(arena, key, state);

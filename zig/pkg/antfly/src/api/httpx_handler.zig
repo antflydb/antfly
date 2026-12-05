@@ -3032,6 +3032,7 @@ pub const AntflyApiHandler = struct {
         const workload: @import("policy_optimizer.zig").Workload = .{
             .compaction = self.api_server.compactionDebt(arena.allocator()) catch null,
             .tables = self.api_server.policyTableNames(arena.allocator()),
+            .providers = if (self.api_server.cfg.node_config) |node| &node.registry else null,
         };
         const outcome = @import("policy_optimizer.zig").run(arena.allocator(), runner.iface(), body, workload) catch |err| switch (err) {
             error.OutOfMemory => return err,

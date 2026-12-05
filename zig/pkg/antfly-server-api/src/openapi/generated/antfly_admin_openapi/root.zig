@@ -14,6 +14,7 @@ pub const FenceAcquireRequest = types.FenceAcquireRequest;
 pub const IndexQueryStats = types.IndexQueryStats;
 pub const InstalledPolicy = types.InstalledPolicy;
 pub const OwnerJobCheckRequest = types.OwnerJobCheckRequest;
+pub const PolicyArmOutcomes = types.PolicyArmOutcomes;
 pub const PolicyAutomationDecision = types.PolicyAutomationDecision;
 pub const PolicyAutomationStatus = types.PolicyAutomationStatus;
 pub const PolicyCheckResult = types.PolicyCheckResult;

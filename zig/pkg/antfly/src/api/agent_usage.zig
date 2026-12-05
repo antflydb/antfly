@@ -30,6 +30,11 @@ const std = @import("std");
 const generating = @import("antfly_generating");
 const prom = @import("../common/health_server.zig");
 const agent_tools = @import("agent_tools.zig");
+const policy = @import("antfly_local_sources").policy;
+
+fn monotonicNs() u64 {
+    return @import("antfly_platform").time.monotonicNs();
+}
 
 /// Price in micro-USD per million tokens (`$3 / 1M tokens` is `3_000_000`),
 /// from the node's `agents.model_prices`. `model` "*" matches every model of
@@ -146,9 +151,49 @@ pub const Ledger = struct {
     by_role: [@typeInfo(Role).@"enum".field_names.len]Counts = @splat(.{}),
     reserved_tokens: u64 = 0,
     reserved_cost_micro_usd: u64 = 0,
+    /// A root ledger's run is one experiment unit for canary policies: every
+    /// decision under it, child agents' included, falls on the same arm, and
+    /// `finishRun` records the run's outcome. 0 on child ledgers.
+    unit: u64 = 0,
+    experiments: policy.registry.Experiments = .{},
+    started_ns: u64 = 0,
 
     pub fn init(agent: Agent, budget: Budget, parent: ?*Ledger) Ledger {
-        return .{ .agent = agent, .parent = parent, .prices = if (parent) |p| p.prices else shared_prices, .budget = budget };
+        return .{
+            .agent = agent,
+            .parent = parent,
+            .prices = if (parent) |p| p.prices else shared_prices,
+            .budget = budget,
+            .unit = if (parent == null) policy.observer.nextUnit() else 0,
+            .started_ns = if (parent == null) monotonicNs() else 0,
+        };
+    }
+
+    /// The ledger at the root of the chain.
+    pub fn root(l: *const Ledger) *const Ledger {
+        var n = l;
+        while (n.parent) |p| n = p;
+        return n;
+    }
+
+    /// Records a root run's outcome against the canaries it took part in:
+    /// its wall time, priced cost (0 when any call was unpriced) and tokens.
+    /// A child ledger records nothing; its root does.
+    pub fn finishRun(l: *Ledger, failed: bool) void {
+        if (l.parent != null or l.unit == 0) return;
+        const totals = l.snapshot();
+        l.experiments.finish(.{
+            .latency_us = (monotonicNs() -| l.started_ns) / std.time.ns_per_us,
+            .cost_micro_usd = totals.cost() orelse 0,
+            .tokens = totals.totalTokens(),
+            .failed = failed,
+        });
+    }
+
+    /// Drops the run's experiments without an outcome (a run resumed from a
+    /// checkpoint, whose arm could differ between its parts).
+    pub fn abandonRun(l: *Ledger) void {
+        l.experiments = .{};
     }
 
     fn acquire(l: *Ledger) void {

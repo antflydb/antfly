@@ -52,7 +52,9 @@ pub const Record = struct {
     rules: []const Rule = &.{},
     scoped: []const Scoped = &.{},
 
-    pub const Installed = struct { name: []const u8, source: []const u8 };
+    /// `canary_pct` is set only for a shadow policy running a canary, so
+    /// rows without one read the same on nodes that predate canaries.
+    pub const Installed = struct { name: []const u8, source: []const u8, canary_pct: ?u8 = null };
     pub const Rule = struct { name: []const u8, source: []const u8 };
     /// An operator policy at table or agent scope.
     pub const Scoped = struct {
@@ -353,18 +355,27 @@ pub fn encode(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id) ![]u8 {
         try scoped.append(arena, .{
             .kind = kind,
             .name = entry.scope.name,
-            .active = if (entry.active) |p| .{ .name = p.name, .source = p.source } else null,
-            .shadow = if (entry.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+            .active = installedOf(entry.active),
+            .shadow = installedOf(entry.shadow),
         });
     }
     const record: Record = .{
         .hook_version = hooks.definition(id).version,
-        .active = if (info.active) |p| .{ .name = p.name, .source = p.source } else null,
-        .shadow = if (info.shadow) |p| .{ .name = p.name, .source = p.source } else null,
+        .active = installedOf(info.active),
+        .shadow = installedOf(info.shadow),
         .rules = rules,
         .scoped = scoped.items,
     };
     return std.json.Stringify.valueAlloc(arena, record, .{ .emit_null_optional_fields = false });
+}
+
+fn installedOf(info: ?policy.registry.PolicyInfo) ?Record.Installed {
+    const p = info orelse return null;
+    return .{ .name = p.name, .source = p.source, .canary_pct = if (p.canary_pct > 0) p.canary_pct else null };
+}
+
+fn optionsOf(p: Record.Installed) policy.registry.InstallOptions {
+    return .{ .canary_pct = p.canary_pct orelse 0 };
 }
 
 /// Number of operator table and agent installations of `id`.
@@ -416,7 +427,7 @@ fn samePolicy(a: ?Record.Installed, b: ?policy.registry.PolicyInfo) bool {
     if (a == null and b == null) return true;
     const x = a orelse return false;
     const y = b orelse return false;
-    return std.mem.eql(u8, x.name, y.name) and std.mem.eql(u8, x.source, y.source);
+    return std.mem.eql(u8, x.name, y.name) and std.mem.eql(u8, x.source, y.source) and (x.canary_pct orelse 0) == y.canary_pct;
 }
 
 fn sameRules(a: []const Record.Rule, names: []const []const u8, sources: []const []const u8) bool {
@@ -470,7 +481,7 @@ fn applyRecordBytes(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id, valu
     inline for (.{ .active, .shadow }) |mode| {
         const wanted = @field(record, @tagName(mode));
         if (wanted) |p| if (!samePolicy(p, @field(after, @tagName(mode)))) {
-            const report = try reg.install(id, mode, p.name, p.source);
+            const report = try reg.installWith(.cluster, id, mode, p.name, p.source, optionsOf(p));
             if (!report.ok()) rejection.set("replicated {s} policy {s} no longer proves against {s} v{d}: {s}", .{ @tagName(mode), p.name, def.name, def.version, report.message() });
         };
     }
@@ -487,7 +498,7 @@ fn applyRecordBytes(arena: std.mem.Allocator, reg: *Registry, id: hooks.Id, valu
             const wanted = @field(entry, @tagName(mode));
             const have = if (mode == .active) have_active else have_shadow;
             if (wanted) |p| if (!samePolicy(p, have)) {
-                const report = try reg.installIn(scope, id, mode, p.name, p.source);
+                const report = try reg.installWith(scope, id, mode, p.name, p.source, optionsOf(p));
                 if (!report.ok()) rejection.set("replicated {s} {s} policy {s} for {s} was refused: {s}", .{ @tagName(entry.kind), @tagName(mode), p.name, entry.name, report.message() });
             };
         }
@@ -659,7 +670,7 @@ test "policy store replicates table and agent policies and leaves extension poli
     const docs: policy.registry.Scope = .{ .kind = .table, .name = "docs" };
     try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, id));
     try testing.expect((try leader_reg.installIn(research, id, .active, "r", "if s.utilization_pct >= 90 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
-    try testing.expect((try leader_reg.installIn(research, id, .shadow, "r2", "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100")).ok());
+    try testing.expect((try leader_reg.installWith(research, id, .shadow, "r2", "if s.utilization_pct >= 85 and s.messages_since_compaction >= 2 then 60 else 100", .{ .canary_pct = 20 })).ok());
     try testing.expectEqual(Commit.committed, try leader.commit(&leader_reg, arena, id));
     try testing.expectEqual(Mutation.ready, try leader.prepare(&leader_reg, arena, .storage_split_shard));
     try testing.expect((try leader_reg.installIn(docs, .storage_split_shard, .shadow, "late", "if s.size_pct > 200 and s.shards_left > 0 then split else keep")).ok());
@@ -677,6 +688,9 @@ test "policy store replicates table and agent policies and leaves extension poli
     try testing.expectEqualStrings("research", listed[0].scope.name);
     try testing.expectEqualStrings("r", listed[0].active.?.name);
     try testing.expectEqualStrings("r2", listed[0].shadow.?.name);
+    // The canary share replicates with the shadow policy.
+    try testing.expectEqual(@as(u8, 20), listed[0].shadow.?.canary_pct);
+    try testing.expectEqual(@as(u8, 0), listed[0].active.?.canary_pct);
     try testing.expectEqual(policy.registry.Origin.extension, listed[1].scope.origin);
     try testing.expectEqualStrings("late", (try follower_reg.scopedInfo(arena, .storage_split_shard))[0].shadow.?.name);
     try testing.expect((try follower.replicationError(arena, id)) == null);

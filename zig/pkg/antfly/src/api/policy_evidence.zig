@@ -66,7 +66,12 @@ pub const Entry = struct {
     shadow_evaluations: u64 = 0,
     shadow_disagreements: u64 = 0,
     shadow_violations: u64 = 0,
+    /// Outcomes of a canary's arms; null when the arm has no units.
+    control: ?Arm = null,
+    canary: ?Arm = null,
 };
+
+pub const Arm = policy.runtime.Counters.ArmTotals;
 
 pub const Report = struct {
     node: u64,
@@ -99,11 +104,19 @@ pub const Reply = struct {
 
 pub const Digest = [16]u8;
 
+/// A digest of the shadow policy and its canary share, so evidence from a
+/// different canary of the same policy is not combined. A policy without a
+/// canary has the digest of its name and source alone.
 pub fn policyDigest(name: []const u8, source: []const u8) Digest {
+    return policyDigestWith(name, source, 0);
+}
+
+pub fn policyDigestWith(name: []const u8, source: []const u8, canary_pct: u8) Digest {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(name);
     h.update(&.{0});
     h.update(source);
+    if (canary_pct > 0) h.update(&.{ 0, canary_pct });
     var full: [32]u8 = undefined;
     h.final(&full);
     return std.fmt.bytesToHex(full[0..8].*, .lower);
@@ -130,10 +143,12 @@ fn entryFor(arena: std.mem.Allocator, hook: []const u8, scope: registry.Scope, p
         .name = scope.name,
         .origin = scope.origin,
         .extension = scope.extension,
-        .policy = try arena.dupe(u8, &policyDigest(p.name, p.source)),
+        .policy = try arena.dupe(u8, &policyDigestWith(p.name, p.source, p.canary_pct)),
         .shadow_evaluations = c.shadow_evaluations,
         .shadow_disagreements = c.shadow_disagreements,
         .shadow_violations = c.shadow_violations,
+        .control = if (c.control.units > 0) c.control else null,
+        .canary = if (c.canary.units > 0) c.canary else null,
     };
 }
 
@@ -147,6 +162,9 @@ pub const Evidence = struct {
     violations: u64,
     /// Nodes whose counters are included, this one counted.
     nodes: u32,
+    /// Outcomes of a canary's arms, summed over the same nodes.
+    control: Arm = .{},
+    canary: Arm = .{},
 };
 
 /// The latest report of every other node, kept by the metadata leader.
@@ -278,11 +296,13 @@ pub const Collector = struct {
         ev.evaluations +|= e.shadow_evaluations;
         ev.disagreements +|= e.shadow_disagreements;
         ev.violations +|= e.shadow_violations;
+        if (e.control) |a| ev.control.add(a);
+        if (e.canary) |a| ev.canary.add(a);
         ev.nodes += 1;
     }
 
     fn find(entries: []const Entry, ev: *const Evidence) ?Entry {
-        const digest = policyDigest(ev.shadow.name, ev.shadow.source);
+        const digest = policyDigestWith(ev.shadow.name, ev.shadow.source, ev.shadow.canary_pct);
         const name = hooks.definition(ev.id).name;
         for (entries) |e| {
             if (e.scope == ev.scope.kind and e.origin == ev.scope.origin and std.mem.eql(u8, e.hook, name) and
@@ -323,7 +343,14 @@ fn sameKey(a: Entry, b: Entry) bool {
 
 fn sameEntry(a: Entry, b: Entry) bool {
     return sameKey(a, b) and std.mem.eql(u8, a.policy, b.policy) and a.shadow_evaluations == b.shadow_evaluations and
-        a.shadow_disagreements == b.shadow_disagreements and a.shadow_violations == b.shadow_violations;
+        a.shadow_disagreements == b.shadow_disagreements and a.shadow_violations == b.shadow_violations and
+        sameArm(a.control, b.control) and sameArm(a.canary, b.canary);
+}
+
+fn sameArm(a: ?Arm, b: ?Arm) bool {
+    const x = a orelse Arm{};
+    const y = b orelse Arm{};
+    return std.meta.eql(x, y);
 }
 
 /// Applies the committed rows a leader sent.
@@ -432,7 +459,7 @@ pub const Exchanger = struct {
             // A delta first; a full report if the leader is not at its base.
             for ([_]bool{ false, true }) |full| {
                 const report = try self.reportFor(arena, current, full, wants_rows);
-                const body = try std.json.Stringify.valueAlloc(arena, report, .{});
+                const body = try std.json.Stringify.valueAlloc(arena, report, .{ .emit_null_optional_fields = false });
                 const reply_body = (transport.post(transport.ptr, arena, uri, body) catch break) orelse break;
                 const reply = std.json.parseFromSliceLeaky(Reply, arena, reply_body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch break;
                 if (reply.full_report and !full) continue;

@@ -218,6 +218,36 @@ pub const IndexQueryStats = struct {
 pub const InstalledPolicy = struct {
     name: []const u8,
     source: []const u8,
+    /// Share of experiment units a shadow policy decides for.
+    canary_pct: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "name", "name", false },
+        .{ "source", "source", false },
+        .{ "canary_pct", "canary_pct", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("source");
+        try jw.write(self.source);
+        if (self.canary_pct) |value| {
+            try jw.objectField("canary_pct");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const OwnerJobCheckRequest = struct {
@@ -252,6 +282,19 @@ pub const OwnerJobCheckRequest = struct {
         }
         try jw.endObject();
     }
+};
+
+/// Outcomes reported by experiment units of one arm since the shadow policy was installed.
+pub const PolicyArmOutcomes = struct {
+    units: u64,
+    failures: u64,
+    /// Total latency in microseconds.
+    latency_us: u64,
+    /// Total priced cost.
+    cost_micro_usd: u64,
+    tokens: u64,
+    /// Total of a hook-specific loss (for HBC searches, the k-th result's distance in millionths); lower is better.
+    quality_loss: u64,
 };
 
 pub const PolicyAutomationDecision = struct {
@@ -401,6 +444,7 @@ pub const PolicyCheckStatus = enum {
     rule_conflict,
     shadow_only,
     unsupported_scope,
+    unsupported_canary,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         const s = switch (self) {
@@ -411,6 +455,7 @@ pub const PolicyCheckStatus = enum {
             .rule_conflict => "rule_conflict",
             .shadow_only => "shadow_only",
             .unsupported_scope => "unsupported_scope",
+            .unsupported_canary => "unsupported_canary",
         };
         try jw.write(s);
     }
@@ -428,6 +473,7 @@ pub const PolicyCheckStatus = enum {
             .{ "rule_conflict", .rule_conflict },
             .{ "shadow_only", .shadow_only },
             .{ "unsupported_scope", .unsupported_scope },
+            .{ "unsupported_canary", .unsupported_canary },
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
@@ -443,6 +489,56 @@ pub const PolicyCounters = struct {
     shadow_evaluations: u64,
     shadow_disagreements: u64,
     shadow_violations: u64,
+    control: ?PolicyArmOutcomes = null,
+    canary: ?PolicyArmOutcomes = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "decisions", "decisions", false },
+        .{ "policy_decisions", "policy_decisions", false },
+        .{ "violations", "violations", false },
+        .{ "default_violations", "default_violations", false },
+        .{ "shadow_evaluations", "shadow_evaluations", false },
+        .{ "shadow_disagreements", "shadow_disagreements", false },
+        .{ "shadow_violations", "shadow_violations", false },
+        .{ "control", "control", true },
+        .{ "canary", "canary", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("decisions");
+        try jw.write(self.decisions);
+        try jw.objectField("policy_decisions");
+        try jw.write(self.policy_decisions);
+        try jw.objectField("violations");
+        try jw.write(self.violations);
+        try jw.objectField("default_violations");
+        try jw.write(self.default_violations);
+        try jw.objectField("shadow_evaluations");
+        try jw.write(self.shadow_evaluations);
+        try jw.objectField("shadow_disagreements");
+        try jw.write(self.shadow_disagreements);
+        try jw.objectField("shadow_violations");
+        try jw.write(self.shadow_violations);
+        if (self.control) |value| {
+            try jw.objectField("control");
+            try jw.write(value);
+        }
+        if (self.canary) |value| {
+            try jw.objectField("canary");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const PolicyExplainAnalyze = struct {
@@ -532,6 +628,10 @@ pub const PolicyHook = struct {
     default_policy: []const u8,
     /// Policies may only be installed in shadow mode; the mechanism keeps deciding.
     shadow_only: ?bool = null,
+    /// The promotion gate may promote this hook's shadow policies without an opt-in. Storage hooks need `promotion.storage_hooks`.
+    automatic_promotion: ?bool = null,
+    /// The mechanism reports per-unit outcomes, so shadow policies accept `canary_pct`.
+    canary: ?bool = null,
     /// Why this node could not apply the hook's replicated policies or rules, for example a policy written for an older hook definition that no longer proves. The node runs without what it refused.
     replication_error: ?[]const u8 = null,
     rules: []const PolicyRule,
@@ -554,6 +654,8 @@ pub const PolicyHook = struct {
         .{ "output", "output", false },
         .{ "default_policy", "default_policy", false },
         .{ "shadow_only", "shadow_only", true },
+        .{ "automatic_promotion", "automatic_promotion", true },
+        .{ "canary", "canary", true },
         .{ "replication_error", "replication_error", true },
         .{ "rules", "rules", false },
         .{ "active", "active", true },
@@ -588,6 +690,14 @@ pub const PolicyHook = struct {
         try jw.write(self.default_policy);
         if (self.shadow_only) |value| {
             try jw.objectField("shadow_only");
+            try jw.write(value);
+        }
+        if (self.automatic_promotion) |value| {
+            try jw.objectField("automatic_promotion");
+            try jw.write(value);
+        }
+        if (self.canary) |value| {
+            try jw.objectField("canary");
             try jw.write(value);
         }
         if (self.replication_error) |value| {
@@ -648,8 +758,12 @@ pub const PolicyMode = enum {
 };
 
 pub const PolicyOptimizeRequest = struct {
-    /// Generation chain (the agents' ChainLink objects). Without it the optimizer only recommends.
+    /// Generation chain (the agents' ChainLink objects). Takes precedence over `chain_name` and `generator`. Without any of the three the optimizer only recommends.
     chain: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    /// A chain from the node's `chains` configuration.
+    chain_name: ?[]const u8 = null,
+    /// A generator from the node's `generators` configuration.
+    generator: ?[]const u8 = null,
     /// Hooks to propose policies for. Defaults to every hook without a shadow policy.
     hooks: ?[]const []const u8 = null,
     max_proposals: ?i64 = null,
@@ -665,6 +779,8 @@ pub const PolicyOptimizeRequest = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "chain", "chain", true },
+        .{ "chain_name", "chain_name", true },
+        .{ "generator", "generator", true },
         .{ "hooks", "hooks", true },
         .{ "max_proposals", "max_proposals", true },
         .{ "install_shadow", "install_shadow", true },
@@ -686,6 +802,14 @@ pub const PolicyOptimizeRequest = struct {
         try jw.beginObject();
         if (self.chain) |value| {
             try jw.objectField("chain");
+            try jw.write(value);
+        }
+        if (self.chain_name) |value| {
+            try jw.objectField("chain_name");
+            try jw.write(value);
+        }
+        if (self.generator) |value| {
+            try jw.objectField("generator");
             try jw.write(value);
         }
         if (self.hooks) |value| {
@@ -853,6 +977,77 @@ pub const PolicyPromotionGate = struct {
     max_disagreement_pct: i64,
     min_nodes: i64,
     uninstall_violators: bool,
+    storage_hooks: ?[]const []const u8 = null,
+    min_canary_units: ?i64 = null,
+    max_latency_regression_pct: ?i64 = null,
+    max_cost_regression_pct: ?i64 = null,
+    max_failure_regression_pct: ?i64 = null,
+    max_quality_regression_pct: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "enabled", "enabled", false },
+        .{ "interval_seconds", "interval_seconds", false },
+        .{ "min_evaluations", "min_evaluations", false },
+        .{ "max_disagreement_pct", "max_disagreement_pct", false },
+        .{ "min_nodes", "min_nodes", false },
+        .{ "uninstall_violators", "uninstall_violators", false },
+        .{ "storage_hooks", "storage_hooks", true },
+        .{ "min_canary_units", "min_canary_units", true },
+        .{ "max_latency_regression_pct", "max_latency_regression_pct", true },
+        .{ "max_cost_regression_pct", "max_cost_regression_pct", true },
+        .{ "max_failure_regression_pct", "max_failure_regression_pct", true },
+        .{ "max_quality_regression_pct", "max_quality_regression_pct", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("enabled");
+        try jw.write(self.enabled);
+        try jw.objectField("interval_seconds");
+        try jw.write(self.interval_seconds);
+        try jw.objectField("min_evaluations");
+        try jw.write(self.min_evaluations);
+        try jw.objectField("max_disagreement_pct");
+        try jw.write(self.max_disagreement_pct);
+        try jw.objectField("min_nodes");
+        try jw.write(self.min_nodes);
+        try jw.objectField("uninstall_violators");
+        try jw.write(self.uninstall_violators);
+        if (self.storage_hooks) |value| {
+            try jw.objectField("storage_hooks");
+            try jw.write(value);
+        }
+        if (self.min_canary_units) |value| {
+            try jw.objectField("min_canary_units");
+            try jw.write(value);
+        }
+        if (self.max_latency_regression_pct) |value| {
+            try jw.objectField("max_latency_regression_pct");
+            try jw.write(value);
+        }
+        if (self.max_cost_regression_pct) |value| {
+            try jw.objectField("max_cost_regression_pct");
+            try jw.write(value);
+        }
+        if (self.max_failure_regression_pct) |value| {
+            try jw.objectField("max_failure_regression_pct");
+            try jw.write(value);
+        }
+        if (self.max_quality_regression_pct) |value| {
+            try jw.objectField("max_quality_regression_pct");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const PolicyProposal = struct {
@@ -1079,11 +1274,14 @@ pub const PolicySource = struct {
     name: ?[]const u8 = null,
     /// Policy source in the policy language.
     source: []const u8,
+    /// Shadow mode only, on hooks that report outcomes (`canary` on the hook). The share of experiment units (agent runs, storage searches) the shadow policy decides for, so the promotion gate can compare their latency, cost, tokens and quality with the control arm's. 0 keeps the shadow policy observing only.
+    canary_pct: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "name", "name", true },
         .{ "source", "source", false },
+        .{ "canary_pct", "canary_pct", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1102,6 +1300,10 @@ pub const PolicySource = struct {
         }
         try jw.objectField("source");
         try jw.write(self.source);
+        if (self.canary_pct) |value| {
+            try jw.objectField("canary_pct");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };

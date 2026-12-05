@@ -32,6 +32,9 @@ pub const Context = policy.registry.Context;
 pub const Agents = struct {
     names: [max][]const u8 = undefined,
     len: usize = 0,
+    /// The root run's experiment unit and the experiments it joined.
+    unit: u64 = 0,
+    experiments: ?*policy.registry.Experiments = null,
 
     const max = 8;
 
@@ -39,7 +42,12 @@ pub const Agents = struct {
         var out: Agents = .{};
         var next = ledger;
         while (next) |l| : (next = l.parent) {
-            if (out.len == max) break;
+            if (l.parent == null and l.unit != 0) {
+                out.unit = l.unit;
+                // The experiments are guarded by their own lock.
+                out.experiments = @constCast(&l.experiments);
+            }
+            if (out.len == max) continue;
             out.names[out.len] = @tagName(l.agent);
             out.len += 1;
         }
@@ -47,7 +55,7 @@ pub const Agents = struct {
     }
 
     pub fn context(self: *const Agents) Context {
-        return .{ .agents = self.names[0..self.len] };
+        return .{ .agents = self.names[0..self.len], .unit = self.unit, .experiments = self.experiments };
     }
 };
 
@@ -140,29 +148,41 @@ fn installStorageObserver() void {
     @import("antfly_local_sources").storage_policy_observer_install.install(&storage_observer);
 }
 
+pub const Verdict = policy.observer.Verdict;
+
 /// Shadow-evaluates a mechanism's report for `hook`. Unknown hooks and inputs
 /// of the wrong arity are ignored: reports cross archive boundaries.
 pub fn observe(hook: u8, inputs: []const i64) void {
-    observeIn(hook, inputs, .{});
+    _ = decideLive(hook, inputs, .{});
 }
 
 /// Like `observe`, with table and agent policies that match `ctx`.
 pub fn observeIn(hook: u8, inputs: []const i64, ctx: Context) void {
-    if (hook >= hooks.count) return;
+    _ = decideLive(hook, inputs, ctx);
+}
+
+/// A live decision for a mechanism that keeps its own unless a policy
+/// decides (`Registry.decideLive`). Unknown hooks and inputs of the wrong
+/// arity decide nothing: requests cross archive boundaries.
+pub fn decideLive(hook: u8, inputs: []const i64, ctx: Context) Verdict {
+    if (hook >= hooks.count) return .{};
     const id: hooks.Id = @fromBackingInt(@intCast(hook));
-    const reg = registry() catch return;
-    if (inputs.len != reg.hook(id).def.schema.fields.len) return;
-    reg.observeIn(id, inputs, ctx);
+    const reg = registry() catch return .{};
+    if (inputs.len != reg.hook(id).def.schema.fields.len) return .{};
+    const live = reg.decideLive(id, inputs, ctx);
+    return policy.observer.toVerdict(live.value, live.experiment);
 }
 
-/// The lake maintenance scheduler's report of a stage it is about to plan
-/// for `table`, for `storage.lake_maintenance` shadow policies.
-pub fn observeLakeStage(stage: u8, now_ms: u64, scheduled_ms: u64, interval_ms: u64, failures: u32, table: []const u8) void {
+/// Whether the lake maintenance scheduler runs a stage it is about to plan
+/// for `table`: the active `storage.lake_maintenance` policy's decision, or
+/// null to run as scheduled.
+pub fn decideLakeStage(stage: u8, now_ms: u64, scheduled_ms: u64, interval_ms: u64, failures: u32, table: []const u8) ?hooks.LakeAction {
     const H = hooks.LakeMaintenance;
-    observeIn(@backingInt(hooks.Id.storage_lake_maintenance), &H.T.encode(H.input(stage, now_ms, scheduled_ms, interval_ms, failures)), .{ .table = table });
+    const v = decideLive(@backingInt(hooks.Id.storage_lake_maintenance), &H.T.encode(H.input(stage, now_ms, scheduled_ms, interval_ms, failures)), .{ .table = table });
+    return if (v.policyValue()) |value| H.T.decode(value) else null;
 }
 
-const storage_observer: policy.observer.Observer = .{ .configured = configuredForStorage, .observe = observeFromStorage };
+const storage_observer: policy.observer.Observer = .{ .configured = configuredForStorage, .decide = decideFromStorage, .outcome = outcomeFromStorage };
 
 /// Cheap probe for storage mechanisms: false until a policy is installed for
 /// the hook, so they skip building inputs. Never creates the registry.
@@ -172,8 +192,18 @@ fn configuredForStorage(hook: u8) callconv(.c) bool {
     return reg.configured(@fromBackingInt(@intCast(hook)));
 }
 
-fn observeFromStorage(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
-    observe(hook, inputs[0..len]);
+fn decideFromStorage(hook: u8, inputs: [*]const i64, len: usize, unit: u64, out: *Verdict) callconv(.c) void {
+    out.* = decideLive(hook, inputs[0..len], .{ .unit = unit });
+}
+
+fn outcomeFromStorage(verdict: *const Verdict, o: *const policy.observer.OutcomeC) callconv(.c) void {
+    recordOutcome(verdict.*, .{ .latency_us = o.latency_us, .cost_micro_usd = o.cost_micro_usd, .tokens = o.tokens, .quality_loss = o.quality_loss, .failed = o.failed });
+}
+
+/// Records an experiment unit's outcome for a verdict that joined one.
+pub fn recordOutcome(verdict: Verdict, o: policy.registry.Outcome) void {
+    const e = policy.observer.experimentOf(&verdict) orelse return;
+    e.record(o);
 }
 
 fn OutputOf(comptime H: type) type {
@@ -464,6 +494,35 @@ test "agent policy installed hooks decide only when installed" {
     try std.testing.expectEqual(@as(u32, 50), pctOf(@as(usize, 5), @as(i64, 10)));
 }
 
+test "agent policy canaries treat each root run as one unit and record its outcome" {
+    const reg = try registry();
+    const id = hooks.Id.agent_stop_check;
+    const eager = "if s.searches > 0 and s.new_hits == 0 then stop else proceed";
+    try std.testing.expect((try reg.installWith(.cluster, id, .shadow, "eager", eager, .{ .canary_pct = 50 })).ok());
+    defer _ = reg.uninstall(id, .shadow);
+    const input: hooks.StopCheck.Input = .{ .round = 3, .rounds_left = 2, .searches = 2, .hits = 5, .new_hits = 0, .spend_room_pct = 100 };
+    var stops: u64 = 0;
+    for (0..100) |_| {
+        var root = agent_usage.Ledger.init(.research, .{}, null);
+        var child = agent_usage.Ledger.init(.retrieval, .{}, &root);
+        // Every decision of a run, a child agent's included, falls on the
+        // same arm.
+        const first = installed(hooks.StopCheck, id, input, Agents.of(&root).context()).?;
+        const again = installed(hooks.StopCheck, id, input, Agents.of(&child).context()).?;
+        try std.testing.expectEqual(first, again);
+        if (first == .stop) stops += 1;
+        child.finishRun(false); // a child records nothing
+        root.finishRun(stops % 7 == 0);
+    }
+    const c = reg.hook(id).counters.snapshot();
+    try std.testing.expectEqual(@as(u64, 100), c.control.units + c.canary.units);
+    try std.testing.expectEqual(stops, c.canary.units);
+    try std.testing.expect(c.canary.units > 10 and c.control.units > 10);
+    // A run without a root ledger is no unit.
+    _ = installed(hooks.StopCheck, id, input, .{});
+    try std.testing.expectEqual(@as(u64, 100), reg.hook(id).counters.snapshot().control.units + reg.hook(id).counters.snapshot().canary.units);
+}
+
 test "agent policy receives storage mechanism reports once a registry exists" {
     const reg = try registry();
     const id: hooks.Id = .storage_materialize;
@@ -484,6 +543,53 @@ test "agent policy receives storage mechanism reports once a registry exists" {
     // Wrong arity from another archive is ignored.
     observe(@backingInt(id), inputs[0..1]);
     try std.testing.expectEqual(after.shadow_evaluations, reg.hook(id).counters.snapshot().shadow_evaluations);
+
+    // An active policy decides for the mechanism; without one it decides
+    // nothing and the mechanism keeps its own decision.
+    try std.testing.expect(policy.observer.decide(id, &inputs, 0).policyValue() == null);
+    try std.testing.expect((try reg.install(id, .active, "eager", "if s.progress_pct >= 50 then recommend else observe")).ok());
+    defer _ = reg.uninstall(id, .active);
+    const v = policy.observer.decide(id, &inputs, 0);
+    try std.testing.expectEqual(@as(?i64, hooks.Materialize.T.encodeOutput(.recommend)), v.policyValue());
+    try std.testing.expect(!v.in_experiment);
+}
+
+test "agent policy canaries on storage searches record each arm's outcomes" {
+    const reg = try registry();
+    const id: hooks.Id = .storage_hbc_search_width;
+    // Not a canary hook: refused.
+    try std.testing.expectEqual(policy.registry.Status.unsupported_canary, (try reg.installWith(.cluster, .storage_materialize, .shadow, "c", "observe", .{ .canary_pct = 10 })).status);
+    try std.testing.expectEqual(policy.registry.Status.unsupported_canary, (try reg.installWith(.cluster, id, .shadow, "wide", "200", .{ .canary_pct = 60 })).status);
+    try std.testing.expect((try reg.installWith(.cluster, id, .shadow, "wide", "if s.explicit then 100 else 200", .{ .canary_pct = 50 })).ok());
+    defer _ = reg.uninstall(id, .shadow);
+    const inputs = hooks.HbcSearchWidth.T.encode(hooks.HbcSearchWidth.input(64, false, 10, 5000, false));
+    var canary: usize = 0;
+    var control: usize = 0;
+    for (0..200) |_| {
+        const v = policy.observer.decide(id, &inputs, policy.observer.nextUnit());
+        try std.testing.expect(v.in_experiment);
+        if (v.policyValue()) |pct| {
+            try std.testing.expectEqual(@as(i64, 200), pct);
+            canary += 1;
+            policy.observer.outcome(v, .{ .latency_us = 30, .quality_loss = 10 });
+        } else {
+            control += 1;
+            policy.observer.outcome(v, .{ .latency_us = 10, .quality_loss = 20 });
+        }
+    }
+    try std.testing.expect(canary > 50 and control > 50);
+    const c = reg.hook(id).counters.snapshot();
+    try std.testing.expectEqual(@as(u64, canary), c.canary.units);
+    try std.testing.expectEqual(@as(u64, control), c.control.units);
+    try std.testing.expectEqual(@as(u64, 30 * canary), c.canary.latency_us);
+    try std.testing.expectEqual(@as(u64, 20 * control), c.control.quality_loss);
+    // Searches without a unit stay out of the experiment.
+    try std.testing.expect(!policy.observer.decide(id, &inputs, 0).in_experiment);
+    // A unit decided before the policy changed records nothing afterwards.
+    const stale = policy.observer.decide(id, &inputs, policy.observer.nextUnit());
+    try std.testing.expect((try reg.installWith(.cluster, id, .shadow, "wider", "if s.explicit then 100 else 300", .{ .canary_pct = 50 })).ok());
+    policy.observer.outcome(stale, .{ .latency_us = 1 });
+    try std.testing.expectEqual(@as(u64, 0), reg.hook(id).counters.snapshot().control.units + reg.hook(id).counters.snapshot().canary.units);
 }
 
 test "agent policy metrics list every hook" {
@@ -515,18 +621,27 @@ test "agent policy counts lake maintenance stages against table and cluster shad
     const before = reg.hook(id).counters.snapshot();
     // Due an hour ago on a four-hour interval: 25% overdue.
     const hour = std.time.ms_per_hour;
-    observeLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "orders");
+    try std.testing.expect(decideLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "orders") == null);
     const after = reg.hook(id).counters.snapshot();
     try std.testing.expectEqual(before.shadow_evaluations + 1, after.shadow_evaluations);
     // The cluster shadow skips where the scheduler runs.
     try std.testing.expectEqual(before.shadow_disagreements + 1, after.shadow_disagreements);
 
     // The events table's own shadow decides for it, and agrees.
-    observeLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "events");
+    try std.testing.expect(decideLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "events") == null);
     try std.testing.expectEqual(after.shadow_evaluations, reg.hook(id).counters.snapshot().shadow_evaluations);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const scoped = try reg.scopedInfo(arena.allocator(), id);
     try std.testing.expectEqual(@as(u64, 1), scoped[0].counters.shadow_evaluations);
     try std.testing.expectEqual(@as(u64, 0), scoped[0].counters.shadow_disagreements);
+
+    // Active for the orders table, the policy skips a stage a quarter
+    // overdue, and its no_starvation rule runs one a full interval overdue.
+    const orders: policy.registry.Scope = .{ .kind = .table, .name = "orders" };
+    try std.testing.expect((try reg.installIn(orders, id, .active, "lazy", "if s.overdue_pct < 50 then skip else run")).ok());
+    defer _ = reg.uninstallIn(orders, id, .active);
+    try std.testing.expectEqual(hooks.LakeAction.skip, decideLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "orders").?);
+    try std.testing.expectEqual(hooks.LakeAction.run, decideLakeStage(1, 15 * hour, 10 * hour, 4 * hour, 0, "orders").?);
+    try std.testing.expect(decideLakeStage(1, 11 * hour, 10 * hour, 4 * hour, 0, "events") == null);
 }

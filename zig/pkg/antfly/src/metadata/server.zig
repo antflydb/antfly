@@ -2569,20 +2569,21 @@ test "metadata SQL session routing uses issuer IDs and orchestration endpoints" 
     try std.testing.expectEqualStrings("http://metadata-0:12377", uri);
 }
 
-/// Lets installed `storage.split_shard` shadow policies observe the leader's
-/// split decisions through the API kernel, which owns the policy registry.
+/// Lets `storage.split_shard` and `storage.merge_shards` policies decide the
+/// leader's split and merge planning through the API kernel, which owns the
+/// policy registry. Only the leader's reconciler plans.
 fn reconcilerConfigWithPolicyObserver(
     config: metadata_mod.Reconciler.Config,
     public_http_server: ?*public_api_kernel.ApiHttpServer,
 ) metadata_mod.Reconciler.Config {
     var out = config;
     if (out.policy_observer == null) if (public_http_server) |server| {
-        out.policy_observer = .{ .ctx = server, .observe = &observePolicy };
+        out.policy_observer = .{ .ctx = server, .decide = &decidePolicy };
     };
     return out;
 }
 
-fn observePolicy(ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) void {
+fn decidePolicy(ctx: *anyopaque, hook: u8, inputs: []const i64, table: []const u8) ?i64 {
     const server: *public_api_kernel.ApiHttpServer = @ptrCast(@alignCast(ctx));
-    server.observePolicy(hook, inputs, table);
+    return server.decidePolicy(hook, inputs, table);
 }

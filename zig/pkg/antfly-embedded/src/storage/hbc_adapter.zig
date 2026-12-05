@@ -20183,18 +20183,45 @@ pub const HBCIndex = struct {
         return store.searchWithWorkingAllocatorAndStats(self.alloc, if (working) |*budget| budget.allocator() else self.alloc, req, search_stats);
     }
 
-    /// Reports an approximate search's width to `storage.hbc_search_width`
-    /// for shadow evaluation. The search keeps its width.
-    fn observeSearchWidthPolicy(self: *HBCIndex, req: SearchRequest) void {
-        if (!policy_observer.wanted(.storage_hbc_search_width) or vectorindex_search_types.requiresExhaustiveCoverage(req)) return;
-        const input = policy_hooks.HbcSearchWidth.fromRequest(req, self.config.search_width, self.publishedActiveCount());
-        policy_observer.observe(.storage_hbc_search_width, &policy_hooks.HbcSearchWidth.T.encode(input));
+    /// Asks `storage.hbc_search_width` about an approximate search. An
+    /// active policy, or a canary, scales the width the search uses; without
+    /// one the search keeps it. Each search is its own experiment unit.
+    fn applySearchWidthPolicy(self: *HBCIndex, req: *SearchRequest) policy_observer.Verdict {
+        if (!policy_observer.wanted(.storage_hbc_search_width) or vectorindex_search_types.requiresExhaustiveCoverage(req.*)) return .{};
+        const input = policy_hooks.HbcSearchWidth.fromRequest(req.*, self.config.search_width, self.publishedActiveCount());
+        const verdict = policy_observer.decide(.storage_hbc_search_width, &policy_hooks.HbcSearchWidth.T.encode(input), policy_observer.nextUnit());
+        if (verdict.policyValue()) |pct| if (pct != 100) {
+            req.search_width = scaledSearchWidth(input.width, pct);
+        };
+        return verdict;
     }
 
-    pub fn searchWithRequest(self: *HBCIndex, req: SearchRequest) !SearchResults {
-        self.observeSearchWidthPolicy(req);
-        if (self.leann) |store| return try self.searchLeann(store, req, null);
-        return try vectorindex_hbc_index.searchWithRequest(self, req, nowNs, elapsedSince);
+    /// The policy's width: `pct` percent of `width`, at least 1.
+    pub fn scaledSearchWidth(width: u32, pct: i64) u32 {
+        const scaled = @divTrunc(@as(i64, width) * std.math.clamp(pct, 1, 400), 100);
+        return @intCast(std.math.clamp(scaled, 1, std.math.maxInt(u32)));
+    }
+
+    /// Reports a search in an experiment: its latency, and the distance of
+    /// its worst returned result in millionths (lower is better; negative
+    /// distances count as 0).
+    fn reportSearchWidthOutcome(verdict: policy_observer.Verdict, start_ns: u64, results: *const SearchResults) void {
+        if (!verdict.in_experiment) return;
+        var worst: f32 = 0;
+        for (results.items.items) |item| if (!std.math.isNan(item.distance)) {
+            worst = @max(worst, item.distance);
+        };
+        const loss: u64 = if (std.math.isInf(worst)) std.math.maxInt(u32) else @intFromFloat(@min(@as(f64, worst) * 1_000_000, std.math.maxInt(u32)));
+        policy_observer.outcome(verdict, .{ .latency_us = elapsedSince(start_ns) / std.time.ns_per_us, .quality_loss = loss });
+    }
+
+    pub fn searchWithRequest(self: *HBCIndex, req_in: SearchRequest) !SearchResults {
+        var req = req_in;
+        const verdict = self.applySearchWidthPolicy(&req);
+        const start = if (verdict.in_experiment) nowNs() else 0;
+        const results = if (self.leann) |store| try self.searchLeann(store, req, null) else try vectorindex_hbc_index.searchWithRequest(self, req, nowNs, elapsedSince);
+        reportSearchWidthOutcome(verdict, start, &results);
+        return results;
     }
 
     pub fn searchProfiled(self: *HBCIndex, query: []const f32, k: usize) !ProfiledSearchResults {
@@ -20202,8 +20229,16 @@ pub const HBCIndex = struct {
         return try vectorindex_hbc_index.searchProfiled(self, query, k, nowNs, elapsedSince);
     }
 
-    pub fn searchProfiledRequest(self: *HBCIndex, req: SearchRequest) !ProfiledSearchResults {
-        self.observeSearchWidthPolicy(req);
+    pub fn searchProfiledRequest(self: *HBCIndex, req_in: SearchRequest) !ProfiledSearchResults {
+        var req = req_in;
+        const verdict = self.applySearchWidthPolicy(&req);
+        const start = if (verdict.in_experiment) nowNs() else 0;
+        const profiled = try self.searchProfiledRequestWith(req);
+        reportSearchWidthOutcome(verdict, start, &profiled.results);
+        return profiled;
+    }
+
+    fn searchProfiledRequestWith(self: *HBCIndex, req: SearchRequest) !ProfiledSearchResults {
         if (self.leann) |store| {
             const start = nowNs();
             var search_stats: @import("antfly_vectorindex").leann.SearchStats = .{};
@@ -38795,17 +38830,25 @@ test "hbc approximate searches report storage.hbc_search_width only when a polic
     const Recorder = struct {
         var wanted: bool = false;
         var calls: usize = 0;
+        var outcomes: usize = 0;
+        /// When set, every search is a canary unit that this width decides.
+        var canary_pct: ?i64 = null;
         var last: [policy_hooks.HbcSearchWidth.T.field_count]i64 = undefined;
         fn configured(hook: u8) callconv(.c) bool {
             return wanted and hook == @backingInt(policy_hooks.Id.storage_hbc_search_width);
         }
-        fn observe(hook: u8, inputs: [*]const i64, len: usize) callconv(.c) void {
+        fn decide(hook: u8, inputs: [*]const i64, len: usize, unit: u64, out: *policy_observer.Verdict) callconv(.c) void {
             if (hook != @backingInt(policy_hooks.Id.storage_hbc_search_width)) return;
             calls += 1;
             @memcpy(last[0..len], inputs[0..len]);
+            std.debug.assert(unit != 0);
+            if (canary_pct) |pct| out.* = .{ .value = pct, .decided = true, .in_experiment = true, .arm = 1, .experiment = 1 };
+        }
+        fn outcome(_: *const policy_observer.Verdict, _: *const policy_observer.OutcomeC) callconv(.c) void {
+            outcomes += 1;
         }
     };
-    const table: policy_observer.Observer = .{ .configured = Recorder.configured, .observe = Recorder.observe };
+    const table: policy_observer.Observer = .{ .configured = Recorder.configured, .decide = Recorder.decide, .outcome = Recorder.outcome };
     policy_observer.set(&table);
     defer policy_observer.set(null);
 
@@ -38848,4 +38891,18 @@ test "hbc approximate searches report storage.hbc_search_width only when a polic
     try std.testing.expectEqual(@as(usize, 2), Recorder.calls);
     const filtered = T.encode(policy_hooks.HbcSearchWidth.input(40, true, 2, idx.publishedActiveCount(), true));
     try std.testing.expectEqualSlices(i64, &filtered, &Recorder.last);
+    try std.testing.expectEqual(@as(usize, 0), Recorder.outcomes);
+
+    // A canary that doubles the width still searches, and reports the
+    // search's outcome.
+    Recorder.canary_pct = 200;
+    {
+        var results = try idx.searchWithRequest(.{ .query = &query, .k = 3, .load_metadata = false });
+        defer results.deinit();
+        try std.testing.expectEqual(@as(usize, 3), results.items.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 1), Recorder.outcomes);
+    try std.testing.expectEqual(@as(u32, 128), HBCIndex.scaledSearchWidth(64, 200));
+    try std.testing.expectEqual(@as(u32, 16), HBCIndex.scaledSearchWidth(64, 25));
+    try std.testing.expectEqual(@as(u32, 1), HBCIndex.scaledSearchWidth(1, 25));
 }

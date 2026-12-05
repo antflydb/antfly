@@ -261,6 +261,13 @@ def test_shadow_policy_promotes_cluster_wide(policy_cluster: PolicyCluster) -> N
     status = cluster.automation()
     assert status["leader"] is True
     assert status["promotion"]["enabled"] is True
+    # Agent hooks may be promoted without an opt-in; storage hooks need one.
+    listed = requests.get(f"{cluster.metadata_url}/admin/v1/policies/hooks", timeout=10)
+    listed.raise_for_status()
+    by_name = {h["name"]: h for h in listed.json()["hooks"]}
+    assert by_name[HOOK]["automatic_promotion"] is True
+    assert by_name[HOOK]["canary"] is True
+    assert by_name["storage.split_shard"]["automatic_promotion"] is False
 
     install = requests.put(
         f"{cluster.metadata_url}/admin/v1/policies/hooks/{HOOK}/shadow",

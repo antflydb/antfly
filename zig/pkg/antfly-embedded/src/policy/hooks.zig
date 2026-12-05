@@ -55,6 +55,7 @@ pub const CompactionTarget = struct {
     pub const T = Typed(Input, i64, .{ 25, 100 });
     pub const definition: Definition = .{
         .name = "agent.compaction_target",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Percentage of target_input_tokens to compact down to before a model call (25-100). 100 keeps the default: compact only when over the target.",
         .schema = &T.schema,
@@ -107,6 +108,7 @@ pub const ContextUnitAction = struct {
     pub const T = Typed(Input, UnitAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "agent.unit_action",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Whether to reduce (summarize or drop) or keep one eligible exchange while the prompt is above its goal.",
         .schema = &T.schema,
@@ -146,6 +148,7 @@ pub const ToolOutput = struct {
     pub const T = Typed(Input, i64, .{ 10, 100 });
     pub const definition: Definition = .{
         .name = "agent.tool_output",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Percentage of the remaining tool context (10-100) one tool result may use; the result is shrunk to fit, keeping at least one hit.",
         .schema = &T.schema,
@@ -186,6 +189,7 @@ pub const StopCheck = struct {
     pub const T = Typed(Input, StopAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "agent.stop_check",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Whether the model-directed retrieval loop proceeds to another model round or stops with the evidence it has.",
         .schema = &T.schema,
@@ -222,6 +226,7 @@ pub const ModelTier = struct {
     pub const T = Typed(Input, i64, .{ 0, 7 });
     pub const definition: Definition = .{
         .name = "agent.model_tier",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Index of the first chain link to try for an agent model call (0-7); earlier links are skipped.",
         .schema = &T.schema,
@@ -261,6 +266,7 @@ pub const ResearchShare = struct {
     pub const T = Typed(Input, i64, .{ 25, 100 });
     pub const definition: Definition = .{
         .name = "research.allocate_budget",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Percentage (25-100) of the equal per-researcher share of remaining model calls each researcher gets this round.",
         .schema = &T.schema,
@@ -304,6 +310,7 @@ pub const VerifyFocus = struct {
     pub const T = Typed(Input, VerifyAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "research.verify_focus",
+        .canary = true,
         .scopes = .{ .agent = true },
         .description = "Whether the verifier checks one report section.",
         .schema = &T.schema,
@@ -323,8 +330,9 @@ pub const SplitAction = enum { keep, split };
 /// `storage.split_shard`: evaluated by the leader's shard reconciler for each
 /// shard that passed every safety check (fresh stats, healthy placement, no
 /// cooldown, below the table's shard cap). The default mirrors the reconciler:
-/// split once the shard is over `max_shard_size_bytes`. Shadow only: the
-/// reconciler still decides, and disagreements are counted.
+/// split once the shard is over `max_shard_size_bytes`. An active policy
+/// decides; without one the reconciler does. Only the metadata leader's
+/// reconciler evaluates it.
 pub const SplitShard = struct {
     pub const Input = struct {
         /// Shard size as a percentage of max_shard_size_bytes: at least 101
@@ -348,10 +356,10 @@ pub const SplitShard = struct {
     pub const definition: Definition = .{
         .name = "storage.split_shard",
         .scopes = .{ .table = true },
-        .description = "Whether the shard reconciler splits a shard that passed its safety checks. Shadow only.",
+        .description = "Whether the shard reconciler splits a shard that passed its safety checks.",
         .schema = &T.schema,
         .default_policy = "if s.size_pct > 100 and s.shards_left > 0 then split else keep",
-        .shadow_only = true,
+        .automatic_promotion = false,
         .rules = &.{
             .{
                 .name = "no_small_splits",
@@ -373,7 +381,8 @@ pub const MaterializeAction = enum { observe, recommend };
 /// observation of a query shape that is not yet materialized. `recommend`
 /// moves the shape to the recommended lifecycle (and, for lazy indexes, makes
 /// it eligible for backfill). The default mirrors the adaptive policy's
-/// observation threshold. Shadow only.
+/// observation threshold. An active policy decides when a shape that is still
+/// observed becomes recommended; without one the adaptive policy does.
 ///
 /// Reported through `observer.zig` after each persisted observation (see
 /// `adaptive.materializeHookInput`), from whichever process hosts the index.
@@ -392,10 +401,10 @@ pub const Materialize = struct {
     pub const T = Typed(Input, MaterializeAction, .{ 0, 0 });
     pub const definition: Definition = .{
         .name = "storage.materialize",
-        .description = "Whether an observed algebraic query shape is recommended for materialization. Shadow only; reported by each node that hosts the algebraic index, so counters are per node.",
+        .description = "Whether an observed algebraic query shape is recommended for materialization. Evaluated by each node that hosts the algebraic index, so counters are per node.",
         .schema = &T.schema,
         .default_policy = "if s.progress_pct >= 100 then recommend else observe",
-        .shadow_only = true,
+        .automatic_promotion = false,
         .sample_every = 4,
         .rules = &.{.{
             .name = "min_evidence",
@@ -411,7 +420,8 @@ pub const MergeAction = enum { keep, merge };
 /// adjacent pair of shards that passed every safety check (fresh stats,
 /// healthy placement, age, compatible identity namespaces). The default
 /// mirrors the reconciler: merge when either shard is under the minimum size
-/// and the result stays under the maximum. Shadow only.
+/// and the result stays under the maximum. An active policy decides; the
+/// reconciler still never merges into a shard at or over the maximum.
 pub const MergeShards = struct {
     pub const Input = struct {
         /// The smaller shard as a percentage of the minimum shard size: at
@@ -433,10 +443,10 @@ pub const MergeShards = struct {
     pub const definition: Definition = .{
         .name = "storage.merge_shards",
         .scopes = .{ .table = true },
-        .description = "Whether the shard reconciler merges two adjacent shards that passed its safety checks. Shadow only.",
+        .description = "Whether the shard reconciler merges two adjacent shards that passed its safety checks.",
         .schema = &T.schema,
         .default_policy = "if s.small_pct < 100 and s.combined_pct < 100 then merge else keep",
-        .shadow_only = true,
+        .automatic_promotion = false,
         .rules = &.{.{
             .name = "no_oversized_merges",
             .source = "s.combined_pct >= 100 => out == keep",
@@ -450,7 +460,9 @@ pub const CompactAction = enum { wait, compact };
 /// `storage.l0_compaction`: evaluated once per LSM maintenance step. The
 /// default mirrors the level-0 part of the maintenance score: compact over
 /// the hard limit, over the leveled limit, or over the soft limit when a
-/// leveled limit or a tier is due. Shadow only: the score still decides.
+/// leveled limit or a tier is due. Shadow only: the compaction planner picks
+/// work from its own limits, not from this score, so a decision here could
+/// not steer compaction.
 pub const L0Compaction = struct {
     pub const Input = struct {
         /// Level-0 runs.
@@ -496,6 +508,7 @@ pub const L0Compaction = struct {
         .schema = &T.schema,
         .default_policy = "if s.over_hard > 0 or s.over_leveled > 0 or (s.over_soft > 0 and (s.leveled or s.tier_due)) then compact else wait",
         .shadow_only = true,
+        .automatic_promotion = false,
         .rules = &.{.{
             .name = "hard_limit",
             .source = "s.over_hard > 0 => out == compact",
@@ -506,7 +519,9 @@ pub const L0Compaction = struct {
 
 /// `storage.hbc_search_width`: evaluated for each approximate HBC dense
 /// search. Output is the beam width as a percentage of the width the search
-/// uses (25-400). The default keeps it. Shadow only.
+/// uses (25-400). The default keeps it. An active policy, or a canary, sets
+/// the width; each search is an experiment unit that reports its latency and
+/// the distance of its k-th result.
 pub const HbcSearchWidth = struct {
     pub const Input = struct {
         /// The width the search uses (the request's, else the index's).
@@ -555,10 +570,11 @@ pub const HbcSearchWidth = struct {
 
     pub const definition: Definition = .{
         .name = "storage.hbc_search_width",
-        .description = "Beam width for an approximate HBC dense search, as a percentage of the width it uses (25-400). Shadow only.",
+        .description = "Beam width for an approximate HBC dense search, as a percentage of the width it uses (25-400).",
         .schema = &T.schema,
         .default_policy = "100",
-        .shadow_only = true,
+        .automatic_promotion = false,
+        .canary = true,
         .sample_every = 16,
         .rules = &.{
             .{
@@ -579,7 +595,7 @@ pub const LakeAction = enum { run, skip };
 
 /// `storage.lake_maintenance`: evaluated when the lake maintenance scheduler
 /// is about to plan a stage (0 compact, 1 WAL GC, 2 vacuum). `skip` would wait
-/// another interval. The default runs. Shadow only.
+/// another interval. The default runs. An active policy decides.
 pub const LakeMaintenance = struct {
     pub const Input = struct {
         stage: u32,
@@ -613,10 +629,10 @@ pub const LakeMaintenance = struct {
     pub const definition: Definition = .{
         .name = "storage.lake_maintenance",
         .scopes = .{ .table = true },
-        .description = "Whether scheduled lake maintenance runs a stage now. Shadow only.",
+        .description = "Whether scheduled lake maintenance runs a stage now.",
         .schema = &T.schema,
         .default_policy = "run",
-        .shadow_only = true,
+        .automatic_promotion = false,
         .rules = &.{.{
             .name = "no_starvation",
             .source = "s.overdue_pct >= 100 => out == run",
