@@ -2,9 +2,7 @@
 
 `antfly_platform.Evented` selects the local io_uring compatibility backend on
 Linux and the local Dispatch compatibility backend on macOS. Production storage
-and network defaults remain `std.Io.Threaded`. LMDB's existing
-`-Dlmdb_evented_async_io=true` option selects Dispatch on macOS; Linux LMDB still
-uses Threaded. The optional enrichment executor supports both tested platforms.
+and network defaults remain `std.Io.Threaded`. The optional enrichment executor supports both tested platforms.
 
 Both compatibility copies preserve Zig's MIT license and record the upstream
 source SHA-256. Dispatch adapts the release vtable, keeps timer cancellation state
@@ -51,24 +49,14 @@ allocation reserves approximately 60 MiB for its stack. Debug allocators may
 touch that reservation, so high concurrency can consume substantial memory.
 These limitations need consideration before broader enablement.
 
-The LMDB async publisher now bounds coalesced writes to the same 1 GiB chunks as
-the synchronous publisher. Previously, a large coalesced span could exceed
-Darwin's signed syscall size limit and fail even with Threaded. Its regression
-test reserves virtual memory without touching pages and verifies chunk sizes,
-short-write retries, offsets, and error propagation.
-
 ## Comparisons
 
-From `zig/`, build the positional I/O benchmark and both LMDB variants:
+From `zig/`, build the positional I/O benchmark:
 
 ```sh
 zig build --build-file lib/platform/build.zig io-backend-bench -Doptimize=ReleaseFast
-zig build lmdb-bench -Doptimize=ReleaseFast --prefix /tmp/lmdb-threaded
-zig build lmdb-bench -Doptimize=ReleaseFast -Dlmdb_evented_async_io=true --prefix /tmp/lmdb-evented
 python3 tools/compare_io_backends.py \
   --binary lib/platform/zig-out/bin/io-backend-bench \
-  --lmdb-threaded /tmp/lmdb-threaded/bin/lmdb_bench_zig \
-  --lmdb-evented /tmp/lmdb-evented/bin/lmdb_bench_zig \
   --output bench/baselines/evented-io-macos.json
 ```
 
@@ -93,13 +81,6 @@ warmup per case and seven alternating-order samples. Read markers and aggregate
 checksums are checked; written blocks are read back and checked in full outside
 the measured interval. Fixture creation and backend initialization are excluded
 from positional timings; task creation and joining are included.
-
-The LMDB comparison uses the same Zig implementation and `--async-io` commit
-policy for both builds. `--kv-only` selects eight durable write/reopen cycles
-with 512 inserted keys per cycle. The runner warms both executables, alternates
-separate process runs, checks the reported runtime, and retains every phase
-measurement. This workload includes LMDB environment lifecycle costs. Read and
-write synchronization policy is identical across variants.
 
 Results measure elapsed time, not CPU or peak memory. Warm page-cache reads do
 not predict cold-device performance. Docker uses a VM filesystem and host
@@ -136,7 +117,7 @@ The macOS file-operation differences are small enough that this run gives no
 clear reason to switch defaults. Linux Evented was 42–49% slower for cached reads
 and 18–48% slower for writes plus fsync in this VM.
 
-The actual macOS LMDB async-commit workload had median complete roundtrip times
+The historical macOS LMDB async-commit workload had median complete roundtrip times
 of 19.017 ms with Threaded and 19.539 ms with Evented. Its accumulated commit
 phase was 1.682 ms versus 2.137 ms (27% slower with Evented); the publication
 phase was 0.876 ms versus 1.005 ms (15% slower). These small, warm workloads show

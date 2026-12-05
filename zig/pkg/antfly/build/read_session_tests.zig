@@ -16,11 +16,11 @@
 const std = @import("std");
 const Imports = @import("../../../build_support/antfly/imports.zig").AntflyRootImports;
 
-pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: Imports, vopr: *std.Build.Module, lmdb_engine: *std.Build.Module) void {
+pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, imports: Imports, vopr: *std.Build.Module) void {
     const source = @import("lake_execution_tests.zig").sourceImports(b, imports);
-    const support = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = source, .vopr = vopr, .lmdb_engine = lmdb_engine };
+    const support = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = source, .vopr = vopr };
     const client = b.createModule(.{ .root_source_file = b.path("pkg/antfly/src/read_session_client_probe_root.zig"), .target = target, .optimize = optimize, .pic = true });
-    support.configure(b, client, false, true);
+    support.configure(b, client, true);
     client.addImport("antfly_storage_root", client);
     const options = b.addOptions();
     options.addOption(bool, "shared_storage_core", true);
@@ -29,7 +29,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     const archive = @import("../../../build_support/embedded/shared_library.zig").addProviderArchive(b, client, "read-session-compiled-client-probe", 4 * 1024 * 1024 * 1024);
     b.step("opaque-read-session-client-compile", "Compile only the production retained-read client probe").dependOn(&archive.step);
     const consumer = b.createModule(.{ .root_source_file = b.path("pkg/antfly/src/read_session_compiled_client_test_root.zig"), .target = target, .optimize = optimize });
-    support.configure(b, consumer, true, true);
+    support.configure(b, consumer, true);
     const provider = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/read_session_provider.zig"), .target = target, .optimize = optimize });
     @import("../../../build_support/embedded/source_owner.zig").registerReadSessionProvider(provider);
     consumer.addImport("read_session_provider", provider);

@@ -44,7 +44,6 @@ pub fn buildDependency(b: *std.Build, comptime asking_build_zig: type) void {
     const embedded = embedded_owner.addEmbedded(b, .{
         .version = shared.antfly_version,
         .vopr = shared.vopr_mod,
-        .lmdb_engine = shared.lmdb_engine_mod,
         .optimize = shared.optimize,
         .strip = shared.strip,
         .antfly_imports = shared.production_antfly_imports,

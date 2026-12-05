@@ -76,12 +76,6 @@ class LicenseHeaderTests(unittest.TestCase):
         self.assertEqual(
             policy.group_for("zig/pkg/inference/src/main.zig", "all"), "apache"
         )
-        self.assertEqual(policy.group_for("zig/lib/lmdb/src/root.zig", "all"), "apache")
-        self.assertIsNone(policy.group_for("zig/deps/lmdb/mdb.c", "all"))
-        self.assertEqual(
-            (policy.ROOT / "zig/lib/lmdb/LICENSE").read_bytes(),
-            (policy.ROOT / "LICENSES/Apache-2.0.txt").read_bytes(),
-        )
 
     def test_physical_package_roots_have_no_server_exceptions(self):
         for name in policy.APACHE_FILES:
@@ -237,7 +231,6 @@ class LicenseHeaderTests(unittest.TestCase):
     def test_complete_upstream_notice_and_bundle_are_required(self):
         names = (
             "zig/lib/hash/src/sha256.zig",
-            "zig/deps/lmdb/mdb.c",
             "zig/pkg/inference/src/ops/cuda/artifacts/gliner25_training_math.cu",
             "zig/pkg/inference/src/pipelines/extraction_assignment.zig",
             "zig/pkg/inference/licenses/scipy-rectangular-lsap.txt",

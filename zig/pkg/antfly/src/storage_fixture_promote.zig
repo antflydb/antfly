@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const fixture_format = @import("antfly_local_sources").storage_sim_fixture;
+const fixture_format = @import("storage_sim_fixture");
 
 const DestinationSpec = struct {
     root_dir: []const u8,
@@ -66,7 +66,11 @@ pub fn main(init: std.process.Init) !void {
                 printUsage();
                 return error.InvalidArguments;
             }
-            break :blk try findLatestFixturePath(alloc, init.io);
+            const dir = try std.Io.Dir.openDirAbsolute(init.io, "/tmp", .{ .iterate = true });
+            defer dir.close(init.io);
+            const name = try latestFixtureName(alloc, init.io, dir);
+            defer alloc.free(name);
+            break :blk try std.fs.path.join(alloc, &.{ "/tmp", name });
         }
         break :blk try alloc.dupe(u8, source_path_arg orelse {
             printUsage();
@@ -115,30 +119,11 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    var file = try cwd.createFile(init.io, dest_rel_path, .{});
-    defer file.close(init.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(init.io, &file_buf);
-    try writer.interface.writeAll(normalized);
-    try writer.end();
-
+    try fixture_format.writeArtifact(init.io, cwd, dest_rel_path, normalized, force);
     std.debug.print("promoted {s} -> {s}\n", .{ source_path, dest_rel_path });
 }
 
 fn destinationSpec(mode: []const u8) !DestinationSpec {
-    if (std.mem.eql(u8, mode, "differential")) {
-        return .{
-            .root_dir = "lib/lmdb/fixtures",
-            .category = "differential",
-        };
-    }
-    if (std.mem.eql(u8, mode, "crash")) {
-        return .{
-            .root_dir = "lib/lmdb/fixtures",
-            .category = "crash",
-        };
-    }
     if (std.mem.eql(u8, mode, "wal")) {
         return .{
             .root_dir = "pkg/antfly-embedded/src/storage/wal_sim_fixtures",
@@ -184,33 +169,34 @@ fn destinationSpec(mode: []const u8) !DestinationSpec {
     return error.InvalidFixture;
 }
 
-fn findLatestFixturePath(allocator: std.mem.Allocator, io: anytype) ![]u8 {
-    var tmp_dir = try std.Io.Dir.cwd().openDir(io, "/tmp", .{ .iterate = true });
-    defer tmp_dir.close(io);
+fn latestFixtureName(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]u8 {
+    var it = dir.iterate();
+    var best_name: ?[]u8 = null;
+    var best_mtime: i96 = 0;
+    errdefer if (best_name) |name| allocator.free(name);
 
-    var walker = try tmp_dir.walk(allocator);
-    defer walker.deinit();
-
-    var best_path: ?[]u8 = null;
-    var best_timestamp: u64 = 0;
-    errdefer if (best_path) |path| allocator.free(path);
-
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        const timestamp = parseFixtureArtifactTimestamp(entry.path) orelse continue;
-        if (best_path != null and timestamp <= best_timestamp) continue;
-
-        if (best_path) |path| allocator.free(path);
-        best_path = try std.fmt.allocPrint(allocator, "/tmp/{s}", .{entry.path});
-        best_timestamp = timestamp;
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !isReplayFixtureName(entry.name)) continue;
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind != .file) continue;
+        const mtime = stat.mtime.toNanoseconds();
+        if (best_name) |name| {
+            if (mtime < best_mtime or (mtime == best_mtime and std.mem.order(u8, entry.name, name) != .gt)) continue;
+        }
+        const next = try allocator.dupe(u8, entry.name);
+        if (best_name) |name| allocator.free(name);
+        best_name = next;
+        best_mtime = mtime;
     }
 
-    return best_path orelse error.FileNotFound;
+    return best_name orelse error.FileNotFound;
 }
 
-fn parseFixtureArtifactTimestamp(path: []const u8) ?u64 {
+fn isReplayFixtureName(path: []const u8) bool {
     const prefixes = [_][]const u8{
-        "antfly-lmdb-replay-",
         "antfly-wal-replay-",
         "antfly-persistent-replay-",
         "antfly-index-manager-replay-",
@@ -219,16 +205,16 @@ fn parseFixtureArtifactTimestamp(path: []const u8) ?u64 {
 
     for (prefixes) |prefix| {
         if (!std.mem.startsWith(u8, path, prefix)) continue;
-        if (!std.mem.endsWith(u8, path, ".fixture")) return null;
+        if (!std.mem.endsWith(u8, path, ".fixture")) return false;
 
         const trimmed = path[prefix.len .. path.len - ".fixture".len];
         var parts = std.mem.splitScalar(u8, trimmed, '-');
-        _ = parts.next() orelse return null;
-        const ts = parts.next() orelse return null;
-        return std.fmt.parseUnsigned(u64, ts, 10) catch null;
+        const run = parts.next() orelse return false;
+        _ = std.fmt.parseUnsigned(u64, parts.next() orelse return false, 10) catch return false;
+        return run.len != 0 and parts.rest().len != 0;
     }
 
-    return null;
+    return false;
 }
 
 fn printUsage() void {
@@ -237,6 +223,21 @@ fn printUsage() void {
             "       storage_fixture_promote --latest [dest_stem] [--force]\n",
         .{},
     );
+}
+
+test "latest replay uses modification time across runs" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const older = "antfly-wal-replay-40000-99-old.fixture";
+    const newer = "antfly-persistent-replay-0123abcd-0-new.fixture";
+    for ([_][]const u8{ older, newer, "unrelated.fixture" }, 1..) |name, tick| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        try tmp.dir.setTimestamps(io, name, .{ .modify_timestamp = .{ .new = .fromNanoseconds(@as(i96, @intCast(tick)) * std.time.ns_per_s) } });
+    }
+    const name = try latestFixtureName(std.testing.allocator, io, tmp.dir);
+    defer std.testing.allocator.free(name);
+    try std.testing.expectEqualStrings(newer, name);
 }
 
 /// Server fixtures retain this compilation root's source and type identity.

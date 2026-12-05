@@ -1163,10 +1163,6 @@ contract. Antfly's durable backend is LSM; in-memory storage supports local
 fixtures and constrained runtimes. Full-text segments can be published as
 immutable files on host storage and are tracked by the LSM metadata catalog.
 
-The standalone Zig LMDB port and its C differential oracle live in
-[lib/lmdb/src/LMDB.md](lib/lmdb/src/LMDB.md). They are not Antfly storage
-backends.
-
 ## Hot-Path Search Wire
 
 The hot-path search wire is a narrow internal binary codec in the C API for the

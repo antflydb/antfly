@@ -651,13 +651,6 @@ Important correctness rules:
 - The backend must support online backup or a consistent checkpoint.
 - Vacuum/compaction should be explicit.
 
-LMDB may still be useful for an LMDB profile, but it should not be the only
-Antfly Lite story. LMDB gives an mmap data file plus a lock file and fits a
-simple KV shape well. Antfly's richer index stack already has its own LSM and
-posting-file needs, so the native backend gives us a more general product while
-removing the I/O cost of pretending those structures are separate filesystem
-objects.
-
 ### Internal LSM Profiles
 
 The durable LSM directory and LSM-container layouts should remain useful

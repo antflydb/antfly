@@ -526,9 +526,6 @@ const transform_mod = @import("transform.zig");
 const sim_fixture = @import("../sim_fixture.zig");
 const storage_sim = @import("../sim_runtime.zig");
 const db_split_sim_fixture = @import("db_split_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const sim = struct {};
-};
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 
@@ -4269,10 +4266,6 @@ pub const DB = struct {
             if (opts.sql_persistence) |descriptor| {
                 const context = opts.sql_persistence_context orelse return error.InvalidSqlRelationPersistence;
                 if (opts.identity_namespace == null) return error.InvalidSqlRelationPersistence;
-                // The derived journal contains source row text too. An
-                // explicitly selected LMDB journal would ignore the LSM
-                // no-WAL policy and create a second durable replay path.
-                if (opts.change_journal_backend) |backend| if (std.mem.eql(u8, @tagName(backend), "lmdb")) return error.InvalidSqlRelationPersistence;
                 try descriptor.requireHost(context);
                 const boot = opts.persistence_boot orelse return error.InvalidSqlRelationPersistence;
                 try boot.validate();
@@ -78910,16 +78903,6 @@ fn ensureDbSplitSimIndexDir(alloc: Allocator, db_path: []const u8) !void {
     try ensureDirPath(path);
 }
 
-fn writeDbSplitReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writeDbSplitReplayFixtureArtifact(
     alloc: Allocator,
     case_label: []const u8,
@@ -78943,7 +78926,7 @@ fn writeDbSplitReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writeDbSplitReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 
@@ -79027,7 +79010,7 @@ fn reportReducedDbSplitSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(DbSplitSimAction, alloc, actions, Replayer{
+    const reduced = try sim_fixture.reduceFailingSequence(DbSplitSimAction, alloc, actions, Replayer{
         .alloc = alloc,
         .case_label = case_label,
     });

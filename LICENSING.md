@@ -32,7 +32,7 @@ ownership boundaries under the same license.
 Third-party components retain their original licenses. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and
 [LICENSES/third-party](LICENSES/third-party) for the canonical notices, including
-Snowball, httpx, the OpenLDAP-licensed C LMDB test oracle, and adapted algorithms.
+Snowball, httpx, and adapted algorithms.
 Model weights, tokenizer assets, datasets, GPU drivers, and optional external
 runtime libraries retain their own licenses.
 

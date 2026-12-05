@@ -1770,7 +1770,7 @@ fn cleanup(path: []const u8) void {
 }
 
 const TestWalOptions = struct {
-    const Backend = enum { lmdb, lsm, lsm_memory };
+    const Backend = enum { lsm, lsm_memory };
     const CommitBackend = enum { sync, worker_thread, async_io, adaptive };
     const Empty = struct {};
 

@@ -36,7 +36,7 @@ pub const WalScanAction = enum {
 pub const WalStats = abi.WalStats;
 
 pub const CommitBackend = enum { sync, worker_thread, async_io, adaptive };
-pub const StorageBackend = enum { lmdb, lsm, lsm_memory };
+pub const StorageBackend = enum { lsm, lsm_memory };
 
 /// The opaque owner accepts logical WAL policy, not native backend handles.
 /// Keep the control-side options independent of LMDB and physical LSM types.

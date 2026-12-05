@@ -295,7 +295,6 @@ pub const rules: []const @import("unit_test_ownership.zig").Rule = &.{
             "storage.db.lease.test.",
             "storage.db.maintenance.graph_metric_runtime.test.",
             "storage.db.ownership.test.",
-            "storage.lmdb_backend.test.",
             "storage.lsm_backend.implementationTests.Suite.test.",
         },
     },

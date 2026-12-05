@@ -1690,10 +1690,6 @@ fn openAlgebraicBackend(
     };
 }
 
-fn algebraicLmdbMapSize() usize {
-    return 8 * 1024 * 1024 * 1024;
-}
-
 fn writeAmpConfigAlloc(alloc: std.mem.Allocator, materialization_count: usize) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
