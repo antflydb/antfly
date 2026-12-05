@@ -109,6 +109,7 @@ pub const Worker = struct {
     reporter_incarnation: u64,
     metadata_incarnation: [32]u8,
     root: signing.State,
+    pq_root: ?signing.PqIdentity = null,
     callbacks: Callbacks,
     continue_work: ?struct { ptr: *anyopaque, check: *const fn (*anyopaque) bool } = null,
     recovery_cursor: ?*RecoveryCursor = null,
@@ -163,7 +164,10 @@ pub const Worker = struct {
         acquired = false;
         if (!self.canContinue()) return error.InitialFkRetirementSliceExpired;
         const receipt = try contract.Receipt.fromUnlinkedIntent(intent.?, self.reporter_incarnation);
-        try self.callbacks.acknowledge(self.callbacks.ptr, try auth.SignedReceipt.sign(self.root, receipt));
+        var signed = try auth.SignedReceipt.sign(self.root, receipt);
+        var signature: auth.HexSignature = undefined;
+        if (self.pq_root) |key| try signed.addPqSignature(key, &signature);
+        try self.callbacks.acknowledge(self.callbacks.ptr, signed);
         try self.hit(.acknowledged);
         // O(1) proof lookup when enumerating actual trash. Publish this before
         // removing pending work, so a crash cannot strand unindexed garbage.
@@ -638,6 +642,10 @@ const TestOwner = struct {
         try std.testing.expect(!self.held);
         try std.testing.expect(!self.catalog_present or self.root_generation != signed.receipt.ticket.replica.root_generation);
         try signed.verify(self.worker.root.public_key);
+        if (self.worker.pq_root) |root| {
+            const public = (try signing.MLDSA87.KeyPair.generateDeterministic(root.seed)).public_key.toBytes();
+            try signed.verifyPqSignature(&public);
+        } else try signed.verifyPqSignature(null);
         self.ack_count += 1;
         self.last_reporter = signed.receipt.reporter_incarnation;
     }
@@ -734,6 +742,10 @@ test "FK retirement worker recovers every durable unlink and ACK crash boundary"
         // the reporter's process incarnation changes, root signing key does not.
         owner.fail_at = null;
         worker.reporter_incarnation += 1;
+        // An unlinked journal created by the old worker can be acknowledged
+        // after cutover, with the new process signing the same durable intent.
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(51))).public_key.toBytes();
+        worker.pq_root = .{ .root_incarnation = worker.root.root_incarnation, .seed = @splat(51), .key_id = signing.pqKeyId(&public) };
         try std.testing.expectEqual(@as(usize, 1), try worker.recover(8));
         try std.testing.expectEqual(@as(u64, 32), owner.last_reporter);
         try std.testing.expect(!owner.catalog_present);

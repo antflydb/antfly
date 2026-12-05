@@ -407,7 +407,11 @@ pub const job_state_delete_version: u16 = 264;
 /// Initial FK publication authenticates the submitting SQL command, and ordinary
 /// CREATE records backing-index name collisions before topology effects.
 pub const fenced_initial_create_version: u16 = 265;
-pub const current_version: u16 = fenced_initial_create_version;
+/// Members at this floor can validate and replay ML-DSA-87 SELinux approvals.
+pub const pq_selinux_version: u16 = 266;
+/// Members can persist ML-DSA-87 root enrollment and verify retirement proofs.
+pub const pq_store_root_version: u16 = 267;
+pub const current_version: u16 = pq_store_root_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;

@@ -30,7 +30,7 @@ const LinuxPolicy = @import("antfly_local_sources").system_catalog_domain.selinu
 pub const SelinuxEndpoint = struct {
     address: std.Io.net.UnixAddress,
     policy: *LinuxPolicy,
-    key: *const std.crypto.sign.Ed25519.KeyPair,
+    key: *const @import("antfly_local_sources").system_catalog_domain.security_labels.Signer,
 };
 
 pub const Config = struct {

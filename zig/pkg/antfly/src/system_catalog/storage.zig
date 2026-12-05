@@ -898,10 +898,45 @@ pub fn functionOverloads(a: std.mem.Allocator, txn: *docstore.DocStore.Txn, grou
 pub const SelinuxAuthorityState = struct {
     epoch: u64 = 0,
     active: ?domain.security_labels.KernelRelabel.Authority = null,
+    // Withdrawal clears the active verifier but preserves the algorithm floor.
+    require_mldsa87: bool = false,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "require_mldsa87") and !self.require_mldsa87;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try writer.beginObject();
+        try writer.objectField("epoch");
+        try writer.write(self.epoch);
+        try writer.objectField("active");
+        try writer.write(self.active);
+        if (self.require_mldsa87) {
+            try writer.objectField("require_mldsa87");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
 };
 
+test "SELinux authority state preserves the historical wire until ML-DSA enrollment" {
+    const PreviousState = struct { epoch: u64, active: ?struct { verifier: [32]u8, policy: domain.security_labels.KernelRelabel.Policy.Snapshot, epoch: u64 } };
+    const a = std.testing.allocator;
+    const key: domain.security_labels.Signer = .{ .ed25519 = try .generateDeterministic(@splat(11)) };
+    var authority = key.authority(.{ .digest = @splat(9), .sequence = 5 });
+    authority.epoch = 1;
+    const bytes = try std.json.Stringify.valueAlloc(a, SelinuxAuthorityState{ .epoch = 1, .active = authority }, .{});
+    defer a.free(bytes);
+    const legacy = try std.json.parseFromSlice(PreviousState, a, bytes, .{});
+    defer legacy.deinit();
+    try std.testing.expectEqual(authority.verifier, legacy.value.active.?.verifier);
+    const restored = try std.json.parseFromSlice(SelinuxAuthorityState, a, bytes, .{});
+    defer restored.deinit();
+    try std.testing.expect(!restored.value.require_mldsa87);
+}
+
 pub const SelinuxAuthorityUpdate = struct {
-    pub const max_bytes = 1024;
+    pub const max_bytes = 16 * 1024;
     incarnation: [16]u8,
     expected_epoch: u64,
     active: ?domain.security_labels.KernelRelabel.Authority,
@@ -910,23 +945,34 @@ pub const SelinuxAuthorityUpdate = struct {
         if (std.mem.allEqual(u8, &self.incarnation, 0) or self.expected_epoch == std.math.maxInt(u64))
             return error.InvalidCatalogMutation;
         if (self.active) |authority| {
-            const Key = std.crypto.sign.Ed25519.PublicKey;
             if (authority.epoch != 0 or std.mem.allEqual(u8, &authority.policy.digest, 0) or std.mem.allEqual(u8, &authority.verifier, 0))
                 return error.InvalidCatalogMutation;
-            _ = Key.fromBytes(authority.verifier) catch return error.InvalidCatalogMutation;
+            try authority.validateKey();
         }
     }
 };
 
+pub fn selinuxAuthorityKey(buf: []u8, group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:system_catalog:{d}:selinux-authority:v1", .{group});
+}
+
 pub fn readSelinuxAuthorityState(a: std.mem.Allocator, txn: anytype, group: u64) !SelinuxAuthorityState {
-    const key = try keyAlloc(a, group, "selinux-authority:v1");
-    defer a.free(key);
-    const bytes = txn.get(key) catch |err| return if (err == error.NotFound) .{} else err;
+    var buf: [96]u8 = undefined;
+    const bytes = txn.get(try selinuxAuthorityKey(&buf, group)) catch |err| return if (err == error.NotFound) .{} else err;
+    return decodeSelinuxAuthorityState(a, bytes);
+}
+
+pub fn decodeSelinuxAuthorityState(a: std.mem.Allocator, bytes: []const u8) !SelinuxAuthorityState {
     if (bytes.len > SelinuxAuthorityUpdate.max_bytes) return error.InvalidCatalogRecord;
     var parsed = try std.json.parseFromSlice(SelinuxAuthorityState, a, bytes, .{});
     defer parsed.deinit();
     if (parsed.value.epoch == 0) return error.InvalidCatalogRecord;
-    if (parsed.value.active) |authority| if (authority.epoch != parsed.value.epoch) return error.InvalidCatalogRecord;
+    if (parsed.value.active) |authority| {
+        if (authority.epoch != parsed.value.epoch or (parsed.value.require_mldsa87 and authority.mldsa87 == null))
+            return error.InvalidCatalogRecord;
+        authority.validateKey() catch return error.InvalidCatalogRecord;
+        if (authority.mldsa87 != null) parsed.value.require_mldsa87 = true;
+    }
     return parsed.value;
 }
 
@@ -940,13 +986,16 @@ pub fn applySelinuxAuthority(a: std.mem.Allocator, txn: anytype, group: u64, upd
     try update.validate();
     const previous = try readSelinuxAuthorityState(a, txn, group);
     if (previous.epoch != update.expected_epoch) return;
-    var next: SelinuxAuthorityState = .{ .epoch = previous.epoch + 1, .active = update.active };
-    if (next.active) |*authority| authority.epoch = next.epoch;
-    const key = try keyAlloc(a, group, "selinux-authority:v1");
-    defer a.free(key);
+    var next: SelinuxAuthorityState = .{ .epoch = previous.epoch + 1, .active = update.active, .require_mldsa87 = previous.require_mldsa87 };
+    if (next.active) |*authority| {
+        if (next.require_mldsa87 and authority.mldsa87 == null) return;
+        if (authority.mldsa87 != null) next.require_mldsa87 = true;
+        authority.epoch = next.epoch;
+    }
+    var buf: [96]u8 = undefined;
     const bytes = try std.json.Stringify.valueAlloc(a, next, .{});
     defer a.free(bytes);
-    try txn.put(key, bytes);
+    try txn.put(try selinuxAuthorityKey(&buf, group), bytes);
 }
 
 pub fn readMeta(alloc: std.mem.Allocator, txn: anytype, group_id: u64) !Meta {

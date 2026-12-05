@@ -210,7 +210,7 @@ pub fn mutateSqlCatalog(svc: anytype, alloc: std.mem.Allocator, context: operati
     try context.ensureActive();
     try catalog.validate(command);
     try @import("../metadata/service.zig").ensureSqlCatalogCapabilityWithContext(svc, context);
-    const label_version = if (command.sql_security_label) |label| @import("security_labels.zig").decoderVersion(label.selinux_approval != null) else null;
+    const label_version = if (command.sql_security_label) |label| @import("security_labels.zig").preparedDecoderVersion(label.selinux_approval) else null;
     if (label_version) |version| try @import("../metadata/service.zig").ensureSqlSecurityLabelCapabilityWithContext(svc, context, version);
     if (command.sql_collation_ddl != null) try @import("../metadata/service.zig").ensureSqlCollationCapabilityWithContext(svc, context);
     if (command.sql_subscription_ddl != null) {
@@ -908,7 +908,8 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (enroll and !context.setting_admin) return error.Forbidden;
     if (!enroll and input != .fk_initial_retirement_ack) return error.InvalidArgument;
     try context.ensureActive();
-    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.store_root_enrollment_version);
+    const pq = if (enroll) input.store_root_enroll.mldsa87 != null else input.fk_initial_retirement_ack.signed.mldsa87 != null;
+    const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, if (pq) protocol.pq_store_root_version else protocol.store_root_enrollment_version);
     try svc.ensureLinearizableReadWithContext(context);
     svc.lockCatalogMutation();
     var gate_held = true;
@@ -921,7 +922,7 @@ pub fn storeRootMutation(svc: anytype, alloc: std.mem.Allocator, context: operat
     alloc.free(checked);
     const bytes = if (enroll) try std.json.Stringify.valueAlloc(alloc, input.store_root_enroll, .{}) else try std.json.Stringify.valueAlloc(alloc, input.fk_initial_retirement_ack, .{});
     defer alloc.free(bytes);
-    if (bytes.len > 8192) return error.CatalogCommandTooLarge;
+    if (bytes.len > @import("../metadata/store_root_enrollment.zig").max_command_bytes) return error.CatalogCommandTooLarge;
     const command: storage.TransitionCommand = if (enroll) .{ .apply_store_root_enrollment = bytes } else .{ .ack_initial_fk_retirement = bytes };
     const receipt = try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, command);
     svc.unlockCatalogMutation();

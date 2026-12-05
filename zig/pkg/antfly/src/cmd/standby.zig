@@ -187,7 +187,9 @@ pub fn runArgv(alloc: std.mem.Allocator, io: std.Io, argv: []const []const u8) !
         }
         const bearer_token = try resolveRemoteBearerToken(alloc, parsed.options);
         defer if (bearer_token) |token| alloc.free(token);
-        var executor = antfly.common.http.StdHttpExecutor.init(alloc, .{});
+        var executor = antfly.common.http.StdHttpExecutor.init(alloc, .{
+            .tls_key_exchange = try @import("antfly_local_sources").cmd_cli_io.apiTlsKeyExchange(),
+        });
         defer executor.deinit();
         if (std.mem.eql(u8, parsed.command_args[0], "switchover")) {
             try runSwitchover(alloc, io, remote_url, parsed.command_args[1..], executor.executor(), .{

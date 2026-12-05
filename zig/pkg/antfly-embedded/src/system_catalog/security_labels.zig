@@ -20,6 +20,95 @@ const std = @import("std");
 const A = std.mem.Allocator;
 pub const max_providers = 32;
 pub const max_label_bytes = 64 * 1024;
+pub const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+const PqPublic = [MLDSA87.PublicKey.encoded_length]u8;
+const PqSignature = [MLDSA87.Signature.encoded_length]u8;
+const pq_context = "antfly/selinux-approval/v2/ml-dsa-87";
+
+pub const Signer = union(enum) {
+    ed25519: std.crypto.sign.Ed25519.KeyPair,
+    mldsa87: MLDSA87.KeyPair,
+
+    pub fn authority(self: *const Signer, policy: KernelRelabel.Policy.Snapshot) KernelRelabel.Authority {
+        return switch (self.*) {
+            .ed25519 => |*key| .{ .verifier = key.public_key.toBytes(), .policy = policy },
+            .mldsa87 => |*key| blk: {
+                const public = key.public_key.toBytes();
+                break :blk .{ .verifier = publicId(&public), .mldsa87 = public, .policy = policy };
+            },
+        };
+    }
+};
+
+fn publicId(public: *const PqPublic) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(pq_context);
+    hash.update(public);
+    return hash.finalResult();
+}
+
+fn writeApprovalFields(value: anytype, writer: anytype) @TypeOf(writer.*).Error!void {
+    try writer.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        if (comptime std.mem.eql(u8, name, "mldsa87")) {
+            if (value.mldsa87) |pq| {
+                try writer.objectField(name);
+                try writer.write(pq);
+            }
+        } else {
+            try writer.objectField(name);
+            try writer.write(@field(value, name));
+        }
+    }
+    try writer.endObject();
+}
+
+fn ApprovalFor(comptime Cut: type) type {
+    return struct {
+        const Self = @This();
+        cut: Cut,
+        signature: [64]u8,
+        mldsa87: ?PqSignature = null,
+
+        pub fn nativeJsonSkipField(self: Self, comptime name: []const u8) bool {
+            return std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null;
+        }
+
+        pub fn jsonStringify(self: Self, writer: anytype) @TypeOf(writer.*).Error!void {
+            try writeApprovalFields(self, writer);
+        }
+
+        pub fn sign(cut: Cut, key: anytype) !Self {
+            const digest = try cut.digest();
+            if (@TypeOf(key) == *const Signer or @TypeOf(key) == *Signer) return switch (key.*) {
+                .ed25519 => |*ed| .{ .cut = cut, .signature = (try ed.sign(&digest, null)).toBytes() },
+                .mldsa87 => |*pq| .{ .cut = cut, .signature = @splat(0), .mldsa87 = (try pq.signWithContext(&digest, null, pq_context)).toBytes() },
+            };
+            return .{ .cut = cut, .signature = (try key.sign(&digest, null)).toBytes() };
+        }
+
+        pub fn verify(self: Self, expected: Cut, verifier: [32]u8) !void {
+            return self.verifyWithKey(expected, verifier, null);
+        }
+
+        pub fn verifyWithKey(self: Self, expected: Cut, verifier: [32]u8, pq: ?PqPublic) !void {
+            if (!std.meta.eql(self.cut, expected)) return error.SelinuxAdmissionChanged;
+            const digest = try expected.digest();
+            if (pq) |public| {
+                if (!std.mem.eql(u8, &verifier, &publicId(&public)) or !std.mem.allEqual(u8, &self.signature, 0))
+                    return error.InvalidSelinuxApproval;
+                const signature = MLDSA87.Signature.fromBytes(self.mldsa87 orelse return error.InvalidSelinuxApproval) catch return error.InvalidSelinuxApproval;
+                const key = MLDSA87.PublicKey.fromBytes(public) catch return error.InvalidSelinuxApproval;
+                signature.verifyWithContext(&digest, key, pq_context) catch return error.InvalidSelinuxApproval;
+            } else {
+                if (self.mldsa87 != null) return error.InvalidSelinuxApproval;
+                const Ed = std.crypto.sign.Ed25519;
+                const key = Ed.PublicKey.fromBytes(verifier) catch return error.InvalidSelinuxApproval;
+                Ed.Signature.fromBytes(self.signature).verify(&digest, key) catch return error.InvalidSelinuxApproval;
+            }
+        }
+    };
+}
 pub const Class = enum { table, namespace, procedure };
 pub const Object = struct {
     incarnation: [16]u8,
@@ -47,8 +136,6 @@ pub const KernelRelabel = struct {
     proposed: ?[32]u8,
 
     pub const Digest = [32]u8;
-    const Signature = std.crypto.sign.Ed25519.Signature;
-    const PublicKey = std.crypto.sign.Ed25519.PublicKey;
 
     pub fn labelDigest(value: ?[]const u8) ?Digest {
         const label = value orelse return null;
@@ -101,7 +188,7 @@ pub const KernelRelabel = struct {
 
         pub const Snapshot = struct { digest: Digest, sequence: u32 };
 
-        pub fn approve(self: Policy, cut: KernelRelabel, peer: []const u8, previous: ?[]const u8, proposed: ?[]const u8, key: std.crypto.sign.Ed25519.KeyPair) !Approval {
+        pub fn approve(self: Policy, cut: KernelRelabel, peer: []const u8, previous: ?[]const u8, proposed: ?[]const u8, key: anytype) !Approval {
             if (peer.len == 0 or !std.meta.eql(labelDigest(peer), @as(?Digest, cut.subject)) or
                 !std.meta.eql(labelDigest(previous), cut.previous) or !std.meta.eql(labelDigest(proposed), cut.proposed))
                 return error.SelinuxAdmissionChanged;
@@ -117,9 +204,27 @@ pub const KernelRelabel = struct {
     /// independently of the wire approval. The subject digest is the only
     /// cut field attested exclusively by the trusted socket ingress.
     pub const Authority = struct {
-        verifier: [PublicKey.encoded_length]u8,
+        verifier: [32]u8,
         policy: Policy.Snapshot,
         epoch: u64 = 0,
+        mldsa87: ?PqPublic = null,
+
+        pub fn validateKey(self: @This()) !void {
+            if (self.mldsa87) |public| {
+                if (!std.mem.eql(u8, &self.verifier, &publicId(&public))) return error.InvalidCatalogMutation;
+                _ = MLDSA87.PublicKey.fromBytes(public) catch return error.InvalidCatalogMutation;
+            } else {
+                _ = std.crypto.sign.Ed25519.PublicKey.fromBytes(self.verifier) catch return error.InvalidCatalogMutation;
+            }
+        }
+
+        pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
+            return std.mem.eql(u8, name, "mldsa87") and self.mldsa87 == null;
+        }
+
+        pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try writeApprovalFields(self, writer);
+        }
 
         pub const CatalogCut = struct {
             object: Object,
@@ -131,7 +236,7 @@ pub const KernelRelabel = struct {
         };
 
         pub fn verify(self: Authority, catalog: CatalogCut, approval: Approval) !void {
-            try approval.verify(.{
+            try approval.verifyWithKey(.{
                 .object = catalog.object,
                 .catalog_revision = catalog.revision,
                 .command_nonce = catalog.nonce,
@@ -142,7 +247,7 @@ pub const KernelRelabel = struct {
                 .authority_epoch = self.epoch,
                 .previous = labelDigest(catalog.previous),
                 .proposed = labelDigest(catalog.proposed),
-            }, self.verifier);
+            }, self.verifier, self.mldsa87);
         }
     };
 
@@ -153,20 +258,7 @@ pub const KernelRelabel = struct {
         approve: *const fn (*anyopaque, A, Authority, Authority.CatalogCut) anyerror!Approval,
     };
 
-    pub const Approval = struct {
-        cut: KernelRelabel,
-        signature: [Signature.encoded_length]u8,
-
-        pub fn sign(cut: KernelRelabel, key: std.crypto.sign.Ed25519.KeyPair) !Approval {
-            return .{ .cut = cut, .signature = (try key.sign(&try cut.digest(), null)).toBytes() };
-        }
-
-        pub fn verify(self: Approval, expected: KernelRelabel, verifier: [PublicKey.encoded_length]u8) !void {
-            if (!std.meta.eql(self.cut, expected)) return error.SelinuxAdmissionChanged;
-            const key = PublicKey.fromBytes(verifier) catch return error.InvalidSelinuxApproval;
-            Signature.fromBytes(self.signature).verify(&try expected.digest(), key) catch return error.InvalidSelinuxApproval;
-        }
-    };
+    pub const Approval = ApprovalFor(KernelRelabel);
 };
 
 /// A default label computed at authenticated ingress for one exact CREATE.
@@ -184,9 +276,6 @@ pub const KernelCreate = struct {
     command: [32]u8,
     parent_label: [32]u8,
     child_label: [32]u8,
-
-    const Signature = std.crypto.sign.Ed25519.Signature;
-    const PublicKey = std.crypto.sign.Ed25519.PublicKey;
 
     fn digest(self: KernelCreate) ![32]u8 {
         try self.parent.validate();
@@ -211,20 +300,7 @@ pub const KernelCreate = struct {
         return result;
     }
 
-    pub const Approval = struct {
-        cut: KernelCreate,
-        signature: [Signature.encoded_length]u8,
-
-        pub fn sign(cut: KernelCreate, key: std.crypto.sign.Ed25519.KeyPair) !Approval {
-            return .{ .cut = cut, .signature = (try key.sign(&try cut.digest(), null)).toBytes() };
-        }
-
-        pub fn verify(self: Approval, expected: KernelCreate, verifier: [PublicKey.encoded_length]u8) !void {
-            if (!std.meta.eql(self.cut, expected)) return error.SelinuxAdmissionChanged;
-            const key = PublicKey.fromBytes(verifier) catch return error.InvalidSelinuxApproval;
-            Signature.fromBytes(self.signature).verify(&try expected.digest(), key) catch return error.InvalidSelinuxApproval;
-        }
-    };
+    pub const Approval = ApprovalFor(KernelCreate);
 };
 
 test "SELinux CREATE authorization binds parent, command and both labels" {
@@ -245,6 +321,21 @@ test "SELinux CREATE authorization binds parent, command and both labels" {
     const approval = try KernelCreate.Approval.sign(cut, key);
     const verifier = key.public_key.toBytes();
     try approval.verify(cut, verifier);
+    const pq_key: Signer = .{ .mldsa87 = try MLDSA87.KeyPair.generateDeterministic(@splat(35)) };
+    const pq_auth = pq_key.authority(.{ .digest = cut.policy, .sequence = cut.policy_sequence });
+    const pq_proof = try KernelCreate.Approval.sign(cut, &pq_key);
+    try pq_auth.validateKey();
+    try pq_proof.verifyWithKey(cut, pq_auth.verifier, pq_auth.mldsa87);
+    try std.testing.expectError(error.InvalidSelinuxApproval, pq_proof.verify(cut, verifier));
+    try std.testing.expectError(error.InvalidSelinuxApproval, approval.verifyWithKey(cut, pq_auth.verifier, pq_auth.mldsa87));
+    const pq_json = try std.json.Stringify.valueAlloc(std.testing.allocator, pq_proof, .{});
+    defer std.testing.allocator.free(pq_json);
+    const parsed = try std.json.parseFromSlice(KernelCreate.Approval, std.testing.allocator, pq_json, .{});
+    defer parsed.deinit();
+    try parsed.value.verifyWithKey(cut, pq_auth.verifier, pq_auth.mldsa87);
+    const legacy_json = try std.json.Stringify.valueAlloc(std.testing.allocator, approval, .{});
+    defer std.testing.allocator.free(legacy_json);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_json, "mldsa87") == null);
     var changed = cut;
     changed.parent.id += 1;
     try std.testing.expectError(error.SelinuxAdmissionChanged, approval.verify(changed, verifier));
@@ -575,6 +666,18 @@ test "SELinux catalog authority reconstructs the approval cut independently" {
         .proposed = null,
     };
     try authority.verify(catalog, approval);
+    const pq_signer: Signer = .{ .mldsa87 = try .generateDeterministic(@splat(63)) };
+    const pq_authority = pq_signer.authority(authority.policy);
+    const pq_approval = try KernelRelabel.Approval.sign(cut, &pq_signer);
+    try pq_authority.verify(catalog, pq_approval);
+    var corrupt = pq_approval;
+    corrupt.mldsa87.?[0] ^= 1;
+    try std.testing.expectError(error.InvalidSelinuxApproval, pq_authority.verify(catalog, corrupt));
+    corrupt = pq_approval;
+    corrupt.signature[0] = 1;
+    try std.testing.expectError(error.InvalidSelinuxApproval, pq_authority.verify(catalog, corrupt));
+    try std.testing.expectError(error.InvalidSelinuxApproval, pq_authority.verify(catalog, approval));
+    try std.testing.expectError(error.InvalidSelinuxApproval, authority.verify(catalog, pq_approval));
     var changed = catalog;
     changed.object.id += 1;
     try std.testing.expectError(error.SelinuxAdmissionChanged, authority.verify(changed, approval));

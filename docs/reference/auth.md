@@ -11,7 +11,7 @@ a self-hosted deployment.
 Local quickstarts disable authentication and bind to loopback. Docker examples
 keep the application listening on `0.0.0.0` inside the container but publish
 host ports on `127.0.0.1`. Do not remove that host binding until you have
-configured authentication and TLS termination at a trusted reverse proxy.
+configured authentication and TLS termination at a trusted reverse proxy. See the [post-quantum deployment guide](post-quantum-cryptography.md) for TLS group enforcement and signing-key migration.
 Metrics and auxiliary development services should also remain private.
 
 To enable built-in authentication, use `--auth true` or `"enable_auth": true`

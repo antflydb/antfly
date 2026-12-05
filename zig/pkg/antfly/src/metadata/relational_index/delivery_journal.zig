@@ -683,7 +683,7 @@ fn requireEnrollment(alloc: std.mem.Allocator, reader: anytype, group: u64, proo
     if (bytes.len > 1024) return error.InvalidCatalogRecord;
     var identity = try std.json.parseFromSlice(enrollment.Identity, alloc, bytes, .{});
     defer identity.deinit();
-    if (!std.meta.eql(identity.value, proof.identity)) return error.InvalidCatalogRecord;
+    if (!identity.value.matchesClaim(proof.identity)) return error.InvalidCatalogRecord;
 }
 pub const Counts = struct { sources: usize = 0, targets: usize = 0, completed: u16 = 0, source_rows: u64 = 0, target_rows: u64 = 0 };
 /// Complete forward checkpoint verification; online acceptance never scans the

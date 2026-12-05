@@ -80,6 +80,7 @@ def environment(url=None, **updates):
     env = os.environ.copy()
     for key in (
         "ANTFLY_AGENT_MODE",
+        "ANTFLY_TLS_KEY_EXCHANGE",
         "CODEX_THREAD_ID",
         "CLAUDECODE",
         "CURSOR_AGENT",
@@ -400,6 +401,9 @@ def check_review_regressions(binary):
             str(result.stderr),
         )
 
+
+def check_store_root_proofs(binary):
+    diagnostic = {"error": "enrollment fixture"}
     # Synthetic, deterministic storage identity. No private production state or
     # external crypto executable is needed. The product verifies the Ed25519
     # pair while loading the checkpoint, then signs and verifies the proof.
@@ -471,8 +475,56 @@ def check_review_regressions(binary):
                 str(enrolled.stderr),
             )
 
+        pq_arguments = [*arguments]
+        pq_arguments[2] = "prepare-pq-enrollment"
+        prepared, _ = invoke(binary, ["--no-agent", *pq_arguments], environment())
+        require(prepared.returncode == 0, str(prepared.stderr))
+        pq = json.loads(prepared.stdout)
+        require(len(pq["identity"]["pq_key_id"]) == 64, "missing PQ key identifier")
+        require(len(pq["mldsa87"]["signature"]) == 9254, "incomplete ML-DSA-87 proof")
+        proof.write_bytes(prepared.stdout)
+        for action, expected in [("enroll", pq), ("status", pq["identity"])]:
+            with server(diagnostic, status=500) as (url, calls):
+                result, _ = invoke(
+                    binary,
+                    ["--agent", "internal", "store-root", action, "--file", str(proof)],
+                    environment(url),
+                )
+            require(
+                len(calls) == 1 and json.loads(calls[0][2]) == expected,
+                f"{action} dropped PQ enrollment data: {result.stderr!r}",
+            )
+
+
+def check_tls_policy(binary):
+    with server(sql([])) as (url, calls):
+        for value, expected in (
+            ("", "InvalidAntflyTlsKeyExchange"),
+            ("unknown", "InvalidAntflyTlsKeyExchange"),
+            ("require_hybrid", "TlsKeyExchangePolicyMismatch"),
+            ("require_mlkem1024", "TlsKeyExchangePolicyMismatch"),
+        ):
+            result, _ = invoke(
+                binary,
+                ["--agent", "sql", "--url", url, "--statement", "SELECT 1"],
+                environment(ANTFLY_TLS_KEY_EXCHANGE=value),
+            )
+            require(
+                result.returncode != 0 and expected.encode() in result.stderr,
+                str(result.stderr),
+            )
+            require(not calls, "TLS policy allowed a plaintext request")
+
+        result, _ = invoke(
+            binary,
+            ["sql", "--statement", "SELECT 1"],
+            environment(url, ANTFLY_TLS_KEY_EXCHANGE="compatible"),
+        )
+        require(result.returncode == 0 and len(calls) == 1, str(result.stderr))
+
 
 def run(binary):
+    check_tls_policy(binary)
     report = []
     # Token counts are measured only when a tokenizer is installed. Never use a
     # byte/4 heuristic as if it measured an agent's end-to-end token use.
@@ -1117,6 +1169,7 @@ def run(binary):
 
     check_sync_publication_errors(binary)
     check_review_regressions(binary)
+    check_store_root_proofs(binary)
 
     child = subprocess.Popen(
         [binary, "--agent", "capabilities"],

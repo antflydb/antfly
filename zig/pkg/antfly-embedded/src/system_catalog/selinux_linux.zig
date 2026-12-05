@@ -98,7 +98,7 @@ pub const LinuxPolicy = struct {
     pub const Connection = struct {
         policy: *LinuxPolicy,
         socket: c_int,
-        key: *const std.crypto.sign.Ed25519.KeyPair,
+        key: *const labels.Signer,
 
         pub fn ingress(self: *Connection) labels.KernelRelabel.Ingress {
             return .{ .ptr = self, .approve = approve };
@@ -106,7 +106,8 @@ pub const LinuxPolicy = struct {
 
         fn approve(ptr: *anyopaque, allocator: std.mem.Allocator, authority: labels.KernelRelabel.Authority, cut: labels.KernelRelabel.Authority.CatalogCut) !labels.KernelRelabel.Approval {
             const self: *Connection = @ptrCast(@alignCast(ptr));
-            if (!std.mem.eql(u8, &authority.verifier, &self.key.public_key.toBytes())) return error.InvalidSelinuxApproval;
+            const signer = self.key.authority(authority.policy);
+            if (!std.mem.eql(u8, &authority.verifier, &signer.verifier) or !std.meta.eql(authority.mldsa87, signer.mldsa87)) return error.InvalidSelinuxApproval;
             const actual = try self.policy.currentPolicy();
             if (!std.meta.eql(actual, authority.policy)) return error.SelinuxAdmissionChanged;
             return self.policy.approveRelabel(allocator, self.socket, .{
@@ -120,7 +121,7 @@ pub const LinuxPolicy = struct {
                 .authority_epoch = authority.epoch,
                 .previous = labels.KernelRelabel.labelDigest(cut.previous),
                 .proposed = labels.KernelRelabel.labelDigest(cut.proposed),
-            }, cut.previous, cut.proposed, self.key.*);
+            }, cut.previous, cut.proposed, self.key);
         }
     };
 
@@ -135,7 +136,7 @@ pub const LinuxPolicy = struct {
         cut: labels.KernelRelabel,
         previous: ?[]const u8,
         proposed: ?[]const u8,
-        key: std.crypto.sign.Ed25519.KeyPair,
+        key: anytype,
     ) !labels.KernelRelabel.Approval {
         const peer = try self.peerContext(allocator, socket);
         defer allocator.free(peer);
@@ -262,10 +263,11 @@ test "live SELinux authorizes a Unix peer and rejects invalid or denied table la
     const accepted = try listener.accept(io);
     defer accepted.close(io);
 
-    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(19));
-    var connection: LinuxPolicy.Connection = .{ .policy = &policy, .socket = accepted.socket.handle, .key = &key };
+    const signer: labels.Signer = .{ .mldsa87 = try .generateDeterministic(@splat(19)) };
+    var connection: LinuxPolicy.Connection = .{ .policy = &policy, .socket = accepted.socket.handle, .key = &signer };
     const ingress = connection.ingress();
-    const authority: labels.KernelRelabel.Authority = .{ .verifier = key.public_key.toBytes(), .policy = generation, .epoch = 3 };
+    var authority = signer.authority(generation);
+    authority.epoch = 3;
     var cut: labels.KernelRelabel.Authority.CatalogCut = .{
         .object = .{ .incarnation = @splat(4), .database_id = 1, .class = .table, .id = 2 },
         .revision = 3,

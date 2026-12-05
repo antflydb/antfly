@@ -31,6 +31,18 @@ pub fn decoderVersion(kernel: bool) u16 {
     return if (kernel) protocol.sql_selinux_approval_version else protocol.sql_security_labels_version;
 }
 
+pub fn preparedDecoderVersion(approval: ?labels.KernelRelabel.Approval) u16 {
+    if (approval) |proof| if (proof.mldsa87 != null) return @import("../metadata/topology_protocol.zig").pq_selinux_version;
+    return decoderVersion(approval != null);
+}
+
+pub fn approvalWireDecoderVersion(approval: ?labels.KernelRelabel.Approval, bytes: []const u8) u16 {
+    const typed = preparedDecoderVersion(approval);
+    if (typed == decoderVersion(true) and @import("../metadata/schema_reader_wire.zig").requiresMldsa87(bytes))
+        return @import("../metadata/topology_protocol.zig").pq_selinux_version;
+    return typed;
+}
+
 pub fn applyAuthorityUpdate(a: A, txn: *local.storage_docstore.DocStore.Txn, group: u64, incarnation: [16]u8, bytes: []const u8) !void {
     const Update = storage.SelinuxAuthorityUpdate;
     if (bytes.len > Update.max_bytes) return error.InvalidMetadataTransitionEncoding;

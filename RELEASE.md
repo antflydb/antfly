@@ -5,6 +5,8 @@ image, and SDKs from tags. The intended long-term shape is that each supported
 OS, architecture, and libc ABI is built once and every downstream channel
 consumes those same archives.
 
+For the signing dependencies and acceptance checks for image signatures and build provenance, see the [post-quantum migration inventory](docs/reference/post-quantum-cryptography.md#external-signing-dependencies).
+
 ## Main-line package versions
 
 `main` prepares the 0.4 release line. First-party TypeScript packages, Python

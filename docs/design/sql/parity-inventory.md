@@ -219,6 +219,9 @@ and start with the replacement signing seed and policy. To withdraw trust,
 remove the SELinux socket and seed configuration and set
 `ANTFLY_PGWIRE_SELINUX_WITHDRAW_EPOCH` to the current epoch. Startup checks the
 durable result, and an epoch mismatch leaves the existing verifier intact.
+Migration from Ed25519 requires a fresh ML-DSA-87 seed and metadata protocol
+266. The stored algorithm floor survives withdrawal and snapshot recovery.
+See the [pgwire signer configuration](../../../zig/pkg/antfly/src/pgwire/README.md#selinux-approval-signer).
 `--gate` requires `--evidence`; it cannot narrow the release gate. A family report
 used with `--release` still checks every original ID.
 Release checking fails while any case is unresolved or deferred. Once all cases

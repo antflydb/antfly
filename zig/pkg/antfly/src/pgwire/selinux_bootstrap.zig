@@ -59,17 +59,21 @@ pub const Control = union(enum) {
 /// Owns the process-local signer and socket name until pgwire has shut down.
 pub const Owner = struct {
     policy: LinuxPolicy,
-    key: Key,
+    key: domain.security_labels.Signer,
+    // Compare public keys before migration without retaining a second private key.
+    legacy_verifier_from_seed: ?[32]u8,
     name: [std.Io.net.UnixAddress.max_len]u8,
     name_len: usize,
 
     pub fn fromEnvironment(io: std.Io, alloc: std.mem.Allocator, env: *const std.process.Environ.Map) !?Owner {
         const name = env.get("ANTFLY_PGWIRE_SELINUX_SOCKET");
         const seed = env.get("ANTFLY_PGWIRE_SELINUX_SEED_FILE");
-        if (name == null and seed == null) return null;
+        const pq_seed = env.get("ANTFLY_PGWIRE_SELINUX_MLDSA87_SEED_FILE");
+        if (seed != null and pq_seed != null) return error.InvalidPgwireConfig;
+        if (name == null and seed == null and pq_seed == null) return null;
         if (comptime builtin.os.tag != .linux or !builtin.link_libc) return error.SelinuxUnavailable;
         const socket = name orelse return error.InvalidPgwireConfig;
-        const path = seed orelse return error.InvalidPgwireConfig;
+        const path = pq_seed orelse seed orelse return error.InvalidPgwireConfig;
         if (socket.len == 0 or socket.len >= std.Io.net.UnixAddress.max_len or
             std.mem.indexOfScalar(u8, socket, 0) != null or !std.fs.path.isAbsolute(path))
             return error.InvalidPgwireConfig;
@@ -81,7 +85,8 @@ pub const Owner = struct {
         errdefer policy.deinit();
         var result: Owner = .{
             .policy = policy,
-            .key = try Key.generateDeterministic(seed_bytes),
+            .key = if (pq_seed != null) .{ .mldsa87 = try .generateDeterministic(seed_bytes) } else .{ .ed25519 = try Key.generateDeterministic(seed_bytes) },
+            .legacy_verifier_from_seed = if (pq_seed != null) try ed25519Verifier(seed_bytes) else null,
             .name = undefined,
             .name_len = socket.len + 1,
         };
@@ -95,12 +100,29 @@ pub const Owner = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.key));
     }
 
-    pub fn authority(self: *Owner) !domain.security_labels.KernelRelabel.Authority {
-        return .{ .verifier = self.key.public_key.toBytes(), .policy = try self.policy.currentPolicy() };
+    fn ed25519Verifier(seed: [Key.seed_length]u8) ![32]u8 {
+        var key = try Key.generateDeterministic(seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+        return key.public_key.toBytes();
+    }
+
+    fn validateSigner(self: *const Owner, state: storage.SelinuxAuthorityState) !void {
+        if (state.require_mldsa87 and self.key == .ed25519) return error.SelinuxAdmissionChanged;
+        if (self.legacy_verifier_from_seed) |verifier| {
+            if (state.active) |active| {
+                if (active.mldsa87 == null and std.mem.eql(u8, &active.verifier, &verifier))
+                    return error.InvalidPgwireConfig;
+            }
+        }
+    }
+
+    pub fn authority(self: *Owner, state: storage.SelinuxAuthorityState) !domain.security_labels.KernelRelabel.Authority {
+        try self.validateSigner(state);
+        return self.key.authority(try self.policy.currentPolicy());
     }
 
     pub fn endpoint(self: *Owner, state: storage.SelinuxAuthorityState) !server.SelinuxEndpoint {
-        var expected = try self.authority();
+        var expected = try self.authority(state);
         expected.epoch = state.epoch;
         if (state.epoch == 0 or !std.meta.eql(state.active, @as(?@TypeOf(expected), expected)))
             return error.SelinuxAdmissionChanged;
@@ -155,4 +177,36 @@ test "SELinux startup signer requires an exactly sized private seed file" {
     for ([_][]const u8{ "readable", "truncated", "zero" }) |name| {
         try std.testing.expectError(error.InvalidPgwireConfig, Fixture.read(base, name, &actual));
     }
+}
+
+test "SELinux signer rotation needs a fresh PQ seed and the matching durable epoch" {
+    const old_seed: [Key.seed_length]u8 = @splat(31);
+    const new_seed: [Key.seed_length]u8 = @splat(32);
+    const policy: domain.security_labels.KernelRelabel.Policy.Snapshot = .{ .digest = @splat(4), .sequence = 1 };
+    const previous_key: domain.security_labels.Signer = .{ .ed25519 = try .generateDeterministic(old_seed) };
+    var state: storage.SelinuxAuthorityState = .{ .epoch = 7, .active = previous_key.authority(policy) };
+    state.active.?.epoch = state.epoch;
+    var owner: Owner = .{
+        .policy = undefined,
+        .key = .{ .mldsa87 = try .generateDeterministic(old_seed) },
+        .legacy_verifier_from_seed = try Owner.ed25519Verifier(old_seed),
+        .name = undefined,
+        .name_len = 0,
+    };
+    try std.testing.expectError(error.InvalidPgwireConfig, owner.validateSigner(state));
+    owner.key = .{ .mldsa87 = try .generateDeterministic(new_seed) };
+    owner.legacy_verifier_from_seed = try Owner.ed25519Verifier(new_seed);
+    try owner.validateSigner(state);
+    const desired = owner.key.authority(policy);
+    const rotate: Control = .{ .rotate = state.epoch };
+    const ordinary_start: Control = .none;
+    try std.testing.expectEqual(@as(?u64, null), try ordinary_start.expectedUpdate(state, desired));
+    try std.testing.expectEqual(@as(?u64, 7), try rotate.expectedUpdate(state, desired));
+    try std.testing.expectError(error.SelinuxAdmissionChanged, (Control{ .rotate = 6 }).expectedUpdate(state, desired));
+    state = .{ .epoch = 8, .require_mldsa87 = true, .active = desired };
+    state.active.?.epoch = state.epoch;
+    try std.testing.expectEqual(@as(?u64, null), try rotate.expectedUpdate(state, desired));
+    try owner.validateSigner(state);
+    owner.key = previous_key;
+    try std.testing.expectError(error.SelinuxAdmissionChanged, owner.validateSigner(state));
 }
