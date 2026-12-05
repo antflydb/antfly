@@ -18178,5 +18178,5 @@ extern "C" __global__ void termite_pack_batched_bf16_matrices(
 }
 // tile-codegen:end tensor.layout.direct.45 family
 
-// tile-codegen:begin sampling.categorical.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-// tile-codegen:end sampling.categorical.0 family
+// tile-codegen:begin sampling.categorical family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:end sampling.categorical family
