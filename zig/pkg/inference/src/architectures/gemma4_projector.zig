@@ -419,7 +419,7 @@ pub fn encodeProjectedVideoWithBudget(
                 const patches = try std.math.mul(usize, cfg.maxPatchCount(), capacity);
                 const ingress_bytes = try std.math.mul(usize, patches, bytes_per_patch);
                 const scratch = try std.math.add(usize, ingress_bytes, try imageScratchBytes(cfg, patches));
-                if (capacity > 2) if (run_budget) |budget| {
+                if (four_frames) if (run_budget) |budget| {
                     const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = scratch, .scratch_tier = .backend };
                     budget.reserveEstimate(estimate) catch continue;
                     batch_charge = estimate;
