@@ -27,7 +27,7 @@ from safetensors.torch import load_file, save_file
 
 def norm(x, gamma=None):
     x = x.float()
-    result = x * (x.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+    result = x * (x.square().mean(-1, keepdim=True) + 1e-6).pow(-0.5)
     return (result if gamma is None else result * gamma.float()).bfloat16()
 
 
