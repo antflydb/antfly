@@ -13,7 +13,9 @@
       "--ignore-eos",
       "--temp",
       "0"
-    ]
+    ],
+    "native_eog": "Greedy scores keep EOG eligible; the worker returns the requested number of IDs.",
+    "pinned_eog": "Stock completion --ignore-eos appends negative-infinity logit bias for every EOG ID."
   },
   "native": {
     "worker_sha256": "b175bfb0cdf25a92a4178d08c5634515c4fae7e8869efb5c29e6b9b6d75ef414",
