@@ -758,11 +758,20 @@ pub const DecoderAttentionWeights = struct {
         const sin = try self.allocator.alloc(f32, table_size);
         defer self.allocator.free(sin);
         const round = @import("antfly_tile").fexpr.roundBf16Value;
+        const cuda_source = arithmetic.cudaActive(cb);
+        const registered = if (cuda_source)
+            @import("diffusion_gemma_rotary.zig").registeredFrequencies(self.original_rope_theta, self.frequency_dim, self.rotary_dim)
+        else
+            null;
         for (0..half) |lane| {
-            const inv_freq: f32 = if (lane < self.rotary_dim / 2)
-                if (mps_reference.active() or arithmetic.cudaActive(cb)) 1 / @as(f32, @floatCast(std.math.pow(f64, self.original_rope_theta, @as(f64, @floatFromInt(2 * lane)) / @as(f64, @floatFromInt(self.frequency_dim))))) else 1 / std.math.pow(f32, self.theta, @as(f32, @floatFromInt(2 * lane)) / @as(f32, @floatFromInt(self.rotary_dim)))
+            const inv_freq: f32 = if (lane >= self.rotary_dim / 2)
+                0
+            else if (registered) |words|
+                @bitCast(words[lane])
+            else if (mps_reference.active() or cuda_source)
+                1 / @as(f32, @floatCast(std.math.pow(f64, self.original_rope_theta, @as(f64, @floatFromInt(2 * lane)) / @as(f64, @floatFromInt(self.frequency_dim)))))
             else
-                0;
+                1 / std.math.pow(f32, self.theta, @as(f32, @floatFromInt(2 * lane)) / @as(f32, @floatFromInt(self.rotary_dim)));
             for (0..rows) |row| {
                 const angle = @as(f32, @floatFromInt(try std.math.add(usize, offset, row))) * inv_freq;
                 const lo = row * self.dim + lane;
