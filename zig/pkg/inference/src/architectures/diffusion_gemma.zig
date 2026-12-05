@@ -16,6 +16,7 @@
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
+pub const arithmetic = @import("diffusion_gemma_arithmetic.zig");
 const mps_reference = @import("diffusion_gemma_mps_reference.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const stores = @import("../models/tensor_store.zig");
@@ -62,7 +63,7 @@ pub const SelfConditioning = struct {
     pub fn forward(self: SelfConditioning, cb: *const ops.ComputeBackend, embeddings: CT, soft_embeddings: ?CT, rows: usize) !CT {
         if (rows == 0 or self.width == 0 or self.intermediate == 0) return error.InvalidShape;
         const signal = soft_embeddings orelse return self.postNorm(cb, embeddings);
-        const normalized = try publishBf16(cb, try mps_reference.rmsNorm(cb, signal, self.pre_norm, self.width, self.epsilon));
+        const normalized = try publishBf16(cb, try arithmetic.rmsNorm(cb, signal, self.pre_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const projected = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, rows, self.width, self.intermediate);
         defer cb.free(projected);
@@ -72,7 +73,7 @@ pub const SelfConditioning = struct {
     }
 
     fn postNorm(self: SelfConditioning, cb: *const ops.ComputeBackend, input: CT) !CT {
-        return (try mps_reference.rmsNormBare(cb, input, self.width, self.epsilon)) orelse error.UnsupportedBackendOp;
+        return (try arithmetic.rmsNormBare(cb, input, self.width, self.epsilon)) orelse error.UnsupportedBackendOp;
     }
 };
 
@@ -86,7 +87,7 @@ fn publishBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
 }
 
 fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
-    const pair = try mps_reference.linearPair(cb, normalized, gate, up, rows, width, intermediate);
+    const pair = try arithmetic.linearPair(cb, normalized, gate, up, rows, width, intermediate);
     defer cb.free(pair.first);
     defer cb.free(pair.second);
     const gate_bf16 = try roundBf16(cb, pair.first);
@@ -101,7 +102,7 @@ fn gatedGeluDown(cb: *const ops.ComputeBackend, gate: CT, up: CT, down: CT, rows
     defer cb.free(activated);
     const product = try publishBf16(cb, try cb.multiply(activated, up));
     defer cb.free(product);
-    return publishBf16(cb, try mps_reference.linear(cb, product, down, rows, intermediate, width));
+    return publishBf16(cb, try arithmetic.linear(cb, product, down, rows, intermediate, width));
 }
 
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
@@ -222,7 +223,7 @@ const ExpertMatrix = struct {
 };
 
 pub fn cudaReferenceExpertMixEnabled() bool {
-    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_EXPERT_MIX");
+    return (arithmetic.cudaEnabled() or @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_EXPERT_MIX"));
 }
 
 fn sumCudaExpertRanks(contributions: []const f32, result: []f32, rows: usize, width: usize) void {
@@ -317,7 +318,7 @@ pub const RoutedExperts = struct {
             const pair = pair: {
                 const weights = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 1);
                 defer cb.free(weights);
-                break :pair try publishBf16(cb, try mps_reference.linear(cb, input, weights, rows, width, self.gate_up.rows));
+                break :pair try publishBf16(cb, try arithmetic.linear(cb, input, weights, rows, width, self.gate_up.rows));
             };
             defer cb.free(pair);
             const gate = try cb.sliceLastDim(pair, 0, inner);
@@ -339,7 +340,7 @@ pub const RoutedExperts = struct {
         const count = try std.math.mul(usize, routes.rows, routes.top_k);
         if (routes.rows == 0 or routes.top_k == 0 or shape[0] != routes.rows or shape[1] != width or routes.expert_ids.len != count or routes.route_weights.len != count) return error.InvalidShape;
         for (routes.expert_ids) |expert| if (expert >= self.experts) return error.InvalidMoeConfig;
-        const normalized = try mps_reference.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
+        const normalized = try arithmetic.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
         defer cb.free(normalized);
         const input = try cb.toFloat32(normalized, allocator);
         defer allocator.free(input);
@@ -382,7 +383,7 @@ pub const RoutedExperts = struct {
         }
         const sum = try cb.fromFloat32Shape(result, &.{ @intCast(routes.rows), @intCast(width) });
         defer cb.free(sum);
-        const post = try mps_reference.rmsNorm(cb, sum, self.post_norm, width, self.epsilon);
+        const post = try arithmetic.rmsNorm(cb, sum, self.post_norm, width, self.epsilon);
         defer cb.free(post);
         return roundBf16(cb, post);
     }
@@ -565,7 +566,7 @@ pub const LayerFeedForward = struct {
     }
 
     pub fn attentionResidual(self: LayerFeedForward, cb: *const ops.ComputeBackend, input: CT, attention: CT) !CT {
-        const normalized = try mps_reference.rmsNorm(cb, attention, self.attention_norm, self.width, self.epsilon);
+        const normalized = try arithmetic.rmsNorm(cb, attention, self.attention_norm, self.width, self.epsilon);
         defer cb.free(normalized);
         const rounded = try roundBf16(cb, normalized);
         defer cb.free(rounded);
@@ -577,7 +578,7 @@ pub const LayerFeedForward = struct {
     pub fn routerLogits(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
         const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
-        const normalized = (try mps_reference.rmsNormBare(cb, residual, self.width, self.epsilon)) orelse return error.UnsupportedBackendOp;
+        const normalized = (try arithmetic.rmsNormBare(cb, residual, self.width, self.epsilon)) orelse return error.UnsupportedBackendOp;
         defer cb.free(normalized);
         const norm_bf16 = try roundBf16(cb, normalized);
         defer cb.free(norm_bf16);
@@ -594,7 +595,7 @@ pub const LayerFeedForward = struct {
         defer cb.free(scaled);
         const scaled_bf16 = try roundBf16(cb, scaled);
         defer cb.free(scaled_bf16);
-        const logits = try mps_reference.linear(cb, scaled_bf16, self.router_weight, @intCast(dims[0]), self.width, self.experts);
+        const logits = try arithmetic.linear(cb, scaled_bf16, self.router_weight, @intCast(dims[0]), self.width, self.experts);
         defer cb.free(logits);
         return roundBf16(cb, logits);
     }
@@ -608,7 +609,7 @@ pub const LayerFeedForward = struct {
         const allocator = self.allocator;
         const routes = if (self.experts == 128 and self.top_k == 8) selected: {
             const cuda_router = @import("build_options").enable_cuda and cb.kind() == .cuda and
-                @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_ROUTER");
+                (arithmetic.cudaEnabled() or @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE_ROUTER"));
             const probs = if (cuda_router)
                 try @import("../ops/cuda/cuda_compute.zig").persistentRowSoftmaxF32(cb, logits, self.experts)
             else
@@ -665,18 +666,18 @@ pub const LayerFeedForward = struct {
     pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
         const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
-        const normalized = try publishBf16(cb, try mps_reference.rmsNorm(cb, residual, self.pre_norm, self.width, self.epsilon));
+        const normalized = try publishBf16(cb, try arithmetic.rmsNorm(cb, residual, self.pre_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const dense = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, @intCast(dims[0]), self.width, self.intermediate);
         defer cb.free(dense);
-        return publishBf16(cb, try mps_reference.rmsNorm(cb, dense, self.shared_post_norm, self.width, self.epsilon));
+        return publishBf16(cb, try arithmetic.rmsNorm(cb, dense, self.shared_post_norm, self.width, self.epsilon));
     }
 
     pub fn finish(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT, shared: CT, routed_post_norm: CT, side: Side) !CT {
         const branches = try publishBf16(cb, try cb.add(shared, routed_post_norm));
         defer cb.free(branches);
         const scale = if (side == .encoder) self.encoder_scale else self.decoder_scale;
-        const normalized = try publishBf16(cb, try mps_reference.rmsNorm(cb, branches, self.post_norm, self.width, self.epsilon));
+        const normalized = try publishBf16(cb, try arithmetic.rmsNorm(cb, branches, self.post_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const sum = try publishBf16(cb, try cb.residualAdd(residual, normalized));
         defer cb.free(sum);
@@ -745,7 +746,7 @@ pub const DecoderAttentionWeights = struct {
         const width = heads * self.dim;
         const lanes = try cb.primReshape(input, &.{ @intCast(rows * heads), self.dim });
         defer cb.free(lanes);
-        const scaled = try publishBf16(cb, try mps_reference.rmsNorm(cb, lanes, norm, self.dim, self.epsilon));
+        const scaled = try publishBf16(cb, try arithmetic.rmsNorm(cb, lanes, norm, self.dim, self.epsilon));
         defer cb.free(scaled);
         // The reference stores cos/sin, each product, and the sum in BF16.
         // Global attention pairs the two physical head halves even when
@@ -759,7 +760,7 @@ pub const DecoderAttentionWeights = struct {
         const round = @import("antfly_tile").fexpr.roundBf16Value;
         for (0..half) |lane| {
             const inv_freq: f32 = if (lane < self.rotary_dim / 2)
-                if (mps_reference.active()) 1 / @as(f32, @floatCast(std.math.pow(f64, self.original_rope_theta, @as(f64, @floatFromInt(2 * lane)) / @as(f64, @floatFromInt(self.frequency_dim))))) else 1 / std.math.pow(f32, self.theta, @as(f32, @floatFromInt(2 * lane)) / @as(f32, @floatFromInt(self.rotary_dim)))
+                if (mps_reference.active() or arithmetic.cudaActive(cb)) 1 / @as(f32, @floatCast(std.math.pow(f64, self.original_rope_theta, @as(f64, @floatFromInt(2 * lane)) / @as(f64, @floatFromInt(self.frequency_dim))))) else 1 / std.math.pow(f32, self.theta, @as(f32, @floatFromInt(2 * lane)) / @as(f32, @floatFromInt(self.rotary_dim)))
             else
                 0;
             for (0..rows) |row| {
@@ -821,7 +822,7 @@ pub const DecoderAttentionWeights = struct {
                 } })) orelse error.SourceArithmeticUnavailable;
             }
         }
-        return publishBf16(cb, try mps_reference.linear(cb, hidden, weight, rows, width, columns));
+        return publishBf16(cb, try arithmetic.linear(cb, hidden, weight, rows, width, columns));
     }
 
     fn projectQuery(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, position_offset: usize) !CT {
@@ -849,7 +850,7 @@ pub const DecoderAttentionWeights = struct {
         defer if (self.v != null) cb.free(v_raw);
         const v_heads = try cb.primReshape(v_raw, &.{ @intCast(rows * self.kv_heads), self.dim });
         defer cb.free(v_heads);
-        const v_norm = try publishBf16(cb, (try mps_reference.rmsNormBare(cb, v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp);
+        const v_norm = try publishBf16(cb, (try arithmetic.rmsNormBare(cb, v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp);
         defer cb.free(v_norm);
         const key = try headMajor(cb, k_rot, rows, self.kv_heads, self.dim);
         errdefer cb.free(key);
@@ -972,7 +973,7 @@ pub const Layer = struct {
 
     fn forwardWithVision(self: Layer, cb: *const ops.ComputeBackend, input: CT, cache: *EncoderLayerCache, side: LayerFeedForward.Side, control: ?*const Control, vision: VisionSpans) !CT {
         if (control) |c| try c.check();
-        const norm = try mps_reference.rmsNorm(cb, input, self.input_norm, self.ffn.width, self.ffn.epsilon);
+        const norm = try arithmetic.rmsNorm(cb, input, self.input_norm, self.ffn.width, self.ffn.epsilon);
         defer cb.free(norm);
         const hidden = try roundBf16(cb, norm);
         defer cb.free(hidden);
@@ -1027,7 +1028,7 @@ fn projectAttentionOutput(cb: *const ops.ComputeBackend, query: CT, mixed: CT, o
     if (width != weight_shape[1]) return error.InvalidShape;
     const flat = try cb.primReshape(mixed, &.{ query_shape[1], width });
     defer cb.free(flat);
-    return publishBf16(cb, try mps_reference.linear(cb, flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0])));
+    return publishBf16(cb, try arithmetic.linear(cb, flat, output_weight, @intCast(query_shape[1]), @intCast(width), @intCast(weight_shape[0])));
 }
 
 pub const VisionPrompt = struct {
@@ -1098,6 +1099,7 @@ const CausalTextMask = struct {
 };
 
 pub fn cudaBf16AttentionEnabled() bool {
+    if (arithmetic.cudaEnabled()) return true;
     const selected = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_BF16_ATTENTION") orelse return false;
     return std.mem.eql(u8, selected, "1");
 }
@@ -1147,7 +1149,7 @@ fn attendJoined(cb: *const ops.ComputeBackend, query: CT, key: CT, value: CT, ca
 
 fn attentionProbabilities(cb: *const ops.ComputeBackend, scores: CT, width: u32, heads: i64, rows: i64) !CT {
     const probabilities = if (@import("build_options").enable_cuda and cb.kind() == .cuda and width <= 1024 and
-        @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX"))
+        (arithmetic.cudaEnabled() or @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX")))
         try @import("../ops/cuda/cuda_compute.zig").persistentRowSoftmaxF32(cb, scores, width)
     else
         try mps_reference.softmax(cb, scores, width, heads, rows);
@@ -1174,7 +1176,7 @@ fn compareCudaAttentionProducts(cb: *const ops.ComputeBackend, directory: []cons
         const query = try fixtureTensor(&reader, cb, "attn_q");
         defer cb.free(query);
         const q = (try cb.tensorShapeFixed(3, query)).?;
-        if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX")) {
+        if ((arithmetic.cudaEnabled() or @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WARP_ATTENTION_SOFTMAX"))) {
             const scores = try fixtureTensor(&reader, cb, "masked_scores");
             defer cb.free(scores);
             const dims = (try cb.tensorShapeFixed(3, scores)).?;
@@ -1952,14 +1954,14 @@ pub const TextModel = struct {
             if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .decoder, i);
         }
         if (control) |c| try c.check();
-        const norm = try mps_reference.rmsNorm(cb, hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps);
+        const norm = try arithmetic.rmsNorm(cb, hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps);
         defer cb.free(norm);
         const rounded = try roundBf16(cb, norm);
         defer cb.free(rounded);
         // Each full-canvas F32 tensor is 256 MiB. Release each intermediate
         // after its last consumer so the backend can reuse the allocation.
         const input = input: {
-            const logits = try publishBf16(cb, try mps_reference.linear(cb, rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size));
+            const logits = try publishBf16(cb, try arithmetic.linear(cb, rounded, self.embedding, ids.len, self.cfg.hidden_size, self.cfg.vocab_size));
             defer cb.free(logits);
             break :input try scaled(cb, logits, 1.0 / self.cfg.final_logit_softcapping);
         };

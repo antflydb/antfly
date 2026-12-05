@@ -24833,7 +24833,7 @@ const SourceRmsGeometry = struct {
 
     fn resolve(value: Shape, multiprocessors: i32, threads_per_sm: u32) !SourceRmsGeometry {
         switch (value.width) {
-            64, 256, 512, 768, 1024, 1536 => {},
+            64, 256, 512, 768, 1024, 1536, 2816 => {},
             else => return error.UnsupportedSourceArithmeticGeometry,
         }
         const reference_rows = if (value.reference_rows_per_batch == 0) value.rows else value.reference_rows_per_batch;
