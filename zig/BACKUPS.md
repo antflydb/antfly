@@ -178,10 +178,35 @@ activation or renewal from briefly looking like a complete namespace.
   compatibility facts remain identical. The ordinary table-restore path then
   consumes that envelope, so restoring `source_docs` as `restored_docs` has the
   same atomic publication and identity checks as a repository restore.
-- Compression and encryption are declared capabilities, not hints. Current
-  writers emit uncompressed, unencrypted payloads and current restore paths
-  fail closed on any other declaration until the corresponding streaming
-  codec/key-provider implementation is installed.
+- AFB2 repository payloads declare their compression and encryption. Writers
+  currently emit plain payloads. Restore rejects unsupported declarations.
+  A file export can wrap the completed logical bundle in the following
+  authenticated stream while packing it.
+
+### Encrypted AFB exports
+
+Version 1 starts with eight bytes `ANTFLYE\n`, a little-endian u16 version
+and a random 16-byte archive ID. A little-endian u32 gives the byte length
+of an AFSE envelope. Its plaintext is a fresh 32-byte archive key. The AFSE
+identity uses scope `antfly/backup-stream-key/v1`, the lowercase hexadecimal
+archive ID as its key name, and revision 1. The offline keyring's wrapping
+key ID is visible to the recovery reader.
+
+Each frame consists of a little-endian u32 ciphertext length, a 16-byte
+XChaCha20-Poly1305 tag and that many ciphertext bytes. Associated data is the
+26-byte immutable prefix through the archive ID. Each 24-byte nonce starts
+with the little-endian u64 frame ordinal followed by 16 zero bytes. Frame 0
+holds the optional portable companion manifest (zero bytes when absent,
+16 MiB maximum). Subsequent frames hold up to 256 KiB each. A zero-length
+authenticated frame ends the archive and must coincide with physical EOF.
+File size, frame lengths and the key ID are observable. Archive contents and
+the companion manifest require the archive key.
+
+Readers authenticate into private scratch before handing the AFB and companion
+to the existing validator. Rewrapping verifies and copies the original frame
+bytes under a newly wrapped archive key. Existing file publication uses an
+exclusive temporary file, file sync and a no-replace link at the destination.
+See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
 
 Remote repositories stay unpacked for deduplication, range access, and
 incremental capture. The repository backend contract has streamed file upload

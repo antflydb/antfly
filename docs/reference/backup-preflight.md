@@ -24,6 +24,46 @@ not initialize a server client or read server credentials. Restore target,
 connection and catalog-scope flags are not accepted. The draft
 `restore --preflight` spelling has been replaced by `backup inspect`.
 
+## Encrypted backup exports
+
+For a server table backup on a shared filesystem, add `--out snapshot.afe
+--keyring /run/keys/backup.json` to the backup or `--export-existing` command.
+The client streams the export into a new encrypted file. A portable export
+includes its companion manifest inside that file. A native export encloses
+the full bundle. The original server backup and its retention policy still
+apply. Provision encrypted volumes or bucket encryption for the repository.
+
+To protect a previously exported archive and its adjacent companion, run:
+
+```sh
+antfly backup encrypt --input snapshot.afb --out snapshot.afe --keyring /run/keys/backup.json
+antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work
+antfly restore --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work \
+  --table recovered --connection backups --location file:///srv/backups
+```
+
+Mount a recovery keyring readable only by the backup or recovery identity.
+Its JSON object has an `active` key ID and a `keys` array. Each entry has an
+`id` and a `key` containing 64 hexadecimal digits from 32 random bytes.
+New exports use the active key. Retain older entries for archives that
+reference them. To change the wrapping key on a retained archive, use
+`antfly backup rewrap --input snapshot.afe --out rotated.afe --keyring OLD --new-keyring NEW`.
+It verifies every frame while copying the encrypted payload and wraps the
+same archive data key for the new recovery identity. Verify the rotated
+archive under that identity before retiring either the original or its key.
+A compromised data key requires a fresh encrypted export.
+Back up the keyring separately from the encrypted archive.
+
+Inspection and input restore decrypt into a private temporary directory
+under `--staging-dir` (the current directory by default). Put that directory,
+the restore location and any engine temporary storage on protected volumes.
+Normal completion and handled errors remove the private directory. After a
+process or host crash, an operator may need to remove a remaining
+`.antfly-restore-*` directory. The AFB inspector reports the authenticated
+inner source and companion identities. A missing keyring argument produces
+an incomplete report with `backup_key_required`. Damaged authenticated data
+or a wrong key produces `encrypted_input_invalid`.
+
 ## Report version 1
 
 - `report_version` and `inspector_version` identify the contract and analysis.

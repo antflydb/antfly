@@ -1,0 +1,232 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Streaming outer envelope for immutable backups. The caller must send
+//! decrypted bytes only to private staging until open() verifies the terminal
+//! frame and physical EOF. Rewrapping replaces the key envelope without
+//! changing the immutable stream identity or the encrypted frames.
+const std = @import("std");
+const record = @import("../common/secret_record.zig");
+const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+const Allocator = std.mem.Allocator;
+
+pub const magic = "ANTFLYE\n";
+const prefix_length = magic.len + 2 + 16;
+const format_version: u16 = 1;
+const chunk_bytes = 256 * 1024;
+const max_key_envelope = record.header_bytes + 3 * 1024 + record.max_wrapped_key_bytes + 32 + Aead.tag_length;
+pub const max_manifest_bytes = @import("../api/backups.zig").max_backup_manifest_bytes;
+const Prefix = [prefix_length]u8;
+
+fn keyIdentity(id: []const u8) record.Identity {
+    return .{ .scope = "antfly/backup-stream-key/v1", .key = id, .revision = 1 };
+}
+
+fn nonce(index: u64) [Aead.nonce_length]u8 {
+    // A fresh independently generated data key is used for every stream.
+    var bytes: [Aead.nonce_length]u8 = @splat(0);
+    std.mem.writeInt(u64, bytes[0..8], index, .little);
+    return bytes;
+}
+
+fn writeKeyEnvelope(out: *std.Io.Writer, envelope: []const u8) !void {
+    var size: [4]u8 = undefined;
+    std.mem.writeInt(u32, &size, @intCast(envelope.len), .little);
+    try out.writeAll(&size);
+    try out.writeAll(envelope);
+}
+
+const Header = struct {
+    prefix: Prefix,
+    key: record.SecretBytes,
+
+    fn read(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader) !Header {
+        var prefix: Prefix = undefined;
+        try input.readSliceAll(&prefix);
+        if (!std.mem.eql(u8, prefix[0..magic.len], magic)) return error.InvalidEncryptedBackup;
+        if (std.mem.readInt(u16, prefix[magic.len..][0..2], .little) != format_version)
+            return error.UnsupportedBackupEncryption;
+        const size = try input.takeInt(u32, .little);
+        if (size < record.header_bytes or size > max_key_envelope) return error.InvalidEncryptedBackup;
+        const envelope = try alloc.alloc(u8, size);
+        defer alloc.free(envelope);
+        try input.readSliceAll(envelope);
+        const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
+        var key = try record.open(alloc, provider, keyIdentity(&id), envelope);
+        errdefer key.deinit(alloc);
+        if (key.bytes.len != Aead.key_length) return error.InvalidEncryptedBackup;
+        return .{ .prefix = prefix, .key = key };
+    }
+};
+
+/// Each frame stores a u32 little-endian ciphertext length and an AEAD tag
+/// followed by ciphertext. The zero-length authenticated frame terminates the
+/// stream, including empty archives. The bound on a frame is independent of
+/// archive size. AEAD authenticates ciphertext length as well as contents.
+pub const Sealer = struct {
+    interface: std.Io.Writer,
+    output: *std.Io.Writer,
+    prefix: Prefix,
+    key: record.DataKey,
+    next_frame: u64 = 1,
+    closed: bool = false,
+
+    pub fn init(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, out: *std.Io.Writer) !Sealer {
+        if (manifest.len > max_manifest_bytes) return error.BackupManifestTooLarge;
+        var prefix: Prefix = undefined;
+        @memcpy(prefix[0..magic.len], magic);
+        std.mem.writeInt(u16, prefix[magic.len..][0..2], format_version, .little);
+        try io.randomSecure(prefix[magic.len + 2 ..]);
+        var key: record.DataKey = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        try io.randomSecure(&key);
+        const id = std.fmt.bytesToHex(prefix[magic.len + 2 ..].*, .lower);
+        const wrapped = try record.seal(alloc, io, provider, keyIdentity(&id), &key);
+        defer alloc.free(wrapped);
+        const buffer = try alloc.alloc(u8, chunk_bytes);
+        errdefer alloc.free(buffer);
+        try out.writeAll(&prefix);
+        try writeKeyEnvelope(out, wrapped);
+        // Frame zero carries the companion manifest, including its absence. It
+        // shares the archive identity and never appears beside the ciphertext.
+        var first: [4 + Aead.tag_length]u8 = undefined;
+        const encrypted_manifest = try alloc.alloc(u8, manifest.len);
+        defer alloc.free(encrypted_manifest);
+        std.mem.writeInt(u32, first[0..4], @intCast(manifest.len), .little);
+        Aead.encrypt(encrypted_manifest, first[4..], manifest, &prefix, nonce(0), key);
+        try out.writeAll(&first);
+        try out.writeAll(encrypted_manifest);
+        return .{ .interface = .{ .buffer = buffer, .vtable = &.{ .drain = drain } }, .output = out, .prefix = prefix, .key = key };
+    }
+
+    pub fn deinit(self: *Sealer, alloc: Allocator) void {
+        std.crypto.secureZero(u8, &self.key);
+        std.crypto.secureZero(u8, self.interface.buffer);
+        alloc.free(self.interface.buffer);
+        self.* = undefined;
+    }
+
+    fn writeFrame(self: *Sealer) std.Io.Writer.Error!void {
+        if (self.closed) return error.WriteFailed;
+        errdefer self.closed = true;
+        const bytes = self.interface.buffer[0..self.interface.end];
+        var frame: [4 + Aead.tag_length]u8 = undefined;
+        std.mem.writeInt(u32, frame[0..4], @intCast(bytes.len), .little);
+        Aead.encrypt(bytes, frame[4..], bytes, &self.prefix, nonce(self.next_frame), self.key);
+        self.next_frame = std.math.add(u64, self.next_frame, 1) catch return error.WriteFailed;
+        try self.output.writeAll(&frame);
+        try self.output.writeAll(bytes);
+        self.interface.end = 0;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *Sealer = @fieldParentPtr("interface", w);
+        if (self.closed) return error.WriteFailed;
+        if (w.end != 0) try self.writeFrame();
+        for (data, 0..) |part, i| {
+            if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            const n = @min(part.len, w.buffer.len);
+            @memcpy(w.buffer[0..n], part[0..n]);
+            w.end = n;
+            return n;
+        }
+        return 0;
+    }
+
+    pub fn finish(self: *Sealer) !void {
+        try self.interface.flush();
+        try self.writeFrame();
+        self.closed = true;
+    }
+};
+
+pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+    var sealer = try Sealer.init(alloc, io, provider, manifest, out);
+    defer sealer.deinit(alloc);
+    _ = try input.streamRemaining(&sealer.interface);
+    try sealer.finish();
+}
+
+pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, staging: *std.Io.Writer, max_plaintext_bytes: u64) !record.SecretBytes {
+    var header = try Header.read(alloc, provider, input);
+    defer header.key.deinit(alloc);
+    return processFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes);
+}
+
+/// Rewrap the stream key and retain the source frame bytes verbatim. The
+/// caller publishes the new file only after the entire source authenticates.
+pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
+    var header = try Header.read(alloc, old, input);
+    defer header.key.deinit(alloc);
+    const id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower);
+    const wrapped = try record.seal(alloc, io, new, keyIdentity(&id), header.key.bytes);
+    defer alloc.free(wrapped);
+    try staged.writeAll(&header.prefix);
+    try writeKeyEnvelope(staged, wrapped);
+    var manifest = try processFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes);
+    manifest.deinit(alloc);
+}
+
+const Output = union(enum) {
+    open: *std.Io.Writer,
+    rewrap: *std.Io.Writer,
+
+    fn retainFrame(self: Output, frame: []const u8, ciphertext: []const u8) !void {
+        if (self == .rewrap) {
+            try self.rewrap.writeAll(frame);
+            try self.rewrap.writeAll(ciphertext);
+        }
+    }
+};
+
+fn processFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_plaintext_bytes: u64) !record.SecretBytes {
+    const buffer = try alloc.alloc(u8, chunk_bytes);
+    defer {
+        std.crypto.secureZero(u8, buffer);
+        alloc.free(buffer);
+    }
+    var first: [4 + Aead.tag_length]u8 = undefined;
+    try input.readSliceAll(&first);
+    const manifest_len = std.mem.readInt(u32, first[0..4], .little);
+    if (manifest_len > max_manifest_bytes) return error.BackupManifestTooLarge;
+    if (manifest_len > max_plaintext_bytes) return error.BackupExpansionLimitExceeded;
+    var manifest: record.SecretBytes = .{ .bytes = try alloc.alloc(u8, manifest_len) };
+    errdefer manifest.deinit(alloc);
+    try input.readSliceAll(manifest.bytes);
+    try output.retainFrame(&first, manifest.bytes);
+    Aead.decrypt(manifest.bytes, manifest.bytes, first[4..].*, &header.prefix, nonce(0), header.key.bytes[0..32].*) catch
+        return error.InvalidEncryptedBackup;
+    var remaining = max_plaintext_bytes - manifest_len;
+    var index: u64 = 1;
+    while (true) {
+        var frame: [4 + Aead.tag_length]u8 = undefined;
+        try input.readSliceAll(&frame);
+        const n = std.mem.readInt(u32, frame[0..4], .little);
+        if (n > chunk_bytes) return error.InvalidEncryptedBackup;
+        if (n > remaining) return error.BackupExpansionLimitExceeded;
+        const bytes = buffer[0..n];
+        try input.readSliceAll(bytes);
+        try output.retainFrame(&frame, bytes);
+        Aead.decrypt(bytes, bytes, frame[4..].*, &header.prefix, nonce(index), header.key.bytes[0..32].*) catch
+            return error.InvalidEncryptedBackup;
+        if (n == 0) {
+            if (try input.readSliceShort(buffer[0..1]) != 0) return error.InvalidEncryptedBackup;
+            return manifest;
+        }
+        if (output == .open) try output.open.writeAll(bytes);
+        remaining -= n;
+        index = try std.math.add(u64, index, 1);
+    }
+}

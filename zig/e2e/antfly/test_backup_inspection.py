@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 import requests
@@ -188,3 +189,89 @@ def test_inspect_postgres_source_requires_exact_future_ingestion_evidence(tmp_pa
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "pkg/antfly-embedded/src/storage/testdata/v02-server/portable.afb"
+    )
+    original = tmp_path / "original.afe"
+    rotated = tmp_path / "rotated.afe"
+    damaged = tmp_path / "damaged.afe"
+
+    def recovery_key(name):
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "active": name,
+                    "keys": [{"id": name, "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+        path.chmod(0o600)
+        return path
+
+    def backup(*args, check=True):
+        return subprocess.run(
+            [binary, "backup", *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            check=check,
+            timeout=30,
+        )
+
+    def inspect(path, *args):
+        return json.loads(backup("inspect", "--input", path, *args).stdout)
+
+    old = recovery_key("old")
+    new = recovery_key("new")
+    baseline = inspect(fixture)
+    assert baseline["completeness"]["scan_complete"]
+    backup("encrypt", "--input", fixture, "--out", original, "--keyring", old)
+    assert inspect(original)["completeness"]["failure_code"] == "backup_key_required"
+    backup(
+        "rewrap",
+        "--input",
+        original,
+        "--out",
+        rotated,
+        "--keyring",
+        old,
+        "--new-keyring",
+        new,
+    )
+    assert (
+        inspect(rotated, "--keyring", old)["completeness"]["failure_code"]
+        == "backup_key_unavailable"
+    )
+    old.unlink()
+    assert inspect(rotated, "--keyring", new, "--staging-dir", tmp_path) == baseline
+
+    blob = bytearray(rotated.read_bytes())
+    blob[-1] ^= 0x40
+    damaged.write_bytes(blob)
+    invalid = inspect(damaged, "--keyring", new)
+    assert invalid["completeness"]["failure_code"] == "encrypted_input_invalid"
+    assert not invalid["completeness"]["scan_complete"]
+    unpublished = tmp_path / "unpublished.afe"
+    assert (
+        backup(
+            "rewrap",
+            "--input",
+            damaged,
+            "--out",
+            unpublished,
+            "--keyring",
+            new,
+            "--new-keyring",
+            new,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert not unpublished.exists()
+    assert not list(tmp_path.glob(".antfly-restore-*"))
+    assert not list(tmp_path.glob("*.partial-*"))
