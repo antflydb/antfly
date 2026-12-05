@@ -33,6 +33,7 @@ class PipelineTest(unittest.TestCase):
             model.write_bytes(b"stage protocol fixture")
             worker = root / "stage"
             worker.write_text("""#!/usr/bin/env python3
+import os
 import struct
 import sys
 
@@ -48,6 +49,7 @@ else:
 assert sys.argv[sys.argv.index('--kv-budget-mb') + 1] == '5120'
 assert sys.argv[sys.argv.index('--prefill-chunk-size') + 1] == '7'
 begin, end = map(int, sys.argv[sys.argv.index('--a4b-pipeline-stage') + 1].split(':'))
+assert (os.environ.get('TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV') == '1') == ('--video' in sys.argv and begin == 1)
 if '--video' in sys.argv and not begin:
     assert sys.argv[sys.argv.index('--a4b-residency-mode') + 1] == 'streamed'
     assert sys.argv[sys.argv.index('--a4b-memory-budget-mb') + 1] == '6144'
@@ -138,6 +140,9 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
                     args.out_dir = root / kind
                     args.out_dir.mkdir()
                     args.share_media_prompt = kind == "video"
+                    args.suffix_device_kv = kind == "video"
+                    if args.suffix_device_kv:
+                        args.worker[0] = (*args.worker[0][:3], "1")
                     args.compress_prefill = True
                     args.prefill_read_ahead = kind == "video"
                     args.streamed_stage = [(0, 6144)] if kind == "video" else []

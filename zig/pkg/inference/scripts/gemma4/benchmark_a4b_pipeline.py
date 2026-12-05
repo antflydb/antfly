@@ -147,6 +147,11 @@ async def benchmark(args):
     image_paths = getattr(args, "image", None)
     video_paths = getattr(args, "video", None)
     share_media_prompt = getattr(args, "share_media_prompt", False)
+    suffix_device_kv = getattr(args, "suffix_device_kv", False)
+    if suffix_device_kv and (
+        not (image_paths or video_paths) or [int(w[-1]) for w in args.worker] != [1, 30]
+    ):
+        raise ValueError("suffix device KV requires a 1:29 image or video placement")
     streamed = {}
     for index, budget in getattr(args, "streamed_stage", None) or []:
         if index in streamed or not 0 <= index < len(args.worker) or budget < 1:
@@ -186,6 +191,11 @@ async def benchmark(args):
                 "ANTFLY_INFERENCE_SERVER_URL",
                 "TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH=1",
                 "TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE=1",
+                *(
+                    ["TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV=1"]
+                    if suffix_device_kv and idx == 1
+                    else []
+                ),
                 binary,
                 "generate",
                 str(Path(model).parent) if media else model,
@@ -319,6 +329,7 @@ async def benchmark(args):
             "prompt_sha256_le_i32": headers[0][-32:].hex(),
             "media_sha256": media_digest,
             "share_media_prompt": share_media_prompt,
+            "suffix_device_kv": suffix_device_kv,
             "time_to_first_token_seconds": first_token - verified,
             "time_to_last_token_seconds": finished - verified,
             "end_to_end_seconds": time.monotonic() - verified,
@@ -392,6 +403,11 @@ def main():
         "--compress-prefill",
         action="store_true",
         help="Use lossless compression for multi-row prefill frames (requires RUNZ-capable workers)",
+    )
+    parser.add_argument(
+        "--suffix-device-kv",
+        action="store_true",
+        help="Keep the 29-layer image or video suffix KV on Metal",
     )
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument(

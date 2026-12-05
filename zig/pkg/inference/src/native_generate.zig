@@ -936,9 +936,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();
-    // The 1:29 visual placement can keep the suffix KV on Metal. Long text
+    // Device KV is opt-in for the measured 1:29 visual placement. Long text
     // uses its separately qualified host-backed continuation.
-    if (@import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers))
+    if (@import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV")))
         try cb.provisionKvDeviceWriteHook(&kv_storage);
 
     var cuda_gemma_prefill_prewarm_ms: u64 = 0;
