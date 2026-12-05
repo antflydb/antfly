@@ -21,6 +21,7 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 
 const Matrix = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize, usize) callconv(.c) c_int;
+const DeviceMatrix = *const fn (*anyopaque, *anyopaque, *anyopaque, usize, usize, usize) callconv(.c) c_int;
 const Vector = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize) callconv(.c) c_int;
 const Bmm = *const fn ([*]const f32, [*]const f32, [*]f32, usize, usize, usize, usize, usize, bool) callconv(.c) c_int;
 const Probabilities = *const fn ([*]const f32, [*]f32, usize, usize, usize) callconv(.c) c_int;
@@ -32,12 +33,16 @@ pub const Provider = struct {
     vector: Vector,
     bmm: Bmm,
     probabilities: Probabilities,
+    device_matrix: ?DeviceMatrix,
+    resident_calls: usize = 0,
+    staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
         var lib = try std.DynLib.open(path);
         errdefer lib.close();
         return .{
             .allocator = allocator,
             .lib = lib,
+            .device_matrix = lib.lookup(DeviceMatrix, "antfly_reference_device_bf16_matrix"),
             .matrix = lib.lookup(Matrix, "antfly_reference_bf16_matrix") orelse return error.InvalidReferenceProvider,
             .vector = lib.lookup(Vector, "antfly_reference_bf16_vector") orelse return error.InvalidReferenceProvider,
             .bmm = lib.lookup(Bmm, "antfly_reference_bf16_bmm") orelse return error.InvalidReferenceProvider,
@@ -49,7 +54,10 @@ pub const Provider = struct {
         session = self;
     }
     pub fn close(self: *Provider) void {
-        if (session == self) session = null;
+        if (session == self) {
+            session = null;
+            std.debug.print("reference linear resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls });
+        }
         self.lib.close();
     }
 };
@@ -61,6 +69,13 @@ pub inline fn active() bool {
 
 pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
     if (!active()) return cb.linearNoBias(input, weight, rows, width, columns);
+    if (session.?.device_matrix) |device_matrix| {
+        if (try deviceMatrix(cb, input, weight, rows, width, columns, device_matrix)) |output| {
+            session.?.resident_calls += 1;
+            return output;
+        }
+    }
+    session.?.staged_calls += 1;
     const a = session.?.allocator;
     const x = try cb.toFloat32(input, a);
     defer a.free(x);
@@ -71,6 +86,30 @@ pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize,
     const status = if (rows == 1) session.?.vector(x.ptr, w.ptr, y.ptr, width, columns) else session.?.matrix(x.ptr, w.ptr, y.ptr, rows, width, columns);
     if (status != 0) return error.SourceArithmeticUnavailable;
     return cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(y, &.{ @intCast(rows), @intCast(columns) }));
+}
+
+// The runtime may hand the test a view or host tensor. The external provider
+// accepts contiguous F32 spans. Synchronize producers before another Metal queue
+// borrows those buffers, and keep each reference until the synchronous write ends.
+fn deviceMatrix(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize, run: DeviceMatrix) !?CT {
+    if (comptime !@import("build_options").enable_metal) return null;
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    var x = (try metal.retainDenseDeviceTensor(input)) orelse return null;
+    defer x.deinit();
+    var w = (try metal.retainDenseDeviceTensor(weight)) orelse return null;
+    defer w.deinit();
+    if (x.dtype != .f32 or w.dtype != .f32 or x.deviceByteOffset() != 0 or w.deviceByteOffset() != 0 or x.deviceByteLen() != rows * width * 4 or w.deviceByteLen() != columns * width * 4) return null;
+    const target = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(columns) })) orelse return null;
+    var owned = true;
+    defer if (owned) cb.free(target);
+    var y = (try metal.retainDenseDeviceTensor(target)) orelse return null;
+    defer y.deinit();
+    if (y.dtype != .f32 or y.deviceByteOffset() != 0 or y.deviceByteLen() != rows * columns * 4) return null;
+    try cb.synchronize();
+    if (run(x.deviceHandle().?, w.deviceHandle().?, y.deviceHandle().?, rows, width, columns) != 0) return error.SourceArithmeticUnavailable;
+    y.noteDeviceWrite();
+    owned = false;
+    return target;
 }
 
 pub fn linearPair(cb: *const ops.ComputeBackend, input: CT, gate: CT, up: CT, rows: usize, width: usize, columns: usize) !ops.LinearNoBiasPairResult {

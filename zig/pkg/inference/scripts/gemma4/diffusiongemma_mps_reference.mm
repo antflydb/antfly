@@ -320,3 +320,129 @@ extern "C" int antfly_reference_bf16_vector(const float *x, const float *w,
     return status;
   }
 }
+
+static id<MTLLibrary> conversionLibrary(id<MTLDevice> device) {
+  static id<MTLLibrary> library = [&] {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_1;
+    NSError *error = nil;
+    id<MTLLibrary> result = [device newLibraryWithSource:@R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void pack_bf16(device const float* input[[buffer(0)]],device ushort* output[[buffer(1)]],uint i[[thread_position_in_grid]]) {
+ uint bits=as_type<uint>(input[i]);output[i]=(bits+0x7fff+((bits>>16)&1))>>16;
+}
+kernel void widen_bf16(device const ushort* input[[buffer(0)]],device float* output[[buffer(1)]],uint i[[thread_position_in_grid]]) {
+ output[i]=as_type<float>(uint(input[i])<<16);
+}
+)MSL"
+                                                 options:options
+                                                   error:&error];
+    if (error)
+      fprintf(stderr, "%s\n", error.localizedDescription.UTF8String);
+    return result;
+  }();
+  return library;
+}
+static id<MTLComputePipelineState> conversion(id<MTLDevice> device,
+                                              NSString *name) {
+  NSError *error = nil;
+  return
+      [device newComputePipelineStateWithFunction:[conversionLibrary(device)
+                                                      newFunctionWithName:name]
+                                            error:&error];
+}
+static void encodeConversion(id<MTLCommandBuffer> cmd, id<MTLBuffer> a,
+                             id<MTLBuffer> b, size_t count,
+                             id<MTLComputePipelineState> pipeline) {
+  auto encoder = [cmd computeCommandEncoder];
+  [encoder setComputePipelineState:pipeline];
+  [encoder setBuffer:a offset:0 atIndex:0];
+  [encoder setBuffer:b offset:0 atIndex:1];
+  [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [encoder endEncoding];
+}
+extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
+                                                   void *output, size_t m,
+                                                   size_t k, size_t n) {
+  @autoreleasepool {
+    @try {
+      id<MTLBuffer> x = (__bridge id<MTLBuffer>)input,
+                    w = (__bridge id<MTLBuffer>)weight,
+                    y = (__bridge id<MTLBuffer>)output;
+      if (!x || !w || !y || x.device != w.device || x.device != y.device)
+        return 1;
+      if (x.length / 4 < m * k || w.length / 4 < n * k || y.length / 4 < m * n)
+        return 2;
+      if (m == 1)
+        return reference_vector(x, w, y, k, n);
+      id<MTLDevice> device = x.device;
+      static id<MTLCommandQueue> queue = [device newCommandQueue];
+      static auto pack = conversion(device, @"pack_bf16");
+      static auto widen = conversion(device, @"widen_bf16");
+      auto a = [device newBufferWithLength:m * k * 2
+                                   options:MTLResourceStorageModeShared];
+      auto b = [device newBufferWithLength:n * k * 2
+                                   options:MTLResourceStorageModeShared];
+      auto c = [device newBufferWithLength:m * n * 2
+                                   options:MTLResourceStorageModeShared];
+      if (!a || !b || !c || !pack || !widen)
+        return 3;
+      auto prep = [queue commandBuffer];
+      encodeConversion(prep, x, a, m * k, pack);
+      encodeConversion(prep, w, b, n * k, pack);
+      [prep commit];
+      [prep waitUntilCompleted];
+      if (prep.error)
+        return 4;
+      static MPSGraph *graph = [[MPSGraph alloc] init];
+      static MPSGraphTensor *left =
+          [graph placeholderWithShape:@[ @(-1), @(-1) ]
+                             dataType:MPSDataTypeBFloat16
+                                 name:@"input"];
+      static MPSGraphTensor *right =
+          [graph placeholderWithShape:@[ @(-1), @(-1) ]
+                             dataType:MPSDataTypeBFloat16
+                                 name:@"weight"];
+      static auto trans = [graph transposeTensor:right
+                                       dimension:0
+                                   withDimension:1
+                                            name:nil];
+      static auto out = [graph matrixMultiplicationWithPrimaryTensor:left
+                                                     secondaryTensor:trans
+                                                                name:@"result"];
+      MPSGraphTensorData *xt =
+          [[MPSGraphTensorData alloc] initWithMTLBuffer:a
+                                                  shape:@[ @(m), @(k) ]
+                                               dataType:MPSDataTypeBFloat16];
+      MPSGraphTensorData *wt =
+          [[MPSGraphTensorData alloc] initWithMTLBuffer:b
+                                                  shape:@[ @(n), @(k) ]
+                                               dataType:MPSDataTypeBFloat16];
+      MPSGraphTensorData *result =
+          [graph runWithMTLCommandQueue:queue
+                                  feeds:@{left : xt, right : wt}
+                          targetTensors:@[ out ]
+                       targetOperations:nil][out];
+      if (!result || result.dataType != MPSDataTypeBFloat16)
+        return 5;
+      auto finish = [queue commandBuffer];
+      [result.mpsndarray exportDataWithCommandBuffer:finish
+                                            toBuffer:c
+                                 destinationDataType:MPSDataTypeBFloat16
+                                              offset:0
+                                          rowStrides:nullptr];
+      encodeConversion(finish, c, y, m * n, widen);
+      [finish commit];
+      [finish waitUntilCompleted];
+      if (finish.error)
+        return 6;
+
+      return 0;
+    } @catch (NSException *e) {
+      fprintf(stderr, "%s\n", e.reason.UTF8String);
+      return 7;
+    }
+  }
+}
