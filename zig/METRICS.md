@@ -169,6 +169,13 @@ worker drain, catalog readers, apply lock, checkpoint pinning, sealing, and
 repository publication. A canceled capture logs its interrupted phase as it
 unwinds. The phase names are available in stripped release binaries.
 
+For profiled provisioned and hosted queries, `ANTFLY_BENCH_QUERY_API_PHASES=1`
+emits one `antfly_bench_routed_query` line per routing attempt. It times catalog
+routing, range preparation, and the remaining execution through cleanup. Compare
+the total with the dense search profile and client dispatch-to-response time
+when investigating a slow request. HTTP ingress and client scheduling fall
+outside the routed timer.
+
 ## Text visibility qualification
 
 The opt-in native benchmark seeds 100,000 documents and a tombstone, checks
