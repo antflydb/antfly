@@ -42,6 +42,10 @@ pub const PendingPage = struct {
     }
 };
 
+// Limit the bytes copied during one apply-lock hold. A larger individual
+// intent travels alone so it can still be recovered.
+const keyed_page_bytes = 4 * 1024 * 1024;
+
 /// Own one bounded page and all three rolling-upgrade singleton obligations.
 /// Buffers survive releasing the apply fence so remote waits do not hold it.
 pub fn readPending(alloc: Allocator, store: *docstore.DocStore) !PendingPage {
@@ -55,7 +59,7 @@ pub fn readPending(alloc: Allocator, store: *docstore.DocStore) !PendingPage {
         .legacy_batch = batch,
         .legacy_replay = replay,
         .legacy_schema = schema,
-        .entries = try store.scanPrefixPage(alloc, outbox.replication_outbox_v2_prefix, null, outbox.replication_outbox_recovery_batch_size),
+        .entries = try store.scanPrefixPageBytes(alloc, outbox.replication_outbox_v2_prefix, null, outbox.replication_outbox_recovery_batch_size, keyed_page_bytes),
     };
 }
 
@@ -117,6 +121,18 @@ test "storage.hot_standby durable outbox storage pages legacy and mutation oblig
         const key = try outbox.durableReplicationOutboxKeyAlloc(alloc, .batch, @intCast(i + 1), 1, "pending");
         defer alloc.free(key);
         try store.putBatch(&.{.{ .key = key, .value = value }}, &.{});
+    }
+    // Even an intent larger than the page budget must advance recovery.
+    // Resume after the returned identity without skipping its successor.
+    {
+        const prefix = outbox.replication_outbox_v2_prefix;
+        const first = try store.scanPrefixPageBytes(alloc, prefix, null, 16, 1);
+        defer docstore.DocStore.freeResults(alloc, first);
+        try std.testing.expectEqual(@as(usize, 1), first.len);
+        const next = try store.scanPrefixPageBytes(alloc, prefix, first[0].key, 16, 1);
+        defer docstore.DocStore.freeResults(alloc, next);
+        try std.testing.expectEqual(@as(usize, 1), next.len);
+        try std.testing.expect(std.mem.order(u8, first[0].key, next[0].key) == .lt);
     }
     {
         var page = try readPending(alloc, &store);

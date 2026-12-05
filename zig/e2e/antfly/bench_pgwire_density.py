@@ -34,7 +34,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Condition
+from threading import Condition, Event
 from urllib.parse import urlsplit
 
 import conftest as harness
@@ -240,7 +240,7 @@ def query_one(client):
         raise RuntimeError("unexpected SELECT result")
 
 
-def run_open_loop(workers, clients, queries, interval_ms, capacity):
+def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure_seen=None):
     """Offer queries independently of replies. One worker owns each connection."""
     pending = deque()
     ready = Condition()
@@ -265,6 +265,8 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity):
                 if exc.sqlstate not in {"53300", "57014"}:
                     raise
                 refused[exc.sqlstate] += 1
+                if pressure_seen is not None:
+                    pressure_seen.set()
                 accepted = False
             last_reply = time.perf_counter()
             if accepted:
@@ -328,6 +330,40 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity):
         "max_offer_lag_ms": 1000 * max_offer_lag,
         "last_offer_to_drain_ms": 1000 * (drained_at - offered_at),
     }
+
+
+def timed_command(cursor, sql):
+    start = time.perf_counter()
+    cursor.execute(sql)
+    return (time.perf_counter() - start) * 1000
+
+
+def complete_under_pressure(workers, held, peer, active, args):
+    # The held cursor and this peer own both transaction slots before arrivals.
+    with psycopg.ClientCursor(peer) as rollback:
+        rollback.execute("BEGIN")
+        rollback.execute("SELECT 1")
+        pressure_seen = Event()
+        arrivals = workers.submit(
+            run_open_loop,
+            workers,
+            active,
+            args.queries,
+            args.offer_interval_ms,
+            args.offer_queue,
+            pressure_seen,
+        )
+        if not pressure_seen.wait(2):
+            raise TimeoutError(
+                "no admission refusal observed with both transaction slots occupied"
+            )
+        rollback_ms = workers.submit(timed_command, rollback, "ROLLBACK")
+        commit_ms = timed_command(held, "COMMIT")
+        return {
+            "commit_ms": commit_ms,
+            "peer_rollback_ms": rollback_ms.result(),
+            "arrivals": arrivals.result(),
+        }
 
 
 def measure(server, args, report):
@@ -416,7 +452,12 @@ def measure(server, args, report):
                     cursor.execute("FETCH 1 FROM held")
                     if cursor.fetchall() != [("00",)]:
                         raise ValueError("incorrect held cursor prefix")
-                    cursor.execute("COMMIT")
+                    if args.completion_pressure:
+                        completion = complete_under_pressure(
+                            workers, cursor, portal, active, args
+                        )
+                    else:
+                        cursor.execute("COMMIT")
                     open_portal(wire, reader)
                     http_reader = pressure.start_read()
                     retained_sample = retained_snapshot(
@@ -457,6 +498,8 @@ def measure(server, args, report):
                     "idle_clients": count,
                     "health": distribution(health),
                 }
+                if args.completion_pressure:
+                    level["held_cursor_completion"] = completion
                 if args.open_loop:
                     level["open_loop"] = arrivals.result()
                     level["offered_query"] = level["open_loop"]["offer_to_completion"]
@@ -583,7 +626,15 @@ def main():
         help="Interval per active client; arrivals are staggered across clients",
     )
     parser.add_argument("--reader-delay-ms", type=float, default=75)
+    parser.add_argument(
+        "--completion-pressure",
+        action="store_true",
+        help="Measure held-cursor COMMIT and a peer ROLLBACK with both slots occupied as SQL arrives",
+    )
     args = parser.parse_args()
+    if args.completion_pressure and args.slots != 2:
+        parser.error("--completion-pressure needs two slots, one per transaction")
+    args.mixed = args.mixed or args.completion_pressure
     args.open_loop = args.open_loop or args.mixed
     if args.offer_queue < 1:
         parser.error("offer queue capacity must be positive")
@@ -618,6 +669,9 @@ def main():
             "max_connections": max(max_connections, args.slots),
             "max_transactions": args.slots,
             **({"idle_transaction_timeout_ms": 3000} if args.mixed else {}),
+            **(
+                {"transaction_wait_timeout_ms": 100} if args.completion_pressure else {}
+            ),
         },
     )
     report = {

@@ -4635,6 +4635,19 @@ pub const DocStore = struct {
         after_key: ?[]const u8,
         limit: usize,
     ) ![]OwnedKVPair {
+        return self.scanPrefixPageBytes(alloc, prefix, after_key, limit, std.math.maxInt(usize));
+    }
+
+    /// Copy complete records up to a combined key/value byte budget. A single
+    /// oversized first record still advances the cursor.
+    pub fn scanPrefixPageBytes(
+        self: *DocStore,
+        alloc: Allocator,
+        prefix: []const u8,
+        after_key: ?[]const u8,
+        limit: usize,
+        max_bytes: usize,
+    ) ![]OwnedKVPair {
         if (limit == 0) return try alloc.dupe(OwnedKVPair, &.{});
 
         var txn = try self.beginReadTxn();
@@ -4654,12 +4667,16 @@ pub const DocStore = struct {
 
         const bounded_after_key = if (after_key) |key| if (std.mem.startsWith(u8, key, prefix)) key else null else null;
         const seek_key = bounded_after_key orelse prefix;
+        var remaining = max_bytes;
         var entry = (try cur.seekAtOrAfter(seek_key)) orelse return try alloc.dupe(OwnedKVPair, results.items);
         while (true) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (bounded_after_key == null or std.mem.order(u8, entry.key, bounded_after_key.?) == .gt) {
+                const size = entry.key.len +| entry.value.len;
+                if (results.items.len != 0 and size > remaining) break;
                 try appendOwnedKVPairCopy(alloc, &results, entry.key, entry.value);
-                if (results.items.len >= limit) break;
+                remaining -|= size;
+                if (remaining == 0 or results.items.len >= limit) break;
             }
             entry = (try cur.next()) orelse break;
         }

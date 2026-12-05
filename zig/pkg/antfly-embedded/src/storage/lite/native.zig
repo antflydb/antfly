@@ -5227,6 +5227,36 @@ pub const RedoRecoveryCursor = struct {
     end_offset: u64,
 };
 
+/// One immutable-generation data descriptor shared by internal artifact readers.
+/// Each NativeFile still owns its header, caches and logical checkpoint. The
+/// descriptor closes after the registry and its last reader release it.
+pub const SharedReadHandle = struct {
+    allocator: Allocator,
+    path: []const u8,
+    file: std.Io.File,
+    references: std.atomic.Value(usize) = .init(1),
+
+    pub fn create(allocator: Allocator, io: std.Io, path: []const u8) !*SharedReadHandle {
+        const self = try allocator.create(SharedReadHandle);
+        errdefer allocator.destroy(self);
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+        self.* = .{ .allocator = allocator, .path = owned_path, .file = (try openDataFile(io, path, .internal_reader, false)).file };
+        return self;
+    }
+
+    pub fn retain(self: *SharedReadHandle) void {
+        std.debug.assert(self.references.fetchAdd(1, .monotonic) != 0);
+    }
+
+    pub fn release(self: *SharedReadHandle, io: std.Io) void {
+        if (self.references.fetchSub(1, .acq_rel) != 1) return;
+        self.file.close(io);
+        self.allocator.free(self.path);
+        self.allocator.destroy(self);
+    }
+};
+
 pub const OpenOptions = struct {
     /// Recovery can resume here when the inode, physical fold, and
     /// sealed WAL generation agree.
@@ -7143,6 +7173,7 @@ pub const NativeFile = struct {
     borrowed_io: ?std.Io = null,
     path: []u8,
     file: std.Io.File,
+    shared_reader: ?*SharedReadHandle = null,
     writer_lock_file: ?std.Io.File = null,
     sidecar_registration: ?SidecarRegistration = null,
     lifetime_writer_region: ?*shared_lock_region.Region = null,
@@ -7711,14 +7742,20 @@ pub const NativeFile = struct {
     pub fn openWithOptions(allocator: Allocator, path: []const u8, opts: OpenOptions) !NativeFile {
         var io_impl = threaded_io_limits.initService(allocator);
         errdefer io_impl.deinit();
-        return try openWithRuntime(allocator, path, opts, io_impl, null);
+        return try openWithRuntime(allocator, path, opts, io_impl, null, null);
     }
 
     /// Opens a Lite file using a caller-owned std.Io runtime. The runtime must
     /// outlive the returned file. No native thread or host-I/O escape is
     /// created by this path.
     pub fn openWithIo(allocator: Allocator, io: std.Io, path: []const u8, opts: OpenOptions) !NativeFile {
-        return try openWithRuntime(allocator, path, opts, undefined, io);
+        return try openWithRuntime(allocator, path, opts, undefined, io, null);
+    }
+
+    /// The registry holds the store generation lock while selecting this
+    /// descriptor. NativeFile still owns its own checkpoint and inode grants.
+    pub fn openArtifactReader(allocator: Allocator, io: std.Io, shared: *SharedReadHandle) !NativeFile {
+        return openWithRuntime(allocator, shared.path, .{ .read_only = true, .internal_reader = true, .no_sync = true }, undefined, io, shared);
     }
 
     fn openWithRuntime(
@@ -7727,6 +7764,7 @@ pub const NativeFile = struct {
         opts: OpenOptions,
         io_impl: std.Io.Threaded,
         borrowed_io: ?std.Io,
+        shared_reader: ?*SharedReadHandle,
     ) !NativeFile {
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
@@ -7752,9 +7790,11 @@ pub const NativeFile = struct {
         // now, and acquire the registry's `.shared` grant explicitly for
         // a plain reader below instead.
         const plain_reader = opts.read_only and !opts.internal_reader and !opts.externally_locked;
-        const opened_file = try openDataFile(io, path, if (opts.read_only) .internal_reader else .writer, opts.wait_for_reader_lock);
-        const file = opened_file.file;
-        errdefer file.close(io);
+        const file = if (shared_reader) |shared| borrowed: {
+            shared.retain();
+            break :borrowed shared.file;
+        } else (try openDataFile(io, path, if (opts.read_only) .internal_reader else .writer, opts.wait_for_reader_lock)).file;
+        errdefer if (shared_reader) |shared| shared.release(io) else file.close(io);
 
         const inode_entry = try inode_lock.openForFile(io, path, file);
         errdefer inode_lock.unref(inode_entry, io);
@@ -7789,6 +7829,7 @@ pub const NativeFile = struct {
             .borrowed_io = borrowed_io,
             .path = owned_path,
             .file = file,
+            .shared_reader = shared_reader,
             .writer_lock_file = writer_lock_file,
             .inode_lock_ref = .init(inode_entry),
             .externally_locked = opts.externally_locked,
@@ -11463,7 +11504,7 @@ pub const NativeFile = struct {
             inode_lock.unref(entry, io);
             self.inode_lock_ref.store(null, .release);
         }
-        self.file.close(io);
+        if (self.shared_reader) |shared| shared.release(io) else self.file.close(io);
         self.allocator.free(self.path);
         if (self.borrowed_io == null) self.io_impl.deinit();
         self.* = undefined;

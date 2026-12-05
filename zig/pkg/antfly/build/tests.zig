@@ -3568,6 +3568,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const run_lite_native_tests = addFilteredTestRunArtifact(b, lite_native_tests);
     const lite_native_test_step = b.step("lite-native-test", "Run Lite native backend tests");
     lite_native_test_step.dependOn(&run_lite_native_tests.step);
+    const storage_contention_bench = b.addTest(.{
+        .root_module = lite_native_test_mod,
+        .filters = &.{"storage contention benchmark"},
+    });
+    b.step("storage-contention-benchmark", "Measure retained Lite artifact descriptors and HA outbox capture")
+        .dependOn(&b.addRunArtifact(storage_contention_bench).step);
     const backup_preflight_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
         .filters = &.{ "backup preflight", "canonical JSON", "lite restore staging", "storage.backup_bundle_io.", "storage.backup_bundle." },
