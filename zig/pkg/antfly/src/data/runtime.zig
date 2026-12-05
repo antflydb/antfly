@@ -31250,12 +31250,12 @@ pub const DataServer = struct {
         errdefer catalog_token.deinit();
 
         var local_group_ids = try collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id);
+        defer self.alloc.free(local_group_ids);
         if (local_group_ids.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id)) {
             const fallback_group_ids = try collectAllRangeGroupIds(self.alloc, snapshot.ranges);
             self.alloc.free(local_group_ids);
             local_group_ids = fallback_group_ids;
         }
-        defer self.alloc.free(local_group_ids);
 
         var snapshots = std.ArrayListUnmanaged(runtime_status.TableRuntimeSnapshot).empty;
         errdefer {
@@ -31267,6 +31267,7 @@ pub const DataServer = struct {
             if (table_filter != null and !filter_map.contains(table.name)) continue;
             if (try self.collectOwnedRuntimeSnapshotForTable(snapshot.tables, snapshot.ranges, local_group_ids, table, active_target, budget)) |entry| {
                 var owned_entry = entry;
+                errdefer owned_entry.deinit(self.alloc);
                 annotateRuntimeSnapshotOwner(&owned_entry, registration, status_generation);
                 try snapshots.append(self.alloc, owned_entry);
             }
@@ -31320,13 +31321,13 @@ pub const DataServer = struct {
                 var status = live_status;
                 status.withMetadataDefaults(.live_writer_publish, platform_time.monotonicNs());
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try items.append(self.alloc, status);
+                try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 continue;
             }
             if (try self.snapshotCachedActiveStartupGroupStatus(table.name, group_id, active_target)) |cached| {
                 var status = cached;
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try items.append(self.alloc, status);
+                try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 continue;
             }
             if (self.shouldSkipActiveStartupGroupStatusOpen(table.name, group_id, active_target)) {
@@ -31344,14 +31345,14 @@ pub const DataServer = struct {
                     var status = cached;
                     self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                    try items.append(self.alloc, status);
+                    try appendOwnedRuntimeStatus(self.alloc, &items, status);
                     continue;
                 }
                 if (try self.syntheticConfiguredRuntimeStatus(self.alloc, table, group_id)) |synthetic| {
                     var status = synthetic;
                     self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                    try items.append(self.alloc, status);
+                    try appendOwnedRuntimeStatus(self.alloc, &items, status);
                 }
                 continue;
             }
@@ -31382,10 +31383,9 @@ pub const DataServer = struct {
                             },
                             .stats = fresh_stats,
                         };
-                        errdefer status.deinit(self.alloc);
                         self.overlayManagedWriterGroupStatusBestEffort(self.alloc, table.name, group_id, &status);
                         self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, lease.db);
-                        try items.append(self.alloc, status);
+                        try appendOwnedRuntimeStatus(self.alloc, &items, status);
                         continue;
                     }
                 },
@@ -31398,7 +31398,7 @@ pub const DataServer = struct {
                         // this refresh as a new live writer publication.
                         status.relabel(.cached_snapshot, status.metadata.freshness, status.metadata.updated_at_ns);
                         self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                        try items.append(self.alloc, status);
+                        try appendOwnedRuntimeStatus(self.alloc, &items, status);
                         continue;
                     }
                 },
@@ -31420,7 +31420,7 @@ pub const DataServer = struct {
                         self.setRuntimeStatusMetadata(&status, .cached_snapshot, .stale);
                     }
                     self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                    try items.append(self.alloc, status);
+                    try appendOwnedRuntimeStatus(self.alloc, &items, status);
                     continue;
                 }
                 status.deinit(self.alloc);
@@ -31438,13 +31438,22 @@ pub const DataServer = struct {
             items.deinit(self.alloc);
             return null;
         }
+        return try finishRuntimeStatusSnapshot(self.alloc, &items, table.name);
+    }
+
+    fn finishRuntimeStatusSnapshot(alloc: std.mem.Allocator, items: *std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus), table_name: []const u8) !runtime_status.TableRuntimeSnapshot {
+        const owned_name = try alloc.dupe(u8, table_name);
+        errdefer alloc.free(owned_name);
         return .{
-            .table_name = try self.alloc.dupe(u8, table.name),
-            .statuses = .{ .items = try items.toOwnedSlice(self.alloc) },
+            .table_name = owned_name,
+            .statuses = .{ .items = try items.toOwnedSlice(alloc) },
         };
     }
 
     fn runtimeStatusHasActiveBackgroundWork(status: runtime_status.LocalTableRuntimeStatus) bool {
+        const enrichment = status.stats.enrichment;
+        if (enrichment.active_embed_batch_items != 0 or
+            (enrichment.active_phase.len != 0 and !std.mem.eql(u8, enrichment.active_phase, "idle"))) return true;
         if (status.stats.enrichment.retrying) return true;
         if (status.stats.enrichment.target_sequence > status.stats.enrichment.applied_sequence) return true;
         if (status.stats.async_indexing.startup.active) return true;
@@ -31485,7 +31494,7 @@ pub const DataServer = struct {
             if (runtime_status.statusHasRuntimeFacts(status)) {
                 self.setRuntimeStatusMetadata(&status, .cached_snapshot, freshness);
                 self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-                try items.append(self.alloc, status);
+                try appendOwnedRuntimeStatus(self.alloc, items, status);
                 return;
             }
             status.deinit(self.alloc);
@@ -31494,7 +31503,7 @@ pub const DataServer = struct {
             var status = synthetic;
             self.setRuntimeStatusMetadata(&status, .synthetic_config, freshness);
             self.applyRuntimeStatusStorageFactsBestEffort(&status, group_id, null);
-            try items.append(self.alloc, status);
+            try appendOwnedRuntimeStatus(self.alloc, items, status);
             budget.recordPlaceholder();
             return;
         }
@@ -31508,8 +31517,14 @@ pub const DataServer = struct {
             .stats = .{},
         };
         self.applyRuntimeStatusStorageFactsBestEffort(&missing_status, group_id, null);
-        try items.append(self.alloc, missing_status);
+        try appendOwnedRuntimeStatus(self.alloc, items, missing_status);
         budget.recordPlaceholder();
+    }
+
+    fn appendOwnedRuntimeStatus(alloc: std.mem.Allocator, items: *std.ArrayListUnmanaged(runtime_status.LocalTableRuntimeStatus), value: runtime_status.LocalTableRuntimeStatus) !void {
+        var owned = value;
+        errdefer owned.deinit(alloc);
+        try items.append(alloc, owned);
     }
 
     fn setRuntimeStatusMetadata(
@@ -31544,10 +31559,11 @@ pub const DataServer = struct {
 
         const indexes = try alloc.alloc(antfly.db.types.DBIndexStats, index_count);
         var initialized: usize = 0;
-        errdefer {
+        var transferred = false;
+        defer if (!transferred) {
             for (indexes[0..initialized]) |*index| alloc.free(@constCast(index.name));
             alloc.free(indexes);
-        }
+        };
 
         if (array_form) |value| {
             const array_items = switch (value) {
@@ -31577,6 +31593,7 @@ pub const DataServer = struct {
             }
         }
 
+        transferred = true;
         return .{
             .group_id = group_id,
             .metadata = .{
@@ -50594,6 +50611,45 @@ fn consumerTests() type {
             }};
             overlayLiveRuntimeGroupFacts(&groups, &stale_live);
             try std.testing.expectEqual(@as(u64, 12), groups[0].doc_count);
+        }
+
+        test "data runtime status collection releases owned indexes and the table name on failure" {
+            const Fixture = struct {
+                fn run(a: std.mem.Allocator) !void {
+                    var items: std.ArrayList(runtime_status.LocalTableRuntimeStatus) = .empty;
+                    defer {
+                        for (items.items) |*status| status.deinit(a);
+                        items.deinit(a);
+                    }
+                    const status = owned: {
+                        const name = try a.dupe(u8, "idx");
+                        errdefer a.free(name);
+                        const indexes = try a.alloc(antfly.db.types.DBIndexStats, 1);
+                        indexes[0] = .{ .name = name, .kind = .full_text };
+                        break :owned runtime_status.LocalTableRuntimeStatus{ .stats = .{ .indexes = indexes } };
+                    };
+                    try DataServer.appendOwnedRuntimeStatus(a, &items, status);
+                    var snapshot = try DataServer.finishRuntimeStatusSnapshot(a, &items, "documents");
+                    defer snapshot.deinit(a);
+                    try std.testing.expectEqualStrings("idx", snapshot.statuses.items[0].stats.indexes[0].name);
+                }
+            };
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+        }
+
+        test "data runtime status admission preserves active progress after replay target catches up" {
+            var status: runtime_status.LocalTableRuntimeStatus = .{ .stats = .{} };
+            status.stats.enrichment.target_sequence = 11;
+            status.stats.enrichment.applied_sequence = 11;
+            for ([_][]const u8{ "loading_model", "tokenizing", "executing", "serializing", "publishing" }) |phase| {
+                status.stats.enrichment.active_phase = phase;
+                try std.testing.expect(DataServer.runtimeStatusHasActiveBackgroundWork(status));
+                try std.testing.expect(!DataServer.cachedRuntimeStatusRemainsFresh(status, 0));
+            }
+            status.stats.enrichment.active_phase = "idle";
+            try std.testing.expect(!DataServer.runtimeStatusHasActiveBackgroundWork(status));
+            status.stats.enrichment.active_embed_batch_items = 1;
+            try std.testing.expect(DataServer.runtimeStatusHasActiveBackgroundWork(status));
         }
 
         test "data runtime status refresh uses control metadata to publish synthetic missing status" {

@@ -154,11 +154,34 @@ pub const Pager = struct {
         self.evictions += 1;
         return true;
     }
+    // The statement checkpoint can call back into the pager. Keep it outside
+    // the directory lock while the caller's pin_calls reference protects id.
+    fn waitForPage(self: *Pager) !void {
+        const io = self.manager.io;
+        self.changed.waitTimeout(io, &self.mutex, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            else => return err,
+        };
+        self.mutex.unlock(io);
+        defer self.mutex.lockUncancelable(io);
+        try self.manager.check();
+    }
+
     pub fn pin(self: *Pager, id: usize, write: bool) !Lease {
         const io = self.manager.io;
         try self.manager.check();
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
+        const lease = locked: {
+            try self.mutex.lock(io);
+            defer self.mutex.unlock(io);
+            break :locked try self.pinLocked(id, write);
+        };
+        errdefer lease.release();
+        try self.manager.check();
+        return lease;
+    }
+
+    fn pinLocked(self: *Pager, id: usize, write: bool) !Lease {
+        const io = self.manager.io;
         if (id >= self.pages.items.len or !self.pages.items[id].live or self.pages.items[id].retiring) return error.InvalidSqlSpill;
         // A waiter keeps the directory slot alive across eviction and wakeup.
         self.pages.items[id].pin_calls += 1;
@@ -166,7 +189,7 @@ pub const Pager = struct {
             self.pages.items[id].pin_calls -= 1;
             self.finishRetirement(id);
         }
-        while (self.pages.items[id].busy and !self.pages.items[id].retiring) try self.changed.wait(io, &self.mutex);
+        while (self.pages.items[id].busy and !self.pages.items[id].retiring) try self.waitForPage();
         if (self.pages.items[id].retiring) return error.InvalidSqlSpill;
         if (self.pages.items[id].data == null) {
             self.pages.items[id].busy = true;
@@ -182,7 +205,7 @@ pub const Pager = struct {
                 if (self.pages.items[id].retiring) return error.InvalidSqlSpill;
                 if (!try self.evict()) {
                     if (self.transfers != 0) {
-                        try self.changed.wait(io, &self.mutex);
+                        try self.waitForPage();
                         continue;
                     }
                     return error.SqlProgramLimitExceeded;
@@ -562,4 +585,120 @@ test "SQL execution pager retires a slot during dirty transfer and reuses it onl
         try std.testing.expectEqual(page_bytes, pager.resident);
     }
     try std.testing.expectEqual(@as(usize, 0), pager.resident);
+}
+
+test "SQL execution pager rejects a cancelled waiter before publishing its lease" {
+    const State = struct {
+        ready: std.Io.Event = .unset,
+        armed: std.atomic.Value(bool) = .init(false),
+        cancelled: std.atomic.Value(bool) = .init(false),
+        io: std.Io,
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            if (self.armed.load(.acquire)) self.ready.set(self.io);
+        }
+        fn read(p: *Pager, id: usize) anyerror!void {
+            const lease = try p.pin(id, false);
+            lease.release();
+        }
+    };
+    const io = std.testing.io;
+    var state = State{ .io = io };
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .context = &state, .checkpoint = State.check, .io = io };
+    defer manager.deinit();
+    const p = try manager.pager();
+    const id = try p.create();
+    (try p.pin(id, false)).release();
+    p.mutex.lockUncancelable(io);
+    state.armed.store(true, .release);
+    var worker = io.concurrent(State.read, .{ p, id }) catch |err| {
+        p.mutex.unlock(io);
+        return err;
+    };
+    state.ready.waitUncancelable(io);
+    state.cancelled.store(true, .release);
+    p.mutex.unlock(io);
+    try std.testing.expectError(error.Cancelled, worker.await(io));
+    try std.testing.expectEqual(@as(usize, 0), p.pages.items[id].pins);
+    try std.testing.expectError(error.Cancelled, p.pin(id, false));
+    p.retire(id);
+}
+
+test "SQL execution pager cancels a busy-page waiter and the blocked dirty-page restore" {
+    const State = struct {
+        cancelled: std.atomic.Value(bool) = .init(false),
+        fn check(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+        }
+        fn pinPage(p: *Pager, id: usize, done: *std.Io.Event) anyerror!void {
+            defer done.set(p.manager.io);
+            const lease = try p.pin(id, false);
+            lease.release();
+        }
+        fn waitForPins(p: *Pager, id: usize, count: usize) !void {
+            const io = p.manager.io;
+            const start = std.Io.Timestamp.now(io, .awake);
+            while (start.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds() < 3) {
+                try p.mutex.lock(io);
+                const ready = p.transfers != 0 and p.pages.items[id].pin_calls == count;
+                p.mutex.unlock(io);
+                if (ready) return;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+    const io = std.testing.io;
+    var state: State = .{};
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .io = io, .context = &state, .checkpoint = State.check };
+    defer manager.deinit();
+    var p: Pager = .{ .manager = &manager, .limit = page_bytes };
+    defer p.deinit();
+    const id = try p.create();
+    const other = try p.create();
+    const dirty = try p.pin(id, true);
+    dirty.data[0] = 42;
+    dirty.release();
+    (try p.pin(other, false)).release();
+    p.retire(other);
+    try std.testing.expect(p.pages.items[id].offset != null and p.pages.items[id].data == null);
+
+    var restore_done: std.Io.Event = .unset;
+    var waiter_done: std.Io.Event = .unset;
+    p.file_mutex.lockUncancelable(io);
+    var locked = true;
+    defer if (locked) p.file_mutex.unlock(io);
+    var restore = try io.concurrent(State.pinPage, .{ &p, id, &restore_done });
+    defer {
+        if (locked) {
+            p.file_mutex.unlock(io);
+            locked = false;
+        }
+        _ = restore.await(io) catch {};
+    }
+    try State.waitForPins(&p, id, 1);
+    var waiter = try io.concurrent(State.pinPage, .{ &p, id, &waiter_done });
+    defer {
+        state.cancelled.store(true, .release);
+        if (locked) {
+            p.file_mutex.unlock(io);
+            locked = false;
+        }
+        _ = waiter.await(io) catch {};
+    }
+    try State.waitForPins(&p, id, 2);
+    state.cancelled.store(true, .release);
+    try waiter_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectError(error.Cancelled, waiter.await(io));
+    p.file_mutex.unlock(io);
+    locked = false;
+    try std.testing.expectError(error.Cancelled, restore.await(io));
+    try std.testing.expectEqual(@as(usize, 0), p.resident);
+    try std.testing.expectEqual(@as(usize, 0), p.pages.items[id].pins);
+    state.cancelled.store(false, .release);
+    const restored = try p.pin(id, false);
+    defer restored.release();
+    try std.testing.expectEqual(@as(u8, 42), restored.data[0]);
 }
