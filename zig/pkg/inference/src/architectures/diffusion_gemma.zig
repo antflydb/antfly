@@ -2152,7 +2152,6 @@ pub const TextModel = struct {
 
     fn projectSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
         const vocab = self.cfg.vocab_size;
-        const width = self.cfg.hidden_size;
         const rows = processed.len / vocab;
         const scores = scores: {
             const dense = try self.allocator.alloc(f32, processed.len);
@@ -2161,6 +2160,30 @@ pub const TextModel = struct {
             break :scores try cb.fromFloat32Shape(dense, &.{ @intCast(rows), @intCast(vocab) });
         };
         defer cb.free(scores);
+        return self.projectSignalScores(cb, scores, rows);
+    }
+
+    pub fn projectDeviceSignal(self: TextModel, cb: *const ops.ComputeBackend, signal: CT, rows: usize, control: ?*const Control) !CT {
+        if (rows == 0 or cb.vtable.sliceRows2D == null or cb.vtable.copyRows2D == null) return error.UnsupportedBackendOp;
+        const width = self.cfg.hidden_size;
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;
+        errdefer cb.free(output);
+        var start: usize = 0;
+        while (start < rows) : (start += 16) {
+            if (control) |c| try c.check();
+            const n = @min(16, rows - start);
+            const scores = try cb.sliceRows2D(self.allocator, signal, start, n, self.cfg.vocab_size);
+            defer cb.free(scores);
+            const part = try self.projectSignalScores(cb, scores, n);
+            defer cb.free(part);
+            if (!try cb.copyRows2D(self.allocator, output, start, part, 0, n, width)) return error.UnsupportedBackendOp;
+        }
+        return output;
+    }
+
+    fn projectSignalScores(self: TextModel, cb: *const ops.ComputeBackend, scores: CT, rows: usize) !CT {
+        const width = self.cfg.hidden_size;
+        const vocab = self.cfg.vocab_size;
         const probs = try cb.primSoftmax(scores, vocab);
         defer cb.free(probs);
         const rounded = try roundBf16(cb, probs);
