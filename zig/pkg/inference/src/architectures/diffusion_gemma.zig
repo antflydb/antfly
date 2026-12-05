@@ -189,7 +189,7 @@ const ExpertMatrix = struct {
     columns: u32,
     rows: u32,
 
-    fn init(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, name: []const u8, columns: u32, rows: u32, experts: u32) !ExpertMatrix {
+    fn init(cb: *const ops.ComputeBackend, store: stores.TensorStore, name: []const u8, columns: u32, rows: u32, experts: u32) !ExpertMatrix {
         const gguf = store.ggufFile() orelse return error.InvalidCheckpoint;
         const t = @import("../gguf/tensor_catalog.zig").Catalog.init(gguf).find(name) orelse return error.TensorNotFound;
         if (!std.mem.eql(u64, t.dimensions, &.{ columns, rows, experts })) return error.InvalidTensorShape;
@@ -315,11 +315,11 @@ pub const RoutedExperts = struct {
         errdefer cb.free(pre);
         const post = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.post_ffw_norm_2.weight", .{layer}), &.{width});
         errdefer cb.free(post);
-        const gate_up = try ExpertMatrix.init(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{layer}), width, try std.math.mul(u32, inner, 2), cfg.num_local_experts);
+        const gate_up = try ExpertMatrix.init(cb, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{layer}), width, try std.math.mul(u32, inner, 2), cfg.num_local_experts);
         errdefer if (gate_up.resident) |bank| cb.free(bank);
         return .{
             .gate_up = gate_up,
-            .down = try ExpertMatrix.init(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{layer}), inner, width, cfg.num_local_experts),
+            .down = try ExpertMatrix.init(cb, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{layer}), inner, width, cfg.num_local_experts),
             .experts = cfg.num_local_experts,
             .pre_norm = pre,
             .post_norm = post,
