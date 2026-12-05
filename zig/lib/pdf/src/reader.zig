@@ -21455,8 +21455,17 @@ fn duplicateVisiblePaint(first: anytype, second: @TypeOf(first), last_paint: usi
         first.a != second.a or first.b != second.b or first.c != second.c or first.d != second.d or
         first.advance_width != second.advance_width or first.horizontal_scale != second.horizontal_scale or
         last_paint >= second.paint_order or second.paint_order - last_paint != 1) return false;
+    const dx = @abs(first.x - second.x);
+    const dy = @abs(first.y - second.y);
+    if (dx > 1.25 or dy > 1.25 or first.text.len != second.text.len) return false;
+    if (first.clip_box) |clip| {
+        for ([_]@TypeOf(first){ first, second }) |run| {
+            const box = run.bounds() orelse return false;
+            if (box.min_x < clip.min_x or box.max_x > clip.max_x or box.min_y < clip.min_y or box.max_y > clip.max_y) return false;
+        }
+    }
     const tolerance = @min(1.25, @min(@abs(first.font_size) * textRunVerticalScale(first) * 0.10, @abs(first.advance_width) * textRunAxisLength(first) * 0.15));
-    return tolerance > 0 and @abs(first.x - second.x) <= tolerance and @abs(first.y - second.y) <= tolerance and
+    return tolerance > 0 and dx <= tolerance and dy <= tolerance and
         std.mem.eql(u8, first.text, second.text);
 }
 
@@ -40459,4 +40468,20 @@ test "untagged synthetic bold keeps one citation and separate table cells" {
             try std.testing.expectEqual(@as(f64, if (i == 0) 40 else 210), run.x);
         } else try std.testing.expect(run.policy_excluded and run.output_span == null);
     }
+}
+
+test "adjacent partially clipped labels and transparent copies retain independent text" {
+    const first = LayoutTextRun{ .text = "TOTAL", .font_index = 0, .font_size = 12, .horizontal_scale = 1, .x = 40, .y = 150, .ascent = 9, .descent = 3, .advance_width = 30, .text_object_id = 1 };
+    var second = first;
+    second.x += 0.75;
+    second.text_object_id = 2;
+    second.paint_order = 1;
+    try std.testing.expect(duplicateVisiblePaint(first, second, 0));
+    second.alpha = 0;
+    try std.testing.expect(!duplicateVisiblePaint(first, second, 0));
+    second.alpha = 255;
+    var clipped = first;
+    clipped.clip_box = .{ .min_x = 50, .max_x = 65, .min_y = 0, .max_y = 300 };
+    second.clip_box = clipped.clip_box;
+    try std.testing.expect(!duplicateVisiblePaint(clipped, second, 0));
 }

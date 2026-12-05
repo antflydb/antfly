@@ -376,14 +376,16 @@ def test_mixed_page_auto_ocr_baseline(stateful_api, pdf_ocr_e2e_server):
 
 
 @pytest.mark.reuse_antfly_process
-def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
+def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path, monkeypatch):
     api = stateful_api
     table = f"multilingual_{time.time_ns()}"
     create_pdf_table(api, table)
-    pdf = (
-        Path(__file__).resolve().parents[2]
-        / "lib/pdf/testdata/page-quality/multilingual.pdf"
-    ).read_bytes()
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "scripts/bench/pdf")
+    )
+    from page_fixtures import multilingual_page
+
+    pdf = multilingual_page(untagged=True)
     api.batch_write(
         table,
         inserts={
@@ -421,6 +423,8 @@ def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
         "Invoice 391.62",
         "café",
         "TOTAL",
+        "cafe\u0301",
+        "TOTAL TOTAL",
     ):
         proc = subprocess.run(
             [
@@ -429,7 +433,7 @@ def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
                 "--table-config",
                 str(config),
                 "--json",
-                "-F",
+                "-Fx",
                 literal,
             ],
             capture_output=True,
