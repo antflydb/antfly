@@ -37,6 +37,12 @@ import os
 import struct
 import sys
 
+from pathlib import Path
+if Path(sys.argv[0]).name == "antfly":
+    assert sys.argv[1:3] == ["inference", "generate"]
+    del sys.argv[1]
+else:
+    assert sys.argv[1] == "generate"
 reader, writer = sys.stdin.buffer, sys.stdout.buffer
 if '--image' in sys.argv or '--video' in sys.argv:
     from pathlib import Path
@@ -93,9 +99,12 @@ for step, (position, rows) in enumerate([(7, 7), (9, 2), (10, 1), (11, 1)]):
     writer.flush()
 """)
             worker.chmod(0o755)
+            public_binary = root / "antfly"
+            public_binary.symlink_to(worker)
             args = SimpleNamespace(
                 worker=[
-                    ("local", str(worker), str(model), str(end)) for end in (15, 30)
+                    ("local", str(public_binary), str(model), "15"),
+                    ("local", str(worker), str(model), "30"),
                 ],
                 out_dir=root,
                 sha256=hashlib.sha256(model.read_bytes()).hexdigest(),

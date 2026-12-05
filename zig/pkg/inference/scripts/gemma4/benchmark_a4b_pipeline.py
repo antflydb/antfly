@@ -197,6 +197,7 @@ async def benchmark(args):
                     else []
                 ),
                 binary,
+                *(["inference"] if Path(binary).name == "antfly" else []),
                 "generate",
                 str(Path(model).parent) if media else model,
                 args.prompt,
