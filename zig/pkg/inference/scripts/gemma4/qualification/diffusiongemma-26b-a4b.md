@@ -1033,3 +1033,6 @@ On GB10, CUDA reported 62.942 GB free after reading the BF16 model while Linux r
 ### Combined v4 public media against the CLI's actual canvas
 
 The public CUDA CLI identified invoice 12345 and correctly named the four colors in both playback orders. On its own seeded canvas, the full first-pass relative errors were 0.293937 for the invoice, 0.300248 for forward video and 0.276724 for reverse video. The invoice matched all 256 argmax positions while exceeding the 0.03 full-logit threshold. The independently captured focused fixtures use a different initial canvas. These measurements are for the combined release preceding the full padded-plane correction. [All three public requests, memory and errors](diffusiongemma-cuda-combined-public-media.csv) · [Compiled binary](a4b-cuda-combined-package.json)
+### CUDA grouped expert matrix multiplication
+
+On the first decoder layer's routed inputs, grouping the BF16 gate/up projections into one cuBLAS call changed 199,189 of 2,883,584 output words relative to the individual calls. All three group capacities produced the same mismatch count. The fastest capacity reduced the median projection time from 3.04 to 2.75 ms across four trials. The exact CUDA path retains individual matrix multiplications. [Per-trial measurements](diffusiongemma-cuda-grouped-cublas-projection.csv)
