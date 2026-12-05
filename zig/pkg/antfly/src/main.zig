@@ -22,6 +22,10 @@ const inference_process_supervisor = @import("antfly_platform").inference_proces
 
 const antfly_cloud_binary = "antfly-cloud";
 
+comptime {
+    build_info.embedMacosBundleIdentity("com.antflydb.antfly");
+}
+
 pub const std_options: std.Options = .{
     .logFn = structlog.logFn,
 };

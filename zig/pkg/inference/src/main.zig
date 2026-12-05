@@ -20,6 +20,10 @@ const build_info = @import("build_info");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 
+comptime {
+    build_info.embedMacosBundleIdentity("com.antflydb.antfly.inference");
+}
+
 pub const std_options: std.Options = .{
     .logFn = structlog.logFn,
 };
