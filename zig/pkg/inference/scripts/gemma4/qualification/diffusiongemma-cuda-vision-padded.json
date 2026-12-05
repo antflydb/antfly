@@ -40,6 +40,12 @@
       "first_different_sampled_layer": null
     }
   },
+  "implementation_commit": "87042b1cfd",
+  "input_sha256": {
+    "invoice.png": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+    "red-yellow-green-blue.mp4": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+    "blue-green-yellow-red.mp4": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf"
+  },
   "native_cuda_probability_control": {
     "legacy32_words": 7560000,
     "legacy32_different": 0,
@@ -226,6 +232,12 @@
       "different_words": 0,
       "native_sha256": "8c27e4f97a8660ef37396f0f847f2f9cd61df42811c6c9d8c9ab609b0554fbce",
       "upstream_sha256": "8c27e4f97a8660ef37396f0f847f2f9cd61df42811c6c9d8c9ab609b0554fbce"
+    },
+    "forward": {
+      "count": 720896,
+      "different_words": 36265,
+      "native_sha256": "b95135be4fd4a0b5db8913a595e2d3369f151d20f1dbff4f9d848d3a03e20539",
+      "upstream_sha256": "580fad995be0ee7adc0802a48b081908843c4bdcc77acd61cb96f01780716f94"
     }
   },
   "timing_scope": "Focused cold process. First-refinement elapsed includes checkpoint loading, projection, one refinement, full 67M-logit comparison and teardown. Process RSS excludes uncounted device buffers. Hardware timings in kernel_resources are CUDA-event medians over seven alternating trials.",
@@ -545,10 +557,332 @@
       }
     },
     "forward": {
-      "first_refinement_status": "pending"
+      "projector_relative_l2": 0.000645,
+      "first_refinement_status": "pending",
+      "full_stages": {
+        "embeddings": {
+          "count": 720896,
+          "different_words": 36265,
+          "relative_l2": 0.0006452250118525252,
+          "max_abs": 0.0625
+        },
+        "layer0_attention_mixed": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_k_linear": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_k_normalized": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_k_operand": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_norm": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_out": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_q_linear": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_q_normalized": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_q_operand": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_residual": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_v_linear": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_attn_v_operand": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_ffn_gate": {
+          "count": 9916416,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_ffn_gated": {
+          "count": 9916416,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_ffn_norm": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_ffn_out": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer0_ffn_up": {
+          "count": 9916416,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_0": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_26": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "linear": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "normalized_pooled": {
+          "count": 294912,
+          "different_words": 485,
+          "relative_l2": 0.00025245318993448874,
+          "max_abs": 0.03125
+        },
+        "positioned": {
+          "count": 2654208,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "standardized": {
+          "count": 294912,
+          "different_words": 305,
+          "relative_l2": 0.00019683611252308328,
+          "max_abs": 0.03125
+        }
+      },
+      "sampled_27_layers": {
+        "layer_0": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_1": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_10": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_11": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_12": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_13": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_14": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_15": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_16": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_17": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_18": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_19": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_2": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_20": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_21": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_22": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_23": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_24": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_25": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_26": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_3": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_4": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_5": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_6": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_7": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_8": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "layer_9": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        }
+      }
     },
     "reverse": {
-      "first_refinement_status": "pending"
+      "elements": 67108864,
+      "differing_elements": 66421854,
+      "max_abs": 15.060159683227539,
+      "relative_l2": 0.2482738299161688,
+      "actual_sha256": "1b7d8cef3e7dc9e4ab9b3bd7c35273d58ae60dd2197891180f708defd0c0e9b4",
+      "reference_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+      "load_ms": 15320,
+      "prefill_ms": 34259,
+      "refine_ms": 18274,
+      "elapsed_s": 108.54,
+      "peak_rss_kib": 6049848,
+      "argmax_agreement": 255
     }
   }
 }
