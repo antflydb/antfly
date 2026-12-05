@@ -34,7 +34,7 @@ from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Condition, Event
+from threading import Condition, Event, Lock
 from urllib.parse import urlsplit
 
 import conftest as harness
@@ -241,7 +241,7 @@ def query_one(client):
         raise RuntimeError("unexpected SELECT result")
 
 
-def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure_seen=None):
+def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure=None):
     """Offer queries independently of replies. One worker owns each connection."""
     pending = deque()
     ready = Condition()
@@ -260,15 +260,18 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure_see
             started = time.perf_counter()
             waits.append(started - queued_at)
             accepted = True
+            if pressure is not None:
+                pressure.start_query()
             try:
                 query_one(client)
             except psycopg.Error as exc:
                 if exc.sqlstate not in {"53300", "57014"}:
                     raise
                 refused[exc.sqlstate] += 1
-                if pressure_seen is not None:
-                    pressure_seen.set()
                 accepted = False
+            finally:
+                if pressure is not None:
+                    pressure.finish_query(refused=not accepted)
             last_reply = time.perf_counter()
             if accepted:
                 completions.append(last_reply - offered_at)
@@ -333,10 +336,33 @@ def run_open_loop(workers, clients, queries, interval_ms, capacity, pressure_see
     }
 
 
-def timed_command(cursor, sql):
-    start = time.perf_counter()
-    cursor.execute(sql)
-    return (time.perf_counter() - start) * 1000
+class CompletionPressure:
+    def __init__(self):
+        self.refusal = Event()
+        self.lock = Lock()
+        self.started = 0
+        self.finished = 0
+
+    def start_query(self):
+        with self.lock:
+            self.started += 1
+
+    def finish_query(self, refused):
+        with self.lock:
+            self.finished += 1
+            if refused:
+                self.refusal.set()
+
+    def time_command(self, cursor, sql):
+        with self.lock:
+            finished_before = self.finished
+            start = time.perf_counter()
+        cursor.execute(sql)
+        with self.lock:
+            elapsed = time.perf_counter() - start
+            # Includes arrivals already in flight and those started during SQL.
+            overlapping = self.started - finished_before
+        return elapsed * 1000, overlapping
 
 
 def complete_under_pressure(workers, held, peer, active, args):
@@ -344,7 +370,7 @@ def complete_under_pressure(workers, held, peer, active, args):
     with psycopg.ClientCursor(peer) as rollback:
         rollback.execute("BEGIN")
         rollback.execute("SELECT 1")
-        pressure_seen = Event()
+        pressure = CompletionPressure()
         arrivals = workers.submit(
             run_open_loop,
             workers,
@@ -352,19 +378,31 @@ def complete_under_pressure(workers, held, peer, active, args):
             args.queries,
             args.offer_interval_ms,
             args.offer_queue,
-            pressure_seen,
+            pressure,
         )
-        if not pressure_seen.wait(2):
+        if not pressure.refusal.wait(2):
+            if arrivals.done():
+                arrivals.result()
             raise TimeoutError(
                 "no admission refusal observed with both transaction slots occupied"
             )
-        rollback_ms = workers.submit(timed_command, rollback, "ROLLBACK")
-        commit_ms = timed_command(held, "COMMIT")
+        rollback_job = workers.submit(pressure.time_command, rollback, "ROLLBACK")
+        try:
+            commit_ms, commit_overlap = pressure.time_command(held, "COMMIT")
+        finally:
+            rollback_ms, rollback_overlap = rollback_job.result()
+        results = arrivals.result()
+        if not commit_overlap or not rollback_overlap:
+            raise RuntimeError(
+                "completion pressure needs SQL arrivals overlapping both COMMIT and ROLLBACK"
+            )
         return {
             "arrival_statement_timeout_ms": PRESSURE_STATEMENT_TIMEOUT_MS,
             "commit_ms": commit_ms,
-            "peer_rollback_ms": rollback_ms.result(),
-            "arrivals": arrivals.result(),
+            "peer_rollback_ms": rollback_ms,
+            "commit_overlapping_queries": commit_overlap,
+            "peer_rollback_overlapping_queries": rollback_overlap,
+            "arrivals": results,
         }
 
 

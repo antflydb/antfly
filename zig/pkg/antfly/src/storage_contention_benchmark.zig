@@ -59,7 +59,9 @@ test "storage contention benchmark artifact readers" {
                 try std.testing.expect(!try witness.tryLock(io, .exclusive));
             }
         }
-        try std.testing.expectEqual(1 + independently_locked, handles.count());
+        const expected_leases: usize = if (distinct) sources.len else 1;
+        try std.testing.expectEqual(expected_leases, independently_locked);
+        try std.testing.expectEqual(1 + expected_leases, handles.count());
         std.debug.print("artifact distinct={} sources={d} physical_reader_and_marker_fds={d} open_us={d}\n", .{ distinct, opened, handles.count(), @divTrunc(elapsed.nanoseconds, 1000) });
         while (opened > 0) {
             opened -= 1;

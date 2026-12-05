@@ -230,6 +230,15 @@ test "storage.hot_standby replication log appends and iterates records in wal or
     try std.testing.expectEqual(@as(u64, 2), entries[1].wal_lsn);
     try std.testing.expectEqual(@as(u64, 2), entries[1].record.lsn);
     try std.testing.expectEqualStrings("two", entries[1].record.payload);
+
+    const Trial = struct {
+        fn scan(a: Allocator, source: *ReplicationLog) !void {
+            const records = try source.iterateFrom(a, 1);
+            defer freeEntries(a, records);
+            try std.testing.expectEqual(@as(usize, 2), records.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(alloc, Trial.scan, .{&log});
 }
 
 test "storage.hot_standby replication log reads retained entries by exact lsn" {
