@@ -25,7 +25,10 @@ from pathlib import Path
 from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
 
 
-def check(cuda, artifact, baseline, width=512, mixed_sign=False):
+REFERENCE_KEYS = (1, 1024, 1025, 1747, 2048, 2259, 2560, 2561)
+
+
+def check(cuda, artifact, baseline, width, mixed_sign, keys_to_check, matching_scratch):
     symbol = (
         f"antfly_gqa_attention_decode_turboquant_score_prework_serial_hd{width}_f32_v1"
     )
@@ -71,8 +74,15 @@ def check(cuda, artifact, baseline, width=512, mixed_sign=False):
     out = cuda.alloc(output_bytes)
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(
-        ["keys", "missing_pages", "fp32_values", "serial_us", "parallel_us"]
+        [
+            "keys",
+            "missing_pages",
+            "fp32_values",
+            "previous_parallel_us" if matching_scratch else "serial_us",
+            "parallel_us",
+        ]
     )
+    shared_bytes = (1024 + 32 if width == 256 else 2560 + 80) * 4
     for missing in (False, True):
         table = upload(
             array(
@@ -83,7 +93,7 @@ def check(cuda, artifact, baseline, width=512, mixed_sign=False):
                 ),
             )
         )
-        for keys in (1, 1024, 1025, 1747, 2048, 2259, 2560, 2561):
+        for keys in keys_to_check:
             args = [ptr(out), ptr(scores), ptr(values), ptr(table)]
             args += list(
                 map(
@@ -111,8 +121,8 @@ def check(cuda, artifact, baseline, width=512, mixed_sign=False):
             args.append(ptr(0))
             outputs, times = [], []
             for function, shared, poison in (
-                (reference, 0, 0x55),
-                (candidate, (1024 + 32 if width == 256 else 2560 + 80) * 4, 0xAA),
+                (reference, shared_bytes if matching_scratch else 0, 0x55),
+                (candidate, shared_bytes, 0xAA),
             ):
                 cuda.upload(out, bytes([poison]) * output_bytes)
 
@@ -140,14 +150,30 @@ if __name__ == "__main__":
         help="256 exercises the 1024-key sliding window; 512 uses global attention",
     )
     parser.add_argument("--mixed-sign-values", action="store_true")
+    parser.add_argument("--keys", nargs="+", type=int, default=REFERENCE_KEYS)
+    parser.add_argument(
+        "--matching-baseline-scratch",
+        action="store_true",
+        help="Give the reference artifact the same dynamic scratch as the candidate",
+    )
     parser.add_argument(
         "--baseline", type=Path, help="Frozen CUDA artifact for serial execution"
     )
     args = parser.parse_args()
+    if any(not 1 <= n <= 3200 for n in args.keys):
+        parser.error("--keys must fit the fixture's 3200 physical slots")
+    if args.matching_baseline_scratch and not args.baseline:
+        parser.error("--matching-baseline-scratch requires a --baseline artifact")
     cuda = Cuda(required_capability="12.1")
     try:
         check(
-            cuda, args.artifact, args.baseline, args.head_width, args.mixed_sign_values
+            cuda,
+            args.artifact,
+            args.baseline,
+            args.head_width,
+            args.mixed_sign_values,
+            args.keys,
+            args.matching_baseline_scratch,
         )
     finally:
         cuda.close()
