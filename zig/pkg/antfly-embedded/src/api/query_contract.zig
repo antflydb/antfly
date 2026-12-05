@@ -6874,25 +6874,6 @@ fn graphPathObjectiveValue(
     };
 }
 
-fn toOpenApiPathEdges(
-    alloc: std.mem.Allocator,
-    edges: anytype,
-) ![]const indexes_openapi.PathEdge {
-    const out = try alloc.alloc(indexes_openapi.PathEdge, edges.len);
-    for (edges, 0..) |edge, i| {
-        out[i] = .{
-            .source = edge.source,
-            .target = edge.target,
-            .type = edge.edge_type,
-            .edge_id = if (edge.edge_id.len > 0) edge.edge_id else null,
-            .owner_document = if (edge.owner_document.len > 0) edge.owner_document else null,
-            .weight = edge.weight,
-            .metadata = try pathEdgeMetadataObjectMap(alloc, edge.metadata),
-        };
-    }
-    return out;
-}
-
 fn toOpenApiGraphPathEdges(
     alloc: std.mem.Allocator,
     nodes: []const []const u8,
@@ -7104,14 +7085,6 @@ fn graphNodeEvidenceObjectMap(
     }
 
     return .{ .map = evidence };
-}
-
-fn toOpenApiOptionalPathEdges(
-    alloc: std.mem.Allocator,
-    edges: ?[]const graph_query_mod.PathEdgeInfo,
-) !?[]const indexes_openapi.PathEdge {
-    const value = edges orelse return null;
-    return try toOpenApiPathEdges(alloc, value);
 }
 
 fn toOpenApiOptionalGraphPathEdges(
@@ -10833,11 +10806,6 @@ fn parseGraphMatchEdges(alloc: std.mem.Allocator, value: []const indexes_openapi
         initialized += 1;
     }
     return edges;
-}
-
-fn legacyWeightBound(value: ?f64) ?f64 {
-    const bound = value orelse return null;
-    return if (bound > 0 and std.math.isFinite(bound)) bound else null;
 }
 
 fn validateGraphWeightBounds(min_weight: ?f64, max_weight: ?f64) !void {
@@ -15190,8 +15158,6 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidQueryRequest, validateGraphWeightBounds(-2, -1));
             try std.testing.expectError(error.InvalidQueryRequest, validateGraphWeightBounds(1, 0));
             try std.testing.expectError(error.InvalidQueryRequest, validateGraphWeightBounds(std.math.nan(f64), null));
-            try std.testing.expectEqual(@as(?f64, null), legacyWeightBound(0));
-            try std.testing.expectEqual(@as(?f64, 0.5), legacyWeightBound(0.5));
         }
 
         test "graph date filters accept RFC3339 offsets and reject normalized invalid dates" {

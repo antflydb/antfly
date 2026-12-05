@@ -13258,26 +13258,6 @@ components:
         count:
           type: integer
           description: Total number of edges returned
-    TraverseResponse:
-      type: object
-      properties:
-        results:
-          type: array
-          items:
-            $ref: "#/components/schemas/TraversalResult"
-        count:
-          type: integer
-          description: Total number of results
-    PathFindWeightMode:
-      $ref: "indexes.yaml#/components/schemas/PathFindWeightMode"
-    PathFindRequest:
-      $ref: "indexes.yaml#/components/schemas/PathFindRequest"
-    PathFindResult:
-      $ref: "indexes.yaml#/components/schemas/PathFindResult"
-    Path:
-      $ref: "indexes.yaml#/components/schemas/Path"
-    PathEdge:
-      $ref: "indexes.yaml#/components/schemas/PathEdge"
     ForeignSource:
       type: object
       required:

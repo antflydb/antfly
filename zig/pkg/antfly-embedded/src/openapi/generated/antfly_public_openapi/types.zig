@@ -9359,16 +9359,6 @@ pub const NamespaceCatalogRecord = struct {
     }
 };
 
-pub const Path = antfly_indexes_openapi.Path;
-
-pub const PathEdge = antfly_indexes_openapi.PathEdge;
-
-pub const PathFindRequest = antfly_indexes_openapi.PathFindRequest;
-
-pub const PathFindResult = antfly_indexes_openapi.PathFindResult;
-
-pub const PathFindWeightMode = antfly_indexes_openapi.PathFindWeightMode;
-
 /// A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
 pub const PdfPageFragmentReview = struct {
     pdf_sha256: []const u8,
@@ -19896,39 +19886,6 @@ pub const TransformOpType = enum {
 pub const TraversalResult = antfly_indexes_openapi.TraversalResult;
 
 pub const TraversalRules = antfly_indexes_openapi.TraversalRules;
-
-pub const TraverseResponse = struct {
-    results: ?[]const TraversalResult = null,
-    /// Total number of results
-    count: ?i64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "results", "results", true },
-        .{ "count", "count", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.results) |value| {
-            try jw.objectField("results");
-            try jw.write(value);
-        }
-        if (self.count) |value| {
-            try jw.objectField("count");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
 
 /// A requested hierarchy grouping level cannot represent every member because at least one selected source lacks durable document-unit identity.
 pub const UnsupportedHierarchyGroupingError = struct {

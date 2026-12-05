@@ -836,8 +836,8 @@ calls release their reservation; successful calls activate the reserved handle.
 The native owner preallocates publication storage, so activation does not allocate. Use a single replica
 when owner-affinity routing is unavailable.
 
-The proxy serves canonical `/ai/v1/decisions`; `/ai/v1/decide` remains a legacy
-alias using the same scoped `decide` policy operation. Operator operations also
+The gateway and Colony proxy serve both `/ai/v1/decisions` and its imperative
+alias `/ai/v1/decide`. Both use the same scoped `decide` policy operation. Operator operations also
 include read, rewrite, dictate, transcription sessions, synthesis and
 prediction. Capability leases remain bound to authorization, operation, route
 generation and endpoint incarnation.

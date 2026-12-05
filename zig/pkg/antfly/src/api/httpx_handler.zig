@@ -1830,6 +1830,7 @@ pub const AntflyApiHandler = struct {
         try root_server.postResponseStreaming("/ai/v1/chat/completions", httpx.Handler.bind(self, gatewayChat));
         try root_server.postResponseStreaming("/ai/v1/embeddings", httpx.Handler.bind(self, gatewayEmbeddings));
         try root_server.postResponseStreaming("/ai/v1/decisions", httpx.Handler.bind(self, gatewayDecisions));
+        try root_server.postResponseStreaming("/ai/v1/decide", httpx.Handler.bind(self, gatewayDecisions));
         try root_server.postResponseStreaming("/ai/v1/read/jobs", httpx.Handler.bind(self, documentReadCreate));
         try root_server.get("/ai/v1/read/jobs/:job_id", httpx.Handler.bind(self, documentReadStatus));
         try root_server.get("/ai/v1/read/jobs/:job_id/result", httpx.Handler.bind(self, documentReadResult));

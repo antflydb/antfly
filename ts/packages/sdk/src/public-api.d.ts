@@ -6074,6 +6074,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ai/v1/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Answer named decision questions (imperative alias)
+         * @description Alias for POST /decisions with the same request and response.
+         */
+        post: operations["decideAlias"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/ai/v1/extract": {
         parameters: {
             query?: never;
@@ -16639,72 +16659,6 @@ export interface components {
             edges?: components["schemas"]["Edge"][];
             /** @description Total number of edges returned */
             count?: number;
-        };
-        TraverseResponse: {
-            results?: components["schemas"]["TraversalResult"][];
-            /** @description Total number of results */
-            count?: number;
-        };
-        /**
-         * @description Algorithm for path finding:
-         *     - min_hops: Shortest path by hop count (breadth-first search, ignores weights)
-         *     - max_weight: Path with maximum product of edge weights (strongest connection chain)
-         *     - min_weight: Path with minimum sum of edge weights (lowest cost route)
-         * @default min_hops
-         * @enum {string}
-         */
-        PathFindWeightMode: "min_hops" | "max_weight" | "min_weight";
-        PathFindRequest: {
-            /** @description Source node key (base64-encoded) */
-            source: string;
-            /** @description Target node key (base64-encoded) */
-            target: string;
-            /** @description Filter by specific edge types */
-            edge_types?: string[];
-            /** @default 10 */
-            max_depth?: number;
-            weight_mode?: components["schemas"]["PathFindWeightMode"];
-            /** @default 1 */
-            k?: number;
-            /** Format: double */
-            min_weight?: number;
-            /** Format: double */
-            max_weight?: number;
-            direction?: components["schemas"]["EdgeDirection"];
-        };
-        PathFindResult: {
-            paths?: components["schemas"]["Path"][];
-            source?: string;
-            target?: string;
-            weight_mode?: components["schemas"]["PathFindWeightMode"];
-            paths_found?: number;
-            /** Format: double */
-            search_time_ms?: number;
-        };
-        Path: {
-            /** @description Ordered list of node keys (base64-encoded) */
-            nodes?: string[];
-            edges?: components["schemas"]["PathEdge"][];
-            /**
-             * Format: double
-             * @description Sum of raw edge weights along the path. Path ordering still follows the selected weight mode.
-             */
-            total_weight?: number;
-            length?: number;
-        };
-        PathEdge: {
-            /** @description Application relationship ID. Absent on legacy tuple relationships. IDs are scoped to this graph index, owning document, and endpoint/type tuple. */
-            edge_id?: string;
-            /** @description Owning fact document key in the graph index table when it differs from the logical source. The document is the authority for replay and deletion. */
-            owner_document?: string;
-            source?: string;
-            target?: string;
-            type?: string;
-            /** Format: double */
-            weight?: number;
-            metadata?: {
-                [key: string]: unknown;
-            };
         };
         ForeignSource: {
             /**
@@ -47896,6 +47850,68 @@ export interface operations {
         };
     };
     decide: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Named decision answers, diagnostics and aggregate token usage */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceDecideResponse"];
+                };
+            };
+            /** @description Invalid question or unsupported decision model */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Authentication is enabled and valid credentials were not supplied */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Model not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description State, schema, or output exceeds an executor limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InferenceError"];
+                };
+            };
+            /** @description Inference service unavailable. The unified Antfly server also returns this status when authentication is enabled but its backend is not ready. */
+            503: components["responses"]["TransientCapacity"];
+        };
+    };
+    decideAlias: {
         parameters: {
             query?: never;
             header?: never;

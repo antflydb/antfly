@@ -244,8 +244,7 @@ pub const Options = struct {
         if (self.ask == null) return;
         if (@import("providers.zig").removed(self.provider_name)) return error.JevRequiresAntflyGateway;
         if (self.backend != .local) {
-            try @import("providers.zig").validateCustom(self.endpoint);
-            if (!std.mem.endsWith(u8, self.endpoint, "/decisions")) self.endpoint = try std.fmt.allocPrint(a, "{s}/decisions", .{std.mem.trimEnd(u8, self.endpoint, "/")});
+            self.endpoint = try @import("providers.zig").decisionEndpoint(a, self.endpoint);
         }
         if (self.explicit_token) |token| self.token = token;
         if (self.token == null and std.mem.eql(u8, self.provider_name, "openai") and std.mem.eql(u8, self.endpoint, "https://api.openai.com/v1/decisions")) self.token = self.openai_api_key;

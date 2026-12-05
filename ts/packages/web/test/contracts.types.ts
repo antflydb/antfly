@@ -1,11 +1,11 @@
 import {
-  InferenceClient,
+  Inference,
   type InferenceRequest,
   type LayaRequestV2,
   type InferenceState,
   type ClassificationTask,
 } from "../src/index.js";
-async function contracts(client: InferenceClient) {
+async function contracts(client: Inference) {
   const v1 = await client.run({
     schema_version: 1,
     model: "local",
@@ -63,7 +63,7 @@ async function contracts(client: InferenceClient) {
 }
 void contracts;
 
-import { Inference, type LayaQuestion, type DecisionRequest } from "../src/inference.js";
+import type { LayaQuestion, DecisionRequest } from "../src/inference.js";
 async function publicTasks(inference: Inference, request: DecisionRequest) {
   const result = await inference.decide(request);
   const inputTokens: number = result.value.usage.input_tokens;

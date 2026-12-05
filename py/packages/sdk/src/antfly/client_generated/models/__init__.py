@@ -2151,12 +2151,6 @@ from .package_dependency import PackageDependency
 from .package_kind import PackageKind
 from .package_manifest import PackageManifest
 from .package_manifest_manifest_api_version import PackageManifestManifestApiVersion
-from .path import Path
-from .path_edge import PathEdge
-from .path_edge_metadata import PathEdgeMetadata
-from .path_find_request import PathFindRequest
-from .path_find_result import PathFindResult
-from .path_find_weight_mode import PathFindWeightMode
 from .pdf_page_fragment_review import PdfPageFragmentReview
 from .pdf_page_review_fragment import PdfPageReviewFragment
 from .permission import Permission
@@ -2803,7 +2797,6 @@ from .transform_op_type import TransformOpType
 from .traversal_result import TraversalResult
 from .traversal_result_document import TraversalResultDocument
 from .traversal_rules import TraversalRules
-from .traverse_response import TraverseResponse
 from .ttl_config import TtlConfig
 from .unsupported_hierarchy_grouping_error import UnsupportedHierarchyGroupingError
 from .unsupported_hierarchy_grouping_error_action import UnsupportedHierarchyGroupingErrorAction
@@ -4780,12 +4773,6 @@ __all__ = (
     "PackageKind",
     "PackageManifest",
     "PackageManifestManifestApiVersion",
-    "Path",
-    "PathEdge",
-    "PathEdgeMetadata",
-    "PathFindRequest",
-    "PathFindResult",
-    "PathFindWeightMode",
     "PdfPageFragmentReview",
     "PdfPageReviewFragment",
     "Permission",
@@ -5424,7 +5411,6 @@ __all__ = (
     "TraversalResult",
     "TraversalResultDocument",
     "TraversalRules",
-    "TraverseResponse",
     "TtlConfig",
     "UnsupportedHierarchyGroupingError",
     "UnsupportedHierarchyGroupingErrorAction",

@@ -356,12 +356,6 @@ export type CatalogModel = {
   qualification: "pending" | "passed";
   license: string;
 };
-/** @deprecated Use WeightPrecision. */
-export type Precision = WeightPrecision;
-/** @deprecated Use InferenceProgress. */
-export type Progress = InferenceProgress;
-/** @deprecated Use InferenceRequest. */
-export type Request = InferenceRequest;
 
 /** The native /decisions named-question contract. */
 export type EmbeddingDecisionOptions = {

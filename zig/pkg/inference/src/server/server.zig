@@ -28384,6 +28384,8 @@ pub const Node = struct {
         return scores;
     }
 
+    pub const decideAlias = decide;
+
     pub fn decide(self: *Node, ctx: *httpx.Context) !httpx.Response {
         var admission_failure = AdmissionFailureScope{};
         try admission_failure.bind(ctx);
@@ -35170,6 +35172,7 @@ fn inferenceHttpRouteAdmission(comptime method: []const u8, comptime path: []con
             std.mem.eql(u8, path, "/embed") or
             std.mem.eql(u8, path, "/embeddings") or
             std.mem.eql(u8, path, "/decisions") or
+            std.mem.eql(u8, path, "/decide") or
             std.mem.eql(u8, path, "/extract") or
             std.mem.eql(u8, path, "/generate") or
             std.mem.eql(u8, path, "/generate/batch") or
@@ -40142,7 +40145,7 @@ test "inference listener publishes both API namespaces and root operational rout
     try node.registerHttpRoutes(&server);
 
     inline for (.{ ai_api_prefix, public_api_prefix }) |prefix| {
-        inline for (.{ "/chat/completions", "/chunk", "/decisions", "/dictate", "/embed", "/embeddings", "/extract", "/generate", "/read", "/rerank", "/transcription/sessions" }) |suffix| {
+        inline for (.{ "/chat/completions", "/chunk", "/decisions", "/decide", "/dictate", "/embed", "/embeddings", "/extract", "/generate", "/read", "/rerank", "/transcription/sessions" }) |suffix| {
             try std.testing.expect(server.hasRoute(.post, prefix ++ suffix));
         }
     }
