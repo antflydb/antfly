@@ -680,3 +680,16 @@ A separate CPU check applied the same Torch trig functions to the current, trial
 | Metal joint arithmetic | 0.297927 / 83 | 0.281778 / 118 |
 
 All argmax counts are out of 256. The CUDA and Metal production-arithmetic pairs used the same binary per backend. CUDA joint-plus-rotary failed twice during primary-context creation before model load. The portable change remains experimental. The rotary executables had SHA-256s `dd14c9f846dde412638807bb4843f68f3e0b22a7a3ab9d0b80bb73cd9cdcec57` (CUDA) and `54e26ec33d7b552343ab4810a3b55ffba2fe3885effdd5e7f37a305aa1889e2c` (Metal).
+
+#### Metal BF16 batched attention products
+
+The Metal trial used MPSGraph BF16 batched products for both query × key and attention probability × value. Its layer-zero test compared the native path against a CPU Transformers capture that independently reproduced the original ordered router weights, IDs and final layer outputs. All 62 reported layer-zero metrics were identical between joint-plus-rotary arithmetic and that arithmetic with the batched products enabled. The full first pass used the same 11 prompt and 256 canvas tokens.
+
+| Native Metal arithmetic | Relative logit L2 vs Transformers CPU | Argmax matches / 256 |
+|---|---:|---:|
+| Serving control | 0.215644 | 165 |
+| Batched products alone | 0.242059 | 139 |
+| Joint plus rotary | 0.281778 | 118 |
+| Joint plus rotary plus batched products | 0.261301 | 132 |
+
+Both batched-product trials missed the 0.03 gate. The serving control, standalone trial and combined trial ran from executable SHA-256 `ebb75733e9b18d60ca7e52208ab02a0a67e3fe945e62590fd9283cc52ae9c7e9`. The joint-plus-rotary control is the paired rotary experiment above.
