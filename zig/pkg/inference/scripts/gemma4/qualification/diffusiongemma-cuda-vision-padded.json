@@ -244,7 +244,18 @@
   "native": {
     "invoice": {
       "projector_relative_l2": 0.0,
-      "first_refinement_status": "pending",
+      "elements": 67108864,
+      "differing_elements": 0,
+      "max_abs": 0.0,
+      "relative_l2": 0.0,
+      "actual_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+      "reference_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+      "load_ms": 8596,
+      "prefill_ms": 28332,
+      "refine_ms": 18567,
+      "elapsed_s": 91.66,
+      "peak_rss_kib": 6046196,
+      "argmax_agreement": 256,
       "full_stages": {
         "embeddings": {
           "count": 760320,

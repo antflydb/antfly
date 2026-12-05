@@ -1014,7 +1014,15 @@ The combined ReleaseFast server ran on Glowworm with BF16 expert banks resident 
 
 The source CUDA projector preserves the full padded query and key dimensions through cuBLAS attention and the final spatial pool. At 2,520 keys the shared CUDA softmax uses a 1,024-thread register reduction and normalizes the F32 score plane in place. At 630 keys it retains the persistent reduction. Source-mode CLI and serving admission include both the packed BF16 and widened F32 score planes. [Numerical controls, kernel resources and timings](diffusiongemma-cuda-vision-padded.json)
 
-On the actual invoice, the focused native CUDA executable matched all 760,320 projected F32 words and all 83,147,040 coefficients across 24 complete stage tensors. The invoice projection SHA-256 is `8c27e4f97a8660ef37396f0f847f2f9cd61df42811c6c9d8c9ab609b0554fbce` in both Antfly and Transformers. The regenerated CUDA kernel also matched all 97,977,600 upstream attention probabilities before BF16 publication. The previous 32-thread kernel schedule matched the frozen artifact across 7,560,000 comparison words. The three full native first-refinement checks are recorded separately as they finish. [Native and upstream word counts](diffusiongemma-cuda-vision-padded.json)
+On the actual invoice, the focused native CUDA executable matched all 760,320 projected F32 words and all 83,147,040 coefficients across 24 complete stage tensors. The invoice projection SHA-256 is `8c27e4f97a8660ef37396f0f847f2f9cd61df42811c6c9d8c9ab609b0554fbce` in both Antfly and Transformers. The regenerated CUDA kernel also matched all 97,977,600 upstream attention probabilities before BF16 publication. The previous 32-thread kernel schedule matched the frozen artifact across 7,560,000 comparison words. [Native and upstream word counts](diffusiongemma-cuda-vision-padded.json)
+
+The same focused executable decoded the original PNG and both MP4 files, inserted the native projected rows into each prompt and compared all 256 × 262,144 first-pass logits with Transformers eager CUDA. The invoice passed the 0.03 gate with identical SHA-256 on both sides. The two video orders exceeded the gate. The forward clip matched the full final vision encoder output, then differed at 305 of 294,912 standardized spatially pooled words. [Input hashes, exact word counts, phase timings and peak process RSS](diffusiongemma-cuda-vision-padded.json)
+
+| Actual input | First-logit relative L2 | Different logit words of 67,108,864 | Matching argmax of 256 |
+|---|---:|---:|---:|
+| Invoice PNG | 0 | 0 | 256 |
+| Red, yellow, green, blue MP4 | 0.231932 | 66,456,147 | 251 |
+| Blue, green, yellow, red MP4 | 0.248274 | 66,421,854 | 255 |
 
 To save a complete stage, pass `--full-stage embeddings` with `--stages` to the reference capture and set `ANTFLY_DIFFUSIONGEMMA_TEST_VISION_FULL_STAGES=embeddings` on the native test. Comma-separated native stage names select multiple tensors. `--detail-layer` and `ANTFLY_DIFFUSIONGEMMA_TEST_VISION_LAYER` select matching deeper layers. Run the CPU comparison with the saved reference file and native stage directory. [Comparison script](../compare_diffusiongemma_vision_stages.py)
 
