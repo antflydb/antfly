@@ -1070,3 +1070,17 @@ Before that matrix multiplication, all 262,144 vocabulary scores in each positio
 The source-arithmetic CUDA candidate can keep the text model's dense projections in checkpoint precision with `ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS=1`. The BF16 GGUF contains 208 applicable matrices occupying 3,326,574,592 bytes. Keeping them in BF16 saves that many bytes of persistent CUDA storage and removes the conversion from widened F32 weights on each use. The tied embedding has its own conditioning switch.
 
 On Glowworm, a PyTorch CUDA probe applied all 208 real matrices to fixed, seeded 256-row BF16 activations. All 141,721,600 BF16 outputs agreed between compact and repacked weights. Across three alternating pairs, median GPU time was 19.925 ms with compact weights and 60.198 ms with repacking. This measures the dense projections with Torch's GEMMs. The public request includes routed experts, attention, sampling, and loading. [Per-pair measurements](diffusiongemma-cuda-dense-projection-storage.csv)
+
+### Second CUDA refinement on the public LSM prompt
+
+Two independent Transformers launches on Glowworm used the public request's 45 prompt IDs, its 256 starting canvas IDs, and seed 17. They agreed on every first-pass logit, every position on the second canvas, and all 67,108,864 second-pass logits. A forward hook captured all 720,896 values entering the second pass's self-conditioning MLP. They matched the independent full-canvas softmax and tied-embedding projection word for word. These hashes qualify the upstream targets for the native second-pass check. [Per-tensor hashes and comparison counts](diffusiongemma-cuda-lsm-two-pass-reference.csv)
+
+To collect both native test inputs from one upstream execution, use the prompt and canvas IDs emitted with the public first-logit dump:
+
+```sh
+python3 capture_diffusiongemma_refinement.py "$CHECKPOINT" two-passes.safetensors \
+  --device cuda:0 --seed 17 --input-ids first.0.diffusion-ids.json \
+  --soft-embedding-output conditioning.safetensors
+```
+
+The existing whole-text-model first-refinement hardware test accepts the absolute path to the two-pass fixture in `ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT`. Set `ANTFLY_DIFFUSIONGEMMA_TEST_FULL_CONDITIONING` to the absolute conditioning fixture path and `ANTFLY_DIFFUSIONGEMMA_TEST_SECOND_REFINEMENT=1` to compare the second canvas against the same encoder cache.

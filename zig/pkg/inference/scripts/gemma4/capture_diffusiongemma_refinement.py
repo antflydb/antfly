@@ -358,6 +358,11 @@ def main():
         help="Save four canvas rows and the conditioning MLP weights for native backend qualification",
     )
     parser.add_argument(
+        "--soft-embedding-output",
+        type=Path,
+        help="Save the entire second-pass conditioning input for the native CUDA comparison",
+    )
+    parser.add_argument(
         "--attention-output-dir",
         type=Path,
         help="Capture the first sliding and full decoder attention operations",
@@ -488,11 +493,39 @@ def main():
         accepted = sampler.accept_canvas(canvas, sampled, processed, step)
         next_canvas = sampler.renoise_canvas(accepted, step)
         conditioning = processed.to(model.model.decoder.embed_tokens.weight.dtype)
-        second = model(
-            cache=cache,
-            decoder_input_ids=next_canvas,
-            self_conditioning_logits=conditioning,
-        )
+        full_signal = {}
+        full_hook = None
+        if args.soft_embedding_output:
+            temperature = config.t_max if config.t_max is not None else 1.0
+            if not torch.equal(
+                (first.logits / temperature).to(conditioning.dtype), conditioning
+            ):
+                raise ValueError("First-step logits differ from temperature scaling")
+
+            def capture_soft_embeddings(_module, inputs):
+                full_signal["soft_embeddings"] = (
+                    inputs[1].squeeze(0).float().cpu().contiguous()
+                )
+
+            full_hook = model.model.decoder.self_conditioning.register_forward_pre_hook(
+                capture_soft_embeddings
+            )
+        try:
+            second = model(
+                cache=cache,
+                decoder_input_ids=next_canvas,
+                self_conditioning_logits=conditioning,
+            )
+        finally:
+            if full_hook is not None:
+                full_hook.remove()
+        if args.soft_embedding_output:
+            if "soft_embeddings" not in full_signal:
+                raise RuntimeError("Missing second-pass conditioning input")
+            full_signal["temperature"] = torch.tensor(
+                [temperature], dtype=torch.float32
+            )
+            save_file(full_signal, str(args.soft_embedding_output))
         if second.cache.get_seq_length() != expected_length:
             raise RuntimeError("self-conditioned refinement modified the cached prefix")
         if args.conditioning_output:
