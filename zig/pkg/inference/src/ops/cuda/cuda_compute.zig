@@ -1301,6 +1301,7 @@ pub const RuntimeStats = struct {
     a4b_route_calls: u64 = 0,
     a4b_decode_calls: u64 = 0,
     a4b_prefill_calls: u64 = 0,
+    a4b_prefill_plane_calls: u64 = 0,
     a4b_compact_down_hits: u64 = 0,
     a4b_compact_down_fallbacks: u64 = 0,
     a4b_exact_lm_head_hits: u64 = 0,
@@ -40690,6 +40691,7 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
         request.top_k,
         request.hidden_size,
     );
+    if (projection_routes.tile_count != null and layer.prefill_planes.scope != .off) self.stats.a4b_prefill_plane_calls +|= 1;
     runtime.route_calls +|= 1;
     if (request.total == 1) runtime.decode_calls +|= 1 else runtime.prefill_calls +|= 1;
     self.stats.launch_linear += 2;
