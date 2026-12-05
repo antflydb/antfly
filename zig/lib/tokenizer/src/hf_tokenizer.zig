@@ -13015,6 +13015,9 @@ test "raw token bytes retain metaspace and split byte fallback without sequence 
     const byte = try tokenizer.tokenBytes(a, 5);
     defer a.free(byte);
     try std.testing.expectEqualSlices(u8, &.{0xc3}, byte);
+    const joined = try tokenizer.decode(a, &.{ 2, 5, 6, 2 });
+    defer a.free(joined);
+    try std.testing.expectEqualStrings("1é 1", joined);
 }
 
 const ordered_wordpiece_model =
