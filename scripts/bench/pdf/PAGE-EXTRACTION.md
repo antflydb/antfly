@@ -152,7 +152,7 @@ Run all qualification cases with a locally built database and CLI.
 
 ```sh
 cd zig
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" \
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" GREPAF_BIN="$PWD/zig-out/bin/grepaf" \
 ANTFLY_PDF_BENCH_BIN="$PWD/zig-out/bin/lib-pdf-bench" \
 ANTFLY_PDF_TAGGED_1040="$PRIVATE_DIR/form1040-2024.pdf" \
 ANTFLY_PDF_ROUTE_MANIFEST="$PRIVATE_DIR/reader-route-pages.json" \
