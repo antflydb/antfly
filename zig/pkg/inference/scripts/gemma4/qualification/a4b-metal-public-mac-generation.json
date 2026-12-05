@@ -421,5 +421,145 @@
     "decode_seconds": 1.229618042000002,
     "end_to_end_seconds": 21.342086416999997,
     "stages_selected_metal": true
-  }
+  },
+  "four_host_visual_trials": [
+    {
+      "case": "invoice",
+      "prompt": "Read the invoice and give its invoice number.",
+      "max_tokens": 48,
+      "fixture": "invoice.png",
+      "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "prompt_tokens": 294,
+      "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+      "public_stdout": "The invoice number is 12345.\n",
+      "public_stdout_sha256": "2f0dc9dc83cb665873859038efc100a6e3522b5375d1b917989ee724136c6547",
+      "finish_reason": "stop",
+      "output_ids": [
+        818,
+        43189,
+        1548,
+        563,
+        236743,
+        236770,
+        236778,
+        236800,
+        236812,
+        236810,
+        236761
+      ],
+      "whole_model_output_ids_sha256_le_i32": "8eafe499de32cb1fd2bd3c8b187bfa543a596cadbbdfd608135318b579da0052",
+      "single_metal_ssh_process_seconds": 2.974002,
+      "four_metal_process_seconds": 24.533938,
+      "stages_selected_metal": true,
+      "verify_seconds": 6.917786875,
+      "startup_seconds": 9.330055999999999,
+      "prefill_seconds": 3.900059625000001,
+      "decode_seconds": 4.0572169580000015,
+      "end_to_end_seconds": 17.473087416000002
+    },
+    {
+      "case": "forward",
+      "prompt": "Name the four colors in the order they appear. Answer with only the four colors.",
+      "max_tokens": 48,
+      "fixture": "red-yellow-green-blue.mp4",
+      "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "prompt_tokens": 321,
+      "prompt_sha256_le_i32": "7c6dad4c6750fdc36f3dde8bf445435162470dd66a7b3835e782d0ba98dbc839",
+      "public_stdout": "Red, yellow, green, blue\n",
+      "public_stdout_sha256": "37f2ea0f2cad405c8c33106641c564c0d6d56869459420b303098697c6c01954",
+      "finish_reason": "stop",
+      "output_ids": [
+        9264,
+        236764,
+        7070,
+        236764,
+        3826,
+        236764,
+        3730
+      ],
+      "whole_model_output_ids_sha256_le_i32": "cadf7e39ade3352f2dcd85867acc715275c2d97119c5ee148ed793d44c6c2116",
+      "single_metal_ssh_process_seconds": 2.916944,
+      "four_metal_process_seconds": 23.915482,
+      "stages_selected_metal": true,
+      "verify_seconds": 7.219661625,
+      "startup_seconds": 9.063057542,
+      "prefill_seconds": 4.872584416000002,
+      "decode_seconds": 2.472097250000001,
+      "end_to_end_seconds": 16.571300542,
+      "decoded_rgb_per_frame": [
+        [
+          254,
+          0,
+          0
+        ],
+        [
+          255,
+          255,
+          0
+        ],
+        [
+          1,
+          128,
+          1
+        ],
+        [
+          0,
+          0,
+          255
+        ]
+      ]
+    },
+    {
+      "case": "reverse",
+      "prompt": "Name the four colors in the order they appear. Answer with only the four colors.",
+      "max_tokens": 48,
+      "fixture": "blue-green-yellow-red.mp4",
+      "input_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "prompt_tokens": 321,
+      "prompt_sha256_le_i32": "7c6dad4c6750fdc36f3dde8bf445435162470dd66a7b3835e782d0ba98dbc839",
+      "public_stdout": "Blue, green, yellow, red\n",
+      "public_stdout_sha256": "d8901630a1d9777e02e49a0ce79e163069c0010e2a2395414fe644cb5a8417d5",
+      "finish_reason": "stop",
+      "output_ids": [
+        16520,
+        236764,
+        3826,
+        236764,
+        7070,
+        236764,
+        2604
+      ],
+      "whole_model_output_ids_sha256_le_i32": "80e1c79ccf3e516fcf15a128b4aacd6193a87497b9a27f1f0310f9ff71686ab7",
+      "single_metal_ssh_process_seconds": 2.834126,
+      "four_metal_process_seconds": 22.088625,
+      "stages_selected_metal": true,
+      "verify_seconds": 6.791034959,
+      "startup_seconds": 8.448203415999998,
+      "prefill_seconds": 3.7728822090000005,
+      "decode_seconds": 2.7861270830000002,
+      "end_to_end_seconds": 15.165564333000003,
+      "decoded_rgb_per_frame": [
+        [
+          0,
+          0,
+          255
+        ],
+        [
+          1,
+          128,
+          1
+        ],
+        [
+          255,
+          255,
+          0
+        ],
+        [
+          254,
+          0,
+          0
+        ]
+      ]
+    }
+  ]
 }
