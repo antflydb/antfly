@@ -2167,6 +2167,17 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     const relative = @sqrt(squared_delta / squared_reference);
     std.debug.print("DiffusionGemma {s} first_logits relative_l2={d:.6}\n", .{ @tagName(cb.kind()), relative });
     try std.testing.expect(relative < 0.03);
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TEST_REPEAT_REFINEMENT")) {
+        const begin = clock.monotonicNs();
+        const repeated = try model.refine(cb, canvas.asInt64(), cache, null, null);
+        defer cb.free(repeated);
+        try cb.synchronize();
+        const elapsed = clock.monotonicNs() - begin;
+        const repeated_values = try cb.toFloat32(repeated, allocator);
+        defer allocator.free(repeated_values);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(actual), std.mem.sliceAsBytes(repeated_values));
+        std.debug.print("warm identical refinement elapsed_ms={d}\n", .{elapsed / std.time.ns_per_ms});
+    }
 }
 test "DiffusionGemma Metal reference scratch includes packed projections and ranked experts" {
     const Estimate = @import("../runtime/tier/memory.zig").Estimate;
