@@ -2165,17 +2165,22 @@ pub const TextModel = struct {
         const vocab = self.cfg.vocab_size;
         if (processed.len == 0 or processed.len % vocab != 0) return error.InvalidShape;
         const rows = processed.len / vocab;
-        if (cb.kind() == .cuda and cudaFullConditioning()) {
-            const scores = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(vocab) })) orelse return error.UnsupportedBackendOp;
+        if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning()) {
+            // The host sampler already owns contiguous BF16 words. Upload them
+            // once and widen on the device before the full-canvas softmax.
+            const shape = [2]i64{ @intCast(rows), @intCast(vocab) };
+            const tensor = @import("../backends/tensor.zig").Tensor{
+                .data = @constCast(std.mem.sliceAsBytes(processed)),
+                .shape = &shape,
+                .dtype = .bf16,
+                .name = "conditioning",
+                .allocator = self.allocator,
+                .owns_data = false,
+                .owns_shape = false,
+            };
+            const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            const scores = try compute.upload16BitAsF32(&tensor);
             defer cb.free(scores);
-            var start: usize = 0;
-            while (start < rows) : (start += 16) {
-                if (control) |c| try c.check();
-                const count = @min(16, rows - start);
-                const part = try self.uploadSignalRows(cb, processed[start * vocab ..][0 .. count * vocab]);
-                defer cb.free(part);
-                if (!try cb.copyRows2D(self.allocator, scores, start, part, 0, count, vocab)) return error.UnsupportedBackendOp;
-            }
             if (control) |c| try c.check();
             return self.projectSignalScores(cb, scores, rows);
         }
