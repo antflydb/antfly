@@ -183,6 +183,22 @@ const CudaA4bSource = struct {
     buffer: buffer_mod.DeviceBuffer,
 };
 
+const A4bExpertCopies = struct {
+    inputs: []const CudaA4bSourceLoad,
+    outputs: []const CudaA4bSource,
+    next: std.atomic.Value(usize) = .init(0),
+
+    fn copy(self: *A4bExpertCopies) void {
+        while (true) {
+            const i = self.next.fetchAdd(1, .monotonic);
+            if (i >= self.inputs.len) return;
+            const src = self.inputs[i].raw_bytes;
+            const dest: [*]u8 = @ptrFromInt(self.outputs[i].buffer.ptr);
+            @memcpy(dest[0..src.len], src);
+        }
+    }
+};
+
 const CudaA4bSourceLoad = struct {
     name: []u8,
     raw_bytes: []const u8,
@@ -393,6 +409,21 @@ test "CUDA A4B source upload order follows mmap offsets" {
     try std.testing.expectEqualStrings("heap", sources[2].name);
 }
 
+test "CUDA mapped expert population copies each extent to its own range" {
+    const inputs = [_]CudaA4bSourceLoad{
+        .{ .name = @constCast("gates"), .raw_bytes = "abcd", .mmap_offset = 9, .load_order = 9 },
+        .{ .name = @constCast("down"), .raw_bytes = "ef", .mmap_offset = 3, .load_order = 3 },
+    };
+    var bytes: [10]u8 = @splat(0xcc);
+    const outputs = [_]CudaA4bSource{
+        .{ .name = inputs[0].name, .buffer = .{ .ptr = @intFromPtr(&bytes[0]), .len = 4, .borrowed = true } },
+        .{ .name = inputs[1].name, .buffer = .{ .ptr = @intFromPtr(&bytes[7]), .len = 2, .borrowed = true } },
+    };
+    var work = A4bExpertCopies{ .inputs = &inputs, .outputs = &outputs };
+    work.copy();
+    try std.testing.expectEqualSlices(u8, "abcd\xcc\xcc\xccef\xcc", &bytes);
+}
+
 const A4bPackedProjectionLayout = struct {
     base_offset: usize,
     expert_stride: usize,
@@ -452,9 +483,8 @@ const RoutedQ8Workspace = @import("routed_block_scaled_projection.zig").Q8FfnLay
 const CudaA4bRuntime = struct {
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
-    /// Separate file mapping owned by the runtime. The model loader may release
-    /// its tensor store immediately after installing the device views.
-    mapped_expert_file: ?[]align(std.heap.page_size_min) u8 = null,
+    /// Owns the GPU-readable backing after the model loader releases its store.
+    mapped_experts: ?struct { bytes: []align(std.heap.page_size_min) u8, charge: usize } = null,
     packed_markers: std.StringHashMapUnmanaged(CudaTensor) = .empty,
     layers: [max_a4b_layers]?CudaA4bLayer = @as([max_a4b_layers]?CudaA4bLayer, @splat(null)),
     workspace: buffer_mod.DeviceBuffer = .{},
@@ -475,9 +505,9 @@ const CudaA4bRuntime = struct {
             compute.allocator.free(source.name);
         }
         self.sources.deinit(compute.allocator);
-        if (self.mapped_expert_file) |mapping| {
-            std.posix.munmap(mapping);
-            compute.ctx.device_allocations.release(self.loaded_source_bytes);
+        if (self.mapped_experts) |mapping| {
+            std.posix.munmap(mapping.bytes);
+            compute.ctx.device_allocations.release(mapping.charge);
         }
         var marker_it = self.packed_markers.iterator();
         while (marker_it.next()) |entry| {
@@ -11134,8 +11164,10 @@ pub const CudaCompute = struct {
         store: *native_compute_mod.WeightStore,
     ) !bool {
         if (comptime @import("builtin").os.tag != .linux) return false;
-        if (runtime.config.load_strategy != .auto or plan.prepared_pack != null or
-            !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS")) return false;
+        if (runtime.config.load_strategy != .auto or plan.prepared_pack != null or plan.total_bytes == 0) return false;
+        const option = platform.env.getenv("ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS") orelse return false;
+        const copy = std.mem.eql(u8, option, "copy");
+        if (!copy and !platform.env.truthy(option)) return false;
         const attribute = self.ctx.driver.fns.cuDeviceGetAttribute orelse return false;
         // Unified addressing, coherent pageable access, and host page tables
         // are all required to pass an ordinary file mapping to a device kernel.
@@ -11145,26 +11177,54 @@ pub const CudaCompute = struct {
         }
         const tensor_store = store.tensor_store orelse return false;
         const model = tensor_store.primaryGgufMapping() orelse return false;
+        var compact_bytes: usize = 0;
         for (plan.sources.items) |source| {
             const offset = c_file.mappedSliceOffset(model.bytes, source.raw_bytes) orelse return false;
             if (source.mmap_offset != offset) return false;
+            if (copy) {
+                const padded = try std.math.add(usize, compact_bytes, 255);
+                const start = std.mem.alignBackward(usize, padded, 256);
+                compact_bytes = try std.math.add(usize, start, source.raw_bytes.len);
+            }
         }
 
         try runtime.sources.ensureTotalCapacity(self.allocator, plan.sources.items.len);
-        try self.ctx.device_allocations.reserve(plan.total_bytes);
-        errdefer self.ctx.device_allocations.release(plan.total_bytes);
-        const mapping = try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
+        const charge = if (copy) compact_bytes else plan.total_bytes;
+        try self.ctx.device_allocations.reserve(charge);
+        errdefer self.ctx.device_allocations.release(charge);
+        const mapping = if (copy)
+            try std.posix.mmap(null, compact_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0)
+        else
+            try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
         errdefer std.posix.munmap(mapping);
+        var next_offset: usize = 0;
         for (plan.sources.items) |source| {
             const name = try self.allocator.dupe(u8, source.name);
+            const offset = if (copy) std.mem.alignForward(usize, next_offset, 256) else source.mmap_offset.?;
             runtime.sources.appendAssumeCapacity(.{
                 .name = name,
-                .buffer = .{ .ptr = @intFromPtr(mapping.ptr + source.mmap_offset.?), .len = source.raw_bytes.len, .borrowed = true },
+                .buffer = .{ .ptr = @intFromPtr(mapping.ptr + offset), .len = source.raw_bytes.len, .borrowed = true },
             });
+            next_offset = offset + source.raw_bytes.len;
+        }
+        if (copy) {
+            std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.HUGEPAGE) catch {};
+            var work = A4bExpertCopies{ .inputs = plan.sources.items, .outputs = runtime.sources.items };
+            var workers: [3]std.Thread = undefined;
+            const count = @min(workers.len, runtime.config.load_workers -| 1, work.inputs.len -| 1);
+            var spawned: usize = 0;
+            for (workers[0..count]) |*worker| {
+                worker.* = std.Thread.spawn(.{}, A4bExpertCopies.copy, .{&work}) catch break;
+                spawned += 1;
+            }
+            work.copy();
+            for (workers[0..spawned]) |worker| worker.join();
+            if (std.os.linux.errno(std.os.linux.mprotect(mapping.ptr, mapping.len, .{ .READ = true })) != .SUCCESS)
+                return error.InvalidCudaState;
         }
         runtime.loaded_source_bytes = plan.total_bytes;
-        runtime.mapped_expert_file = mapping;
-        std.log.info("cuda_a4b: mapped expert weights sources={d} bytes={d}", .{ runtime.sources.items.len, plan.total_bytes });
+        runtime.mapped_experts = .{ .bytes = mapping, .charge = charge };
+        std.log.info("cuda_a4b: mapped expert weights sources={d} bytes={d} backing={s}", .{ runtime.sources.items.len, plan.total_bytes, if (copy) "anonymous" else "file" });
         return true;
     }
 
