@@ -281,6 +281,10 @@ pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.
         // Widened BF16 conditioning, row uniforms and three-word sample results.
         estimate.scratch_bytes +|= canvas_length *| (@as(usize, cfg.vocab_size) *| 4 +| 16);
     }
+    if (model.cudaFullConditioning()) {
+        // Full F32 scores and probabilities and the GEMM's packed BF16 input.
+        estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.vocab_size) *| 10;
+    }
     if (model.cudaGroupedExpertTransfers()) {
         const rows = @max(estimate.prompt_tokens, canvas_length);
         const routes = rows *| cfg.num_experts_per_tok;
@@ -468,6 +472,9 @@ pub const TextRequest = struct {
             try self.check();
             self.device_signal = try cuda.sampleCategoricalEntropyRows(self.cb, logits, &uniforms, &outcomes, vocab, temperature_value);
             errdefer self.clearDeviceSignal();
+            if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES")) {
+                std.debug.print("diffusion CUDA sampler rows={d} conditioning_bytes={d} result_readback_bytes={d}\n", .{ outcomes.len, @as(usize, vocab) * outcomes.len * @sizeOf(f32), @sizeOf(@TypeOf(outcomes)) });
+            }
             try self.check();
             for (outcomes, 0..) |position, row| {
                 pass.argmax[row] = position.argmax;
