@@ -82,6 +82,13 @@ def token_digest(ids):
 def token_lines(log):
     # llama.cpp emits timestamps, severity and message as separate writes.
     # Token IDs can land between any of them, including before a newline.
+    # A diagnostic can start in the middle of a space-separated token list.
+    # Preserve the IDs before its timestamp as a separate token line.
+    log = re.sub(
+        r"(?m)^((?:[0-9]+ +)+)(?=[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ [DIWE] )",
+        r"\1\n",
+        log,
+    )
     log = re.sub(r"\b\d+\.\d+\.\d+\.\d+ ", "", log)
     log = re.sub(r"\b[IWE] ", "", log)
     log = re.sub(
