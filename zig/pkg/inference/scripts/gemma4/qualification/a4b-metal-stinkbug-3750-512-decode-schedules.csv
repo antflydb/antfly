@@ -1,0 +1,15 @@
+cohort,arm,environment,process_s,prefill_s,decode_s,matching_native_output_prefix,output_i32le_sha256,stdout_sha256,gqa_dispatches,q4_0_mmv_dispatches,q4_0_pair_activation_mmv_dispatches
+decode,named,,16.125541,8.932,6.741,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+decode,gqa32,TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s32 TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s32,16.025225,8.904,6.749,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+decode,gqa8,TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s8 TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s8,17.099784,8.922,7.752,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+decode,pinned,,9.430730,2.9474099999999996,5.52079,,,6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81,,,
+decode,gqa24,TERMITE_METAL_DECODE_GQA_SPLIT_SWA_VARIANT=s24 TERMITE_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT=s24,16.038160,8.877,6.842,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+decode,nr8,TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR8_NSG1=1,16.034330,8.926,6.759,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+decode,named2,,15.963916,8.873,6.746,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+projections,named,,16.110140,8.934,6.745,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
+projections,proj8x4,TERMITE_METAL_Q4_0_MMV_VARIANT=nr8-nsg4,16.404960,8.928,7.019,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr8_nsg4=76800,mmv_nr4_nsg2=15360
+projections,ffn8x2,TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT=nr8-nsg2,16.095493,8.908,6.884,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr8_nsg2=15360
+projections,pinned,,9.418813,2.95071,5.51564,,,6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81,,,
+projections,both,TERMITE_METAL_Q4_0_MMV_VARIANT=nr8-nsg4 TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT=nr8-nsg2,16.469229,8.879,7.162,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr8_nsg4=76800,mmv_nr8_nsg2=15360
+projections,proj4x2,TERMITE_METAL_Q4_0_MMV_VARIANT=nr4-nsg2,16.038520,8.939,6.757,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg2=76800,mmv_nr4_nsg2=15360
+projections,named2,,15.988878,8.879,6.762,512,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf,,15360,mmv_nr4_nsg4=76800,mmv_nr4_nsg2=15360
