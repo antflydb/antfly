@@ -90,5 +90,35 @@
       "published_sha256": "e6ae8e432a975b5743d72f8ea395e37b260c6e847cb4288c2c6944a08b10ed28"
     }
   },
-  "native_qualification": {}
+  "native_qualification": {
+    "production_commit": "0f1592df13",
+    "source_arithmetic": "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1",
+    "device": "NVIDIA GB10",
+    "qualification_scope": "Focused native path, original PNG and MP4 inputs, one 256-position first refinement, same CUDA upstream fixtures as the v5 matrix. Process elapsed and RSS include checkpoint loading and comparison.",
+    "fixtures": {
+      "invoice": {
+        "projector": {},
+        "first_refinement": {}
+      },
+      "forward": {
+        "projector": {
+          "count": 720896,
+          "different_words": 0,
+          "native_sha256": "580fad995be0ee7adc0802a48b081908843c4bdcc77acd61cb96f01780716f94",
+          "upstream_sha256": "580fad995be0ee7adc0802a48b081908843c4bdcc77acd61cb96f01780716f94",
+          "relative_l2": 0.0,
+          "elapsed_s": 5.5,
+          "peak_rss_kib": 1784584,
+          "passed": true
+        },
+        "first_refinement": {}
+      },
+      "reverse": {
+        "projector": {},
+        "first_refinement": {}
+      }
+    },
+    "executable_sha256": "00cdfa351f6d3960b0be645fbb44e3f4aa5d72a432fb29af0c8d7ee54ac034bc",
+    "four_frame_layout_unit_test": "1 selected; 1 passed; 0 skipped."
+  }
 }
