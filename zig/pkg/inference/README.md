@@ -45,8 +45,14 @@ antfly inference generate /models/gemma-4-26B_q4_0-it.gguf 'Say hello in Japanes
 Each worker takes a host, executable path, GGUF path, and exclusive end layer.
 The example assigns layers 0–14 to the caller and 15–29 to Stinkbug. A GGUF
 path of `-` uses the positional model path on that worker. To relay from a
-remote worker, pass its zero-based index with `--coordinator-worker`; that Mac
-also needs Python 3 and SSH access to the other workers.
+remote worker, use SSH host names for every worker and pass the relay's zero-based
+index with `--coordinator-worker`. That Mac also needs Python 3 and SSH access
+to the other workers.
+
+For an image or video prompt, put the vision projector alongside the decoder on
+each worker. Pass `--image /path/to/invoice.png` or `--video /path/to/clip.mp4`
+with the user prompt. The media path must resolve to identical bytes on each
+worker. Each worker can use its own decoder directory.
 
 The command writes generated text to stdout when the sequence finishes. Greedy
 generation stops at EOS or the output limit. Pass `--ignore-eos` for fixed-length
