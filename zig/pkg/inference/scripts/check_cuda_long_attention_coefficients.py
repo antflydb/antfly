@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Compare serial and parallel online-softmax coefficients from a CUDA artifact."""
+
+import argparse
+import csv
+import sys
+from array import array
+from pathlib import Path
+
+from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
+
+
+def check(cuda, artifact, baseline):
+    symbol = "antfly_gqa_attention_decode_turboquant_score_prework_serial_hd512_f32_v1"
+    candidate = cuda.function(cuda.load_module(artifact), symbol)
+    reference = (
+        cuda.function(cuda.load_module(baseline), symbol) if baseline else candidate
+    )
+    heads, kv_heads, width, score_capacity = 16, 2, 512, 4096
+    pages, page_size = 50, 64
+    physical_capacity = pages * page_size
+    output_bytes = 4 * heads * width
+
+    def upload(values):
+        data = values.tobytes()
+        device = cuda.alloc(len(data))
+        cuda.upload(device, data)
+        return device
+
+    scores = upload(
+        array(
+            "f",
+            (
+                ((i * 2377 + i // 393) % 2048) * 0.001 + (i % score_capacity) * 0.002
+                for i in range(heads * score_capacity)
+            ),
+        )
+    )
+    values = upload(
+        array(
+            "H",
+            (
+                0xB000 + (i * 131 + i // 991) % 1024
+                for i in range(physical_capacity * kv_heads * width)
+            ),
+        )
+    )
+    out = cuda.alloc(output_bytes)
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(
+        ["keys", "missing_pages", "fp32_values", "serial_us", "parallel_us"]
+    )
+    for missing in (False, True):
+        table = upload(
+            array(
+                "I",
+                (
+                    0xFFFFFFFF if missing and i % 13 == 5 else pages - 1 - i
+                    for i in range(pages)
+                ),
+            )
+        )
+        for keys in (1, 1024, 1025, 1747, 2048, 2259, 2560, 2561):
+            args = [ptr(out), ptr(scores), ptr(values), ptr(table)]
+            args += list(
+                map(
+                    u32,
+                    (
+                        1,
+                        1,
+                        keys,
+                        heads,
+                        kv_heads,
+                        width,
+                        keys - 1,
+                        0,
+                        0,
+                        keys,
+                        kv_heads * width * 2,
+                        pages,
+                        page_size,
+                        2,
+                        physical_capacity,
+                        score_capacity,
+                    ),
+                )
+            )
+            args.append(ptr(0))
+            outputs, times = [], []
+            for function, shared, poison in (
+                (reference, 0, 0x55),
+                (candidate, (2560 + 80) * 4, 0xAA),
+            ):
+                cuda.upload(out, bytes([poison]) * output_bytes)
+
+                def launch():
+                    cuda.launch(function, (heads, 1, 1), (width, 1, 1), args, shared)
+
+                launch()
+                times.append(cuda.time(20, launch))
+                outputs.append(cuda.download(out, output_bytes))
+            if outputs[0] != outputs[1]:
+                raise ValueError(
+                    f"FP32 output mismatch at {keys} keys (missing={missing})"
+                )
+            writer.writerow([keys, int(missing), heads * width, *times])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("artifact", type=Path)
+    parser.add_argument(
+        "--baseline", type=Path, help="Frozen CUDA artifact for serial execution"
+    )
+    args = parser.parse_args()
+    cuda = Cuda(required_capability="12.1")
+    try:
+        check(cuda, args.artifact, args.baseline)
+    finally:
+        cuda.close()
