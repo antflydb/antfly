@@ -43,8 +43,10 @@ const MediaRequest = struct {
     fn prepare(self: *@This(), a: std.mem.Allocator, messages: []const generation.Message, projector: ?*projector_mod.ProjectorStore, kind: backends.BackendType, control: Control) !void {
         for (messages) |msg| {
             if (msg.hasAudio()) return error.UnsupportedDiffusionOption;
+            const images = msg.image_bytes orelse &.{};
             if (msg.video_bytes) |bytes| {
-                if (self.video != null or self.images.items.len != 0 or msg.hasImages()) return error.UnsupportedMixedVideoInput;
+                if (self.video != null) return error.VideoLimitExceeded;
+                if (self.images.items.len != 0 or images.len != 0) return error.UnsupportedMixedVideoInput;
                 const source = projector orelse return error.MissingProjector;
                 self.video = bytes;
                 self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
@@ -56,7 +58,7 @@ const MediaRequest = struct {
                     self.workspace +|= reserved.surface_bytes;
                 }
             }
-            for (msg.image_bytes orelse &.{}) |bytes| {
+            for (images) |bytes| {
                 try control.check();
                 if (self.video != null) return error.UnsupportedMixedVideoInput;
                 const plan = try media.imagePlan(projector orelse return error.MissingProjector, bytes);
@@ -68,6 +70,24 @@ const MediaRequest = struct {
         }
     }
 };
+
+test "DiffusionGemma resident video checks image attachments before projector admission" {
+    const a = std.testing.allocator;
+    var request = MediaRequest{};
+    defer request.deinit(a);
+    const video: generation.Message = .{ .role = "user", .content = "Name the colors.", .video_bytes = "clip" };
+    for ([_]backends.BackendType{ .metal, .cuda }) |kind| {
+        // A video reaches projector lookup even though its frames are visual.
+        try std.testing.expectError(error.MissingProjector, request.prepare(a, &.{video}, null, kind, .{}));
+        var mixed = video;
+        mixed.image_bytes = &.{"image"};
+        try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{mixed}, null, kind, .{}));
+        request.video = "earlier clip";
+        try std.testing.expectError(error.VideoLimitExceeded, request.prepare(a, &.{video}, null, kind, .{}));
+        try std.testing.expectError(error.UnsupportedMixedVideoInput, request.prepare(a, &.{.{ .role = "user", .content = "", .image_bytes = &.{"image"} }}, null, kind, .{}));
+        request.video = null;
+    }
+}
 
 pub fn Runtime(comptime backend_kind: backends.BackendType) type {
     const Device = switch (backend_kind) {
