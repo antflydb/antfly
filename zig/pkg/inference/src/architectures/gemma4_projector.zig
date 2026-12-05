@@ -623,7 +623,8 @@ pub const PortableVideoFrames = struct {
         if (kept == 0) return error.EmptyVideo;
         const timestamps = try a.dupe(i64, timestamps_us[0..kept]);
         errdefer a.free(timestamps);
-        const images = try projectPreparedSequence(cb, a, weights, self.cfg, frames.items, .{});
+        const reuse_batches = cb.kind() == .metal and platform.env.getenvBool("ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES");
+        const images = try projectPreparedSequence(cb, a, weights, self.cfg, frames.items, .{}, reuse_batches);
         return .{ .images = images, .timestamps_us = timestamps, .stats = .{ .decoder_source_bytes = decoder_source_bytes, .selected_frames = kept } };
     }
 };
@@ -4171,10 +4172,62 @@ fn beginImageCache(cb: *const ComputeBackend, view: image.ImageU8, target: Geome
 
 fn encodePreparedImagesResidentWithWeights(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *ProjectorWeights, cfg: Config, prepared: []const PreparedImage, options: ImageBatchOptions) !ResidentProjectedImages {
     if (prepared.len > 8) return error.InvalidImageBatch;
-    return projectPreparedSequence(cb, a, weights, cfg, prepared, options);
+    return projectPreparedSequence(cb, a, weights, cfg, prepared, options, false);
 }
 
-fn projectPreparedSequence(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *ProjectorWeights, cfg: Config, prepared: []const PreparedImage, options: ImageBatchOptions) !ResidentProjectedImages {
+/// Device-projected patches or decoded rasters need a separate identity contract.
+fn equalPreparedVideoBatch(current: []const PreparedImage, previous: []const PreparedImage) bool {
+    if (current.len != previous.len or current.len == 0) return false;
+    for (current, previous) |left, right| {
+        if (left.source != null or right.source != null or left.pixels.len == 0 or
+            !std.meta.eql(left.geometry, right.geometry) or
+            !std.mem.eql(u8, std.mem.sliceAsBytes(left.pixels), std.mem.sliceAsBytes(right.pixels))) return false;
+    }
+    return true;
+}
+
+test "portable video batch equality checks ordered normalized pixels and geometry" {
+    const a = std.testing.allocator;
+    const geometry = Geometry{ .width = 16, .height = 16, .grid_x = 1, .grid_y = 1, .pooled_x = 1, .pooled_y = 1 };
+    var first = [_]f32{ 0, 1 };
+    var other = [_]f32{ -0.0, 1 };
+    const x = PreparedImage{ .allocator = a, .geometry = geometry, .pixels = &first };
+    var y = PreparedImage{ .allocator = a, .geometry = geometry, .pixels = &other };
+    try std.testing.expect(equalPreparedVideoBatch(&.{ x, y }, &.{ x, y }));
+    try std.testing.expect(!equalPreparedVideoBatch(&.{ x, y }, &.{ y, x }));
+    try std.testing.expect(!equalPreparedVideoBatch(&.{x}, &.{ x, x }));
+    y = x;
+    y.geometry.grid_x = 2;
+    try std.testing.expect(!equalPreparedVideoBatch(&.{x}, &.{y}));
+}
+
+test "portable video Metal projection qualifies complete output rows" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    const projector_path = platform.env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_PROJECTOR") orelse return error.SkipZigTest;
+    const clip_path = platform.env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var device = try @import("../backends/compute_context.zig").BackendContext.init(allocator, .metal, null);
+    defer device.deinit(allocator);
+    const cb = device.computeBackend();
+    const projector = try ProjectorStore.open(allocator, projector_path);
+    defer projector.close();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, allocator, .limited(32 * 1024 * 1024));
+    defer allocator.free(bytes);
+    const begin = platform.time.monotonicNs();
+    var video = try @import("../pipelines/gemma4_video.zig").encode(&cb, .{}, allocator, projector, bytes);
+    defer video.deinit();
+    const values = try cb.toFloat32(video.images.embeddings, allocator);
+    defer allocator.free(values);
+    const elapsed = platform.time.monotonicNs() - begin;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(values), &digest, .{});
+    var rows: usize = 0;
+    for (video.images.tokens_per_image) |count| rows += count;
+    try std.testing.expect(values.len > 0 and values.len == rows * video.images.hidden_size and video.timestamps_us.len == video.images.tokens_per_image.len);
+    std.debug.print("portable_video frames={d} rows={d} hidden={d} batches={d} max_batch={d} ns={d} embeddings_sha256={x} timestamps_us={any} rows_per_frame={any}\n", .{ video.timestamps_us.len, rows, video.images.hidden_size, video.images.batches_executed, video.images.max_batch_executed, elapsed, &digest, video.timestamps_us, video.images.tokens_per_image });
+}
+
+fn projectPreparedSequence(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *ProjectorWeights, cfg: Config, prepared: []const PreparedImage, options: ImageBatchOptions, reuse_batches: bool) !ResidentProjectedImages {
     try options.validate();
     if (prepared.len == 0) return error.InvalidImageBatch;
     var execution_cfg = cfg;
@@ -4204,19 +4257,30 @@ fn projectPreparedSequence(cb: *const ComputeBackend, a: std.mem.Allocator, weig
     var rows: usize = 0;
     var offset: usize = 0;
     var batches: usize = 0;
+    var previous: []const PreparedImage = &.{};
+    var previous_row: usize = 0;
     var maximum: usize = 0;
     while (offset < prepared.len) {
         try cb.checkExecutionControl();
         const count = if (offset == 0) first_count else try sourceImageBatchCount(cb, cfg, prepared[offset..], options);
-        const result = try encodePreparedImageBatchResident(cb, a, weights, execution_cfg, prepared[offset..][0..count]);
-        const added = count * result.tokens;
-        defer cb.free(result.embeddings);
-        if (result.tokens != lengths[offset]) return error.InvalidImageBatch;
-        if (!try cb.copyRows2D(a, tensor, rows, result.embeddings, 0, added, cfg.text_hidden)) return error.ResidentImageOperationUnavailable;
+        const batch = prepared[offset..][0..count];
+        const added = count * lengths[offset];
+        if (reuse_batches and equalPreparedVideoBatch(batch, previous)) {
+            // Source and destination cover disjoint rows of the already-owned
+            // final output. The earlier projection is complete on this stream.
+            if (!try cb.copyRows2D(a, tensor, rows, tensor, previous_row, added, cfg.text_hidden)) return error.ResidentImageOperationUnavailable;
+        } else {
+            const result = try encodePreparedImageBatchResident(cb, a, weights, execution_cfg, batch);
+            defer cb.free(result.embeddings);
+            if (result.tokens != lengths[offset]) return error.InvalidImageBatch;
+            if (!try cb.copyRows2D(a, tensor, rows, result.embeddings, 0, added, cfg.text_hidden)) return error.ResidentImageOperationUnavailable;
+            previous = batch;
+            previous_row = rows;
+            batches += 1;
+            maximum = @max(maximum, count);
+        }
         rows += added;
         offset += count;
-        batches += 1;
-        maximum = @max(maximum, count);
     }
     return .{ .allocator = a, .backend = cb, .embeddings = tensor, .tokens_per_image = lengths, .hidden_size = cfg.text_hidden, .batches_executed = batches, .max_batch_executed = maximum, .output_ownership = .completed_fresh_destination };
 }
