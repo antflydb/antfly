@@ -163,7 +163,9 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
 
 def command(args, engine, kind, n, timing):
     prompt, limit, _ = FIXTURES[kind]
-    long_video = getattr(args, "gb10_24_frame_video", False)
+    long_video = getattr(args, "gb10_24_frame_video", False) or getattr(
+        args, "metal_24_frame_video", False
+    )
     if kind == "video" and getattr(args, "video_prompt", None) is not None:
         prompt = args.video_prompt
     media = [f"--{kind}", str(getattr(args, kind))]
@@ -389,10 +391,16 @@ def main():
         default=None,
         help="Enable or disable exact native video projection reuse (default: use the backend environment)",
     )
-    parser.add_argument(
+    long_video_modes = parser.add_mutually_exclusive_group()
+    long_video_modes.add_argument(
         "--gb10-24-frame-video",
         action="store_true",
         help="Run only the 24-frame resident CUDA fixture, with a 2560-position KV cache and four-frame projection",
+    )
+    long_video_modes.add_argument(
+        "--metal-24-frame-video",
+        action="store_true",
+        help="Compare resident Metal on a 24-frame video and verify the expanded decoder input",
     )
     parser.add_argument("--backend", choices=("cuda", "metal"), required=True)
     parser.add_argument(
@@ -442,18 +450,20 @@ def main():
         help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
+    long_video = args.gb10_24_frame_video or args.metal_24_frame_video
     if args.backend_mb is None:
         args.backend_mb = 57344 if args.gb10_24_frame_video else 20480
     if args.combined_mb is None:
         args.combined_mb = 92160 if args.gb10_24_frame_video else 40960
-    if args.gb10_24_frame_video:
+    if long_video:
+        expected_backend = "cuda" if args.gb10_24_frame_video else "metal"
         if (
-            args.backend != "cuda"
+            args.backend != expected_backend
             or args.residency != "resident"
             or args.first_visible_token
         ):
             parser.error(
-                "--gb10-24-frame-video requires resident CUDA with ordinary timing"
+                f"the selected 24-frame fixture requires resident {expected_backend} with ordinary timing"
             )
         if not args.video_prompt and not args.video_prompt_sha256:
             args.video_prompt_sha256 = LONG_VIDEO_PROMPT_SHA256
@@ -501,14 +511,10 @@ def main():
                 raise ValueError(f"duplicate receipt for {record['case']}")
             completed[record["case"]] = record
     with path.open("a" if args.resume else "x") as records:
-        native_input = (
-            verify_long_video_input(args, native_env)
-            if args.gb10_24_frame_video
-            else {}
-        )
+        native_input = verify_long_video_input(args, native_env) if long_video else {}
         for n in dict.fromkeys(args.output_tokens):
             for rep in range(args.rounds):
-                for kind in ("video",) if args.gb10_24_frame_video else FIXTURES:
+                for kind in ("video",) if long_video else FIXTURES:
                     for engine in (
                         ("antfly", "llama") if rep % 2 == 0 else ("llama", "antfly")
                     ):
@@ -536,7 +542,7 @@ def main():
                                     f"{case} resume video or projection reuse differs from its receipt"
                                 )
                             if (
-                                (engine == "llama" or args.gb10_24_frame_video)
+                                (engine == "llama" or long_video)
                                 and kind == "video"
                                 and record.get("prompt_sha256")
                                 != (args.video_prompt_sha256 or FIXTURES[kind][2])
