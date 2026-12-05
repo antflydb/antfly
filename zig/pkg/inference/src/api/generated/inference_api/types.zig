@@ -417,6 +417,8 @@ pub const ChatMessage = struct {
     tool_calls: ?[]const antfly_generating_openapi.ToolCall = null,
     /// ID of the tool call this message is responding to (only for role=tool)
     tool_call_id: ?[]const u8 = null,
+    /// Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
+    reasoning_content: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -425,6 +427,7 @@ pub const ChatMessage = struct {
         .{ "content", "content", false },
         .{ "tool_calls", "tool_calls", true },
         .{ "tool_call_id", "tool_call_id", true },
+        .{ "reasoning_content", "reasoning_content", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -456,6 +459,10 @@ pub const ChatMessage = struct {
         }
         if (self.tool_call_id) |value| {
             try jw.objectField("tool_call_id");
+            try jw.write(value);
+        }
+        if (self.reasoning_content) |value| {
+            try jw.objectField("reasoning_content");
             try jw.write(value);
         }
         try jw.endObject();
@@ -3123,6 +3130,8 @@ pub const GenerateRequest = struct {
     compiled_target: ?[]const u8 = null,
     /// Controls how the model uses tools
     tool_choice: ?ToolChoice = null,
+    /// Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort.
+    reasoning_effort: ?std.json.Value = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -3159,6 +3168,7 @@ pub const GenerateRequest = struct {
         .{ "mode", "mode", true },
         .{ "compiled_target", "compiled_target", true },
         .{ "tool_choice", "tool_choice", true },
+        .{ "reasoning_effort", "reasoning_effort", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3297,6 +3307,10 @@ pub const GenerateRequest = struct {
         }
         if (self.tool_choice) |value| {
             try jw.objectField("tool_choice");
+            try jw.write(value);
+        }
+        if (self.reasoning_effort) |value| {
+            try jw.objectField("reasoning_effort");
             try jw.write(value);
         }
         try jw.endObject();

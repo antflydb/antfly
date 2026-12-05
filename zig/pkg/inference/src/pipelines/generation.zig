@@ -86,6 +86,7 @@ pub const Message = struct {
 
     role: []const u8,
     content: []const u8,
+    reasoning_content: ?[]const u8 = null,
     content_is_null: bool = false,
     tool_calls: ?[]const ToolCall = null,
     tool_call_id: ?[]const u8 = null,
@@ -108,6 +109,7 @@ pub const Message = struct {
 
     pub fn textBytes(self: Message) usize {
         var bytes = self.content.len;
+        if (self.reasoning_content) |text| bytes +|= text.len;
         if (self.tool_call_id) |id| bytes +|= id.len;
         if (self.tool_calls) |calls| for (calls) |call| {
             bytes +|= call.id.len;
@@ -480,6 +482,7 @@ pub const GenerationConfig = struct {
     /// default; false asks templates that support `enable_thinking` to open a
     /// public/final response channel directly.
     enable_thinking: ?bool = null,
+    reasoning_effort: ?std.json.Value = null,
     /// Writes deterministic Qwen3-VL preprocessing/expansion evidence for an
     /// offline qualification harness. Ordinary serving must leave this null.
     qwen3vl_parity_json_path: ?[]const u8 = null,
