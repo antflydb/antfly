@@ -236,6 +236,7 @@ pub const sql_relation_binding = @import("sql/relation_binding.zig");
 pub const sql_relation_runtime = @import("sql/relation_runtime.zig");
 pub const sql_relation_population = @import("sql/relation_population.zig");
 pub const sql_runtime = @import("sql/runtime.zig");
+pub const sql_pgcrypto_value = @import("sql/pgcrypto_value.zig");
 pub const sql_scalar = @import("sql/scalar.zig");
 pub const sql_object_name = @import("sql/object_name.zig");
 pub const sql_sequence_session = @import("sql/sequence_session.zig");
