@@ -208,6 +208,17 @@ bytes under a newly wrapped archive key. Existing file publication uses an
 exclusive temporary file, file sync and a no-replace link at the destination.
 See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
 
+To exercise cold recovery on macOS, build the Antfly binary and run this from
+the `zig/` directory. The test mounts disposable AES-256 encrypted APFS
+images for the standalone source, retained export, recovery key and replacement
+node. It removes the writer key and source repository before restoring the
+original document on the replacement node.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+  uv run --project e2e/antfly pytest e2e/antfly/test_encrypted_volume_recovery.py
+```
+
 Remote repositories stay unpacked for deduplication, range access, and
 incremental capture. The repository backend contract has streamed file upload
 and materialization operations so native artifacts do not become whole-object

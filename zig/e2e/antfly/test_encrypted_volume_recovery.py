@@ -1,0 +1,253 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Opt-in cold recovery onto an independently encrypted macOS volume."""
+
+import json
+import os
+import plistlib
+import secrets
+import subprocess
+import sys
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import (
+    AUTH_BOOTSTRAP_PASSWORD,
+    DEFAULT_ANTFLY_BIN,
+    StandaloneAntflyServer,
+    resolve_binary_path,
+)
+
+
+@contextmanager
+def encrypted_image(name):
+    # Keep mountpoints out of pytest's recursive tmp_path cleanup. A failed
+    # detach leaves the image and mount available for operator inspection.
+    root = Path(tempfile.mkdtemp(prefix="antfly-af-", dir="/private/tmp"))
+    mount = root / name
+    image = root / "disk.sparseimage"
+    mount.mkdir()
+    secret = secrets.token_hex(32).encode() + b"\0"
+
+    def disk(*args, password=None):
+        return subprocess.run(
+            ["hdiutil", *map(str, args)],
+            input=password,
+            capture_output=True,
+            timeout=90,
+            check=True,
+        ).stdout
+
+    try:
+        disk(
+            "create",
+            "-quiet",
+            "-type",
+            "SPARSE",
+            "-size",
+            "4g",
+            "-fs",
+            "APFS",
+            "-encryption",
+            "AES-256",
+            "-volname",
+            name,
+            "-stdinpass",
+            image,
+            password=secret,
+        )
+        assert plistlib.loads(disk("isencrypted", "-plist", image))["encrypted"]
+        disk(
+            "attach",
+            "-plist",
+            "-nobrowse",
+            "-noautoopen",
+            "-mountpoint",
+            mount,
+            "-stdinpass",
+            image,
+            password=secret,
+        )
+        try:
+            assert mount.is_mount()
+            yield mount
+        finally:
+            disk("detach", mount)
+    finally:
+        if not mount.is_mount():
+            mount.rmdir()
+            image.unlink(missing_ok=True)
+            root.rmdir()
+
+
+@contextmanager
+def node_on_volume(volume, binary, monkeypatch):
+    config = volume / "config.json"
+    repository = volume / "repository"
+    repository.mkdir()
+    config.write_text(
+        json.dumps(
+            {
+                "connections": {
+                    "recovery": {
+                        "kind": "external_io",
+                        "capabilities": ["backup.write", "restore.read"],
+                        "external_io": {
+                            "protocol": "filesystem",
+                            "root": str(repository),
+                        },
+                    }
+                }
+            }
+        )
+    )
+    with monkeypatch.context() as environment:
+        environment.setenv("TMPDIR", str(volume))
+        environment.setattr(tempfile, "tempdir", str(volume))
+        server = StandaloneAntflyServer(binary, "127.0.0.1", 0, config_path=config)
+        try:
+            assert server.root.stat().st_dev == volume.stat().st_dev
+            yield server, repository
+        finally:
+            server.stop()
+
+
+def keyring(path, key_id):
+    with open(path, "x", opener=lambda name, flags: os.open(name, flags, 0o600)) as key:
+        json.dump(
+            {"active": key_id, "keys": [{"id": key_id, "key": secrets.token_hex(32)}]},
+            key,
+        )
+    return path
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    sys.platform != "darwin"
+    or os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
+    reason="requires opt-in to mounting disposable encrypted APFS images",
+)
+def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    env = {
+        **os.environ,
+        "ANTFLY_USERNAME": "admin",
+        "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+    }
+    env.pop("ANTFLY_TOKEN", None)
+
+    def cli(workdir, *args, check=True):
+        return subprocess.run(
+            [binary, "--no-agent", *map(str, args)],
+            env={**env, "TMPDIR": str(workdir)},
+            cwd=workdir,
+            capture_output=True,
+            timeout=90,
+            check=check,
+        )
+
+    marker = secrets.token_hex(24)
+    with encrypted_image("backup") as backup, encrypted_image("identity") as identity:
+        recovery_key = keyring(identity / "key.json", "recovery")
+        retained = backup / "retained.afe"
+        with (
+            encrypted_image("source") as source,
+            node_on_volume(source, binary, monkeypatch) as (node, repo),
+        ):
+            writer_key = keyring(source / "writer.json", "writer")
+            url = node.api_url + "/tables/patients"
+            requests.post(url, json={"indexes": {}}, timeout=30).raise_for_status()
+            requests.post(
+                url + "/batch",
+                json={
+                    "inserts": {"row1": {"value": marker}},
+                    "sync_level": "full_index",
+                },
+                timeout=30,
+            ).raise_for_status()
+            original = source / "original.afe"
+            cli(
+                source,
+                "backup",
+                "--table",
+                "patients",
+                "--format",
+                "portable",
+                "--backup-id",
+                "cold",
+                "--connection",
+                "recovery",
+                "--location",
+                repo.as_uri(),
+                "--url",
+                node.url,
+                "--out",
+                original,
+                "--keyring",
+                writer_key,
+            )
+            cli(
+                source,
+                "backup",
+                "rewrap",
+                "--input",
+                original,
+                "--out",
+                retained,
+                "--keyring",
+                writer_key,
+                "--new-keyring",
+                recovery_key,
+            )
+            assert marker.encode() not in retained.read_bytes()
+
+        # The source volume, its repository and the writer key are now gone.
+        with (
+            encrypted_image("replacement") as target,
+            node_on_volume(target, binary, monkeypatch) as (node, repo),
+        ):
+
+            def restore(*credentials, check=True):
+                return cli(
+                    target,
+                    "restore",
+                    "--input",
+                    retained,
+                    "--staging-dir",
+                    target,
+                    "--table",
+                    "recovered",
+                    "--connection",
+                    "recovery",
+                    "--location",
+                    (repo / "cold").as_uri(),
+                    "--url",
+                    node.url,
+                    "--wait",
+                    *credentials,
+                    check=check,
+                )
+
+            url = node.api_url + "/tables/recovered"
+            assert restore(check=False).returncode != 0
+            assert requests.get(url, timeout=10).status_code == 404
+            restore("--keyring", recovery_key)
+            row = requests.get(url + "/documents/row1", timeout=10)
+            row.raise_for_status()
+            assert marker in row.text
