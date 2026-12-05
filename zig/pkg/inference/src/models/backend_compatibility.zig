@@ -585,7 +585,16 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
         if (maybe_report) |*report| {
             defer report.deinit();
             projector_decoder.family = projectorDecoderFamilyForArchitecture(report.architecture);
-            if (report.gpt_config) |config| {
+            if (projector_decoder.family == .diffusion_gemma) {
+                // The block decoder has its own model loader. A causal GPT
+                // configuration or the manifest default cannot size its projector.
+                projector_decoder.hidden_size = report.diffusion_hidden_size;
+                if (man.gguf_projector_path != null and projector_decoder.hidden_size == 0) return .{
+                    .level = .incompatible,
+                    .code = .artifact_unreadable,
+                    .message = "the DiffusionGemma GGUF must declare its embedding length for the vision projector",
+                };
+            } else if (report.gpt_config) |config| {
                 projector_decoder.hidden_size = config.hidden_size;
                 projector_decoder.tokens_per_image = config.mm_tokens_per_image;
                 // Gemma 3 needs decoder-side image-token geometry at runtime.

@@ -9154,6 +9154,35 @@ test "native compatibility rejects unsupported companion GGUF tensor types" {
     try std.testing.expectEqual(model_compatibility.Code.unsupported_tensor_type, summary.code);
 }
 
+test "DiffusionGemma vision admission checks the GGUF backbone width" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTinyProjectorGgufForModelManagerTest(tmp.dir, a, "mmproj.gguf", .gemma4_image);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var man = manifest_mod.ModelManifest{
+        .allocator = a,
+        .model_type = .generator,
+        .config_model_arch = try a.dupe(u8, "diffusion-gemma"),
+        .gguf_path = try std.fs.path.join(a, &.{ root, "model.gguf" }),
+        .gguf_projector_path = try std.fs.path.join(a, &.{ root, "mmproj.gguf" }),
+    };
+    defer man.deinit();
+    for ([_]u32{ 4, 8, 0 }) |width| {
+        try writeTinyGgufForModelManagerTest(tmp.dir, a, "model.gguf", &.{
+            .{ .key = "general.architecture", .value = .{ .string = "diffusion-gemma" } },
+            .{ .key = "diffusion-gemma.embedding_length", .value = .{ .u32 = width } },
+        }, .{ .known = .F32 });
+        for ([_]backends.BackendType{ .metal, .cuda }) |backend| {
+            const summary = (try compatibilitySummaryForBackend(a, root, &man, backend)).?;
+            try std.testing.expectEqual(width != 4, summary.level == .incompatible);
+            if (width == 8) try std.testing.expectEqual(model_compatibility.Code.missing_required_tensor, summary.code);
+            if (width == 0) try std.testing.expectEqual(model_compatibility.Code.artifact_unreadable, summary.code);
+        }
+    }
+}
+
 test "published Gemma 4 E2B decoder and projector pass native admission when configured" {
     const allocator = std.testing.allocator;
     const decoder_env = std.c.getenv("ANTFLY_TEST_GEMMA4_E2B_DECODER_GGUF") orelse
