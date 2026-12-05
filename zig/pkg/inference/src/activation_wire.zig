@@ -27,6 +27,8 @@ pub const Scratch = struct {
 
     fn compress(self: *Scratch, raw: []const u8) ![]const u8 {
         const words = raw.len / 4;
+        // Huffman.init requires more than eight bytes in its output buffer.
+        if (words <= 8) return raw;
         for (self.high_bytes[0..words], 0..) |*high, i| {
             @memcpy(self.payload[3 * i ..][0..3], raw[4 * i ..][0..3]);
             high.* = raw[4 * i + 3];
