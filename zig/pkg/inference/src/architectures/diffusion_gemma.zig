@@ -2104,11 +2104,15 @@ fn compareInvoiceRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) 
 fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u8, vision: ?VisionPrompt) !void {
     const model_path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
     const allocator = std.testing.allocator;
+    const clock = @import("antfly_platform").time;
+    const load_start = clock.monotonicNs();
     const gguf = try stores.GgufStore.initAbsolute(allocator, model_path);
     defer gguf.tensorStore().deinit();
     gguf.tensorStore().preserveFileCacheOnDeinit();
     const model = try TextModel.loadGguf(cb, allocator, gguf.tensorStore());
     defer model.deinit(cb);
+    try cb.synchronize();
+    const loaded = clock.monotonicNs();
     const cache = try allocator.alloc(EncoderLayerCache, model.layers.len);
     defer allocator.free(cache);
     @memset(cache, .{});
