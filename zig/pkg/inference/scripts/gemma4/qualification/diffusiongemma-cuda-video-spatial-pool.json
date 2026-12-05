@@ -28,6 +28,37 @@
         "published_sha256": "b13a4701d4055a6b40e53c493ada35be5f01b4ab03f350ed8e4f274f044c4068"
       },
       "native_upstream_difference": 305
+    },
+    "timing_scope": "PyTorch CUDA events, FP32 pooling matrix multiply only, preallocated outputs, twenty warmups followed by nine alternating trials of one hundred four-frame reductions.",
+    "cuda_event_ms_per_four_frames": {
+      "batch4": {
+        "trials": [
+          0.061543359756469726,
+          0.06155903816223145,
+          0.061585922241210934,
+          0.06151648044586182,
+          0.0657535982131958,
+          0.061550078392028806,
+          0.061502079963684085,
+          0.06257952213287353,
+          0.061536641120910646
+        ],
+        "median": 0.061550078392028806
+      },
+      "per_image_gemm": {
+        "trials": [
+          0.11788000106811523,
+          0.11737119674682617,
+          0.11463104248046875,
+          0.12064831733703613,
+          0.11622912406921387,
+          0.1205519962310791,
+          0.12053376197814941,
+          0.11973055839538574,
+          0.12094335556030274
+        ],
+        "median": 0.11973055839538574
+      }
     }
   },
   "native_qualification": {}
