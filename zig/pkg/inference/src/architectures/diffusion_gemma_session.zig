@@ -121,6 +121,29 @@ test "DiffusionGemma resident video checks the Metal projector weight lookup lif
     try std.testing.expectError(error.MissingWeight, cb.getWeight("v.blk.0.attn_q.weight"));
 }
 
+test "DiffusionGemma resident Metal projects the real video clip from its separate checkpoint" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const env = @import("antfly_platform").env;
+    const vision = env.getenv("ANTFLY_DIFFUSIONGEMMA_VISION_GGUF") orelse return error.SkipZigTest;
+    const clip_path = env.getenv("ANTFLY_GEMMA4_VIDEO_TEST_CLIP") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var device = try Runtime(.metal).initDevice(a);
+    defer device.deinit(a);
+    const cb = device.computeBackend();
+    const source = try projector_mod.ProjectorStore.open(a, vision);
+    defer source.close();
+    source.gguf.tensorStore().preserveFileCacheOnDeinit();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, clip_path, a, .limited(16 * 1024 * 1024));
+    defer a.free(bytes);
+    var clip = try video_pipeline.encode(&cb, .{}, a, source, bytes);
+    defer clip.deinit();
+    try std.testing.expect(clip.timestamps_us.len > 0);
+    try std.testing.expectEqual(clip.timestamps_us.len, clip.images.tokens_per_image.len);
+    try std.testing.expectEqual(@as(usize, 2816), clip.images.hidden_size);
+    for (clip.images.tokens_per_image) |rows| try std.testing.expect(rows > 0);
+}
+
 pub fn Runtime(comptime backend_kind: backends.BackendType) type {
     const Device = switch (backend_kind) {
         .metal => @import("../backends/compute_context.zig").BackendContext,
