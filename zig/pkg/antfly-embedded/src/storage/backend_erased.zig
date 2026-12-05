@@ -2783,18 +2783,24 @@ pub fn storeFrom(allocator: Allocator, handle: anytype) !Store {
         }
 
         fn beginWrite(alloc: Allocator, ptr: *anyopaque) anyerror!WriteTxn {
-            return try writeTxnFrom(alloc, try unbox(ptr).handle.beginWrite());
+            var opened = try unbox(ptr).handle.beginWrite();
+            errdefer opened.abort();
+            return try writeTxnFrom(alloc, opened);
         }
 
         fn beginBatch(alloc: Allocator, ptr: *anyopaque) anyerror!Batch {
-            return try batchFrom(alloc, try unbox(ptr).handle.beginBatch());
+            var opened = try unbox(ptr).handle.beginBatch();
+            errdefer opened.abort();
+            return try batchFrom(alloc, opened);
         }
 
         pub fn beginBatchWithOptions(alloc: Allocator, ptr: *anyopaque, options: backend_types.BatchOptions) anyerror!Batch {
             if (@hasDecl(Handle, "beginBatchWithOptions")) {
-                return try batchFrom(alloc, try unbox(ptr).handle.beginBatchWithOptions(options));
+                var opened = try unbox(ptr).handle.beginBatchWithOptions(options);
+                errdefer opened.abort();
+                return try batchFrom(alloc, opened);
             }
-            return try batchFrom(alloc, try unbox(ptr).handle.beginBatch());
+            return try beginBatch(alloc, ptr);
         }
 
         pub fn sync(ptr: *anyopaque, force: bool) anyerror!void {
@@ -3050,16 +3056,22 @@ pub fn namespaceStoreFrom(
         }
 
         fn beginWrite(alloc: Allocator, ptr: *anyopaque) anyerror!NamespaceWriteTxn {
-            return try namespaceWriteTxnFrom(alloc, try unbox(ptr).handle.beginWrite(), LocalNamespace, mapNamespace);
+            var opened = try unbox(ptr).handle.beginWrite();
+            errdefer opened.abort();
+            return try namespaceWriteTxnFrom(alloc, opened, LocalNamespace, mapNamespace);
         }
 
         fn beginBatch(alloc: Allocator, ptr: *anyopaque) anyerror!NamespaceBatch {
-            return try namespaceBatchFrom(alloc, try unbox(ptr).handle.beginBatch(), LocalNamespace, mapNamespace);
+            var opened = try unbox(ptr).handle.beginBatch();
+            errdefer opened.abort();
+            return try namespaceBatchFrom(alloc, opened, LocalNamespace, mapNamespace);
         }
 
         pub fn beginBatchWithOptions(alloc: Allocator, ptr: *anyopaque, options: backend_types.BatchOptions) anyerror!NamespaceBatch {
             if (@hasDecl(HandleDecl, "beginBatchWithOptions")) {
-                return try namespaceBatchFrom(alloc, try unbox(ptr).handle.beginBatchWithOptions(options), LocalNamespace, mapNamespace);
+                var opened = try unbox(ptr).handle.beginBatchWithOptions(options);
+                errdefer opened.abort();
+                return try namespaceBatchFrom(alloc, opened, LocalNamespace, mapNamespace);
             }
             return try beginBatch(alloc, ptr);
         }
@@ -3126,7 +3138,14 @@ test "runtime store erases concrete single-namespace store handles" {
     const MockWrite = struct {
         value: ?[]const u8 = null,
 
-        pub fn abort(_: *@This()) void {}
+        box_alloc: ?Allocator = null,
+        aborted: ?*bool = null,
+        pub fn metadataAllocator(self: *const @This(), fallback: Allocator) Allocator {
+            return self.box_alloc orelse fallback;
+        }
+        pub fn abort(self: *@This()) void {
+            if (self.aborted) |aborted| aborted.* = true;
+        }
         pub fn commit(_: *@This()) !void {}
         pub fn get(self: *@This(), _: []const u8) ![]const u8 {
             return self.value orelse error.NotFound;
@@ -3160,6 +3179,7 @@ test "runtime store erases concrete single-namespace store handles" {
 
     const MockStore = struct {
         fail_open: *bool,
+        write: MockWrite = .{},
         pub fn capabilities(_: *@This()) backend_types.Capabilities {
             return .{ .cursors = true };
         }
@@ -3170,7 +3190,7 @@ test "runtime store erases concrete single-namespace store handles" {
 
         pub fn beginWrite(self: *@This()) !MockWrite {
             if (self.fail_open.*) return error.OpenFailed;
-            return .{};
+            return self.write;
         }
 
         pub fn beginBatch(self: *@This()) !MockBatch {
@@ -3232,6 +3252,16 @@ test "runtime store erases concrete single-namespace store handles" {
     try std.testing.expect(gate.tryLock());
     gate.unlock();
     try std.testing.expectError(error.OpenFailed, store.beginBatchWithOptions(.{}));
+    try std.testing.expect(gate.tryLock());
+    gate.unlock();
+    var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var aborted = false;
+    fail_open = false;
+    var no_box = try storeFrom(std.testing.allocator, MockStore{ .fail_open = &fail_open, .write = .{ .box_alloc = denied.allocator(), .aborted = &aborted } });
+    defer no_box.deinit();
+    no_box.write_gate = &gate;
+    try std.testing.expectError(error.OutOfMemory, no_box.beginWrite());
+    try std.testing.expect(aborted);
     try std.testing.expect(gate.tryLock());
     gate.unlock();
 }

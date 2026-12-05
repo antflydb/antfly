@@ -467,18 +467,18 @@ fn resolveCredentialsUncachedWithContextAndIo(
         .profile => |profile| try credentialsFromProfile(alloc, http, filesystem_io, profile, context),
         .web_identity => |identity| try credentialsFromWebIdentity(alloc, http, filesystem_io, region, identity, context),
         .default => blk: {
-            if (getEnvOwned(alloc, "AWS_ACCESS_KEY_ID")) |access| {
+            if (try getEnvOwned(alloc, "AWS_ACCESS_KEY_ID")) |access| {
                 errdefer alloc.free(access);
-                const secret = getEnvOwned(alloc, "AWS_SECRET_ACCESS_KEY") orelse return error.MissingSecretAccessKey;
+                const secret = (try getEnvOwned(alloc, "AWS_SECRET_ACCESS_KEY")) orelse return error.MissingSecretAccessKey;
                 errdefer alloc.free(secret);
-                const token = getEnvOwned(alloc, "AWS_SESSION_TOKEN");
+                const token = try getEnvOwned(alloc, "AWS_SESSION_TOKEN");
                 break :blk .{ .access_key_id = access, .secret_access_key = secret, .session_token = token };
             }
             if (credentialsFromWebIdentityFromEnv(alloc, http, filesystem_io, region, context)) |creds| break :blk creds else |err| switch (err) {
                 error.OutOfMemory, error.Timeout, error.Cancelled, error.Canceled => return err,
                 else => {},
             }
-            const profile = getEnvOwned(alloc, "AWS_PROFILE") orelse try alloc.dupe(u8, "default");
+            const profile = (try getEnvOwned(alloc, "AWS_PROFILE")) orelse try alloc.dupe(u8, "default");
             defer alloc.free(profile);
             // A configured browser or role identity is authoritative. Never fall through
             // to instance metadata or a stale static key when its login expires.
@@ -553,8 +553,8 @@ fn credentialsFromSharedFiles(alloc: std.mem.Allocator, filesystem_io: ?std.Io, 
 }
 
 fn credentialsFromSharedFilesWithContext(alloc: std.mem.Allocator, filesystem_io: ?std.Io, profile: []const u8, explicit_path: ?[]const u8, context: RequestContext) !Credentials {
-    const path = if (explicit_path) |value| try alloc.dupe(u8, value) else getEnvOwned(alloc, "AWS_SHARED_CREDENTIALS_FILE") orelse blk: {
-        const home = getEnvOwned(alloc, "HOME") orelse return error.MissingAwsCredentials;
+    const path = if (explicit_path) |value| try alloc.dupe(u8, value) else (try getEnvOwned(alloc, "AWS_SHARED_CREDENTIALS_FILE")) orelse blk: {
+        const home = (try getEnvOwned(alloc, "HOME")) orelse return error.MissingAwsCredentials;
         defer alloc.free(home);
         break :blk try std.fmt.allocPrint(alloc, "{s}/.aws/credentials", .{home});
     };
@@ -615,13 +615,13 @@ fn parseProfileCredentials(alloc: std.mem.Allocator, data: []const u8, profile: 
 }
 
 fn credentialsFromWebIdentityFromEnv(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, region: []const u8, context: RequestContext) !Credentials {
-    const role_arn = getEnvOwned(alloc, "AWS_ROLE_ARN") orelse return error.MissingAwsCredentials;
+    const role_arn = (try getEnvOwned(alloc, "AWS_ROLE_ARN")) orelse return error.MissingAwsCredentials;
     defer alloc.free(role_arn);
-    const token_file = getEnvOwned(alloc, "AWS_WEB_IDENTITY_TOKEN_FILE") orelse return error.MissingAwsCredentials;
+    const token_file = (try getEnvOwned(alloc, "AWS_WEB_IDENTITY_TOKEN_FILE")) orelse return error.MissingAwsCredentials;
     defer alloc.free(token_file);
-    const session_name = getEnvOwned(alloc, "AWS_ROLE_SESSION_NAME") orelse try alloc.dupe(u8, "antfly-bedrock");
+    const session_name = (try getEnvOwned(alloc, "AWS_ROLE_SESSION_NAME")) orelse try alloc.dupe(u8, "antfly-bedrock");
     defer alloc.free(session_name);
-    const sts_endpoint = getEnvOwned(alloc, "AWS_STS_ENDPOINT");
+    const sts_endpoint = try getEnvOwned(alloc, "AWS_STS_ENDPOINT");
     defer if (sts_endpoint) |value| alloc.free(value);
     return try credentialsFromWebIdentity(alloc, http, filesystem_io, region, .{
         .role_arn = role_arn,
@@ -678,8 +678,8 @@ fn webIdentityTokenFileAllocWithContext(alloc: std.mem.Allocator, filesystem_io:
 }
 
 fn credentialsFromEcsMetadata(alloc: std.mem.Allocator, http: *httpx.Client, filesystem_io: ?std.Io, context: RequestContext) !Credentials {
-    const full_uri = getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
-    const relative_uri = if (full_uri == null) getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI") else null;
+    const full_uri = try getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    const relative_uri = if (full_uri == null) (try getEnvOwned(alloc, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")) else null;
     defer if (full_uri) |value| alloc.free(value);
     defer if (relative_uri) |value| alloc.free(value);
 
@@ -703,11 +703,11 @@ fn credentialsFromEcsMetadata(alloc: std.mem.Allocator, http: *httpx.Client, fil
 
 fn credentialsFromInstanceMetadata(alloc: std.mem.Allocator, http: *httpx.Client, context: RequestContext) !Credentials {
     try context.check(http.io);
-    if (getEnvOwned(alloc, "AWS_EC2_METADATA_DISABLED")) |disabled| {
+    if (try getEnvOwned(alloc, "AWS_EC2_METADATA_DISABLED")) |disabled| {
         defer alloc.free(disabled);
         if (std.ascii.eqlIgnoreCase(disabled, "true")) return error.MissingAwsCredentials;
     }
-    const endpoint = getEnvOwned(alloc, "AWS_EC2_METADATA_SERVICE_ENDPOINT") orelse try alloc.dupe(u8, imds_default_endpoint);
+    const endpoint = (try getEnvOwned(alloc, "AWS_EC2_METADATA_SERVICE_ENDPOINT")) orelse try alloc.dupe(u8, imds_default_endpoint);
     defer alloc.free(endpoint);
     const base = try endpointBaseAlloc(alloc, endpoint);
     defer alloc.free(base);
@@ -718,7 +718,7 @@ fn credentialsFromInstanceMetadata(alloc: std.mem.Allocator, http: *httpx.Client
     };
     defer if (token) |value| alloc.free(value);
     if (token == null) {
-        if (getEnvOwned(alloc, "AWS_EC2_METADATA_V1_DISABLED")) |disabled| {
+        if (try getEnvOwned(alloc, "AWS_EC2_METADATA_V1_DISABLED")) |disabled| {
             defer alloc.free(disabled);
             if (std.ascii.eqlIgnoreCase(disabled, "true")) return error.MissingAwsCredentials;
         }
@@ -757,8 +757,8 @@ fn imdsToken(alloc: std.mem.Allocator, http: *httpx.Client, endpoint: []const u8
 }
 
 fn containerAuthorizationToken(alloc: std.mem.Allocator, filesystem_io: ?std.Io, context: RequestContext) !?[]u8 {
-    if (getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN")) |token| return token;
-    const token_file = getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE") orelse return null;
+    if (try getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN")) |token| return token;
+    const token_file = (try getEnvOwned(alloc, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")) orelse return null;
     defer alloc.free(token_file);
     return containerAuthorizationTokenFileAllocWithContext(alloc, filesystem_io, token_file, context) catch |err| switch (err) {
         error.Timeout, error.Cancelled, error.Canceled, error.OutOfMemory => return err,
@@ -899,12 +899,12 @@ pub fn unixSecondsFromTimestamp(timestamp: std.Io.Timestamp) !u64 {
     return @intCast(@divTrunc(nanoseconds, std.time.ns_per_s));
 }
 
-fn getEnvOwned(alloc: std.mem.Allocator, name: [:0]const u8) ?[]u8 {
+fn getEnvOwned(alloc: std.mem.Allocator, name: [:0]const u8) !?[]u8 {
     if (!builtin.link_libc) return null;
     const value = std.c.getenv(name) orelse return null;
     const text = std.mem.span(value);
     if (text.len == 0) return null;
-    return alloc.dupe(u8, text) catch null;
+    return try alloc.dupe(u8, text);
 }
 
 pub fn testSharedCredentialsProfileParser() !void {

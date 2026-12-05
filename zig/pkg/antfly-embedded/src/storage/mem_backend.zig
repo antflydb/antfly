@@ -114,7 +114,10 @@ pub const Backend = struct {
     // The outer DocStore gate queues compound operations. Direct and bound
     // store users also need one writer across all views of this snapshot.
     fn openSnapshotLocked(self: *Backend, read_only: bool) !*RcState {
-        if (!read_only and self.writer_open) return error.WriterLocked;
+        if (!read_only) {
+            if (self.open_options.read_only) return error.ReadOnly;
+            if (self.writer_open) return error.WriterLocked;
+        }
         const current = try self.ensureStateLocked();
         if (read_only) {
             retainState(current);
@@ -439,18 +442,15 @@ pub const Backend = struct {
     }
 
     pub fn beginWrite(self: *Backend) !NamespaceTxn {
-        if (self.open_options.read_only) return error.ReadOnly;
         return try NamespaceTxn.open(self, false);
     }
 
     pub fn beginBatch(self: *Backend) !NamespaceTxn {
-        if (self.open_options.read_only) return error.ReadOnly;
         return try NamespaceTxn.open(self, false);
     }
 
     pub fn beginBatchWithOptions(self: *Backend, options: backend_types.BatchOptions) !NamespaceTxn {
         _ = options;
-        if (self.open_options.read_only) return error.ReadOnly;
         return try NamespaceTxn.open(self, false);
     }
 
@@ -641,4 +641,16 @@ test "memory backend failed snapshot writer creation releases its single writer 
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "memory backend read-only admission applies to namespace-bound writers" {
+    var backend = Backend.init(std.testing.allocator, .{ .backend = .{ .read_only = true } });
+    defer backend.close();
+    var bound = try backend.runtimeStore(std.testing.allocator, .{});
+    defer bound.deinit();
+    try std.testing.expectError(error.ReadOnly, bound.beginWrite());
+    try std.testing.expectError(error.ReadOnly, bound.beginBatchWithOptions(.{}));
+    try std.testing.expectError(error.ReadOnly, backend.beginWrite());
+    var reader = try bound.beginRead();
+    reader.abort();
 }

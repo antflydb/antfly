@@ -1180,7 +1180,7 @@ pub fn projectIdFromDefaultCredentialsAllocWithIoAndControl(alloc: Allocator, io
         .service_account => if (cfg.projectId()) |value| try alloc.dupe(u8, value) else null,
         .authorized_user, .external_account => null,
         .metadata => |metadata| blk: {
-            var transport = HttpxTransport.init(alloc, io) catch break :blk null;
+            var transport = try HttpxTransport.init(alloc, io);
             defer transport.deinit();
             var response = HttpxTransport.request(&transport, alloc, .GET, metadata.project_id_url, &.{.{ "Metadata-Flavor", "Google" }}, null, null, control) catch |err| {
                 try control.check();

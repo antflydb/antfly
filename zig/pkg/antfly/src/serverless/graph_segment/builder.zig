@@ -194,9 +194,10 @@ pub const Builder = struct {
             if (edge.table == wire.no_table) writeEdge(bytes, &positions[dst][1], src, type_map[edge.kind], edge.weight, wire.no_table);
         }
         for (node_order, 0..) |old_node, node| {
+            if (node % 256 == 0) try cancellation.check();
             if (!self.nodes.values.values()[old_node]) continue;
             for (0..2) |direction| {
-                try cancellation.check();
+                if (counts[node][direction] < 2) continue;
                 const end = positions[node][direction];
                 const start = end - @as(usize, counts[node][direction]) * wire.edge_len;
                 const records = std.mem.bytesAsSlice([wire.edge_len]u8, bytes[start..end]);
@@ -411,4 +412,21 @@ test "serverless graph sort interrupts dictionary ordering and preserves canonic
         try sortChecked(u32, &values, {}, std.sort.asc(u32), .fromAtomic(&flag));
         try std.testing.expectEqualSlices(u32, &expected, &values);
     }
+}
+
+test "serverless graph parallel edges have a canonical signed zero tie break" {
+    var forward: Builder = .{ .alloc = std.testing.allocator };
+    var reverse: Builder = .{ .alloc = std.testing.allocator };
+    defer forward.deinit();
+    defer reverse.deinit();
+    for (0..513) |i| {
+        try forward.addEdge("hub", "leaf", "link", if (i < 128) -0.0 else 0.0, null);
+        try reverse.addEdge("hub", "leaf", "link", if (i >= 385) -0.0 else 0.0, null);
+    }
+    const expected = try forward.encodeAlloc(1024 * 1024, .none);
+    defer std.testing.allocator.free(expected);
+    var live = std.atomic.Value(bool).init(false);
+    const actual = try reverse.encodeAlloc(1024 * 1024, .fromAtomic(&live));
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualSlices(u8, expected, actual);
 }

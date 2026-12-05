@@ -3297,7 +3297,8 @@ test "lake SQL unordered splits share pinned file plans with Iceberg deletes" {
     }
     const stats = lake.meter.stats;
     const planning_reads = lake.meter.reads;
-    try std.testing.expect(stats >= work.plans.len);
+    // Two data files and two delete files. Children reuse the pinned plans.
+    try std.testing.expectEqual(@as(usize, 4), stats);
     const Drain = struct {
         fn run(cursor: catalog.Cursor) anyerror![6]usize {
             var counts: [6]usize = @splat(0);
@@ -3321,5 +3322,6 @@ test "lake SQL unordered splits share pinned file plans with Iceberg deletes" {
     for (&counts, other) |*n, extra| n.* += extra;
     try std.testing.expectEqual([6]usize{ 0, 2, 0, 2, 1, 2 }, counts);
     try std.testing.expectEqual(stats, lake.meter.stats);
+    try std.testing.expect(lake.meter.reads - planning_reads <= work.plans.len);
     std.debug.print("unordered Iceberg splits files={d} HEADs={d} planning_GETs={d} scan_GETs={d}\n", .{ work.plans.len, stats, planning_reads, lake.meter.reads - planning_reads });
 }

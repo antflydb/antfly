@@ -30,10 +30,12 @@ pub const WidenControl = struct {
         if (control) |active| try active.check(active.ptr);
     }
 
+    const chunk_bytes = 16 * 1024;
+
     fn hashBytes(control: ?WidenControl, seed: u64, bytes: []const u8) !u64 {
-        if (control == null or bytes.len <= 4096) return std.hash.Wyhash.hash(seed, bytes);
+        if (control == null or bytes.len <= chunk_bytes) return std.hash.Wyhash.hash(seed, bytes);
         var hash = std.hash.Wyhash.init(seed);
-        var chunks = std.mem.window(u8, bytes, 4096, 4096);
+        var chunks = std.mem.window(u8, bytes, chunk_bytes, chunk_bytes);
         while (chunks.next()) |chunk| {
             try poll(control);
             hash.update(chunk);
@@ -44,11 +46,11 @@ pub const WidenControl = struct {
     fn equalBytes(control: ?WidenControl, left: []const u8, right: []const u8) !bool {
         if (left.len != right.len) return false;
         if (left.ptr == right.ptr) return true;
-        if (control == null or left.len <= 4096) return std.mem.eql(u8, left, right);
+        if (control == null or left.len <= chunk_bytes) return std.mem.eql(u8, left, right);
         var offset: usize = 0;
         while (offset < left.len) {
             try poll(control);
-            const end = offset + @min(4096, left.len - offset);
+            const end = offset + @min(chunk_bytes, left.len - offset);
             if (!std.mem.eql(u8, left[offset..end], right[offset..end])) return false;
             offset = end;
         }
@@ -56,13 +58,13 @@ pub const WidenControl = struct {
     }
 
     fn dupeBytes(control: ?WidenControl, a: A, source: []const u8) ![]u8 {
-        if (control == null or source.len <= 4096) return a.dupe(u8, source);
+        if (control == null or source.len <= chunk_bytes) return a.dupe(u8, source);
         const bytes = try a.alloc(u8, source.len);
         errdefer a.free(bytes);
         var offset: usize = 0;
         while (offset < source.len) {
             try poll(control);
-            const end = offset + @min(4096, source.len - offset);
+            const end = offset + @min(chunk_bytes, source.len - offset);
             @memcpy(bytes[offset..end], source[offset..end]);
             offset = end;
         }
@@ -2165,9 +2167,9 @@ test "SQL leased hashing matches unscoped keys across partial final chunks" {
     const Check = struct {
         fn call(_: *anyopaque) !void {}
     };
-    var bytes: [12289]u8 = undefined;
+    var bytes: [3 * WidenControl.chunk_bytes + 1]u8 = undefined;
     for (&bytes, 0..) |*byte, i| byte.* = @truncate(i);
     const control: WidenControl = .{ .ptr = &bytes, .check = Check.call };
-    for ([_]usize{ 4096, 4097, 8191, 8192, bytes.len }) |n|
+    for ([_]usize{ WidenControl.chunk_bytes, WidenControl.chunk_bytes + 1, WidenControl.chunk_bytes * 2 - 1, WidenControl.chunk_bytes * 2, bytes.len }) |n|
         try std.testing.expectEqual(try WidenControl.hashBytes(null, 2, bytes[0..n]), try WidenControl.hashBytes(control, 2, bytes[0..n]));
 }
