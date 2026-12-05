@@ -17149,6 +17149,22 @@ extern "C" __global__ void antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1(
 #include "../kernels/training_welford_layer_norm.cuh"
 #include "../kernels/training_row_softmax.cuh"
 // tile-codegen:begin normalization.direct.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// One block owns a contiguous, four-wide vocabulary row. Keep each lane's
+// source addition order and round the final division once per probability.
+extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
+    float* output, const float* input, unsigned width
+) {
+    __shared__ float partials[32];
+    const size_t base = (size_t)blockIdx.x * width;
+    const float* row = input + base;
+    float maximum = antfly_training_softmax_vector_rows<0>(row, width, 0.0f);
+    maximum = antfly_training_softmax_block_reduce<true>(maximum, partials);
+    float sum = antfly_training_softmax_vector_rows<1>(row, width, maximum);
+    sum = antfly_training_softmax_block_reduce<false>(sum, partials);
+    for (unsigned i = threadIdx.x; i < width; i += blockDim.x) {
+        output[base + i] = __fdiv_rn(expf(row[i] - maximum), sum);
+    }
+}
 // tile-codegen:end normalization.direct.2 family
 #include "../kernels/relative_attention_training.cuh"
 #include "../kernels/gliner25_attention_fp32.cuh"
@@ -18179,4 +18195,94 @@ extern "C" __global__ void termite_pack_batched_bf16_matrices(
 // tile-codegen:end tensor.layout.direct.45 family
 
 // tile-codegen:begin sampling.categorical family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(
+    const float *logits, float *conditioning, const float *uniforms,
+    unsigned *results, unsigned width, float temperature) {
+    // Contiguous lane intervals preserve the categorical CDF's vocabulary order.
+    constexpr unsigned lanes = 256;
+    __shared__ double masses[lanes], moments[lanes];
+    __shared__ float peaks[lanes];
+    __shared__ unsigned indices[lanes], invalid;
+    const unsigned lane = threadIdx.x, row = blockIdx.x;
+    const size_t base = (size_t)row * width;
+    unsigned *result = results + (size_t)row * 3;
+    const unsigned span = 1 + (width - 1) / lanes;
+    const size_t start = (size_t)lane * span;
+    const unsigned begin = start < width ? (unsigned)start : width;
+    const unsigned end = begin + min(span, width - begin);
+    if (lane == 0) invalid = 0;
+    __syncthreads();
+
+    float peak = -__int_as_float(0x7f800000);
+    unsigned best = begin;
+    for (unsigned j = begin; j < end; ++j) {
+        const float value = __fdiv_rn(logits[base + j], temperature);
+        if (!isfinite(value)) atomicOr(&invalid, 1u);
+        const unsigned bits = __float_as_uint(value);
+        conditioning[base + j] = __uint_as_float((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000u);
+        if (value > peak) {
+            peak = value;
+            best = j;
+        }
+    }
+    peaks[lane] = peak;
+    indices[lane] = best;
+    __syncthreads();
+    if (invalid) {
+        if (lane == 0) {
+            result[0] = ~0u;
+            result[1] = ~0u;
+            result[2] = 0;
+        }
+        return;
+    }
+    for (unsigned step = lanes / 2; step; step /= 2) {
+        if (lane < step && (peaks[lane + step] > peaks[lane] ||
+            (peaks[lane + step] == peaks[lane] && indices[lane + step] < indices[lane]))) {
+            peaks[lane] = peaks[lane + step];
+            indices[lane] = indices[lane + step];
+        }
+        __syncthreads();
+    }
+    peak = peaks[0];
+    double sum = 0, moment = 0;
+    for (unsigned j = begin; j < end; ++j) {
+        const float delta = __fsub_rn(__fdiv_rn(logits[base + j], temperature), peak);
+        const float weight = expf(delta);
+        sum += weight;
+        if (weight > 0) moment += (double)weight * delta;
+    }
+    masses[lane] = sum;
+    moments[lane] = moment;
+    __syncthreads();
+    if (lane == 0) {
+        double total = 0, weighted_delta = 0;
+        for (unsigned i = 0; i < lanes; ++i) {
+            const double mass = masses[i];
+            masses[i] = total;
+            total += mass;
+            weighted_delta += moments[i];
+        }
+        const double threshold = total * uniforms[row];
+        moments[0] = threshold;
+        result[0] = indices[0];
+        result[1] = ~0u;
+        result[2] = __float_as_uint((float)(log(total) - weighted_delta / total));
+        unsigned owner = 0;
+        while (owner + 1 < lanes && masses[owner + 1] <= threshold) ++owner;
+        indices[0] = owner;
+    }
+    __syncthreads();
+    if (lane == indices[0]) {
+        double cumulative = masses[lane];
+        for (unsigned j = begin; j < end; ++j) {
+            const float delta = __fsub_rn(__fdiv_rn(logits[base + j], temperature), peak);
+            cumulative += expf(delta);
+            if (cumulative > moments[0]) {
+                result[1] = j;
+                break;
+            }
+        }
+    }
+}
 // tile-codegen:end sampling.categorical family
