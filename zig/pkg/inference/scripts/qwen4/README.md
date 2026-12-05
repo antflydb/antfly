@@ -10,7 +10,7 @@ Prefill above 128 prompt tokens uses the existing 64-row D256 tile with FP16 que
 
 Run the commands from the repository root on AArch64 Linux with the CUDA 13.2 toolkit, driver libraries, Nix and Python. The build selects the repository's pinned Nix Zig and embeds the CUDA images in the executable. Python generation uses `tokenizers` for a rendered prompt and also uses `transformers` for `--question` with a chat template.
 
-Set `MODEL` to `Qwen4-35B-A3B-Q4_K_M.gguf` from `ggml-org/Qwen4-35B-A3B-GGUF` at revision `139730111990ae9f6dee8c4660d15a3b7a127c95`. Set `TOKENIZER` and `TEMPLATE` to the files `tokenizer-compat/tokenizer.json` and `tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d4537b7c6731738147378729d8920`. The qualified GGUF SHA-256 is `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea`.
+Set `MODEL` to `Qwen4-35B-A3B-Q4_K_M.gguf` from `ggml-org/Qwen4-35B-A3B-GGUF-old` at revision `139730111990ae9f6dee8c4660d15a3b7a127c95`. Set `TOKENIZER` and `TEMPLATE` to the files `tokenizer-compat/tokenizer.json` and `tokenizer-compat/chat_template.jinja` from `Qwen/Qwen4-35B-A3B` at revision `849378c8db0d4537b7c6731738147378729d8920`. The qualified GGUF SHA-256 is `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea`.
 
 ```sh
 runner=zig/pkg/inference/scripts/qwen4

@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Qwen4-35B-A3B release adapter and its single-sequence CUDA graph.
 const std = @import("std");
@@ -68,6 +80,7 @@ pub fn storage(a: std.mem.Allocator, file: []const u8, workspace: usize) !Storag
 }
 pub const Model = struct {
     parsed: fmt.File,
+    tensor_indices: std.StringHashMapUnmanaged(usize),
     decode_weights: []DevicePtr,
     expert_tiles: []DevicePtr,
     prefill_bf16: []DevicePtr,
@@ -115,7 +128,11 @@ pub const Model = struct {
         @memset(decode_weights, 0);
         const expert_tiles = try arena.alloc(DevicePtr, parsed.tensors.len);
         @memset(expert_tiles, 0);
+        // Graph capture resolves each projection by name on every request.
+        var tensor_indices: std.StringHashMapUnmanaged(usize) = .empty;
+        try tensor_indices.ensureTotalCapacity(arena, @intCast(parsed.tensors.len));
         for (parsed.tensors, 0..) |t, i| {
+            tensor_indices.putAssumeCapacityNoClobber(t.name, i);
             if (std.mem.indexOf(u8, t.name, "indexer.") != null) continue; // Every pool is visible inside this runner's context limit.
             const len = types.byteLen(t.tensor_type, t.dimensions) orelse return error.UnsupportedMatrix;
             const source = try gpu.allocate(len);
@@ -155,25 +172,23 @@ pub const Model = struct {
             }
         }
         try gpu.sync();
-        return .{ .decode_weights = decode_weights, .expert_tiles = expert_tiles, .prefill_bf16 = prefill_bf16, .parsed = parsed, .raw = raw, .ple_cfg = cfg_ptr };
+        return .{ .decode_weights = decode_weights, .expert_tiles = expert_tiles, .prefill_bf16 = prefill_bf16, .parsed = parsed, .tensor_indices = tensor_indices, .raw = raw, .ple_cfg = cfg_ptr };
     }
     fn get(m: *const Model, layer: ?usize, name: []const u8) !Matrix {
         var buf: [128]u8 = undefined;
         const key = if (layer) |l| try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ l, name }) else name;
-        for (m.parsed.tensors, 0..) |t, i| if (std.mem.eql(u8, t.name, key)) {
-            return .{
-                .decode_weights = m.decode_weights[i],
-                .expert_tiles = m.expert_tiles[i],
-                .prefill_bf16 = m.prefill_bf16[i],
-                .p = m.raw[i],
-                .k = @intCast(t.dimensions[0]),
-                .n = if (t.dimensions.len > 1) @intCast(t.dimensions[1]) else 1,
-                .experts = if (t.dimensions.len > 2) @intCast(t.dimensions[2]) else 1,
-                .kind = t.tensor_type.known,
-            };
+        const i = m.tensor_indices.get(key) orelse return error.MissingTensor;
+        const t = m.parsed.tensors[i];
+        return .{
+            .decode_weights = m.decode_weights[i],
+            .expert_tiles = m.expert_tiles[i],
+            .prefill_bf16 = m.prefill_bf16[i],
+            .p = m.raw[i],
+            .k = @intCast(t.dimensions[0]),
+            .n = if (t.dimensions.len > 1) @intCast(t.dimensions[1]) else 1,
+            .experts = if (t.dimensions.len > 2) @intCast(t.dimensions[2]) else 1,
+            .kind = t.tensor_type.known,
         };
-        std.debug.print("missing {s}\n", .{key});
-        return error.MissingTensor;
     }
 };
 pub fn Graph(comptime Gpu: type) type {
@@ -207,7 +222,7 @@ pub fn Graph(comptime Gpu: type) type {
                 var scratch_bytes: usize = 0;
                 for (std.enums.values(Slot)) |slot| {
                     offsets.set(slot, scratch_bytes);
-                    scratch_bytes += std.mem.alignForward(usize, slotBytes(slot, rows), 256);
+                    scratch_bytes += std.mem.alignForward(usize, slotBytes(slot, rows, capacity), 256);
                 }
                 const state_bytes = stateBytes(capacity);
                 return .{ .rows = rows, .capacity = capacity, .offsets = offsets, .scratch = scratch_bytes, .state = state_bytes, .id_bytes = id_bytes };
@@ -268,9 +283,10 @@ pub fn Graph(comptime Gpu: type) type {
         };
         // Each range is sized for its widest producer across prefill and decode.
         // Decode evaluates eight routed experts and the shared expert together.
-        pub fn slotBytes(slot: Slot, rows: usize) usize {
+        pub fn slotBytes(slot: Slot, rows: usize, capacity: usize) usize {
             const floats: usize = switch (slot) {
-                .res, .normed, .gate, .conv, .query, .ple, .tmp, .key => rows * 8192,
+                .res, .normed, .gate, .conv, .query, .ple, .key => rows * 8192,
+                .tmp => @max(rows * 8192, 16 * capacity),
                 .value, .mixed, .update, .sd => rows * 2048,
                 .qkv => rows * 12288,
                 .core => rows * 4096,
@@ -498,4 +514,11 @@ pub fn Graph(comptime Gpu: type) type {
             return d.gpu.endCapture();
         }
     };
+}
+
+test "Qwen4 decode score workspace spans every head for a short prefill" {
+    const Decode = Graph(void);
+    const layout = try Decode.Layout.init(1, max_ctx);
+    const bytes = layout.offsets.get(.ple) - layout.offsets.get(.tmp);
+    try std.testing.expect(bytes >= 16 * max_ctx * @sizeOf(f32));
 }

@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! Resident text generation for the qualified Qwen4-35B-A3B GGUF.
 const std = @import("std");
@@ -119,9 +131,9 @@ fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const 
         if (assistant) {
             try appendTextIds(allocator, tokenizer, &ids, "assistant\n");
             try ids.append(allocator, core.think_start);
-            if (message.reasoning_content) |reasoning| try appendTextIds(allocator, tokenizer, &ids, std.mem.trim(u8, reasoning, " \r\n\t"));
+            if (message.reasoning_content) |reasoning| try appendTextIds(allocator, tokenizer, &ids, try @import("jinja").Eval.trimWhitespace(reasoning));
             try ids.append(allocator, core.think_end);
-            try appendTextIds(allocator, tokenizer, &ids, std.mem.trim(u8, content.items, " \r\n\t"));
+            try appendTextIds(allocator, tokenizer, &ids, try @import("jinja").Eval.trimWhitespace(content.items));
         } else {
             const body = try std.mem.concat(allocator, u8, &.{ role, "\n", content.items });
             defer allocator.free(body);
@@ -239,12 +251,44 @@ pub const Pipeline = struct {
             for (piece) |b| try channel.appendByte(self.allocator, b);
             if (emit_fn) |emit| if (channel.bytes.items.len > prior and !emit(emit_ctx.?, channel.bytes.items[prior..])) return error.Cancelled;
         }
-        const bytes = try output.bytes.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(bytes);
-        errdefer self.allocator.free(bytes);
-        const reasoning = if (thought.bytes.items.len == 0) null else try thought.bytes.toOwnedSlice(self.allocator);
-        errdefer if (reasoning) |text| self.allocator.free(text);
-        const generated = try ids.toOwnedSlice(self.allocator);
-        return .{ .allocator = self.allocator, .text = bytes, .reasoning_text = reasoning, .token_ids = generated, .prompt_tokens = self.ids.len, .tokens_used = generated.len, .finish_reason = reason };
+        return finishResult(self.allocator, &output.bytes, &thought.bytes, &ids, self.ids.len, reason);
     }
 };
+
+fn finishResult(allocator: std.mem.Allocator, output: *std.ArrayList(u8), thought: *std.ArrayList(u8), ids: *std.ArrayList(i32), prompt_tokens: usize, reason: []const u8) !generation.GenerationResult {
+    var result: generation.GenerationResult = .{
+        .allocator = allocator,
+        .text = try output.toOwnedSlice(allocator),
+        .prompt_tokens = prompt_tokens,
+        .tokens_used = ids.items.len,
+        .finish_reason = reason,
+    };
+    errdefer result.deinit();
+    if (thought.items.len != 0) result.reasoning_text = try thought.toOwnedSlice(allocator);
+    result.token_ids = try ids.toOwnedSlice(allocator);
+    return result;
+}
+
+test "Qwen4 result releases each transferred buffer on allocation failure" {
+    const Case = struct {
+        fn check(a: std.mem.Allocator) !void {
+            var output: std.ArrayList(u8) = .empty;
+            defer output.deinit(a);
+            var thought: std.ArrayList(u8) = .empty;
+            defer thought.deinit(a);
+            var ids: std.ArrayList(i32) = .empty;
+            defer ids.deinit(a);
+            try output.appendSlice(a, "answer");
+            try thought.appendSlice(a, "thought");
+            try ids.append(a, 3);
+            var result = try finishResult(a, &output, &thought, &ids, 1, "length");
+            defer result.deinit();
+            try std.testing.expectEqualStrings("answer", result.text);
+            try std.testing.expectEqualStrings("thought", result.reasoning_text.?);
+            try std.testing.expectEqualSlices(i32, &.{3}, result.token_ids.?);
+        }
+    };
+    // Force the toOwnedSlice calls to allocate after shrinking is declined.
+    var no_remap = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_remap.allocator(), Case.check, .{});
+}

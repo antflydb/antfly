@@ -258,8 +258,11 @@ const ChatHistory = struct {
             try retained.append(replacement_allocator, .{ .role = "system", .content = sys });
         }
         for (self.messages.items[retained_start..]) |msg| {
-            const content = try replacement_allocator.dupe(u8, msg.content);
-            try retained.append(replacement_allocator, .{ .role = msg.role, .content = content });
+            try retained.append(replacement_allocator, .{
+                .role = msg.role,
+                .content = try replacement_allocator.dupe(u8, msg.content),
+                .reasoning_content = if (msg.reasoning_content) |thought| try replacement_allocator.dupe(u8, thought) else null,
+            });
         }
 
         self.arena.deinit();
@@ -1349,6 +1352,18 @@ test "ChatHistory keeps the system message across clear and trims in pairs" {
     try std.testing.expectEqual(@as(usize, 1), history.messages.items.len);
     try std.testing.expectEqualStrings("be brief", history.messages.items[0].content);
     try std.testing.expectEqual(@as(usize, 1), history.start);
+}
+
+test "ChatHistory preserves retained reasoning when trimming older turns" {
+    var history = try ChatHistory.init(std.testing.allocator, null);
+    defer history.deinit();
+    try history.appendUser("first");
+    try history.appendAssistant("one", "first thought");
+    try history.appendUser("second");
+    try history.appendAssistant("two", "second thought");
+    try history.appendUser("third");
+    try history.trimOldest(history.nextTrimDrop().?);
+    try std.testing.expectEqualStrings("second thought", history.messages.items[1].reasoning_content.?);
 }
 
 test "ChatHistory without system prompt trims single leading messages" {
