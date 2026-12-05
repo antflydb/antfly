@@ -240,7 +240,7 @@ fn cross_attention_tiled64(
             let key = start + i / 16u;
             let base = (b * params.enc_seq + key) * stride + h * 64u + (i % 16u) * 4u;
             var value = vec4<f32>(0.0);
-            if (key < params.enc_seq) {
+            if (key < params.enc_seq && (params.has_mask == 0u || enc_mask[b * params.enc_seq + key] != 0u)) {
                 value = vec4<f32>(V[base], V[base + 1u], V[base + 2u], V[base + 3u]);
             }
             tile_kv[i] = value;

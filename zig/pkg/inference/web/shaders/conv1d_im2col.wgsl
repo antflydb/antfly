@@ -30,8 +30,8 @@ struct Params {
 @group(0) @binding(3) var<uniform> p: Params;
 
 @compute @workgroup_size(256)
-fn conv1d_im2col(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn conv1d_im2col(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= p.len) { return; }
     let tap = i % p.kernel_size;
     let channel = (i / p.kernel_size) % p.channels;

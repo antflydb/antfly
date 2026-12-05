@@ -103,9 +103,9 @@ function whisperControls(config, tokenizer) {
   return { prefix, suppressed, beginSuppressed, eos, timestampStart: noTimestamps + 1 };
 }
 
-export async function inspectWhisperBundle(files, config, precision, signal) {
+export async function inspectWhisperBundle(files, config, precision, signal, descriptor) {
   signal?.throwIfAborted();
-  const descriptor = resolveAdapter(config, config, await readModelManifest(files));
+  descriptor ??= resolveAdapter(config, config, await readModelManifest(files));
   if (!descriptor.availability.available) throw Object.assign(new Error(descriptor.availability.reason), { code: descriptor.availability.code });
   const tokenizer = await readJson(files, 'tokenizer.json', 32 * 1024 ** 2);
   const vocabulary = tokenizer.model?.vocab;
@@ -122,9 +122,12 @@ export async function inspectWhisperBundle(files, config, precision, signal) {
   if (precision && precision !== selectedPrecision) throw new Error(`Whisper model.safetensors uses ${selectedPrecision}, not ${precision}`);
   for (const name of ['model.encoder.conv1.weight', 'model.encoder.conv2.weight', 'model.encoder.embed_positions.weight', 'model.decoder.embed_tokens.weight', 'model.decoder.embed_positions.weight'])
     if (!tensors.some(t => t.name === name)) throw new Error(`Whisper model.safetensors is missing ${name}`);
+  const receipt = files.has('antfly_inference_bundle.json')
+    ? await readJson(files, 'antfly_inference_bundle.json', 65536) : null;
+  if (receipt?.precision && receipt.precision !== selectedPrecision) throw new Error('Whisper receipt precision mismatch');
   signal?.throwIfAborted();
   integer(file.size, LIMITS.bundle);
-  return { ...descriptor, runtimeArchitecture: 'whisper', architecture: 'whisper', config, encoderConfig: config, precision: selectedPrecision, weights: ['model.safetensors'], bytes: file.size, files, controls, receipt: null, qualified: false };
+  return { ...descriptor, runtimeArchitecture: 'whisper', architecture: 'whisper', config, encoderConfig: config, precision: selectedPrecision, weights: ['model.safetensors'], bytes: file.size, files, controls, receipt, qualified: false };
 }
 export async function inspectBundle(input, precision, signal) {
   const files = normalizeFiles(input);

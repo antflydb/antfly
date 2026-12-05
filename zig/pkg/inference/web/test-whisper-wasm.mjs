@@ -1,6 +1,19 @@
 #!/usr/bin/env node
-// Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
-// Run from pkg/inference: node --max-old-space-size=4096 web/test-whisper-wasm.mjs
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -55,7 +68,21 @@ try {
   {
     const weights = fs.readFileSync(new URL('model.safetensors', modelDir));
     const weightsPtr = alloc(Uint8Array, weights), configPtr = alloc(Uint8Array, configBytes);
-    model = abi.invoke('load_model_whisper', [weightsPtr, size(weights.length), configPtr, size(configBytes.length)]);
+    const load = () => abi.invoke('load_model_whisper', [weightsPtr, size(weights.length), configPtr, size(configBytes.length)]);
+    // Steady-state unload/reload reuses the arena, including FP32 weights.
+    let highWater;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      model = load();
+      wasm.unload_model(model);
+      model = 0;
+      if (attempt === 1) highWater = wasm.memory.buffer.byteLength;
+      if (attempt === 2) assert.equal(wasm.memory.buffer.byteLength, highWater);
+    }
+    const badConfig = new TextEncoder().encode(JSON.stringify({ ...JSON.parse(configBytes), num_mel_bins: num_mel_bins + 1 }));
+    const badPtr = alloc(Uint8Array, badConfig);
+    assert.throws(() => abi.invoke('load_model_whisper', [weightsPtr, size(weights.length), badPtr, size(badConfig.length)]), /InvalidWhisperWeightShape/);
+    release();
+    model = load();
     release(); release();
   }
   // Short deterministic input exercises the actual encoder with a bounded destination.

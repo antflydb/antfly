@@ -104,7 +104,7 @@ export function createWasmAbi(wasm, { onFatal } = {}) {
     try {
       result = wasm[operation](...args);
     } catch (cause) {
-      if (!(cause instanceof WebAssembly.RuntimeError)) throw cause;
+      if (!(cause instanceof WebAssembly.RuntimeError) && !cause?.fatal) throw cause;
       // A returned error is not evidence for an engine trap. Only the panic
       // handler can mark a diagnostic as belonging to the trap.
       const detail = wasm.inference_error_kind() === 2 ? diagnostic() : '';
@@ -127,6 +127,7 @@ export function createWasmAbi(wasm, { onFatal } = {}) {
   }
 
   function error(fallback) {
+    if (invalidated) return invalidated;
     const failure = lastFailure;
     lastFailure = null;
     return failure ?? (fallback instanceof Error ? fallback : new Error(fallback));
@@ -170,7 +171,7 @@ export function createWasmAbi(wasm, { onFatal } = {}) {
 
   function free(ptr, byteLen) {
     if (!ptr || invalidated) return;
-    wasm.wasm_dealloc(ptr, size(byteLen));
+    call('wasm_dealloc', [ptr, size(byteLen)], false);
   }
 
   function view(Type, ptr, length) {

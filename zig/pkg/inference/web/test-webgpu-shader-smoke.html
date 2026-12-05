@@ -308,6 +308,7 @@
         ids.push(out);
         const cases = [
           ['no mask', null, [10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24]],
+          ['all masked', [0, 0, 0, 0, 0, 0], new Array(12).fill(0)],
           ['all visible', [1, 1, 1, 1, 1, 1], [10, 20, 10, 20, 10, 20, 12, 24, 12, 24, 12, 24]],
           ['one masked key per batch', [1, 0, 7, 0, 2, 1], [11, 22, 11, 22, 11, 22, 16.5, 33, 16.5, 33, 16.5, 33]],
         ];
@@ -658,6 +659,14 @@
         await runProjectionTails(gpu, imports);
         await runAttention(gpu, imports, 'attention');
         await runCrossAttention(gpu, imports);
+        // Run two grid rows on a small tensor using the production dispatcher.
+        const dispatchElements = gpu._dispatchElements;
+        gpu._dispatchElements = (pass, len) => dispatchElements.call(
+          { device: { limits: { maxComputeWorkgroupsPerDimension: 2 } } }, pass, len);
+        try {
+          const values = Array.from({ length: 769 }, (_, i) => i - 384);
+          await runUnary(gpu, imports, 'multirow neg', 'gpu_neg', values, values.map(v => -v));
+        } finally { gpu._dispatchElements = dispatchElements; }
         await runLongAttention(gpu, imports, 1500, true, false);
         await runLongAttention(gpu, imports, 1500, true, true);
         for (const queries of [1, 7, 17]) {

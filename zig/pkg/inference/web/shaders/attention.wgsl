@@ -101,7 +101,8 @@ fn attention(
     // ---- Step 3: exp(score - max) and partial sum ----
     var local_sum: f32 = 0.0;
     for (var ki = tid; ki < S; ki += WG) {
-        let e = exp(scores[ki] - row_max);
+        let masked = (params.has_mask != 0u && mask[b * S + ki] == 0u) || (params.window != 0u && max(qi, ki) - min(qi, ki) >= params.window);
+        let e = select(exp(scores[ki] - row_max), 0.0, masked);
         scores[ki] = e;
         local_sum += e;
     }
@@ -129,6 +130,7 @@ fn attention(
     for (var d = tid; d < D; d += WG) {
         var acc: f32 = 0.0;
         for (var vi: u32 = 0u; vi < S; vi++) {
+            if (scores[vi] == 0.0) { continue; }
             acc += scores[vi] * V[(b * S + vi) * stride + h * D + d];
         }
         out[out_base + d] = acc;

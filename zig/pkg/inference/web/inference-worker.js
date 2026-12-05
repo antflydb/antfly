@@ -62,7 +62,7 @@ const TEXT_DECODER = new TextDecoder();
 function gpuSync(msg) {
   Atomics.store(ctrl, 0, 0);   // response not ready
   self.postMessage({ type: 'gpu-sync', ...msg });
-  if (Atomics.wait(ctrl, 0, 0, 30000) === 'timed-out') throw new Error('WebGPU bridge timed out');
+  if (Atomics.wait(ctrl, 0, 0, 30000) === 'timed-out') throw Object.assign(new Error('WebGPU bridge timed out'), { fatal: true });
   return ctrl[1];               // result value
 }
 
@@ -92,7 +92,8 @@ function gpuWriteBufferAtOffsetSync(id, offsetBytes, srcBytes) {
     const take = Math.min(maxChunk, srcBytes.length - offset);
     const dst = new Uint8Array(sab, DATA_OFFSET, take);
     dst.set(srcBytes.subarray(offset, offset + take));
-    gpuSync({ cmd: 'write_buffer_at_offset', id, offsetBytes: offsetBytes + offset, sizeBytes: take });
+    const result = gpuSync({ cmd: 'write_buffer_at_offset', id, offsetBytes: offsetBytes + offset, sizeBytes: take });
+    if (result !== 0) throw Object.assign(new Error(`GPU upload failed at byte offset ${offsetBytes + offset}`), { fatal: true });
     offset += take;
   }
 }
@@ -103,7 +104,7 @@ function gpuReadBufferSync(id, dstBytes) {
   while (offset < dstBytes.length) {
     const take = Math.min(maxChunk, dstBytes.length - offset);
     const result = gpuSync({ cmd: 'download', id, offsetBytes: offset, size: take });
-    if (result !== 0) throw new Error(`GPU download failed at byte offset ${offset}`);
+    if (result !== 0) throw Object.assign(new Error(`GPU download failed at byte offset ${offset}`), { fatal: true });
     dstBytes.set(new Uint8Array(sab, DATA_OFFSET, take), offset);
     offset += take;
   }
@@ -116,7 +117,8 @@ function toJsIndex(value, label) {
     }
     return Number(value);
   }
-  return value;
+  // wasm32 pointers and unsigned sizes cross the JS boundary as signed i32.
+  return value >>> 0;
 }
 
 function readU32Params(memoryFn, ptr) {

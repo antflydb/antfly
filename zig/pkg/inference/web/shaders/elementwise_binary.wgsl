@@ -34,36 +34,36 @@ fn b_at(i: u32) -> f32 {
 }
 
 @compute @workgroup_size(256)
-fn add_broadcast(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn add_broadcast(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     Out[i] = a_at(i) + b_at(i);
 }
 
 @compute @workgroup_size(256)
-fn mul(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn mul(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     Out[i] = a_at(i) * b_at(i);
 }
 
 @compute @workgroup_size(256)
-fn sub(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn sub(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     Out[i] = a_at(i) - b_at(i);
 }
 
 @compute @workgroup_size(256)
-fn div(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn div(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     Out[i] = a_at(i) / b_at(i);
 }
 
 @compute @workgroup_size(256)
-fn less_than(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
+fn less_than(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 256u + gid.x;
     if (i >= params.len) { return; }
     Out[i] = select(0.0, 1.0, a_at(i) < b_at(i));
 }

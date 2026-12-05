@@ -18,7 +18,66 @@ const whisper_arch = @import("../architectures/whisper.zig");
 const whisper_config = @import("../models/whisper.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const web_runtime = @import("runtime_state.zig");
-const web_weights = @import("weight_loader.zig");
+const safetensors = @import("../models/safetensors.zig");
+
+// Validate each consumed checkpoint role before it reaches a kernel. The
+// registered weight owns its name, shape and payload after the file is freed.
+const Weights = struct {
+    reader: *const safetensors.MMapReader,
+    compute: *wasm_compute.WasmCompute,
+
+    fn add(self: Weights, name: []const u8, shape: []const i64, optional: bool) !void {
+        const meta = self.reader.header.tensors.get(name) orelse {
+            if (optional) return;
+            return error.WeightNotFound;
+        };
+        if (!std.mem.eql(i64, shape, meta.shape)) return error.InvalidWhisperWeightShape;
+        const raw = try self.reader.rawTensorBytes(name);
+        try self.compute.registerShapedWeight(name, shape, raw, switch (meta.dtype) {
+            .f32 => .F32,
+            .f16 => .F16,
+            .bf16 => .BF16,
+            else => return error.UnsupportedDType,
+        });
+    }
+
+    fn layer(self: Weights, prefix: []const u8, role: []const u8, shape: []const i64) !void {
+        var name: [128]u8 = undefined;
+        try self.add(try std.fmt.bufPrint(&name, "{s}.{s}.weight", .{ prefix, role }), shape, false);
+        try self.add(try std.fmt.bufPrint(&name, "{s}.{s}.bias", .{ prefix, role }), shape[0..1], shape.len == 2);
+    }
+
+    fn load(self: Weights, config: whisper_config.Config) !void {
+        const d: i64 = config.d_model;
+        try self.add("model.encoder.conv1.weight", &.{ d, config.num_mel_bins, 3 }, false);
+        try self.add("model.encoder.conv2.weight", &.{ d, d, 3 }, false);
+        try self.add("model.encoder.conv1.bias", &.{d}, false);
+        try self.add("model.encoder.conv2.bias", &.{d}, false);
+        try self.add("model.encoder.embed_positions.weight", &.{ config.max_source_positions, d }, false);
+        try self.add("model.decoder.embed_positions.weight", &.{ config.max_target_positions, d }, false);
+        try self.add("model.decoder.embed_tokens.weight", &.{ config.vocab_size, d }, false);
+        try self.add("proj_out.weight", &.{ config.vocab_size, d }, true);
+        inline for (.{ "encoder", "decoder" }) |side| {
+            const decoder = comptime std.mem.eql(u8, side, "decoder");
+            const layers = if (decoder) config.decoder_layers else config.encoder_layers;
+            const ff = if (decoder) config.decoder_ffn_dim else config.encoder_ffn_dim;
+            try self.layer("model." ++ side, "layer_norm", &.{d});
+            for (0..layers) |index| {
+                var buffer: [64]u8 = undefined;
+                const prefix = try std.fmt.bufPrint(&buffer, "model." ++ side ++ ".layers.{d}", .{index});
+                try self.layer(prefix, "self_attn_layer_norm", &.{d});
+                try self.layer(prefix, "final_layer_norm", &.{d});
+                if (decoder) try self.layer(prefix, "encoder_attn_layer_norm", &.{d});
+                inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |projection| {
+                    try self.layer(prefix, "self_attn." ++ projection, &.{ d, d });
+                    if (decoder) try self.layer(prefix, "encoder_attn." ++ projection, &.{ d, d });
+                }
+                try self.layer(prefix, "fc1", &.{ ff, d });
+                try self.layer(prefix, "fc2", &.{ d, ff });
+            }
+        }
+    }
+};
 
 pub fn load(
     allocator: std.mem.Allocator,
@@ -37,7 +96,9 @@ pub fn load(
         var cb = compute.computeBackend();
         cb.deinit();
     }
-    try web_weights.loadSafetensorsWeights(allocator, &compute, st_data, null);
+    var reader = try safetensors.MMapReader.fromBorrowedBytesLimited(allocator, st_data, safetensors.max_header_size);
+    defer reader.deinit();
+    try (Weights{ .reader = &reader, .compute = &compute }).load(config);
     return runtime.storeModel(compute, .{ .whisper = config });
 }
 

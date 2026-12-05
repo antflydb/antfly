@@ -1,5 +1,20 @@
-// Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 import { inspectBundle } from './extraction-bundle.js';
+import { verifyBundlePins } from './bundle-integrity.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -64,21 +79,42 @@ export class WhisperSession {
         !['whisper_request_create', 'whisper_request_step', 'whisper_request_free'].every(name => typeof abi.exports[name] === 'function')) {
       throw Object.assign(new Error('Whisper WASM ABI mismatch; rebuild browser assets'), { code: 'RUNTIME_INCOMPATIBLE' });
     }
-    const metadata = configObject(config);
     const configBytes = encoder.encode(typeof config === 'string' ? config : JSON.stringify(config));
-    const bytes = source instanceof Uint8Array ? source : new Uint8Array(source instanceof Blob ? await source.arrayBuffer() : source);
-    const handle = withBuffers(abi, alloc => abi.invoke('load_model_whisper', [
-      alloc(bytes.length, Uint8Array, bytes), abi.size(bytes.length),
-      alloc(configBytes.length, Uint8Array, configBytes), abi.size(configBytes.length),
-    ]));
-    this.configs.set(handle, metadata);
-    return handle;
+    const metadata = configObject(config);
+    const dimensions = { d_model: metadata.d_model ?? 384, vocab_size: metadata.vocab_size ?? 51865 };
+    const bytes = source instanceof Blob || source instanceof Uint8Array ? source : new Uint8Array(source);
+    const size = bytes instanceof Blob ? bytes.size : bytes.byteLength;
+    const ptr = abi.invoke('wasm_alloc', [abi.size(size)]);
+    try {
+      if (bytes instanceof Blob) {
+        const chunkSize = 8 * 1024 ** 2;
+        for (let at = 0; at < size; at += chunkSize) {
+          const chunk = new Uint8Array(await bytes.slice(at, at + chunkSize).arrayBuffer());
+          abi.copyBytesIn(abi.offset(ptr) + at, chunk);
+        }
+      } else {
+        abi.copyBytesIn(ptr, bytes);
+      }
+      const handle = withBuffers(abi, alloc => abi.invoke('load_model_whisper', [
+        ptr, abi.size(size), alloc(configBytes.length, Uint8Array, configBytes), abi.size(configBytes.length),
+      ]));
+      this.configs.set(handle, dimensions);
+      return handle;
+    } finally { abi.free(ptr, size); }
   }
 
   async load(files, precision, progress) {
+    if (this.loading) throw new Error('Whisper bundle load in progress');
     if (this.bundle) throw new Error('Unload the current Whisper model first');
+    this.loading = true;
+    try { return await this.#loadBundle(files, precision, progress); }
+    finally { this.loading = false; }
+  }
+
+  async #loadBundle(files, precision, progress) {
     const info = await inspectBundle(files, precision);
     if (info.architecture !== 'whisper') throw new Error('Expected a Whisper bundle');
+    await verifyBundlePins(this.abi, info, progress);
     const tokenizer = await info.files.get('tokenizer.json').text();
     const { controls } = info;
     const abi = this.abi;
@@ -94,19 +130,22 @@ export class WhisperSession {
       return publicInfo;
     } catch (error) {
       if (!abi.invalidated) {
-        if (this.bundle) this.unload();
-        else this.unloadModel(model);
+        if (this.bundle) abi.invoke('unload_tokenizer', [this.bundle.tok]);
+        this.bundle = undefined;
+        this.unloadModel(model);
       }
       throw error;
     }
   }
 
   unloadModel(handle) {
+    if (this.bundle?.model === handle) return this.unload();
     this.configs.delete(handle);
     this.abi.invoke('unload_model', [handle]);
   }
 
   unload() {
+    if (this.loading) throw new Error('Whisper bundle load in progress');
     if (!this.bundle) return;
     const { model, tok } = this.bundle;
     this.bundle = undefined;
@@ -120,7 +159,7 @@ export class WhisperSession {
     if (!config) throw new Error('whisper_encode: InvalidHandle');
     const count = checkedElements(batch, Math.ceil(frames / 2), config.d_model);
     return withBuffers(abi, alloc => {
-      const input = alloc(mel.byteLength, Float32Array, mel);
+      const input = alloc(mel.length * 4, Float32Array, mel);
       const output = alloc(count * 4);
       abi.invoke('whisper_encode', [model, input, abi.size(mel.length), batch, frames, output, abi.size(count)]);
       return abi.readCopy(Float32Array, output, count);
@@ -135,7 +174,7 @@ export class WhisperSession {
     const tokens = int64(ids), attention = int64(mask);
     return withBuffers(abi, alloc => {
       const tokensPtr = alloc(tokens.byteLength, BigInt64Array, tokens);
-      const hiddenPtr = alloc(hidden.byteLength, Float32Array, hidden);
+      const hiddenPtr = alloc(hidden.length * 4, Float32Array, hidden);
       const maskPtr = alloc(attention.byteLength, BigInt64Array, attention);
       const output = alloc(count * 4);
       abi.invoke('whisper_decode', [model, tokensPtr, abi.size(tokens.length), hiddenPtr, abi.size(hidden.length),

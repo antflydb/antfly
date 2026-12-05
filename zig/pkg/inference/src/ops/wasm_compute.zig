@@ -586,9 +586,10 @@ fn dupSliceWithGpu(self: *WasmCompute, buf: *WasmBuf, start_elem: usize, elem_co
     if (build_options.enable_webgpu and self.use_gpu) {
         if (buf.gpu_tensor) |src_gpu| {
             const bytes = try dotGpuByteLen(elem_count);
+            const offset = try dotGpuByteLen(start_elem);
             var out_gpu = GpuTensor.create(bytes);
             if (out_gpu.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
-            wasm_extern.copyBufferToBuffer(src_gpu, try dotGpuByteLen(start_elem), out_gpu.id, 0, bytes);
+            wasm_extern.copyBufferToBuffer(src_gpu, offset, out_gpu.id, 0, bytes);
             return fromBuf(WasmBuf.fromSliceWithGpu(self.allocator, output, true, out_gpu.detach(), true));
         }
     }
@@ -1654,9 +1655,11 @@ pub const WasmCompute = struct {
         const Q = toBuf(Q_ct);
         const K = toBuf(K_ct);
         const V = toBuf(V_ct);
-        const total = batch * seq_len;
+        const total = try std.math.mul(usize, batch, seq_len);
         if (mask.len != 0 and mask.len < total) return error.InvalidAttentionMask;
-        const out_len = total * num_heads * head_dim;
+        const hidden = try std.math.mul(usize, num_heads, head_dim);
+        const out_len = try std.math.mul(usize, total, hidden);
+        if (hidden == 0 or Q.len != out_len or K.len != out_len or V.len != out_len) return error.InvalidAttentionShape;
         const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
         const attn_bias_view = if (attn_bias_ct) |ab| try toBuf(ab).viewF32(self.allocator) else null;
         defer if (attn_bias_view) |v| {
@@ -1664,13 +1667,18 @@ pub const WasmCompute = struct {
         };
         const attn_bias: ?[]const f32 = if (attn_bias_view) |v| v.data else null;
 
+        if (attn_bias) |bias| {
+            if (bias.len < try std.math.mul(usize, num_heads, try std.math.mul(usize, seq_len, seq_len))) return error.InvalidAttentionShape;
+        }
         const out = try self.allocator.alloc(f32, out_len);
-        errdefer self.allocator.free(out);
+        const result_buf = WasmBuf.fromSlice(self.allocator, out, true);
+        errdefer result_buf.deinit();
+        try result_buf.setShape2D(total, hidden);
 
         // GPU path: fused attention shader (avoids intermediate transfers)
         if (build_options.enable_webgpu and self.use_gpu and
             (self.resident_dense_gpu or out_len >= WEBGPU_ATTN_THRESHOLD) and seq_len <= 2048 and
-            attn_bias == null)
+            attn_bias == null and out_len != 0 and Q.data.len == out_len and K.data.len == out_len and V.data.len == out_len)
         {
             var q_gpu = GpuInputTensor.fromBuf(Q);
             defer q_gpu.deinit();
@@ -1678,26 +1686,32 @@ pub const WasmCompute = struct {
             defer k_gpu.deinit();
             var v_gpu = GpuInputTensor.fromBuf(V);
             defer v_gpu.deinit();
-            var out_gpu = gpuAttention(batch, seq_len, num_heads, head_dim, scale, q_gpu.id, k_gpu.id, v_gpu.id, mask, out, 0);
-            return fromBuf(try setBufShape2D(WasmBuf.fromSliceWithGpu(self.allocator, out, true, out_gpu.detach(), true), total, num_heads * head_dim));
+            var out_gpu = try gpuAttention(batch, seq_len, num_heads, head_dim, scale, q_gpu.id, k_gpu.id, v_gpu.id, mask, out, 0);
+            result_buf.gpu_tensor = out_gpu.detach();
+            result_buf.gpu_tensor_owned = true;
+            result_buf.host_data_valid = false;
+            return fromBuf(result_buf);
         }
 
         // SIMD path: per-head attention on CPU
-        try Q.ensureHostData();
-        try K.ensureHostData();
-        try V.ensureHostData();
+        const queries = try Q.viewF32(self.allocator);
+        defer if (queries.allocated) self.allocator.free(queries.data);
+        const keys = try K.viewF32(self.allocator);
+        defer if (keys.allocated) self.allocator.free(keys.data);
+        const values = try V.viewF32(self.allocator);
+        defer if (values.allocated) self.allocator.free(values.data);
+        if (queries.data.len != out_len or keys.data.len != out_len or values.data.len != out_len) return error.InvalidAttentionShape;
         // Keep one score row, not a quadratic matrix, and use the shared SIMD
         // dot/AXPY primitives on each contiguous head span.
         const scores = try self.allocator.alloc(f32, seq_len);
         defer self.allocator.free(scores);
-        const hidden = num_heads * head_dim;
         for (0..batch) |b| {
             for (0..num_heads) |h| {
                 for (0..seq_len) |qi| {
                     const q_base = (b * seq_len + qi) * hidden + h * head_dim;
                     for (0..seq_len) |ki| {
                         const k_base = (b * seq_len + ki) * hidden + h * head_dim;
-                        var score = linalg.primitives.dotPtrs(Q.data[q_base..].ptr, K.data[k_base..].ptr, head_dim) * scale;
+                        var score = linalg.primitives.dotPtrs(queries.data[q_base..].ptr, keys.data[k_base..].ptr, head_dim) * scale;
                         if (attn_bias) |bias| score += bias[h * seq_len * seq_len + qi * seq_len + ki];
                         scores[ki] = if (mask.len != 0 and mask[b * seq_len + ki] == 0) -std.math.inf(f32) else score;
                     }
@@ -1705,14 +1719,15 @@ pub const WasmCompute = struct {
                     const result = out[q_base..][0..head_dim];
                     @memset(result, 0);
                     for (scores, 0..) |weight, vi| {
+                        if (weight == 0.0) continue;
                         const v_base = (b * seq_len + vi) * hidden + h * head_dim;
-                        linalg.primitives.axpyPtrs(weight, V.data[v_base..].ptr, result.ptr, head_dim);
+                        linalg.primitives.axpyPtrs(weight, values.data[v_base..].ptr, result.ptr, head_dim);
                     }
                 }
             }
         }
 
-        return fromBuf(try setBufShape2D(WasmBuf.fromSlice(self.allocator, out, true), total, num_heads * head_dim));
+        return fromBuf(result_buf);
     }
 
     fn modernGpuOp(self: *WasmCompute, input: *WasmBuf, indices: wasm_extern.GpuBufferId, len: usize, mode: u32, dim: usize, stride: usize, offset: usize, seq: usize, theta: f32) !CT {
@@ -1735,10 +1750,14 @@ pub const WasmCompute = struct {
 
     fn slidingWindowAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, mask: []const i64, batch: usize, seq: usize, heads: usize, dim: usize, half: usize) anyerror!?CT {
         const self: *WasmCompute = @ptrCast(@alignCast(ctx));
-        const total = batch * seq;
+        const total = try std.math.mul(usize, batch, seq);
         if (mask.len != 0 and mask.len < total) return error.InvalidAttentionMask;
         if (!build_options.enable_webgpu or !self.use_gpu or !self.resident_dense_gpu or seq > WEBGPU_ATTN_MAX_SEQ) return null;
-        const out = try self.allocator.alloc(f32, total * heads * dim);
+        const hidden = try std.math.mul(usize, heads, dim);
+        const count = try std.math.mul(usize, total, hidden);
+        if (hidden == 0 or toBuf(q).len != count or toBuf(k).len != count or toBuf(v).len != count) return error.InvalidAttentionShape;
+        if (count == 0 or toBuf(q).data.len != count or toBuf(k).data.len != count or toBuf(v).data.len != count) return null;
+        const out = try self.allocator.alloc(f32, count);
         var out_owned = true;
         errdefer if (out_owned) self.allocator.free(out);
         var q_gpu = GpuInputTensor.fromBuf(toBuf(q));
@@ -1747,7 +1766,7 @@ pub const WasmCompute = struct {
         defer k_gpu.deinit();
         var v_gpu = GpuInputTensor.fromBuf(toBuf(v));
         defer v_gpu.deinit();
-        var result = gpuAttention(batch, seq, heads, dim, 1 / @sqrt(@as(f32, @floatFromInt(dim))), q_gpu.id, k_gpu.id, v_gpu.id, mask, out, half + 1);
+        var result = try gpuAttention(batch, seq, heads, dim, 1 / @sqrt(@as(f32, @floatFromInt(dim))), q_gpu.id, k_gpu.id, v_gpu.id, mask, out, @min(half, seq) + 1);
         errdefer if (result.id != 0) result.deinit();
         const buf = WasmBuf.fromSliceWithGpu(self.allocator, out, true, result.detach(), true);
         out_owned = false;
@@ -4074,19 +4093,22 @@ pub const WasmCompute = struct {
         mask: []const i64,
         out: []f32,
         window: usize,
-    ) GpuTensor {
+    ) !GpuTensor {
         if (!build_options.enable_webgpu) unreachable;
 
         const total = batch * seq_len;
         var mask_buf = wasm_extern.invalid_buffer;
         defer if (mask_buf != wasm_extern.invalid_buffer) wasm_extern.freeBuffer(mask_buf);
-        const out_bytes: u32 = @intCast(total * num_heads * head_dim * 4);
+        const out_bytes = try dotGpuByteLen(out.len);
 
-        const out_buf = GpuTensor.create(out_bytes);
+        var out_buf = GpuTensor.create(out_bytes);
+        if (out_buf.id == wasm_extern.invalid_buffer) return error.OutOfMemory;
+        errdefer out_buf.deinit();
 
         if (mask.len != 0) {
             const mask_bytes: u32 = @intCast(total * @sizeOf(u32));
             mask_buf = wasm_extern.createBuffer(mask_bytes);
+            if (mask_buf == wasm_extern.invalid_buffer) return error.OutOfMemory;
             // Reuse the uninitialized host output as conversion scratch.
             const mask_u32: [*]u32 = @ptrCast(@alignCast(out.ptr));
             for (0..total) |i| {
@@ -5750,8 +5772,8 @@ test "wasm_compute: unmasked attention preserves positional bias" {
     defer cb.deinit();
     const qk = try cb.fromFloat32(&.{ 0, 0, 0 });
     defer cb.free(qk);
-    const v = try cb.fromFloat32(&.{ 2, 8, 20 });
-    defer cb.free(v);
+    const v = fromBuf(WasmBuf.fromF16Slice(allocator, try allocator.dupe(f16, &.{ 2, 8, 20 })));
+    defer toBuf(v).deinit();
     const log_two = @log(@as(f32, 2));
     const bias = try cb.fromFloat32(&.{ log_two, 0, 0, log_two, 0, 0, log_two, 0, 0 });
     defer cb.free(bias);

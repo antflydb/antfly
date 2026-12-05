@@ -356,22 +356,20 @@ fn convViaIm2col(
     const trace = whisperMetalProfileEnabled();
     const availability = try cb.conv1dIm2colAvailability(&.{ .batch = batch, .channels = in_channels, .time = time_steps, .kernel = kernel_size, .stride = stride, .padding = padding, .time_major = time_major });
     const certified = availability orelse false;
-    var selected_slot: ?usize = null;
-    if (availability) |enabled| {
-        if (!enabled) return null;
-        selected_slot = try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = bias, .in_dim = in_channels * kernel_size, .out_dim = out_channels });
-    }
+    if (availability == false) return null;
+    const in_dim = in_channels * kernel_size;
+    const request = ops.DecoderRuntimeEnsureLinearSlotRequest{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels };
+    const has_slots = cb.vtable.regions.decoder.ensureLinearSlot != null;
+    // Providers with an admission query can decline before unfolding.
+    var slot: ?usize = null;
+    if (certified and has_slots) slot = (try cb.decoderRuntimeEnsureLinearSlot(&request)) orelse return null;
     const cols = try cb.conv1dIm2col(input, batch, in_channels, time_steps, kernel_size, stride, padding, time_major) orelse {
         if (certified) return error.PreparedConvolutionCapabilityChanged;
         if (trace) std.debug.print("whisper_metal_conv: im2col unavailable in={d} k={d}\n", .{ in_channels, kernel_size });
         return null;
     };
     defer cb.free(cols);
-    const in_dim = in_channels * kernel_size;
-    // The conv weight `[out, in, kernel]` is already the row-major
-    // `[out, in * kernel]` matrix the linear slot wants; the slot
-    // preparation relabels it.
-    const slot: ?usize = if (selected_slot != null) selected_slot else try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = bias, .in_dim = in_dim, .out_dim = out_channels });
+    if (!certified and has_slots) slot = (try cb.decoderRuntimeEnsureLinearSlot(&request)) orelse return null;
     // Portable providers use their ordinary dense projection rather than a
     // prepared native slot. Keep the unfolded rows resident through the stem.
     const out: ?CT = if (slot) |ready|

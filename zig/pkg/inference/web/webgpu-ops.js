@@ -118,12 +118,16 @@ const GQA_CACHED_ATTN_MAX_KV = 2048;
 
 function toJsIndex(value, label) {
   if (typeof value === 'bigint') {
-    if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new Error(`${label} exceeds JS safe integer range: ${value}`);
     }
     return Number(value);
   }
   return value;
+}
+
+function wasmOffset(ptr) {
+  return typeof ptr === 'number' ? ptr >>> 0 : toJsIndex(ptr, 'WASM pointer');
 }
 
 async function loadShaderText(path) {
@@ -765,7 +769,7 @@ export class WebGPUOps {
       gpu_upload: (id, ptr, sizeBytes) => {
         const buf = this.buffers.get(id);
         if (!buf) return;
-        const ptrIndex = toJsIndex(ptr, 'WASM pointer');
+        const ptrIndex = wasmOffset(ptr);
         const size = toJsIndex(sizeBytes, 'GPU upload size');
         const src = new Uint8Array(memory.buffer, ptrIndex, size);
         this.device.queue.writeBuffer(buf, 0, src);
@@ -775,7 +779,7 @@ export class WebGPUOps {
         // In direct mode, downloads are async and require flush().
         const buf = this.buffers.get(id);
         if (!buf) return;
-        const ptrIndex = toJsIndex(ptr, 'WASM pointer');
+        const ptrIndex = wasmOffset(ptr);
         const size = toJsIndex(sizeBytes, 'GPU download size');
 
         const staging = this.device.createBuffer({
@@ -1082,7 +1086,7 @@ export class WebGPUOps {
       gpu_write_buffer_at_offset: (id, offsetBytes, ptr, sizeBytes) => {
         const buf = this.buffers.get(id);
         if (!buf) return;
-        const ptrIndex = toJsIndex(ptr, 'WASM pointer');
+        const ptrIndex = wasmOffset(ptr);
         const offset = toJsIndex(offsetBytes, 'GPU buffer offset');
         const size = toJsIndex(sizeBytes, 'GPU upload size');
         const src = new Uint8Array(memory.buffer, ptrIndex, size);
@@ -1152,6 +1156,12 @@ export class WebGPUOps {
     paramsBuffer.destroy();
   }
 
+  _dispatchElements(pass, len) {
+    const groups = Math.ceil(len / 256);
+    const rows = Math.max(1, Math.ceil(groups / this.device.limits.maxComputeWorkgroupsPerDimension));
+    pass.dispatchWorkgroups(Math.ceil(groups / rows), rows);
+  }
+
   _dispatchVectorBinary(pipelineName, aId, bId, outId, len) {
     const aBuf = this.buffers.get(aId);
     const bBuf = this.buffers.get(bId);
@@ -1179,7 +1189,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1212,7 +1222,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1245,7 +1255,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1280,7 +1290,7 @@ export class WebGPUOps {
     const pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines.whereSelect);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(len / 256));
+    this._dispatchElements(pass, len);
     pass.end();
     this.device.queue.submit([encoder.finish()]);
     paramsBuffer.destroy();
@@ -1340,7 +1350,7 @@ export class WebGPUOps {
 
   _dispatchReduce(pipelineName, inputId, outId, outLen, reduceCount, inRank, outRank, memory, inputShapePtr, outShapePtr, reducedPtr, inStridesPtr, outStridesPtr, keptAxesPtr, reducedAxesPtr) {
     const readU32 = (ptr) => {
-      const index = toJsIndex(ptr, 'WASM pointer');
+      const index = wasmOffset(ptr);
       return Array.from(new Uint32Array(memory.buffer, index, 8));
     };
     this._dispatchReduceWithParams(
@@ -1405,7 +1415,7 @@ export class WebGPUOps {
 
   _dispatchBroadcastInDim(inputId, outId, outLen, outRank, inRank, memory, targetShapePtr, inputShapePtr, axesPtr, outStridesPtr, inStridesPtr) {
     const readU32 = (ptr) => {
-      const index = toJsIndex(ptr, 'WASM pointer');
+      const index = wasmOffset(ptr);
       return Array.from(new Uint32Array(memory.buffer, index, 8));
     };
     this._dispatchBroadcastInDimWithParams(
@@ -1476,7 +1486,7 @@ export class WebGPUOps {
     ] });
     const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines.modernOps); pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil(len / 256)); pass.end();
+    this._dispatchElements(pass, len); pass.end();
     this.device.queue.submit([encoder.finish()]); params.destroy();
   }
 
@@ -1492,7 +1502,7 @@ export class WebGPUOps {
     ] });
     const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
     pass.setPipeline(this.pipelines.conv1dIm2col); pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(Math.ceil(len / 256)); pass.end();
+    this._dispatchElements(pass, len); pass.end();
     this.device.queue.submit([encoder.finish()]); params.destroy();
   }
 
@@ -2042,11 +2052,14 @@ export class WebGPUOps {
 
       case 'write_buffer_at_offset': {
         const buf = this.buffers.get(msg.id);
-        if (buf) {
-          const size = toJsIndex(msg.sizeBytes, 'GPU upload size');
-          const offset = toJsIndex(msg.offsetBytes, 'GPU buffer offset');
-          const src = new Uint8Array(sab, dataOffset, size);
-          this.device.queue.writeBuffer(buf, offset, src);
+        const size = toJsIndex(msg.sizeBytes, 'GPU upload size');
+        const offset = toJsIndex(msg.offsetBytes, 'GPU buffer offset');
+        if (!buf || !Number.isSafeInteger(size) || size < 0 || size % 4 !== 0 ||
+            !Number.isSafeInteger(offset) || offset < 0 || offset % 4 !== 0 ||
+            size > sab.byteLength - dataOffset || offset > buf.size || size > buf.size - offset) {
+          result = -1;
+        } else if (size > 0) {
+          this.device.queue.writeBuffer(buf, offset, new Uint8Array(sab, dataOffset, size));
         }
         break;
       }

@@ -117,8 +117,9 @@ export async function inspectModel(input, precision, signal) {
   if (upstreamLaya) config = { ...config, laya: await readJson(files, 'rl_agent_config.json') };
   if (files.has('decision_config.json')) config = { ...config, glideDecision: await readJson(files, 'decision_config.json') };
   if (config.model_type === 'whisper') {
-    const { family, runtimeArchitecture: architecture, tasks, capabilities, execution, availability } = await inspectWhisperBundle(files, config, precision, signal);
-    return { family, architecture, tasks, capabilities, execution, availability };
+    const descriptor = resolveAdapter(config, config, await readModelManifest(files));
+    if (descriptor.availability.available) await inspectWhisperBundle(files, config, precision, signal, descriptor);
+    return descriptor;
   }
   const manifest = await readModelManifest(files);
   const encoder = config.glideDecision || config.laya || ['embedding_gemma2', 'embedding_gemma2_text'].includes(config.model_type) || manifest?.capabilities?.includes('embedding_similarity') ? config : await readJson(files, 'encoder_config/config.json');

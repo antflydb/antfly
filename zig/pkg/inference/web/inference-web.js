@@ -1005,6 +1005,7 @@ export class InferenceWeb {
   }
 
   unloadWhisperBundle() {
+    this._whisperGeneration = (this._whisperGeneration ?? 0) + 1;
     if (this._worker) return this._workerCall('whisper-unload');
     this._whisper?.unload();
   }
@@ -1013,9 +1014,9 @@ export class InferenceWeb {
     if (!(audio instanceof Blob || audio instanceof ArrayBuffer || audio instanceof Uint8Array)) {
       throw new TypeError('audio must be a Blob, ArrayBuffer or Uint8Array');
     }
-    const worker = this._worker, session = this._whisper;
+    const worker = this._worker, session = this._whisper, generation = this._whisperGeneration;
     const pcm = await this._decodeAudioSource(audio, 30);
-    if (worker !== this._worker || session !== this._whisper) {
+    if (worker !== this._worker || session !== this._whisper || generation !== this._whisperGeneration) {
       throw new DOMException('Transcription was cancelled', 'AbortError');
     }
     if (worker) return this._workerCall('whisper-run', { pcm, max_tokens }, [pcm.samples.buffer]).then(r => r.result);
