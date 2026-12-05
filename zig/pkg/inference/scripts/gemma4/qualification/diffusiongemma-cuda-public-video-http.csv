@@ -1,0 +1,4 @@
+request,stream,prompt_tokens,completion_tokens,recognized_order,finish,elapsed_s,first_visible_s
+reverse,0,307,27,blue green yellow red,stop,75.594,
+forward,0,307,27,red yellow green blue,stop,36.499,
+forward,1,307,27,red yellow green blue,stop,35.346,35.333
