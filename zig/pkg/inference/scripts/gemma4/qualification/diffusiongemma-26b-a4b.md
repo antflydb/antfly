@@ -725,3 +725,17 @@ A third capture recorded all 8,010 MPS router rows and every layer output and pr
 | Serving arithmetic with exact MPS expert IDs and weights injected | 0.033284 | 238 |
 
 The four autonomous rows used the same executable, SHA-256 `a97e5020385925f1a6f7739508f217a44efba02c85df69388d9a175815120621`. Joint arithmetic includes the BF16 dense projections and attention products, SIMD4 RMS, tested rotary frequencies and FP32 rank-order expert accumulation. The diagnostic route intervention used executable `48410987d4bcf978519e4d9b38aa2ac277f27c70f59681dcc46eb4405c22d007`. With serving arithmetic the MPS tie rule reduced the layer-zero decoder routed-branch error from 0.046577 to 0.022656. It also raised the full-logit relative L2 despite increasing argmax agreement. All five runs exceed 0.03. [Per-layer route and hidden-state errors](diffusiongemma-mps-reference-depth.csv)
+
+#### Localizing the Metal first-pass error on the MPS reference
+
+Serving arithmetic first diverged at the encoder’s input normalization (5 of 30,976 BF16 values) and the decoder’s unweighted input normalization (350 of 720,896). The pinned PyTorch Metal implementation splits each 2,816-wide reduction over segments, then combines its partials. Reproducing the reduction order matched all 267 FP32 means, inverse scales and every published BF16 weighted output on exact inputs. A diagnostic native implementation eliminated every encoder and decoder input-normalization and Q/K/V projection difference in the joint setting. This control used strict FP32 host arithmetic to isolate the operation. Its SHA-256 was `df19eaf946cce49a342c519f39d061b958620367604a375cf8bba369058871c8`. [PyTorch reduction dispatch](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/mps/operations/ReduceOps.mm) · [PyTorch Metal reduction kernels](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/mps/kernels/ReduceOps.metal)
+
+The next three differences were in normalization of the decoder heads. Of 1,048,576 Q values, 22 differed. Of 524,288 K and V values each, 19 and 17 differed. Applying the dispatch order for these head dimensions eliminated all three. On the resulting exact attention scores, 34 of 1,093,632 decoder probabilities still differed. Applying MPSGraph FP32 softmax with the reference rank and axis eliminated those differences. Every captured layer-zero encoder and decoder attention value, residual, router logit and all 2,136 selected expert memberships then matched the original MPS reference. The shared feed-forward outputs also matched. The first remaining measured discrepancy was the routed branch, with output relative L2 of 0.000004798 for the encoder and 0.000066810 for the decoder. [Paired first-layer measurements](diffusiongemma-mps-layer-zero.csv) · [PyTorch MPS softmax](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/mps/operations/SoftMax.mm)
+
+| Native arithmetic against MPS | Autonomous logit relative L2 | Argmax matches / 256 |
+|---|---:|---:|
+| Joint with MPS ordering | 0.324535 | 178 |
+| Plus split 2,816-wide RMS | 0.240317 | 116 |
+| Plus head RMS and reference softmax | 0.311357 | 170 |
+
+Each adjacent pair ran from the same executable. The second binary reproduced the split-RMS control. The local fixes reproduce the measured attention and routing operations at layer zero. All three autonomous passes miss the 0.03 gate.
