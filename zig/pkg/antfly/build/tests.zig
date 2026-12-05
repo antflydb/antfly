@@ -3429,6 +3429,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const execution_budget_step = b.step("antfly-api-execution-budget-test", "Verify public deadlines and SQL engine budgets");
     execution_budget_step.dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, execution_budget_tests, execution_budget_filters).step);
     const pooled_read_filters = &.{
+        "distributed join finalizer imports cached result",
+        "distributed join group-local hit pagination",
         "distributed join rejects a delayed",
         "SQL pgwire datetime parameter conversion",
         "SQL pgwire native COPY originals",

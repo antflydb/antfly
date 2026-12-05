@@ -2485,7 +2485,7 @@ const OwnedRead = struct {
     view_authorities: []const *const @import("../execution/read_authority.zig").Context = &.{},
     view_bindings: []const @import("../session/prepared.zig").Binding = &.{},
     detached: bool = false,
-    retained: ?RetainedRead,
+    retained: RetainedRead,
     const Policy = struct {
         resource: []const u8,
         filter: ?[]const u8,
@@ -2616,7 +2616,7 @@ const OwnedRead = struct {
         // Stream.open captures the owner view once; loadSettings validates the
         // prepared epoch on that same snapshot before binding or reading rows.
         var opening: CursorAdmission = .{ .out = arena, .adapter = adapter, .native = &self.native_adapter, .credential = credential, .admitted = admitted_revision, .lease_epoch = tenure, .expected_columns = request.expected_stream_columns, .expected_tables = if (self.guarded.allow_revision_advance) self.guarded.expected_guard else null };
-        if (plan.compiled().statement == .select) opening.install(&stream_backend);
+        opening.install(&stream_backend);
         const opened = try Pull.Stream.openOwned(try @import("../execution/memory_owner.zig").create(adapter.server.alloc, alloc, adapter.server.shared_resource_manager orelse &adapter.server.local_resource_manager), stream_backend, plan.compiled(), parameters, .{ .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit, .page_rows = 256, .parameter_cells = request.parameter_cells, .parameter_owner = request.parameter_owner });
         if (opened == null) {
             if (self.native_cut) |cut| cut.release();
@@ -2658,7 +2658,7 @@ const OwnedRead = struct {
         for (captured_authorities.items, view_authorities) |value, *owned|
             owned.* = try @import("../execution/read_authority.zig").clone(arena, value);
         self.view_authorities = view_authorities;
-        self.retained = if (plan.compiled().statement == .select) opening.captured orelse return error.InvalidSqlBackendResponse else null;
+        self.retained = opening.captured orelse return error.InvalidSqlBackendResponse;
         if (self.session_id != null and self.range_guards.tables.len != 0) {
             _ = (try server.txn_sessions.stage(server.alloc, self.native_adapter.admitted_mutation.?, &self.range_guards)) orelse return error.SqlTransactionNotActive;
         }
@@ -2745,7 +2745,7 @@ const OwnedRead = struct {
             const table = try resolver.vtable.resolve(resolver.ptr, alloc, name, .read);
             if (table.id != policy.id or table.schema_version != policy.schema_version or !std.mem.eql(u8, table.physical_name, policy.resource)) return error.CatalogGenerationChanged;
         };
-        if (self.retained) |*retained| try retained.check(alloc, self.authority.credential, request, false);
+        try self.retained.check(alloc, self.authority.credential, request, false);
     }
 
     fn next(raw: *anyopaque, alloc: std.mem.Allocator, request: wire.Request, limit: u32) !wire.StreamPage {
@@ -2829,7 +2829,7 @@ const OwnedRead = struct {
     fn checkRetainedPage(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
         var attached = request;
         attached.session_id = self.session_id;
-        if (self.retained) |*retained| try retained.check(alloc, self.authority.credential, attached, false);
+        try self.retained.check(alloc, self.authority.credential, attached, false);
         try self.authority.request.check();
         try request.check();
     }
@@ -6578,6 +6578,10 @@ test "SQL pgwire native COPY originals stream PostgreSQL byte contracts over dur
     }
     const owner: *OwnedRead = @ptrCast(@alignCast(retained.context));
     const revision = credential.readRevision();
+    const policy_page = try owner.stream.nextBatch(1);
+    source.records[0].table_id += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, owner.publishPage(page_arena.allocator(), req, revision, policy_page));
+    source.records[0].table_id -= 1;
     const pending = try owner.stream.nextBatch(1);
     try std.testing.expectEqual(@as(usize, 1), pending.values.len());
     try manager.removePermissionFromUser("copy-reader", "usage_records", .table);

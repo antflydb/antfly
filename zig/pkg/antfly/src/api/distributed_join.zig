@@ -241,6 +241,16 @@ pub const JoinContext = struct {
         if (self.monotonicNowNs() >= deadline_ns) return error.Timeout;
     }
 
+    fn checkedWorkerReply(self: JoinContext, alloc: std.mem.Allocator, reply: anyerror!?query_api.QueryResponse) !?query_api.QueryResponse {
+        var response = reply catch |err| {
+            try self.ensureExecutionDeadline();
+            return err;
+        };
+        errdefer if (response) |*value| value.deinit(alloc);
+        try self.ensureExecutionDeadline();
+        return response;
+    }
+
     /// One retained observation per synchronous join, including all planning,
     /// lookup/broadcast selection, and shuffle worker selection. Background
     /// jobs deliberately acquire a fresh observation in their own scope.
@@ -1964,6 +1974,7 @@ const StatefulShuffleFinalizerState = struct {
 
     fn maybeLoadImportedCachedResult(
         self: *const StatefulShuffleFinalizerState,
+        ctx: ?JoinContext,
         job_store: *JoinJobStore,
         alloc: std.mem.Allocator,
         source: table_reads.TableReadSource,
@@ -1971,7 +1982,7 @@ const StatefulShuffleFinalizerState = struct {
     ) !?JoinPartitionExecutionResult {
         if (!self.durable or self.previous_owner_group_id == null) return null;
         if (try job_store.loadJoinJobCachedResult(alloc, self.stable_job_id)) |cached| return cached;
-        if (try tryImportRemoteJoinJobState(job_store, alloc, source, self.previous_owner_group_id.?, table_name, self.stable_job_id)) {
+        if (try tryImportRemoteJoinJobState(ctx, job_store, alloc, source, self.previous_owner_group_id.?, table_name, self.stable_job_id)) {
             if (try job_store.loadJoinJobCachedResult(alloc, self.stable_job_id)) |cached_value| {
                 var cached = cached_value;
                 cached.imported_owner_group_id = self.previous_owner_group_id.?;
@@ -2367,7 +2378,7 @@ const StatefulShuffleJobLifecycle = struct {
 
         if (handoff_owner_group_id) |handoff_group_id| {
             if (handoff_group_id != 0 and handoff_group_id != self.finalizer_group_id) {
-                if (try tryImportRemoteJoinJobState(self.job_store, self.alloc, self.source, handoff_group_id, join.right_table, job_id)) {
+                if (try tryImportRemoteJoinJobState(self.ctx, self.job_store, self.alloc, self.source, handoff_group_id, join.right_table, job_id)) {
                     if (try self.job_store.loadJoinJobCachedResult(self.alloc, job_id)) |result_value| {
                         var result = result_value;
                         result.imported_owner_group_id = handoff_group_id;
@@ -2414,6 +2425,7 @@ const StatefulShuffleJobLifecycle = struct {
         if (self.job_id) |job_id| {
             const encoded = try self.job_store.encodeJoinPartitionResponse(self.alloc, result.*);
             defer self.alloc.free(encoded);
+            if (self.ctx) |ctx| try ctx.ensureExecutionDeadline();
             try self.job_store.recordJoinJobSucceeded(
                 job_id,
                 result.finalizer_group_id,
@@ -2449,7 +2461,7 @@ const PlannedRightJoinExecutionCoordinator = struct {
 
     fn execute(self: PlannedRightJoinExecutionCoordinator) !RightJoinQueryResult {
         if (!self.allow_distributed and join_model.joinSupportsIndexLookup(self.join)) {
-            return try executeRightJoinLookupQuery(self.alloc, self.source, self.join, self.left_hits);
+            return try executeRightJoinLookupQuery(self.ctx, self.alloc, self.source, self.join, self.left_hits);
         }
         return switch (self.plan.strategy) {
             .index_lookup => try self.executeIndexLookup(),
@@ -2464,7 +2476,7 @@ const PlannedRightJoinExecutionCoordinator = struct {
                 return distributed;
             }
         }
-        return try executeRightJoinLookupQuery(self.alloc, self.source, self.join, self.left_hits);
+        return try executeRightJoinLookupQuery(self.ctx, self.alloc, self.source, self.join, self.left_hits);
     }
 
     fn executeShuffle(self: PlannedRightJoinExecutionCoordinator) !RightJoinQueryResult {
@@ -2547,7 +2559,7 @@ const StatefulDistributedShuffleEngine = struct {
         );
         defer coordinator.deinit(self.alloc);
 
-        if (try coordinator.maybeLoadImportedCachedResult(self.job_store, self.alloc, self.source, self.join.right_table)) |value| {
+        if (try coordinator.maybeLoadImportedCachedResult(self.ctx, self.job_store, self.alloc, self.source, self.join.right_table)) |value| {
             var cached = value;
             errdefer cached.deinit(self.alloc);
             try self.ctx.ensureExecutionDeadline();
@@ -2801,6 +2813,7 @@ const StatefulDistributedShuffleEngine = struct {
                         self.join.right_table,
                         body,
                     ) catch |local_err| {
+                        try self.ctx.ensureExecutionDeadline();
                         try coordinator.recordAttempt(self.alloc, finalizer_group_id, false);
                         coordinator.noteFailedOwner(finalizer_group_id);
                         if (local_err == error.Timeout or local_err == error.Cancelled) return local_err;
@@ -2895,6 +2908,7 @@ const StatefulDistributedShuffleEngine = struct {
         try self.applyRightJoinFinalizerCompletionAlloc(result, left_fields);
         try self.ctx.ensureExecutionDeadline();
         try lifecycle.finalizeSucceeded(result, self.plan.shuffle_partitions);
+        try self.ctx.ensureExecutionDeadline();
         const completed = result.*;
         result.* = undefined;
         return completed;
@@ -3104,7 +3118,7 @@ pub fn executeForeignRightJoinQuery(
         alloc.free(owned_slice);
     }
     if (join.nested_join) |nested_join| {
-        try applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, owned_slice, nested_join, foreign_sources);
+        try applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, alloc, owned_slice, nested_join, foreign_sources);
     }
     try ctx.ensureExecutionDeadline();
     return .{
@@ -3128,26 +3142,10 @@ fn executeRightJoinBroadcastQueryLocal(
         return result;
     }
 
-    var query_value = try buildRightJoinQueryValue(alloc, join, left_hits);
-    const attached_foreign_sources = !nested_foreign_leaf_join and join.nested_join != null and !foreign_sources.isEmpty();
-    defer if (!attached_foreign_sources) deinitJsonValue(alloc, &query_value);
-    if (nested_foreign_leaf_join and query_value == .object) {
-        _ = query_value.object.orderedRemove("join");
-    } else {
-        try attachJoinForeignSourcesToQueryValue(alloc, &query_value, join, foreign_sources);
-    }
-    const query_body_for_log = try stringifyJsonValueAlloc(alloc, query_value);
-    defer alloc.free(query_body_for_log);
-    var loaded = loadRightJoinQueryAlloc(ctx, job_store, alloc, source, join, &query_value, nested_foreign_leaf_join, foreign_sources) catch |err| {
-        std.log.err("right join broadcast query load failed table={s} err={} query={s}", .{
-            join.right_table,
-            err,
-            query_body_for_log,
-        });
-        return err;
-    };
-    errdefer loaded.deinit();
-
+    var query_arena = std.heap.ArenaAllocator.init(alloc);
+    defer query_arena.deinit();
+    var query_value = try buildLocalRightJoinQuery(query_arena.allocator(), join, left_hits, foreign_sources, nested_foreign_leaf_join);
+    const loaded = try loadRightJoinQueryAlloc(ctx, job_store, alloc, source, join, &query_value, nested_foreign_leaf_join, foreign_sources);
     return .{
         .parsed = loaded.parsed,
         .hits = loaded.hits,
@@ -3309,6 +3307,7 @@ pub fn executeJoinFinalizeWorkerLocalTyped(
 }
 
 fn tryImportRemoteJoinJobState(
+    ctx: ?JoinContext,
     job_store: *JoinJobStore,
     alloc: std.mem.Allocator,
     source: table_reads.TableReadSource,
@@ -3318,7 +3317,9 @@ fn tryImportRemoteJoinJobState(
 ) !bool {
     const body = try encodeJoinJobStateRequest(alloc, job_id);
     defer alloc.free(body);
-    const response_value = try source.joinJobStateGroupLocal(alloc, owner_group_id, table_name, body) orelse return false;
+    if (ctx) |active| try active.ensureExecutionDeadline();
+    const reply = source.joinJobStateGroupLocal(alloc, owner_group_id, table_name, body);
+    const response_value = (if (ctx) |active| try active.checkedWorkerReply(alloc, reply) else try reply) orelse return false;
     var response = response_value;
     defer response.deinit(alloc);
     try job_store.installJoinJobStateSnapshot(alloc, job_id, response.json);
@@ -3371,7 +3372,7 @@ pub fn executeJoinRowsLocalTyped(
         for (hits.items) |*item| deinitJsonValue(alloc, item);
         hits.deinit();
     }
-    if (!try appendGroupLocalJoinHits(alloc, source, group_id, req.join.right_table, owned_req.req, false, &hits)) return error.UnknownGroup;
+    if (!try appendGroupLocalJoinHits(worker_ctx, alloc, source, group_id, req.join.right_table, owned_req.req, false, &hits)) return error.UnknownGroup;
     try worker_ctx.ensureExecutionDeadline();
 
     var partition_hits = std.json.Array.init(alloc);
@@ -3429,6 +3430,7 @@ pub fn executeJoinUnmatchedLocalTyped(
     }
 
     const right_rows_scanned = (try appendGroupLocalUnmatchedRightJoinHits(
+        worker_ctx,
         alloc,
         source,
         group_id,
@@ -3549,6 +3551,8 @@ pub fn executeJoinPartitionWorkerLocalTyped(
         for (owned) |*hit| deinitJsonValue(alloc, hit);
         alloc.free(owned);
     };
+    var broadcast: ?RightJoinQueryResult = null;
+    defer if (broadcast) |*result| result.deinit(alloc);
     const right_hits = if (req.right_group_ids.len > 0 and req.join.nested_join == null) blk: {
         right_hits_owned = collectJoinPartitionRightRows(worker_ctx, job_store, alloc, source, worker_group_id, req) catch |err| {
             std.log.warn("join partition right-row collection failed worker_group_id={d} partition_index={d} err={}", .{
@@ -3560,12 +3564,10 @@ pub fn executeJoinPartitionWorkerLocalTyped(
         };
         break :blk right_hits_owned.?;
     } else blk: {
-        var right_result = try executeRightJoinBroadcastQueryLocal(worker_ctx, job_store, alloc, source, req.join, req.left_hits, .{});
-        defer right_result.deinit(alloc);
-        right_hits_owned = try alloc.alloc(std.json.Value, right_result.hits.len);
-        for (right_result.hits, 0..) |hit, i| right_hits_owned.?[i] = try cloneJsonValue(alloc, hit);
-        break :blk right_hits_owned.?;
+        broadcast = try executeRightJoinBroadcastQueryLocal(worker_ctx, job_store, alloc, source, req.join, req.left_hits, .{});
+        break :blk broadcast.?.hits;
     };
+    try worker_ctx.ensureExecutionDeadline();
 
     const merged = mergeJoinedRightHitsAllocWithContext(worker_ctx, alloc, req.left_hits, req.join, right_hits, &.{}, req.appended_left_field) catch |err| {
         std.log.err("join partition merge failed worker_group_id={d} partition_index={d} err={}", .{
@@ -3624,17 +3626,18 @@ fn collectJoinPartitionRightRows(
                 for (local_hits) |*hit| deinitJsonValue(alloc, hit);
                 if (local_hits.len > 0) alloc.free(local_hits);
             }
+            try ctx.ensureExecutionDeadline();
             try appendClonedJsonHitsToArray(alloc, &out, local_hits);
             continue;
         }
 
-        const response_opt = source.joinRowsGroupLocalWithTimeout(
+        const response_opt = ctx.checkedWorkerReply(alloc, source.joinRowsGroupLocalWithTimeout(
             alloc,
             target_group_id,
             req.join.right_table,
             body,
             try internalTransportTimeoutMs(ctx),
-        ) catch |err| switch (err) {
+        )) catch |err| switch (err) {
             error.JoinWorkerOwnedLocally => null,
             else => return err,
         };
@@ -3646,6 +3649,7 @@ fn collectJoinPartitionRightRows(
                 for (remote_hits) |*hit| deinitJsonValue(alloc, hit);
                 if (remote_hits.len > 0) alloc.free(remote_hits);
             }
+            try ctx.ensureExecutionDeadline();
             try appendClonedJsonHitsToArray(alloc, &out, remote_hits);
             continue;
         }
@@ -3655,6 +3659,7 @@ fn collectJoinPartitionRightRows(
             for (local_fallback_hits) |*hit| deinitJsonValue(alloc, hit);
             if (local_fallback_hits.len > 0) alloc.free(local_fallback_hits);
         }
+        try ctx.ensureExecutionDeadline();
         try appendClonedJsonHitsToArray(alloc, &out, local_fallback_hits);
     }
 
@@ -3689,20 +3694,19 @@ fn dispatchJoinPartitionToWorker(
     );
     defer alloc.free(body);
 
-    const partition_response_opt = source.joinPartitionGroupLocalWithTimeout(
+    const partition_response_opt = ctx.checkedWorkerReply(alloc, source.joinPartitionGroupLocalWithTimeout(
         alloc,
         worker_group_id,
         join.right_table,
         body,
         try internalTransportTimeoutMs(ctx),
-    ) catch |err| switch (err) {
+    )) catch |err| switch (err) {
         error.JoinWorkerOwnedLocally => null,
         else => return err,
     };
     if (partition_response_opt) |response_value| {
         var response = response_value;
         defer response.deinit(alloc);
-        try ctx.ensureExecutionDeadline();
         return job_store.parseJoinPartitionResponse(alloc, response.json) catch |err| {
             std.log.err("distributed join partition response parse failed worker_group_id={d} err={} body={s}", .{
                 worker_group_id,
@@ -3852,13 +3856,13 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
             try ctx.remainingExecutionBudgetMs(),
         );
         defer alloc.free(body);
-        const response_opt = source.joinUnmatchedGroupLocalWithTimeout(
+        const response_opt = ctx.checkedWorkerReply(alloc, source.joinUnmatchedGroupLocalWithTimeout(
             alloc,
             group_id,
             join.right_table,
             body,
             try internalTransportTimeoutMs(ctx),
-        ) catch |err| switch (err) {
+        )) catch |err| switch (err) {
             error.JoinWorkerOwnedLocally => null,
             else => return err,
         };
@@ -3873,12 +3877,14 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
         };
         var response = response_value;
         defer response.deinit(alloc);
+        try ctx.ensureExecutionDeadline();
         var group_result = try parseJoinUnmatchedResponse(alloc, response.json);
         defer {
             for (group_result.hits) |*item| deinitJsonValue(alloc, @constCast(item));
             if (group_result.hits.len > 0) alloc.free(group_result.hits);
         }
-        for (group_result.hits) |hit| try appended_hits.append(alloc, hit);
+        try ctx.ensureExecutionDeadline();
+        try appended_hits.appendSlice(alloc, group_result.hits);
         if (group_result.hits.len > 0) alloc.free(group_result.hits);
         group_result.hits = &.{};
         groups_queried += 1;
@@ -3895,6 +3901,7 @@ fn buildDistributedRightJoinUnmatchedCompletionAcrossGroupsAlloc(
 }
 
 fn appendGroupLocalUnmatchedRightJoinHits(
+    ctx: JoinContext,
     alloc: std.mem.Allocator,
     source: table_reads.TableReadSource,
     group_id: u64,
@@ -3913,7 +3920,7 @@ fn appendGroupLocalUnmatchedRightJoinHits(
     var total_hits: ?usize = null;
     var scanned_hits: usize = 0;
     while (true) {
-        if (try source.searchResultGroupLocal(alloc, group_id, table_name, query_req, .read_index)) |search_result_value| {
+        if (try readGroupSearch(ctx, alloc, source, group_id, table_name, query_req)) |search_result_value| {
             var search_result = search_result_value;
             defer search_result.deinit();
             if (query_req.identity_read_generation == null) {
@@ -3939,10 +3946,7 @@ fn appendGroupLocalUnmatchedRightJoinHits(
             continue;
         }
 
-        var response = (try source.queryGroupLocal(alloc, group_id, table_name, query_req, .read_index)) orelse return null;
-        defer response.deinit(alloc);
-
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, response.json, .{}) catch return error.InternalFailure;
+        var parsed = (try readGroupJson(ctx, alloc, source, group_id, table_name, &query_req)) orelse return null;
         defer parsed.deinit();
         const page_total_hits = try queryHitsTotal(parsed.value);
         if (total_hits == null or page_total_hits.value > total_hits.?) total_hits = page_total_hits.value;
@@ -4071,6 +4075,7 @@ fn appendBuiltDistributedRightJoinUnmatchedHitsToResultAlloc(
 }
 
 fn executeRightJoinLookupQuery(
+    ctx: JoinContext,
     alloc: std.mem.Allocator,
     source: table_reads.TableReadSource,
     join: SupportedJoinRequest,
@@ -4085,13 +4090,22 @@ fn executeRightJoinLookupQuery(
         hits.deinit();
     }
 
-    for (left_hits) |hit_value| {
+    for (left_hits, 0..) |hit_value, index| {
+        if (index % 64 == 0) try ctx.ensureExecutionDeadline();
         const left_value = extractJoinValueFromHit(hit_value, join.left_field) orelse continue;
         if (left_value != .string) return error.UnsupportedQueryRequest;
         if (seen.contains(left_value.string)) continue;
         try seen.put(alloc, left_value.string, {});
-        var lookup = (try source.lookup(alloc, join.right_table, left_value.string, .{}, .read_index)) orelse continue;
+        const reply = source.lookup(alloc, join.right_table, left_value.string, .{}, .read_index) catch |err| {
+            try ctx.ensureExecutionDeadline();
+            return err;
+        };
+        var lookup = reply orelse {
+            try ctx.ensureExecutionDeadline();
+            continue;
+        };
         defer lookup.deinit(alloc);
+        try ctx.ensureExecutionDeadline();
 
         var stored = std.json.parseFromSlice(std.json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
         defer stored.deinit();
@@ -4103,6 +4117,7 @@ fn executeRightJoinLookupQuery(
         try hits.append(.{ .object = hit_obj });
     }
 
+    try ctx.ensureExecutionDeadline();
     const owned_slice = try hits.toOwnedSlice();
     return .{
         .owned_hits = owned_slice,
@@ -4354,14 +4369,9 @@ fn appendLocalShufflePartitionHits(
         return 0;
     }
 
-    var query_value = try buildRightJoinQueryValue(alloc, partition_context.join, partition_left_hits);
-    const attached_foreign_sources = !nested_foreign_leaf_join and partition_context.join.nested_join != null and !partition_context.foreign_sources.isEmpty();
-    defer if (!attached_foreign_sources) deinitJsonValue(alloc, &query_value);
-    if (nested_foreign_leaf_join and std.meta.activeTag(query_value) == .object) {
-        _ = query_value.object.orderedRemove("join");
-    } else {
-        try attachJoinForeignSourcesToQueryValue(alloc, &query_value, partition_context.join, partition_context.foreign_sources);
-    }
+    var query_arena = std.heap.ArenaAllocator.init(alloc);
+    defer query_arena.deinit();
+    var query_value = try buildLocalRightJoinQuery(query_arena.allocator(), partition_context.join, partition_left_hits, partition_context.foreign_sources, nested_foreign_leaf_join);
     var loaded = try loadRightJoinQueryAlloc(
         partition_context.ctx,
         partition_context.job_store,
@@ -4500,12 +4510,12 @@ fn executeNestedForeignLeafLookupFallback(
 
     var base_join = join;
     base_join.nested_join = null;
-    var result = executeRightJoinLookupQuery(alloc, source, base_join, left_hits) catch |err| {
+    var result = executeRightJoinLookupQuery(ctx, alloc, source, base_join, left_hits) catch |err| {
         std.log.err("nested foreign leaf lookup failed table={s} err={}", .{ join.right_table, err });
         return err;
     };
     errdefer result.deinit(alloc);
-    applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, result.owned_hits, join.nested_join.?, foreign_sources) catch |err| {
+    applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, alloc, result.owned_hits, join.nested_join.?, foreign_sources) catch |err| {
         std.log.err("nested foreign leaf join fallback failed table={s} nested={s} err={}", .{ join.right_table, join.nested_join.?.right_table, err });
         return err;
     };
@@ -4522,29 +4532,28 @@ fn loadRightJoinQueryAlloc(
     nested_foreign_leaf_join: bool,
     foreign_sources: foreign_mod.PostgresSourceMap,
 ) !LoadedRightJoinQuery {
-    var parsed = try executeRightJoinQueryParsedAlloc(ctx, alloc, source, join, query_value.*, nested_foreign_leaf_join);
-    errdefer parsed.deinit();
-    const total_hits = try queryExactTotalHits(parsed.value);
-    var hits_ptr = try queryHitsArrayPtr(&parsed.value);
-    const explicit_right_limit = join.right_filters != null and join.right_filters.?.limit != null;
-
-    if (!explicit_right_limit and hits_ptr.items.len < total_hits) {
-        if (query_value.* != .object) return error.InternalFailure;
-        try putOwnedJsonField(alloc, &query_value.object, "limit", .{ .integer = @intCast(total_hits) });
-        const replacement = try executeRightJoinQueryParsedAlloc(ctx, alloc, source, join, query_value.*, nested_foreign_leaf_join);
-        parsed.deinit();
-        parsed = replacement;
-        hits_ptr = try queryHitsArrayPtr(&parsed.value);
+    const explicit_limit = join.right_filters != null and join.right_filters.?.limit != null;
+    var followup = false;
+    while (true) {
+        var parsed = try executeRightJoinQueryParsedAlloc(ctx, alloc, source, join, query_value.*, nested_foreign_leaf_join);
+        errdefer parsed.deinit();
+        const rows = try queryHitsArrayPtr(&parsed.value);
+        if (!followup) {
+            const total = try queryExactTotalHits(parsed.value);
+            if (!explicit_limit and rows.items.len < total) {
+                if (query_value.* != .object) return error.InternalFailure;
+                const limit = query_value.object.getPtr("limit") orelse return error.InternalFailure;
+                limit.* = .{ .integer = @intCast(total) };
+                parsed.deinit();
+                followup = true;
+                continue;
+            }
+        }
+        if (nested_foreign_leaf_join) {
+            try applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, parsed.arena.allocator(), rows.items, join.nested_join.?, foreign_sources);
+        }
+        return .{ .parsed = parsed, .hits = rows.items };
     }
-
-    if (nested_foreign_leaf_join) {
-        try applyNestedJoinToRightHits(ctx, job_store, alloc, source, join.right_table, hits_ptr.items, join.nested_join.?, foreign_sources);
-    }
-
-    return .{
-        .parsed = parsed,
-        .hits = hits_ptr.items,
-    };
 }
 
 fn executeRightJoinQueryParsedAlloc(
@@ -4555,30 +4564,23 @@ fn executeRightJoinQueryParsedAlloc(
     query_value: std.json.Value,
     nested_foreign_leaf_join: bool,
 ) !std.json.Parsed(std.json.Value) {
+    try ctx.ensureExecutionDeadline();
     const query_body = try stringifyJsonValueAlloc(alloc, query_value);
     defer alloc.free(query_body);
 
     const right_json = if (join.nested_join != null and !nested_foreign_leaf_join)
         ctx.executeQueryDispatch(alloc, source, join.right_table, query_body, null) catch |err| {
-            std.log.err("right join dispatch query failed table={s} err={} body={s}", .{
-                join.right_table,
-                err,
-                query_body,
-            });
+            try ctx.ensureExecutionDeadline();
+            std.log.err("right join dispatch query failed table={s} err={}", .{ join.right_table, err });
             return err;
         }
     else blk: {
-        var right_result = ctx.executePlainQuery(alloc, source, join.right_table, query_body, null) catch |err| {
-            std.log.err("right join plain query failed table={s} err={} body={s}", .{
-                join.right_table,
-                err,
-                query_body,
-            });
+        const right_result = ctx.executePlainQuery(alloc, source, join.right_table, query_body, null) catch |err| {
+            try ctx.ensureExecutionDeadline();
+            std.log.err("right join plain query failed table={s} err={}", .{ join.right_table, err });
             return err;
         };
-        defer right_result.deinit(alloc);
-        try ctx.ensureExecutionDeadline();
-        break :blk try alloc.dupe(u8, right_result.json);
+        break :blk right_result.json;
     };
     defer alloc.free(right_json);
 
@@ -4595,6 +4597,7 @@ fn applyNestedJoinToRightHits(
     alloc: std.mem.Allocator,
     source: table_reads.TableReadSource,
     parent_table_name: []const u8,
+    hit_allocator: std.mem.Allocator,
     right_hits: []std.json.Value,
     nested_join: *SupportedJoinRequest,
     foreign_sources: foreign_mod.PostgresSourceMap,
@@ -4625,7 +4628,7 @@ fn applyNestedJoinToRightHits(
         const effective_matched_right = matched_right orelse continue;
         const source_value = hit.object.getPtr("_source") orelse return error.InvalidQueryRequest;
         if (source_value.* != .object) return error.InvalidQueryRequest;
-        try mergeRightHitIntoSource(alloc, source_value, nested_join.*, effective_matched_right);
+        try mergeRightHitIntoSource(hit_allocator, source_value, nested_join.*, effective_matched_right);
     }
     try ctx.ensureExecutionDeadline();
 }
@@ -5855,9 +5858,8 @@ fn appendClonedJsonHitsToArray(
     out: *std.json.Array,
     hits: []const std.json.Value,
 ) !void {
-    for (hits) |hit| {
-        try out.append(try cloneJsonValue(alloc, hit));
-    }
+    try out.ensureUnusedCapacity(hits.len);
+    for (hits) |hit| out.appendAssumeCapacity(try cloneJsonValue(alloc, hit));
 }
 
 // -- join query building --
@@ -6098,6 +6100,14 @@ fn buildJoinEqualityQuery(
         else => return error.UnsupportedQueryRequest,
     }
     return .{ .object = query_obj };
+}
+
+fn buildLocalRightJoinQuery(arena: std.mem.Allocator, join: SupportedJoinRequest, hits: []const std.json.Value, sources: foreign_mod.PostgresSourceMap, nested_local: bool) !std.json.Value {
+    var query = try buildRightJoinQueryValue(arena, join, hits);
+    if (nested_local) {
+        _ = query.object.orderedRemove("join");
+    } else try attachJoinForeignSourcesToQueryValue(arena, &query, join, sources);
+    return query;
 }
 
 fn attachJoinForeignSourcesToQueryValue(
@@ -6653,7 +6663,27 @@ fn buildForeignRightJoinHit(
 
 // -- group-local query helpers --
 
+fn readGroupSearch(ctx: JoinContext, alloc: std.mem.Allocator, source: table_reads.TableReadSource, group_id: u64, table: []const u8, req: db_mod.types.SearchRequest) !?db_mod.types.SearchResult {
+    try ctx.ensureExecutionDeadline();
+    var result = source.searchResultGroupLocal(alloc, group_id, table, req, .read_index) catch |err| {
+        try ctx.ensureExecutionDeadline();
+        return err;
+    };
+    errdefer if (result) |*owned| owned.deinit();
+    try ctx.ensureExecutionDeadline();
+    return result;
+}
+
+fn readGroupJson(ctx: JoinContext, alloc: std.mem.Allocator, source: table_reads.TableReadSource, group_id: u64, table: []const u8, req: *db_mod.types.SearchRequest) !?std.json.Parsed(std.json.Value) {
+    try ctx.ensureExecutionDeadline();
+    var response = (try ctx.checkedWorkerReply(alloc, source.queryGroupLocal(alloc, group_id, table, req.*, .read_index))) orelse return null;
+    defer response.deinit(alloc);
+    if (req.identity_read_generation == null) req.identity_read_generation = response.identity_read_generation;
+    return std.json.parseFromSlice(std.json.Value, alloc, response.json, .{}) catch error.InternalFailure;
+}
+
 fn appendGroupLocalJoinHits(
+    ctx: JoinContext,
     alloc: std.mem.Allocator,
     source: table_reads.TableReadSource,
     group_id: u64,
@@ -6663,45 +6693,40 @@ fn appendGroupLocalJoinHits(
     hits: *std.json.Array,
 ) !bool {
     var query_req = req;
-    if (try source.searchResultGroupLocal(alloc, group_id, table_name, query_req, .read_index)) |search_result_value| {
-        var search_result = search_result_value;
-        defer search_result.deinit();
-        if (query_req.identity_read_generation == null) {
-            query_req.identity_read_generation = search_result.identity_read_generation;
-        }
-        if (!explicit_limit and search_result.total_hits_relation != .exact) return error.UnsupportedQueryRequest;
-        if (!explicit_limit and search_result.hits.len < search_result.total_hits) {
+    var followup = false;
+    while (try readGroupSearch(ctx, alloc, source, group_id, table_name, query_req)) |value| {
+        var result = value;
+        defer result.deinit();
+        if (!explicit_limit and result.total_hits_relation != .exact) return error.UnsupportedQueryRequest;
+        if (!followup and !explicit_limit and result.hits.len < result.total_hits) {
+            if (query_req.identity_read_generation == null) query_req.identity_read_generation = result.identity_read_generation;
             try requireStampedJoinFollowupRequest(query_req);
-            query_req.limit = search_result.total_hits;
-            search_result.deinit();
-            search_result = (try source.searchResultGroupLocal(alloc, group_id, table_name, query_req, .read_index)) orelse return false;
+            query_req.limit = result.total_hits;
+            followup = true;
+            continue;
         }
-        try appendSearchHitsAsJsonHits(alloc, hits, search_result.hits);
+        try appendSearchHitsAsJsonHits(alloc, hits, result.hits);
         return true;
     }
+    if (followup) return false;
 
-    var response = (try source.queryGroupLocal(alloc, group_id, table_name, query_req, .read_index)) orelse return false;
-    defer response.deinit(alloc);
-
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, response.json, .{}) catch return error.InternalFailure;
-    defer parsed.deinit();
-    var hits_ptr = try queryHitsArrayPtr(&parsed.value);
-    const total_hits = try queryExactTotalHits(parsed.value);
-
-    if (!explicit_limit and hits_ptr.items.len < total_hits) {
-        try requireStampedJoinFollowupRequest(query_req);
-        query_req.limit = @intCast(total_hits);
-        var full_response = (try source.queryGroupLocal(alloc, group_id, table_name, query_req, .read_index)) orelse return false;
-        defer full_response.deinit(alloc);
-        parsed.deinit();
-        parsed = std.json.parseFromSlice(std.json.Value, alloc, full_response.json, .{}) catch return error.InternalFailure;
-        hits_ptr = try queryHitsArrayPtr(&parsed.value);
+    while (try readGroupJson(ctx, alloc, source, group_id, table_name, &query_req)) |value| {
+        var parsed = value;
+        defer parsed.deinit();
+        const rows = try queryHitsArrayPtr(&parsed.value);
+        if (!followup) {
+            const total = try queryExactTotalHits(parsed.value);
+            if (!explicit_limit and rows.items.len < total) {
+                try requireStampedJoinFollowupRequest(query_req);
+                query_req.limit = std.math.cast(u32, total) orelse return error.UnsupportedQueryRequest;
+                followup = true;
+                continue;
+            }
+        }
+        try appendClonedJsonHitsToArray(alloc, hits, rows.items);
+        return true;
     }
-
-    for (hits_ptr.items) |hit| {
-        try hits.append(try cloneJsonValue(alloc, hit));
-    }
-    return true;
+    return false;
 }
 
 fn requireStampedJoinFollowupRequest(req: db_mod.types.SearchRequest) !void {
@@ -6725,7 +6750,7 @@ fn appendJoinReadJobs(ctx: JoinContext, alloc: std.mem.Allocator, source: table_
     if (ctx.fanout_io == null or jobs.len < 2 or has_graph) {
         for (jobs) |job| {
             try ctx.ensureExecutionDeadline();
-            if (!try appendGroupLocalJoinHits(alloc, source, job.group_id, table_name, job.req, false, hits)) return false;
+            if (!try appendGroupLocalJoinHits(ctx, alloc, source, job.group_id, table_name, job.req, false, hits)) return false;
         }
         try ctx.ensureExecutionDeadline();
         return true;
@@ -6735,10 +6760,10 @@ fn appendJoinReadJobs(ctx: JoinContext, alloc: std.mem.Allocator, source: table_
         hits: ?std.json.Array = null,
         failure: ?anyerror = null,
         supported: bool = false,
-        fn run(slot: *@This(), src: table_reads.TableReadSource, table: []const u8, job: JoinReadJob) void {
+        fn run(slot: *@This(), request: JoinContext, src: table_reads.TableReadSource, table: []const u8, job: JoinReadJob) void {
             const owned = slot.arena.allocator();
             slot.hits = std.json.Array.init(owned);
-            slot.supported = appendGroupLocalJoinHits(owned, src, job.group_id, table, job.req, false, &slot.hits.?) catch |err| {
+            slot.supported = appendGroupLocalJoinHits(request, owned, src, job.group_id, table, job.req, false, &slot.hits.?) catch |err| {
                 slot.failure = err;
                 return;
             };
@@ -6754,7 +6779,7 @@ fn appendJoinReadJobs(ctx: JoinContext, alloc: std.mem.Allocator, source: table_
         defer for (&slots) |*slot| slot.arena.deinit();
         const batch = jobs[start..@min(start + width, jobs.len)];
         var tasks: std.Io.Group = .init;
-        for (batch, 0..) |job, index| tasks.async(io, Slot.run, .{ &slots[index], source, table_name, job });
+        for (batch, 0..) |job, index| tasks.async(io, Slot.run, .{ &slots[index], ctx, source, table_name, job });
         tasks.await(io) catch return error.Cancelled;
         try ctx.ensureExecutionDeadline();
         for (slots[0..batch.len]) |slot| if (slot.failure) |err| {
@@ -7725,6 +7750,7 @@ test "distributed join follow-up pagination requires stamped identity request" {
 test "distributed join group-local hit pagination reuses structured search generation" {
     const FakeReads = struct {
         calls: usize = 0,
+        fail_followup: bool = false,
         query_fallback_called: bool = false,
 
         fn source(self: *@This()) table_reads.TableReadSource {
@@ -7768,6 +7794,7 @@ test "distributed join group-local hit pagination reuses structured search gener
             } else {
                 try std.testing.expectEqual(@as(?u64, 9), req.identity_read_generation);
                 try std.testing.expectEqual(@as(u32, 12), req.limit);
+                if (self.fail_followup) return error.ReadFailed;
             }
             self.calls += 1;
 
@@ -7806,6 +7833,7 @@ test "distributed join group-local hit pagination reuses structured search gener
     }
 
     try std.testing.expect(try appendGroupLocalJoinHits(
+        .{ .ptr = &reads, .vtable = undefined },
         alloc,
         reads.source(),
         301,
@@ -7819,6 +7847,36 @@ test "distributed join group-local hit pagination reuses structured search gener
     try std.testing.expectEqual(@as(usize, 12), hits.items.len);
     try std.testing.expectEqualStrings("cust:11", hits.items[11].object.get("_id").?.string);
     try std.testing.expectEqualStrings("User 11", hits.items[11].object.get("_source").?.object.get("name").?.string);
+    reads = .{ .fail_followup = true };
+    try std.testing.expectError(error.ReadFailed, appendGroupLocalJoinHits(.{ .ptr = &reads, .vtable = undefined }, alloc, reads.source(), 301, "customers", .{}, false, &hits));
+    try std.testing.expectEqual(@as(usize, 12), hits.items.len);
+}
+
+test "distributed join group-local hit pagination releases partial JSON on a failed follow-up" {
+    const Fixture = struct {
+        calls: usize = 0,
+        fn query(raw: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 1) return .{
+                .identity_read_generation = 9,
+                .json = try a.dupe(u8,
+                    \\{"responses":[{"hits":{"total":{"value":12,"relation":"exact"},"hits":[{}]}}]}
+                ),
+            };
+            try std.testing.expectEqual(@as(?u64, 9), req.identity_read_generation);
+            try std.testing.expectEqual(@as(u32, 12), req.limit);
+            return .{ .json = try a.dupe(u8, "{") };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const source: table_reads.TableReadSource = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .query_group_local = Fixture.query } };
+    var hits = std.json.Array.init(a);
+    defer hits.deinit();
+    try std.testing.expectError(error.InternalFailure, appendGroupLocalJoinHits(.{ .ptr = &fixture, .vtable = undefined }, a, source, 1, "right", .{}, false, &hits));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 0), hits.items.len);
 }
 
 test "distributed right join unmatched tracking uses ordinal identity keys" {
@@ -9310,7 +9368,7 @@ test "distributed join imports remote job state snapshot into local store" {
     defer local_store.deinit();
 
     var reads = FakeReads{ .snapshot_json = snapshot_json };
-    try std.testing.expect(try tryImportRemoteJoinJobState(&local_store, alloc, reads.source(), 21, "customers", 88));
+    try std.testing.expect(try tryImportRemoteJoinJobState(null, &local_store, alloc, reads.source(), 21, "customers", 88));
     try std.testing.expectEqual(@as(usize, 1), reads.request_count);
     try std.testing.expectEqual(@as(?u64, 21), reads.requested_group_id);
 
@@ -9327,6 +9385,7 @@ test "distributed join finalizer imports cached result from prior owner" {
     const FakeReads = struct {
         snapshot_json: []const u8,
         request_count: usize = 0,
+        cancel_on_reply: ?*std.atomic.Value(bool) = null,
 
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
@@ -9355,6 +9414,7 @@ test "distributed join finalizer imports cached result from prior owner" {
         fn joinJobStateGroupLocal(ptr: *anyopaque, alloc: std.mem.Allocator, _: u64, _: []const u8, _: []const u8) !?query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.request_count += 1;
+            if (self.cancel_on_reply) |flag| flag.store(true, .release);
             return .{
                 .json = try alloc.dupe(u8, self.snapshot_json),
             };
@@ -9415,10 +9475,17 @@ test "distributed join finalizer imports cached result from prior owner" {
     };
     defer finalizer.deinit(alloc);
 
-    var imported = (try finalizer.maybeLoadImportedCachedResult(&local_store, alloc, reads.source(), "customers")).?;
+    var canceled = std.atomic.Value(bool).init(false);
+    const ctx: JoinContext = .{ .ptr = &reads, .vtable = undefined, .cancellation = CancellationToken.fromAtomic(&canceled) };
+    reads.cancel_on_reply = &canceled;
+    try std.testing.expectError(error.Cancelled, finalizer.maybeLoadImportedCachedResult(ctx, &local_store, alloc, reads.source(), "customers"));
+    try std.testing.expect((try local_store.loadJoinJobCachedResult(alloc, 99)) == null);
+    reads.cancel_on_reply = null;
+    canceled.store(false, .release);
+    var imported = (try finalizer.maybeLoadImportedCachedResult(ctx, &local_store, alloc, reads.source(), "customers")).?;
     defer imported.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 1), reads.request_count);
+    try std.testing.expectEqual(@as(usize, 2), reads.request_count);
     try std.testing.expectEqual(@as(?u64, 201), imported.imported_owner_group_id);
     try std.testing.expect(imported.imported_cached_result);
     try std.testing.expectEqualStrings("doc:imported", imported.hits[0].object.get("_id").?.string);
@@ -9916,7 +9983,7 @@ test "distributed join rejects a delayed partition and finalizer before recordin
         },
         .alloc = a,
         .job_store = &store,
-        .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .join_partition_group_local_with_timeout = Fixture.reply, .join_finalize_group_local_with_timeout = Fixture.reply } },
+        .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .join_rows_group_local_with_timeout = Fixture.reply, .join_partition_group_local_with_timeout = Fixture.reply, .join_finalize_group_local_with_timeout = Fixture.reply } },
         .join = .{ .right_table = @constCast("right"), .left_field = @constCast("id"), .right_field = @constCast("id") },
         .left_hits = &.{},
         .appended_left_field = false,
@@ -9931,5 +9998,7 @@ test "distributed join rejects a delayed partition and finalizer before recordin
     defer coordinator.deinit(a);
     try std.testing.expectError(error.Cancelled, engine.tryRemoteFinalizerAlloc(&coordinator, 1, &.{1}, &.{}));
     try std.testing.expectEqual(@as(usize, 0), coordinator.finalizer_attempts.items.len);
-    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    fixture.cancel.store(false, .release);
+    try std.testing.expectError(error.Cancelled, collectJoinPartitionRightRows(engine.ctx, &store, a, engine.source, 1, .{ .join = engine.join, .left_hits = &.{}, .right_group_ids = &.{2}, .parsed = undefined }));
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }
