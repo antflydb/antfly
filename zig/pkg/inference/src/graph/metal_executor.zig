@@ -2201,6 +2201,11 @@ fn executorKvSlidingWindowSize(config: gpt_mod.Config) ?u32 {
 fn acceptsOperationBackend(table: *const model_runtime.ModelRuntime.VTable) bool {
     return table == &runtime_vtable;
 }
+pub fn setGroupedFlashPrefill(model: *const model_runtime.ModelRuntime, enabled: bool) bool {
+    if (!acceptsOperationBackend(model.vtable)) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.setGroupedFlashPrefill(operationBackend(model.ptr), enabled);
+}
+
 fn operationBackend(raw: *anyopaque) *const ops.ComputeBackend {
     const self: *RuntimeContext = @ptrCast(@alignCast(raw));
     return &self.cb;

@@ -133,6 +133,7 @@ const Options = struct {
     a4b_prepared_pack: ops.A4bPreparedPackMode = .auto,
     a4b_drop_host_cache_after_load: bool = false,
     a4b_options_explicit: bool = false,
+    a4b_metal_long_prefill: bool = false,
     raw_prompt: bool = false,
     no_bos: bool = false,
     raw_decode_bench: bool = false,
@@ -6570,7 +6571,21 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Prewarming and execution must use the same admitted row geometry.
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
-    const prefill_chunk_size = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
+    const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
+    const long_prefill_enabled = if (comptime build_options.enable_metal)
+        opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
+            admitted_chunk >= metal_long_prefill_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
+            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+            graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
+    else
+        false;
+    defer if (comptime build_options.enable_metal) {
+        if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
+    };
+    const prefill_chunk_size = if (long_prefill_enabled) metal_long_prefill_chunk else admitted_chunk;
+    if (opts.a4b_metal_long_prefill and opts.print_timing) {
+        print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
+    }
 
     var warmed_runtime_at = created_runtime_at;
     var runtime_prewarm_ms: u64 = 0;
@@ -7484,7 +7499,7 @@ fn serverGenerateSupportsOptions(opts: Options) bool {
         opts.combined_budget_mb == 0 and
         opts.kv_budget_mb == 0 and
         opts.scratch_budget_mb == 0 and
-        !opts.a4b_options_explicit and
+        !opts.a4b_options_explicit and !opts.a4b_metal_long_prefill and
         opts.artifact_dir == null and
         opts.json_timing_path == null and
         !hasLocalKernelJitOptions(opts) and
@@ -7784,6 +7799,8 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingScratchBudget;
             opts.scratch_budget_mb = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--a4b-metal-long-prefill")) {
+            opts.a4b_metal_long_prefill = true;
         } else if (std.mem.eql(u8, arg, "--a4b-residency-mode")) {
             i += 1;
             if (i >= args.len) return error.MissingA4bResidencyMode;
@@ -8118,6 +8135,34 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
     };
 }
 
+const metal_long_prefill_chunk: usize = 896;
+
+fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
+    return opts.mode == .eager and opts.a4b_residency_mode == .resident and
+        opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
+        opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
+        prompt_tokens == 3750 and opts.max_tokens == 512 and
+        (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
+}
+
+test "Metal long prefill preserves shorter, streamed and explicit chunk routes" {
+    var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--a4b-residency-mode", "resident", "--raw-prompt", "--max-tokens", "512", "--a4b-metal-long-prefill" });
+    try std.testing.expect(opts.a4b_metal_long_prefill);
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 870));
+    opts.prefill_chunk_size = 256;
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+    opts.prefill_chunk_size = 0;
+    opts.a4b_residency_mode = .streamed;
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+    opts.a4b_residency_mode = .resident;
+    opts.max_tokens = 128;
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+    opts.max_tokens = 512;
+    opts.pipeline_stage = .{ 0, 1 };
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+}
+
 fn acquireCliGenerationResources(
     manager: *model_manager_mod.ModelManager,
     target: backends.Session,
@@ -8267,7 +8312,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     const pipeline = @import("pipelines/block_diffusion.zig");
     if (opts.audio_count != 0 or (opts.image_count != 0 and opts.video_path != null)) return error.UnsupportedDiffusionModality;
     if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
-        opts.cache_dtype != null or opts.a4b_options_explicit or opts.kernel_jit_options_explicit or
+        opts.cache_dtype != null or opts.a4b_options_explicit or opts.a4b_metal_long_prefill or opts.kernel_jit_options_explicit or
         opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
     const backend: backends.BackendType = switch (opts.backend) {
         .cuda => .cuda,
@@ -8734,7 +8779,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-kv-budget-mb N] [--a4b-scratch-reserve-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-metal-long-prefill] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-kv-budget-mb N] [--a4b-scratch-reserve-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  With --server or ANTFLY_INFERENCE_SERVER_URL, sends the request to an already-running inference server.
         \\  --prompt-file reads up to 16 MiB of text, supporting prompts beyond process argument limits.

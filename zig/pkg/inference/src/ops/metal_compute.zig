@@ -4227,6 +4227,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn acceptsEmbeddingStage(cb: *const ops.ComputeBackend) bool {
         return cb.vtable == &vtable_impl or cb.vtable == &owned_vtable_impl;
     }
+    pub fn setGroupedFlashPrefill(cb: *const ops.ComputeBackend, enabled: bool) bool {
+        if (!acceptsEmbeddingStage(cb)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const config = self.data.a4b_inference orelse return false;
+        if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
+        return metal_runtime_mod.antfly_metal_configure_grouped_flash_prefill(self.provider_impl.raw_decode_runtime, @intFromBool(enabled)) == 0;
+    }
+
     pub fn matchesColdRuntime(cb: *const ops.ComputeBackend, target: @import("../backends/cold_compute_target.zig").Target.Metal) bool {
         if (!acceptsEmbeddingStage(cb)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));

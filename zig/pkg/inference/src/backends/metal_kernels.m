@@ -2108,6 +2108,7 @@ typedef struct termite_metal_decode_runtime {
     // without changing another model loaded in the same process.
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
+    BOOL grouped_flash_prefill;
     BOOL a4b_concurrent_hazard_requested;
     BOOL a4b_concurrent_hazard_enabled;
     BOOL a4b_concurrent_ffn_scope_active;
@@ -23612,6 +23613,15 @@ int termite_metal_decode_runtime_set_concurrent_planned_dispatch(
     return 0;
 }
 
+int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    if (enable && (runtime->attention_flash_generated_pipeline == nil ||
+        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED")) ||
+        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256")))) return -1;
+    runtime->grouped_flash_prefill = enable != 0;
+    return 0;
+}
+
 int termite_metal_decode_runtime_configure_a4b_dag_scheduler(
     termite_metal_decode_runtime *runtime,
     int qualified_a4b_model
@@ -31743,6 +31753,7 @@ static bool termite_metal_e2b_flash_prefill_hd256_shape(
 }
 
 static bool termite_metal_generated_flash_prefill_shape_enabled(
+    const termite_metal_decode_runtime *runtime,
     size_t num_heads,
     size_t num_kv_heads,
     size_t head_dim,
@@ -31754,7 +31765,7 @@ static bool termite_metal_generated_flash_prefill_shape_enabled(
         // The A4B-specific rollback wins over the broad generated-kernel opt-in
         // so production can isolate this exact geometry without disabling the
         // already-qualified E4B lane.
-        return termite_metal_a4b_flash_prefill_hd256_enabled();
+        return runtime->grouped_flash_prefill || termite_metal_a4b_flash_prefill_hd256_enabled();
     }
     if (termite_metal_e2b_flash_prefill_hd256_shape(
             num_heads, num_kv_heads, head_dim, sliding_window)) {
@@ -31784,7 +31795,7 @@ static bool termite_metal_generated_flash_prefill_eligible(
         q_len >= 8u &&
         page_size % 8u == 0u &&
         num_heads % num_kv_heads == 0u &&
-        termite_metal_generated_flash_prefill_shape_enabled(num_heads, num_kv_heads, head_dim, sliding_window) &&
+        termite_metal_generated_flash_prefill_shape_enabled(runtime, num_heads, num_kv_heads, head_dim, sliding_window) &&
         pipeline.maxTotalThreadsPerThreadgroup >= TERMITE_METAL_GENERATED_FLASH_THREADS &&
         pipeline.threadExecutionWidth == 32u &&
         runtime->device.maxThreadgroupMemoryLength >= TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim);
@@ -49155,7 +49166,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
             }
             if (encoder == nil) return -14;
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
-                termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL"));
+                (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49328,7 +49339,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             if (!planned_encoder) encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             if (encoder == nil) return -14;
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
-                termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL"));
+                (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
