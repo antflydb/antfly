@@ -105,6 +105,82 @@ def check(url, model, directory):
     return body, expected
 
 
+def check_efforts(url, model):
+    base = {
+        "model": model,
+        "backend": "cuda",
+        "temperature": 0,
+        "max_tokens": 512,
+        "messages": [
+            {"role": "user", "content": "What is 2 + 2? Reply with just the digit."}
+        ],
+    }
+    batch = []
+    expected = {}
+    for effort in ("off", "low", "high", "xhigh"):
+        body = dict(base, reasoning_effort=effort)
+        with generate(url, body) as response:
+            result = json.load(response)
+        choice = result["choices"][0]
+        message = choice["message"]
+        assert choice["finish_reason"] == "stop" and "4" in message["content"], effort
+        assert bool(message.get("reasoning_content")) == (effort != "off"), effort
+        expected[effort] = message
+        parts = {"content": [], "reasoning_content": []}
+        with generate(url, dict(body, stream=True)) as stream:
+            for line in stream:
+                if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+                    for update in json.loads(line[5:])["choices"]:
+                        for field in parts:
+                            parts[field].append(update["delta"].get(field) or "")
+        for field in parts:
+            assert "".join(parts[field]) == (message.get(field) or ""), (effort, field)
+        batch.append({"custom_id": effort, "body": body})
+        print(f"{effort} matched across scalar and streamed replies", flush=True)
+    with generate(url + "/batch", {"mode": "sync", "requests": batch}) as response:
+        items = json.load(response)["data"]
+    assert len(items) == len(batch)
+    for item in items:
+        msg = item["response"]["choices"][0]["message"]
+        reference = expected[item["custom_id"]]
+        for field in ("content", "reasoning_content"):
+            assert msg.get(field) == reference.get(field)
+    for options, level in [
+        ({}, "off"),
+        ({"chat_template_kwargs": {"enable_thinking": False}}, "off"),
+        ({"chat_template_kwargs": {"enable_thinking": True}}, "high"),
+    ]:
+        with generate(url, dict(base, **options)) as response:
+            assert json.load(response)["choices"][0]["message"] == expected[level]
+    with generate(url, dict(base, reasoning_effort="high", max_tokens=1)) as response:
+        choice = json.load(response)["choices"][0]
+    assert choice["finish_reason"] == "length"
+    assert not choice["message"]["content"] and choice["message"].get(
+        "reasoning_content"
+    )
+    history = base["messages"] + [
+        {"role": "assistant", "content": "4"},
+        {"role": "user", "content": "Double it."},
+    ]
+
+    def prompt_tokens(messages):
+        with generate(url, dict(base, messages=messages, max_tokens=1)) as response:
+            return json.load(response)["usage"]["prompt_tokens"]
+
+    without_reasoning = prompt_tokens(history)
+    history[1]["reasoning_content"] = "I added two and two."
+    assert prompt_tokens(history) > without_reasoning
+    for effort, switch in [("medium", None), (1, None), ("off", True), ("low", False)]:
+        body = dict(base, reasoning_effort=effort)
+        if switch is not None:
+            body["chat_template_kwargs"] = {"enable_thinking": switch}
+        try:
+            with generate(url, body):
+                raise AssertionError((effort, switch))
+        except HTTPError as err:
+            assert err.code == 400 and json.load(err)["error"] == "INVALID_REQUEST"
+
+
 def check_concurrent(url, cases):
     def verify(case):
         body, expected = case
@@ -120,8 +196,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
     parser.add_argument("--model", required=True)
-    parser.add_argument("comparisons", type=Path, nargs="+")
+    parser.add_argument("comparisons", type=Path, nargs="*")
     args = parser.parse_args()
+    check_efforts(args.url, args.model)
     cases = [check(args.url, args.model, comparison) for comparison in args.comparisons]
     if len(cases) >= 2:
         check_concurrent(args.url, cases)

@@ -2,7 +2,7 @@
 
 The production inference server and standalone qualification runner share a decoder that runs one sequence of the Qwen4-35B-A3B Q4_K_M release on NVIDIA GB10 (SM121a). Zig loads GGUF tensors, captures the prefill and decode graphs, and returns greedy tokens. The graphs use Antfly's shipped stream-mixing and D256 attention PTX, CUDA C++ kernels for the remaining operations, and cuBLAS for dense projections. Both entry points call the same GGUF loader and graph implementation.
 
-The decoder accepts up to 2,048 input and decode positions combined. The first prediction comes from prefill, so a 2,048-token prompt can produce one new token and a 2,000-token prompt can produce 49. This limit follows the released checkpoint's 2,048-cell attention selection budget. Every causal key is eligible within that budget. The qualification CLI caps output at 97 new tokens. The serving API accepts any positive output allowance that fits the combined position limit.
+The decoder accepts up to 2,048 input and decode positions combined. The first prediction comes from prefill, so a 2,048-token prompt can produce one new token and a 2,000-token prompt can produce 49. This limit follows the released checkpoint's 2,048-cell attention selection budget. Every causal key is eligible within that budget. Chat, serving and standalone generation accept any positive output allowance that fits the combined position limit. Reasoning tokens count toward that allowance.
 
 Prefill above 128 prompt tokens uses the existing 64-row D256 tile with FP16 queries, keys, values and probability tiles, and FP32 accumulation. The runner repeats both KV heads to match the tile's four-query-head groups. Decode retains the original token-order FP32 accumulation and distributes key scoring across blocks for histories with at least 512 allocated positions.
 
@@ -19,6 +19,16 @@ python3 "$runner/run.py" generate --model "$MODEL" --tokenizer "$TOKENIZER" \
   --template "$TEMPLATE" --question "What is the capital of Japan?" --max-new-tokens 16
 ```
 
+## Reasoning effort
+
+Qwen4 accepts `off`, `low`, `high`, and `xhigh`. Antfly defaults to `off` for compatibility. For the qualification runner, add `--reasoning-effort high` to a `--question` command. For interactive chat with a local GGUF model directory:
+
+```sh
+antfly inference chat "$MODEL_DIR" --backend cuda --temperature 0 --reasoning-effort high --max-tokens 512
+```
+
+Switch levels during a conversation with `/set reasoning-effort low`. The HTTP API accepts a top-level `"reasoning_effort": "high"` and returns reasoning in `reasoning_content`, including streamed deltas. Replay that field with earlier assistant messages to preserve the model's reasoning history. A response that reaches `max_tokens` during reasoning can have empty public content. Setting `chat_template_kwargs.enable_thinking` alone selects `high` for true and `off` for false. An explicit effort must agree with that switch.
+
 ## Production serving
 
 Place the qualified GGUF in `$MODELS_DIR/generators/qwen/Qwen4-35B-A3B-Q4_K_M/`. Serving can read the embedded GGUF tokenizer or the release’s compatibility `tokenizer.json` in the same directory. The embedded-tokenizer path hashes the full GGUF on first load for tokenizer identity. Build and run the production HTTP server on GB10.
@@ -34,7 +44,7 @@ curl --fail-with-body http://127.0.0.1:8090/ai/v1/generate \
   -d '{"model":"qwen/Qwen4-35B-A3B-Q4_K_M","backend":"cuda","messages":[{"role":"user","content":"What is the capital of Japan?"}],"max_tokens":16,"temperature":0}'
 ```
 
-This route keeps one copy of the weights resident and admits one active sequence per model. It serves greedy text responses with reasoning disabled and supports streaming. Messages containing literal reserved control tokens receive a request error. Use `python3 "$runner/check_serving.py" --model qwen/Qwen4-35B-A3B-Q4_K_M COMPARISON_DIR...` to compare single, streamed, batched, and concurrent HTTP responses, exact token counts, and context-limit handling against the saved long-prompt CLI comparisons below.
+This route keeps one copy of the weights resident and admits one active sequence per model. It serves greedy text responses at all four effort levels and supports streaming. Messages containing literal reserved control tokens receive a request error. Use `python3 "$runner/check_serving.py" --model qwen/Qwen4-35B-A3B-Q4_K_M COMPARISON_DIR...` to compare single, streamed, batched, and concurrent HTTP responses, exact token counts, and context-limit handling against the saved long-prompt CLI comparisons below.
 
 The HTTP executable embeds `src/ops/cuda/hybrid_decode_sm121a.cubin`. Regenerate it from the inference package directory with the following command.
 

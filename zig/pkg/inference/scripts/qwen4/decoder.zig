@@ -157,7 +157,7 @@ fn runCase(init: std.process.Init, gpu: *Gpu, model: *Model, args: []const [:0]c
     const generate = std.mem.eql(u8, args[1], "generate");
     if (!teacher and !generate and !std.mem.eql(u8, args[1], "greedy")) return error.InvalidMode;
     const steps = try std.fmt.parseUnsigned(usize, args[2], 10);
-    if ((steps < 1 and !generate) or steps > 96 or rows + steps > core.max_ctx) return error.InvalidDecodeLength;
+    if ((!generate and (steps < 1 or steps > 96)) or steps > core.max_ctx - rows) return error.InvalidDecodeLength;
     const capacity: u32 = rows + @as(u32, @intCast(steps));
     const layout = try Decode.Layout.init(rows, capacity);
     const slab = try alloc(layout.total());
@@ -179,7 +179,7 @@ fn runCase(init: std.process.Init, gpu: *Gpu, model: *Model, args: []const [:0]c
         try ok(cuMemsetD8_v2(d.pos, 0, 4));
         try ok(cuMemcpyHtoD_v2(d.tokens, input.ptr, input.len));
         try ok(cuStreamSynchronize(gpu.stream));
-        var ids: [97]u32 = undefined;
+        var ids: [core.max_ctx]u32 = undefined;
         const start = std.Io.Timestamp.now(init.io, .awake);
         try ok(cuGraphLaunch(pp, gpu.stream));
         try ok(cuStreamSynchronize(gpu.stream));

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
@@ -42,6 +42,8 @@ class InferenceGenerateRequest:
         top_logprobs (int | Unset): Bounded alternatives per decoded token; retained evidence also has a hard byte
             ceiling. Default: 64.
         max_tokens (int | Unset): Maximum tokens to generate Default: 256. Example: 256.
+        reasoning_effort (float | str | Unset): Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh.
+            Inkling2 also accepts a numeric effort.
         temperature (float | Unset): Sampling temperature (0.0 = deterministic, higher = more random) Default: 0.0.
             Example: 0.7.
         top_p (float | Unset): Nucleus sampling probability Default: 0.0.
@@ -128,6 +130,7 @@ class InferenceGenerateRequest:
     logprobs: bool | Unset = False
     top_logprobs: int | Unset = 64
     max_tokens: int | Unset = 256
+    reasoning_effort: float | str | Unset = UNSET
     temperature: float | Unset = 0.0
     top_p: float | Unset = 0.0
     top_k: int | Unset = 0
@@ -171,6 +174,12 @@ class InferenceGenerateRequest:
         top_logprobs = self.top_logprobs
 
         max_tokens = self.max_tokens
+
+        reasoning_effort: float | str | Unset
+        if isinstance(self.reasoning_effort, Unset):
+            reasoning_effort = UNSET
+        else:
+            reasoning_effort = self.reasoning_effort
 
         temperature = self.temperature
 
@@ -275,6 +284,8 @@ class InferenceGenerateRequest:
             field_dict["top_logprobs"] = top_logprobs
         if max_tokens is not UNSET:
             field_dict["max_tokens"] = max_tokens
+        if reasoning_effort is not UNSET:
+            field_dict["reasoning_effort"] = reasoning_effort
         if temperature is not UNSET:
             field_dict["temperature"] = temperature
         if top_p is not UNSET:
@@ -360,6 +371,13 @@ class InferenceGenerateRequest:
         top_logprobs = d.pop("top_logprobs", UNSET)
 
         max_tokens = d.pop("max_tokens", UNSET)
+
+        def _parse_reasoning_effort(data: object) -> float | str | Unset:
+            if isinstance(data, Unset):
+                return data
+            return cast(float | str | Unset, data)
+
+        reasoning_effort = _parse_reasoning_effort(d.pop("reasoning_effort", UNSET))
 
         temperature = d.pop("temperature", UNSET)
 
@@ -502,6 +520,7 @@ class InferenceGenerateRequest:
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
             temperature=temperature,
             top_p=top_p,
             top_k=top_k,

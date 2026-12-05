@@ -413,6 +413,8 @@ pub const ChatMessage = struct {
     extra_content: ?std.json.ArrayHashMap(std.json.Value) = null,
     role: Role,
     content: ?antfly_generating_openapi.ChatMessageContent = null,
+    /// Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
+    reasoning_content: ?[]const u8 = null,
     /// Tool calls made by the assistant (only for role=assistant)
     tool_calls: ?[]const antfly_generating_openapi.ToolCall = null,
     /// ID of the tool call this message is responding to (only for role=tool)
@@ -423,6 +425,7 @@ pub const ChatMessage = struct {
         .{ "extra_content", "extra_content", true },
         .{ "role", "role", false },
         .{ "content", "content", false },
+        .{ "reasoning_content", "reasoning_content", true },
         .{ "tool_calls", "tool_calls", true },
         .{ "tool_call_id", "tool_call_id", true },
     };
@@ -449,6 +452,10 @@ pub const ChatMessage = struct {
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("content");
             try jw.write(@as(?u8, null));
+        }
+        if (self.reasoning_content) |value| {
+            try jw.objectField("reasoning_content");
+            try jw.write(value);
         }
         if (self.tool_calls) |value| {
             try jw.objectField("tool_calls");
@@ -3079,6 +3086,8 @@ pub const GenerateRequest = struct {
     top_logprobs: ?i64 = null,
     /// Maximum tokens to generate
     max_tokens: ?i64 = null,
+    /// Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort.
+    reasoning_effort: ?std.json.Value = null,
     /// Sampling temperature (0.0 = deterministic, higher = more random)
     temperature: ?f32 = null,
     /// Nucleus sampling probability
@@ -3138,6 +3147,7 @@ pub const GenerateRequest = struct {
         .{ "logprobs", "logprobs", true },
         .{ "top_logprobs", "top_logprobs", true },
         .{ "max_tokens", "max_tokens", true },
+        .{ "reasoning_effort", "reasoning_effort", true },
         .{ "temperature", "temperature", true },
         .{ "top_p", "top_p", true },
         .{ "top_k", "top_k", true },
@@ -3192,6 +3202,10 @@ pub const GenerateRequest = struct {
         }
         if (self.max_tokens) |value| {
             try jw.objectField("max_tokens");
+            try jw.write(value);
+        }
+        if (self.reasoning_effort) |value| {
+            try jw.objectField("reasoning_effort");
             try jw.write(value);
         }
         if (self.temperature) |value| {

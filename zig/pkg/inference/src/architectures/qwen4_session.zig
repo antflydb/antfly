@@ -14,6 +14,22 @@ const core = @import("qwen4_graph.zig");
 const Decode = core.Graph(Device);
 pub const max_active_requests = 1;
 
+pub const Effort = enum {
+    off,
+    low,
+    high,
+    xhigh,
+
+    pub fn resolve(raw: ?std.json.Value, thinking: ?bool) !Effort {
+        const value = raw orelse .null;
+        if (value == .null) return if (thinking orelse false) .high else .off;
+        if (value != .string) return error.InvalidQwen4Effort;
+        const effort = std.meta.stringToEnum(Effort, value.string) orelse return error.InvalidQwen4Effort;
+        if (thinking) |enabled| if (enabled != (effort != .off)) return error.ConflictingQwen4Effort;
+        return effort;
+    }
+};
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
@@ -75,12 +91,15 @@ fn appendTextIds(allocator: std.mem.Allocator, tokenizer: Tokenizer, ids: *std.A
     for (ids.items[start..]) |id| if (id < 0 or id >= core.end_of_text) return error.UnsupportedQwen4Request;
 }
 
-fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const generation.Message) ![]i32 {
+fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const generation.Message, effort: Effort) ![]i32 {
     if (messages.len == 0) return error.UnsupportedQwen4Request;
     var ids: std.ArrayList(i32) = .empty;
     errdefer ids.deinit(allocator);
     try ids.append(allocator, core.turn_start);
-    try appendTextIds(allocator, tokenizer, &ids, "system\nReasoning effort is set to off.");
+    const instruction = switch (effort) {
+        inline else => |level| "system\nReasoning effort is set to " ++ @tagName(level) ++ ".",
+    };
+    try appendTextIds(allocator, tokenizer, &ids, instruction);
     try ids.append(allocator, core.turn_end);
     for (messages) |message| {
         if (message.hasImages() or message.hasAudio() or message.tool_calls != null or message.tool_call_id != null or message.content_is_null) return error.UnsupportedQwen4Request;
@@ -99,7 +118,9 @@ fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const 
         } else try content.appendSlice(allocator, message.content);
         if (assistant) {
             try appendTextIds(allocator, tokenizer, &ids, "assistant\n");
-            try ids.appendSlice(allocator, &.{ core.think_start, core.think_end });
+            try ids.append(allocator, core.think_start);
+            if (message.reasoning_content) |reasoning| try appendTextIds(allocator, tokenizer, &ids, std.mem.trim(u8, reasoning, " \r\n\t"));
+            try ids.append(allocator, core.think_end);
             try appendTextIds(allocator, tokenizer, &ids, std.mem.trim(u8, content.items, " \r\n\t"));
         } else {
             const body = try std.mem.concat(allocator, u8, &.{ role, "\n", content.items });
@@ -112,7 +133,8 @@ fn prompt(allocator: std.mem.Allocator, tokenizer: Tokenizer, messages: []const 
     try appendTextIds(allocator, tokenizer, &ids, "\n");
     try ids.append(allocator, core.turn_start);
     try appendTextIds(allocator, tokenizer, &ids, "assistant\n");
-    try ids.appendSlice(allocator, &.{ core.think_start, core.think_end });
+    try ids.append(allocator, core.think_start);
+    if (effort == .off) try ids.append(allocator, core.think_end);
     return ids.toOwnedSlice(allocator);
 }
 
@@ -125,6 +147,9 @@ pub const Pipeline = struct {
     control: Control,
     ids: []i32,
     layout: Decode.Layout,
+    effort: Effort,
+    reasoning_ctx: ?*anyopaque = null,
+    reasoning_callback: ?generation.TokenCallback = null,
     continue_ctx: ?*anyopaque = null,
     continue_fn: ?*const fn (*anyopaque) bool = null,
 
@@ -133,14 +158,15 @@ pub const Pipeline = struct {
         if (config.temperature != 0 or config.frequency_penalty != 0 or config.presence_penalty != 0 or config.repetition_penalty != 1 or
             config.grammar != null or config.token_observer != null or config.cache_dtype != null or config.cache_compaction_ratio != null or
             config.kv_cache_mode != .exact_hybrid or config.prompt_cache_enabled or config.prompt_cache_key != null or config.draft_model != null or
-            config.speculation_requested or config.enable_thinking == true or config.ignore_eos) return error.UnsupportedQwen4Request;
+            config.speculation_requested or config.ignore_eos) return error.UnsupportedQwen4Request;
         if (config.max_tokens < 1 or config.max_tokens > core.max_ctx) return error.InferenceInputTokensExceeded;
-        const ids = try prompt(allocator, tokenizer, messages);
+        const effort = try Effort.resolve(config.reasoning_effort, config.enable_thinking);
+        const ids = try prompt(allocator, tokenizer, messages, effort);
         errdefer allocator.free(ids);
         if (ids.len > @min(limit orelse core.max_ctx, core.max_ctx)) return error.InferenceInputTokensExceeded;
         const rows: u32 = @intCast(ids.len);
         const layout = try Decode.Layout.init(rows, rows + @as(u32, @intCast(config.max_tokens)) - 1);
-        return .{ .allocator = allocator, .resident = resident, .session = session, .tokenizer = tokenizer, .control = control, .ids = ids, .layout = layout };
+        return .{ .allocator = allocator, .resident = resident, .session = session, .tokenizer = tokenizer, .control = control, .ids = ids, .layout = layout, .effort = effort };
     }
 
     pub fn deinit(self: *Pipeline) void {
@@ -180,6 +206,9 @@ pub const Pipeline = struct {
         try gpu.clear(graph.states, layout.state);
         try gpu.clear(graph.pos, 4);
         try gpu.upload(graph.tokens, std.mem.sliceAsBytes(self.ids));
+        var in_thought = self.effort != .off;
+        var thought: Utf8Text = .{};
+        defer thought.bytes.deinit(self.allocator);
         var output: Utf8Text = .{};
         defer output.bytes.deinit(self.allocator);
         var ids: std.ArrayList(i32) = .empty;
@@ -195,15 +224,27 @@ pub const Pipeline = struct {
                 break;
             }
             try ids.append(self.allocator, id);
+            if (id == core.think_end or id == core.think_start) {
+                in_thought = id == core.think_start;
+                thought.pending_len = 0;
+                output.pending_len = 0;
+                continue;
+            }
+            const channel = if (in_thought) &thought else &output;
+            const emit_ctx = if (in_thought) self.reasoning_ctx else ctx;
+            const emit_fn = if (in_thought) self.reasoning_callback else callback;
             const piece = try self.tokenizer.decodeToken(self.allocator, id, index == 0);
             defer self.allocator.free(piece);
-            const prior = output.bytes.items.len;
-            for (piece) |b| try output.appendByte(self.allocator, b);
-            if (callback) |emit| if (output.bytes.items.len > prior and !emit(ctx.?, output.bytes.items[prior..])) return error.Cancelled;
+            const prior = channel.bytes.items.len;
+            for (piece) |b| try channel.appendByte(self.allocator, b);
+            if (emit_fn) |emit| if (channel.bytes.items.len > prior and !emit(emit_ctx.?, channel.bytes.items[prior..])) return error.Cancelled;
         }
         const bytes = try output.bytes.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(bytes);
+        errdefer self.allocator.free(bytes);
+        const reasoning = if (thought.bytes.items.len == 0) null else try thought.bytes.toOwnedSlice(self.allocator);
+        errdefer if (reasoning) |text| self.allocator.free(text);
         const generated = try ids.toOwnedSlice(self.allocator);
-        return .{ .allocator = self.allocator, .text = bytes, .token_ids = generated, .prompt_tokens = self.ids.len, .tokens_used = generated.len, .finish_reason = reason };
+        return .{ .allocator = self.allocator, .text = bytes, .reasoning_text = reasoning, .token_ids = generated, .prompt_tokens = self.ids.len, .tokens_used = generated.len, .finish_reason = reason };
     }
 };

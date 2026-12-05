@@ -27254,6 +27254,8 @@ export interface components {
             };
             role: components["schemas"]["InferenceRole"];
             content?: components["schemas"]["ChatMessageContent"];
+            /** @description Reasoning from an earlier assistant turn, when replaying Qwen4 chat history. */
+            reasoning_content?: string;
             /** @description Tool calls made by the assistant (only for role=assistant) */
             tool_calls?: components["schemas"]["ToolCall"][];
             /** @description ID of the tool call this message is responding to (only for role=tool) */
@@ -27305,6 +27307,8 @@ export interface components {
              * @example 256
              */
             max_tokens?: number;
+            /** @description Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort. */
+            reasoning_effort?: string | number;
             /**
              * Format: float
              * @description Sampling temperature (0.0 = deterministic, higher = more random)

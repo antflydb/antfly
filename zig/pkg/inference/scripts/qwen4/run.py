@@ -9,6 +9,7 @@ import os
 import platform
 import shutil
 import struct
+import sys
 import subprocess
 import tempfile
 from pathlib import Path
@@ -117,7 +118,7 @@ def generate(args):
         template = _compile_jinja_template(args.template.read_text())
         text = template.render(
             messages=[{"role": "user", "content": args.question}],
-            reasoning_effort="off",
+            reasoning_effort=args.reasoning_effort or "off",
             add_generation_prompt=True,
         )
     ids = tokenizer.encode(text, add_special_tokens=False).ids
@@ -144,12 +145,17 @@ def generate(args):
             check=True,
         )
         data = output_file.read_bytes()
-        print(
-            tokenizer.decode(
-                list(struct.unpack(f"<{len(data) // 4}I", data)),
-                skip_special_tokens=True,
-            )
-        )
+        generated = list(struct.unpack(f"<{len(data) // 4}I", data))
+        if args.question is not None and args.reasoning_effort not in (None, "off"):
+            end = tokenizer.token_to_id("</think>")
+            if end not in generated:
+                print(
+                    "Generation ended during reasoning; no final answer.",
+                    file=sys.stderr,
+                )
+                return
+            generated = generated[generated.index(end) + 1 :]
+        print(tokenizer.decode(generated, skip_special_tokens=True))
 
 
 def main():
@@ -171,6 +177,11 @@ def main():
     run.add_argument(
         "--template", type=Path, help="release chat template for a text-only question"
     )
+    run.add_argument(
+        "--reasoning-effort",
+        choices=("off", "low", "high", "xhigh"),
+        help="reasoning effort for --question (default: off)",
+    )
     prompt = run.add_mutually_exclusive_group(required=True)
     prompt.add_argument("--question")
     prompt.add_argument("--rendered-prompt", type=Path)
@@ -178,10 +189,14 @@ def main():
     args = parser.parse_args()
     if args.command == "build":
         build()
-    elif 1 <= args.max_new_tokens <= 97:
+    elif args.rendered_prompt and args.reasoning_effort is not None:
+        parser.error(
+            "--reasoning-effort requires --question; a rendered prompt already sets its effort"
+        )
+    elif 1 <= args.max_new_tokens <= MAX_CONTEXT:
         generate(args)
     else:
-        parser.error("--max-new-tokens must be between 1 and 97")
+        parser.error(f"--max-new-tokens must be between 1 and {MAX_CONTEXT}")
 
 
 if __name__ == "__main__":

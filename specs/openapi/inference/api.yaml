@@ -4130,6 +4130,9 @@ components:
           $ref: '#/components/schemas/Role'
         content:
           $ref: '../shared/generating.yaml#/components/schemas/ChatMessageContent'
+        reasoning_content:
+          type: string
+          description: Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
         tool_calls:
           type: array
           items:
@@ -4195,6 +4198,11 @@ components:
           description: Maximum tokens to generate
           default: 256
           example: 256
+        reasoning_effort:
+          description: Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort.
+          oneOf:
+            - {type: string}
+            - {type: number, format: double}
         temperature:
           type: number
           format: float
