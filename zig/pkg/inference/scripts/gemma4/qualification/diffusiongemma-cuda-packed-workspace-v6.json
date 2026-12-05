@@ -1,0 +1,31 @@
+{
+  "model": "DiffusionGemma 26B-A4B",
+  "host": "Glowworm",
+  "backend": "CUDA",
+  "scope": "Focused text first refinement and identical repeat. One process per arm. Both use packed expert rows.",
+  "binary_sha256": "00cdfa351f6d3960b0be645fbb44e3f4aa5d72a432fb29af0c8d7ee54ac034bc",
+  "runs": [
+    {
+      "cache_linear_workspace": false,
+      "load_ms": 30337,
+      "prefill_ms": 2207,
+      "first_refine_ms": 2759,
+      "logit_words": 67108864,
+      "differing_words": 0,
+      "actual_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76",
+      "reference_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76",
+      "repeated_refine_ms": 2881
+    },
+    {
+      "cache_linear_workspace": true,
+      "load_ms": 21171,
+      "prefill_ms": 438,
+      "first_refine_ms": 695,
+      "logit_words": 67108864,
+      "differing_words": 0,
+      "actual_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76",
+      "reference_sha256": "ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76",
+      "repeated_refine_ms": 698
+    }
+  ]
+}
