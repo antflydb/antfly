@@ -128,7 +128,16 @@
         }
       },
       "reverse": {
-        "projector": {},
+        "projector": {
+          "count": 720896,
+          "different_words": 0,
+          "native_sha256": "14fee55ee2fde060c02899dc49b07a54c9196c8afdd0750b4808c8243307f71e",
+          "upstream_sha256": "14fee55ee2fde060c02899dc49b07a54c9196c8afdd0750b4808c8243307f71e",
+          "relative_l2": 0.0,
+          "elapsed_s": 5.82,
+          "peak_rss_kib": 1784152,
+          "passed": true
+        },
         "first_refinement": {
           "load_ms": 5935,
           "prefill_ms": 25816,

@@ -1026,6 +1026,12 @@ The same focused executable decoded the original PNG and both MP4 files, inserte
 
 To save a complete stage, pass `--full-stage embeddings` with `--stages` to the reference capture and set `ANTFLY_DIFFUSIONGEMMA_TEST_VISION_FULL_STAGES=embeddings` on the native test. Comma-separated native stage names select multiple tensors. `--detail-layer` and `ANTFLY_DIFFUSIONGEMMA_TEST_VISION_LAYER` select matching deeper layers. Run the CPU comparison with the saved reference file and native stage directory. [Comparison script](../compare_diffusiongemma_vision_stages.py)
 
+### Four-frame CUDA spatial pooling
+
+The reference pools all four frames with one strided-batched FP32 cuBLAS multiplication. On the same upstream encoder outputs, four separate multiplications reproduced all 305 differences in the native standardized pool. Switching to the source batching matched every word. Across nine pairs of 100 repetitions the batch took a median 0.062 ms versus 0.120 ms for separate calls. These timings cover spatial pooling alone. [Kernel replay and phase timings](diffusiongemma-cuda-video-spatial-pool.json)
+
+With `ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1`, the corrected native path decoded each original MP4, matched all 720,896 projected embedding words per clip and matched all 67,108,864 first-pass logits per clip. Reversing the frame order produced a different SHA-256 in both Antfly and Transformers. The previous full-pass relative L2 errors were 0.231932 and 0.248274 respectively. [Per-clip hashes, numeric errors and memory measurements](diffusiongemma-cuda-video-spatial-pool.json)
+
 ### Unified CUDA capacity and checkpoint cache
 
 On GB10, CUDA reported 62.942 GB free after reading the BF16 model while Linux reported 124.880 GB available. Releasing only the clean pages of the 50.541 GB checkpoint raised CUDA-reported free capacity to 113.489 GB. Linux available memory stayed within 3 MB of its prior value. A separate public exact-resident Paris request from cold model pages loaded and prepared the prompt in 117.341 s, completed its loaded request in 24.681 s and exited in 143.022 s. All five output IDs and text matched the prior exact-source response. Peak owned CUDA buffers were 60,184,731,760 bytes and peak process RSS was 5,969,035,264 bytes. The CUDA counter excludes library allocations. [Driver, host and request measurements](diffusiongemma-cuda-unified-checkpoint-cache.json)
