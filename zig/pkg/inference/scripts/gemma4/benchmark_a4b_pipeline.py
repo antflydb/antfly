@@ -53,7 +53,13 @@ async def send(proc, data):
     await proc.stdin.drain()
 
 
-async def activation_blocks(reader, raw_bytes, compressed):
+async def activation_blocks(reader, raw_bytes, compressed, read_ahead=False):
+    if read_ahead and not compressed:
+        # Let the producer start its next frame before writing to the suffix.
+        frame = memoryview(await reader.readexactly(raw_bytes))
+        for offset in range(0, raw_bytes, 64 * 1024):
+            yield frame[offset : offset + 64 * 1024]
+        return
     while raw_bytes:
         size = min(raw_bytes, 64 * 1024)
         raw_bytes -= size
@@ -101,11 +107,13 @@ async def relay_stage(
             prefill_frames.append(frame)
         if following is not None:
             prefill = position <= prompt_len
+            compressed = compress_prefill and prefill and rows > 1
+            read_ahead = prefill and prefill_read_ahead
             blocks = activation_blocks(
-                proc.stdout, rows * width * 4, compress_prefill and prefill and rows > 1
+                proc.stdout, rows * width * 4, compressed, read_ahead
             )
             wire_bytes = 0
-            if prefill and prefill_read_ahead:
+            if read_ahead and compressed:
                 buffered = [block async for block in blocks]
                 following.stdin.write(header)
                 for block in buffered:

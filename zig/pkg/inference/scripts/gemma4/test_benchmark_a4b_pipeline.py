@@ -21,11 +21,25 @@ from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from benchmark_a4b_pipeline import benchmark
+from benchmark_a4b_pipeline import activation_blocks, benchmark
 
 
 class PipelineTest(unittest.TestCase):
+    def test_raw_read_ahead_fetches_the_entire_frame_before_forwarding(self):
+        data = bytes(64 * 1024 + 16)
+        reader = SimpleNamespace(readexactly=AsyncMock(return_value=data))
+
+        async def receive():
+            chunks = activation_blocks(reader, len(data), False, True)
+            return [block async for block in chunks]
+
+        blocks = asyncio.run(receive())
+        reader.readexactly.assert_awaited_once_with(len(data))
+        self.assertEqual(list(map(len, blocks)), [64 * 1024, 16])
+        self.assertEqual(b"".join(blocks), data)
+
     def test_two_stages_return_tokens_only_after_prefill(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
