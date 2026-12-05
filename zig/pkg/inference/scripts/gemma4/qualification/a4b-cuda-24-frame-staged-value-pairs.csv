@@ -1,0 +1,7 @@
+outputs,rep,eight_row_value_staging,frames,batches,actual_max_batch,video_ms,prefill_ms,decode_ms,wall_s,leading_control_ids,matching_control_ids
+512,0,off,,,,2664,734,9792,16.67378,512,512
+512,0,on,,,,2643,845,9591,16.51741,512,512
+512,1,on,,,,2676,732,9607,16.59317,512,512
+512,1,off,,,,2733,886,9883,16.95752,512,512
+512,2,off,,,,2650,743,9686,16.49132,512,512
+512,2,on,,,,2649,773,9663,16.56929,512,512
