@@ -1221,7 +1221,7 @@ warm-time gate. The table uses a complete repeat with the same binary and inputs
 workloads finished. The two native runs produced byte-identical token losses, gradients and
 exported weights. The receipt retains every step time from both pairs.
 
-The cached serving gate remains open. The packaged rank-2 adapter and the standalone adapter
+In the December 3 qualification, the packaged rank-2 adapter and the standalone adapter
 produced identical score files on the eight-chat panel. Compared with full-sequence eager
 PyTorch using that same adapter, 8 of 8 chats exceeded 0.01 nat over 40 reply tokens.
 The largest difference was 0.3530 nat. In a separate teacher-forced
@@ -1234,8 +1234,13 @@ The `--reference-shapes` diagnostic runs the initial adapter entirely in
 PyTorch MPS. Repeating the same input reproduced each NLL exactly. Appending
 one causally invisible future token shifted earlier reply NLLs by up to
 0.455 nat at 21 tokens and 0.577 nat at 128. Scoring the unchanged prefix
-with PyTorch's cache shifted them by up to 0.182 and 0.851 nat. The release
-gate continues to compare against the original full-sequence reference.
+with PyTorch's cache shifted them by up to 0.182 and 0.851 nat.
+
+Cached-serving acceptance compares each native reply-token NLL with eager PyTorch
+using the same deployed adapter, the recorded native prefill chunks and one input
+token per subsequent cache update. The tolerance is 0.01 nat for every token.
+The report also records the full-sequence PyTorch scores as a shape-sensitivity
+control. Teacher-forced training still uses the full-sequence reference.
 
 To inspect local gradients, run the native scorer on one fixture using
 `--adapter INITIAL_ADAPTER --trace-routing DIRECTORY`. Pass that directory

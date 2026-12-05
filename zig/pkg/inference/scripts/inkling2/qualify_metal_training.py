@@ -225,8 +225,42 @@ def check_optimizer_trajectory(trajectory, initial, deployed, steps, learning_ra
 
 
 @torch.no_grad()
+def cached_token_nll(model, tokens, targets, prefill_chunks):
+    prefix = tokens.shape[1] - targets.numel()
+    if (
+        targets.numel() == 0
+        or not isinstance(prefill_chunks, list)
+        or any(type(n) is not int or n <= 0 for n in prefill_chunks)
+        or sum(prefill_chunks) != prefix
+    ):
+        raise ValueError("prefill chunks must consume exactly the unsupervised prefix")
+    cache = None
+    pos = 0
+    for n in prefill_chunks:
+        cache = model(
+            input_ids=tokens[:, pos : pos + n],
+            use_cache=True,
+            cache=cache,
+            logits_to_keep=1,
+        ).cache
+        pos += n
+    losses = []
+    for label in targets.split(1):
+        out = model(
+            input_ids=tokens[:, pos : pos + 1],
+            cache=cache,
+            use_cache=True,
+            logits_to_keep=1,
+        )
+        losses.append(F.cross_entropy(out.logits[0].float(), label, reduction="none"))
+        cache = out.cache
+        pos += 1
+    return torch.cat(losses).cpu()
+
+
+@torch.no_grad()
 def score_deployed(model, receipt, tolerance):
-    """Score the identical deployed adapter using an independent eager forward."""
+    """Compare like-for-like cached forwards and retain the full-sequence control."""
     model.eval()
     examples = []
     for row in json.loads(receipt.read_text()):
@@ -240,17 +274,32 @@ def score_deployed(model, receipt, tolerance):
             .logits[0]
             .float()
         )
-        nll = F.cross_entropy(logits, targets, reduction="none").cpu().double()
+        full = F.cross_entropy(logits, targets, reduction="none").cpu().double()
+        prefix = tokens.shape[1] - targets.numel()
+        chunks = row.get("prefill_chunks")
+        if chunks is None:
+            # Both historical prefill policies (16 and 256 rows) consumed a
+            # prefix of at most 16 rows in one call.
+            if prefix > 16:
+                raise ValueError(
+                    "re-score this legacy input to record its native prefill chunks"
+                )
+            chunks = [prefix] if prefix else []
+        nll = cached_token_nll(model, tokens, targets, chunks).double()
         serving = torch.tensor(row["serving_nll"], dtype=torch.float64)
         if (
             nll.shape != serving.shape
             or not torch.isfinite(nll).all()
+            or not torch.isfinite(full).all()
             or not torch.isfinite(serving).all()
         ):
             raise ValueError("invalid serving NLL capture")
         examples.append(
             {
+                "prefill_chunks": chunks,
                 "pytorch_nll": nll.tolist(),
+                "full_sequence_pytorch_nll": full.tolist(),
+                "max_full_sequence_error": (full - serving).abs().max().item(),
                 "native_nll": serving.tolist(),
                 "max_token_error": (nll - serving).abs().max().item(),
             }
@@ -260,6 +309,8 @@ def score_deployed(model, receipt, tolerance):
     worst = max(e["max_token_error"] for e in examples)
     return {
         "mode": "identical_deployed_adapter",
+        "serving_reference": "cached_matched_chunks",
+        "max_full_sequence_error": max(e["max_full_sequence_error"] for e in examples),
         "examples": examples,
         "max_token_error": worst,
         "nll_tolerance": tolerance,
@@ -292,23 +343,7 @@ def check_reference_shapes(model, examples, expert_chunk):
         original = score(ids)
         repeat = score(ids)
         extended = score(torch.cat([ids, ids[:, -1:]], dim=1))
-        outputs = []
-        if first:
-            cache = model(
-                input_ids=ids[:, :first], use_cache=True, logits_to_keep=1
-            ).cache
-        else:
-            cache = None
-        for pos in range(first, ids.shape[1]):
-            out = model(
-                input_ids=ids[:, pos : pos + 1],
-                cache=cache,
-                use_cache=True,
-                logits_to_keep=1,
-            )
-            outputs.append(out.logits)
-            cache = out.cache
-        cached = loss(torch.cat(outputs, dim=1))
+        cached = cached_token_nll(model, ids, labels, [first] if first else [])
         try:
             for layer in experts:
                 layer.chunk = 1

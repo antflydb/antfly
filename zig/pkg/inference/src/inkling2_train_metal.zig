@@ -377,7 +377,7 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
         }
     }
     if (model.endpoints.adapter) |*f| params.head = .{ .a = .{ .v = &f.a }, .b = .{ .v = &f.b }, .scale = f.scale };
-    const Row = struct { inputs: []const u32, targets: []const u32, sequence_nll: []f32, serving_nll: []f64, replay_nll: ?[]f32 = null };
+    const Row = struct { inputs: []const u32, targets: []const u32, sequence_nll: []f32, serving_nll: []f64, prefill_chunks: []const usize = &.{}, replay_nll: ?[]f32 = null };
     const results = try a.alloc(Row, examples.len);
     var trace_dir = if (trace_path) |dir| blk: {
         if (examples.len != 1) return error.ExpectedOneTraceExample;
@@ -427,9 +427,10 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
             try dumpVisits(io, a, dir, &capture, "sequence");
         }
         const prefix = ex.inputs.len - ex.targets.len;
-        const chunk = graph.prefixRows(prefix);
+        const chunk: u32 = @intCast(@max(1, @min(prefix, decoder.preferredPromptBatchRows(prefix))));
+        const plan = try decoder.RequestPlan.initWithReductionRows(model, @intCast(ex.inputs.len), chunk, decoder.preferredReductionRows(chunk), .bf16);
         var request: decoder.Request = undefined;
-        try request.initWithPlan(alloc, model, try decoder.RequestPlan.initPrefill(model, @intCast(ex.inputs.len), chunk));
+        try request.initWithPlan(alloc, model, try plan.withPrefillTail(model, @intCast(prefix % chunk)));
         defer request.deinit();
         var first: [21]Tensor = undefined;
         var first_count: usize = 0;
@@ -454,13 +455,16 @@ fn score(io: std.Io, args: *std.process.Args.Iterator) !void {
                 first_count += 1;
             }
         }
+        var prefill_chunks: std.ArrayList(usize) = .empty;
         var offset: usize = 0;
         while (offset < prefix) {
-            const n: usize = if (prefix - offset >= chunk) chunk else 1;
+            const n = @min(prefix - offset, chunk);
             request.trace_start = @intCast(offset);
             try request.appendTokens(@ptrCast(ex.inputs[offset..][0..n]));
+            try prefill_chunks.append(a, n);
             offset += n;
         }
+        out.prefill_chunks = prefill_chunks.items;
         for (ex.inputs[prefix..], ex.targets, out.serving_nll, prefix..) |input, target, *nll, position| {
             request.trace_start = @intCast(position);
             const logits = try request.step(input);
