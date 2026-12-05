@@ -11537,7 +11537,10 @@ pub const CudaCompute = struct {
             source_plan.mmap_source_count,
         });
         const upload_start_ns = platform.time.monotonicNs();
-        if (!try self.tryMapA4bResidentSources(&runtime, &source_plan, store))
+        // With file-backed originals and packed planes, an SM121 prefill
+        // failed with an illegal address. Keep plane sources on the tested
+        // device upload path until other backings pass the combined workload.
+        if (plane_scope != .off or !try self.tryMapA4bResidentSources(&runtime, &source_plan, store))
             try self.loadA4bResidentSources(&runtime, &source_plan, config);
         if (!config.drop_host_cache_after_load) {
             if (source_plan.prepared_pack) |*pack| pack.preserveFileCacheOnDeinit();
