@@ -1040,3 +1040,7 @@ On the first decoder layer's routed inputs, grouping the BF16 gate/up projection
 ### Warm CUDA refinement with resident BF16 expert banks
 
 Moving the routed output reduction to the GPU lowered median warm refinement time from 7.372 to 5.977 seconds in two alternating pairs. Grouping the elementwise activation across experts lowered the median from 6.430 to 5.835 seconds in a separate two-pair comparison. All eight launches matched every one of the 67,108,864 reference FP32 words, and the second refinement in each process reproduced its first pass. The timings cover one 256-position refinement in the focused executable on Glowworm. The fork used 29 refinements for the public 512-token LSM request, compared with 31 for Antfly's exact-source response. [All eight phase measurements and output hashes](diffusiongemma-cuda-exact-expert-refinement.csv)
+
+### CUDA driver time within one exact warm refinement
+
+On Glowworm, Nsight measured 6.341 seconds from the first CUDA API call of the second refinement to its final stream synchronization. The full output again matched the reference. There were 3,121 driver allocations taking 4.158 seconds and 3,120 frees taking 1.633 seconds. Together those calls occupied 91.3% of the measured interval. Their durations include work the driver waited for. The logits download and its host allocation followed the measured interval. The public release was compiling on the host during this focused trace. [CUDA calls and interval boundaries](diffusiongemma-cuda-warm-refinement-driver-trace.csv)
