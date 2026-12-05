@@ -24868,6 +24868,9 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     const geometry = try SourceLinearGeometry.resolve(request.rows, request.source_rows, request.width, request.columns);
     const rows = geometry.rows;
     const whole = [_]usize{rows.physical};
+    if (request.reference_weight_layout == .column_major and
+        (request.bias != null or request.reuse_projection != null or request.weight_bank_rows.len != 0))
+        return error.UnsupportedSourceArithmeticGeometry;
     const bank_rows = request.weight_bank_rows;
     const segments = if (bank_rows.len != 0) bank: {
         if (request.segments.len != 0 or request.source_rows != null or request.reuse_projection != null or
@@ -24985,6 +24988,7 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
                 self.stats.bf16_cublaslt_linear_calls += 1;
             } else try gemm_workspace.?.linear(@ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(matrix.ptr), span, request.width, request.columns, .{
                 .input_layout = if (column_major) .column_major else .row_major,
+                .weight_layout = if (request.reference_weight_layout == .column_major) .column_major else .row_major,
                 .addend = if (bias != null) .output else .zero,
             });
             self.stats.launch_linear += 1;

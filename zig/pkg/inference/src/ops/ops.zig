@@ -215,6 +215,7 @@ pub const Bf16SourceOperation = union(enum) {
         /// scope with the same row count. Individual workspace stays exact.
         reuse_projection: ?struct { width: usize, columns: usize } = null,
         reference_input_layout: SourceMatrixLayout = .row_major,
+        reference_weight_layout: SourceMatrixLayout = .row_major,
     },
     rms_norm: struct {
         input: CT,

@@ -117,10 +117,22 @@ fn gatedGeluDown(cb: *const ops.ComputeBackend, gate: CT, up: CT, down: CT, rows
     return linearPublishedBf16(cb, product, down, rows, intermediate, width);
 }
 
+pub fn cudaFullConditioning() bool {
+    return arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING");
+}
+
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
     var loaded = try source.getTensor(name);
     defer loaded.deinit();
     if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
+    if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning() and
+        loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight"))
+    {
+        const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        const bank = try compute.uploadBf16Bank(loaded.tensor.data, null);
+        defer cb.free(bank);
+        return compute.bf16BankSlice(bank, 0, shape, .bf16);
+    }
     if (@import("build_options").enable_metal and cb.kind() == .metal and loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight")) {
         const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return compute.uploadBf16AsSharedF32(&loaded.tensor);
@@ -2131,6 +2143,20 @@ pub const TextModel = struct {
         const vocab = self.cfg.vocab_size;
         if (processed.len == 0 or processed.len % vocab != 0) return error.InvalidShape;
         const rows = processed.len / vocab;
+        if (cb.kind() == .cuda and cudaFullConditioning()) {
+            const scores = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(vocab) })) orelse return error.UnsupportedBackendOp;
+            defer cb.free(scores);
+            var start: usize = 0;
+            while (start < rows) : (start += 16) {
+                if (control) |c| try c.check();
+                const count = @min(16, rows - start);
+                const part = try self.uploadSignalRows(cb, processed[start * vocab ..][0 .. count * vocab]);
+                defer cb.free(part);
+                if (!try cb.copyRows2D(self.allocator, scores, start, part, 0, count, vocab)) return error.UnsupportedBackendOp;
+            }
+            if (control) |c| try c.check();
+            return self.projectSignalScores(cb, scores, rows);
+        }
         // Each position has an independent softmax across the full vocabulary.
         // Sixteen positions bound the dense host staging buffer to 16 MiB at 262144 tokens.
         const tile_rows = 16;
@@ -2150,21 +2176,26 @@ pub const TextModel = struct {
         return result;
     }
 
-    fn projectSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
+    fn uploadSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
         const vocab = self.cfg.vocab_size;
-        const rows = processed.len / vocab;
-        const scores = scores: {
-            const dense = try self.allocator.alloc(f32, processed.len);
-            defer self.allocator.free(dense);
-            for (processed, dense) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
-            break :scores try cb.fromFloat32Shape(dense, &.{ @intCast(rows), @intCast(vocab) });
-        };
+        const dense = try self.allocator.alloc(f32, processed.len);
+        defer self.allocator.free(dense);
+        for (processed, dense) |bits, *v| v.* = @bitCast(@as(u32, bits) << 16);
+        return cb.fromFloat32Shape(dense, &.{ @intCast(processed.len / vocab), @intCast(vocab) });
+    }
+
+    fn projectSignalRows(self: TextModel, cb: *const ops.ComputeBackend, processed: []const u16) !CT {
+        const scores = try self.uploadSignalRows(cb, processed);
         defer cb.free(scores);
-        return self.projectSignalScores(cb, scores, rows);
+        return self.projectSignalScores(cb, scores, processed.len / self.cfg.vocab_size);
     }
 
     pub fn projectDeviceSignal(self: TextModel, cb: *const ops.ComputeBackend, signal: CT, rows: usize, control: ?*const Control) !CT {
         if (rows == 0 or cb.vtable.sliceRows2D == null or cb.vtable.copyRows2D == null) return error.UnsupportedBackendOp;
+        if (cb.kind() == .cuda and cudaFullConditioning()) {
+            if (control) |c| try c.check();
+            return self.projectSignalScores(cb, signal, rows);
+        }
         const width = self.cfg.hidden_size;
         const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(width) })) orelse return error.UnsupportedBackendOp;
         errdefer cb.free(output);
@@ -2186,11 +2217,26 @@ pub const TextModel = struct {
         const vocab = self.cfg.vocab_size;
         const probs = try cb.primSoftmax(scores, vocab);
         defer cb.free(probs);
-        const rounded = try roundBf16(cb, probs);
-        defer cb.free(rounded);
-        const value = try cb.primDotGeneral(rounded, self.embedding, &.{ @intCast(rows), vocab }, &.{ vocab, width }, &.{1}, &.{0}, &.{}, &.{});
-        defer cb.free(value);
-        const product = try roundBf16(cb, value);
+        const product = product: {
+            // Transformers multiplies the complete BF16 canvas by the tied
+            // [vocabulary, hidden] table in its original physical layout.
+            if (cb.kind() == .cuda and cudaFullConditioning()) {
+                break :product (try cb.tryBf16SourceOperation(&.{ .linear = .{
+                    .input = probs,
+                    .weight = self.embedding,
+                    .rows = rows,
+                    .width = vocab,
+                    .columns = width,
+                    .reference_weight_layout = .column_major,
+                    .cache_workspace = arithmetic.cacheCudaLinearWorkspace(),
+                } })) orelse return error.SourceArithmeticUnavailable;
+            }
+            const rounded = try roundBf16(cb, probs);
+            defer cb.free(rounded);
+            const value = try cb.primDotGeneral(rounded, self.embedding, &.{ @intCast(rows), vocab }, &.{ vocab, width }, &.{1}, &.{0}, &.{}, &.{});
+            defer cb.free(value);
+            break :product try roundBf16(cb, value);
+        };
         defer cb.free(product);
         const factor = @import("antfly_tile").fexpr.roundBf16Value(@sqrt(@as(f32, @floatFromInt(width))));
         const weighted = try scaled(cb, product, factor);
@@ -2382,6 +2428,33 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     const relative = @sqrt(squared_delta / squared_reference);
     std.debug.print("DiffusionGemma {s} first_logits relative_l2={d:.6}\n", .{ @tagName(cb.kind()), relative });
     try std.testing.expect(relative < 0.03);
+    if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_FULL_CONDITIONING")) |path| {
+        var signal_fixture = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, path);
+        defer signal_fixture.deinit();
+        var expected_signal = try signal_fixture.readTensor("soft_embeddings");
+        defer expected_signal.deinit();
+        var temperature = try signal_fixture.readTensor("temperature");
+        defer temperature.deinit();
+        try std.testing.expectEqual(@as(usize, 1), temperature.asFloat32().len);
+        const signal = try allocator.alloc(u16, reference.len);
+        defer allocator.free(signal);
+        for (reference, signal) |logit, *word| {
+            const rounded = @import("antfly_tile").fexpr.roundBf16Value(logit / temperature.asFloat32()[0]);
+            word.* = @truncate(@as(u32, @bitCast(rounded)) >> 16);
+        }
+        const start = clock.monotonicNs();
+        const projected = try model.projectSignal(cb, signal);
+        defer cb.free(projected);
+        try cb.synchronize();
+        const elapsed = clock.monotonicNs() - start;
+        const observed = try cb.toFloat32(projected, allocator);
+        defer allocator.free(observed);
+        try std.testing.expectEqual(expected_signal.asFloat32().len, observed.len);
+        var changed: usize = 0;
+        for (observed, expected_signal.asFloat32()) |x, y| changed += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
+        std.debug.print("full conditioning elements={d} differing_words={d} elapsed_ms={d}\n", .{ observed.len, changed, elapsed / std.time.ns_per_ms });
+        try std.testing.expectEqual(@as(usize, 0), changed);
+    }
     if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TEST_REPEAT_REFINEMENT")) {
         const begin = clock.monotonicNs();
         const repeated = try model.refine(cb, canvas.asInt64(), cache, null, null);
