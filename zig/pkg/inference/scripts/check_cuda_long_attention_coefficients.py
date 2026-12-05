@@ -25,13 +25,15 @@ from pathlib import Path
 from benchmark_cuda_gqa_decode_fused_prototype import Cuda, ptr, u32
 
 
-def check(cuda, artifact, baseline):
-    symbol = "antfly_gqa_attention_decode_turboquant_score_prework_serial_hd512_f32_v1"
+def check(cuda, artifact, baseline, width=512, mixed_sign=False):
+    symbol = (
+        f"antfly_gqa_attention_decode_turboquant_score_prework_serial_hd{width}_f32_v1"
+    )
     candidate = cuda.function(cuda.load_module(artifact), symbol)
     reference = (
         cuda.function(cuda.load_module(baseline), symbol) if baseline else candidate
     )
-    heads, kv_heads, width, score_capacity = 16, 2, 512, 4096
+    heads, kv_heads, score_capacity = 16, 8 if width == 256 else 2, 4096
     pages, page_size = 50, 64
     physical_capacity = pages * page_size
     output_bytes = 4 * heads * width
@@ -51,13 +53,19 @@ def check(cuda, artifact, baseline):
             ),
         )
     )
+
+    # Include cancellation and small magnitudes in the second fixture. Both
+    # images receive the same F16 bit patterns and reversed physical page map.
+    def value_bits(i):
+        if mixed_sign:
+            row = i // (kv_heads * width)
+            return ((i * 31337 + i // 67) % 0x5800) | (((i ^ row) & 1) << 15)
+        return 0xB000 + (i * 131 + i // 991) % 1024
+
     values = upload(
         array(
             "H",
-            (
-                0xB000 + (i * 131 + i // 991) % 1024
-                for i in range(physical_capacity * kv_heads * width)
-            ),
+            (value_bits(i) for i in range(physical_capacity * kv_heads * width)),
         )
     )
     out = cuda.alloc(output_bytes)
@@ -89,7 +97,7 @@ def check(cuda, artifact, baseline):
                         width,
                         keys - 1,
                         0,
-                        0,
+                        1024 if width == 256 else 0,
                         keys,
                         kv_heads * width * 2,
                         pages,
@@ -104,7 +112,7 @@ def check(cuda, artifact, baseline):
             outputs, times = [], []
             for function, shared, poison in (
                 (reference, 0, 0x55),
-                (candidate, (2560 + 80) * 4, 0xAA),
+                (candidate, (1024 + 32 if width == 256 else 2560 + 80) * 4, 0xAA),
             ):
                 cuda.upload(out, bytes([poison]) * output_bytes)
 
@@ -125,11 +133,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifact", type=Path)
     parser.add_argument(
+        "--head-width",
+        type=int,
+        choices=(256, 512),
+        default=512,
+        help="256 exercises the 1024-key sliding window; 512 uses global attention",
+    )
+    parser.add_argument("--mixed-sign-values", action="store_true")
+    parser.add_argument(
         "--baseline", type=Path, help="Frozen CUDA artifact for serial execution"
     )
     args = parser.parse_args()
     cuda = Cuda(required_capability="12.1")
     try:
-        check(cuda, args.artifact, args.baseline)
+        check(
+            cuda, args.artifact, args.baseline, args.head_width, args.mixed_sign_values
+        )
     finally:
         cuda.close()

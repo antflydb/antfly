@@ -239,7 +239,34 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
     __syncthreads();
     float acc = 0.0f;
     if (lane < head_dim) {
-        for (unsigned int ki = key_start; ki < key_end; ++ki) {
+        unsigned int ki = key_start;
+        if (!Tiled && parallel && value_format == 2u && count >= 1024u) {
+            // Issue independent F16 row loads before the ordered FP32 recurrence.
+            constexpr unsigned int rows = 8u;
+            const unsigned int column = kv_head * head_dim + lane;
+            for (; key_end - ki >= rows; ki += rows) {
+                float values[rows], alpha[rows], beta[rows];
+                bool present[rows];
+#pragma unroll
+                for (unsigned int j = 0u; j < rows; ++j) {
+                    const unsigned int index = ki - key_start + j;
+                    const unsigned int physical = score_scratch[index];
+                    present[j] = physical != 0xffffffffu;
+                    alpha[j] = shared_alpha[index];
+                    beta[j] = shared_beta[index];
+                    if (present[j]) {
+                        const unsigned char* row = v + (size_t)physical * value_row_bytes;
+                        values[j] = termite_tq_f16_value(row, column);
+                    }
+                }
+#pragma unroll
+                for (unsigned int j = 0u; j < rows; ++j) {
+                    acc *= alpha[j];
+                    if (present[j]) acc += beta[j] * values[j];
+                }
+            }
+        }
+        for (; ki < key_end; ++ki) {
             const unsigned int physical_token = parallel ? score_scratch[ki - key_start] : termite_tq_physical_token(ki, block_table, block_count, page_size_tokens, physical_token_capacity);
             const bool valid = physical_token != 0xffffffffu;
             const unsigned int recurrence_index = ki - key_start;
