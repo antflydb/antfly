@@ -1,0 +1,4 @@
+mode,scope,tokens,vision_prefill_ms,decode_ms,wall_s,native_prefix,native_positions,pinned_prefix,pinned_positions
+split_off,off,512,6452,6975,17.4215,53,355,0,6
+split_both,both,512,6488,7000,17.6152,53,53,0,9
+ordered_off,off,512,6647,10146,20.8645,512,512,0,4
