@@ -1060,6 +1060,12 @@ fn checkOnDevice(fixture: []const u8, comptime compare: anytype) !void {
     if (comptime options.enable_cuda) {
         var compute = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.testing.init(allocator);
         defer compute.deinit();
+        // Hold the same vendor handle in both arms of the Q/K/V fixture.
+        // The ordinary test backend initializes without a source BF16 provider.
+        if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_BF16_QKV") != null and compute.bf16_blas == null) {
+            compute.bf16_blas = try @import("../ops/cuda/libraries.zig").Cublas.initWithLibrary(compute.ctx.stream, null);
+            try compute.bf16_blas.?.requireBf16();
+        }
         try compare(&compute.computeBackend(), fixture);
     } else if (comptime options.enable_metal) {
         const metal = @import("../ops/metal_compute.zig");
