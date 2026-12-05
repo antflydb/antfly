@@ -1,0 +1,29 @@
+{
+  "host": "glowworm",
+  "backend": "cuda",
+  "gpu": "NVIDIA GB10",
+  "build": "zig build antfly -Dcuda=true -Doptimize=ReleaseFast",
+  "executable_sha256": "c897ada8fee6c0cdd23b70744a03449229d6b88e4c88e1f97bc9cfc6f19280bc",
+  "runtime_revision": "f97476e847",
+  "source_note": "The compiled projector places two test-only first-layer capture calls in a different branch. Both calls are compile-time disabled in the ReleaseFast executable. The other 16 files match the revision byte for byte.",
+  "runtime_changes_since": "04756c5a7d",
+  "changed_source_sha256": {
+    "zig/pkg/inference/src/architectures/diffusion_gemma.zig": "22a2f129318407148d675fc67e177732ad5b38954a2db7ba3debd9af63d07694",
+    "zig/pkg/inference/src/architectures/diffusion_gemma_rotary.zig": "1340c667c0ad9301288536adf1063c5867799ca3efa4d1602e191ab1dd5d890a",
+    "zig/pkg/inference/src/architectures/diffusion_gemma_session.zig": "0663d2116eaf3d741af60cecaee381f7bbf7090c89f94506fdf8258c2565177c",
+    "zig/pkg/inference/src/architectures/diffusion_gemma_vision.zig": "d701316a3b60e7bd3417e6763211043e092f557fad72f5f86f9a215721ecd3cb",
+    "zig/pkg/inference/src/architectures/gemma4_projector.zig": "963b1b4f76a130a59c4550a185a72346f1718c8c5d45b73983cf4a1801465878",
+    "zig/pkg/inference/src/backends/metal_kernels.m": "6a78f135a2d7a61c86bb86d78e11cd51a8ef1ac9b3f14a60f34cd1a3d3a2d4d6",
+    "zig/pkg/inference/src/native_generate.zig": "02a0672cdf5f9fdc0d0b54130b31d58f51d0ae103e00ccc2f622927caaa95d10",
+    "zig/pkg/inference/src/ops/cuda/artifacts/inference_cuda_kernels.cu": "a5f7993177323f7bb3fc4b933738b8938f09bc85de688d1c433c3aa4a677db3f",
+    "zig/pkg/inference/src/ops/cuda/artifacts/inference_cuda_kernels.fatbin": "d850000a9637833c2335e0854dbbb891ac3c6159581f8bd62e80bf78a16f594d",
+    "zig/pkg/inference/src/ops/cuda/artifacts/inference_cuda_kernels.ptx": "bb77649a674b0146aefee8ba04abc4e532f032873c6a636c62162415ac533059",
+    "zig/pkg/inference/src/ops/cuda/artifacts/inference_cuda_kernels_sm89.cubin": "6fb78f3678892be48eb8eb7b1d6bd2c29584da6119d3d5b5bf8b15a1a721482c",
+    "zig/pkg/inference/src/ops/cuda/cuda_compute.zig": "d8a0c657e00a3d351f63c2af18583bdc38c7e0f0feb4853c72989eef30c1c212",
+    "zig/pkg/inference/src/ops/cuda/kernels.zig": "9f0bca631eee6237463f1d0ea463303fcb01087db43ddcb0e98724be8639f0f2",
+    "zig/pkg/inference/src/ops/kernel_geometry.zig": "9042ac217fe564ab3591f13aed635f14e49f3e44db90f2d63e087b5c80168a09",
+    "zig/pkg/inference/src/pipelines/block_diffusion.zig": "7e57fa89f920a594ad10485aeeca8473439a443f6c82a17c47a222b34c8b41ce",
+    "zig/pkg/inference/src/pipelines/gemma4_video.zig": "a74c2466d72d668aef238ab4c74fc96532d1471497308fa9e7e2267bc7511846",
+    "zig/pkg/inference/src/tile/families/native/cuda/attention_direct.cu": "facaf3b50e50cc94581ee90338857d57000fb8414e7082eaded7fc1b845e1760"
+  }
+}
