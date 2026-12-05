@@ -1,0 +1,34 @@
+{
+  "model": "google/diffusiongemma-26B-A4B-it",
+  "source_revision": "cd40195554d3cfcb56f34b9adfb66efc790ed5b6",
+  "device": "NVIDIA GB10",
+  "input": "red-yellow-green-blue.mp4",
+  "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+  "source_arithmetic": "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1",
+  "implementation_commit": "0f1592df13",
+  "same_input_replay": {
+    "source": "Native layer 26 output equals all 2654208 valid upstream values across four 24 x 24 grids. Append 54 zero rows per frame. Upstream weights are transposed token-major FP32 one-hot positions divided by nine. Multiply in FP32, publish the mean in BF16, scale by sqrt(1152), subtract and multiply source standardization vectors in FP32, and cast to BF16. Compare all 294912 standardized values after widening to F32.",
+    "matrix_shape": {
+      "batches": 4,
+      "valid_input_rows": 576,
+      "physical_input_rows": 630,
+      "valid_output_rows": 64,
+      "physical_output_rows": 70,
+      "hidden_size": 1152
+    },
+    "published_comparison": {
+      "batch4": {
+        "different_upstream": 0,
+        "different_native": 305,
+        "published_sha256": "e6ae8e432a975b5743d72f8ea395e37b260c6e847cb4288c2c6944a08b10ed28"
+      },
+      "per_image_gemm": {
+        "different_upstream": 305,
+        "different_native": 0,
+        "published_sha256": "b13a4701d4055a6b40e53c493ada35be5f01b4ab03f350ed8e4f274f044c4068"
+      },
+      "native_upstream_difference": 305
+    }
+  },
+  "native_qualification": {}
+}
