@@ -483,12 +483,19 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     try load_budget.configure(&draft_model_manager);
 
     generation.gemma4_mtp_debug_override = opts.debug_mtp;
-    try warmInitCudaBeforeLargeModelScan(opts.backend);
     debugGenerateSetup("load model begin dir={s}", .{opts.model_dir});
-    const model = model_manager.loadFromDir(opts.model_dir) catch |err| {
-        debugGenerateSetup("load model failed err={s}", .{@errorName(err)});
-        print("error: failed to load model {s} with backend {s}: {s}\n", .{ opts.model_dir, @tagName(opts.backend), @errorName(err) });
-        return err;
+    const model = load: {
+        // Retain the primary context until the loaded session has acquired it.
+        // Releasing the last reference here tears down the warmed CUDA device.
+        var warm_context = warmInitCudaBeforeLargeModelScan(opts.backend);
+        defer if (build_options.enable_cuda) {
+            if (warm_context) |*ctx| ctx.deinit();
+        };
+        break :load model_manager.loadFromDir(opts.model_dir) catch |err| {
+            debugGenerateSetup("load model failed err={s}", .{@errorName(err)});
+            print("error: failed to load model {s} with backend {s}: {s}\n", .{ opts.model_dir, @tagName(opts.backend), @errorName(err) });
+            return err;
+        };
     };
     debugGenerateSetup("load model done backend={s}", .{@tagName(model.session.backend())});
     const loaded_model_at = std.Io.Timestamp.now(io, .awake);
@@ -2456,14 +2463,12 @@ fn generateHelpRequested(args: []const []const u8) bool {
     return false;
 }
 
-fn warmInitCudaBeforeLargeModelScan(backend: BackendChoice) !void {
-    if (backend != .cuda) return;
-    if (!build_options.enable_cuda) return;
-    var ctx = cuda_context.CudaContext.initDefault() catch |err| {
+fn warmInitCudaBeforeLargeModelScan(backend: BackendChoice) ?(if (build_options.enable_cuda) cuda_context.CudaContext else void) {
+    if (!build_options.enable_cuda or backend != .cuda) return null;
+    return cuda_context.CudaContext.initDefault() catch |err| {
         std.log.err("CUDA warm init before model load failed: {s}", .{@errorName(err)});
-        return;
+        return null;
     };
-    ctx.deinit();
 }
 
 fn nanosToMillis(nanos: i128) u64 {

@@ -171,7 +171,12 @@ const GptConfig = @import("../models/gpt.zig").Config;
 /// stores a distinct output scale for each side of the layer.
 /// Borrow expert slices directly from the mapped GGUF. Each reference execution
 /// materializes only the matrices for the expert that is currently active.
+pub fn cudaResidentBf16ExpertSources() bool {
+    return @import("build_options").enable_cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE");
+}
+
 const ExpertMatrix = struct {
+    resident: ?CT = null,
     bytes: []const u8,
     mapping: ?[]const u8,
     fd: ?std.posix.fd_t,
@@ -180,7 +185,7 @@ const ExpertMatrix = struct {
     columns: u32,
     rows: u32,
 
-    fn init(store: stores.TensorStore, name: []const u8, columns: u32, rows: u32, experts: u32) !ExpertMatrix {
+    fn init(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, name: []const u8, columns: u32, rows: u32, experts: u32) !ExpertMatrix {
         const gguf = store.ggufFile() orelse return error.InvalidCheckpoint;
         const t = @import("../gguf/tensor_catalog.zig").Catalog.init(gguf).find(name) orelse return error.TensorNotFound;
         if (!std.mem.eql(u64, t.dimensions, &.{ columns, rows, experts })) return error.InvalidTensorShape;
@@ -188,7 +193,20 @@ const ExpertMatrix = struct {
         const bytes = store.ggufArtifactBytes() orelse return error.InvalidCheckpoint;
         const end = try std.math.add(u64, t.data_offset, length);
         if (end > bytes.len) return error.InvalidCheckpoint;
-        return .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .fd = store.streamedGgufDescriptor(), .file_offset = t.data_offset, .dtype = t.tensor_type, .columns = columns, .rows = rows };
+        var matrix: ExpertMatrix = .{ .bytes = bytes[@intCast(t.data_offset)..@intCast(end)], .mapping = store.ggufMappedArtifactBytes(), .fd = store.streamedGgufDescriptor(), .file_offset = t.data_offset, .dtype = t.tensor_type, .columns = columns, .rows = rows };
+        if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaResidentBf16ExpertSources() and
+            t.tensor_type == .known and t.tensor_type.known == .BF16)
+        {
+            const staging = if (matrix.fd != null) try allocator.alloc(u8, matrix.bytes.len) else null;
+            defer if (staging) |owned| allocator.free(owned);
+            const raw = if (staging) |owned| blk: {
+                try @import("../util/c_file.zig").readRegionFromFd(matrix.fd.?, owned, matrix.file_offset);
+                break :blk owned;
+            } else matrix.bytes;
+            const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            matrix.resident = try compute.uploadBf16Bank(raw);
+        }
+        return matrix;
     }
 
     fn projection(self: ExpertMatrix, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, expert: usize, experts: usize, part: usize, parts: usize) !CT {
@@ -197,6 +215,12 @@ const ExpertMatrix = struct {
         const rows = @divExact(self.rows, @as(u32, @intCast(parts)));
         const start = expert * stride + part * length;
         const shape = [2]i64{ rows, self.columns };
+        if (@import("build_options").enable_cuda) {
+            if (self.resident) |bank| {
+                const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+                return compute.widenBf16BankSlice(bank, start, &shape);
+            }
+        }
         // A positional read keeps the much larger expert bank out of this
         // process's mapped resident set.
         const staging = if (self.fd != null) try allocator.alloc(u8, length) else null;
@@ -293,9 +317,11 @@ pub const RoutedExperts = struct {
         errdefer cb.free(pre);
         const post = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.post_ffw_norm_2.weight", .{layer}), &.{width});
         errdefer cb.free(post);
+        const gate_up = try ExpertMatrix.init(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{layer}), width, try std.math.mul(u32, inner, 2), cfg.num_local_experts);
+        errdefer if (gate_up.resident) |bank| cb.free(bank);
         return .{
-            .gate_up = try ExpertMatrix.init(store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{layer}), width, try std.math.mul(u32, inner, 2), cfg.num_local_experts),
-            .down = try ExpertMatrix.init(store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{layer}), inner, width, cfg.num_local_experts),
+            .gate_up = gate_up,
+            .down = try ExpertMatrix.init(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_down_exps.weight", .{layer}), inner, width, cfg.num_local_experts),
             .experts = cfg.num_local_experts,
             .pre_norm = pre,
             .post_norm = post,
@@ -304,6 +330,8 @@ pub const RoutedExperts = struct {
     }
 
     pub fn deinit(self: RoutedExperts, cb: *const ops.ComputeBackend) void {
+        if (self.gate_up.resident) |bank| cb.free(bank);
+        if (self.down.resident) |bank| cb.free(bank);
         cb.free(self.pre_norm);
         cb.free(self.post_norm);
     }
@@ -339,7 +367,27 @@ pub const RoutedExperts = struct {
         const shape = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         const count = try std.math.mul(usize, routes.rows, routes.top_k);
         if (routes.rows == 0 or routes.top_k == 0 or shape[0] != routes.rows or shape[1] != width or routes.expert_ids.len != count or routes.route_weights.len != count) return error.InvalidShape;
-        for (routes.expert_ids) |expert| if (expert >= self.experts) return error.InvalidMoeConfig;
+        // Bucket route indices in their original order. Each projection and rank
+        // reduction then sees the same batch ordering as the router produced.
+        const ends = try allocator.alloc(usize, self.experts);
+        defer allocator.free(ends);
+        @memset(ends, 0);
+        for (routes.expert_ids) |expert| {
+            if (expert >= self.experts) return error.InvalidMoeConfig;
+            ends[expert] += 1;
+        }
+        var offset: usize = 0;
+        for (ends) |*end| {
+            const size = end.*;
+            end.* = offset;
+            offset += size;
+        }
+        const indices = try allocator.alloc(usize, count);
+        defer allocator.free(indices);
+        for (routes.expert_ids, 0..) |expert, index| {
+            indices[ends[expert]] = index;
+            ends[expert] += 1;
+        }
         const normalized = try arithmetic.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
         defer cb.free(normalized);
         const input = try cb.toFloat32(normalized, allocator);
@@ -351,17 +399,18 @@ pub const RoutedExperts = struct {
         defer allocator.free(result);
         @memset(result, 0);
         const round = @import("antfly_tile").fexpr.roundBf16Value;
-        for (0..self.experts) |expert| {
-            const selected = std.mem.countScalar(u32, routes.expert_ids, @intCast(expert));
+        for (input) |*value| value.* = round(value.*);
+        var begin: usize = 0;
+        for (ends, 0..) |end, expert| {
+            const positions = indices[begin..end];
+            begin = end;
+            const selected = positions.len;
             if (selected == 0) continue;
             if (control) |c| try c.check();
             const batch = try allocator.alloc(f32, try std.math.mul(usize, selected, width));
             defer allocator.free(batch);
-            var i: usize = 0;
-            for (routes.expert_ids, 0..) |id, r| {
-                if (id != expert) continue;
-                for (batch[i * width ..][0..width], input[r / routes.top_k * width ..][0..width]) |*dst, src| dst.* = round(src);
-                i += 1;
+            for (positions, 0..) |r, i| {
+                @memcpy(batch[i * width ..][0..width], input[r / routes.top_k * width ..][0..width]);
             }
             const gathered = try cb.fromFloat32Shape(batch, &.{ @intCast(selected), @intCast(width) });
             defer cb.free(gathered);
@@ -369,13 +418,11 @@ pub const RoutedExperts = struct {
             defer cb.free(output);
             const values = try cb.toFloat32(output, allocator);
             defer allocator.free(values);
-            i = 0;
-            for (routes.expert_ids, routes.route_weights, 0..) |id, weight, r| {
-                if (id != expert) continue;
+            for (positions, 0..) |r, i| {
+                const weight = routes.route_weights[r];
                 if (ranked) |buffer| {
                     for (buffer[r * width ..][0..width], values[i * width ..][0..width]) |*dst, v| dst.* = round(v) * weight;
                 } else for (result[r / routes.top_k * width ..][0..width], values[i * width ..][0..width]) |*dst, value| dst.* = round(dst.* + round(round(value) * weight));
-                i += 1;
             }
         }
         if (ranked) |buffer| {

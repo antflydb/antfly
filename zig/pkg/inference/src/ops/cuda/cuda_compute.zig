@@ -12226,6 +12226,36 @@ pub const CudaCompute = struct {
         return result;
     }
 
+    /// Keep an immutable BF16 weight bank on device across execution scopes.
+    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8) !CT {
+        if (bytes.len == 0 or bytes.len % @sizeOf(u16) != 0) return error.InvalidShape;
+        const count = bytes.len / @sizeOf(u16);
+        const shape = try dupeShape(self.allocator, &.{@intCast(count)});
+        errdefer self.allocator.free(shape);
+        var compact = try allocRetainedDeviceBuffer(self, bytes.len);
+        errdefer discardUnpublishedDeviceBuffer(self, &compact);
+        try copyFromHostTracked(self, compact, bytes);
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        return createTensorWithDType(self, compact, shape, count, .bf16);
+    }
+
+    /// Materialize just the selected contiguous rows with the same widening
+    /// kernel as upload16BitAsF32. The projection's downstream GEMM is unchanged.
+    pub fn widenBf16BankSlice(self: *CudaCompute, bank: CT, byte_offset: usize, dimensions: []const i64) !CT {
+        const source = tensorFromCt(bank);
+        const count = try elementCountFromShape(dimensions);
+        const length = try checkedMul(count, @sizeOf(u16));
+        if (source.dtype != .bf16 or byte_offset % @sizeOf(u16) != 0 or
+            byte_offset > source.buffer.len or length > source.buffer.len - byte_offset) return error.InvalidShape;
+        const shape = try dupeShape(self.allocator, dimensions);
+        errdefer self.allocator.free(shape);
+        var device = try allocRetainedDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
+        try self.scalar_clamp_kernel.widen16Bit(&self.ctx, source.buffer.ptr + byte_offset, device.ptr, count, true);
+        self.stats.launch_elementwise += 1;
+        return createTensor(self, device, shape, count);
+    }
+
     /// Upload compact F16/BF16 weights and widen exactly on device. The caller owns
     /// the returned F32 tensor; the source can be released when this returns.
     pub fn upload16BitAsF32(self: *CudaCompute, tensor: *const tensor_mod.Tensor) !CT {

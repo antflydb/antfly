@@ -193,11 +193,17 @@ pub const CheckpointMemory = struct {
         var expert: usize = 0;
         var streamed_bytes: usize = 0;
         var vocab: usize = 0;
+        const retain_experts = backend == .cuda and model.cudaResidentBf16ExpertSources();
         for (file.tensors) |t| {
             var size: usize = @sizeOf(f32);
             for (t.dimensions) |d| size = try std.math.mul(usize, size, std.math.cast(usize, d) orelse return error.InvalidTensorShape);
             if (std.mem.endsWith(u8, t.name, "_exps.weight")) {
                 if (t.dimensions.len != 3 or t.dimensions[2] == 0) return error.InvalidTensorShape;
+                if (retain_experts and t.tensor_type == .known and t.tensor_type.known == .BF16) {
+                    const bank_bytes = size / 2;
+                    dense = try std.math.add(usize, dense, bank_bytes);
+                    if (store.streamedGgufDescriptor() != null) largest_upload = @max(largest_upload, bank_bytes);
+                }
                 if (store.streamedGgufDescriptor() != null and
                     (std.mem.endsWith(u8, t.name, ".ffn_gate_up_exps.weight") or std.mem.endsWith(u8, t.name, ".ffn_down_exps.weight")))
                 {
