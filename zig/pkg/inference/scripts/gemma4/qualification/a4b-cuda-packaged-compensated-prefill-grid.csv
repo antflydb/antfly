@@ -1,0 +1,10 @@
+prompt,outputs,engine,reps,prefill_s,decode_s,wall_s,native_prefix,native_positions,pinned_prefix,pinned_positions
+29,16,packaged_off,3,0.085,0.202,4.2749,16,16,14,14
+29,16,packaged_both,3,0.088,0.201,4.1886,3,3,3,3
+29,16,pinned_llama,3,0.1864,0.204,4.0364,,,,
+870,128,packaged_off,3,0.518,1.733,6.142,128,128,51,52
+870,128,packaged_both,3,0.462,1.737,6.0419,51,52,128,128
+870,128,pinned_llama,3,0.4094,1.7409,5.5039,,,,
+3750,512,packaged_off,3,2.227,7.225,13.4776,512,512,17,493
+3750,512,packaged_both,3,1.535,7.224,12.7808,512,512,17,493
+3750,512,pinned_llama,3,1.2197,7.3555,12.3698,,,,

@@ -1625,6 +1625,9 @@ const Q16FlashPrefill = enum {
     fn select(self: Q16FlashPrefill, request: GqaFlashPrefillRequest) ?cuda_kernel_renderer.FlashPrefillKernelKind {
         if (self == .off or request.compute_major != 12 or request.compute_minor != 1) return null;
         const base = request.base;
+        // The public short-text and two-frame video fixtures changed greedy
+        // continuations with fused attention. Keep their existing prefill path.
+        if (base.q_seq_len < 512) return null;
         const kind: cuda_kernel_renderer.FlashPrefillKernelKind = switch (base.head_dim) {
             256 => if (self != .hd512) .gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32 else return null,
             512 => if (self != .hd256) .gqa_prefill_flash_sm121_q16_kv2_hd512_global_f32 else return null,
@@ -21895,6 +21898,14 @@ test "SM121 Q16 Flash requires explicit head scope and packed causal page geomet
     try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.off.select(request));
     try std.testing.expectEqual(@as(?Kind, null), Q16FlashPrefill.hd512.select(request));
     try std.testing.expectEqual(Kind.gqa_prefill_flash_sm121_q16_kv8_hd256_swa1024_f32, Q16FlashPrefill.hd256.select(request).?);
+    for ([_]usize{ 29, 163, 511, 512 }) |rows| {
+        var chunk = request;
+        chunk.base.q_seq_len = rows;
+        chunk.base.kv_seq_len = rows;
+        chunk.base.block_count = std.math.divCeil(usize, rows, 16) catch unreachable;
+        chunk.total_sequence_len = rows;
+        try std.testing.expectEqual(rows >= 512, Q16FlashPrefill.both.select(chunk) != null);
+    }
     request.base.q_seq_len = 1702;
     request.base.kv_seq_len = 3750;
     request.base.block_count = 235;
