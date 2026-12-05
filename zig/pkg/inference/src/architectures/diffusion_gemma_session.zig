@@ -109,9 +109,21 @@ test "DiffusionGemma resident video checks the real projector and MP4 before inf
     }
 }
 
+test "DiffusionGemma resident video checks the Metal projector weight lookup lifecycle" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var device = try Runtime(.metal).initDevice(a);
+    defer device.deinit(a);
+    try std.testing.expect(device.metal_hosted.weight_store.prefetch_initialized);
+    // An absent resident entry must return so the projector can load its GGUF tensor.
+    const cb = device.computeBackend();
+    try std.testing.expectError(error.MissingWeight, cb.getWeight("v.blk.0.attn_q.weight"));
+}
+
 pub fn Runtime(comptime backend_kind: backends.BackendType) type {
     const Device = switch (backend_kind) {
-        .metal => @import("../ops/metal_compute.zig").MetalCompute,
+        .metal => @import("../backends/compute_context.zig").BackendContext,
         .cuda => @import("../ops/cuda/cuda_compute.zig").CudaCompute,
         else => @compileError("unsupported diffusion device"),
     };
@@ -120,26 +132,31 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         allocator: std.mem.Allocator,
         store: stores.TensorStore,
         memory: diffusion.CheckpointMemory,
-        hosted: if (backend_kind == .metal) @import("../ops/gpu_hosted_store.zig").WeightStore else void,
         device: Device,
         weights: diffusion.model.TextModel,
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
         gate: std.atomic.Mutex = .unlocked,
 
+        fn initDevice(a: std.mem.Allocator) !Device {
+            return if (backend_kind == .metal) Device.init(a, .metal, null) else Device.init(a);
+        }
+
+        fn deinitDevice(self: *Self) void {
+            if (backend_kind == .metal) self.device.deinit(self.allocator) else self.device.deinit();
+        }
+
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
             const path = manifest.gguf_path orelse return error.MissingCheckpoint;
             const self = try a.create(Self);
             errdefer a.destroy(self);
             const gguf = try stores.GgufStore.initAbsolute(a, path);
-            self.* = .{ .allocator = a, .store = gguf.tensorStore(), .memory = undefined, .hosted = undefined, .device = undefined, .weights = undefined };
+            self.* = .{ .allocator = a, .store = gguf.tensorStore(), .memory = undefined, .device = undefined, .weights = undefined };
             self.store.preserveFileCacheOnDeinit();
             errdefer self.store.deinit();
             self.memory = try diffusion.CheckpointMemory.inspect(self.store, backend_kind);
-            if (backend_kind == .metal) self.hosted = .{ .allocator = a, .prefix = "", .lazy_weights = .empty };
-            errdefer if (backend_kind == .metal) self.hosted.lazy_weights.deinit(a);
-            self.device = if (backend_kind == .metal) try Device.init(a, &self.hosted, null) else try Device.init(a);
-            errdefer self.device.deinit();
+            self.device = try initDevice(a);
+            errdefer self.deinitDevice();
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.open(a, vision);
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
@@ -218,8 +235,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         fn close(ptr: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.weights.deinit(&self.device.computeBackend());
-            self.device.deinit();
-            if (backend_kind == .metal) self.hosted.lazy_weights.deinit(self.allocator);
+            self.deinitDevice();
             if (self.projector) |source| source.close();
             self.store.deinit();
             self.allocator.destroy(self);
