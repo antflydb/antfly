@@ -121,12 +121,26 @@ pub fn cudaFullConditioning() bool {
     return arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING");
 }
 
+/// Source GEMMs consume the checkpoint's BF16 words directly. Keep the tied
+/// embedding separate since it is also used by embedding lookup and conditioning.
+pub fn cudaCompactProjection(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "token_embd.weight")) return cudaFullConditioning();
+    if (!arithmetic.cudaEnabled() or !@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS")) return false;
+    if (std.mem.startsWith(u8, name, "self_cond_"))
+        return std.mem.eql(u8, name, "self_cond_gate.weight") or std.mem.eql(u8, name, "self_cond_up.weight") or std.mem.eql(u8, name, "self_cond_down.weight");
+    if (!std.mem.startsWith(u8, name, "blk.")) return false;
+    inline for (.{ ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight", ".ffn_gate_inp.weight" }) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return true;
+    }
+    return false;
+}
+
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
     var loaded = try source.getTensor(name);
     defer loaded.deinit();
     if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
-    if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning() and
-        loaded.tensor.dtype == .bf16 and std.mem.eql(u8, name, "token_embd.weight"))
+    if (@import("build_options").enable_cuda and cb.kind() == .cuda and shape.len == 2 and
+        loaded.tensor.dtype == .bf16 and cudaCompactProjection(name))
     {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const bank = try compute.uploadBf16Bank(loaded.tensor.data, null);

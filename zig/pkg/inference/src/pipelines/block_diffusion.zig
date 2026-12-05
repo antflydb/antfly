@@ -225,8 +225,9 @@ pub const CheckpointMemory = struct {
                 }
                 expert = @max(expert, size / @as(usize, @intCast(t.dimensions[2])));
             } else {
-                dense = try std.math.add(usize, dense, size);
                 const bf16 = t.tensor_type == .known and t.tensor_type.known == .BF16;
+                const compact = bf16 and backend == .cuda and t.dimensions.len == 2 and model.cudaCompactProjection(t.name);
+                dense = try std.math.add(usize, dense, if (compact) size / 2 else size);
                 // CUDA widens compact BF16 on-device. Metal initializes the
                 // token table directly in its final shared F32 allocation.
                 if (bf16 and backend == .cuda) compact_upload = @max(compact_upload, size / 2);
