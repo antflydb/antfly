@@ -1,0 +1,7 @@
+input,outputs,mode,load_ms,prefill_ms,decode_ms,wall_s,native_matching_ids,router_calls
+3750,1,default,2678,1416,0,4.67142,1,0
+3750,1,router,2581,1433,0,4.5508,1,120
+3750,1,router,2678,1437,0,4.66803,1,120
+3750,1,default,2580,1415,0,4.56609,1,0
+3750,1,default,2591,1406,0,4.52674,1,0
+3750,1,router,2575,1425,0,4.54358,1,120
