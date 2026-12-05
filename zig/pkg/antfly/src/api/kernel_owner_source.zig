@@ -178,6 +178,12 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
         }
     };
     try Fixture.query(&source, 1, a_path);
+    const warm_descriptor: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+    };
+    var inspection = try source.acquireDescriptorWithMode(1, "docs", a_path, warm_descriptor, true, .resident, .{});
+    defer inspection.deinit();
     var gate: Fixture = .{};
     source.test_apply_control_hooks = .{ .ptr = &gate, .in_recovery = Fixture.pause };
     defer source.test_apply_control_hooks = null;
@@ -212,7 +218,16 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
         },
     };
     try std.testing.expectError(error.SqlRelationOwnerUnavailable, source.validateNativeRoute(native_route));
+    // The inspection still excludes the warm query during configuration.
+    // It can publish completion and downgrade its pin before the other
+    // shard's physical open returns. Release the inspection after querying.
+    try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", a_path, warm_descriptor, .shared, .resident, .forQuery(.{})));
+    source.noteWholeCatalogReconciled(inspection.entry, null, .complete);
+    inspection.retain();
+    inspection.requestTransientRetirement();
+    inspection.downgrade();
     try Fixture.query(&source, 1, a_path);
+    inspection.deinit();
     // A's initial attempt saw a busy cold slot. A has since become warm,
     // and B now owns the slot before the retry registers a waiter.
     var retry = try source.acquireDescriptorAfterTransition(1, "docs", a_path, .{
@@ -957,8 +972,11 @@ pub const ProvisionedKernelOwnerSource = struct {
             return .{ .source = self.source, .entry = self.entry };
         }
 
+        // An active lease pins this entry. These updates change its admission
+        // flags under the state lock. Only final teardown needs lifecycle
+        // serialization with physical opens on other groups.
         fn downgrade(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             std.debug.assert(self.active and self.exclusive and self.entry.active_users == 1);
             self.entry.exclusive_active = false;
@@ -966,19 +984,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
 
         fn retireAfterConfigurationFailure(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             self.entry.retired = true;
             self.source.mutex.unlock();
         }
 
         fn requestTransientRetirement(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             if (!self.entry.resident) self.entry.transient_retirement_pending = true;
         }
 
         fn retain(self: *Lease) void {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             self.entry.resident = true;
             self.entry.transient_retirement_pending = false;
@@ -3896,7 +3914,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // degraded outcomes cannot release public admission. The periodic
         // full-table pass retries after the physical fence lifts.
         if (target_index_name != null or (state != .complete and state != .repair_pending)) return;
-        lock(&self.mutex);
+        lock(&self.mutex.state);
         entry.catalog_deferred = false;
         if (state == .complete and !entry.opened_for_historical_apply) entry.graph_replay_indexes_prepared = true;
         self.mutex.unlock();
@@ -4048,16 +4066,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return err;
         };
         if (configured == null) self.noteWholeCatalogReconciled(lease.entry, target_index_name, result.state);
-        if (advance_index_repair and result.restore_repair_pending == 0) {
-            if (configured == null) {
-                const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
-                lock(&self.mutex);
-                if (lease.entry.repair_target) |old| self.alloc.free(old);
-                lease.entry.repair_target = owned_target;
-                lease.entry.repair_configuration = result;
-                self.mutex.unlock();
-            }
-            if (lease.exclusive) lease.downgrade();
+        const advance_repair = advance_index_repair and result.restore_repair_pending == 0;
+        if (advance_repair and configured == null) {
+            const owned_target = if (target_index_name) |target| try self.alloc.dupe(u8, target) else null;
+            lock(&self.mutex.state);
+            if (lease.entry.repair_target) |old| self.alloc.free(old);
+            lease.entry.repair_target = owned_target;
+            lease.entry.repair_configuration = result;
+            self.mutex.unlock();
+        }
+        // Configuration and its admission flags are published. Keep the pin
+        // while reading status or advancing repair, but let queries share it.
+        if (lease.exclusive) lease.downgrade();
+        if (advance_repair) {
             var controls = RepairControlsBridge{ .options = repair_options };
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
             const added = result.indexes_added;
@@ -4070,7 +4091,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (repair.state == .complete and pending != 0) {
                 // Admission may have left cleanup/activation debt. Verify it
                 // under a new nonblocking structural lease on the next pass.
-                lock(&self.mutex);
+                lock(&self.mutex.state);
                 lease.entry.repair_configuration = null;
                 self.mutex.unlock();
                 result.state = .busy;
@@ -8708,7 +8729,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         group_id: u64,
         table_name: []const u8,
     ) void {
-        lock(&self.mutex);
+        lock(&self.mutex.state);
         defer self.mutex.unlock();
         for (self.entries.items) |entry| {
             if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
