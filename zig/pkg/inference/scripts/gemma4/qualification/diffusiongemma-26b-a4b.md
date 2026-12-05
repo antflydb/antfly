@@ -2,6 +2,8 @@
 
 The source is Google's BF16 safetensors checkpoint at revision `cd40195554d3cfcb56f34b9adfb66efc790ed5b6`. All eleven shards were downloaded and their SHA-256 digests matched the repository LFS objects. The index declares 51,647,562,456 tensor bytes, including the vision encoder and projector. [Model files](https://huggingface.co/google/diffusiongemma-26B-A4B-it/tree/cd40195554d3cfcb56f34b9adfb66efc790ed5b6)
 
+The BF16 first-refinement gate passes on both measured GPUs with their respective source-arithmetic options. On the NVIDIA GB10 the canonical native model matched all 67,108,864 FP32 logits bit-for-bit. On the Apple M4 Max the public CLI matched 256/256 argmaxes for its Paris chat and had relative L2 below 0.000001. [CUDA canonical checkpoint receipt](diffusiongemma-cuda-native-reference.json) · [Metal public CLI receipt](diffusiongemma-metal-public-first-pass.json)
+
 ## Weights
 
 On Glowworm, the converter and quantizer from llama.cpp diffusion branch revision `1093adc1d29917ea740f5bd21cde3e0d6bda3909` produced a BF16 text GGUF and a 14,449,414,400-byte Q4_0 text GGUF. The latter has SHA-256 `c46ebc69ee5fdaeeb13a1c94e765821988070277f21f31d3928d4c6845486a7f`. Conversion preserves the decoder self-conditioning MLP and the encoder's separate per-layer scalars. The GGUF reader reports architecture `diffusion-gemma`, 423 F32 tensors, 268 Q4_0 tensors and one Q6_K tensor. All 60 fused gate/up and down expert tensors are Q4_0. The self-conditioning gate/up matrices have GGUF dimensions [2816, 2112], the down matrix [2112, 2816] and the pre-norm [2816]. The original BF16 shards supply the vision weights. Runtime loading, task accuracy and performance are separate gates. [Converter](https://github.com/danielhanchen/llama.cpp/blob/1093adc1d29917ea740f5bd21cde3e0d6bda3909/conversion/diffusion_gemma.py)
@@ -884,3 +886,6 @@ ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT="$FIXTURE" \
   zig build test-inference-focused -Dcuda=true -Dpjrt=false -Doptimize=fast \
   '-Dtest-filter=DiffusionGemma whole text model first refinement'
 ```
+
+
+The production CUDA model repeated the canonical test using the single opt-in. All 67,108,864 FP32 logits matched Transformers bit-for-bit, including 256/256 matching argmaxes. Both arrays had SHA-256 `ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76`. The focused test exercised the real model loader, prompt cache and refinement method with native cuBLAS and Antfly CUDA kernels. The whole test process, including checkpoint loading and comparison, took 99.58 s and peaked at 5,378,924 KiB RSS. [Executable and numerical receipt](diffusiongemma-cuda-native-reference.json)
