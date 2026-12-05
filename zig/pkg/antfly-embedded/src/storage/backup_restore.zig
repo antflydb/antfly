@@ -863,15 +863,13 @@ fn copyNativeManifestArtifact(
     try restore.cancellation.check();
     const source_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ snapshot_path, artifact.path });
     defer alloc.free(source_path);
-    const materialized_path = if (artifact.role == .primary and physical_primary)
-        artifact.path["primary-lsm/".len..]
-    else
-        artifact.path;
-    const destination_root = if (artifact.role == .primary and !physical_primary)
-        logical_primary_root
-    else
-        staged_path;
-    const destination_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, materialized_path });
+    // Logical primary streams are imported into the live engine. All other
+    // artifacts already have a validated runtime-relative install path,
+    // including source-vectors beside the LSM and shared index acceleration.
+    const logical_stream = !physical_primary and artifact.role == .primary and
+        (std.mem.eql(u8, artifact.path, "store.bin") or std.mem.eql(u8, artifact.path, "change-journal.bin"));
+    const destination_root = if (logical_stream) logical_primary_root else staged_path;
+    const destination_path = try std.fs.path.join(alloc, &.{ destination_root, artifact.install_path });
     defer alloc.free(destination_path);
     backups_api.copyFileFromLocationVerifiedUsingIo(
         alloc,
