@@ -1,0 +1,38 @@
+{
+  "public_sha256": "e361575826d204afaa8aa8152b7541728db0bc4eeee666ae05cb269bdd42ac28",
+  "source_revision": "0caa6d2b856b21e65447f7135c9bd789d982dfd7",
+  "source_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "checkpoint_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "prompt_sha256": "22ae7bf63236240fc180213e0fe51ae5e0c68801afc6a55c1e1b13c01daac83e",
+  "short_prompt_sha256": "b9bae79fda914d2a8df934a0b326e460057130b08e511bfb2ede8db80bd096b6",
+  "llama_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+  "build": "zig build antfly -Doptimize=fast -Dmetal=true -j2 --summary all",
+  "chip": "Apple M4 Max",
+  "memory_bytes": 38654705664,
+  "controls": {
+    "short-default": {
+      "inputs": 29,
+      "outputs": 16,
+      "output_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+      "dispatch": ""
+    },
+    "short-profile": {
+      "inputs": 29,
+      "outputs": 16,
+      "output_sha256_le_i32": "c39aef3387111737b354ea80afa4e3e69487dae480b6686f460668bf7f5ef2a8",
+      "dispatch": "metal_a4b_long_prefill: enabled=0 admitted_chunk=29 effective_chunk=29"
+    },
+    "explicit-default": {
+      "inputs": 3750,
+      "outputs": 512,
+      "output_sha256_le_i32": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "dispatch": ""
+    },
+    "explicit-profile": {
+      "inputs": 3750,
+      "outputs": 512,
+      "output_sha256_le_i32": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "dispatch": "metal_a4b_long_prefill: enabled=0 admitted_chunk=256 effective_chunk=256"
+    }
+  }
+}
