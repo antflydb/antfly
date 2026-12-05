@@ -410,10 +410,11 @@ pub fn encodeProjectedVideoWithBudget(
     const max_video_batch = 4;
     var batch_capacity: usize = 1;
     if (session) |source| {
-        if (!cfg.direct_unified and cudaNativePlanSelected(cb)) {
+        const four_frames = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR");
+        if (!cfg.direct_unified and (cudaNativePlanSelected(cb) or (four_frames and compute.a4b_runtime != null))) {
             const patch_width = try std.math.mul(usize, cfg.patch_size, cfg.patch_size * 3);
             const bytes_per_patch = try std.math.mul(usize, patch_width, 2 * @sizeOf(f32));
-            var capacity: usize = if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR")) max_video_batch else 2;
+            var capacity: usize = if (four_frames) max_video_batch else 2;
             while (capacity >= 2) : (capacity /= 2) {
                 const patches = try std.math.mul(usize, cfg.maxPatchCount(), capacity);
                 const ingress_bytes = try std.math.mul(usize, patches, bytes_per_patch);
