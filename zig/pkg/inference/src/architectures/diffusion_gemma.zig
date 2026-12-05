@@ -2456,6 +2456,30 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
         var changed: usize = 0;
         for (observed, expected_signal.asFloat32()) |x, y| changed += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
         std.debug.print("full conditioning elements={d} differing_words={d} elapsed_ms={d}\n", .{ observed.len, changed, elapsed / std.time.ns_per_ms });
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TEST_SECOND_REFINEMENT")) {
+            var second_ids = try reader.readTensor("second_canvas_ids");
+            defer second_ids.deinit();
+            var second_source = try reader.readTensor("second_logits");
+            defer second_source.deinit();
+            const second = try model.refine(cb, second_ids.asInt64(), cache, projected, null);
+            defer cb.free(second);
+            const values = try cb.toFloat32(second, allocator);
+            defer allocator.free(values);
+            const want = second_source.asFloat32();
+            try std.testing.expectEqual(want.len, values.len);
+            var error_squared: f64 = 0;
+            var norm_squared: f64 = 0;
+            var different: usize = 0;
+            for (values, want) |x, y| {
+                different += @intFromBool(@as(u32, @bitCast(x)) != @as(u32, @bitCast(y)));
+                const delta = @as(f64, x) - y;
+                error_squared += delta * delta;
+                norm_squared += @as(f64, y) * y;
+            }
+            const second_relative = @sqrt(error_squared / norm_squared);
+            std.debug.print("second conditioned logits elements={d} differing_words={d} relative_l2={e}\n", .{ values.len, different, second_relative });
+            try std.testing.expect(second_relative < 0.03);
+        }
         try std.testing.expectEqual(@as(usize, 0), changed);
     }
     if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TEST_REPEAT_REFINEMENT")) {
