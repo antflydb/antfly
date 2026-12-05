@@ -745,3 +745,17 @@ The streamed reference accepts `--layer-output-dir` and `--layer-output-index` t
 #### Integrated public CUDA two-block repeat
 
 Glowworm ran the complete public binary at revision `79a8a88839` against the same BF16 LSM fixture and default refinement policy. It produced the same 45 prompt IDs, both 256-token blocks and all 2,457 visible bytes as the previous public run. It exited successfully at the 512-token length limit after 36 refinement passes. The first commit arrived at 265.157 s, and visible output grew from zero to 1,156 bytes. The second commit completed generation at 496.115 s. Whole-process wall time was 496.622 s and peak process RSS was 5,833,164 KiB. The product reported 30.537 s of prompt prefill, 444.291 s of refinement and 6.308 s of committed-block encoding. The two native timings are single runs under different host conditions. [Integrated binary, block hashes, streamed event boundaries and stage timings](diffusion-cuda-combined-public-two-block.json) · [Earlier public baseline](diffusion-cuda-public-cli-two-block.json)
+
+#### Same-device Metal first-refinement parity
+
+On the 11-token prompt and 256-position canvas, native Metal qualification arithmetic reached 256/256 argmax agreement with the pinned Transformers MPS reference. Relative L2 across 67,108,864 logits printed as 0.000000 against the existing 0.03 threshold. The model computed its own hidden states and routes. Passive comparisons measured zero relative error to nine decimal places across all 60 encoder/decoder layer outputs, and every one of 8,010 routing rows selected the same expert set.
+
+| Native configuration | Logit relative L2 | Argmax matches / 256 |
+|---|---:|---:|
+| Serving control | 0.227060 | 79 |
+| Joint source arithmetic through head RMS and softmax | 0.311357 | 170 |
+| Plus pairwise normalization of the eight selected probabilities | 0.187353 | 181 |
+| Plus packed expert gate/up projection | 0.273802 | 166 |
+| Plus singleton BF16 matrix-vector projection | 0.000000 | 256 |
+
+The last two measurements used the same binary. PyTorch's MPS grouped matrix multiply dispatches one-row expert groups to a vector kernel. On the layer-zero fixture, reproducing that accumulation order removed all remaining projection differences for the 19 encoder and nine decoder singleton experts. The full layer-zero comparison also covered 21 encoder and 62 decoder experts with multiple rows. The working configuration stages tensors through host memory for precision control. Serving performance and CUDA first-refinement parity remain separately measured. [Per-operation expert measurements](diffusiongemma-mps-first-expert-projections.csv) · [PyTorch grouped matrix multiplication](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/GroupedMMUtils.h) · [MPS vector kernel](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/mps/kernels/Gemv.h)
