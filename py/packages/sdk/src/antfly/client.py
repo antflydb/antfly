@@ -1767,7 +1767,6 @@ class AntflyClient:
         filter_query: dict[str, Any] | None = None,
         exclusion_query: dict[str, Any] | None = None,
         aggregations: dict[str, Any] | None = None,
-        facets: dict[str, Any] | None = None,
         embeddings: dict[str, Any] | None = None,
         search_effort: float | None = None,
         fields: list[str] | None = None,
@@ -1807,7 +1806,6 @@ class AntflyClient:
             filter_query: Structured or full-text filter query
             exclusion_query: Structured or full-text exclusion query
             aggregations: Aggregation requests keyed by aggregation name
-            facets: Backwards-compatible alias for ``aggregations``
             embeddings: Pre-computed embeddings keyed by index name
             search_effort: Vector recall/latency tradeoff
             fields: Source fields to include
@@ -1840,11 +1838,8 @@ class AntflyClient:
             Generated ``QueryResponses`` model.
 
         Raises:
-            AntflyException: If the query fails or both ``aggregations`` and
-                ``facets`` are supplied.
+            AntflyException: If the query fails.
         """
-        if aggregations is not None and facets is not None:
-            raise AntflyException("query accepts either aggregations or facets, not both")
         encoded_graph_queries = _serialize_graph_queries(graph_queries) if graph_queries is not None else None
 
         body: dict[str, Any] = {}
@@ -1860,7 +1855,7 @@ class AntflyClient:
             "filter_prefix": filter_prefix,
             "filter_query": filter_query,
             "exclusion_query": exclusion_query,
-            "aggregations": aggregations if aggregations is not None else facets,
+            "aggregations": aggregations,
             "embeddings": embeddings,
             "search_effort": search_effort,
             "fields": fields,

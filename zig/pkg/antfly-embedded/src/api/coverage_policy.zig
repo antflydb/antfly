@@ -73,9 +73,11 @@ pub fn parse(value: std.json.Value) !Policy {
     return error.InvalidCoveragePolicy;
 }
 
+pub const nested_embedding_retrieval_message = "use embedder.retrieval for query_input_type, document_input_type and query_instruction; replace a fixed Cohere input_type with both role fields";
+
 pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.UseNestedEmbeddingRetrieval => "put query_input_type, document_input_type and query_instruction under embedder.retrieval",
+        error.UseNestedEmbeddingRetrieval => nested_embedding_retrieval_message,
         error.UseTypedProducer => "replace producer_json with a producer object",
         error.UseTypedChunker => "replace chunker_json with a chunker object",
         error.UseEmbeddingSources => "use sources on the index and source_artifact_name on the embedding enrichment",
@@ -101,6 +103,10 @@ pub fn validateRecipeFields(value: std.json.Value) !void {
 
 fn validateEmbedderRetrieval(value: std.json.Value) !void {
     if (value != .object) return;
+    if (value.object.get("provider")) |provider| {
+        if (provider == .string and std.mem.eql(u8, provider.string, "cohere") and value.object.contains("input_type"))
+            return error.UseNestedEmbeddingRetrieval;
+    }
     inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
         if (value.object.contains(field)) return error.UseNestedEmbeddingRetrieval;
     }

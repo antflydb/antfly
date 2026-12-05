@@ -241,7 +241,7 @@ pub const Config = struct {
 pub fn parseConfigFromSlice(alloc: Allocator, raw: []const u8) !Config {
     const parsed = try json.parseFromSlice(openapi.EmbedderConfig, alloc, raw, .{});
     defer parsed.deinit();
-    return try configFromOpenApi(alloc, parsed.value);
+    return try newConfigFromOpenApi(alloc, parsed.value);
 }
 
 test "antfly model identity survives config admission cloning and serialization" {
@@ -267,7 +267,7 @@ test "antfly model identity survives config admission cloning and serialization"
 pub fn parseConfigFromValue(alloc: Allocator, value: json.Value) !Config {
     const parsed = try json.parseFromValue(openapi.EmbedderConfig, alloc, value, .{});
     defer parsed.deinit();
-    return try configFromOpenApi(alloc, parsed.value);
+    return try newConfigFromOpenApi(alloc, parsed.value);
 }
 
 pub fn stringifyAlloc(alloc: Allocator, cfg: Config) ![]u8 {
@@ -275,6 +275,13 @@ pub fn stringifyAlloc(alloc: Allocator, cfg: Config) ![]u8 {
     return try json.Stringify.valueAlloc(alloc, openApiFromConfig(cfg), .{});
 }
 
+fn newConfigFromOpenApi(alloc: Allocator, generated: openapi.EmbedderConfig) !Config {
+    if (generated.input_type != null and std.mem.eql(u8, generated.provider orelse "", "cohere"))
+        return error.UnsupportedEmbeddingRetrievalConfig;
+    return try configFromOpenApi(alloc, generated);
+}
+
+// Persisted recipes may still carry v0.3's fixed Cohere role.
 pub fn configFromOpenApi(alloc: Allocator, generated: openapi.EmbedderConfig) !Config {
     const provider_name = generated.provider orelse return error.InvalidEmbedderConfig;
     const cfg = Config{
@@ -455,7 +462,7 @@ test "embedder config rejects retrieval controls a provider would ignore" {
     const alloc = std.testing.allocator;
     const Case = struct { raw: []const u8, supported: bool };
     const cases = [_]Case{
-        .{ .raw = "{\"provider\":\"cohere\",\"model\":\"embed-v4.0\",\"input_type\":\"search_document\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = true },
+        .{ .raw = "{\"provider\":\"cohere\",\"model\":\"embed-v4.0\",\"input_type\":\"search_document\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = false },
         .{ .raw = "{\"provider\":\"gemini\",\"model\":\"gemini-embedding-001\",\"retrieval\":{\"query_input_type\":\"RETRIEVAL_QUERY\"}}", .supported = true },
         .{ .raw = "{\"provider\":\"vertex\",\"model\":\"gemini-embedding-001\",\"retrieval\":{\"document_input_type\":\"RETRIEVAL_DOCUMENT\"}}", .supported = true },
         .{ .raw = "{\"provider\":\"bedrock\",\"model\":\"cohere.embed-v4:0\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = true },

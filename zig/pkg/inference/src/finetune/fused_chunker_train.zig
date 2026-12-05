@@ -236,9 +236,7 @@ pub fn scheduleFreeAdamWStep(
     beta2: f32,
     epsilon: f32,
     weight_decay: f32,
-    warmup_steps: u32, // retained for API compatibility; no longer used internally
 ) void {
-    _ = warmup_steps;
     state.step += 1;
     const lr_t = lr;
     // Polyak mixing coefficient: c = min(β₁, 1/t). Decreases as 1/t so the
@@ -637,10 +635,10 @@ pub const FusedTrainer = struct {
             }
             applied_lr = lr;
             if (self.config.use_schedule_free) {
-                scheduleFreeAdamWStep(self.boundary_head.w1, self.grad_accum_w1, &self.sf_state_w1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-                scheduleFreeAdamWStep(self.boundary_head.b1, self.grad_accum_b1, &self.sf_state_b1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-                scheduleFreeAdamWStep(self.boundary_head.w2, self.grad_accum_w2, &self.sf_state_w2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-                scheduleFreeAdamWStep(self.boundary_head.b2, self.grad_accum_b2, &self.sf_state_b2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
+                scheduleFreeAdamWStep(self.boundary_head.w1, self.grad_accum_w1, &self.sf_state_w1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+                scheduleFreeAdamWStep(self.boundary_head.b1, self.grad_accum_b1, &self.sf_state_b1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+                scheduleFreeAdamWStep(self.boundary_head.w2, self.grad_accum_w2, &self.sf_state_w2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+                scheduleFreeAdamWStep(self.boundary_head.b2, self.grad_accum_b2, &self.sf_state_b2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
             } else {
                 try optimizers.step(self.optimizer, &self.optimizer_state, lr, "w1", self.boundary_head.w1, self.grad_accum_w1);
                 try optimizers.step(self.optimizer, &self.optimizer_state, lr, "b1", self.boundary_head.b1, self.grad_accum_b1);
@@ -942,10 +940,10 @@ pub const FusedTrainer = struct {
             }
             applied_lr = lr;
             if (self.config.use_schedule_free) {
-                scheduleFreeAdamWStep(self.boundary_head.w1, self.grad_accum_w1, &self.sf_state_w1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-                scheduleFreeAdamWStep(self.boundary_head.b1, self.grad_accum_b1, &self.sf_state_b1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-                scheduleFreeAdamWStep(self.boundary_head.w2, self.grad_accum_w2, &self.sf_state_w2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-                scheduleFreeAdamWStep(self.boundary_head.b2, self.grad_accum_b2, &self.sf_state_b2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
+                scheduleFreeAdamWStep(self.boundary_head.w1, self.grad_accum_w1, &self.sf_state_w1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+                scheduleFreeAdamWStep(self.boundary_head.b1, self.grad_accum_b1, &self.sf_state_b1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+                scheduleFreeAdamWStep(self.boundary_head.w2, self.grad_accum_w2, &self.sf_state_w2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+                scheduleFreeAdamWStep(self.boundary_head.b2, self.grad_accum_b2, &self.sf_state_b2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
             } else {
                 try optimizers.step(self.optimizer, &self.optimizer_state, lr, "w1", self.boundary_head.w1, self.grad_accum_w1);
                 try optimizers.step(self.optimizer, &self.optimizer_state, lr, "b1", self.boundary_head.b1, self.grad_accum_b1);
@@ -1197,10 +1195,10 @@ pub const FusedTrainer = struct {
         }
         _ = allocator;
         if (self.config.use_schedule_free) {
-            scheduleFreeAdamWStep(self.boundary_head.w1, self.grad_accum_w1, &self.sf_state_w1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-            scheduleFreeAdamWStep(self.boundary_head.b1, self.grad_accum_b1, &self.sf_state_b1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-            scheduleFreeAdamWStep(self.boundary_head.w2, self.grad_accum_w2, &self.sf_state_w2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
-            scheduleFreeAdamWStep(self.boundary_head.b2, self.grad_accum_b2, &self.sf_state_b2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay, self.config.warmup_steps);
+            scheduleFreeAdamWStep(self.boundary_head.w1, self.grad_accum_w1, &self.sf_state_w1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+            scheduleFreeAdamWStep(self.boundary_head.b1, self.grad_accum_b1, &self.sf_state_b1.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+            scheduleFreeAdamWStep(self.boundary_head.w2, self.grad_accum_w2, &self.sf_state_w2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
+            scheduleFreeAdamWStep(self.boundary_head.b2, self.grad_accum_b2, &self.sf_state_b2.?, lr, self.config.beta1, self.config.beta2, self.config.adam_epsilon, self.config.weight_decay);
         } else {
             try optimizers.step(self.optimizer, &self.optimizer_state, lr, "w1", self.boundary_head.w1, self.grad_accum_w1);
             try optimizers.step(self.optimizer, &self.optimizer_state, lr, "b1", self.boundary_head.b1, self.grad_accum_b1);

@@ -567,7 +567,12 @@ def test_v04_request_spellings(auth_api: AuthApi):
     )
     assert auth_api.get("/tables/ttl_test")["schema"]["ttl"]["duration"] == "1d"
     path = f"{auth_api.url}/tables/ttl_test/indexes"
-    for field in ("query_input_type", "document_input_type", "query_instruction"):
+    for field in (
+        "query_input_type",
+        "document_input_type",
+        "query_instruction",
+        "input_type",
+    ):
         response = auth_api.s.post(
             f"{path}/vectors",
             json={

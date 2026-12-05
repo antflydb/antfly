@@ -223,8 +223,6 @@ pub const CohereEmbedderConfig = struct {
     model: []const u8,
     /// The Cohere API key. Can also be set via COHERE_API_KEY environment variable.
     api_key: ?[]const u8 = null,
-    /// Legacy fixed input type applied to every embedding operation. When omitted, Antfly derives `search_query` for semantic searches and `search_document` for indexed documents. Prefer the role-specific fields under `retrieval`.
-    input_type: ?[]const u8 = null,
     /// How to handle inputs longer than the max token length.
     truncate: ?[]const u8 = null,
     retrieval: ?EmbeddingRetrievalConfig = null,
@@ -234,7 +232,6 @@ pub const CohereEmbedderConfig = struct {
         .{ "provider", "provider", false },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
-        .{ "input_type", "input_type", true },
         .{ "truncate", "truncate", true },
         .{ "retrieval", "retrieval", true },
     };
@@ -255,10 +252,6 @@ pub const CohereEmbedderConfig = struct {
         try jw.write(self.model);
         if (self.api_key) |value| {
             try jw.objectField("api_key");
-            try jw.write(value);
-        }
-        if (self.input_type) |value| {
-            try jw.objectField("input_type");
             try jw.write(value);
         }
         if (self.truncate) |value| {
