@@ -681,11 +681,28 @@ pub const DecoderAttentionWeights = struct {
         return decoderAttentionProjected(cb, query, prefix, canvas, self.output);
     }
 
+    // Exercise the checkpoint's BF16 Q/K/V source GEMM in the full native
+    // refinement fixture before changing the default numerical policy.
+    fn projectQkv(cb: *const ops.ComputeBackend, hidden: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
+        if (comptime @import("builtin").is_test) {
+            if (cb.kind() == .cuda and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_TEST_BF16_QKV", false)) {
+                return (try cb.tryBf16SourceOperation(&.{ .linear = .{
+                    .input = hidden,
+                    .weight = weight,
+                    .rows = rows,
+                    .width = width,
+                    .columns = columns,
+                } })) orelse error.SourceArithmeticUnavailable;
+            }
+        }
+        return publishBf16(cb, try cb.linearNoBias(hidden, weight, rows, width, columns));
+    }
+
     fn projectQuery(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, hidden: CT, position_offset: usize) !CT {
         const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
         if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
         const rows: usize = @intCast(shape[0]);
-        const q_raw = try publishBf16(cb, try cb.linearNoBias(hidden, self.q, rows, self.hidden_size, self.heads * self.dim));
+        const q_raw = try projectQkv(cb, hidden, self.q, rows, self.hidden_size, self.heads * self.dim);
         defer cb.free(q_raw);
         const q_rot = try self.normalizedRotary(cb, q_raw, self.q_norm, rows, self.heads, position_offset);
         defer cb.free(q_rot);
@@ -697,12 +714,12 @@ pub const DecoderAttentionWeights = struct {
         const shape = (try cb.tensorShapeFixed(2, hidden)) orelse return error.InvalidShape;
         if (shape[0] <= 0 or shape[1] != self.hidden_size) return error.InvalidShape;
         const rows: usize = @intCast(shape[0]);
-        const k_raw = try publishBf16(cb, try cb.linearNoBias(hidden, self.k, rows, self.hidden_size, self.kv_heads * self.dim));
+        const k_raw = try projectQkv(cb, hidden, self.k, rows, self.hidden_size, self.kv_heads * self.dim);
         defer cb.free(k_raw);
         const k_rot = try self.normalizedRotary(cb, k_raw, self.k_norm, rows, self.kv_heads, position_offset);
         defer cb.free(k_rot);
         // Global layers use the raw key projection as their value input.
-        const v_raw = if (self.v) |weight| try publishBf16(cb, try cb.linearNoBias(hidden, weight, rows, self.hidden_size, self.kv_heads * self.dim)) else k_raw;
+        const v_raw = if (self.v) |weight| try projectQkv(cb, hidden, weight, rows, self.hidden_size, self.kv_heads * self.dim) else k_raw;
         defer if (self.v != null) cb.free(v_raw);
         const v_heads = try cb.primReshape(v_raw, &.{ @intCast(rows * self.kv_heads), self.dim });
         defer cb.free(v_heads);

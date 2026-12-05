@@ -538,3 +538,21 @@ The same executable tried the existing BF16-dense/Q8_0-expert checkpoint with th
 The same final Metal executable admitted the 14,609,147,376-byte text-only BF16 model once memory pressure eased. The first Paris request returned HTTP 200 and `Paris` in 187.727 s including the load. A warm streaming request emitted one content event, `Paris`, at 86.741 s, then stop, usage and `[DONE]` at 86.744 s. A separate 512-token LSM request disconnected after its opening role event. A retry on the same worker returned `Paris` in 121.850 s. The connection close and successful retry were observed directly. The server exposed no cancellation reason specific to that request. The final request capped output at one token, returned empty visible text and reported `finish_reason=length`. The serving worker reached a lifetime peak physical footprint of 22,826,968,376 bytes (macOS `proc_pid_rusage` v4). [Per-request counts and timings](diffusiongemma-metal-resident-text-http.csv)
 
 The same-device replay on Glowworm uses the checkpoint's embedding rows for the 11 prompt and 256 canvas IDs. PyTorch CUDA computed layer 0 encoder prefix K/V, decoder Q/K/V, attention and the router directly, with TF32 disabled. Using BF16 matrix multiplication matched all 32,768 probabilities in the original Transformers CUDA router table bit-for-bit and all 2,048 selected memberships. Widening only Q/K/V dots to FP32 with BF16 publication changed one membership at each of positions 184, 209 and 211, at probability relative L2 0.003115. Retaining BF16 Q/K/V and widening downstream dots preserved all 256 selected sets at probability relative L2 0.002270. Widening all dots changed positions 19, 184 and 209. Peak process RSS was 1,559,680 KiB. The CUDA allocator peaked at 156,540,416 allocated and 180,355,072 reserved bytes. This isolates the first decoder router and leaves the 30-layer native first-logit criterion open. [Same-device projection controls](diffusiongemma-cuda-qkv-router-boundary.csv)
+
+The native fixture can select the shared CUDA BF16 source linear operation for Q/K/V with `ANTFLY_DIFFUSIONGEMMA_TEST_BF16_QKV=1`. The switch exists only in test builds. The candidate takes the same inputs and checkpoint weights as the packaged path and explicitly reports `SourceArithmeticUnavailable` if the backend declines. The full-attention value projection still shares its raw key result.
+
+After the public GPU suite, the following pair runs one autonomous 30-layer pass in each mode using the same focused CUDA test executable and unmodified Transformers CUDA fixture. Run from the package directory with `test_bin` pointing to the focused test executable built with the filter below, and `fixtures` pointing to the DiffusionGemma fixture directory. Each invocation has a five-minute time limit. A numerical failure returns a nonzero test status and prints the measured relative L2 and argmax agreement.
+
+```sh
+filter='DiffusionGemma whole text model first refinement'
+for mode in 0 1; do
+    status=0
+    env ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT="$fixtures/goal-cuda-router-first.safetensors" \
+        ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF="$fixtures/text-bf16.gguf" \
+        ANTFLY_DIFFUSIONGEMMA_TEST_BF16_QKV="$mode" \
+        timeout --kill-after=5s 300s "$test_bin" --test-filter "$filter" \
+        >"qkv-first-pass-$mode.log" 2>&1 || status=$?
+    echo "QKV mode $mode exited $status"
+    cat "qkv-first-pass-$mode.log"
+done
+```
