@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Capture a text first pass with upstream Transformers layers streamed from a BF16 GGUF."""
+"""Capture a text first pass with upstream Transformers layers and streamed BF16 weights."""
 
 import argparse
 import json
@@ -25,7 +25,6 @@ from capture_diffusiongemma_refinement import capture_layer_modules
 
 import numpy as np
 import torch
-from gguf import GGUFReader
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import DiffusionGemmaConfig
@@ -73,15 +72,33 @@ def as_bf16(tensor):
     raise ValueError(f"{tensor.name}: unsupported type {tensor.tensor_type.name}")
 
 
+def weight_reader(path):
+    if path.is_dir():
+        shards = json.loads((path / "model.safetensors.index.json").read_text())[
+            "weight_map"
+        ]
+
+        def read_checkpoint(_gguf_name, name):
+            with safe_open(path / shards[name], framework="pt") as shard:
+                return shard.get_tensor(name).to(torch.bfloat16)
+
+        return read_checkpoint
+
+    from gguf import GGUFReader
+
+    tensors = {t.name: t for t in GGUFReader(path, mode="c").tensors}
+    return lambda gguf_name, _name: as_bf16(tensors[gguf_name])
+
+
 @torch.inference_mode()
-def capture(config, tensors, ids, device, layer_output_dir=None, layer_index=None):
+def capture(config, weight, ids, device, layer_output_dir=None, layer_index=None):
     config._attn_implementation = "eager"
     config._experts_implementation = "grouped_mm"
     if any(t.ndim != 2 or t.shape[0] != 1 or t.dtype != torch.int64 for t in ids):
         raise ValueError("expected one unpadded int64 prompt and one canvas")
     if sum(t.numel() for t in ids) > config.sliding_window:
         raise ValueError("fixture exceeds the sliding window")
-    embedding = as_bf16(tensors["token_embd.weight"])
+    embedding = weight("token_embd.weight", "model.decoder.embed_tokens.weight")
     scale = torch.tensor(config.hidden_size**0.5, device=device, dtype=torch.bfloat16)
     hidden = [embedding[t].to(device) * scale for t in ids]
     hidden[1] = model.DiffusionGemmaRMSNorm(
@@ -113,12 +130,15 @@ def capture(config, tensors, ids, device, layer_output_dir=None, layer_index=Non
             decoder = model.DiffusionGemmaDecoderTextLayer(config, i)
         prefix = f"blk.{i}."
         state = {
-            name: as_bf16(tensors[prefix + TENSOR_NAMES[name]]).to(device)
+            name: weight(
+                prefix + TENSOR_NAMES[name], f"model.decoder.layers.{i}.{name}"
+            ).to(device)
             for name in decoder.state_dict()
         }
         decoder.load_state_dict(state, assign=True)
-        state["layer_scalar"] = as_bf16(
-            tensors[prefix + "enc_layer_output_scale.weight"]
+        state["layer_scalar"] = weight(
+            prefix + "enc_layer_output_scale.weight",
+            f"model.encoder.language_model.layers.{i}.layer_scalar",
         ).to(device)
         encoder.load_state_dict(state, assign=True)
         # Decoder layer i consumes only its own prefix KV. Interleaving the two
@@ -141,7 +161,12 @@ def capture(config, tensors, ids, device, layer_output_dir=None, layer_index=Non
 
     norm = model.DiffusionGemmaRMSNorm(config.hidden_size, config.rms_norm_eps)
     norm.load_state_dict(
-        {"weight": as_bf16(tensors["output_norm.weight"]).to(device)}, assign=True
+        {
+            "weight": weight("output_norm.weight", "model.decoder.norm.weight").to(
+                device
+            )
+        },
+        assign=True,
     )
     logits = torch.nn.functional.linear(norm(hidden[1]), embedding.to(device)).float()
     cap = config.final_logit_softcapping
@@ -187,7 +212,11 @@ def compare_native_logits(path, expected):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Directory containing config.json")
-    parser.add_argument("gguf", type=Path, help="Full BF16 DiffusionGemma text GGUF")
+    parser.add_argument(
+        "weights",
+        type=Path,
+        help="Full BF16 text GGUF or sharded Google checkpoint directory",
+    )
     parser.add_argument(
         "fixture",
         type=Path,
@@ -224,10 +253,9 @@ def main():
             ids = [reader.get_tensor(name) for name in names]
     if ids[1].numel() != config.canvas_length:
         parser.error("fixture must contain one complete canvas")
-    tensors = {t.name: t for t in GGUFReader(args.gguf, mode="c").tensors}
     logits = capture(
         config.text_config,
-        tensors,
+        weight_reader(args.weights),
         ids,
         torch.device(args.device),
         args.layer_output_dir,

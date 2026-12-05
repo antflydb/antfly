@@ -808,6 +808,8 @@ On the full autonomous 11-prompt-token, 256-canvas-token checkpoint, the warp so
 
 ### Public Metal CLI first refinement
 
+The streamed Transformers reference accepts Google's sharded checkpoint directory in place of the BF16 GGUF. It reads the original decoder weights and the separate encoder layer scalars one layer at a time. On Glowworm the 11-token CUDA control reproduced all 67,108,864 FP32 logits from a full-model Transformers forward byte-for-byte (SHA-256 `ed140d4382dabe4bf0d2dea0587ffbd6478cb8eaac5da970301a105c0851ad76`). To replay a public CUDA first pass from original weights, use the capture command below with `--device cuda:0` and pass the Google checkpoint directory as both the config and weight source.
+
 The public CLI can select the source-arithmetic provider for a single `antfly inference generate` invocation. Build the provider with the clang command above and set `provider` to the resulting absolute library path. Set `model_dir` to the native BF16 model directory, `config_dir` to the Google checkpoint configuration directory and `scratch` to a writable directory with space for both 256 MiB logit buffers. Run from the repository root with the Transformers MPS reference environment installed.
 
 ```sh
