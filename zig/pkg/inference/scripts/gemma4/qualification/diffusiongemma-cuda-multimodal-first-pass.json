@@ -1,0 +1,327 @@
+{
+  "model": "google/diffusiongemma-26B-A4B-it",
+  "checkpoint_revision": "cd40195554d3cfcb56f34b9adfb66efc790ed5b6",
+  "source_runtime_revision": "d913b652ee",
+  "capture_and_tests_revision": "a0f30737e7",
+  "device": "NVIDIA GB10",
+  "weight_format": "BF16 GGUF decoder and BF16 vision companion",
+  "vision_gguf_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "native_media_executable_sha256": "714fa60388db74d7bfba8190bcd09e9153f3a853c9de8d37574af414b585f9ea",
+  "upstream_row_control_executable_sha256": "c0fc1b8fa128fcddd3194ef09d7c2aa53bde82dccb0bda553e5823361a2536c5",
+  "logit_relative_l2_gate": 0.03,
+  "canvas_positions": 256,
+  "public_max_tokens": 128,
+  "inputs": {
+    "invoice": {
+      "conditioning": "real PNG bytes",
+      "prompt_positions": 287,
+      "projection_rows": 270,
+      "projection_width": 2816,
+      "reference_type": "pinned Transformers CUDA vision tower + layer-streamed native Transformers encoder/decoder modules",
+      "asset_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "vision_reference_sha256": "3635d5bc62c20c7dd5aa2988c496dc47d56498cd00acda0c67cbe183b46935ee",
+      "checkpoint_fixture_sha256": "790c4ce1d1fffa2bf6605c4792bfdc79ec43c75185e3ecb5d73b0475f80c4486",
+      "fixture_prompt_sha256_le_i64": "c5e2745aed3c5b9cfb2d8453bfa36b56d4276b4570328b2313055f5de0527462",
+      "fixture_canvas_sha256_le_i64": "a52940070ef9a7a3f1855bdea35c7ba01b8b7b30989154790f595b8b271219b1",
+      "fixture_logits_sha256_le_f32": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+      "native_projection_vs_cuda_reference": {
+        "relative_l2": 0.08887,
+        "elapsed_s": 10.08,
+        "peak_process_rss_kib": 1549344
+      },
+      "native_default": {
+        "elapsed_s": 77.82,
+        "peak_process_rss_kib": 5609524,
+        "count": 67108864,
+        "different_words": 66611106,
+        "max_abs": 7.735935211181641,
+        "relative_l2": 0.2651907748842181,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "3cdaa2d14da6d00dbd70212f226073a1b05608233d8ed035798b3863e8df1cdc",
+        "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "passed": false
+      },
+      "native_cuda_reference": {
+        "elapsed_s": 144.25,
+        "peak_process_rss_kib": 5569424,
+        "count": 67108864,
+        "different_words": 66597396,
+        "max_abs": 7.785752177238464,
+        "relative_l2": 0.25910919708452174,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "f360bf279829bde7c636d3156551acef593a747ba35cf7db0e6e7607adac00a8",
+        "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "passed": false
+      },
+      "native_cuda_reference_with_source_projector_rows": {
+        "elapsed_s": 111.68,
+        "peak_process_rss_kib": 5905152,
+        "count": 67108864,
+        "different_words": 66334273,
+        "max_abs": 6.427089512348175,
+        "relative_l2": 0.19257950664508508,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "534bd8461541d0a08e30878e6c78a09304301fa16c71478db5739c96aae47750",
+        "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "passed": false
+      },
+      "historical_cpu_target_default": {
+        "elapsed_s": 99.06,
+        "peak_process_rss_kib": 5146148,
+        "count": 67108864,
+        "different_words": 67001773,
+        "max_abs": 9.100915908813477,
+        "relative_l2": 0.3532818643437595,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "3cdaa2d14da6d00dbd70212f226073a1b05608233d8ed035798b3863e8df1cdc",
+        "reference_fp32_sha256": "e40afaff845966281b9e6e487e69a6ebef025da30d37477dcca3285ef0e9f31e",
+        "passed": false
+      },
+      "historical_cpu_target_cuda_reference": {
+        "elapsed_s": 109.48,
+        "peak_process_rss_kib": 5574524,
+        "count": 67108864,
+        "different_words": 66986912,
+        "max_abs": 7.96827244758606,
+        "relative_l2": 0.32062557955808957,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "f360bf279829bde7c636d3156551acef593a747ba35cf7db0e6e7607adac00a8",
+        "reference_fp32_sha256": "e40afaff845966281b9e6e487e69a6ebef025da30d37477dcca3285ef0e9f31e",
+        "passed": false
+      },
+      "verified_upstream_mask": {
+        "full_attention": {
+          "count": 82369,
+          "different": 0,
+          "different_visibility": 0
+        },
+        "sliding_attention": {
+          "count": 82369,
+          "different": 0,
+          "different_visibility": 0
+        }
+      }
+    },
+    "forward": {
+      "conditioning": "real MP4 bytes, four frames in playback order",
+      "prompt_positions": 307,
+      "projection_rows": 256,
+      "projection_width": 2816,
+      "reference_type": "reconstructed order-sensitive video reference using processor placeholders and per-frame CUDA vision tower rows in layer-streamed upstream modules",
+      "asset_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "vision_reference_sha256": "a363a0af3a3c33d05bc323311e2aa05c7196c3598e772f5e28043b40c1740f14",
+      "checkpoint_fixture_sha256": "78413474a155750dac6600806c040748ed4aa5dcf2de020ee595569dcb5fca99",
+      "fixture_prompt_sha256_le_i64": "f942d2d050c744ef583ac3eeb8fa99db5513145e71210d0fe8231cf127e61617",
+      "fixture_canvas_sha256_le_i64": "a52940070ef9a7a3f1855bdea35c7ba01b8b7b30989154790f595b8b271219b1",
+      "fixture_logits_sha256_le_f32": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+      "native_projection_vs_cuda_reference": {
+        "relative_l2": 0.104672,
+        "elapsed_s": 9.98,
+        "peak_process_rss_kib": 1551196
+      },
+      "native_cuda_reference": {
+        "elapsed_s": 102.03,
+        "peak_process_rss_kib": 6055488,
+        "count": 67108864,
+        "different_words": 66517897,
+        "max_abs": 13.848067998886108,
+        "relative_l2": 0.24535188855242918,
+        "argmax_matches": 253,
+        "actual_fp32_sha256": "997282a3937671369a36a2bacc8998dafa99b3ba8a62bb837f25b90f816e4edf",
+        "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "passed": false
+      },
+      "native_cuda_reference_with_source_projector_rows": {
+        "elapsed_s": 128.66,
+        "peak_process_rss_kib": 5426160,
+        "count": 67108864,
+        "different_words": 66211227,
+        "max_abs": 9.376782417297363,
+        "relative_l2": 0.18016448628439746,
+        "argmax_matches": 253,
+        "actual_fp32_sha256": "d2964da691cc5e8fb388d08073dfc58144c8a73590de090d38e317682d80474b",
+        "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "passed": false
+      },
+      "verified_upstream_mask": {
+        "full_attention": {
+          "count": 94249,
+          "different": 0,
+          "different_visibility": 0
+        },
+        "sliding_attention": {
+          "count": 94249,
+          "different": 0,
+          "different_visibility": 0
+        }
+      }
+    },
+    "reverse": {
+      "conditioning": "real MP4 bytes, four frames in playback order",
+      "prompt_positions": 307,
+      "projection_rows": 256,
+      "projection_width": 2816,
+      "reference_type": "reconstructed order-sensitive video reference using processor placeholders and per-frame CUDA vision tower rows in layer-streamed upstream modules",
+      "asset_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "vision_reference_sha256": "9216a8055289bea3c1ee88d106631961c27ad6d9741328e31c478708a88b3bd9",
+      "checkpoint_fixture_sha256": "c84c940bc3bfbf159fd09a91a51911035a62823cb7dbb8e807e7a02f2c763f40",
+      "fixture_prompt_sha256_le_i64": "f942d2d050c744ef583ac3eeb8fa99db5513145e71210d0fe8231cf127e61617",
+      "fixture_canvas_sha256_le_i64": "a52940070ef9a7a3f1855bdea35c7ba01b8b7b30989154790f595b8b271219b1",
+      "fixture_logits_sha256_le_f32": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+      "native_projection_vs_cuda_reference": {
+        "relative_l2": 0.104672,
+        "elapsed_s": 10.03,
+        "peak_process_rss_kib": 1551444
+      },
+      "native_cuda_reference_with_source_projector_rows": {
+        "elapsed_s": 120.12,
+        "peak_process_rss_kib": 5408696,
+        "count": 67108864,
+        "different_words": 66309420,
+        "max_abs": 12.87549403309822,
+        "relative_l2": 0.21434386151374193,
+        "argmax_matches": 252,
+        "actual_fp32_sha256": "452f423f588dbfc5bfbfbd1e1d841cb238e6aac1aaeb001493508c3b2f7c972b",
+        "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "passed": false
+      },
+      "verified_upstream_mask": {
+        "full_attention": {
+          "count": 94249,
+          "different": 0,
+          "different_visibility": 0
+        },
+        "sliding_attention": {
+          "count": 94249,
+          "different": 0,
+          "different_visibility": 0
+        }
+      }
+    }
+  },
+  "invoice_layer_zero": {
+    "input": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "hidden": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "raw_q": {
+      "elements": 1175552,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "raw_k": {
+      "elements": 587776,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "raw_v": {
+      "elements": 587776,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "q": {
+      "elements": 1175552,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "k": {
+      "elements": 587776,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "v": {
+      "elements": 587776,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "scores": {
+      "elements": 1317904,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "probs": {
+      "elements": 1317904,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "mixed": {
+      "elements": 1175552,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "attention": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "residual": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "router": {
+      "elements": 36736,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "shared": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "routed": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    "output": {
+      "elements": 808192,
+      "different_fp32_words": 0,
+      "different_values": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    }
+  },
+  "invoice_reference_cpu_vs_cuda": {
+    "argmax_matches": 256,
+    "relative_l2_against_cuda": 0.32722718111350013
+  }
+}
