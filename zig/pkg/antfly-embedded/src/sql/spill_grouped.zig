@@ -1296,3 +1296,44 @@ test "SQL sorted hot group checks cancellation inside one resident group" {
         }
     }
 }
+
+test "SQL sorted hot group throughput benchmark" {
+    if (std.c.getenv("ANTFLY_SQL_GROUP_CHECK_BENCH") == null) return;
+    const a = std.heap.smp_allocator;
+    const Hook = struct {
+        fn check(raw: *anyopaque) !void {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw));
+            if (cancel.load(.acquire)) return error.QueryCanceled;
+        }
+    };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for ([_]usize{ 1, 128 }) |groups| {
+        var samples: [9]i96 = undefined;
+        for (0..10) |trial| {
+            var manager: spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &cancel, .checkpoint = Hook.check };
+            defer manager.deinit();
+            var group = try Grouped.init(a, &manager, &.{.{ .kind = .count }}, 1, 16 << 20);
+            group.partitioned = false;
+            defer group.deinit();
+            for (0..4096) |i| {
+                const key = Datum.json(.{ .integer = @intCast(i % groups) });
+                try group.add(&.{key}, &.{key}, i);
+            }
+            try group.sort.finish();
+            const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            var count: usize = 0;
+            var out: std.heap.ArenaAllocator = .init(a);
+            defer out.deinit();
+            while (try group.next(out.allocator())) |result| {
+                try std.testing.expectEqual(@as(i64, @intCast(4096 / groups)), result.aggregates[0].value.integer);
+                count += 1;
+                _ = out.reset(.retain_capacity);
+            }
+            const end = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            try std.testing.expectEqual(groups, count);
+            if (trial != 0) samples[trial - 1] = @divTrunc(end - start, std.time.ns_per_us);
+        }
+        std.mem.sort(i96, &samples, {}, std.sort.asc(i96));
+        std.debug.print("GROUP_CHECK groups={d} rows=4096 median_us={d}\n", .{ groups, samples[4] });
+    }
+}

@@ -9954,7 +9954,7 @@ test "SQL ordered scalar groups keep the cut alive and stop after accepted HAVIN
     }
 }
 
-test "SQL constrained partition join preserves every row after shared allocation denial" {
+test "SQL constrained partition join preserves every row across shared memory limits" {
     const a = std.testing.allocator;
     var fixture: TestBackend = .{ .row_count = 2000 };
     var backend = fixture.coordinated();

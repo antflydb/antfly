@@ -787,3 +787,33 @@ test "privacy bulk Snappy copy tags remain byte identical to the scalar wire enc
         }
     }
 }
+
+test "controlled Snappy decode releases interrupted literal and copy blocks" {
+    const Check = struct {
+        calls: usize = 0,
+        stop_at: usize = std.math.maxInt(usize),
+        pub fn check(self: *@This()) !void {
+            self.calls += 1;
+            if (self.calls == self.stop_at) return error.QueryCanceled;
+        }
+    };
+    const a = std.testing.allocator;
+    const raw = try a.alloc(u8, 256 * 1024);
+    defer a.free(raw);
+    @memset(raw, 42);
+    var random = std.Random.DefaultPrng.init(7);
+    for ([_]bool{ false, true }) |literal| {
+        if (literal) random.random().bytes(raw);
+        const encoded = try encode(a, raw);
+        defer a.free(encoded);
+        var check: Check = .{};
+        const decoded = try decodeWithControl(a, encoded, &check);
+        defer a.free(decoded);
+        try std.testing.expectEqualSlices(u8, raw, decoded);
+        try std.testing.expect(check.calls >= 4);
+        check = .{ .stop_at = 2 };
+        try std.testing.expectError(error.QueryCanceled, decodeWithControl(a, encoded, &check));
+        check = .{};
+        try std.testing.expectError(error.CorruptInput, decodeWithControl(a, encoded[0 .. encoded.len - 1], &check));
+    }
+}

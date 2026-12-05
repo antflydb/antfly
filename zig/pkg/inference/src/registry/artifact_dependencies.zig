@@ -150,13 +150,24 @@ fn readBytes(bytes: []const u8, pos: *usize) ![]const u8 {
     return result;
 }
 
-fn externalLocation(bytes: []const u8, control: anytype) !?[]const u8 {
+// Nested protobuf payloads are slices of the same descriptor and visited in
+// wire order. Track distance without incrementing shared state on every tag.
+inline fn checkWirePosition(bytes: []const u8, pos: usize, control: anytype, next_check: *usize) !void {
+    if (@TypeOf(control) != void) {
+        const position = @intFromPtr(bytes.ptr + pos);
+        if (position >= next_check.*) {
+            try control.check();
+            next_check.* = position +| (8 * 1024);
+        }
+    }
+}
+
+fn externalLocation(bytes: []const u8, control: anytype, next_check: *usize) !?[]const u8 {
     var pos: usize = 0;
     var key: []const u8 = "";
     var value: []const u8 = "";
-    var fields: usize = 0;
-    while (pos < bytes.len) : (fields += 1) {
-        if (@TypeOf(control) != void and fields % 128 == 0) try control.check();
+    while (pos < bytes.len) {
+        try checkWirePosition(bytes, pos, control, next_check);
         const tag = try wire.readTag(bytes, &pos);
         if (tag.wire_type == .length_delimited) {
             const text = try readBytes(bytes, &pos);
@@ -167,12 +178,11 @@ fn externalLocation(bytes: []const u8, control: anytype) !?[]const u8 {
     return if (std.mem.eql(u8, key, "location")) value else null;
 }
 
-fn visit(paths: *Paths, filename: []const u8, bytes: []const u8, kind: Message, depth: usize, control: anytype) anyerror!void {
+fn visit(paths: *Paths, filename: []const u8, bytes: []const u8, kind: Message, depth: usize, control: anytype, next_check: *usize) anyerror!void {
     if (depth > 64) return error.OnnxGraphNestingTooDeep;
     var pos: usize = 0;
-    var fields: usize = 0;
-    while (pos < bytes.len) : (fields += 1) {
-        if (@TypeOf(control) != void and fields % 128 == 0) try control.check();
+    while (pos < bytes.len) {
+        try checkWirePosition(bytes, pos, control, next_check);
         const tag = try wire.readTag(bytes, &pos);
         if (tag.field == 0) return error.InvalidOnnxModel;
         if (tag.wire_type != .length_delimited) {
@@ -181,9 +191,9 @@ fn visit(paths: *Paths, filename: []const u8, bytes: []const u8, kind: Message, 
         }
         const payload = try readBytes(bytes, &pos);
         if (kind == .tensor and tag.field == 13) {
-            if (try externalLocation(payload, control)) |location| try paths.add(filename, location);
+            if (try externalLocation(payload, control, next_check)) |location| try paths.add(filename, location);
         } else if (childMessage(kind, tag.field)) |child| {
-            try visit(paths, filename, payload, child, depth + 1, control);
+            try visit(paths, filename, payload, child, depth + 1, control, next_check);
         }
     }
 }
@@ -195,7 +205,8 @@ pub fn onnx(allocator: std.mem.Allocator, filename: []const u8, bytes: []const u
 pub fn onnxWithControl(allocator: std.mem.Allocator, filename: []const u8, bytes: []const u8, control: anytype) !Paths {
     var paths: Paths = .{ .allocator = allocator };
     errdefer paths.deinit();
-    try visit(&paths, filename, bytes, .model, 0, control);
+    var next_check: usize = 0;
+    try visit(&paths, filename, bytes, .model, 0, control, &next_check);
     if (@TypeOf(control) != void) try control.check();
     return paths;
 }
@@ -249,4 +260,30 @@ test "artifact references reject traversal and malformed protobuf lengths" {
         try std.testing.expectError(error.InvalidModelArtifactPath, paths.add("onnx/model.onnx", path));
     }
     try std.testing.expectError(error.InvalidOnnxModel, onnx(allocator, "model.onnx", &.{ 0x3a, 0xff, 0xff, 0xff, 0xff, 0x7f }));
+}
+
+test "controlled artifact dependency reads preserve long tokens and unwind canceled parses" {
+    const Fixture = struct {
+        remaining: usize,
+        pub fn check(self: *@This()) !void {
+            if (self.remaining == 0) return error.Canceled;
+            self.remaining -= 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var json: std.Io.Writer.Allocating = .init(a);
+    defer json.deinit();
+    try json.writer.writeAll("{\"weight_map\":{\"");
+    try json.writer.splatByteAll('k', 48 * 1024);
+    try json.writer.writeAll("\":\"data.safetensors\"}}");
+    var control: Fixture = .{ .remaining = 100 };
+    var paths = try safetensorsWithControl(a, "sub/model.index.json", json.written(), &control);
+    defer paths.deinit();
+    try std.testing.expect(paths.items.contains("sub/data.safetensors"));
+    control.remaining = 2;
+    try std.testing.expectError(error.Canceled, safetensorsWithControl(a, "index.json", json.written(), &control));
+
+    const graph: [8192][4]u8 = @splat(.{ 0x3a, 2, 0x0a, 0 });
+    control.remaining = 2;
+    try std.testing.expectError(error.Canceled, onnxWithControl(a, "model.onnx", std.mem.asBytes(&graph), &control));
 }

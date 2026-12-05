@@ -19,7 +19,7 @@ const Control = struct {
     }
 };
 
-const Kind = enum { snappy_copy, snappy_literal, safetensors, onnx };
+const Kind = enum { snappy_copy, snappy_literal, safetensors, onnx, onnx_nested };
 
 fn run(comptime kind: Kind, input: []const u8, control: *Control, checked: bool) !void {
     try control.check();
@@ -30,12 +30,12 @@ fn run(comptime kind: Kind, input: []const u8, control: *Control, checked: bool)
             std.mem.doNotOptimizeAway(output.ptr);
             try std.testing.expectEqual(@as(usize, 16 << 20), output.len);
         },
-        .safetensors, .onnx => {
-            var paths = if (kind == .onnx)
+        .safetensors, .onnx, .onnx_nested => {
+            var paths = if (kind != .safetensors)
                 if (checked) try dependencies.onnxWithControl(a, "model.onnx", input, control) else try dependencies.onnx(a, "model.onnx", input)
             else if (checked) try dependencies.safetensorsWithControl(a, "model.index.json", input, control) else try dependencies.safetensors(a, "model.index.json", input);
             defer paths.deinit();
-            try std.testing.expectEqual(@as(u32, if (kind == .onnx) 0 else 1), paths.items.count());
+            try std.testing.expectEqual(@as(u32, if (kind != .safetensors) 0 else 1), paths.items.count());
         },
     }
     try control.check();
@@ -83,4 +83,42 @@ test "execution boundary benchmark" {
     // Repeated protobuf metadata fields, without model weight payloads.
     for (0..bytes.len / 8) |i| bytes[i * 2 ..][0..2].* = .{ 8, 1 };
     try compare(.onnx, bytes[0 .. bytes.len / 4]);
+    // Nested graph/node metadata exercises the same checkpoint cadence across messages.
+    for (0..bytes.len / 16) |i| bytes[i * 4 ..][0..4].* = .{ 0x3a, 2, 0x0a, 0 };
+    try compare(.onnx_nested, bytes[0 .. bytes.len / 4]);
+}
+
+test "execution boundary benchmark on local model descriptors" {
+    var control: Control = .{};
+    inline for (.{ "ANTFLY_BENCH_ONNX", "ANTFLY_BENCH_SAFETENSORS" }, 0..) |env, index| {
+        if (std.c.getenv(env)) |path_z| {
+            const path = std.mem.span(path_z);
+            const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(512 << 20));
+            defer a.free(input);
+            const name = std.fs.path.basename(path);
+            var reference = if (index == 0) try dependencies.onnx(a, name, input) else try dependencies.safetensors(a, name, input);
+            defer reference.deinit();
+            var samples: [2][9]i96 = undefined;
+            for (0..10) |trial| for (0..2) |order| {
+                const variant = (trial + order) % 2;
+                const start = now();
+                var paths = if (index == 0)
+                    if (variant == 0) try dependencies.onnx(a, name, input) else try dependencies.onnxWithControl(a, name, input, &control)
+                else if (variant == 0) try dependencies.safetensors(a, name, input) else try dependencies.safetensorsWithControl(a, name, input, &control);
+                defer paths.deinit();
+                const end = now();
+                try std.testing.expectEqual(reference.items.count(), paths.items.count());
+                var keys = paths.items.keyIterator();
+                while (keys.next()) |key| try std.testing.expect(reference.items.contains(key.*));
+                if (trial > 0) samples[variant][trial - 1] = @divTrunc(end - start, std.time.ns_per_us);
+            };
+            for (&samples) |*times| std.mem.sort(i96, times, {}, std.sort.asc(i96));
+            std.debug.print("descriptor name={s} bytes={} paths={} baseline_us={d} checked_us={d}\n", .{ name, input.len, reference.items.count(), samples[0][4], samples[1][4] });
+        }
+    }
+}
+
+test {
+    _ = snappy;
+    _ = dependencies;
 }

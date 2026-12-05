@@ -2709,6 +2709,7 @@ const StatefulDistributedShuffleEngine = struct {
                     worker_group_id,
                     err,
                 });
+                try self.ctx.ensureExecutionDeadline();
                 last_err = err;
                 try state.worker_attempts.append(self.alloc, .{
                     .partition_index = partition_index,
@@ -2782,6 +2783,7 @@ const StatefulDistributedShuffleEngine = struct {
                 body,
                 try internalTransportTimeoutMs(self.ctx),
             ) catch |err| {
+                try self.ctx.ensureExecutionDeadline();
                 if (err == error.JoinWorkerOwnedLocally) {
                     var local_result = executeJoinFinalizeWorkerLocal(
                         self.ctx,
@@ -2830,6 +2832,7 @@ const StatefulDistributedShuffleEngine = struct {
                 try coordinator.finalizeResult(self.alloc, self.job_store, &result, finalizer_group_id, attempt, false);
                 return result;
             }
+            try self.ctx.ensureExecutionDeadline();
             try coordinator.recordAttempt(self.alloc, finalizer_group_id, false);
             coordinator.noteFailedOwner(finalizer_group_id);
         }
@@ -2863,6 +2866,8 @@ const StatefulDistributedShuffleEngine = struct {
             self.join.right_table,
             fallback_body,
         );
+        errdefer result.deinit(self.alloc);
+        try self.ctx.ensureExecutionDeadline();
         try coordinator.finalizeResult(
             self.alloc,
             self.job_store,
@@ -2881,6 +2886,7 @@ const StatefulDistributedShuffleEngine = struct {
         left_fields: []const std.json.Value,
     ) !JoinPartitionExecutionResult {
         try self.applyRightJoinFinalizerCompletionAlloc(result, left_fields);
+        try self.ctx.ensureExecutionDeadline();
         try lifecycle.finalizeSucceeded(result, self.plan.shuffle_partitions);
         const completed = result.*;
         result.* = undefined;
@@ -3700,6 +3706,7 @@ fn dispatchJoinPartitionToWorker(
         };
     }
 
+    try ctx.ensureExecutionDeadline();
     return try executeJoinPartitionWorkerLocal(ctx, job_store, alloc, source, worker_group_id, join.right_table, body);
 }
 
@@ -9875,4 +9882,45 @@ test "distributed join rejects a delayed socket worker reply after the original 
     };
     try Fixture.runMode(.cancel);
     try Fixture.runMode(.timeout);
+}
+
+test "distributed join rejects a delayed partition and finalizer before recording success" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        cancel: std.atomic.Value(bool) = .init(false),
+        calls: usize = 0,
+        fn reply(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: ?u32) !?query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.cancel.store(true, .release);
+            return .{ .json = try alloc.dupe(u8, "{}") };
+        }
+    };
+    var fixture: Fixture = .{};
+    var store = JoinJobStore.init(a, .{});
+    defer store.deinit();
+    const engine: StatefulDistributedShuffleEngine = .{
+        .ctx = .{
+            .ptr = &fixture,
+            .cancellation = CancellationToken.fromAtomic(&fixture.cancel),
+            .vtable = &.{ .acquire_planning = undefined, .execute_plain_query = undefined, .execute_query_dispatch = undefined, .build_owned_search_request = undefined, .ensure_foreign_registry = undefined },
+        },
+        .alloc = a,
+        .job_store = &store,
+        .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .join_partition_group_local_with_timeout = Fixture.reply, .join_finalize_group_local_with_timeout = Fixture.reply } },
+        .join = .{ .right_table = @constCast("right"), .left_field = @constCast("id"), .right_field = @constCast("id") },
+        .left_hits = &.{},
+        .appended_left_field = false,
+        .plan = .{ .shuffle_partitions = 1 },
+    };
+    var state = StatefulShufflePartitionState.init(a);
+    defer state.deinit(a);
+    try std.testing.expectError(error.Cancelled, engine.dispatchPartitionAcrossWorkers(null, 0, 1, &.{1}, &.{}, &state));
+    try std.testing.expectEqual(@as(usize, 0), state.worker_attempts.items.len);
+    fixture.cancel.store(false, .release);
+    var coordinator: StatefulShuffleFinalizerState = .{ .stable_job_id = 1, .durable = false, .durable_job_id = null, .previous_owner_group_id = null, .execution_mode = .transient };
+    defer coordinator.deinit(a);
+    try std.testing.expectError(error.Cancelled, engine.tryRemoteFinalizerAlloc(&coordinator, 1, &.{1}, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), coordinator.finalizer_attempts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
 }

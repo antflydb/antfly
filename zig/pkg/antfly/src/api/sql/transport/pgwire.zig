@@ -2770,12 +2770,17 @@ const OwnedRead = struct {
             if (state.metadata.failed or state.terminal != null) return error.SqlTransactionNotActive;
             self.native_adapter.active_subtransaction = state.current_subtransaction;
         }
+        const revision = self.authority.credential.readRevision();
         try self.checkPageAccess(alloc, request);
-        var page = try self.stream.nextBatch(limit);
+        return self.publishPage(alloc, request, revision, try self.stream.nextBatch(limit));
+    }
+
+    fn publishPage(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, revision: ReadRevision, pulled: Pull.BatchPage) !wire.StreamPage {
+        var page = pulled;
         errdefer page.deinit();
         // Pulling a page can wait on spill or a remote source. Revalidate
         // while the page is still owned here, before exposing any cells.
-        try self.checkPageAccess(alloc, request);
+        try self.checkPagePublication(alloc, request, revision);
         const owner = try alloc.create(PageOwner);
         owner.* = .{ .alloc = alloc, .page = page };
         return .{ .exhausted = page.exhausted, .result = .{
@@ -2786,6 +2791,30 @@ const OwnedRead = struct {
         } };
     }
 
+    fn checkPagePublication(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, revision: ReadRevision) !void {
+        try self.authority.request.check();
+        try request.check();
+        try self.validateViewBindings(alloc, request);
+        const credential = self.authority.credential;
+        if (self.adapter.server.cfg.user_manager != credential.manager) return error.Unauthorized;
+        // Only plain native grants and filters share this revision. Views,
+        // SQL privileges and trusted identities retain their own authorities.
+        const native_only = for (self.policies) |policy| {
+            if (policy.sql_authorization != null or policy.authority_table != null) break false;
+        } else true;
+        if (native_only and self.view_authorities.len == 0 and credential.trusted_identity == null and
+            credential.manager != null and
+            std.meta.eql(revision, credential.readRevision()))
+        {
+            try credential.validate();
+            // A serving owner's row policies and transaction tenure can
+            // change independently of native grants, including on older owners.
+            try self.checkRetainedPage(alloc, request);
+            if (std.meta.eql(revision, credential.readRevision())) return;
+        }
+        try self.checkPageAccess(alloc, request);
+    }
+
     fn checkPageAccess(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
         try self.authority.request.check();
         try request.check();
@@ -2794,9 +2823,14 @@ const OwnedRead = struct {
         for (self.view_authorities) |value| try @import("../execution/read_authority.zig").validateGrants(alloc, value);
         try self.validateSqlPolicies(alloc, request, fresh);
         try validatePolicies(alloc, &fresh, self.identity.?, self.policies);
+        try self.checkRetainedPage(alloc, request);
+    }
+
+    fn checkRetainedPage(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
         var attached = request;
         attached.session_id = self.session_id;
         if (self.retained) |*retained| try retained.check(alloc, self.authority.credential, attached, false);
+        try self.authority.request.check();
         try request.check();
     }
 
@@ -4240,6 +4274,27 @@ fn normalizeParameters(alloc: std.mem.Allocator, input: []const std.json.Value, 
     }
     if (request) |req| try req.check();
     return normalized orelse input;
+}
+
+test "SQL pgwire datetime parameter conversion honors cancellation after partial progress" {
+    const Fixture = struct {
+        threadlocal var checks: usize = 0;
+        fn check(_: ?*anyopaque) std.Io.Cancelable!void {
+            checks += 1;
+            if (checks == 2) return error.Canceled;
+        }
+    };
+    Fixture.checks = 0;
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.checkCancel = Fixture.check;
+    io.vtable = &vtable;
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const request: wire.Request = .{ .statement = "", .limit = 1, .io = io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &cancel };
+    const input: [65]std.json.Value = @splat(.{ .integer = 1 });
+    const types: [65]wire.Type = @splat(.datetime);
+    try std.testing.expectError(error.Canceled, normalizeParameters(std.testing.allocator, &input, &types, request));
+    try std.testing.expectEqual(@as(usize, 2), Fixture.checks);
 }
 
 test "SQL pgwire datetime parameter conversion releases partial allocations" {
@@ -6475,6 +6530,42 @@ test "SQL pgwire native COPY originals stream PostgreSQL byte contracts over dur
     }
     // COPY uses the same per-page revocation fence as native SELECT cursors.
     const req: wire.Request = .{ .statement = "COPY usage_records TO STDOUT", .limit = 1, .io = std.testing.io, .deadline = .{ .clock = .awake, .raw = .{ .nanoseconds = std.math.maxInt(i96) } }, .cancel_requested = &canceled };
+    if (std.c.getenv("ANTFLY_PGWIRE_PAGE_CHECK_BENCH") != null) {
+        // Isolate the cost of repeating authority validation around a native
+        // batch. Setup, stream admission and protocol encoding are untimed.
+        var data: std.heap.ArenaAllocator = .init(a);
+        defer data.deinit();
+        const rows = try data.allocator().alloc(local.storage_db_types.BatchWrite, 256);
+        for (rows, 0..) |*row, i| row.* = .{ .key = try std.fmt.allocPrint(data.allocator(), "bench-{d}", .{i}), .value = "{\"id\":\"bench\",\"status\":\"open\"}" };
+        try db.batch(.{ .writes = rows });
+        for ([_]u32{ 1, 64 }) |size| {
+            var samples: [2][9]i96 = undefined;
+            for (0..10) |trial| for (0..2) |order| {
+                const variant = (order + trial) % 2;
+                const stream = (try OwnedRead.open(&adapter, a, credential, req)).?;
+                defer stream.close(stream.context);
+                const owner: *OwnedRead = @ptrCast(@alignCast(stream.context));
+                const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+                var count: usize = 0;
+                while (true) {
+                    var region: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
+                    defer region.deinit();
+                    const revision = credential.readRevision();
+                    try owner.checkPageAccess(region.allocator(), req);
+                    var batch = try owner.stream.nextBatch(size);
+                    defer batch.deinit();
+                    if (variant == 1) try owner.checkPagePublication(region.allocator(), req, revision);
+                    count += batch.values.len();
+                    if (batch.exhausted) break;
+                }
+                const elapsed = std.Io.Clock.awake.now(std.testing.io).nanoseconds - start;
+                try std.testing.expectEqual(rows.len + reference.value.rows.len, count);
+                if (trial > 0) samples[variant][trial - 1] = @divTrunc(elapsed, std.time.ns_per_us);
+            };
+            for (&samples) |*times| std.mem.sort(i96, times, {}, std.sort.asc(i96));
+            std.debug.print("PGWIRE_PAGE_CHECK page_size={d} pre_us={d} pre_post_us={d}\n", .{ size, samples[0][4], samples[1][4] });
+        }
+    }
     const retained = (try OwnedRead.open(&adapter, a, credential, req)).?;
     defer retained.close(retained.context);
     var page_arena: std.heap.ArenaAllocator = .init(a);
@@ -6485,7 +6576,12 @@ test "SQL pgwire native COPY originals stream PostgreSQL byte contracts over dur
         try std.testing.expectEqual(@as(usize, 2), first.result.rowCount());
         try std.testing.expect(!first.exhausted);
     }
+    const owner: *OwnedRead = @ptrCast(@alignCast(retained.context));
+    const revision = credential.readRevision();
+    const pending = try owner.stream.nextBatch(1);
+    try std.testing.expectEqual(@as(usize, 1), pending.values.len());
     try manager.removePermissionFromUser("copy-reader", "usage_records", .table);
+    try std.testing.expectError(error.Forbidden, owner.publishPage(page_arena.allocator(), req, revision, pending));
     try std.testing.expectError(error.Forbidden, retained.next(retained.context, page_arena.allocator(), req, 2));
 }
 
