@@ -759,3 +759,23 @@ On the 11-token prompt and 256-position canvas, native Metal qualification arith
 | Plus singleton BF16 matrix-vector projection | 0.000000 | 256 |
 
 The last two measurements used the same binary. PyTorch's MPS grouped matrix multiply dispatches one-row expert groups to a vector kernel. On the layer-zero fixture, reproducing that accumulation order removed all remaining projection differences for the 19 encoder and nine decoder singleton experts. The full layer-zero comparison also covered 21 encoder and 62 decoder experts with multiple rows. The working configuration stages tensors through host memory for precision control. Serving performance and CUDA first-refinement parity remain separately measured. [Per-operation expert measurements](diffusiongemma-mps-first-expert-projections.csv) · [PyTorch grouped matrix multiplication](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/GroupedMMUtils.h) · [MPS vector kernel](https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/mps/kernels/Gemv.h)
+
+Removing the layer and routing comparison readers and using the stock Metal backend reproduced all 256 argmaxes. The relative L2 was 1.214443665527166e-7, and the largest absolute difference was 3.814697265625e-6. The native FP32 logit buffer had SHA-256 `409e248eac928afecb55ddd58a81799b3537ac4cf5a124e1b829ecb34256d21a`. The reference logit buffer had SHA-256 `c1866cb9003937ad4ea1b9007720df574b1b89a7cac9e24362a023bf9c08a51a`. Of the 67,108,864 FP32 elements, 51,821,894 had different bit patterns.
+
+To run the native comparison, set `ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF` to the absolute BF16 checkpoint path and `ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT` to the absolute MPS fixture path. The fixture contains the prompt IDs, initial canvas IDs and expected first logits. The test opens the expected logits after model execution. Build the qualification provider from the repository root on Apple Silicon and run the standard focused inference test.
+
+```sh
+cd zig/pkg/inference
+mkdir -p .zig-cache
+clang++ -std=c++17 -O2 -fobjc-arc -dynamiclib \
+  -framework Foundation -framework Metal -framework MetalPerformanceShaders \
+  -framework MetalPerformanceShadersGraph scripts/gemma4/diffusiongemma_mps_reference.mm \
+  -o .zig-cache/libdiffusiongemma_reference.dylib
+export ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE="$PWD/.zig-cache/libdiffusiongemma_reference.dylib"
+zig build test-inference-focused -Doptimize=fast -Dmetal=true -Dpjrt=false \
+  -Dtest-filter='DiffusionGemma whole text model first refinement'
+```
+
+The provider is selected in the checkpoint qualification test. The model's serving configuration and the CUDA qualification continue to use their existing arithmetic. [Native arithmetic selection](../../../src/architectures/diffusion_gemma_mps_reference.zig) · [Metal qualification provider](../diffusiongemma_mps_reference.mm) · [Transformers reference capture](../capture_diffusiongemma_streamed_reference.py)
+
+The integrated qualifier reproduced the native and reference logit digests above from an independently linked executable. It completed in 74.60 s with 8,223,227,904 bytes peak RSS and 22,312,338,208 bytes peak physical footprint. These single-process measurements include model load and validation. A short, independent matrix probe briefly shared the device during this repeat.
