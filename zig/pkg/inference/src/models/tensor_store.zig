@@ -349,6 +349,19 @@ pub const TensorStore = struct {
         return if (store.mmap_region) |mapping| mapping.data else null;
     }
 
+    /// Borrow the canonical decoder mapping and its open descriptor together.
+    /// A projector-backed store still keeps the two GGUF files independent.
+    pub fn primaryGgufMapping(self: TensorStore) ?struct { bytes: []const u8, fd: std.posix.fd_t } {
+        const primary = if (self.vtable == &CompositeProjectorStore.vtable) blk: {
+            const composite: *CompositeProjectorStore = @ptrCast(@alignCast(self.ptr));
+            break :blk composite.primary.tensorStore();
+        } else self;
+        return .{
+            .bytes = primary.ggufMappedArtifactBytes() orelse return null,
+            .fd = primary.streamedGgufDescriptor() orelse return null,
+        };
+    }
+
     /// Borrow the opened GGUF on supported hosts for positional reads of streamed
     /// weights. The descriptor has the same lifetime and identity as the map.
     pub fn streamedGgufDescriptor(self: TensorStore) ?std.posix.fd_t {
@@ -1940,6 +1953,13 @@ test "open gguf checkpoint with its gemma4 audio projector from manifest" {
     const store = try openFromManifest(allocator, manifest);
     defer store.deinit();
     try expectMappedStorageInventory(store, allocator, primary.items.len + projector.items.len);
+    if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
+        const model = store.primaryGgufMapping() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u8, primary.items, model.bytes);
+        const alias = try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
+        defer std.posix.munmap(alias);
+        try std.testing.expectEqualSlices(u8, primary.items, alias);
+    }
     try std.testing.expectEqual(StoreKind.gguf, store.kind());
     try std.testing.expect(store.ggufFile() != null);
 

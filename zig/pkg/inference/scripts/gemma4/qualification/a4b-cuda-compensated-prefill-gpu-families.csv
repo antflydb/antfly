@@ -1,0 +1,7 @@
+family,launches,total_gpu_ms
+combine_experts,60,48.675
+global_fused_attention,10,62.921
+local_fused_attention,50,105.237
+other,1833,415.419
+routed_down,60,283.698
+routed_gate_up,60,483.592

@@ -451,6 +451,9 @@ const RoutedQ8Workspace = @import("routed_block_scaled_projection.zig").Q8FfnLay
 const CudaA4bRuntime = struct {
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
+    /// Separate file mapping owned by the runtime. The model loader may release
+    /// its tensor store immediately after installing the device views.
+    mapped_expert_file: ?[]align(std.heap.page_size_min) u8 = null,
     packed_markers: std.StringHashMapUnmanaged(CudaTensor) = .empty,
     layers: [max_a4b_layers]?CudaA4bLayer = @as([max_a4b_layers]?CudaA4bLayer, @splat(null)),
     workspace: buffer_mod.DeviceBuffer = .{},
@@ -468,6 +471,10 @@ const CudaA4bRuntime = struct {
             compute.allocator.free(source.name);
         }
         self.sources.deinit(compute.allocator);
+        if (self.mapped_expert_file) |mapping| {
+            std.posix.munmap(mapping);
+            compute.ctx.device_allocations.release(self.loaded_source_bytes);
+        }
         var marker_it = self.packed_markers.iterator();
         while (marker_it.next()) |entry| {
             compute.allocator.free(entry.key_ptr.*);
@@ -11115,6 +11122,47 @@ pub const CudaCompute = struct {
         );
     }
 
+    fn tryMapA4bResidentSources(
+        self: *CudaCompute,
+        runtime: *CudaA4bRuntime,
+        plan: *const CudaA4bSourceLoadPlan,
+        store: *native_compute_mod.WeightStore,
+    ) !bool {
+        if (comptime @import("builtin").os.tag != .linux) return false;
+        if (runtime.config.load_strategy != .auto or plan.prepared_pack != null or
+            !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_MAPPED_EXPERT_WEIGHTS")) return false;
+        const attribute = self.ctx.driver.fns.cuDeviceGetAttribute orelse return false;
+        // Unified addressing, coherent pageable access, and host page tables
+        // are all required to pass an ordinary file mapping to a device kernel.
+        for ([_]c_int{ 41, 88, 100 }) |kind| {
+            var enabled: c_int = 0;
+            if (attribute(&enabled, kind, self.ctx.device) != driver_mod.CUDA_SUCCESS or enabled == 0) return false;
+        }
+        const tensor_store = store.tensor_store orelse return false;
+        const model = tensor_store.primaryGgufMapping() orelse return false;
+        for (plan.sources.items) |source| {
+            const offset = c_file.mappedSliceOffset(model.bytes, source.raw_bytes) orelse return false;
+            if (source.mmap_offset != offset) return false;
+        }
+
+        try runtime.sources.ensureTotalCapacity(self.allocator, plan.sources.items.len);
+        try self.ctx.device_allocations.reserve(plan.total_bytes);
+        errdefer self.ctx.device_allocations.release(plan.total_bytes);
+        const mapping = try std.posix.mmap(null, model.bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, model.fd, 0);
+        errdefer std.posix.munmap(mapping);
+        for (plan.sources.items) |source| {
+            const name = try self.allocator.dupe(u8, source.name);
+            runtime.sources.appendAssumeCapacity(.{
+                .name = name,
+                .buffer = .{ .ptr = @intFromPtr(mapping.ptr + source.mmap_offset.?), .len = source.raw_bytes.len, .borrowed = true },
+            });
+        }
+        runtime.loaded_source_bytes = plan.total_bytes;
+        runtime.mapped_expert_file = mapping;
+        std.log.info("cuda_a4b: mapped expert weights sources={d} bytes={d}", .{ runtime.sources.items.len, plan.total_bytes });
+        return true;
+    }
+
     fn loadA4bResidentSourcesLegacy(
         self: *CudaCompute,
         runtime: *CudaA4bRuntime,
@@ -11415,7 +11463,8 @@ pub const CudaCompute = struct {
             source_plan.mmap_source_count,
         });
         const upload_start_ns = platform.time.monotonicNs();
-        try self.loadA4bResidentSources(&runtime, &source_plan, config);
+        if (!try self.tryMapA4bResidentSources(&runtime, &source_plan, store))
+            try self.loadA4bResidentSources(&runtime, &source_plan, config);
         if (!config.drop_host_cache_after_load) {
             if (source_plan.prepared_pack) |*pack| pack.preserveFileCacheOnDeinit();
         }
