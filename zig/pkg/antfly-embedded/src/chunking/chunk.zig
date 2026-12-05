@@ -128,6 +128,7 @@ pub const NativeTextQualityProvenance = struct {
 };
 
 pub const NativeTextDiagnosticsProvenance = struct {
+    startxref_corrected: bool = false,
     glyph_mappings: ?struct { direct: usize, fallback: usize, unresolved: usize } = null,
     policy: []const u8,
     extraction_complete: bool,
@@ -153,6 +154,7 @@ pub const NativeTextDiagnosticsProvenance = struct {
             .policy = @tagName(diagnostics.policy),
             .extraction_complete = diagnostics.extraction_complete,
             .semantic_coverage = @tagName(diagnostics.semantic_coverage),
+            .startxref_corrected = diagnostics.startxref_corrected,
             .glyph_mappings = if (diagnostics.glyph_mappings) |counts| .{
                 .direct = counts.direct,
                 .fallback = counts.fallback,
@@ -652,6 +654,7 @@ test "append artifact fields stores unit-local and document-global provenance" {
             .policy = "page",
             .extraction_complete = true,
             .semantic_coverage = "partial",
+            .startxref_corrected = true,
             .glyph_mappings = .{ .direct = 4, .fallback = 2, .unresolved = 1 },
             .actual_text_replacements = 1,
             .outside_page_runs = 2,
@@ -683,6 +686,8 @@ test "append artifact fields stores unit-local and document-global provenance" {
     try std.testing.expectEqual(@as(f64, 0.94), provenance.get("confidence").?.float);
     try std.testing.expectEqual(@as(f64, 0.94), format_provenance.get("confidence").?.float);
     try std.testing.expectEqual(@as(i64, 1), provenance.get("native_text_diagnostics").?.object.get("glyph_mappings").?.object.get("unresolved").?.integer);
+    try std.testing.expect(provenance.get("native_text_diagnostics").?.object.get("startxref_corrected").?.bool);
+    try std.testing.expect(format_provenance.get("native_text_diagnostics").?.object.get("startxref_corrected").?.bool);
     try std.testing.expectEqualStrings("page", provenance.get("native_text_diagnostics").?.object.get("policy").?.string);
     try std.testing.expectEqual(@as(i64, 2), format_provenance.get("native_text_diagnostics").?.object.get("outside_page_runs").?.integer);
     try std.testing.expectEqual(@as(i64, 5), provenance.get("native_text_quality").?.object.get("trimmed_len").?.integer);

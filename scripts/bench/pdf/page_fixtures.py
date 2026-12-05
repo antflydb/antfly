@@ -52,7 +52,7 @@ def line(text, x=30, y=650):
     return b"BT /F1 12 Tf %d %d Td (%s) Tj ET\n" % (x, y, text.encode("ascii"))
 
 
-def many_pages(pages, padding=0, sparse=False):
+def many_pages(pages, padding=0, sparse=False, empty_last=False):
     """Each page references a distinct resource/font and content stream after padding."""
     objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b""] + [b"null"] * padding
     ids = list(range(1, len(objects) + 1))
@@ -67,7 +67,11 @@ def many_pages(pages, padding=0, sparse=False):
                 % (p + 1, p + 3),
                 b"<< /Font << /F1 %d 0 R >> >>" % (p + 2),
                 FONT,
-                stream(line(f"Searchable text from distinct page {n + 1}.")),
+                stream(
+                    b""
+                    if empty_last and n + 1 == pages
+                    else line(f"Searchable text from distinct page {n + 1}.")
+                ),
             ]
         )
     objects[1] = b"<< /Type /Pages /Count %d /Kids [%s] >>" % (pages, b" ".join(kids))
@@ -276,6 +280,61 @@ def cid_page(flattened):
     )
 
 
+# Deliberately decomposed accent and a non-BMP character. A PDF producer can
+# supply a logical character sequence using a ToUnicode mapping.
+LOGICAL_LINE = "עברית (A12) العربية 𐐷 cafe\u0301"
+
+
+def multilingual_page():
+    # Each source character gets a distinct code. An explicit space (0x20)
+    # retains word boundaries. The supplementary scalar uses a surrogate pair.
+    alphabet = sorted(set(LOGICAL_LINE) - {" "})
+    codes = {char: i for i, char in enumerate(alphabet, 0x41)}
+    codes[" "] = 0x20
+    encoded = bytes(codes[ch] for ch in LOGICAL_LINE).hex().encode()
+    mappings = b" ".join(
+        b"<%02x> <%s>" % (code, char.encode("utf-16-be").hex().encode())
+        for char, code in codes.items()
+    )
+    cmap = (
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap "
+        b"/CMapName /Logical def /CMapType 2 def "
+        b"1 begincodespacerange <00> <ff> endcodespacerange "
+        b"%d beginbfchar " % len(codes) + mappings + b" endbfchar endcmap "
+        b"CMapName currentdict /CMap defineresource pop end end"
+    )
+    return pdf(
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] /Resources << /Font << /F1 4 0 R /Logical 6 0 R >> >> /Contents 5 0 R >>",
+            FONT,
+            stream(
+                b"BT /Logical 12 Tf 30 650 Td <"
+                + encoded
+                + b"> Tj ET\n"
+                +
+                # Fill and stroke simulates bold while preserving a single text operand.
+                b"BT /F1 12 Tf 2 Tr 30 600 Td (Invoice) Tj ET\n"
+                + line("391.62", 240, 600)
+                +
+                # A semantic span owns both the base glyph and the overlaid accent.
+                b"/Span << /ActualText <FEFF00630061006600E9> >> BDC "
+                + line("cafe", 30, 540)
+                + line("'", 46, 544)
+                + b" EMC\n"
+                # Older writers simulate bold by drawing the same glyphs twice.
+                b"/Span << /ActualText (TOTAL) >> BDC "
+                + line("TOTAL", 30, 480)
+                + line("TOTAL", 31, 480)
+                + b" EMC\n"
+            ),
+            FONT[:-2] + b" /ToUnicode 7 0 R >>",
+            stream(cmap),
+        ]
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -292,6 +351,14 @@ if __name__ == "__main__":
         parser.error("pages must be positive and padding nonnegative")
     if args.quality_suite:
         args.output.mkdir(parents=True, exist_ok=True)
+        (args.output / "multilingual.pdf").write_bytes(multilingual_page())
+        data = many_pages(3)
+        # A page referencing a dictionary instead of a content stream. Keep
+        # xref offsets unchanged to isolate the per-page failure.
+        assert data.count(b"/Contents 10 0 R") == 1
+        (args.output / "failed-middle.pdf").write_bytes(
+            data.replace(b"/Contents 10 0 R", b"/Contents 09 0 R")
+        )
         for name in MIXED:
             (args.output / (name + ".pdf")).write_bytes(mixed_page(name))
     else:

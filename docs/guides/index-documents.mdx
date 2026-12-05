@@ -200,6 +200,11 @@ character code boundaries cannot be identified. These counts help explain
 loss of searchable text. The OCR routing policy continues to use its existing
 quality checks.
 
+A true `native_text_diagnostics.startxref_corrected` records a bounded repair of
+the final classic cross-reference pointer. The reader verified the final trailer,
+catalog and page tree. Check the individual page's extraction status and coverage
+to determine which text was available. Older units can omit this diagnostic.
+
 `semantic_coverage` is `partial` when unresolved coverage is known, `unknown`
 when extraction is incomplete, or `text_only` otherwise; it never certifies
 headings, tables, chart interpretation, or complete visual understanding.

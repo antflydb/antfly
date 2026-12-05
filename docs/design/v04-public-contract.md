@@ -110,3 +110,15 @@ stream payloads continue to work. Colony proxy route discovery returns namespace
 and pool name together in `PoolTargets`. Configure spooling with `SpoolDir`
 and `MaxSpooledBytes`. Opening an old email-change link shows that email changes
 are disabled and leaves the token unused.
+
+## Graph and frontend SDK imports
+
+Use the named graph queries and their result types in place of the retired
+`TraverseResponse`, `PathFindRequest`, `PathFindResult`, `PathFindWeightMode`,
+`Path` and `PathEdge` SDK models. The browser package exports `Inference`,
+`WeightPrecision`, `InferenceProgress` and `InferenceRequest` for the former
+`InferenceClient`, `Precision`, `Progress` and `Request` imports respectively.
+Components callers use `getCitedResourceIds` in place of `getCitedDocumentIds`.
+
+The decision API supports both `POST /ai/v1/decisions` and `POST /ai/v1/decide`.
+Both paths use the same handler and contract.

@@ -1,7 +1,8 @@
 # Decisions
 
-Standalone decisions use `POST /decisions` (`/ai/v1/decisions` on the standalone
-server). Named question and answer arrays, `input`, `choices`, `levels` and
+Send decisions to `POST /ai/v1/decisions` or its imperative alias
+`POST /ai/v1/decide`. Both accept the same requests and return the same responses.
+Named question and answer arrays, `input`, `choices`, `levels` and
 predicate `probability` follow the [OpenAI Decisions conventions](https://developers.openai.com/api/docs/guides/decisions).
 Antfly adds embedding similarity answers, multi-choice selection and text
 batches. Supported hosted providers also accept multimodal evidence; see the

@@ -17,13 +17,14 @@
 
 import base64
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
 
 import pytest
 from helpers import wait_until
-from test_artifacts import _pdf_from_objects
+from test_artifacts import _pdf_from_objects, _query_source_ids
 from test_grep_indexed import grep_binary
 
 
@@ -38,13 +39,11 @@ def create_pdf_table(api, table):
             "kind": "asset",
             "field": "url",
             "content_type": "application/json",
-            "producer_json": json.dumps(
-                {
-                    "type": "document_extraction",
-                    # The complete expected page is the single seven-letter fixture word.
-                    "config": {"native_text": {"quality": {"min_chars": 7}}},
-                }
-            ),
+            "producer": {
+                "type": "document_extraction",
+                # The complete expected page is the single seven-letter fixture word.
+                "config": {"native_text": {"quality": {"min_chars": 7}}},
+            },
         },
     )
     api.post(
@@ -98,19 +97,28 @@ def grep_config(api, table, tmp_path):
     return config
 
 
+def corrected_xref(data):
+    body, footer = data.rsplit(b"startxref\n", 1)
+    offset = int(footer.splitlines()[0])
+    return body + f"startxref\n{offset + 1}\n%%EOF\n".encode()
+
+
 @pytest.mark.reuse_antfly_process
 def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path):
     api = stateful_api
     table = f"xref_{time.time_ns()}"
     prefix = f"/tables/{table}"
     index = "document_units_text"
-    layouts = {"table", "stream", "hybrid", "incremental"}
+    layouts = {"table", "stream", "hybrid", "incremental", "corrected"}
     fixtures = Path(__file__).resolve().parents[2] / "lib/pdf/testdata"
     create_pdf_table(api, table)
     docs = {}
     for layout in layouts:
         filename = f"xref-{layout}.pdf"
-        pdf = (fixtures / filename).read_bytes()
+        if layout == "corrected":
+            pdf = corrected_xref((fixtures / "xref-incremental.pdf").read_bytes())
+        else:
+            pdf = (fixtures / filename).read_bytes()
         docs[layout] = {
             "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
             "filename": filename,
@@ -131,7 +139,7 @@ def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path
                 "limit": len(layouts),
             },
         )
-        return {hit["_id"] for hit in result["responses"][0]["hits"]["hits"]}
+        return set(_query_source_ids(result))
 
     assert wait_until(lambda: hits("CURRENT") == layouts, timeout_s=60)
     assert hits("OBSOLETE") == set()
@@ -152,6 +160,9 @@ def test_pdf_xref_layouts_publish_current_searchable_text(stateful_api, tmp_path
         )["responses"][0]["hits"]["hits"]
         [page] = [hit["_source"] for hit in units]
         assert page["text"].strip() == "CURRENT"
+        assert page["provenance"]["native_text_diagnostics"].get(
+            "startxref_corrected", False
+        ) == (layout == "corrected")
         assert page["provenance"]["native_text_diagnostics"]["glyph_mappings"] == {
             "direct": 0,
             "fallback": 7,
@@ -215,12 +226,15 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
                 if n != 1 or not broken
                 else b"42"
             )
+        pdf = _pdf_from_objects(objects)
+        if broken:
+            pdf = corrected_xref(pdf)
         api.batch_write(
             table,
             inserts={
                 "sample": {
                     "url": "data:application/pdf;base64,"
-                    + base64.b64encode(_pdf_from_objects(objects)).decode(),
+                    + base64.b64encode(pdf).decode(),
                     "filename": "sample.pdf",
                     "original_url": "gs://fixture/sample.pdf",
                     "metadata": {},
@@ -260,7 +274,7 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
             events[-1]["stats"],
         )
 
-    def page_ids():
+    def page_ids(*, corrected):
         hits = api.post(
             f"/tables/{table}/query",
             {
@@ -275,6 +289,9 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
                 "limit": 8,
             },
         )["responses"][0]["hits"]["hits"]
+        for hit in hits:
+            diagnostics = hit["_source"]["provenance"]["native_text_diagnostics"]
+            assert diagnostics.get("startxref_corrected", False) == corrected
         return [(h["_id"], h["_source"]["provenance"]["page_number"]) for h in hits]
 
     publish(True)
@@ -286,7 +303,7 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
         True,
         False,
     )
-    before = page_ids()
+    before = page_ids(corrected=True)
     assert [n for _, n in before] == [1, 2, 3]
     rc, matches, stats = grep("absent-token")
     assert (rc, matches, stats["scan_complete"], stats["coverage_complete"]) == (
@@ -297,7 +314,7 @@ def test_failed_middle_page_retains_last_page_and_repair_converges(
     )
     publish(False)
     assert wait_until(lambda: grep("Repaired")[:2] == (0, [2]), timeout_s=60)
-    assert page_ids() == before
+    assert page_ids(corrected=False) == before
     assert grep("marigold")[:2] == (0, [3])
     rc, matches, stats = grep("absent-token")
     assert (rc, matches, stats["scan_complete"], stats["coverage_complete"]) == (
@@ -317,7 +334,7 @@ def test_mixed_page_auto_ocr_baseline(stateful_api, pdf_ocr_e2e_server):
     table = f"mixed_ocr_{time.time_ns()}"
     api.create_table(table, num_shards=1)
     recipe = _document_units_asset_enrichment()
-    recipe["producer_json"]["config"]["ocr"] = {
+    recipe["producer"]["config"]["ocr"] = {
         "mode": "auto",
         "render": {"dpi": 72},
         "reader": {
@@ -326,7 +343,6 @@ def test_mixed_page_auto_ocr_baseline(stateful_api, pdf_ocr_e2e_server):
             "api_url": pdf_ocr_e2e_server.reader_api_url,
         },
     }
-    recipe["producer_json"] = json.dumps(recipe["producer_json"])
     api.put(f"/tables/{table}/artifacts/document_units_v1/enrichment", recipe)
     cases = {
         "title": 1,
@@ -357,3 +373,230 @@ def test_mixed_page_auto_ocr_baseline(stateful_api, pdf_ocr_e2e_server):
         assert manifest is not None, key
         observed[key] = manifest["ocr_attempted_count"]
     assert observed == cases
+
+
+@pytest.mark.reuse_antfly_process
+def test_multilingual_page_through_index_and_grep(stateful_api, tmp_path):
+    api = stateful_api
+    table = f"multilingual_{time.time_ns()}"
+    create_pdf_table(api, table)
+    pdf = (
+        Path(__file__).resolve().parents[2]
+        / "lib/pdf/testdata/page-quality/multilingual.pdf"
+    ).read_bytes()
+    api.batch_write(
+        table,
+        inserts={
+            "logical": {
+                "url": "data:application/pdf;base64," + base64.b64encode(pdf).decode(),
+                "filename": "logical.pdf",
+                "original_url": "gs://fixture/logical.pdf",
+                "version": "1",
+                "indexed_at": 1700000000,
+                "metadata": {},
+                "permissions": {"public": False, "readers": ["user:test"]},
+            }
+        },
+        sync_level="write",
+    )
+    config = grep_config(api, table, tmp_path)
+
+    def indexed(term):
+        response = api.query_table(
+            table,
+            {
+                "full_text_index": "document_units_text",
+                "full_text_search": {"match": term, "field": "text"},
+                "limit": 2,
+            },
+        )
+        return _query_source_ids(response)
+
+    for term in ("עברית", "العربية", "Invoice"):
+        assert wait_until(
+            lambda term=term: indexed(term) == ["logical"], timeout_s=60
+        ), term
+    for literal in (
+        "עברית (A12) العربية 𐐷 cafe\u0301",
+        "Invoice 391.62",
+        "café",
+        "TOTAL",
+    ):
+        proc = subprocess.run(
+            [
+                grep_binary(),
+                "--no-config",
+                "--table-config",
+                str(config),
+                "--json",
+                "-F",
+                literal,
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, (proc.stdout, proc.stderr)
+        events = [json.loads(line) for line in proc.stdout.splitlines()]
+        [match] = [event for event in events if event["type"] == "match"]
+        assert match["source"]["location"]["page_number"] == 1
+        assert events[-1]["stats"]["coverage_complete"]
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_PDF_BENCH_BIN"), reason="requires lib-pdf-bench and pypdf"
+)
+@pytest.mark.reuse_antfly_process
+def test_tagged_order_retrieves_heading_and_amount_in_same_chunk(
+    stateful_api, tmp_path, monkeypatch
+):
+    binary = os.environ["ANTFLY_PDF_BENCH_BIN"]
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "scripts/bench/pdf")
+    )
+    from page_fixtures import tagged_page
+    from qualify_pages import analyze
+    from tagged_order_trial import tagged_order
+
+    reader, native = analyze(binary, tmp_path, "accounts", tagged_page("complete"))
+    candidate, status = tagged_order(reader, reader.pages[0], native)
+    assert status == "accepted"
+    docs = {}
+    for name, analysis in (("page", native), ("tagged", candidate)):
+        # Same two-run chunker on both arms. The only variable is run order.
+        runs = sorted(analysis["runs"], key=lambda r: r["span"]["start"])
+        for n in range(0, len(runs), 2):
+            chunk = runs[n : n + 2]
+            docs[f"{name}-{n}"] = {
+                "body": " ".join(r["text"] for r in chunk),
+                "page_number": 1,
+                "regions": [r["bbox"] for r in chunk],
+            }
+            for r in chunk:
+                span = r["span"]
+                assert (
+                    analysis["text"].encode()[span["start"] : span["end"]]
+                    == r["text"].encode()
+                )
+    table = f"tagged_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    stateful_api.batch_write(table, inserts=docs, sync_level="full_text")
+    for term, other_term, number, key in (
+        ("West", "East", "1042.75", "tagged-0"),
+        ("East", "West", "391.62", "tagged-2"),
+    ):
+        result = stateful_api.query_table(
+            table,
+            {
+                "full_text_search": {
+                    "query": f'body:"{term} account" AND body:"{term} balance"'
+                },
+                "fields": ["body", "regions", "page_number"],
+                "limit": 8,
+            },
+        )
+        [hit] = result["responses"][0]["hits"]["hits"]
+        assert hit["_id"] == key
+        assert hit["_source"]["page_number"] == 1
+        assert len(hit["_source"]["regions"]) == 2
+        assert (
+            number in hit["_source"]["body"]
+            and other_term not in hit["_source"]["body"]
+        )
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_PDF_ROUTE_MANIFEST"),
+    reason="requires local labeled corpus pages",
+)
+@pytest.mark.reuse_antfly_process
+def test_labeled_corpus_auto_routing(stateful_api, pdf_ocr_e2e_server):
+    """Capture actual selection without sending the private images to a remote reader."""
+    from test_artifacts import _document_units_asset_enrichment, _manifest_ready
+
+    path = Path(os.environ["ANTFLY_PDF_ROUTE_MANIFEST"])
+    pages = json.loads(path.read_text())["pages"]
+    table = f"reader_trial_{time.time_ns()}"
+    api = stateful_api
+    api.create_table(table, num_shards=1)
+    recipe = _document_units_asset_enrichment()
+    recipe["producer"]["config"]["ocr"] = {
+        "mode": "auto",
+        "render": {"dpi": 72},
+        "reader": {
+            "provider": "antfly",
+            "model": "antflydb/Florence-2-base",
+            "api_url": pdf_ocr_e2e_server.reader_api_url,
+        },
+    }
+    api.put(f"/tables/{table}/artifacts/document_units_v1/enrichment", recipe)
+    for page in pages:
+        data = (path.parent / page["pdf"]).read_bytes()
+        doc = {
+            "filename": "input.pdf",
+            "mime_type": "application/pdf",
+            "version": "1",
+            "url": "data:application/pdf;base64," + base64.b64encode(data).decode(),
+        }
+        api.batch_write(table, inserts={page["id"]: doc}, sync_level="write")
+        result = wait_until(
+            lambda key=page["id"]: _manifest_ready(api, table, key), timeout_s=90
+        )
+        assert result and result["ocr_attempted_count"] == int(
+            page["observed_auto_route"] == "full"
+        ), (page["id"], result)
+
+
+@pytest.mark.skipif(
+    not (os.getenv("ANTFLY_PDF_TAGGED_1040") and os.getenv("ANTFLY_PDF_BENCH_BIN")),
+    reason="requires the pinned 2024 Form 1040, lib-pdf-bench and pypdf",
+)
+@pytest.mark.reuse_antfly_process
+def test_tagged_form_fallback_keeps_search_and_citations(
+    stateful_api, tmp_path, monkeypatch
+):
+    import hashlib
+
+    binary = os.environ["ANTFLY_PDF_BENCH_BIN"]
+    path = Path(os.environ["ANTFLY_PDF_TAGGED_1040"])
+    assert (
+        hashlib.sha256(path.read_bytes()).hexdigest()
+        == "0a7a54354283044cb41373c6faabfa50955d44bdf91b4b76fa1ca2bf13f6d718"
+    )
+    from pypdf import PdfReader
+
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "scripts/bench/pdf")
+    )
+    from tagged_order_trial import tagged_order
+
+    reader = PdfReader(path)
+    report = tmp_path / "analysis.json"
+    subprocess.run(
+        [binary, "dump-analysis", path, report, "page"], check=True, timeout=30
+    )
+    native = json.loads(report.read_text())["pages"]
+    docs = {}
+    for n, (page, original) in enumerate(zip(reader.pages, native, strict=True), 1):
+        candidate, reason = tagged_order(reader, page, original)
+        assert reason != "accepted" and candidate is original
+        for order, result in (("native", original), ("trial", candidate)):
+            docs[f"{order}-{n}"] = {"body": result["text"], "page_number": n}
+    table = f"tax_form_{time.time_ns()}"
+    stateful_api.create_table(table, num_shards=1)
+    stateful_api.batch_write(table, inserts=docs, sync_level="full_text")
+    for phrase, page_no in (
+        ("Individual Income Tax Return", 1),
+        ("Under penalties of perjury", 2),
+    ):
+        hits = stateful_api.query_table(
+            table,
+            {
+                "full_text_search": {"query": f'body:"{phrase}"'},
+                "fields": ["page_number"],
+                "limit": 4,
+            },
+        )["responses"][0]["hits"]["hits"]
+        assert {hit["_id"] for hit in hits} == {f"native-{page_no}", f"trial-{page_no}"}
+        assert all(hit["_source"]["page_number"] == page_no for hit in hits)

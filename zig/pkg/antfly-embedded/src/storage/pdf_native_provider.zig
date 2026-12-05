@@ -102,8 +102,14 @@ pub const Ops = struct {
     pub fn text(doc: *c.Document, page: usize) ![]u8 {
         return reader(doc).value.extractPageTextAlloc(page);
     }
+    pub fn wasStartXrefCorrected(doc: *c.Document) !bool {
+        return reader(doc).value.wasStartXrefCorrected();
+    }
     pub fn plainText(doc: *c.Document) ![]u8 {
         return reader(doc).value.extractPlainTextAlloc();
+    }
+    pub fn completeText(doc: *c.Document) ![]u8 {
+        return reader(doc).value.extractCompleteTextAlloc();
     }
     pub fn emptyRuledGrid(doc: *c.Document, page: usize) !?c.pdf.EmptyRuledGrid {
         return reader(doc).value.emptyRuledGrid(page);

@@ -612,6 +612,3 @@ export class Inference {
   }
 }
 export { clearModelCache, downloadCatalogModel } from "./model-cache.js";
-
-/** @deprecated Use Inference from @antfly/web/inference. */
-export { Inference as InferenceClient };
