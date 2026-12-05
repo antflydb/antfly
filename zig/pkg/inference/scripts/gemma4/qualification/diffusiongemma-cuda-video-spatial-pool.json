@@ -111,7 +111,21 @@
           "peak_rss_kib": 1784584,
           "passed": true
         },
-        "first_refinement": {}
+        "first_refinement": {
+          "load_ms": 6035,
+          "prefill_ms": 23855,
+          "refine_ms": 17919,
+          "elements": 67108864,
+          "differing_elements": 0,
+          "max_abs": 0.0,
+          "relative_l2": 0.0,
+          "elapsed_s": 83.24,
+          "peak_rss_kib": 6054792,
+          "matching_argmax": 256,
+          "actual_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+          "reference_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+          "passed": true
+        }
       },
       "reverse": {
         "projector": {},
