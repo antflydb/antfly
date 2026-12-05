@@ -55,7 +55,7 @@ To exercise recognition, add `--with tesserocr==2.13.0` before `python` and `--t
 
 ## Independent extraction and searchable repair
 
-The optional Apache runner checks version-pinned JAR hashes and runs only generated PDFs. It preserves per-page output and tool stderr, evaluates text and numeric tokens against reviewed expectations, and records source hashes, executable identity and elapsed time. A new PDFBox process extracts each requested page. Tika extracts the document to XHTML in one process with OCR disabled. The JVM timings include process startup. Tika uses PDFBox for PDF parsing, so their agreement is one reference family. [Tika PDF parser](https://tika.apache.org/3.2.3/formats.html#Portable_Document_Format) · [PDFBox CLI](https://pdfbox.apache.org/3.0/commandline.html)
+The optional Apache runner checks version-pinned JAR hashes and runs only generated PDFs. It preserves per-page output and tool stderr, evaluates text and numeric tokens against reviewed expectations, and records source hashes, executable identity and elapsed time. A JDK compiles a small PDFBox adapter once. Each fixture runs in a fresh JVM and traverses the physical page tree once in each of stream and positional order, retaining independent page counts and empty pages. Tika extracts the document to XHTML in one process with OCR disabled. The PDFBox time covers both orders in one JVM, including startup. A stale page-tree count fixture checks that both orders retain exactly the two physical pages, including a trailing blank. Tika uses PDFBox for PDF parsing, so their agreement is one reference family. [Tika PDF parser](https://tika.apache.org/3.2.3/formats.html#Portable_Document_Format) · [PDFBox CLI](https://pdfbox.apache.org/3.0/commandline.html)
 
 ```sh
 uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/compare_apache_pages.py zig/zig-out/bin/lib-pdf-bench /tmp/antfly-apache-pages --pdfbox /path/to/pdfbox-app-3.0.5.jar --tika /path/to/tika-app-3.2.3.jar
@@ -63,7 +63,7 @@ uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/compare_apac
 
 For a paired render comparison, add the pypdf and tesserocr dependencies above and pass the same `--tessdata` directory to the Apache runner. It renders the same page with Antfly and PDFBox at 150 DPI and scores the recognized text on each image. On the mixed and hidden-text fixtures, both renderers preserved the line “Orchard delivery 391.62” and the native 1042.75. The decorative plate produced no extra text in either rendering.
 
-All three tools passed the reviewed assertions on classic, stream, hybrid and incremental xrefs, a three-page document, a mixed scanned page, and a tagged page with a loose footnote. The report retains each engine's original text. Assertions normalize whitespace only.
+All three tools passed the reviewed assertions on classic, stream, hybrid and incremental xrefs, a three-page document, a mixed scanned page, and a tagged page with a loose footnote. The report retains each engine's original text. The reference suite records normalized comparison separately from pinned engine behavior. It also checks exact native Unicode and byte spans, including a mixed-direction line and two marked overlays.
 
 The public API and grep test publishes a three-page PDF with an invalid middle content stream. A match on the last page must cite page three. An absent term must return exit 2 with complete scanning and partial coverage. Correcting the source under the same key restores the middle match, preserves the three page IDs, and makes an absent term a complete no-match with exit 1. Run the tests against locally built binaries.
 
@@ -71,4 +71,90 @@ The public API and grep test publishes a three-page PDF with an invalid middle c
 cd zig
 zig build antfly grep
 ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" uv run --project e2e/antfly pytest -q e2e/antfly/test_pdf_xref_publication.py
+```
+
+## Labeled LightOn and retrieval trials
+
+The reader trial uses two Grepstein ledger pages from dataset 12 and three
+redistributable controls. The controls cover a scanned invoice body below a
+digital heading, the same body with a hidden OCR layer, and an equally large
+decoration. The corpus pages have independently checked headings and footer
+identifiers. The labels file pins raster hashes and crop coordinates in source
+pixels. A crop uses the same scale as its full-page counterpart.
+
+On an M4 Max, the local Antfly v0.3.8-rc.6 executable ran LightOnOCR-3-0.8B
+revision `36d8636925327c671bd8e479c517a004f7566bd9` on Metal at 60% of the
+150-DPI raster dimensions with a 256-token cap. Each request started its own
+process. The GPU column sums the reader's Metal decoder frame counter. Vision
+encoding, model loading and host work are outside that counter.
+
+| Arm, five pages | Reviewed labels recovered | Exact numeric tokens or IDs | Duplicate reviewed labels | Reader calls | Decoder GPU seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Automatic selection with measured reader outputs | 8/9 | 8/9 | 0 | 2 | 0.637 |
+| Native text | 8/9 | 8/9 | 0 | 0 | 0 |
+| Full-page LightOn | 9/9 | 9/9 | 0 | 5 | 1.500 |
+| LightOn on selected regions | 6/9 | 6/9 | 0 | 7 | 0.980 |
+| Native text followed by regional output | 9/9 | 9/9 | 5 | 7 | 0.980 |
+
+The local database selected full-page OCR for both sparse ledger pages and native
+text for all three controls. The automatic arm uses that observed decision and
+the measured reader output. The additional recovered amount came from the
+synthetic invoice. Both corpus
+pages already contained every reviewed label. Blindly appending crops repeated
+four labels on those pages and one on the hidden-text control. The decorative
+crop used a model call without improving recall. These observations support
+keeping region selection experimental. A deployment decision still needs
+positive examples of missing body text from real documents, more layouts, and
+throughput measurements on the intended service.
+
+The same five pages ran on a DGX Spark (GB10, CUDA) with the 4B reader at
+revision `b71010f095dc3735de7ee6b9969bff8f8f50b39a`, using the same binary
+release, input scale and 256-token ceiling. Both full ledger pages returned
+`ReadOutputTruncated`. The other three full-page calls recovered all five
+control labels. Seven regional calls completed and recovered 6/9 labels.
+Appending their output to native text recovered 9/9 with five duplicates.
+Wall time across the five full-page invocations was 175.2 seconds, including
+the two truncations. The seven regional invocations took 216.8 seconds.
+These times include a fresh process and model load per call and Nsight tracing.
+Only two of the twelve child processes yielded usable kernel timelines, so
+the run does not establish aggregate CUDA device time or warm service throughput.
+A separate unprofiled full-page retry at 8,192 tokens on each ledger image
+reached the 180-second per-request deadline twice. Neither produced a scored
+result. The trial cannot establish whether a longer deadline would recover
+more text.
+
+To reproduce, copy `reader-route-pages.json` into a private working directory.
+For the numeric IDs, verify the local source window against `window_sha256`
+and extract `window_page` with `pdfseparate`. Use the resulting single page as
+the row's `pdf`. The remaining PDFs are in `zig/lib/pdf/testdata/page-quality`.
+For each page run `lib-pdf-bench dump-text INPUT NATIVE_TEXT page` and
+`lib-pdf-bench sampling-report INPUT 150 1 PREFIX`. Use the row's ID as the
+prefix and keep its auto PNG. The runner verifies its digest before inference.
+The public API test checks the automatic route with a local reader fixture.
+The local LightOn runner measures recognition separately.
+
+```sh
+uv run --python 3.12 --with Pillow==13.0.0 python scripts/bench/pdf/qualify_reader_routes.py \
+  "$PRIVATE_DIR/reader-route-pages.json" "$PRIVATE_DIR/work" "$ANTFLY_BIN" "$LIGHTON_MODEL" --backend metal
+```
+
+The retrieval trial indexes the same pairs of adjacent runs under both page
+order and candidate tagged order. It queries for each account heading and its
+own balance and checks the returned page and regions. A second trial uses
+the public blank 2024 Form 1040. It checks that fallback on both real pages
+preserves indexed phrase hits and citations. The Unicode fixture also checks
+literal grep of a mixed Hebrew, Arabic and Latin line, an amount across a
+spaced row, and semantic replacements over an accent and double-painted bold.
+Its ToUnicode mapping uses synthetic character codes to exercise extraction.
+[IRS 2024 Form 1040](https://www.irs.gov/pub/irs-prior/f1040--2024.pdf)
+
+Run all qualification cases with a locally built database and CLI.
+
+```sh
+cd zig
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" \
+ANTFLY_PDF_BENCH_BIN="$PWD/zig-out/bin/lib-pdf-bench" \
+ANTFLY_PDF_TAGGED_1040="$PRIVATE_DIR/form1040-2024.pdf" \
+ANTFLY_PDF_ROUTE_MANIFEST="$PRIVATE_DIR/reader-route-pages.json" \
+uv run --project e2e/antfly --with pypdf==7.2.0 pytest -q e2e/antfly/test_pdf_xref_publication.py
 ```

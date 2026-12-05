@@ -2133,3 +2133,22 @@ same line; unrelated line/column boundaries and empty vector labels retain the
 surviving text's layout context. Page/clip intersections exclude every glyph
 when empty, including unknown glyph extents. Degenerate rectangular subpaths
 do not establish fill visibility or enlarge clip bounds.
+
+## Native plain text and page failures
+
+Use `Reader.extractCompleteTextAlloc` when an output string will stand in for
+the entire document. The native template backend uses this contract. A bad page
+returns its extraction error. `extractPlainTextReportAlloc` returns the surviving
+UTF-8 text and one record per physical page, with one-based numbering,
+half-open byte offsets and an optional page error. An empty successful page and
+an unreadable page can have the same offsets. Only the latter carries an error.
+Release the report using its `deinit` method and the reader's allocator.
+`extractPlainTextAlloc` remains available for explicit best-effort concatenation.
+All three methods propagate cancellation, allocation failure and PDF work limits.
+
+A pointer landing inside the final classic `xref` keyword can be corrected when
+the matching trailer immediately precedes the final `startxref`, the catalog
+resolves and its page tree is readable. The reader records the correction in
+page diagnostics. Missing markers, ambiguous earlier revisions and unfinished
+incremental appends remain errors. Ordinary bounded scanner diagnostics after
+EOF and valid linearized PDFs continue through the normal parser.

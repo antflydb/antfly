@@ -583,6 +583,7 @@ fn hashTaggedNativeTextDiagnostics(hasher: *Sha256, diagnostics: ?document_extra
             @intCast(@backingInt(value.semantic_coverage)),
         });
         // Absent observations retain the fingerprints of stored older units.
+        if (value.startxref_corrected) hasher.update("startxref-corrected-v1");
         if (value.glyph_mappings) |counts| {
             hasher.update("glyph-mappings-v1");
             hashU64(hasher, counts.direct);
@@ -781,6 +782,12 @@ test "document unit fingerprint includes native quality diagnostics region style
         defer alloc.free(fingerprint);
         try std.testing.expect(!std.mem.eql(u8, metadata, fingerprint));
     }
+
+    var corrected = enriched;
+    corrected.native_text_diagnostics.?.startxref_corrected = true;
+    const corrected_fingerprint = try fingerprintAlloc(alloc, corrected);
+    defer alloc.free(corrected_fingerprint);
+    try std.testing.expect(!std.mem.eql(u8, metadata, corrected_fingerprint));
 
     var measured = enriched;
     measured.native_text_diagnostics.?.glyph_mappings = .{};

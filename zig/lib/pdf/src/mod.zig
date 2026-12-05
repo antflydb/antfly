@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const minimum_direct_render_dpi: u16 = 1;
 const minimum_requested_render_dpi: u16 = 72;
 
+pub const isFatalTextExtractionError = @import("pdf_values").isFatalTextExtractionError;
 pub const RenderedPageImage = @import("pdf_values").RenderedPageImage;
 pub const RenderedPagePng = @import("pdf_values").RenderedPagePng;
 
@@ -160,7 +161,7 @@ const native_backend: u8 = 0;
 fn extractTextNative(_: *const anyopaque, alloc: Allocator, pdf_bytes: []const u8) ![]u8 {
     var parsed = try reader.Reader.init(alloc, pdf_bytes);
     defer parsed.deinit();
-    return try parsed.extractPlainTextAlloc();
+    return try parsed.extractCompleteTextAlloc();
 }
 
 fn renderFirstPagePngNative(_: *const anyopaque, alloc: Allocator, pdf_bytes: []const u8) ![]u8 {
