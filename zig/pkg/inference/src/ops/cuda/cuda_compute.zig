@@ -489,6 +489,7 @@ const CudaA4bRuntime = struct {
     packed_markers: std.StringHashMapUnmanaged(CudaTensor) = .empty,
     layers: [max_a4b_layers]?CudaA4bLayer = @as([max_a4b_layers]?CudaA4bLayer, @splat(null)),
     workspace: buffer_mod.DeviceBuffer = .{},
+    prefill_plane_storage: buffer_mod.DeviceBuffer = .{},
     scratch: RoutedQ8Workspace.Views = undefined,
     loaded_source_bytes: usize = 0,
     route_calls: u64 = 0,
@@ -501,6 +502,7 @@ const CudaA4bRuntime = struct {
         for (&self.layers) |*slot| {
             if (slot.*) |*layer| layer.prefill_planes.buffer.free(&compute.ctx);
         }
+        self.prefill_plane_storage.free(&compute.ctx);
         for (self.sources.items) |*source| {
             source.buffer.free(&compute.ctx);
             compute.allocator.free(source.name);
@@ -11564,6 +11566,11 @@ pub const CudaCompute = struct {
         }
 
         const finalize_started_ns = platform.time.monotonicNs();
+        // Allocate before submitting any repacks so that later cudaMalloc calls
+        // cannot serialize outstanding pack kernels. Layers borrow disjoint spans.
+        if (plane_bytes > 0 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_EXPERT_PLANES"))
+            runtime.prefill_plane_storage = try allocRetainedDeviceBuffer(self, plane_bytes);
+        var plane_offset: usize = 0;
         var key_buf: [160]u8 = undefined;
         for (0..config.geometry.moe_layer_count) |layer| {
             var projections: [3]CudaA4bProjection = undefined;
@@ -11583,7 +11590,12 @@ pub const CudaCompute = struct {
             if (plane_scope != .off) {
                 const plane = &runtime.layers[layer].?.prefill_planes;
                 const layer_scope = if (layer < gate_up_start) down_only else plane_scope;
-                plane.* = .{ .scope = layer_scope, .buffer = try allocRetainedDeviceBuffer(self, layer_scope.layerBytes()) };
+                const layer_bytes = layer_scope.layerBytes();
+                plane.* = .{ .scope = layer_scope, .buffer = if (runtime.prefill_plane_storage.len != 0)
+                    try runtime.prefill_plane_storage.borrowRange(plane_offset, layer_bytes)
+                else
+                    try allocRetainedDeviceBuffer(self, layer_bytes) };
+                plane_offset += layer_bytes;
                 try self.kernels.packRoutedPlanes(&self.ctx, plane.*, .{ try projections[0].view(), try projections[1].view(), try projections[2].view() }, .{ projections[0].expert_stride, projections[1].expert_stride, projections[2].expert_stride });
             }
         }

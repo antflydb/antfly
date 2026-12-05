@@ -242,6 +242,7 @@ pub const CheckpointMemory = struct {
         for (0..cfg.num_hidden_layers) |layer| kv +|= context *| 16 *| cfg.effectiveKVHeadsForLayer(layer) *| cfg.effectiveHeadDimForLayer(layer);
         const rows = @max(prompt_tokens, canvas_length);
         const scores = rows *| context *| cfg.num_attention_heads *| 4;
+        const route_indices = (rows *| cfg.num_experts_per_tok +| cfg.num_local_experts) *| @sizeOf(usize);
         const logits = canvas_length *| self.vocab *| 4;
         const refinement_scratch = 4 *| logits +| 4 *| scores +| 3 *| self.expert_slice +| rows *| 64 *| @max(cfg.hidden_size, cfg.intermediateSize(0));
         return .{
@@ -251,7 +252,7 @@ pub const CheckpointMemory = struct {
             .kv_bytes = kv,
             .scratch_tier = .backend,
             .scratch_bytes = refinement_scratch,
-            .host_metadata_bytes = logits *| 2 +| 2 *| self.expert_slice,
+            .host_metadata_bytes = logits *| 2 +| 2 *| self.expert_slice +| route_indices,
         };
     }
 };
@@ -304,12 +305,12 @@ test "resident diffusion request sizes retain pending KV and omit one-time uploa
         .expert_slice = 256,
         .vocab = 1024,
     };
-    const cfg = @import("../models/gpt.zig").Config{ .hidden_size = 16, .num_hidden_layers = 2, .num_attention_heads = 4, .num_key_value_heads = 2, .intermediate_size = 32 };
+    const cfg = @import("../models/gpt.zig").Config{ .hidden_size = 16, .num_hidden_layers = 2, .num_attention_heads = 4, .num_key_value_heads = 2, .intermediate_size = 32, .num_local_experts = 128, .num_experts_per_tok = 8 };
     const first = try checkpoint.requestEstimate(cfg, 10, 256);
     const second = try checkpoint.requestEstimate(cfg, 10, 512);
     try std.testing.expectEqual(@as(usize, 266 * 16 * 2 * 4 * 2), first.kv_bytes);
     try std.testing.expectEqual(@as(usize, 256 * 16 * 2 * 4 * 2), second.kv_bytes - first.kv_bytes);
-    try std.testing.expectEqual(@as(usize, 2 * 256 * 1024 * 4 + 512), first.host_metadata_bytes);
+    try std.testing.expectEqual(@as(usize, 2 * 256 * 1024 * 4 + 512 + (256 * 8 + 128) * @sizeOf(usize)), first.host_metadata_bytes);
     try std.testing.expect(second.scratch_bytes > first.scratch_bytes and second.scratch_bytes < checkpoint.compact_upload);
     try std.testing.expectError(error.Overflow, checkpoint.requestEstimate(cfg, std.math.maxInt(usize), 256));
 }
