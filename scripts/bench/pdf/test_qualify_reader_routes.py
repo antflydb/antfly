@@ -31,3 +31,39 @@ def test_scores_count_whole_labels_and_amounts():
         2,
         1,
     )
+
+
+def test_archive_region_labels_and_duplicate_heading(tmp_path, monkeypatch, capsys):
+    import hashlib
+    import json
+    import sys
+
+    import pytest
+
+    image = pytest.importorskip("PIL.Image")
+    import archive_reader_trial as trial
+
+    path = tmp_path / "sample.jpg"
+    image.new("L", (2, 1)).save(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    boxes = [(0, 0, 1, 1), (1, 0, 2, 1)]
+    monkeypatch.setattr(
+        trial, "PAGES", {"sample": (digest, boxes, ["Title", "Value"], ["42"])}
+    )
+    results = iter(
+        [
+            {"status": "partial"},
+            {"status": "complete", "text": "Title"},
+            {"status": "complete", "text": "Value 42"},
+        ]
+    )
+    monkeypatch.setattr(trial, "read", lambda *args: (next(results), 0.1, None))
+    monkeypatch.setattr(
+        sys, "argv", ["trial", str(tmp_path), "--port", "1", "--server-log", "unused"]
+    )
+    trial.main()
+    full, regions = map(json.loads, capsys.readouterr().out.splitlines())
+    assert full["scores"] is None
+    assert regions["scores"]["labels_found"] == 2
+    assert regions["scores"]["exact_numbers"] == 1
+    assert regions["partial_native_plus_regions"]["duplicate_labels"] == 1

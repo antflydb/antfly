@@ -165,10 +165,10 @@ def main():
                                 else None
                             ),
                             "scores": (
-                                scores("\\n".join(texts), labels) if complete else None
+                                scores("\n".join(texts), labels) if complete else None
                             ),
                             "partial_native_plus_regions": (
-                                scores("\\n".join([body[0], *texts]), labels)
+                                scores("\n".join([body[0], *texts]), labels)
                                 if route == "regions" and complete
                                 else None
                             ),
