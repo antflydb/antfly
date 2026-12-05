@@ -27,6 +27,7 @@ pub const PendingPage = struct {
     legacy_replay: ?[]u8,
     legacy_schema: ?[]u8,
     entries: []docstore.OwnedKVPair,
+    byte_limited: bool = false,
 
     pub fn isEmpty(self: PendingPage) bool {
         return self.legacy_batch == null and self.legacy_replay == null and
@@ -49,17 +50,23 @@ const keyed_page_bytes = 4 * 1024 * 1024;
 /// Own one bounded page and all three rolling-upgrade singleton obligations.
 /// Buffers survive releasing the apply fence so remote waits do not hold it.
 pub fn readPending(alloc: Allocator, store: *docstore.DocStore) !PendingPage {
+    return readPendingLimit(alloc, store, outbox.replication_outbox_recovery_batch_size);
+}
+
+pub fn readPendingLimit(alloc: Allocator, store: *docstore.DocStore, limit: usize) !PendingPage {
     const batch = try readOptional(alloc, store, outbox.replication_batch_outbox_key);
     errdefer if (batch) |bytes| alloc.free(bytes);
     const replay = try readOptional(alloc, store, outbox.replication_replay_outbox_key);
     errdefer if (replay) |bytes| alloc.free(bytes);
     const schema = try readOptional(alloc, store, outbox.replication_schema_outbox_key);
     errdefer if (schema) |bytes| alloc.free(bytes);
+    const keyed = try store.scanPrefixPageBytes(alloc, outbox.replication_outbox_v2_prefix, null, limit, keyed_page_bytes);
     return .{
         .legacy_batch = batch,
         .legacy_replay = replay,
         .legacy_schema = schema,
-        .entries = try store.scanPrefixPageBytes(alloc, outbox.replication_outbox_v2_prefix, null, outbox.replication_outbox_recovery_batch_size, keyed_page_bytes),
+        .entries = keyed.entries,
+        .byte_limited = keyed.byte_limited,
     };
 }
 
@@ -127,12 +134,13 @@ test "storage.hot_standby durable outbox storage pages legacy and mutation oblig
     {
         const prefix = outbox.replication_outbox_v2_prefix;
         const first = try store.scanPrefixPageBytes(alloc, prefix, null, 16, 1);
-        defer docstore.DocStore.freeResults(alloc, first);
-        try std.testing.expectEqual(@as(usize, 1), first.len);
-        const next = try store.scanPrefixPageBytes(alloc, prefix, first[0].key, 16, 1);
-        defer docstore.DocStore.freeResults(alloc, next);
-        try std.testing.expectEqual(@as(usize, 1), next.len);
-        try std.testing.expect(std.mem.order(u8, first[0].key, next[0].key) == .lt);
+        defer docstore.DocStore.freeResults(alloc, first.entries);
+        try std.testing.expectEqual(@as(usize, 1), first.entries.len);
+        try std.testing.expect(first.byte_limited);
+        const next = try store.scanPrefixPageBytes(alloc, prefix, first.entries[0].key, 16, 1);
+        defer docstore.DocStore.freeResults(alloc, next.entries);
+        try std.testing.expectEqual(@as(usize, 1), next.entries.len);
+        try std.testing.expect(std.mem.order(u8, first.entries[0].key, next.entries[0].key) == .lt);
     }
     {
         var page = try readPending(alloc, &store);
