@@ -515,3 +515,28 @@ test "SQL output cancellation wakes a waiting consumer while its producer is pau
     try std.testing.expectError(error.Cancelled, reader.await(io));
     std.debug.print("SQL output cancel wake {d} us\n", .{@divTrunc(elapsed.toNanoseconds(), 1000)});
 }
+
+test "SQL output cancellation releases a dequeued block before publishing its client lease" {
+    const Check = struct {
+        remaining: ?usize = null,
+        fn run(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.remaining) |*remaining| {
+                if (remaining.* == 0) return error.Cancelled;
+                remaining.* -= 1;
+            }
+        }
+    };
+    var check = Check{};
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .io = std.testing.io, .context = &check, .checkpoint = Check.run };
+    defer manager.deinit();
+    const pipe = try Pipe.create(&manager, 8192);
+    defer pipe.close();
+    try pipe.append(.{ .values = &.{@import("scalar.zig").Datum.json(.{ .string = "buffered" })}, .keys = &.{}, .ordinal = 1 });
+    pipe.finish(null);
+    check.remaining = 1; // Admit the pull, then cancel after dequeue.
+    try std.testing.expectError(error.Cancelled, pipe.nextBatch(1));
+    try std.testing.expect(pipe.current == null);
+    check.remaining = null;
+    try std.testing.expect(try pipe.nextBatch(1) == null);
+}

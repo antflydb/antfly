@@ -271,6 +271,8 @@ pub const WAL = struct {
     group_commit_max_requests: usize,
     commit_completion_delay_ns: u64,
     sync_after_commit: bool,
+    // Protected by mutex. A successful sync covers earlier committed keys too.
+    idempotent_completion_pending: bool = false,
     clock: storage_sim.Clock,
     commit_scheduler: storage_sim.CompletionScheduler,
     // WAL's synchronous API has no scheduling dependency. This context parks
@@ -627,8 +629,12 @@ pub const WAL = struct {
             self.next_lsn.store(next_lsn, .release);
             break :committed .{ .lsn = lsn, .appended = true };
         };
-        if (self.sync_after_commit) _ = try self.store_owner.syncCommitDurability();
-        try self.waitForCommitCompletion(self.commit_completion_delay_ns);
+        if (result.appended or self.idempotent_completion_pending) {
+            self.idempotent_completion_pending = true;
+            if (self.sync_after_commit) _ = try self.store_owner.syncCommitDurability();
+            try self.waitForCommitCompletion(self.commit_completion_delay_ns);
+            self.idempotent_completion_pending = false;
+        }
         return result;
     }
 
@@ -3036,6 +3042,9 @@ test "wal post-commit completion failure does not reuse durable lsn" {
     try std.testing.expect(!retry.appended);
     try std.testing.expectEqual(@as(u64, 1), retry.lsn);
 
+    try std.testing.expectEqual(@as(u32, 2), failing_completion.calls);
+    _ = try wal.appendIdempotent("key", "digest", "first");
+    try std.testing.expectEqual(@as(u32, 2), failing_completion.calls);
     failing_completion.calls = 0;
     try std.testing.expectError(error.InjectedCompletionFailure, wal.append("second"));
     try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
