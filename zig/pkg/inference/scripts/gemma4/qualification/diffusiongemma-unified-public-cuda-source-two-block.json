@@ -1,0 +1,44 @@
+{
+  "source_runtime_revision": "04756c5a7d",
+  "public_executable_sha256": "d13d40f64b60afed2d09a93add2e0b8045d25ea9e6daaab17c20d5ba57726649",
+  "source_mode": "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1",
+  "prompt": "Write a detailed 500-word explanation of how a log-structured merge tree handles writes, flushes, compaction, reads and tombstones. Use complete sentences.",
+  "wall_s": 630.194,
+  "timing": {
+    "peak_process_rss_bytes": 6069202944,
+    "architecture": "diffusion-gemma",
+    "prompt_tokens": 45,
+    "output_tokens": 512,
+    "committed_blocks": 2,
+    "decoder_passes": 31,
+    "finish_reason": "length",
+    "load_and_prompt_ns": 7723527780,
+    "media_projection_ns": 0,
+    "prompt_prefill_ns": 12877943162,
+    "refinement_ns": 596023266732,
+    "committed_block_encode_ns": 12986901697,
+    "request_ns": 621888467525,
+    "total_ns": 629611995305,
+    "first_commit_ns": 286086968507,
+    "first_visible_ns": 286087089658
+  },
+  "stream_observations": [
+    [
+      286.117,
+      1197
+    ],
+    [
+      629.794,
+      2504
+    ]
+  ],
+  "stdout_bytes": 2504,
+  "output_sha256": "4434333d6624471993d0475cc2cd94191901c2a3985bb3604e277c612b264ccc",
+  "block_sha256": [
+    "0e01648e02bdbd7fee14f26641df88d55117bea45652b06ef1078ee1044b15e2",
+    "cdb945e40dc933877072efba10a9aecf2ec4fbfb54407fc39b5c3c2ddee7b0b4"
+  ],
+  "ordinary_shared_prefix": 10,
+  "ordinary_matching_positions": 46,
+  "answer_start": "A Log-Structured Merge tree, or LSM-tree, is a data structure designed to provide high-write throughput by transforming random writes into sequential ones. Unlike traditional B-trees, which perform in-place updates, an LSM-tree treats all incoming data as append-only operations, "
+}
