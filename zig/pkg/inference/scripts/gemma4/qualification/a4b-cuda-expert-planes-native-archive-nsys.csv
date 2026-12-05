@@ -1,0 +1,15 @@
+engine,phase,calls,kernel_ms,elapsed_phase_ms
+native,hd256_local,100,119.104,119.104
+native,hd512_global,20,78.774,78.774
+native,gate_up,120,363.397,
+native,down,120,146.214,
+native,route_packing,120,1.112,
+native,other,3251,435.319,
+native,total,3731,1143.92,1435.767
+research,hd256_local,1000,73.368,75.25
+research,hd512_global,450,81.011,81.962
+research,gate_up,120,263.152,
+research,down,120,138.17,
+research,route_packing,120,1.306,
+research,other,3251,430.131,
+research,total,5061,987.138,1032.854

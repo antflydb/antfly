@@ -1,0 +1,3 @@
+output_tokens,rep,engine,wall_s,load_ms,prefill_ms,decode_ms,source_load_ms,samples,int32le_sha256
+512,0,device,11.85308,2661,1469,7170,1016.877,90,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
+512,0,mapped,13.46768,2753,2663,7586,1136.875,105,ff41534d9344890545ce89b8a99d87870724e98f6dfcc6ab45afde53dd2fe76a
