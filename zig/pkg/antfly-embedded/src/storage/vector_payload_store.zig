@@ -5752,6 +5752,50 @@ test "source vector payloads share recovered WAL bytes through snapshots and app
     try std.testing.expectEqualSlices(f32, &.{2}, try (try snapshot.get("a", 2, null)).vector.decodeInto(&decoded));
 }
 
+test "source vector payloads admit a new vector after restart with less than one WAL of headroom" {
+    const alloc = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const root = "/restart-write-headroom";
+    const vector = try alloc.alloc(f32, 8192);
+    defer alloc.free(vector);
+    @memset(vector, 1);
+    const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, vector);
+    defer alloc.free(artifact);
+    var prepared: [128]payload.Prepared = undefined;
+    for (&prepared, 0..) |*item, i| {
+        var key: [8]u8 = undefined;
+        std.mem.writeInt(u64, &key, i, .little);
+        item.* = .{ .reference = try payload.Reference.forArtifact(&key, artifact), .artifact = artifact };
+    }
+    {
+        var first = try Store.open(alloc, memory.storage(), root, false);
+        defer first.deinit();
+        try first.prepareBatch(&prepared);
+    }
+    const limit = 64 * 1024 * 1024;
+    const headroom = 3 * 1024 * 1024;
+    var budgets = resources.Options.defaultBudgets();
+    budgets[@backingInt(resources.Slice.dense_source_payload_state)] = .{ .hard_limit_bytes = limit };
+    var manager = resources.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(alloc);
+    var source = try Store.openManaged(alloc, &manager, memory.storage(), root, false);
+    defer source.deinit();
+    try std.testing.expect(source.opened.store.wal_committed_bytes > headroom);
+    _ = source.budget.?.releaseUnusedCredit();
+    var held = try manager.reserve(.dense_source_payload_state, limit - manager.sliceStats(.dense_source_payload_state).used_bytes - headroom);
+    defer held.release();
+    const small = try codec.encodeDenseEmbeddingAlloc(alloc, 2, &.{42});
+    defer alloc.free(small);
+    const ref = try payload.Reference.forArtifact("new", small);
+    try source.prepareBatch(&.{.{ .reference = ref, .artifact = small }});
+    for ([_]payload.Reference{ prepared[0].reference, prepared[127].reference, ref }) |r| {
+        const row = try source.opened.get(&r.digest, std.math.maxInt(u64), null);
+        try std.testing.expect(row == .vector);
+        try std.testing.expectEqual(r.dims, row.vector.dims);
+    }
+}
+
 test "source vector payloads shared catalog allocation failures preserve original owners" {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
