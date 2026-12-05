@@ -98,6 +98,7 @@ pub const Backend = struct {
     allocator: Allocator,
     open_options: backend_types.OpenOptions,
     state: ?*RcState = null,
+    writer_open: bool = false,
     mutex: std.atomic.Mutex = .unlocked,
 
     // Returns the current snapshot, creating an empty one on first use. Must be
@@ -107,6 +108,23 @@ pub const Backend = struct {
         const rc = try self.allocator.create(RcState);
         rc.* = .{ .refs = 1, .state = .{} };
         self.state = rc;
+        return rc;
+    }
+
+    // The outer DocStore gate queues compound operations. Direct and bound
+    // store users also need one writer across all views of this snapshot.
+    fn openSnapshotLocked(self: *Backend, read_only: bool) !*RcState {
+        if (!read_only and self.writer_open) return error.WriterLocked;
+        const current = try self.ensureStateLocked();
+        if (read_only) {
+            retainState(current);
+            return current;
+        }
+        var cloned = try current.state.clone(self.allocator);
+        errdefer cloned.deinit(self.allocator);
+        const rc = try self.allocator.create(RcState);
+        rc.* = .{ .refs = 1, .state = cloned };
+        self.writer_open = true;
         return rc;
     }
 
@@ -280,17 +298,7 @@ pub const Backend = struct {
         fn open(backend: *Backend, namespace: backend_types.Namespace, read_only: bool) !BoundTxn {
             lockBackend(backend);
             defer backend.mutex.unlock();
-            const current = try backend.ensureStateLocked();
-            const rc: *RcState = if (read_only) blk: {
-                retainState(current);
-                break :blk current;
-            } else blk: {
-                var cloned = try current.state.clone(backend.allocator);
-                errdefer cloned.deinit(backend.allocator);
-                const new_rc = try backend.allocator.create(RcState);
-                new_rc.* = .{ .refs = 1, .state = cloned };
-                break :blk new_rc;
-            };
+            const rc = try backend.openSnapshotLocked(read_only);
             return .{
                 .allocator = backend.allocator,
                 .backend = backend,
@@ -303,6 +311,7 @@ pub const Backend = struct {
         pub fn abort(self: *@This()) void {
             const rc = self.rc orelse return;
             lockBackend(self.backend);
+            if (!self.read_only) self.backend.writer_open = false;
             releaseState(self.allocator, rc);
             self.backend.mutex.unlock();
             self.rc = null;
@@ -315,6 +324,7 @@ pub const Backend = struct {
             defer self.backend.mutex.unlock();
             const old = self.backend.state.?;
             self.backend.state = rc;
+            self.backend.writer_open = false;
             releaseState(self.allocator, old);
             self.rc = null;
         }
@@ -353,17 +363,7 @@ pub const Backend = struct {
         fn open(backend: *Backend, read_only: bool) !NamespaceTxn {
             lockBackend(backend);
             defer backend.mutex.unlock();
-            const current = try backend.ensureStateLocked();
-            const rc: *RcState = if (read_only) blk: {
-                retainState(current);
-                break :blk current;
-            } else blk: {
-                var cloned = try current.state.clone(backend.allocator);
-                errdefer cloned.deinit(backend.allocator);
-                const new_rc = try backend.allocator.create(RcState);
-                new_rc.* = .{ .refs = 1, .state = cloned };
-                break :blk new_rc;
-            };
+            const rc = try backend.openSnapshotLocked(read_only);
             return .{
                 .allocator = backend.allocator,
                 .backend = backend,
@@ -375,6 +375,7 @@ pub const Backend = struct {
         pub fn abort(self: *@This()) void {
             const rc = self.rc orelse return;
             lockBackend(self.backend);
+            if (!self.read_only) self.backend.writer_open = false;
             releaseState(self.allocator, rc);
             self.backend.mutex.unlock();
             self.rc = null;
@@ -387,6 +388,7 @@ pub const Backend = struct {
             defer self.backend.mutex.unlock();
             const old = self.backend.state.?;
             self.backend.state = rc;
+            self.backend.writer_open = false;
             releaseState(self.allocator, old);
             self.rc = null;
         }
@@ -587,4 +589,56 @@ test "memory backend read transactions are snapshot isolated" {
         defer read_after.abort();
         try std.testing.expectEqualStrings("after", try read_after.get("doc:a"));
     }
+}
+
+test "memory backend enforces single snapshot writer across bound and namespace views" {
+    const a = std.testing.allocator;
+    var backend = Backend.init(a, .{});
+    defer backend.close();
+    var runtime = try backend.runtimeStore(a, .{});
+    defer runtime.deinit();
+    {
+        var writer = try backend.beginWrite();
+        defer writer.abort();
+        try std.testing.expectError(error.WriterLocked, backend.beginWrite());
+        try std.testing.expectError(error.WriterLocked, backend.beginBatch());
+        try std.testing.expectError(error.WriterLocked, runtime.beginWrite());
+        try std.testing.expectError(error.WriterLocked, runtime.beginBatch());
+        // A physical writer never excludes an immutable reader.
+        var reader = try runtime.beginRead();
+        reader.abort();
+    }
+    {
+        var writer = try runtime.beginWrite();
+        errdefer writer.abort();
+        try std.testing.expectError(error.WriterLocked, backend.beginWrite());
+        try writer.put("first", "value");
+        try writer.commit();
+    }
+    {
+        var writer = try backend.beginWrite();
+        errdefer writer.abort();
+        try writer.put(.{}, "second", "value");
+        try writer.commit();
+    }
+    var reader = try runtime.beginRead();
+    defer reader.abort();
+    try std.testing.expectEqualStrings("value", try reader.get("first"));
+    try std.testing.expectEqualStrings("value", try reader.get("second"));
+}
+
+test "memory backend failed snapshot writer creation releases its single writer claim" {
+    const Check = struct {
+        fn run(allocator: Allocator) !void {
+            var backend = Backend.init(allocator, .{});
+            defer backend.close();
+            var writer = backend.beginWrite() catch |cause| {
+                try std.testing.expect(!backend.writer_open);
+                return cause;
+            };
+            writer.abort();
+            try std.testing.expect(!backend.writer_open);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

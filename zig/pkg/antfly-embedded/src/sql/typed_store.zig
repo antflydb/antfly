@@ -26,6 +26,50 @@ pub const WidenControl = struct {
     ptr: *anyopaque,
     check: *const fn (*anyopaque) anyerror!void,
 
+    fn poll(control: ?WidenControl) !void {
+        if (control) |active| try active.check(active.ptr);
+    }
+
+    fn hashBytes(control: ?WidenControl, seed: u64, bytes: []const u8) !u64 {
+        if (control == null or bytes.len <= 4096) return std.hash.Wyhash.hash(seed, bytes);
+        var hash = std.hash.Wyhash.init(seed);
+        var chunks = std.mem.window(u8, bytes, 4096, 4096);
+        while (chunks.next()) |chunk| {
+            try poll(control);
+            hash.update(chunk);
+        }
+        return hash.final();
+    }
+
+    fn equalBytes(control: ?WidenControl, left: []const u8, right: []const u8) !bool {
+        if (left.len != right.len) return false;
+        if (left.ptr == right.ptr) return true;
+        if (control == null or left.len <= 4096) return std.mem.eql(u8, left, right);
+        var offset: usize = 0;
+        while (offset < left.len) {
+            try poll(control);
+            const end = offset + @min(4096, left.len - offset);
+            if (!std.mem.eql(u8, left[offset..end], right[offset..end])) return false;
+            offset = end;
+        }
+        return true;
+    }
+
+    fn dupeBytes(control: ?WidenControl, a: A, source: []const u8) ![]u8 {
+        if (control == null or source.len <= 4096) return a.dupe(u8, source);
+        const bytes = try a.alloc(u8, source.len);
+        errdefer a.free(bytes);
+        var offset: usize = 0;
+        while (offset < source.len) {
+            try poll(control);
+            const end = offset + @min(4096, source.len - offset);
+            @memcpy(bytes[offset..end], source[offset..end]);
+            offset = end;
+        }
+        try poll(control);
+        return bytes;
+    }
+
     fn checkpoint(control: ?WidenControl, row: usize) !void {
         if (row % 256 == 0) if (control) |active| try active.check(active.ptr);
     }
@@ -813,22 +857,22 @@ pub const Store = struct {
             std.debug.assert(self.budget.live == 0);
             a.destroy(self);
         }
-        fn acquire(self: *JsonPool, key: JsonKey, payload: JsonPayload) !*JsonPayload {
-            if (self.bodies.get(key)) |owner| {
+        fn acquire(self: *JsonPool, key: JsonKey, payload: JsonPayload, control: ?WidenControl) !*JsonPayload {
+            if (try jsonGet(&self.bodies, key, control)) |owner| {
                 owner.references += 1;
                 return &owner.payload;
             }
             const a = self.budget.allocator();
             const owner = try a.create(SharedJson);
             errdefer a.destroy(owner);
-            const bytes = try a.dupe(u8, key.bytes);
+            const bytes = try WidenControl.dupeBytes(control, a, key.bytes);
             errdefer a.free(bytes);
             var owned_key = key;
             owned_key.bytes = bytes;
             owner.* = .{ .pool = self, .key = owned_key, .payload = payload, .cache = .{ .budget = .{ .backing = self.cache_budget.allocator(), .limit = JsonCache.limit }, .text_arena = .init(a), .admission = &self.cache_mutex } };
             owner.payload.shared = owner;
             if (payload.frozen != null) owner.payload.frozen.?.bytes = bytes else owner.payload.text = bytes;
-            try self.bodies.put(a, owned_key, owner);
+            _ = try jsonPut(&self.bodies, a, owned_key, owner, control);
             return &owner.payload;
         }
         fn release(self: *JsonPool, payload: *JsonPayload) void {
@@ -859,10 +903,15 @@ pub const Store = struct {
         // Local counters make hash work measurable without global test hooks.
         hashed_bytes: usize = 0,
         generation: usize = 0,
+        /// Synchronous producer-lease borrow. Never copied into retained data.
+        control: ?WidenControl = null,
         const Identity = struct { address: usize, len: usize, representation: u8 };
         const Resolution = struct { key: JsonKey, owned: ?*JsonPayload, estimated: usize = 0 };
         pub fn init(a: A) JsonLease {
-            return .{ .a = @import("memory_budget.zig").reclaimingAllocator(a) };
+            return JsonLease.initControlled(a, null);
+        }
+        pub fn initControlled(a: A, control: ?WidenControl) JsonLease {
+            return .{ .a = @import("memory_budget.zig").reclaimingAllocator(a), .control = control };
         }
         pub fn deinit(self: *JsonLease) void {
             self.identities.deinit(self.a);
@@ -874,14 +923,17 @@ pub const Store = struct {
             while (entries.next()) |entry| entry.owned = null;
         }
         fn resolve(self: *JsonLease, store: *const Store, payload: JsonPayload) !*Resolution {
+            try WidenControl.poll(self.control);
             const bytes = if (payload.frozen) |value| value.bytes else payload.text.?;
             const representation: u8 = if (payload.frozen) |value| (if (value.lossless_text) @as(u8, 3) else 2) else 1;
-            const slot = try self.identities.getOrPut(self.a, .{ .address = @intFromPtr(bytes.ptr), .len = bytes.len, .representation = representation });
-            if (!slot.found_existing) {
-                const key: JsonKey = .{ .representation = representation, .bytes = bytes, .hash = std.hash.Wyhash.hash(representation, bytes) };
-                self.hashed_bytes +|= bytes.len;
-                slot.value_ptr.* = .{ .key = key, .owned = store.json_payloads.get(key) };
-            }
+            const identity: Identity = .{ .address = @intFromPtr(bytes.ptr), .len = bytes.len, .representation = representation };
+            if (self.identities.getPtr(identity)) |existing| return existing;
+            // Finish interruptible work before publishing an initialized memo.
+            const key: JsonKey = .{ .representation = representation, .bytes = bytes, .hash = try WidenControl.hashBytes(self.control, representation, bytes) };
+            self.hashed_bytes +|= bytes.len;
+            const owned = try jsonGet(&store.json_payloads, key, self.control);
+            const slot = try self.identities.getOrPut(self.a, identity);
+            slot.value_ptr.* = .{ .key = key, .owned = owned };
             return slot.value_ptr;
         }
     };
@@ -893,6 +945,39 @@ pub const Store = struct {
             return left.representation == right.representation and std.mem.eql(u8, left.bytes, right.bytes);
         }
     };
+    // Hash-map equality cannot return an error. A failed comparison stops the
+    // probe as a provisional match; callers check the original error before
+    // consuming a value or publishing a key. No adapter escapes this call.
+    const JsonKeyAdapter = struct {
+        control: ?WidenControl,
+        failure: *?anyerror,
+        pub fn hash(_: @This(), key: JsonKey) u64 {
+            return key.hash;
+        }
+        pub fn eql(self: @This(), left: JsonKey, right: JsonKey) bool {
+            if (left.representation != right.representation) return false;
+            return WidenControl.equalBytes(self.control, left.bytes, right.bytes) catch |err| {
+                self.failure.* = err;
+                return true;
+            };
+        }
+    };
+    fn jsonGet(map: anytype, key: JsonKey, control: ?WidenControl) !@TypeOf(map.get(key)) {
+        try WidenControl.poll(control);
+        var failure: ?anyerror = null;
+        const result = map.getAdapted(key, JsonKeyAdapter{ .control = control, .failure = &failure });
+        if (failure) |err| return err;
+        return result;
+    }
+    fn jsonPut(map: anytype, a: A, key: JsonKey, value: anytype, control: ?WidenControl) !bool {
+        try WidenControl.poll(control);
+        var failure: ?anyerror = null;
+        const slot = map.getOrPutAdapted(a, key, JsonKeyAdapter{ .control = control, .failure = &failure }) catch |err| return failure orelse err;
+        if (failure) |err| return err;
+        if (!slot.found_existing) slot.key_ptr.* = key;
+        slot.value_ptr.* = value;
+        return !slot.found_existing;
+    }
     fn ownJson(self: *Store, payload: JsonPayload, lease: *JsonLease) !*JsonPayload {
         const source = if (payload.frozen) |value| value.bytes else payload.text.?;
         const resolved = if (source.len >= 256) try lease.resolve(self, payload) else null;
@@ -900,27 +985,27 @@ pub const Store = struct {
             if (entry.owned) |existing| return existing;
             // A different source address with equal content may have been
             // retained since admission. Cached hashes keep this lookup cheap.
-            if (self.json_payloads.get(entry.key)) |existing| {
+            if (try jsonGet(&self.json_payloads, entry.key, lease.control)) |existing| {
                 entry.owned = existing;
                 return existing;
             }
         }
         if (resolved) |entry| if (self.json_pool) |pool| {
-            const result = try pool.acquire(entry.key, payload);
+            const result = try pool.acquire(entry.key, payload, lease.control);
             errdefer pool.release(result);
-            try self.json_payloads.put(self.a, result.shared.?.key, result);
+            _ = try jsonPut(&self.json_payloads, self.a, result.shared.?.key, result, lease.control);
             entry.owned = result;
             return result;
         };
         const owned = self.arena.allocator();
         const result = try owned.create(JsonPayload);
         result.* = payload;
-        const bytes = try owned.dupe(u8, source);
+        const bytes = try WidenControl.dupeBytes(lease.control, owned, source);
         if (payload.frozen != null) result.frozen.?.bytes = bytes else result.text = bytes;
         if (resolved) |entry| {
             var key = entry.key;
             key.bytes = bytes;
-            try self.json_payloads.put(self.a, key, result);
+            _ = try jsonPut(&self.json_payloads, self.a, key, result, lease.control);
             entry.owned = result;
         }
         return result;
@@ -1117,12 +1202,11 @@ pub const Store = struct {
                         const resolved = try lease.resolve(self, native);
                         if (resolved.estimated == lease.generation) continue;
                         resolved.estimated = lease.generation;
-                        if (resolved.owned == null) resolved.owned = self.json_payloads.get(resolved.key);
+                        if (resolved.owned == null) resolved.owned = try jsonGet(&self.json_payloads, resolved.key, lease.control);
                         if (resolved.owned != null) continue;
-                        if (self.json_pool) |pool| if (pool.bodies.contains(resolved.key)) continue;
+                        if (self.json_pool) |pool| if (try jsonGet(&pool.bodies, resolved.key, lease.control) != null) continue;
                         const prior_growth = if (self.json_pool) |pool| pool.growthBytes(incoming.count()) else @as(usize, 0);
-                        const entry = try incoming.getOrPut(work, resolved.key);
-                        if (entry.found_existing) continue;
+                        if (!try jsonPut(&incoming, work, resolved.key, {}, lease.control)) continue;
                         if (self.json_pool) |pool| bytes +|= pool.growthBytes(incoming.count()) -| prior_growth;
                     }
                     bytes +|= source.len +| @sizeOf(JsonPayload) +| 64;
@@ -2075,4 +2159,15 @@ test "SQL widening can stop inside retained numeric integer and null prefixes" {
         try std.testing.expectEqual(@as(usize, 2), stop.checks);
         try std.testing.expectEqual(@as(usize, 1024), store.len);
     }
+}
+
+test "SQL leased hashing matches unscoped keys across partial final chunks" {
+    const Check = struct {
+        fn call(_: *anyopaque) !void {}
+    };
+    var bytes: [12289]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i);
+    const control: WidenControl = .{ .ptr = &bytes, .check = Check.call };
+    for ([_]usize{ 4096, 4097, 8191, 8192, bytes.len }) |n|
+        try std.testing.expectEqual(try WidenControl.hashBytes(null, 2, bytes[0..n]), try WidenControl.hashBytes(control, 2, bytes[0..n]));
 }
