@@ -17407,7 +17407,7 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint qp = 0u; qp < 2u; ++qp) for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[qp][dt], so + (uint(sgitg) + qp * 8u) * 128u + dt * 8u, 16u); " ANTFLY_MSL_VISION64_TAIL() "\n"
            "}\n"
            // tile-codegen:begin attention.sdpa_f32_hd72_q8.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "// Four SIMD groups accumulate each eight-query tile. Both schedules share\n"
+           "// Four SIMD groups accumulate each eight-query tile. All query tiles share\n"
            "// the same 32 keys and value columns across the full threadgroup.\n"
            "template <uint Rows> struct antfly_sdpa_hd72_workspace {\n"
            "    float queries[Rows * 72], block[32 * 72], scores[Rows * 32], probs[Rows * 32];\n"
@@ -17527,7 +17527,20 @@ static NSString *termite_metal_shader_source(void) {
            "    threadgroup antfly_sdpa_hd72_workspace<16> work;\n"
            "    antfly_sdpa_hd72_rows<16>(q, k, v, out, p, tid, sg, lane, group, work);\n"
            "}\n"
+           "\n"
            // tile-codegen:end attention.sdpa_f32_hd72_q8.1 family
+           // tile-codegen:begin attention.sdpa_f32_hd72_q8.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_sdpa_f32_hd72_q24(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
+           "                                    uint tid [[thread_index_in_threadgroup]],\n"
+           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_hd72_workspace<24> work;\n"
+           "    antfly_sdpa_hd72_rows<24>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           // tile-codegen:end attention.sdpa_f32_hd72_q8.2 family
            // tile-codegen:begin attention.vision_flash_q32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_vision_hd64_flash_q32) "\n"
            "    threadgroup half sq[2048]; threadgroup half skv[2048]; threadgroup float ss[1024]; threadgroup half sp[1024]; threadgroup float sM[32]; threadgroup float sS[32]; threadgroup float sdiag[256]; threadgroup float so[2048];\n"
@@ -34835,7 +34848,7 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_gated_delta_strict_columns4_pipeline, 1);
         if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS")))
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sum_rms_rows_pipeline, 1);
-        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sdpa_f32_hd72_q8_pipeline, 2);
+        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sdpa_f32_hd72_q8_pipeline, 3);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -35417,7 +35430,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sdpa_f32_hd72_q16_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sdpa_f32_hd72_q24_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;
@@ -56725,6 +56738,10 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         const BOOL use_hd72 = qwen3vl_vision_flash == 2u && !bias_mode && !has_mask && layout == 1u &&
             head_dim == 72u && seq_len >= 256u && seq_len <= 4096u &&
             !termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_HD72_Q8"));
+        const BOOL use_hd72_q24 = use_hd72 && runtime->sdpa_f32_hd72_q24_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_hd72_q24_pipeline.maxTotalThreadsPerThreadgroup >= 384u &&
+            runtime->sdpa_f32_hd72_q24_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength &&
+            !termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_HD72_Q24"));
         const BOOL use_hd72_q16 = use_hd72 && runtime->sdpa_f32_hd72_q16_pipeline.threadExecutionWidth == 32u &&
             runtime->sdpa_f32_hd72_q16_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
             runtime->sdpa_f32_hd72_q16_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength;
@@ -56765,7 +56782,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_florence_window_parallel_pipeline != nil &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.threadExecutionWidth == 32 &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.maxTotalThreadsPerThreadgroup >= 32;
-        if (!use_hd72_q16 && !use_hd72_q8 && !use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("TERMITE_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
+        if (!use_hd72_q24 && !use_hd72_q16 && !use_hd72_q8 && !use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("TERMITE_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
         id<MTLComputePipelineState> pipeline = use_florence_window_hd32
             ? (use_florence_window_parallel ? runtime->sdpa_f32_florence_window_parallel_pipeline : runtime->sdpa_f32_florence_window_hd32_pipeline)
             : (use_bert_prefill_q8
@@ -56782,7 +56799,8 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             ? runtime->sdpa_f32_nomic_q8_pipeline
             : (use_tg ? runtime->sdpa_f32_tg_pipeline : runtime->sdpa_f32_pipeline)))))));
         if (use_florence_window_hd32) runtime->florence_window_sdpa_dispatches += 1;
-        if (use_hd72_q16) pipeline = runtime->sdpa_f32_hd72_q16_pipeline;
+        if (use_hd72_q24) pipeline = runtime->sdpa_f32_hd72_q24_pipeline;
+        else if (use_hd72_q16) pipeline = runtime->sdpa_f32_hd72_q16_pipeline;
         else if (use_hd72_q8) pipeline = runtime->sdpa_f32_hd72_q8_pipeline;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u) runtime->qwen3vl_vision_flash_q32_dispatches += 1;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 3u) termite_metal_telemetry_add(TERMITE_METAL_VISION_F32_FLASH_DISPATCHES, 1);
@@ -56848,8 +56866,8 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
         termite_metal_bind_six_buffers_only(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, bias_buffer, bias_offset, mask_buffer, mask_offset, output_buffer, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:6];
-        if (use_hd72_q16 || use_hd72_q8) {
-            const uint32_t rows = use_hd72_q16 ? 16u : 8u;
+        if (use_hd72_q24 || use_hd72_q16 || use_hd72_q8) {
+            const uint32_t rows = use_hd72_q24 ? 24u : (use_hd72_q16 ? 16u : 8u);
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((seq_len + rows - 1u) / rows, batch * num_heads, 1), MTLSizeMake(rows * 16u, 1, 1));
         } else if (use_florence_window_hd32) {
             [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((seq_len + 1u) * sizeof(float)) atIndex:0];

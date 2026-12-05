@@ -14,7 +14,7 @@
 // limitations under the License.
 
 // native-program:entry antfly_sdpa_f32_hd72_q8
-// Four SIMD groups accumulate each eight-query tile. Both schedules share
+// Four SIMD groups accumulate each eight-query tile. All query tiles share
 // the same 32 keys and value columns across the full threadgroup.
 template <uint Rows> struct antfly_sdpa_hd72_workspace {
     float queries[Rows * 72], block[32 * 72], scores[Rows * 32], probs[Rows * 32];
@@ -132,4 +132,16 @@ kernel void antfly_sdpa_f32_hd72_q16(device const float *q [[buffer(0)]], device
                                     uint3 group [[threadgroup_position_in_grid]]) {
     threadgroup antfly_sdpa_hd72_workspace<16> work;
     antfly_sdpa_hd72_rows<16>(q, k, v, out, p, tid, sg, lane, group, work);
+}
+
+// native-program:entry antfly_sdpa_f32_hd72_q24
+kernel void antfly_sdpa_f32_hd72_q24(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],
+                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    ushort sg [[simdgroup_index_in_threadgroup]],
+                                    ushort lane [[thread_index_in_simdgroup]],
+                                    uint3 group [[threadgroup_position_in_grid]]) {
+    threadgroup antfly_sdpa_hd72_workspace<24> work;
+    antfly_sdpa_hd72_rows<24>(q, k, v, out, p, tid, sg, lane, group, work);
 }
