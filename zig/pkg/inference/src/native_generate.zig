@@ -6575,7 +6575,8 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const long_prefill_enabled = if (comptime build_options.enable_metal)
         opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
             admitted_chunk >= metal_long_prefill_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
-            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+            gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
+            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.isM4Max() and
             graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
     else
         false;
