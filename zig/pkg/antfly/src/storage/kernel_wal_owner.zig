@@ -61,7 +61,7 @@ pub fn open(
     success = true;
     out_result.* = .{
         .handle = handle,
-        .next_lsn = handle.wal.next_lsn,
+        .next_lsn = handle.wal.nextLsn(),
     };
     return .ok;
 }
@@ -92,18 +92,13 @@ pub fn append(
         return .invalid_argument;
     const handle = asHandle(raw) orelse return .invalid_argument;
 
-    const original_next_lsn = handle.wal.next_lsn;
-    if (request.reposition_if_empty != 0) {
-        if (handle.wal.lastLsn() != 0 or original_next_lsn != 1)
-            return .wal_lsn_mismatch;
-        handle.wal.next_lsn = request.expected_next_lsn;
-    }
-    const assigned_lsn = handle.wal.append(request.data.slice()) catch |err| {
-        if (request.reposition_if_empty != 0) handle.wal.next_lsn = original_next_lsn;
+    const assigned_lsn = (if (request.reposition_if_empty != 0)
+        handle.wal.appendAt(request.expected_next_lsn, request.data.slice())
+    else
+        handle.wal.append(request.data.slice())) catch |err| {
+        if (err == error.WalLsnMismatch) return .wal_lsn_mismatch;
         return statusFromError(err);
     };
-    if (request.reposition_if_empty != 0 and assigned_lsn != request.expected_next_lsn)
-        return .wal_lsn_mismatch;
     const assigned_next_lsn = std.math.add(u64, assigned_lsn, 1) catch return .arithmetic_overflow;
     out_result.* = .{
         .assigned_lsn = assigned_lsn,
@@ -136,7 +131,7 @@ pub fn truncateSuffix(
     if (request.version != abi.abi_version) return .invalid_abi;
     const handle = asHandle(raw) orelse return .invalid_argument;
     handle.wal.truncateAfter(request.lsn) catch |err| return statusFromError(err);
-    out_next_lsn.* = handle.wal.next_lsn;
+    out_next_lsn.* = handle.wal.nextLsn();
     return .ok;
 }
 

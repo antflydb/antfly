@@ -71,6 +71,7 @@ pub const Pipe = struct {
     manager: *spill.Manager,
     slots: [2]*Block = undefined,
     queue: std.Io.Queue(*Block),
+    readable: std.Io.Event = .unset,
     pending: ?*Block = null,
     current: ?*Block = null,
     index: usize = 0,
@@ -195,6 +196,7 @@ pub const Pipe = struct {
         // Single-element put has unambiguous ownership on cancellation.
         _ = try self.queue.put(self.manager.io, &.{block}, 1);
         self.pending = null;
+        self.readable.set(self.manager.io);
     }
     pub fn finish(self: *Pipe, failure: ?anyerror) void {
         self.flush() catch |err| {
@@ -202,6 +204,7 @@ pub const Pipe = struct {
         };
         self.terminal_error = self.terminal_error orelse failure;
         self.queue.close(self.manager.io);
+        self.readable.set(self.manager.io);
     }
     /// A retained span survives producer and pipe teardown. Consumers release
     /// the span explicitly; successive pulls never invalidate another lease.
@@ -214,10 +217,26 @@ pub const Pipe = struct {
         };
         if (self.current == null) {
             var block: [1]*Block = undefined;
-            _ = self.queue.get(self.manager.io, &block, 1) catch |err| switch (err) {
-                error.Closed => return null,
-                else => return err,
-            };
+            // Single consumer. Reset before probing so a concurrent put or
+            // close always leaves either a queue result or a wakeup.
+            while (true) {
+                self.readable.reset();
+                const count = self.queue.get(self.manager.io, &block, 0) catch |err| switch (err) {
+                    error.Closed => {
+                        try self.manager.check();
+                        return null;
+                    },
+                    else => return err,
+                };
+                if (count != 0) break;
+                self.readable.waitTimeout(self.manager.io, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    else => return err,
+                };
+                try self.manager.check();
+            }
+            errdefer block[0].close();
+            try self.manager.check();
             self.current = block[0];
             self.index = 0;
         }
@@ -243,6 +262,7 @@ pub const Pipe = struct {
     }
     pub fn stop(self: *Pipe) void {
         self.queue.close(self.manager.io);
+        self.readable.set(self.manager.io);
     }
     /// The producer must be joined before destruction.
     pub fn close(self: *Pipe) void {
@@ -455,4 +475,43 @@ test "SQL native output pipe interrupts a single large leased payload before pub
     try std.testing.expectEqual(@as(usize, 12), fixture.calls);
     try std.testing.expectEqual(@as(usize, 0), pipe.pending.?.ordinals.items.len);
     try std.testing.expectEqual(@as(usize, 0), pipe.pending.?.values.len);
+}
+
+test "SQL output cancellation wakes a waiting consumer while its producer is paused" {
+    const State = struct {
+        io: std.Io,
+        reading: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            self.reading.set(self.io);
+        }
+        fn read(self: *@This(), pipe: *Pipe) !void {
+            defer self.done.set(self.io);
+            if (try pipe.nextBatch(1)) |view| {
+                defer view.deinit();
+                return error.UnexpectedRow;
+            }
+        }
+    };
+    const io = std.testing.io;
+    var state = State{ .io = io };
+    var manager: spill.Manager = .{ .alloc = std.testing.allocator, .io = io, .context = &state, .checkpoint = State.check };
+    defer manager.deinit();
+    const pipe = try Pipe.create(&manager, 8192);
+    defer pipe.close();
+    var reader = try io.concurrent(State.read, .{ &state, pipe });
+    errdefer {
+        pipe.stop();
+        _ = reader.await(io) catch {};
+    }
+    state.reading.waitUncancelable(io);
+    const start = std.Io.Timestamp.now(io, .awake);
+    state.cancelled.store(true, .release);
+    try state.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    const elapsed = start.durationTo(std.Io.Timestamp.now(io, .awake));
+    try std.testing.expectError(error.Cancelled, reader.await(io));
+    std.debug.print("SQL output cancel wake {d} us\n", .{@divTrunc(elapsed.toNanoseconds(), 1000)});
 }

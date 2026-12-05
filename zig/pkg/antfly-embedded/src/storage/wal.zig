@@ -172,6 +172,7 @@ const CommitAttempt = struct {
 const AppendRequest = struct {
     next: ?*AppendRequest = null,
     entries: []const []const u8,
+    initial_lsn: ?u64 = null,
     result: BatchAppendResult = .{ .first_lsn = 0, .count = 0 },
     err: ?anyerror = null,
     done: bool = false,
@@ -262,7 +263,10 @@ const StoreOwner = union(enum) {
 pub const WAL = struct {
     store: backend_erased.NamespaceStore,
     store_owner: StoreOwner,
-    next_lsn: u64,
+    next_lsn: std.atomic.Value(u64),
+    // An ambiguous backend commit can leave both data and next-LSN metadata
+    // ahead of the in-memory cursor. Reopen before admitting another writer.
+    recovery_required: std.atomic.Value(bool) = .init(false),
     group_commit_window_ns: u64,
     group_commit_max_requests: usize,
     commit_completion_delay_ns: u64,
@@ -382,7 +386,22 @@ pub const WAL = struct {
         };
     }
 
+    fn commitWrite(self: *WAL, txn: *Txn) !void {
+        var progress: backend_types.CommitProgress = .{};
+        const parent = backend_types.commit_progress;
+        backend_types.commit_progress = &progress;
+        defer backend_types.commit_progress = parent;
+        txn.commit() catch |err| {
+            if (progress.maybe_applied) {
+                if (parent) |outer| outer.maybe_applied = true;
+                self.recovery_required.store(true, .release);
+            }
+            return err;
+        };
+    }
+
     fn beginWriteTxn(self: *WAL) !Txn {
+        if (self.recovery_required.load(.acquire)) return error.CorruptWal;
         return .{
             .inner = .{
                 .write = try self.store.beginWrite(),
@@ -426,7 +445,7 @@ pub const WAL = struct {
         return .{
             .store = store,
             .store_owner = store_owner,
-            .next_lsn = next_lsn,
+            .next_lsn = .init(next_lsn),
             .group_commit_window_ns = opts.group_commit_window_ns,
             .group_commit_max_requests = @max(@as(usize, 1), opts.group_commit_max_requests),
             .commit_completion_delay_ns = resolvedCommitCompletionDelayNs(opts),
@@ -509,15 +528,25 @@ pub const WAL = struct {
         return result.first_lsn;
     }
 
+    /// Choose the first LSN of an empty timeline in the append coordinator.
+    pub fn appendAt(self: *WAL, expected_lsn: u64, data: []const u8) !u64 {
+        if (expected_lsn == 0) return error.WalLsnMismatch;
+        return (try self.appendEntries(&.{data}, expected_lsn)).first_lsn;
+    }
+
     /// Append multiple entries in one durable transaction. Returns the assigned
     /// contiguous LSN range.
     pub fn appendBatch(self: *WAL, entries: []const []const u8) !BatchAppendResult {
+        return self.appendEntries(entries, null);
+    }
+
+    fn appendEntries(self: *WAL, entries: []const []const u8, initial_lsn: ?u64) !BatchAppendResult {
         if (entries.len == 0) {
-            return .{ .first_lsn = self.next_lsn, .count = 0 };
+            return .{ .first_lsn = self.nextLsn(), .count = 0 };
         }
 
         const wait_started = self.nowNs();
-        var request = AppendRequest{ .entries = entries };
+        var request = AppendRequest{ .entries = entries, .initial_lsn = initial_lsn };
 
         self.mutex.lockUncancelable(self.sync_io);
 
@@ -574,30 +603,33 @@ pub const WAL = struct {
             self.completed.waitUncancelable(self.sync_io, &self.mutex);
         }
 
-        var txn = try self.beginWriteTxn();
-        errdefer txn.abort();
-        if (txn.get(metadata_key)) |raw| {
-            const existing = try decodeIdempotencyMetadata(raw);
-            if (!std.mem.eql(u8, existing.digest, digest)) return error.IdempotencyConflict;
-            txn.abort();
-            return .{ .lsn = existing.lsn, .appended = false };
-        } else |err| switch (err) {
-            error.NotFound => {},
-            else => return err,
-        }
+        const result: IdempotentAppendResult = committed: {
+            var txn = try self.beginWriteTxn();
+            errdefer txn.abort();
+            if (txn.get(metadata_key)) |raw| {
+                const existing = try decodeIdempotencyMetadata(raw);
+                if (!std.mem.eql(u8, existing.digest, digest)) return error.IdempotencyConflict;
+                txn.abort();
+                break :committed .{ .lsn = existing.lsn, .appended = false };
+            } else |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            }
 
-        const lsn = self.next_lsn;
-        const next_lsn = try std.math.add(u64, lsn, 1);
-        try putEncodedEntry(&txn, lsn, data);
-        try putNextLsnMeta(&txn, next_lsn);
-        const metadata = try encodeIdempotencyMetadataAlloc(digest, lsn);
-        defer std.heap.page_allocator.free(metadata);
-        try txn.put(metadata_key, metadata);
-        try txn.commit();
-        self.next_lsn = next_lsn;
+            const lsn = self.nextLsn();
+            const next_lsn = try std.math.add(u64, lsn, 1);
+            try putEncodedEntry(&txn, lsn, data);
+            try putNextLsnMeta(&txn, next_lsn);
+            const metadata = try encodeIdempotencyMetadataAlloc(digest, lsn);
+            defer std.heap.page_allocator.free(metadata);
+            try txn.put(metadata_key, metadata);
+            try self.commitWrite(&txn);
+            self.next_lsn.store(next_lsn, .release);
+            break :committed .{ .lsn = lsn, .appended = true };
+        };
         if (self.sync_after_commit) _ = try self.store_owner.syncCommitDurability();
         try self.waitForCommitCompletion(self.commit_completion_delay_ns);
-        return .{ .lsn = lsn, .appended = true };
+        return result;
     }
 
     /// Test-only corruption hook used by higher-level durable protocols to
@@ -610,11 +642,13 @@ pub const WAL = struct {
         while (self.coordinator_active or self.pending_head != null) {
             self.completed.waitUncancelable(self.sync_io, &self.mutex);
         }
-        var txn = try self.beginWriteTxn();
-        errdefer txn.abort();
-        const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
-        try txn.put(&key, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
-        try txn.commit();
+        {
+            var txn = try self.beginWriteTxn();
+            errdefer txn.abort();
+            const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
+            try txn.put(&key, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
+            try self.commitWrite(&txn);
+        }
         if (self.sync_after_commit) _ = try self.store_owner.syncCommitDurability();
     }
 
@@ -666,6 +700,11 @@ pub const WAL = struct {
 
     /// Truncate all entries with LSN <= the given value.
     pub fn truncate(self: *WAL, up_to_lsn: u64) !void {
+        self.mutex.lockUncancelable(self.sync_io);
+        defer self.mutex.unlock(self.sync_io);
+        while (self.coordinator_active or self.pending_head != null) {
+            self.completed.waitUncancelable(self.sync_io, &self.mutex);
+        }
         var txn = try self.beginWriteTxn();
         errdefer txn.abort();
 
@@ -677,11 +716,6 @@ pub const WAL = struct {
             defer cur.close();
 
             var maybe_entry = try cur.first();
-            if (maybe_entry == null) {
-                try txn.commit();
-                return;
-            }
-
             while (maybe_entry) |entry| {
                 if (entry.key.len != 8) {
                     maybe_entry = try cur.next();
@@ -705,7 +739,7 @@ pub const WAL = struct {
             };
         }
 
-        try txn.commit();
+        try self.commitWrite(&txn);
     }
 
     /// Truncate all entries with LSN > the given value and move the append
@@ -720,7 +754,7 @@ pub const WAL = struct {
         }
 
         const next_lsn = try std.math.add(u64, keep_lsn, 1);
-        if (next_lsn >= self.next_lsn) return;
+        if (next_lsn >= self.nextLsn()) return;
 
         var txn = try self.beginWriteTxn();
         errdefer txn.abort();
@@ -752,8 +786,8 @@ pub const WAL = struct {
             };
         }
         try putNextLsnMeta(&txn, next_lsn);
-        try txn.commit();
-        self.next_lsn = next_lsn;
+        try self.commitWrite(&txn);
+        self.next_lsn.store(next_lsn, .release);
     }
 
     /// Iterate entries from a given LSN (inclusive). Caller owns returned slice.
@@ -877,15 +911,14 @@ pub const WAL = struct {
 
     /// Current highest LSN (0 if empty).
     pub fn lastLsn(self: *const WAL) u64 {
-        if (self.next_lsn <= 1) return 0;
-        return self.next_lsn - 1;
+        return self.nextLsn() -| 1;
     }
 
-    /// Thread-safe snapshot for compiled owners whose callers cannot borrow
-    /// the in-process WAL fields directly.
-    pub fn lastLsnSnapshot(self: *WAL) u64 {
-        self.mutex.lockUncancelable(self.sync_io);
-        defer self.mutex.unlock(self.sync_io);
+    pub fn nextLsn(self: *const WAL) u64 {
+        return self.next_lsn.load(.acquire);
+    }
+
+    pub fn lastLsnSnapshot(self: *const WAL) u64 {
         return self.lastLsn();
     }
 
@@ -902,6 +935,8 @@ pub const WAL = struct {
     fn drainPendingRequestsLocked(self: *WAL) CommitBatch {
         var batch = CommitBatch{};
         while (self.pending_head) |request| {
+            // A timeline bootstrap has its own precondition and result.
+            if (batch.head != null and (request.initial_lsn != null or batch.head.?.initial_lsn != null)) break;
             self.pending_head = request.next;
             if (self.pending_head == null) self.pending_tail = null;
 
@@ -1004,7 +1039,10 @@ pub const WAL = struct {
             .request_count = batch.request_count,
             .entry_count = batch.entry_count,
         };
-        const first_lsn = self.next_lsn;
+        const cursor = self.nextLsn();
+        const initial = batch.head.?.initial_lsn;
+        if (initial != null and cursor != 1) return .{ .result = .{ .failure = error.WalLsnMismatch }, .stats = stats };
+        const first_lsn = initial orelse cursor;
         const entry_count = std.math.cast(u64, batch.entry_count) orelse return .{
             .result = .{ .failure = error.Overflow },
             .stats = stats,
@@ -1024,8 +1062,6 @@ pub const WAL = struct {
             };
         };
         stats.txn_open_ns = self.elapsedSince(txn_open_started);
-        errdefer txn.abort();
-
         var request = batch.head;
         while (request) |current| : (request = current.next) {
             for (current.entries) |data| {
@@ -1053,7 +1089,8 @@ pub const WAL = struct {
 
         const lsm_stats_before = self.store_owner.lsmWriteStatsSnapshot();
         const commit_started = self.nowNs();
-        txn.commit() catch |err| {
+        self.commitWrite(&txn) catch |err| {
+            txn.abort();
             stats.commit_ns = self.elapsedSince(commit_started);
             return .{
                 .result = .{ .failure = err },
@@ -1065,7 +1102,7 @@ pub const WAL = struct {
             stats.inner_segment_syncs = after.wal_segment_syncs -| before.wal_segment_syncs;
             stats.inner_index_syncs = after.wal_index_syncs -| before.wal_index_syncs;
         }
-        self.next_lsn = lsn;
+        self.next_lsn.store(lsn, .release);
         if (self.sync_after_commit) {
             const sync_stats = self.store_owner.syncCommitDurability() catch |err| {
                 stats.commit_ns = self.elapsedSince(commit_started);
@@ -2509,7 +2546,7 @@ test "wal can reopen on modeled storage device" {
         var wal = try WAL.open(path, opts);
         defer wal.close();
 
-        try std.testing.expectEqual(@as(u64, 4), wal.next_lsn);
+        try std.testing.expectEqual(@as(u64, 4), wal.nextLsn());
         const entries = try wal.iterateFrom(std.testing.allocator, 1);
         defer {
             for (entries) |entry| std.testing.allocator.free(entry.data);
@@ -2549,7 +2586,7 @@ test "wal modeled storage survives crash before close after acknowledged append"
     var reopened = try WAL.open(path, opts);
     defer reopened.close();
 
-    try std.testing.expectEqual(@as(u64, 2), reopened.next_lsn);
+    try std.testing.expectEqual(@as(u64, 2), reopened.nextLsn());
     const entries = try reopened.iterateFrom(std.testing.allocator, 1);
     defer {
         for (entries) |entry| std.testing.allocator.free(entry.data);
@@ -2587,7 +2624,7 @@ test "wal modeled storage preserves acknowledged append across segment rotation 
 
     var reopened = try WAL.open(path, opts);
     defer reopened.close();
-    try std.testing.expectEqual(@as(u64, 3), reopened.next_lsn);
+    try std.testing.expectEqual(@as(u64, 3), reopened.nextLsn());
 
     const entries = try reopened.iterateFrom(std.testing.allocator, 1);
     defer {
@@ -2597,6 +2634,21 @@ test "wal modeled storage preserves acknowledged append across segment rotation 
     try std.testing.expectEqual(@as(usize, 2), entries.len);
     try std.testing.expectEqualStrings("first-segment-record", entries[0].data);
     try std.testing.expectEqualStrings("rotated-segment-record", entries[1].data);
+}
+
+test "wal backend commit refusal releases the group writer for the next append" {
+    var device = storage_sim.ModeledDevice.init(std.testing.allocator);
+    defer device.deinit();
+    var wal = try WAL.open("/wal-group-refusal", .{
+        .backend = .lsm,
+        .storage = device.storage(),
+        .lsm_options = .{ .wal_hard_limit_bytes = 1024 },
+    });
+    defer wal.close();
+    const oversized: [2048]u8 = @splat(0x61);
+    try std.testing.expectError(error.WalRecordTooLarge, wal.append(&oversized));
+    try std.testing.expectEqual(@as(u64, 0), wal.lastLsn());
+    try std.testing.expectEqual(@as(u64, 1), try wal.append("retry"));
 }
 
 test "wal lsm sync boundary failures recover a valid acknowledged prefix" {
@@ -2635,6 +2687,7 @@ test "wal lsm sync boundary failures recover a valid acknowledged prefix" {
         try std.testing.expectEqual(@as(u64, 1), try crashed_wal.append("committed"));
         try device_model.injectSyncFailureForPathContains(needle);
         try std.testing.expectError(error.InjectedSyncFault, crashed_wal.append("uncertain"));
+        try std.testing.expectError(error.CorruptWal, crashed_wal.append("before recovery"));
         try device_model.device().crash();
         crashed_wal.abandonAfterCrash();
 
@@ -2978,10 +3031,14 @@ test "wal post-commit completion failure does not reuse durable lsn" {
     });
     defer wal.close();
 
-    try std.testing.expectError(error.InjectedCompletionFailure, wal.append("first"));
+    try std.testing.expectError(error.InjectedCompletionFailure, wal.appendIdempotent("key", "digest", "first"));
+    const retry = try wal.appendIdempotent("key", "digest", "first");
+    try std.testing.expect(!retry.appended);
+    try std.testing.expectEqual(@as(u64, 1), retry.lsn);
 
-    const second_lsn = try wal.append("second");
-    try std.testing.expectEqual(@as(u64, 2), second_lsn);
+    failing_completion.calls = 0;
+    try std.testing.expectError(error.InjectedCompletionFailure, wal.append("second"));
+    try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
 
     const entries = try wal.iterateFrom(std.testing.allocator, 1);
     defer {
@@ -2993,6 +3050,48 @@ test "wal post-commit completion failure does not reuse durable lsn" {
     try std.testing.expectEqualStrings("first", entries[0].data);
     try std.testing.expectEqual(@as(u64, 2), entries[1].lsn);
     try std.testing.expectEqualStrings("second", entries[1].data);
+}
+
+test "wal concurrent progress observes committed positions across timeline rewind" {
+    const io = std.testing.io;
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    var wal = try WAL.open(path, .{ .backend = .lsm_memory });
+    defer wal.close();
+    try std.testing.expectEqual(@as(u64, 7), try wal.appendAt(7, "initial"));
+    try std.testing.expectError(error.WalLsnMismatch, wal.appendAt(33, "duplicate bootstrap"));
+    const Observer = struct {
+        wal: *WAL,
+        started: std.Io.Event = .unset,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) !void {
+            var previous: u64 = 0;
+            self.started.set(std.testing.io);
+            while (!self.done.load(.acquire)) {
+                const sampled = self.wal.lastLsnSnapshot();
+                try std.testing.expect(sampled >= previous);
+                try std.testing.expect((try self.wal.appendBatch(&.{})).first_lsn > sampled);
+                previous = sampled;
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var observer = Observer{ .wal = &wal };
+    var reader = try io.concurrent(Observer.run, .{&observer});
+    errdefer {
+        observer.done.store(true, .release);
+        _ = reader.await(io) catch {};
+    }
+    {
+        defer observer.done.store(true, .release);
+        observer.started.waitUncancelable(io);
+        for (8..24) |lsn| try std.testing.expectEqual(@as(u64, lsn), try wal.append("row"));
+    }
+    try reader.await(io);
+    try wal.truncateAfter(10);
+    try std.testing.expectEqual(@as(u64, 10), wal.lastLsnSnapshot());
+    try std.testing.expectEqual(@as(u64, 11), try wal.append("new timeline"));
 }
 
 test "wal group commit coalesces concurrent appends" {

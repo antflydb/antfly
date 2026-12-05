@@ -231,11 +231,11 @@ const PlatformDerivedLog = struct {
     }
 
     pub fn lastSequence(self: *DerivedLog) u64 {
-        return self.wal_impl.next_lsn - 1;
+        return self.wal_impl.lastLsn();
     }
 
     pub fn nextAppendSequence(self: *DerivedLog) u64 {
-        return self.wal_impl.next_lsn;
+        return self.wal_impl.nextLsn();
     }
 
     pub fn statsSnapshot(self: *DerivedLog) wal.WalStats {

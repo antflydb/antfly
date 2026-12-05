@@ -34985,7 +34985,7 @@ fn trustedPrincipalPermissionsFromPayload(alloc: std.mem.Allocator, payload: std
     }
 
     if (jsonBoolField(payload.get("admin"))) {
-        try out.append(alloc, try usermgr.Permission.initOwned(alloc, .@"*", "*", .admin));
+        try appendTrustedPermission(alloc, &out, .@"*", "*", .admin);
         return try out.toOwnedSlice(alloc);
     }
 
@@ -34996,7 +34996,7 @@ fn trustedPrincipalPermissionsFromPayload(alloc: std.mem.Allocator, payload: std
         for (operations.array.items) |operation| {
             const name = jsonStringValue(operation) orelse return error.Unauthorized;
             const permission: usermgr.PermissionType = if (std.mem.eql(u8, name, "read")) .read else if (std.mem.eql(u8, name, "write")) .write else return error.Unauthorized;
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .inference, "*", permission));
+            try appendTrustedPermission(alloc, &out, .inference, "*", permission);
         }
     }
 
@@ -35043,6 +35043,39 @@ fn trustedPrincipalPermissionsFromPayload(alloc: std.mem.Allocator, payload: std
     return try out.toOwnedSlice(alloc);
 }
 
+fn appendTrustedPermission(alloc: std.mem.Allocator, out: *std.ArrayList(usermgr.Permission), resource_type: usermgr.ResourceType, resource: []const u8, permission: usermgr.PermissionType) !void {
+    try out.ensureUnusedCapacity(alloc, 1);
+    out.appendAssumeCapacity(try usermgr.Permission.initOwned(alloc, resource_type, resource, permission));
+}
+
+test "trusted principal allocations preserve ownership of grants and row filters" {
+    const Fixture = struct {
+        fn run(alloc: std.mem.Allocator, payload: std.json.ObjectMap) !void {
+            const grants = try trustedPrincipalPermissionsFromPayload(alloc, payload);
+            defer {
+                for (grants) |*grant| grant.deinit(alloc);
+                alloc.free(grants);
+            }
+            const filters = try trustedPrincipalRowFiltersFromPayload(alloc, payload);
+            defer {
+                for (filters) |*filter| filter.deinit(alloc);
+                alloc.free(filters);
+            }
+            try std.testing.expect(grants.len != 0);
+        }
+    };
+    for ([_][]const u8{
+        \\{"admin":true}
+        ,
+        \\{"inference_operations":["read","write"],"tables":["docs","images"],"operations":["*","replicate"],"table_operations":{"books":["read","admin"]},"row_filter":{"docs":{"visible":true},"images":{"active":true}}}
+        ,
+    }) |json| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{parsed.value.object});
+    }
+}
+
 fn appendTrustedPrincipalPermissionsForTable(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(usermgr.Permission),
@@ -35052,17 +35085,17 @@ fn appendTrustedPrincipalPermissionsForTable(
     for (operation_values) |operation_value| {
         const operation = jsonStringValue(operation_value) orelse continue;
         if (std.mem.eql(u8, operation, "read")) {
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .read));
+            try appendTrustedPermission(alloc, out, .table, table, .read);
         } else if (std.mem.eql(u8, operation, "write")) {
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .write));
+            try appendTrustedPermission(alloc, out, .table, table, .write);
         } else if (std.mem.eql(u8, operation, "replicate")) {
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .replicate));
+            try appendTrustedPermission(alloc, out, .table, table, .replicate);
         } else if (std.mem.eql(u8, operation, "admin")) {
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .admin));
+            try appendTrustedPermission(alloc, out, .table, table, .admin);
         } else if (std.mem.eql(u8, operation, "*")) {
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .read));
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .write));
-            try out.append(alloc, try usermgr.Permission.initOwned(alloc, .table, table, .admin));
+            try appendTrustedPermission(alloc, out, .table, table, .read);
+            try appendTrustedPermission(alloc, out, .table, table, .write);
+            try appendTrustedPermission(alloc, out, .table, table, .admin);
         }
     }
 }
@@ -35079,7 +35112,8 @@ fn trustedPrincipalRowFiltersFromPayload(alloc: std.mem.Allocator, payload: std.
     while (it.next()) |entry| {
         const filter_json = try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{});
         defer alloc.free(filter_json);
-        try out.append(alloc, try usermgr.RowFilterEntry.initOwned(alloc, entry.key_ptr.*, filter_json));
+        try out.ensureUnusedCapacity(alloc, 1);
+        out.appendAssumeCapacity(try usermgr.RowFilterEntry.initOwned(alloc, entry.key_ptr.*, filter_json));
     }
     return try out.toOwnedSlice(alloc);
 }

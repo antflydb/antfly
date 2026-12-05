@@ -457,3 +457,32 @@ test "content security snapshot startup metadata roundtrips without policy JSON"
     wrong_version.protocol_version -= 1;
     try std.testing.expectError(error.UnsupportedVersion, wrong_version.toContext(arena.allocator(), &io, &out));
 }
+
+test "inference worker startup arena retention after bootstrap decoding" {
+    // Child.configure allocates no additional bytes from create_arena.
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]usize{ 0, 4, 64 }) |count| {
+        var input = std.heap.ArenaAllocator.init(a);
+        defer input.deinit();
+        const models = try input.allocator().alloc(WarmModel, count);
+        for (models, 0..) |*model, i| model.* = .{
+            .name = try std.fmt.allocPrint(input.allocator(), "testing/text-model-{d}", .{i}),
+            .kind = "generator",
+            .backend = "cpu",
+            .format = "gguf",
+            .quantization = "q4_k_m",
+            .residency_mode = .auto,
+            .memory_budget_mb = 0,
+        };
+        const create = Create{ .data_dir = "/srv/antfly", .models_dir = "/srv/models", .ml_dir = "/srv/ml", .preload = models, .keep_alive = "5m", .host_limit_bytes = 0, .backend_limit_bytes = 0, .combined_limit_bytes = 0, .kv_limit_bytes = 0, .scratch_limit_bytes = 0, .process_memory_limit_bytes = 0, .process_memory_limit_provenance = .automatic, .max_loaded_models = 0, .has_max_loaded_models = 0, .s3_credentials_json = null, .runtime_config_json = "{\"embedded_enabled\":true}" };
+        const body = try std.json.Stringify.valueAlloc(input.allocator(), create, .{});
+        var retained = std.heap.ArenaAllocator.init(a);
+        defer retained.deinit();
+        const decoded = try std.json.parseFromSliceLeaky(Create, retained.allocator(), body, .{ .allocate = .alloc_always });
+        var out: ?*anyopaque = null;
+        const context = try decoded.toContext(retained.allocator(), &io, &out);
+        try std.testing.expectEqual(count, context.preload_len);
+        std.debug.print("inference worker bootstrap models={d} wire={d} retained_arena={d} bytes\n", .{ count, body.len, retained.queryCapacity() });
+    }
+}

@@ -10023,17 +10023,19 @@ pub const DB = struct {
             var marker = orderedApplyReceiptWrite(identity, &marker_buf);
             if (native_control) marker.key = row_policy_native_control_key;
             const encoded = expected_receipt.encode();
-            var txn = try self.core.store.beginWriteTxn();
-            errdefer txn.abort();
-            try txn.put(marker.key, marker.value);
-            try txn.put(if (prior_phase_bytes != null) phase_key else row_policy_bundle_mod.pending_key, &encoded);
-            var lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
-            if (replication_lsn) |lsn| {
-                const lsn_marker = replicationAppliedSequenceWrite(lsn, &lsn_buf);
-                try txn.put(lsn_marker.key, lsn_marker.value);
+            {
+                var txn = try self.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(marker.key, marker.value);
+                try txn.put(if (prior_phase_bytes != null) phase_key else row_policy_bundle_mod.pending_key, &encoded);
+                var lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
+                if (replication_lsn) |lsn| {
+                    const lsn_marker = replicationAppliedSequenceWrite(lsn, &lsn_buf);
+                    try txn.put(lsn_marker.key, lsn_marker.value);
+                }
+                if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
+                try txn.commit();
             }
-            if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
-            try txn.commit();
             if (replication_outbox != null) {
                 self.local_execution.durable_replication_outbox_maybe.store(true, .release);
                 self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
@@ -10125,24 +10127,26 @@ pub const DB = struct {
             const encoded_receipt = expected_receipt.encode();
             var receipt_key_buf: [128]u8 = undefined;
             const receipt_key = try expected_receipt.key(&receipt_key_buf);
-            var stage_txn = try self.core.store.beginWriteTxn();
-            errdefer stage_txn.abort();
-            try stage_txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
-            try stage_txn.put(receipt_key, &encoded_receipt);
-            try stage_txn.put(receipt.key, receipt.value);
-            var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
-            if (replication_lsn) |lsn| {
-                const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
-                try stage_txn.put(marker.key, marker.value);
+            {
+                var stage_txn = try self.core.store.beginWriteTxn();
+                errdefer stage_txn.abort();
+                try stage_txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
+                try stage_txn.put(receipt_key, &encoded_receipt);
+                try stage_txn.put(receipt.key, receipt.value);
+                var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
+                if (replication_lsn) |lsn| {
+                    const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
+                    try stage_txn.put(marker.key, marker.value);
+                }
+                if (replication_outbox) |outbox| try stage_txn.put(outbox.key, outbox.value);
+                if (replication_outbox != null) {
+                    // Conservative on abort: the next admission performs an
+                    // apply-fenced empty scan and clears both fast-negative flags.
+                    self.local_execution.durable_replication_outbox_maybe.store(true, .release);
+                    self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
+                }
+                try stage_txn.commit();
             }
-            if (replication_outbox) |outbox| try stage_txn.put(outbox.key, outbox.value);
-            if (replication_outbox != null) {
-                // Conservative on abort: the next admission performs an
-                // apply-fenced empty scan and clears both fast-negative flags.
-                self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-                self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-            }
-            try stage_txn.commit();
             if (replication_outbox != null) {
                 schedule_replication_recovery_on_exit = true;
             }
@@ -10180,22 +10184,24 @@ pub const DB = struct {
             if (phase != .serving_install or self.local_execution.row_policy_gate.currentPhase() != .preparing)
                 return error.RowPolicyCatalogChanged;
             const encoded_pending = expected_receipt.encode();
-            var txn = try self.core.store.beginWriteTxn();
-            errdefer txn.abort();
-            try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
-            try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
-            try txn.put(receipt.key, receipt.value);
-            var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
-            if (replication_lsn) |lsn| {
-                const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
-                try txn.put(marker.key, marker.value);
+            {
+                var txn = try self.core.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
+                try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
+                try txn.put(receipt.key, receipt.value);
+                var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
+                if (replication_lsn) |lsn| {
+                    const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
+                    try txn.put(marker.key, marker.value);
+                }
+                if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
+                if (replication_outbox != null) {
+                    self.local_execution.durable_replication_outbox_maybe.store(true, .release);
+                    self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
+                }
+                try txn.commit();
             }
-            if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
-            if (replication_outbox != null) {
-                self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-                self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-            }
-            try txn.commit();
             if (replication_outbox != null) schedule_replication_recovery_on_exit = true;
             try self.finishRowPolicyReplicationCommitLocked(replication_payload, if (replication_outbox) |outbox| outbox.key else null, &apply_held, &replication_mutation);
             return null;
@@ -10208,25 +10214,27 @@ pub const DB = struct {
         const catalog_bytes = try next.encodeDurable();
         const encoded_pending = expected_receipt.encode();
         diagnostic_stage = "decision_write";
-        var txn = try self.core.store.beginWriteTxn();
-        errdefer txn.abort();
-        try txn.put(row_policy_bundle_mod.key, bundle_bytes);
-        if (pending_phase) try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
-        if (phase == .serving_install or phase == .serving_disable) try txn.delete(row_policy_bundle_mod.candidate_key);
-        try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
-        try txn.put(table_catalog_mod.key, catalog_bytes.slice());
-        try txn.put(receipt.key, receipt.value);
-        var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
-        if (replication_lsn) |lsn| {
-            const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
-            try txn.put(marker.key, marker.value);
+        {
+            var txn = try self.core.store.beginWriteTxn();
+            errdefer txn.abort();
+            try txn.put(row_policy_bundle_mod.key, bundle_bytes);
+            if (pending_phase) try txn.put(row_policy_bundle_mod.candidate_key, bundle_bytes);
+            if (phase == .serving_install or phase == .serving_disable) try txn.delete(row_policy_bundle_mod.candidate_key);
+            try txn.put(row_policy_bundle_mod.pending_key, &encoded_pending);
+            try txn.put(table_catalog_mod.key, catalog_bytes.slice());
+            try txn.put(receipt.key, receipt.value);
+            var replication_lsn_buf: [replication_applied_lsn_value_len]u8 = undefined;
+            if (replication_lsn) |lsn| {
+                const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
+                try txn.put(marker.key, marker.value);
+            }
+            if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
+            if (replication_outbox != null) {
+                self.local_execution.durable_replication_outbox_maybe.store(true, .release);
+                self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
+            }
+            try txn.commit();
         }
-        if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
-        if (replication_outbox != null) {
-            self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-            self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-        }
-        try txn.commit();
         if (replication_outbox != null) {
             schedule_replication_recovery_on_exit = true;
         }
