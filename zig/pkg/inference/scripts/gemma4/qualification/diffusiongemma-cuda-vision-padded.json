@@ -558,7 +558,18 @@
     },
     "forward": {
       "projector_relative_l2": 0.000645,
-      "first_refinement_status": "pending",
+      "elements": 67108864,
+      "differing_elements": 66456147,
+      "max_abs": 13.600111484527588,
+      "relative_l2": 0.23193242618391147,
+      "actual_sha256": "8c39175a992e036bafb50872c63626235f00fe116939448ac5d92501173d4769",
+      "reference_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+      "load_ms": 7462,
+      "prefill_ms": 25107,
+      "refine_ms": 18476,
+      "elapsed_s": 91.73,
+      "peak_rss_kib": 6051128,
+      "argmax_agreement": 251,
       "full_stages": {
         "embeddings": {
           "count": 720896,
