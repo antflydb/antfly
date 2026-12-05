@@ -23772,11 +23772,26 @@ int termite_metal_decode_runtime_set_concurrent_planned_dispatch(
     return 0;
 }
 
+static id<MTLComputePipelineState> termite_metal_make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *name);
+
 int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *runtime, int enable) {
     if (runtime == NULL) return -1;
     if (enable && (runtime->attention_flash_generated_pipeline == nil ||
         termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED")) ||
         termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256")))) return -1;
+    // The public long-prefill profile enables this at the request boundary.
+    // Build the grouped projection pipeline on first use so short requests pay no cost.
+    if (enable && runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
+        runtime->q4_0_grouped_projection_pipeline == nil) {
+        const char *setting = getenv("ANTFLY_INFERENCE_METAL_GROUPED_Q4_PROJECTION");
+        const bool use_grouped = setting != NULL
+            ? termite_metal_env_flag_enabled(setting)
+            : [runtime->device.name isEqualToString:@"Apple M4 Max"];
+        if (use_grouped) {
+            runtime->q4_0_grouped_projection_pipeline = termite_metal_make_pipeline(
+                runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
+        }
+    }
     runtime->grouped_flash_prefill = enable != 0;
     return 0;
 }
@@ -36690,10 +36705,6 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             runtime->q4_0_mm_sg_aligned_pipeline != nil
                 ? termite_metal_make_pipeline(device, library, @"termite_q4_0_linear_mm_sg_aligned_tail")
                 : nil;
-        if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
-            termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GROUPED_Q4_PROJECTION"))) {
-            runtime->q4_0_grouped_projection_pipeline = termite_metal_make_pipeline(device, library, @"q4_0_f32_grouped_projection_32x64");
-        }
         runtime->q4_0_small_batch_r2_specialized_pipeline = nil;
         runtime->q4_0_small_batch_r3_specialized_pipeline = nil;
         if (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_Q4_0_SHORT_ROWS_SPECIALIZED")) &&
