@@ -6,7 +6,7 @@ Antfly’s graph executor can split a graph across compute backends supplied by 
 
 The [A4B pipeline benchmark](scripts/gemma4/benchmark_a4b_pipeline.py) launches a native generation process on each Mac. The first stage embeds the prompt and subsequent token IDs. Each stage executes its assigned layers and retains its own paged KV state. The last stage applies the final norm and language-model head and returns the greedy token. Each boundary carries FP32 hidden rows in binary over stdio. The coordinator verifies the checkpoint digest, tokenized prompt, stage boundaries and frame positions.
 
-Each worker currently loads the complete resident Q4_0 checkpoint. This benchmark measures distributed execution latency. Its per-host memory requirement still includes full-model load admission. It supports text-only, batch-one, fixed-length greedy generation with F16 KV. Stage execution is eager. The regular single-GPU Metal comparison uses the prepared decoder.
+Each host needs a local copy of the same Q4_0 checkpoint. Workers use resident weights by default. To stream experts on a memory-constrained Mac, pass `--streamed-stage INDEX MIB` with the zero-based worker index and its memory budget. The coordinator runs one fixed-length greedy request with F16 KV. It accepts text, an image or a video. For media, supply one path per host in worker order and install the matching vision projector alongside the decoder on each host. With `--share-media-prompt`, the first worker prepares the visual embeddings and sends the expanded prompt length and digest to the other workers.
 
 For a two-Mac 15/15 split, supply absolute paths valid on each named host. Use a fresh output directory for each run.
 
@@ -19,6 +19,8 @@ python3 scripts/gemma4/benchmark_a4b_pipeline.py \
 ```
 
 A single worker ending at layer 30 supplies the unpartitioned eager control. The JSON result records token IDs, checkpoint verification, startup, prefill and decode wall time. Compare token IDs across placements before interpreting throughput.
+
+For the verified four-Mac placement, list Spiderbeetle, the local Mac, Stinkbug and Wolfspider in that order, with exclusive end layers `1`, `11`, `21` and `30`. Add `--streamed-stage 0 6144` to fit the first stage on 16 GiB Spiderbeetle. Worker binaries can be the standalone inference executable or the packaged CLI named `antfly`. This placement reproduced all 16 unpartitioned output IDs in the short text fixture. [Worker configuration and token IDs](scripts/gemma4/qualification/a4b-metal-four-host-29-16.json)
 
 ## Architecture
 
