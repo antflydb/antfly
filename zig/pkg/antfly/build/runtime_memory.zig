@@ -292,7 +292,7 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
         target.os.tag == .macos and target.cpu.arch == .aarch64 and target.cpu.model != baseline_cpu.model and
         target.cpu.model == profile.host.cpu.model and target.cpu.features.eql(profile.host.cpu.features) and
-        profile.optimize == .fast and !profile.sanitize_thread)
+        profile.optimize == .fast and !profile.cpu_inference and !profile.sanitize_thread)
     {
         // Wolfspider native ReleaseFast peaks: CLI 5,142,413,312 bytes, serverless
         // 13,228,752,896, distributed 26,296,090,624. The distributed claim
@@ -515,6 +515,9 @@ pub fn testPartitionCompileMaxRss(name: []const u8, host: std.Target, target: st
 test "native M4 ReleaseFast claims cover the public Metal compiler peaks" {
     const m4 = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .macos, .cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_m4 } });
     const profile: CompileMemoryProfile = .{ .host = m4, .target = m4, .optimize = .fast, .strip = false, .cpu_inference = false };
+    var cpu_only = profile;
+    cpu_only.cpu_inference = true;
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024 * 1024), runtimeCompileMaxRss(.cli, cpu_only));
     const units = [_]RuntimeLibraryUnit{ .cli, .serverless, .distributed };
     const peaks = [_]usize{ 5_142_413_312, 13_228_752_896, 26_296_090_624 };
     for (units, peaks) |unit, peak| {
