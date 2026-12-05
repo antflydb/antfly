@@ -29115,8 +29115,8 @@ fn linearF32NoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, inpu
         const blas = try trainingBlas(self);
         try blas.linear(self.ctx.stream, @ptrFromInt(device.ptr), @ptrFromInt(input_tensor.buffer.ptr), @ptrFromInt(weight_tensor.buffer.ptr), rows, in_dim, out_dim, false);
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_blas, .none, .none, rows, in_dim, out_dim, 0);
-    } else if (self.a4b_runtime != null and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-        rows >= 256 and in_dim == 2816 and out_dim == 128 and self.kernels.linear_f32_m32n32k32_k2816_n128 != null and
+    } else if (!primitive_training and self.a4b_runtime != null and self.kernels.linear_f32_m32n32k32_k2816_n128 != null and
+        @import("../dense_projection_policy.zig").f32M32N32K32Eligible(rows, in_dim, out_dim) and
         platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F32_ROUTER_PREFILL"))
     {
         try self.kernels.launchLinearF32M32N32K32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows);
