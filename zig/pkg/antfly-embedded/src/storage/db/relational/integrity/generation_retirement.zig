@@ -796,9 +796,12 @@ pub fn applyGcPage(txn: anytype, page: anytype) !void {
     while (item) |entry| : (item = try cursor.next()) {
         if (!std.mem.startsWith(u8, entry.key, scan_prefix) or
             (!switched and after.cursor.len != 0 and std.mem.order(u8, entry.key, after.cursor) == .gt)) break;
+        // The range can grow between discovery and replicated apply. Stop as
+        // soon as this cannot be the proposed page, before verifying more rows.
+        if (observed == page.inspected) return error.GenerationRetirementChanged;
         observed += 1;
         observed_bytes = std.math.add(usize, observed_bytes, try gcRecordBudgetBytes(before.tombstones, entry.key.len, entry.value.len)) catch return error.IntegrityRecordTooLarge;
-        if (observed > 4096 or observed_bytes > 16 * 1024 * 1024) return error.InvalidIntegrityBudget;
+        if (observed_bytes > 16 * 1024 * 1024) return error.GenerationRetirementChanged;
         const retired = if (before.tombstones)
             try tombstoneRetirable(txn, entry.key, entry.value)
         else

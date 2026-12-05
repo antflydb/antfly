@@ -1601,6 +1601,7 @@ test "session maintenance activation follows current range leadership without fo
         leader: u64 = 0,
         activation_reads: [2]usize = .{ 0, 0 },
         generation_gc_reads: [2]usize = .{ 0, 0 },
+        gc_batches: usize = 0,
         fn owns(ptr: *anyopaque, group: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.leader == group;
@@ -1624,7 +1625,7 @@ test "session maintenance activation follows current range leadership without fo
                 .merge_transitions = &.{},
             };
         }
-        fn lookup(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, key: []const u8, options: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, key: []const u8, options: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (!std.mem.eql(u8, table, "rows")) return error.TestUnexpectedLookup;
             const range: usize = if (key.len == 0) 0 else if (std.mem.eql(u8, key, "m")) 1 else return error.TestUnexpectedLookup;
@@ -1635,8 +1636,18 @@ test "session maintenance activation follows current range leadership without fo
             } else if (options.relational_topology_json.len != 0 and options.relational_activation_json.len == 0) {
                 try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
                 self.generation_gc_reads[range] += 1;
+                // The lookup now routes to group 20 for both start keys.
+                return .{ .version = 0, .json = try alloc.dupe(u8,
+                    \\{"owner_group_id":0,"namespace":{"table_id":1,"shard_id":20,"range_id":20},"expected":"","next":"","deletions":[],"inspected":0}
+                ) };
             } else return error.TestUnexpectedLookup;
             return null;
+        }
+        fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.BatchRequest) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 20), req.relational_generation_gc.?.owner_group_id);
+            self.gc_batches += 1;
+            return {};
         }
     };
     var fake: Fake = .{};
@@ -1645,7 +1656,7 @@ test "session maintenance activation follows current range leadership without fo
     }, .{ .ptr = &fake, .vtable = &.{ .status = Fake.status, .cached_admin_snapshot = Fake.snapshot } }, .{
         .ptr = &fake,
         .vtable = &.{ .lookup = Fake.lookup, .scan = undefined, .query = undefined },
-    }, .{ .ptr = &fake, .vtable = &.{ .batch = undefined } });
+    }, .{ .ptr = &fake, .vtable = &.{ .batch = Fake.batch } });
     defer server.deinit();
     for (0..2) |_| try server.advanceRelationalActivationOnce();
     try std.testing.expectEqual([2]usize{ 0, 0 }, fake.activation_reads);
@@ -1663,6 +1674,7 @@ test "session maintenance activation follows current range leadership without fo
     for (0..2) |_| try server.advanceRelationalActivationOnce();
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
+    try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
 }
 
 pub const ApiHttpServerConfig = struct {
@@ -7068,6 +7080,13 @@ pub const ApiHttpServer = struct {
         var page = try std.json.parseFromSlice(?@import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.GcCommand, self.alloc, page_response.json, .{ .allocate = .alloc_always });
         defer page.deinit();
         if (page.value) |command| {
+            // The point lookup routes independently of the scheduler's snapshot.
+            // A split or merge can send the same start key to a different owner.
+            if (!command.namespace.eql(.{
+                .table_id = owner.table_id,
+                .shard_id = metadata_table_manager.rangeDocIdentityShardId(owner),
+                .range_id = metadata_table_manager.rangeDocIdentityRangeId(owner),
+            })) return;
             var routed = command;
             routed.owner_group_id = owner.group_id;
             _ = writer.batch(self.alloc, table.name, .{ .relational_generation_gc = routed }) catch |err| switch (err) {

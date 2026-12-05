@@ -1241,6 +1241,24 @@ test "relational integrity accepted generation survives restart and bounded two-
         defer gc_lookup.deinit(alloc);
         try std.testing.expect(!std.mem.eql(u8, gc_lookup.json, "null"));
         try std.testing.expectEqual(@as(u64, 1), (try retirement.authenticatedSummary(&read)).count);
+        // Grow a completed reference scan past the apply limit. A stale page
+        // is a retryable observation even when its old end now spans thousands
+        // of live references. Abort the speculative writes after checking it.
+        {
+            var page = (try retirement.prepareGcPage(alloc, &read, 64, 512 * 1024)).?;
+            defer page.deinit();
+            var txn = try db.core.store.beginWriteTxn();
+            defer txn.abort();
+            var added = live;
+            for (0..4097) |i| {
+                var key_buffer: [32]u8 = undefined;
+                added.child_key = try std.fmt.bufPrint(&key_buffer, "added-{d}", .{i});
+                const bytes = try added.encode(alloc, address);
+                defer alloc.free(bytes);
+                try txn.put(&try added.key(address), bytes);
+            }
+            try std.testing.expectError(error.GenerationRetirementChanged, retirement.applyGcPage(&txn, page.command(namespace.shard_id, namespace)));
+        }
         // Exactly one reference is examined per page, including live rows;
         // each committed progress record survives an owner reopen.
         var pages: usize = 0;

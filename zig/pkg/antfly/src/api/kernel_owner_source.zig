@@ -166,9 +166,14 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
                 .lsm_root_generation = table_reads.backend_current_root_generation,
                 .identity = .{ .table_id = group, .shard_id = group, .range_id = group },
             };
-            var lease = try src.acquireDescriptorWithMode(group, "docs", path, desc, false, .resident, .{ .join_cold_open = true });
+            // Exercise both ordinary query execution and the shared admission
+            // used for distributed text statistics and aggregation partials.
+            const controls = Source.controlsForReadRoute(if (group == 1) .{} else .forQuery(.{}), null);
+            var lease = try src.acquireDescriptorWithMode(group, "docs", path, desc, false, .resident, controls);
             defer lease.deinit();
-            var response = try lease.owner().queryJson("docs", "{\"query\":{\"match_all\":{}},\"limit\":1}");
+            var child = lease.cloneRead();
+            defer child.deinit();
+            var response = try child.owner().queryJson("docs", "{\"query\":{\"match_all\":{}},\"limit\":1}");
             defer response.deinit();
         }
     };
@@ -192,6 +197,21 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
         if (platform_time.monotonicNs() >= deadline) return error.ColdReaderDidNotJoin;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
+    // Routed native queries check host admission before looking up their lease.
+    // Even an unavailable host must report its status during unrelated recovery.
+    const native_route: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .catalog_revision = 1,
+        .table_id = 1,
+        .topology_epoch = 1,
+        .route = .{
+            .group_id = 1,
+            .range_id = 1,
+            .identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+            .execution = .{ .native_local = .{ .kind = .unlogged, .owner_node_id = 1, .owner_store_id = 1, .generation_instance = @splat(1), .data_generation = 1 } },
+        },
+    };
+    try std.testing.expectError(error.SqlRelationOwnerUnavailable, source.validateNativeRoute(native_route));
     try Fixture.query(&source, 1, a_path);
     try std.testing.expect(!gate.expired.load(.acquire));
     gate.proceed.set(io);
@@ -215,7 +235,7 @@ test "query joins cold owner recovery and rechecks admission on wake" {
                 .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
             };
             var lease = try source.acquireDescriptorWithMode(7, "docs", "unused", descriptor, false, .resident, .{
-                .join_cold_open = true,
+                .recovery = .join,
                 .cancellation = .{ .ptr = checks, .is_cancelled_fn = observe },
                 .execution_deadline_ns = platform_time.monotonicNs() +| 15 * std.time.ns_per_s,
             });
@@ -923,7 +943,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         /// Extend an already-admitted read capability without entering the
         /// owner admission queue again while its statement fence is held.
         fn cloneRead(self: *Lease) Lease {
-            lock(&self.source.mutex);
+            lock(&self.source.mutex.state);
             defer self.source.mutex.unlock();
             std.debug.assert(self.active and !self.exclusive);
             self.entry.active_users += 1;
@@ -4876,7 +4896,9 @@ pub const ProvisionedKernelOwnerSource = struct {
     };
 
     const ReadControls = struct {
-        join_cold_open: bool = false,
+        // Auxiliary query reads can reuse warm owners while retaining their
+        // bounded transition timeout. Only search requests join cold recovery.
+        recovery: enum { serialize, reuse_warm, join } = .serialize,
         cold_recheck: ?*ColdOwnerOpen.Waiter = null,
 
         native_published_restore: ?PublishedRestoreControl = null,
@@ -4915,7 +4937,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         fn forQuery(req: db_types.SearchRequest) ReadControls {
             var controls = from(req);
-            controls.join_cold_open = true;
+            controls.recovery = .join;
             return controls;
         }
 
@@ -8639,13 +8661,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io };
         defer self.cold_open.unsubscribe(&waiter);
         var retry_controls = controls;
-        if (controls.join_cold_open) retry_controls.cold_recheck = &waiter;
+        if (controls.recovery == .join) retry_controls.cold_recheck = &waiter;
         while (true) {
             try controls.check();
             // A collision on the state mutex alone is only evidence for this
             // group. Once we inspected the registry and found no compatible
             // warm owner, the caller really does need the single cold slot.
-            if (reason != error.StorageKernelOwnerTransitionRequired and
+            if (controls.recovery == .join and reason != error.StorageKernelOwnerTransitionRequired and
                 self.cold_open.subscribe(&waiter, if (reason == error.StorageKernelColdSlotBusy) null else group_id))
             {
                 // This request needs the cold-open reservation. Exclude only
@@ -8967,7 +8989,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         } else .{};
 
         const exclusive = admission != .shared;
-        const shared_query = controls.join_cold_open and admission == .shared;
+        const shared_query = controls.recovery != .serialize and admission == .shared;
         if (shared_query) {
             if (!self.mutex.state.tryLock()) return error.StorageKernelOwnerRegistryContended;
         } else if (!self.mutex.tryLock()) return error.StorageKernelOwnerTransitionRequired;
@@ -9131,7 +9153,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // takes the registry for another cold open. Warm leases and fences
         // above remain available to every caller during the handoff.
         if (self.mutex.opening_group != null) return error.StorageKernelColdSlotBusy;
-        if (!controls.join_cold_open and self.cold_open.hasPendingRechecks())
+        if (controls.recovery != .join and self.cold_open.hasPendingRechecks())
             return error.StorageKernelOwnerTransitionRequired;
         try self.entries.ensureUnusedCapacity(self.alloc, 1);
         const owned_table_name = try self.alloc.dupe(u8, table_name);
@@ -9460,7 +9482,8 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn validateNativeRoute(self: *ProvisionedKernelOwnerSource, route: metadata_api.CatalogRouteFence) !void {
         if (route.route.execution != .native_local) return self.nativeOwnerFailure(.route_kind, route.route.group_id, route.table_id, 0, null);
         const descriptor = route.route.execution.native_local;
-        lock(&self.mutex);
+        // Snapshot host admission without joining an unrelated physical open.
+        lock(&self.mutex.state);
         const ready = self.sql_persistence_ready;
         const draining = self.sql_persistence_draining;
         const host = self.sql_persistence_host;
@@ -10631,6 +10654,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn controlsForReadRoute(input: ReadControls, route: ?metadata_api.CatalogRouteFence) ReadControls {
         var controls = input;
+        if (controls.recovery == .serialize) controls.recovery = .reuse_warm;
         if (route) |captured| if (captured.route.execution == .native_local) {
             controls.native_route = captured;
             if (controls.execution_deadline_ns == null) controls.execution_deadline_ns = captured.admission_deadline_ns;

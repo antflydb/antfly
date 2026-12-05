@@ -38292,7 +38292,7 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         if (req.relational_generation_gc.?.owner_group_id == 0 or !req.relational_generation_gc.?.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
-        // A page prepared at read-index can lose a race to a new reference,
+        // A discovered GC page can lose a race to a new reference,
         // activation or topology fence before its Raft entry applies. Such an
         // admitted entry must still advance the applied marker on every
         // replica; the next bounded sweep will reprepare from durable state.
