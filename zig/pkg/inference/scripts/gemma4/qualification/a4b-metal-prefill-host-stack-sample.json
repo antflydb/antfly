@@ -1,0 +1,27 @@
+{
+  "host": "stinkbug",
+  "public_sha256": "dd4fe5aa70e311dd551b2ad5d10396340af4a4f3f1f17b1c52f79d892280619e",
+  "prompt_i32le_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "output_i32le_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+  "input_tokens": 3750,
+  "output_tokens": 512,
+  "sample_args": [
+    "7",
+    "4"
+  ],
+  "start_after_launch_s": 0.85,
+  "raw_sample_sha256": "e40691ab967b02e16aac154ccca0ea76f62ff9c9c69f73cc5935c9f9f8a34d78",
+  "main_thread_samples": 1265,
+  "prefill_samples": 1265,
+  "route_selection_samples": 715,
+  "named_frames": {
+    "termite_metal_decode_runtime_flush_active_frame": 714,
+    "ops.metal_compute.MetalCompute__struct_1312.submitAndWaitDecoderRuntimeFrame": 506,
+    "termite_metal_make_shared_subbuffer": 2
+  },
+  "timing_ms": {
+    "prefill": 9183,
+    "decode": 6741
+  },
+  "interpretation": "Counts are inclusive host stacks. Command-buffer waits also contain GPU execution and are not estimated removable overhead."
+}

@@ -48946,6 +48946,20 @@ static id<MTLBuffer> termite_metal_make_shared_subbuffer(
     return result;
 }
 
+// Long grouped prefill visits most experts. When the original allocation
+// is resident, binding its byte range avoids creating an alias per expert.
+static id<MTLBuffer> termite_metal_grouped_expert_view(
+    termite_metal_decode_runtime *runtime, bool use_resident_range, id<MTLBuffer> parent,
+    size_t offset, size_t length, size_t *buffer_offset
+) {
+    if (!use_resident_range) {
+        return termite_metal_make_shared_subbuffer(runtime, parent, offset, length, buffer_offset);
+    }
+    if (offset > parent.length || length > parent.length - offset) return nil;
+    *buffer_offset = offset;
+    return parent;
+}
+
 int termite_metal_decode_runtime_expert_subbuffer_cache_snapshot(
     const termite_metal_decode_runtime *runtime,
     uint64_t *hits,
@@ -49167,6 +49181,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
             if (encoder == nil) return -14;
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
                 (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
+            const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot] != 0 &&
+                termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES"));
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49178,8 +49194,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 const size_t weight_base_offset = runtime->quant_linear_weight_offsets[slot];
                 if (expert_relative > SIZE_MAX - weight_base_offset) return -15;
                 size_t expert_buffer_offset = 0;
-                id<MTLBuffer> expert_buffer = termite_metal_make_shared_subbuffer(
-                    runtime,
+                id<MTLBuffer> expert_buffer = termite_metal_grouped_expert_view(
+                    runtime, use_resident_range,
                     weight_buffer,
                     weight_base_offset + expert_relative,
                     expert_bytes,
@@ -49340,6 +49356,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             if (encoder == nil) return -14;
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
                 (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
+            const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot_a] != 0 && runtime->mapped_moe_residency_slots_added[slot_b] != 0 &&
+                termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES"));
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49354,8 +49372,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                 if (relative_a > SIZE_MAX - weight_a_offset || relative_b > SIZE_MAX - weight_b_offset) return -15;
                 size_t expert_offset_a = 0;
                 size_t expert_offset_b = 0;
-                id<MTLBuffer> expert_buffer_a = termite_metal_make_shared_subbuffer(runtime, weight_a_buffer, weight_a_offset + relative_a, expert_bytes_a, &expert_offset_a);
-                id<MTLBuffer> expert_buffer_b = termite_metal_make_shared_subbuffer(runtime, weight_b_buffer, weight_b_offset + relative_b, expert_bytes_b, &expert_offset_b);
+                id<MTLBuffer> expert_buffer_a = termite_metal_grouped_expert_view(runtime, use_resident_range, weight_a_buffer, weight_a_offset + relative_a, expert_bytes_a, &expert_offset_a);
+                id<MTLBuffer> expert_buffer_b = termite_metal_grouped_expert_view(runtime, use_resident_range, weight_b_buffer, weight_b_offset + relative_b, expert_bytes_b, &expert_offset_b);
                 if (expert_buffer_a == nil || expert_buffer_b == nil) return -15;
                 termite_metal_linear_pair_id_params run_params = {
                     .first = {
