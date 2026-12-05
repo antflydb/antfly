@@ -73,6 +73,35 @@ def grouped_product(lhs, rhs):
     return result
 
 
+def compare_softmax(scores, expected):
+    """Replay ATen PersistentSoftmax's per-lane accumulation and XOR butterfly."""
+    rows = scores.reshape(-1, scores.shape[-1])
+    width = rows.shape[1]
+    lanes = min(32, 1 << (width - 1).bit_length())
+    exponentials = np.exp(
+        (rows - rows.max(axis=1, keepdims=True)).astype(np.float64)
+    ).astype(np.float32)
+    aligned = np.pad(exponentials, ((0, 0), (0, -width % lanes)))
+    total = np.zeros((len(rows), lanes), dtype=np.float32)
+    for start in range(0, width, lanes):
+        total += aligned[:, start : start + lanes]
+    offset = lanes // 2
+    while offset:
+        total = total + total[:, np.arange(lanes) ^ offset]
+        offset //= 2
+    published = bf16_from_f32(exponentials / total[:, 0:1]).reshape(expected.shape)
+    reciprocal = bf16_from_f32(exponentials * (np.float32(1) / total[:, 0:1])).reshape(
+        expected.shape
+    )
+    return {
+        "shape": list(expected.shape),
+        "different_warp_division": int(np.count_nonzero(published != expected)),
+        "different_warp_reciprocal_multiply": int(
+            np.count_nonzero(reciprocal != expected)
+        ),
+    }
+
+
 def compare(path):
     with safe_open(path, framework="numpy") as fixture:
         return compare_tensors(fixture.get_tensor)
@@ -117,6 +146,7 @@ def compare_tensors(tensor):
             "double_rounding_differences": int(np.sum(down != rounded)),
             "cases": cases,
         }
+    result["softmax"] = compare_softmax(tensor("masked_scores"), tensor("attn_probs"))
     return result
 
 

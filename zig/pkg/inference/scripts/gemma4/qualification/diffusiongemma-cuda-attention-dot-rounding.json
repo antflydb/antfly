@@ -37,6 +37,15 @@
         }
       ]
     },
+    "softmax": {
+      "shape": [
+        16,
+        11,
+        11
+      ],
+      "different_warp_division": 0,
+      "different_warp_reciprocal_multiply": 0
+    },
     "fixture_sha256": "05ded8a0d7a3946527ac2d9e48a15ba9dcd3a4452db6acfe3e90ce10c97ed1e4"
   },
   "decoder": {
@@ -147,6 +156,15 @@
           "cuda": 0.333984375
         }
       ]
+    },
+    "softmax": {
+      "shape": [
+        16,
+        256,
+        267
+      ],
+      "different_warp_division": 4,
+      "different_warp_reciprocal_multiply": 12
     },
     "fixture_sha256": "5db6acdd54c2cfdb5d7284641a6355ab283353b27b29a3d6590516b26d091621"
   }
