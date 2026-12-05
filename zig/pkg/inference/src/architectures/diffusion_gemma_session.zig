@@ -156,6 +156,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         store: stores.TensorStore,
         memory: diffusion.CheckpointMemory,
         device: Device,
+        bf16_upload_fallbacks: ?@import("../ops/cuda/mapped_readonly_bank.zig").UploadFallbacks = null,
         weights: diffusion.model.TextModel,
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
@@ -170,10 +171,10 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         }
 
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
-            return loadWithHostAdmission(a, manifest, null);
+            return loadWithHostAdmission(a, manifest, null, false);
         }
 
-        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission) !backends.Session {
+        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission, host_funded: bool) !backends.Session {
             const path = manifest.gguf_path orelse return error.MissingCheckpoint;
             const self = try a.create(Self);
             errdefer a.destroy(self);
@@ -183,9 +184,11 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             errdefer self.store.deinit();
             self.memory = try diffusion.CheckpointMemory.inspect(self.store, backend_kind);
             self.device = try initDevice(a);
+            errdefer if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(a);
             errdefer self.deinitDevice();
-            if (backend_kind == .cuda) {
-                if (admission) |policy| self.device.mapped_bf16_funding = .{ .managed = policy };
+            if (backend_kind == .cuda and host_funded) {
+                self.bf16_upload_fallbacks = .{ .policy = admission orelse return error.MemoryBudgetExceeded };
+                self.device.mapped_bf16_funding = .{ .prepaid = &self.bf16_upload_fallbacks.? };
             }
             if (manifest.gguf_projector_path) |vision| {
                 self.projector = try projector_mod.ProjectorStore.openDiffusion(a, vision);
@@ -267,6 +270,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.weights.deinit(&self.device.computeBackend());
             self.deinitDevice();
+            if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(self.allocator);
             if (self.projector) |source| source.close();
             self.store.deinit();
             self.allocator.destroy(self);

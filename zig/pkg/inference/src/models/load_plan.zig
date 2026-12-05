@@ -37,6 +37,11 @@ pub const ModelLoadAdmissionPlan = struct {
     /// Maximum simultaneous bytes while parsing/importing/repacking.
     peak: runtime.tier.memory.AdmissionAmounts,
     mapped_host_weight_bytes: usize = 0,
+    /// Optional coherent CUDA file-backed BF16 source. The selected plan
+    /// reclassifies the exact banks under the lifetime of the model lease.
+    bf16_source_bytes: usize = 0,
+    bf16_source_pages: usize = 0,
+    bf16_host_funded: bool = false,
     /// Bytes retained by the completed backend session.
     resident: runtime.tier.memory.AdmissionAmounts,
     /// Minimum serving envelope justified by the same resolved load plan.
@@ -49,6 +54,16 @@ pub const ModelLoadAdmissionPlan = struct {
     /// Explicit operator requests never receive a compatibility fallback.
     optional_cuda_peak_weight_bytes: usize = 0,
     optional_cuda_resident_weight_bytes: usize = 0,
+
+    pub fn mappedBf16Plan(self: @This()) !@This() {
+        var mapped = self;
+        mapped.peak.host_weight_bytes = try std.math.add(usize, self.peak.host_weight_bytes, self.bf16_source_pages);
+        mapped.resident.host_weight_bytes = try std.math.add(usize, self.resident.host_weight_bytes, self.bf16_source_pages);
+        mapped.peak.backend_weight_bytes = try std.math.sub(usize, self.peak.backend_weight_bytes, self.bf16_source_bytes);
+        mapped.resident.backend_weight_bytes = try std.math.sub(usize, self.resident.backend_weight_bytes, self.bf16_source_bytes);
+        mapped.bf16_host_funded = true;
+        return mapped;
+    }
 
     pub fn withoutOptionalCudaMirrors(self: @This()) @This() {
         var mandatory = self;
@@ -812,7 +827,16 @@ pub fn estimateBaseModelLoadAdmission(
             host = try std.math.add(usize, host, sizes.host);
             backend = try std.math.add(usize, backend, sizes.backend);
         }
+        const coherent = if (@import("build_options").enable_cuda and backend_runtime.backend == .cuda and
+            checkpoint.mapped_expert_bytes != 0 and @import("../architectures/diffusion_gemma.zig").cudaMappedBf16ExpertSources())
+        supported: {
+            var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch break :supported false;
+            defer driver.deinit();
+            break :supported driver.defaultSupportsMappedBf16Banks();
+        } else false;
         return .{
+            .bf16_source_bytes = if (coherent) checkpoint.mapped_expert_bytes else 0,
+            .bf16_source_pages = if (coherent) checkpoint.mapped_expert_pages else 0,
             .peak = .{
                 .host_weight_bytes = try std.math.add(usize, host, checkpoint.largest_dense_upload),
                 .backend_weight_bytes = try std.math.add(usize, backend, checkpoint.compact_upload),

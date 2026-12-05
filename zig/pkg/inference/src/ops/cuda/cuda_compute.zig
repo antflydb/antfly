@@ -11009,15 +11009,7 @@ pub const CudaCompute = struct {
     }
 
     fn supportsPageableWeightAddresses(self: *const CudaCompute) bool {
-        if (comptime @import("builtin").os.tag != .linux) return false;
-        const attribute = self.ctx.driver.fns.cuDeviceGetAttribute orelse return false;
-        // Unified addressing, pageable access and host page tables are all
-        // necessary to pass ordinary host virtual addresses to this device.
-        for ([_]c_int{ 41, 88, 100 }) |kind| {
-            var supported: c_int = 0;
-            if (attribute(&supported, kind, self.ctx.device) != driver_mod.CUDA_SUCCESS or supported == 0) return false;
-        }
-        return true;
+        return self.ctx.driver.supportsPageableWeightAddresses(self.ctx.device);
     }
 
     fn a4bPackedStorage(
@@ -12413,6 +12405,13 @@ pub const CudaCompute = struct {
     /// Keep an immutable BF16 weight bank on device across execution scopes.
     pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8) !CT {
         if (bytes.len == 0 or bytes.len % @sizeOf(u16) != 0) return error.InvalidShape;
+        if (self.mapped_bf16_funding) |funding| switch (funding) {
+            .prepaid => |fallbacks| if (mapping) |full| {
+                const offset = c_file.mappedSliceOffset(full, bytes) orelse return error.InvalidShape;
+                if (offset % 16 == 0) try fallbacks.reserve(self.allocator, bytes.len);
+            },
+            else => {},
+        };
         const count = bytes.len / @sizeOf(u16);
         const shape = try dupeShape(self.allocator, &.{@intCast(count)});
         errdefer self.allocator.free(shape);

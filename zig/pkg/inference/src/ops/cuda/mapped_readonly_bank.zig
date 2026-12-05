@@ -26,6 +26,8 @@ pub const Funding = union(enum) {
     /// estimate. After preparing all maps it reserves the remaining uploads.
     unplaced: *memory.RunBudget,
     managed: HostAdmission,
+    /// The shared managed session lease already owns every mapped host page.
+    prepaid: *UploadFallbacks,
 
     fn acquire(self: Funding, bank_bytes: usize, mapped_bytes: usize) ?Charge {
         return switch (self) {
@@ -43,6 +45,7 @@ pub const Funding = union(enum) {
                 budget.* = candidate;
                 break :blk .{ .run = .{ .budget = budget, .host = host } };
             },
+            .prepaid => .prepaid,
             .managed => |policy| blk: {
                 const controller = policy.controller orelse return null;
                 var lease = controller.tryAcquire(.gpu, policy.limits, .{ .host_weight_bytes = mapped_bytes }, true) catch return null;
@@ -56,12 +59,35 @@ pub const Funding = union(enum) {
     }
 };
 
+pub const UploadFallbacks = struct {
+    policy: HostAdmission,
+    leases: std.ArrayListUnmanaged(memory.AdmissionLease) = .empty,
+
+    /// A failed map under a host-funded session needs independent device
+    /// capacity before the ordinary upload. Keep that charge through teardown.
+    pub fn reserve(self: *UploadFallbacks, a: std.mem.Allocator, bytes: usize) !void {
+        const controller = self.policy.controller orelse return error.MemoryBudgetExceeded;
+        try self.leases.ensureUnusedCapacity(a, 1);
+        var lease = try controller.tryAcquire(.gpu, self.policy.limits, .{ .backend_weight_bytes = bytes }, true);
+        errdefer lease.release();
+        try lease.retain(lease.amounts);
+        self.leases.appendAssumeCapacity(lease);
+    }
+
+    pub fn deinit(self: *UploadFallbacks, a: std.mem.Allocator) void {
+        for (self.leases.items) |*lease| lease.release();
+        self.leases.deinit(a);
+    }
+};
+
 const Charge = union(enum) {
+    prepaid,
     run: struct { budget: *memory.RunBudget, host: memory.Reservation },
     managed: memory.AdmissionLease,
 
     fn release(self: *Charge) void {
         switch (self.*) {
+            .prepaid => {},
             .run => |charge| charge.budget.release(charge.host),
             .managed => |*lease| lease.release(),
         }
@@ -74,6 +100,12 @@ pub const Bank = struct {
     charged_bytes: usize,
     charge: Charge,
 
+    pub fn pageCharge(offset: usize, bytes: usize) !usize {
+        const page = std.heap.pageSize();
+        const span = try std.math.add(usize, offset % page, bytes);
+        return std.mem.alignBackward(usize, try std.math.add(usize, span, page - 1), page);
+    }
+
     /// An independent descriptor-backed mmap keeps the original bytes alive
     /// even when the tensor store closes its descriptor and decoder mapping.
     pub fn open(fd: std.posix.fd_t, offset: usize, bytes: usize, funding: Funding, device: *Budget, process: *Budget) !?Bank {
@@ -83,8 +115,7 @@ pub const Bank = struct {
         const start = std.mem.alignBackward(usize, offset, page);
         const prefix = offset - start;
         const span = try std.math.add(usize, prefix, bytes);
-        const padded = try std.math.add(usize, span, page - 1);
-        const charged_bytes = std.mem.alignBackward(usize, padded, page);
+        const charged_bytes = try pageCharge(offset, bytes);
         const mapped = std.posix.mmap(null, span, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, start) catch return null;
         var transferred = false;
         defer if (!transferred) std.posix.munmap(mapped);
@@ -178,4 +209,18 @@ test "CUDA read-only BF16 bank pressure charges cached host pages before fallbac
     budget.release(fallback);
     try std.testing.expectEqual(@as(usize, 0), budget.hostTotalBytes());
     try std.testing.expectEqual(page, budget.backendTotalBytes());
+}
+
+test "CUDA read-only BF16 bank managed upload fallback needs a distinct device charge" {
+    var controller: memory.AdmissionController = .{};
+    const policy: HostAdmission = .{ .controller = &controller, .limits = .{ .host_limit_bytes = 8192, .backend_limit_bytes = 4096, .combined_limit_bytes = 12288 } };
+    var host = try controller.tryAcquire(.gpu, policy.limits, .{ .host_weight_bytes = 8192 }, false);
+    defer host.release();
+    var fallback: UploadFallbacks = .{ .policy = policy };
+    try fallback.reserve(std.testing.allocator, 4096);
+    try std.testing.expectEqual(@as(usize, 4096), controller.snapshot().backend_weight_bytes);
+    if (fallback.reserve(std.testing.allocator, 1)) |_| return error.ExpectedBudgetDenial else |_| {}
+    fallback.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 8192), controller.snapshot().host_weight_bytes);
 }

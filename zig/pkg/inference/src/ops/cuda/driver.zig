@@ -268,6 +268,29 @@ pub const CudaDriver = struct {
         };
     }
 
+    pub fn supportsPageableWeightAddresses(self: *const CudaDriver, device: CUdevice) bool {
+        if (@import("builtin").os.tag != .linux) return false;
+        const attribute = self.fns.cuDeviceGetAttribute orelse return false;
+        for ([_]c_int{ 41, 88, 100 }) |kind| {
+            var supported: c_int = 0;
+            if (attribute(&supported, kind, device) != CUDA_SUCCESS or supported == 0) return false;
+        }
+        return true;
+    }
+
+    /// Match the native device without retaining a primary context during
+    /// managed model preflight. Unsupported drivers use the upload plan.
+    pub fn defaultSupportsMappedBf16Banks(self: *const CudaDriver) bool {
+        if (self.fns.cuInit(0) != CUDA_SUCCESS) return false;
+        var device: CUdevice = 0;
+        if (self.fns.cuDeviceGet(&device, 0) != CUDA_SUCCESS) return false;
+        const attribute = self.fns.cuDeviceGetAttribute orelse return false;
+        var major: c_int = 0;
+        var minor: c_int = 0;
+        return attribute(&major, 75, device) == CUDA_SUCCESS and major == 12 and
+            attribute(&minor, 76, device) == CUDA_SUCCESS and minor == 1 and self.supportsPageableWeightAddresses(device);
+    }
+
     /// Capacity of the device selected by CudaContext.initDefault. No context
     /// is created and no caller thread context is changed.
     pub fn defaultDeviceMemory(self: *const CudaDriver) Error!struct { total_bytes: usize, unified: bool } {

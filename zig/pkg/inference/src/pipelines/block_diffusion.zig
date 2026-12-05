@@ -184,6 +184,8 @@ pub const CheckpointMemory = struct {
     compact_upload: usize,
     expert_slice: usize,
     vocab: usize,
+    mapped_expert_bytes: usize = 0,
+    mapped_expert_pages: usize = 0,
 
     pub fn inspect(store: @import("../models/tensor_store.zig").TensorStore, backend: @import("../backends/backends.zig").BackendType) !CheckpointMemory {
         const file = store.ggufFile() orelse return error.InvalidCheckpoint;
@@ -192,6 +194,8 @@ pub const CheckpointMemory = struct {
         var compact_upload: usize = 0;
         var expert: usize = 0;
         var streamed_bytes: usize = 0;
+        var mapped_experts: usize = 0;
+        var mapped_pages: usize = 0;
         var vocab: usize = 0;
         const retain_experts = backend == .cuda and model.cudaResidentBf16ExpertSources();
         for (file.tensors) |t| {
@@ -212,6 +216,12 @@ pub const CheckpointMemory = struct {
                 {
                     const bytes = @import("../gguf/tensor_types.zig").byteLen(t.tensor_type, t.dimensions) orelse return error.InvalidTensorShape;
                     streamed_bytes = try std.math.add(usize, streamed_bytes, std.math.cast(usize, bytes) orelse return error.InvalidTensorShape);
+                    if (retain_experts and t.tensor_type == .known and t.tensor_type.known == .BF16 and t.data_offset % 16 == 0) {
+                        const n = std.math.cast(usize, bytes) orelse return error.InvalidTensorShape;
+                        const offset = std.math.cast(usize, t.data_offset) orelse return error.InvalidTensorShape;
+                        mapped_experts = try std.math.add(usize, mapped_experts, n);
+                        mapped_pages = try std.math.add(usize, mapped_pages, try @import("../ops/cuda/mapped_readonly_bank.zig").Bank.pageCharge(offset, n));
+                    }
                 }
                 expert = @max(expert, size / @as(usize, @intCast(t.dimensions[2])));
             } else {
@@ -230,6 +240,8 @@ pub const CheckpointMemory = struct {
         return .{
             .host_weights = try std.math.sub(usize, bytes.len, streamed_bytes),
             .backend_weights = dense,
+            .mapped_expert_bytes = mapped_experts,
+            .mapped_expert_pages = mapped_pages,
             .largest_dense_upload = largest_upload,
             .compact_upload = compact_upload,
             .expert_slice = expert,

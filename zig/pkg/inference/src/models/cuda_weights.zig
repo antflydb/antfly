@@ -638,6 +638,7 @@ pub const PreparedCudaWeights = struct {
 pub const LoadOptions = struct {
     glide_nf4: bool = false,
     plane_host_admission: ?cuda_load_plan.PlaneHostAdmission = null,
+    bf16_host_funded: bool = false,
     host_lease: ?*?runtime.tier.memory.AdmissionLease = null,
     allow_automatic_plan: bool = true,
 };
