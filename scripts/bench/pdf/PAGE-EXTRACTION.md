@@ -69,8 +69,8 @@ The public API and grep test publishes a three-page PDF with an invalid middle c
 
 ```sh
 cd zig
-zig build antfly grep
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" uv run --project e2e/antfly pytest -q e2e/antfly/test_pdf_xref_publication.py
+zig build antfly grepaf
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" GREPAF_BIN="$PWD/zig-out/bin/grepaf" uv run --project e2e/antfly pytest -q e2e/antfly/test_pdf_xref_publication.py
 ```
 
 ## Labeled LightOn and retrieval trials
@@ -152,7 +152,7 @@ Run all qualification cases with a locally built database and CLI.
 
 ```sh
 cd zig
-ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_GREP_BIN="$PWD/zig-out/bin/antfly-grep" \
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" GREPAF_BIN="$PWD/zig-out/bin/grepaf" \
 ANTFLY_PDF_BENCH_BIN="$PWD/zig-out/bin/lib-pdf-bench" \
 ANTFLY_PDF_TAGGED_1040="$PRIVATE_DIR/form1040-2024.pdf" \
 ANTFLY_PDF_ROUTE_MANIFEST="$PRIVATE_DIR/reader-route-pages.json" \

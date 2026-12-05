@@ -3,7 +3,7 @@
 Slack, Discord, and Google Workspace use the portable sources module for acquisition
 and canonical documents. Colony supplies encrypted credentials, durable jobs,
 staging, permissions, and publication. Antfly stores documents and the source
-catalog; antfly-grep searches the same contracts for every provider.
+catalog; grepaf searches the same contracts for every provider.
 
 ## Connections and source selection
 

@@ -411,8 +411,8 @@ export, derived-bucket upload, or source re-ingestion:
 
 ```sh
 ./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL" --table "$PDF_TABLE"
-antfly-grep --table-config ./grepstein-corpus/grep.json --json 'pattern'
-antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
+grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
+grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
 
 ### Substring indexing for pages and transcripts
@@ -457,7 +457,7 @@ bytes. The sample supports opting in when exact search matters; it does not
 estimate total production disk or whole-corpus grep latency.
 [Measurements and reproduction](benchmarks/substring-search.md)
 
-For an existence check, try `antfly-grep --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
+For an existence check, try `grepaf --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
 With an unfiltered table binding, grep can use a word from the literal pattern
 or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
 It checks the parent permissions and runs the local matcher on its published
@@ -491,7 +491,7 @@ need ripgrep's exact substring, regex, line, or count semantics.
 Set `PDF_TABLE` to the table you published (the hosted PDF example uses
 `grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
 document and artifact unit. PDF bindings select page and character coordinates
-from native provenance. Use an `antfly-grep` build that supports
+from native provenance. Use a `grepaf` build that supports
 `location_projection` with the generated PDF binding. Older builds can read the
 binding after you remove that property, which requests full provenance.
 For a split PDF, the original page is the window’s starting page plus
@@ -567,10 +567,10 @@ are retired. Existing projection tables/buckets are not automatically deleted.
 Build both binaries from the same checkout, then run the real PDF-to-grep path:
 
 ```sh
-(cd zig && zig build antfly grep -j2 -Doptimize=Debug)
+(cd zig && zig build antfly grepaf -j2 -Doptimize=Debug)
 (cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
   ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
-  ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/antfly-grep" \
+  ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/grepaf" \
   go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy)$' -count=1 -v)
 ```
 
@@ -756,7 +756,7 @@ DDL/producer changes with the load; append does not hold an administrative lock.
 
 The native smoke covers digital PDFs and a PDF that actually invokes a loopback
 Reader fixture: load/qualify the sample, plan/append a second sealed catalog,
-resume, and query with `antfly-grep`. It asserts the sample's native extraction
+resume, and query with `grepaf`. It asserts the sample's native extraction
 generation is unchanged, no extra sample Reader calls occur, and only the new
 PDF is fetched. It tests native OCR orchestration rather than model accuracy.
 
@@ -831,7 +831,7 @@ For a small, authorized audio selection:
 ./grepstein qualify --state ./grepstein-speech --url "$ANTFLY_URL" \
   --table grepstein_transcripts --output ./grepstein-speech/qualification.json
 ./grepstein grep --state ./grepstein-speech --url "$ANTFLY_URL" --table grepstein_transcripts
-antfly-grep --table-config ./grepstein-speech/grep.json 'pattern'
+grepaf --table-config ./grepstein-speech/grep.json 'pattern'
 ```
 
 `INFERENCE_URL` is the configured shared-inference endpoint. The secret name
@@ -864,7 +864,7 @@ bindings (the PDF alias is `grepstein`; transcription uses its table name):
 ```sh
 jq -s '.[0].tables += .[1].tables | .[0]' \
   ./grepstein-corpus/grep.json ./grepstein-speech/grep.json > ./grepstein-all.json
-antfly-grep --table-config ./grepstein-all.json 'pattern'
+grepaf --table-config ./grepstein-all.json 'pattern'
 ```
 
 Qualification dispatches from the saved profile, verifies that each record
@@ -921,8 +921,8 @@ Use a separate state/table on the same Cloud instance:
 ./grepstein qualify --state ./grepstein-images --url "$ANTFLY_URL" \
   --table grepstein_images --output ./grepstein-images/qualification.json
 ./grepstein grep --state ./grepstein-images --url "$ANTFLY_URL" --table grepstein_images
-antfly-grep --table-config ./grepstein-images/grep.json 'vehicle'
-antfly-grep --table-config ./grepstein-images/grep.json --artifact chunks 'vehicle'
+grepaf --table-config ./grepstein-images/grep.json 'vehicle'
+grepaf --table-config ./grepstein-images/grep.json --artifact chunks 'vehicle'
 ```
 
 The default `grounded` stream has purpose `caption`, is marked generated, and exposes the native unit's
@@ -933,7 +933,7 @@ remain in the unit artifact text; the example does not invent pixel-space
 provenance or claim to expose separately parsed regions. The native `provenance`
 keeps the immutable source identity and reader evidence. Semantic/graph enrichment
 can consume the same chunk artifacts. Combine this table binding with the PDF
-and transcript bindings to search all three profiles with antfly-grep.
+and transcript bindings to search all three profiles with grepaf.
 
 Qualification requires one successful native image read, zero extraction debt,
 nonempty text in every labeled block, valid normalized rectangles, native OCR
@@ -1090,13 +1090,13 @@ finished.
 After checking the transcription against the image, submit `repair.json` to
 the table's ordinary batch endpoint. Wait for the artifact generation to
 advance, compare the status of any other failed pages, and run
-`antfly-grep --table-config grep.json 'repaired phrase'`.
+`grepaf --table-config grep.json 'repaired phrase'`.
 
 ### Search legible fragments of a page that still has incomplete OCR
 
 Use this workflow when a photograph or redacted form contains a legible line
 but the rest of the page cannot be transcribed reliably. It works on main and
-v0.3.x with the corresponding `antfly-grep` build. Keep the PDF extraction
+v0.3.x with the corresponding `grepaf` build. Keep the PDF extraction
 stream in the grep configuration so a whole-corpus search still reports its
 native coverage. A search restricted to `--artifact reviewed` covers only the
 submitted fragments.
@@ -1146,7 +1146,7 @@ lookup and the saved review can restore the page field. A different source
 version requires inspecting the new bytes.
 
 ```sh
-antfly-grep --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
+grepaf --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
 ```
 
 The match location includes both page numbers, reviewer, byte spans, boxes

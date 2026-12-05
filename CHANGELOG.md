@@ -109,7 +109,7 @@ and companion applications have independent release versions.
   restart behavior under contention and interrupted I/O.
 - Reduce repeated Zig compilation and bound build memory. Reduce storage read
   copies, replay allocations, remote metadata work, and query working memory.
-- Add separately released companion tools, including Antfly Grep and the
+- Add separately released companion tools, including grepaf and the
   Apple Silicon Dictation app; consult their releases for packaging and versions.
 
 ### Reliability and performance fixes

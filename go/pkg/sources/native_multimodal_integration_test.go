@@ -175,7 +175,7 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 				file := filepath.Join(t.TempDir(), "grep.json")
 				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "streams": []SearchStream{{Name: test.name, Artifact: "native_units", Index: "unit_text", Field: "text", Default: true}}}}}
 				require.NoError(t, writeJSON(file, config, 1<<20))
-				if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+				if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 					output, err := exec.CommandContext(t.Context(), binary, "--table-config", file, "--json", test.term).CombinedOutput()
 					var exit *exec.ExitError
 					require.ErrorAs(t, err, &exit, string(output))
@@ -199,7 +199,7 @@ func TestSourceNativeMultimodalIntegration(t *testing.T) {
 				require.Positive(t, summaries.Load(), "native generation must actually run")
 			}
 
-			if binary := os.Getenv("ANTFLY_GREP_TEST_BINARY"); binary != "" {
+			if binary := os.Getenv("GREPAF_TEST_BINARY"); binary != "" {
 				file := filepath.Join(t.TempDir(), "grep.json")
 				config := map[string]any{"version": 1, "endpoint": endpoint, "principals": []string{"user:self"}, "page_size": 1, "tables": []any{map[string]any{"name": test.name, "table": table, "fields": CanonicalDocumentFields(), "source_filter": json.RawMessage(SourceFilter(source.ID)), "streams": []SearchStream{{Name: test.name, Artifact: artifact, Index: "unit_text", Field: "text", Purpose: test.purpose, Default: true, Generated: test.name == "image" || test.name == "summary", Boundary: "unit", LocationField: "provenance"}}}}}
 				require.NoError(t, writeJSON(file, config, 1<<20))

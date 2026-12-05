@@ -64,7 +64,7 @@ const selectTestFilters = antfly_tests_build.selectTestFilters;
 pub fn build(b: *std.Build) void {
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
         defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
-        @import("pkg/antfly-grep/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
+        @import("pkg/grepaf/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
         return;
     }
     if (b.option(bool, "embedded-only", "Compose only the Apache embedded products") orelse false) {
@@ -161,7 +161,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const usermgr_mod = shared.usermgr_mod;
     const fst_mod = shared.fst_mod;
     const regex_mod = shared.regex_mod;
-    @import("pkg/antfly-grep/build.zig").addConfigured(b, target, optimize, @import("pkg/antfly-grep/build.zig").releaseVersion(b), strip);
+    @import("pkg/grepaf/build.zig").addConfigured(b, target, optimize, @import("pkg/grepaf/build.zig").releaseVersion(b), strip);
     const jsonschema_mod = shared.jsonschema_mod;
     const toon_mod = shared.toon_mod;
     const mcp_mod = shared.mcp_mod;
