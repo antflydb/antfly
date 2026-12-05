@@ -89,6 +89,18 @@
         "reference_fp32_sha256": "e40afaff845966281b9e6e487e69a6ebef025da30d37477dcca3285ef0e9f31e",
         "passed": false
       },
+      "registered_rotary_known": {
+        "elapsed_s": 83.57,
+        "peak_process_rss_kib": 5906116,
+        "count": 67108864,
+        "different_words": 0,
+        "max_abs": 0.0,
+        "relative_l2": 0.0,
+        "argmax_matches": 256,
+        "actual_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "reference_fp32_sha256": "40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365",
+        "passed": true
+      },
       "verified_upstream_mask": {
         "full_attention": {
           "count": 82369,
@@ -118,6 +130,18 @@
         "relative_l2": 0.104672,
         "elapsed_s": 9.98,
         "peak_process_rss_kib": 1551196
+      },
+      "native_default": {
+        "elapsed_s": 63.63,
+        "peak_process_rss_kib": 5803084,
+        "count": 67108864,
+        "different_words": 66574506,
+        "max_abs": 16.862991094589233,
+        "relative_l2": 0.26318427448486087,
+        "argmax_matches": 253,
+        "actual_fp32_sha256": "42365ea9c4a80f4077d8a540233b45abb49613c89ed4705914c322b490e9d4fc",
+        "reference_fp32_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+        "passed": false
       },
       "native_cuda_reference": {
         "elapsed_s": 102.03,
@@ -172,6 +196,18 @@
         "relative_l2": 0.104672,
         "elapsed_s": 10.03,
         "peak_process_rss_kib": 1551444
+      },
+      "native_cuda_reference": {
+        "elapsed_s": 119.39,
+        "peak_process_rss_kib": 5575656,
+        "count": 67108864,
+        "different_words": 66520825,
+        "max_abs": 12.591364860534668,
+        "relative_l2": 0.2531635688756801,
+        "argmax_matches": 252,
+        "actual_fp32_sha256": "7814b54d926b84d7ca913611abb4f70fd61a72da2f35883f2d71cb289dfcee92",
+        "reference_fp32_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+        "passed": false
       },
       "native_cuda_reference_with_source_projector_rows": {
         "elapsed_s": 120.12,
@@ -323,5 +359,740 @@
   "invoice_reference_cpu_vs_cuda": {
     "argmax_matches": 256,
     "relative_l2_against_cuda": 0.32722718111350013
-  }
+  },
+  "combined_public_source_revision": "04756c5a7d",
+  "registered_rotary_revision": "f8a361ec05",
+  "registered_rotary_native_executable_sha256": "a472e293aa9cd87eb1baee40cab20baddbcafcdd14f5290e6e56a68d9297128e",
+  "rotary_audit": {
+    "sliding_attention": {
+      "different_inverse_lanes": [
+        111
+      ],
+      "coefficients": [
+        {
+          "lane": 111,
+          "native_f32_bits": 967977466,
+          "reference_f32_bits": 967977467
+        }
+      ],
+      "invoice_encoder": {
+        "cos": [],
+        "sin": []
+      },
+      "invoice_decoder": {
+        "cos": [],
+        "sin": []
+      },
+      "video_encoder": {
+        "cos": [],
+        "sin": []
+      },
+      "video_decoder": {
+        "cos": [],
+        "sin": []
+      }
+    },
+    "full_attention": {
+      "different_inverse_lanes": [
+        29
+      ],
+      "coefficients": [
+        {
+          "lane": 29,
+          "native_f32_bits": 1045829905,
+          "reference_f32_bits": 1045829906
+        }
+      ],
+      "invoice_encoder": {
+        "cos": [
+          [
+            278,
+            29
+          ]
+        ],
+        "sin": []
+      },
+      "invoice_decoder": {
+        "cos": [
+          [
+            293,
+            29
+          ]
+        ],
+        "sin": []
+      },
+      "video_encoder": {
+        "cos": [
+          [
+            278,
+            29
+          ],
+          [
+            293,
+            29
+          ]
+        ],
+        "sin": []
+      },
+      "video_decoder": {
+        "cos": [],
+        "sin": [
+          [
+            556,
+            29
+          ]
+        ]
+      }
+    }
+  },
+  "first_changed_layer": {
+    "side": "decoder",
+    "layer": 5,
+    "tensors": {
+      "input": {
+        "count": 720896,
+        "different_words": 0,
+        "different_values": 0,
+        "relative_l2": 0.0,
+        "max_abs": 0.0
+      },
+      "raw_q": {
+        "count": 2097152,
+        "different_words": 0,
+        "different_values": 0,
+        "relative_l2": 0.0,
+        "max_abs": 0.0
+      },
+      "raw_k": {
+        "count": 262144,
+        "different_words": 0,
+        "different_values": 0,
+        "relative_l2": 0.0,
+        "max_abs": 0.0
+      },
+      "q": {
+        "count": 2097152,
+        "different_words": 0,
+        "different_values": 0,
+        "relative_l2": 0.0,
+        "max_abs": 0.0
+      },
+      "k": {
+        "count": 556032,
+        "different_words": 1,
+        "different_values": 1,
+        "relative_l2": 2.629597034789907e-06,
+        "max_abs": 0.0001220703125
+      },
+      "v": {
+        "count": 556032,
+        "different_words": 0,
+        "different_values": 0,
+        "relative_l2": 0.0,
+        "max_abs": 0.0
+      },
+      "scores": {
+        "count": 2224128,
+        "different_words": 121,
+        "different_values": 121,
+        "relative_l2": 1.0853976992888132e-05,
+        "max_abs": 0.015625
+      },
+      "probs": {
+        "count": 2224128,
+        "different_words": 96,
+        "different_values": 96,
+        "relative_l2": 1.0400577819550357e-05,
+        "max_abs": 0.00018310546875
+      },
+      "mixed": {
+        "count": 2097152,
+        "different_words": 865,
+        "different_values": 865,
+        "relative_l2": 2.3720752776538773e-05,
+        "max_abs": 0.0078125
+      },
+      "residual": {
+        "count": 720896,
+        "different_words": 754,
+        "different_values": 754,
+        "relative_l2": 8.755383645067478e-05,
+        "max_abs": 0.0625
+      },
+      "router": {
+        "count": 32768,
+        "different_words": 37,
+        "different_values": 37,
+        "relative_l2": 0.00016892034818296177,
+        "max_abs": 0.015625
+      },
+      "shared": {
+        "count": 720896,
+        "different_words": 24577,
+        "different_values": 24577,
+        "relative_l2": 0.0005735399723187609,
+        "max_abs": 16.0
+      },
+      "routed": {
+        "count": 720896,
+        "different_words": 31253,
+        "different_values": 31253,
+        "relative_l2": 0.0004819780814742974,
+        "max_abs": 4.0
+      },
+      "output": {
+        "count": 720896,
+        "different_words": 17614,
+        "different_values": 17614,
+        "relative_l2": 0.0006293684403009984,
+        "max_abs": 0.25
+      }
+    }
+  },
+  "temporal_reference_comparison": {
+    "forward_vs_reverse_l2_against_reverse": 0.3296139571809852,
+    "argmax_different": 7
+  },
+  "depth_comparison": [
+    {
+      "layer": 0,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 0,
+      "side": "decoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 1,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 1,
+      "side": "decoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 2,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 2,
+      "side": "decoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 3,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 3,
+      "side": "decoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 4,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 4,
+      "side": "decoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 5,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 5,
+      "side": "decoder",
+      "different_words": 17614,
+      "different_values": 17614,
+      "rows_with_difference": 35,
+      "relative_l2": 0.0006293684403009984,
+      "max_abs": 0.25
+    },
+    {
+      "layer": 6,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 6,
+      "side": "decoder",
+      "different_words": 318830,
+      "different_values": 318830,
+      "rows_with_difference": 256,
+      "relative_l2": 0.0036547148003300074,
+      "max_abs": 0.375
+    },
+    {
+      "layer": 7,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 7,
+      "side": "decoder",
+      "different_words": 528970,
+      "different_values": 528970,
+      "rows_with_difference": 256,
+      "relative_l2": 0.01146029721143864,
+      "max_abs": 0.8046875
+    },
+    {
+      "layer": 8,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 8,
+      "side": "decoder",
+      "different_words": 586699,
+      "different_values": 586699,
+      "rows_with_difference": 256,
+      "relative_l2": 0.022735407471453254,
+      "max_abs": 1.625
+    },
+    {
+      "layer": 9,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 9,
+      "side": "decoder",
+      "different_words": 616905,
+      "different_values": 616905,
+      "rows_with_difference": 256,
+      "relative_l2": 0.028539204053930477,
+      "max_abs": 4.25
+    },
+    {
+      "layer": 10,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 10,
+      "side": "decoder",
+      "different_words": 637821,
+      "different_values": 637821,
+      "rows_with_difference": 256,
+      "relative_l2": 0.039563713512473266,
+      "max_abs": 6.59375
+    },
+    {
+      "layer": 11,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 11,
+      "side": "decoder",
+      "different_words": 653526,
+      "different_values": 653526,
+      "rows_with_difference": 256,
+      "relative_l2": 0.04735351480386074,
+      "max_abs": 5.125
+    },
+    {
+      "layer": 12,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 12,
+      "side": "decoder",
+      "different_words": 669782,
+      "different_values": 669782,
+      "rows_with_difference": 256,
+      "relative_l2": 0.0635487000203384,
+      "max_abs": 9.375
+    },
+    {
+      "layer": 13,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 13,
+      "side": "decoder",
+      "different_words": 677483,
+      "different_values": 677483,
+      "rows_with_difference": 256,
+      "relative_l2": 0.07402016653181202,
+      "max_abs": 13.125
+    },
+    {
+      "layer": 14,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 14,
+      "side": "decoder",
+      "different_words": 689352,
+      "different_values": 689352,
+      "rows_with_difference": 256,
+      "relative_l2": 0.09056118534078499,
+      "max_abs": 14.59375
+    },
+    {
+      "layer": 15,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 15,
+      "side": "decoder",
+      "different_words": 699323,
+      "different_values": 699323,
+      "rows_with_difference": 256,
+      "relative_l2": 0.09339000532150904,
+      "max_abs": 13.5
+    },
+    {
+      "layer": 16,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 16,
+      "side": "decoder",
+      "different_words": 703973,
+      "different_values": 703973,
+      "rows_with_difference": 256,
+      "relative_l2": 0.11781729092315739,
+      "max_abs": 16.75
+    },
+    {
+      "layer": 17,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 17,
+      "side": "decoder",
+      "different_words": 706371,
+      "different_values": 706371,
+      "rows_with_difference": 256,
+      "relative_l2": 0.17002630536147,
+      "max_abs": 18.0
+    },
+    {
+      "layer": 18,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 18,
+      "side": "decoder",
+      "different_words": 708809,
+      "different_values": 708809,
+      "rows_with_difference": 256,
+      "relative_l2": 0.22862060526280514,
+      "max_abs": 14.625
+    },
+    {
+      "layer": 19,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 19,
+      "side": "decoder",
+      "different_words": 711724,
+      "different_values": 711724,
+      "rows_with_difference": 256,
+      "relative_l2": 0.16479878386798816,
+      "max_abs": 12.75
+    },
+    {
+      "layer": 20,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 20,
+      "side": "decoder",
+      "different_words": 711774,
+      "different_values": 711774,
+      "rows_with_difference": 256,
+      "relative_l2": 0.20531622074734407,
+      "max_abs": 13.75
+    },
+    {
+      "layer": 21,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 21,
+      "side": "decoder",
+      "different_words": 712564,
+      "different_values": 712564,
+      "rows_with_difference": 256,
+      "relative_l2": 0.23795778005795373,
+      "max_abs": 14.25
+    },
+    {
+      "layer": 22,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 22,
+      "side": "decoder",
+      "different_words": 711882,
+      "different_values": 711882,
+      "rows_with_difference": 256,
+      "relative_l2": 0.26401968705801504,
+      "max_abs": 13.0
+    },
+    {
+      "layer": 23,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 23,
+      "side": "decoder",
+      "different_words": 712670,
+      "different_values": 712670,
+      "rows_with_difference": 256,
+      "relative_l2": 0.30397184522733955,
+      "max_abs": 18.75
+    },
+    {
+      "layer": 24,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 24,
+      "side": "decoder",
+      "different_words": 713591,
+      "different_values": 713591,
+      "rows_with_difference": 256,
+      "relative_l2": 0.3240407660707418,
+      "max_abs": 19.625
+    },
+    {
+      "layer": 25,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 25,
+      "side": "decoder",
+      "different_words": 713504,
+      "different_values": 713504,
+      "rows_with_difference": 256,
+      "relative_l2": 0.3272032055084212,
+      "max_abs": 11.125
+    },
+    {
+      "layer": 26,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 26,
+      "side": "decoder",
+      "different_words": 714239,
+      "different_values": 714239,
+      "rows_with_difference": 256,
+      "relative_l2": 0.37145176878266317,
+      "max_abs": 8.234375
+    },
+    {
+      "layer": 27,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 27,
+      "side": "decoder",
+      "different_words": 713324,
+      "different_values": 713324,
+      "rows_with_difference": 256,
+      "relative_l2": 0.31899611929117666,
+      "max_abs": 6.83203125
+    },
+    {
+      "layer": 28,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 28,
+      "side": "decoder",
+      "different_words": 711885,
+      "different_values": 711885,
+      "rows_with_difference": 256,
+      "relative_l2": 0.23791029885575077,
+      "max_abs": 2.6396484375
+    },
+    {
+      "layer": 29,
+      "side": "encoder",
+      "different_words": 0,
+      "different_values": 0,
+      "rows_with_difference": 0,
+      "relative_l2": 0.0,
+      "max_abs": 0.0
+    },
+    {
+      "layer": 29,
+      "side": "decoder",
+      "different_words": 711010,
+      "different_values": 711010,
+      "rows_with_difference": 256,
+      "relative_l2": 0.07008745217872282,
+      "max_abs": 10.25
+    }
+  ]
 }

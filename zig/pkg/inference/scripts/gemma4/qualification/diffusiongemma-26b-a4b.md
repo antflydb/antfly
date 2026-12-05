@@ -899,7 +899,29 @@ For video, the pinned Transformers encoder exposes an image entry point. The ref
 To generate a same-device multimodal reference, first capture the vision embeddings with `capture_diffusiongemma_image.py` or `capture_diffusiongemma_video.py` on CUDA. Supply a fixture containing the matching prompt and initial canvas. The processor placeholder ID is 258880 for these images and 258884 for these video frames.
 
 ```sh
-python3 scripts/gemma4/capture_diffusiongemma_streamed_reference.py   "$CHECKPOINT" "$CHECKPOINT" "$PROMPT_AND_CANVAS" "$REF" --device cuda:0   --media-embeddings "$VISION_REF" --media-token-id "$SOFT_ID"
+python3 scripts/gemma4/capture_diffusiongemma_streamed_reference.py \
+  "$CHECKPOINT" "$CHECKPOINT" "$PROMPT_AND_CANVAS" "$REF" --device cuda:0 \
+  --media-embeddings "$VISION_REF" --media-token-id "$SOFT_ID"
 ```
 
 From `zig/pkg/inference`, compare the real media bytes by setting `ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF`, `ANTFLY_DIFFUSIONGEMMA_VISION_GGUF` and `ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1`. For images, the test `DiffusionGemma image conditioned first refinement` reads `ANTFLY_DIFFUSIONGEMMA_VISION_IMAGE` and `ANTFLY_DIFFUSIONGEMMA_IMAGE_FIRST_REFINEMENT`. For video, `DiffusionGemma video conditioned first refinement` reads `ANTFLY_DIFFUSIONGEMMA_VIDEO_CLIP` and `ANTFLY_DIFFUSIONGEMMA_VIDEO_FIRST_REFINEMENT`. To isolate the decoder, the separate test `DiffusionGemma media refinement with source projector rows` reads `ANTFLY_DIFFUSIONGEMMA_SOURCE_VISION_ROWS` and `ANTFLY_DIFFUSIONGEMMA_MEDIA_FIRST_REFINEMENT`. Each fixture supplies its expected logits after the native forward pass.
+
+The first full-attention layer exposed a length-dependent rotary difference in the CUDA source-arithmetic path. The pinned Transformers configuration registers 128 active sliding-attention frequencies and 64 active full-attention frequencies on the aarch64 host. Scalar power in the native position-table constructor rounded two of the 192 entries down by one FP32 ULP. That changed the published BF16 full-attention cosine at absolute positions 278 and 293 and sine at position 556 in these fixtures. On the invoice, one of 556,032 joined keys in decoder layer 5 changed, at head 1, position 278, lane 285. Native produced 0.0225830078125 and Transformers produced 0.0224609375. All query and value words matched. This key difference propagated to 121 attention scores and 96 probabilities. Revision `f8a361ec05` uses the complete registered tables for this checkpoint's exact theta and dimensions in CUDA reference mode. Other configurations compute their frequencies from their own settings. Running the committed production model against the invoice with upstream projected rows matched all 67,108,864 FP32 logits, including all 256 argmaxes. Both tensors have SHA-256 `40da92f4916a07bb419d6e1ce3fd401e68684c9c1dbd37cbaa1c559c63f8c365`.
+
+The following command reproduces both table hashes on the reference host with the pinned Transformers and PyTorch environment.
+
+```sh
+python3 - "$CHECKPOINT" <<'PY'
+import hashlib
+import sys
+from transformers import DiffusionGemmaConfig
+from transformers.models.diffusion_gemma.modeling_diffusion_gemma import DiffusionGemmaTextRotaryEmbedding
+
+config = DiffusionGemmaConfig.from_pretrained(sys.argv[1], local_files_only=True)
+rotary = DiffusionGemmaTextRotaryEmbedding(config.text_config)
+for name, count in (("sliding_attention", 128), ("full_attention", 64)):
+    frequencies = getattr(rotary, name + "_inv_freq")[:count].detach().cpu()
+    data = frequencies.numpy().astype("<f4", copy=False).tobytes()
+    print(name, hashlib.sha256(data).hexdigest())
+PY
+```
