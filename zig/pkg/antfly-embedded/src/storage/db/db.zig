@@ -9833,6 +9833,25 @@ pub const DB = struct {
         return self.applyRowPolicyPublicationInternal(bundle_bytes, request, identity, null);
     }
 
+    fn commitRowPolicyTransaction(self: *DB, txn: *docstore_mod.DocStore.Txn, outbox: ?docstore_mod.KVPair, schedule_recovery: *bool) !void {
+        const entry = outbox orelse return txn.commit();
+        try txn.put(entry.key, entry.value);
+        // Admission checks these hints outside the apply lock. Arm them
+        // before publication, including when the backend outcome is unknown.
+        self.local_execution.durable_replication_outbox_maybe.store(true, .release);
+        self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
+        schedule_recovery.* = true;
+        var progress: backend_types.CommitProgress = .{};
+        const previous = backend_types.commit_progress;
+        backend_types.commit_progress = &progress;
+        defer backend_types.commit_progress = previous;
+        txn.commit() catch |err| {
+            if (!progress.maybe_applied) return err;
+            if (previous) |outer| outer.maybe_applied = true;
+            return error.DurabilityOutcomeUnknown;
+        };
+    }
+
     fn finishRowPolicyReplicationCommitLocked(self: *DB, payload: ?[]const u8, outbox_key: ?[]const u8, apply_held: *bool, replication_mutation: *?MutationBarrier.ExclusiveLease) !void {
         const encoded = payload orelse return;
         var ctx = self.batchContext();
@@ -9898,7 +9917,7 @@ pub const DB = struct {
         else
             null;
         defer if (replication_payload) |payload| self.alloc.free(payload);
-        const replication_outbox = if (replication_payload) |payload| blk: {
+        const replication_outbox: ?docstore_mod.KVPair = if (replication_payload) |payload| blk: {
             // This is a WAL search lower bound, not an LSN reservation.
             // Recovery matches the exact payload and owner identity under the
             // transition/log locks even if another publisher appended first.
@@ -10033,13 +10052,7 @@ pub const DB = struct {
                     const lsn_marker = replicationAppliedSequenceWrite(lsn, &lsn_buf);
                     try txn.put(lsn_marker.key, lsn_marker.value);
                 }
-                if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
-                try txn.commit();
-            }
-            if (replication_outbox != null) {
-                self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-                self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-                schedule_replication_recovery_on_exit = true;
+                try self.commitRowPolicyTransaction(&txn, replication_outbox, &schedule_replication_recovery_on_exit);
             }
             try self.finishRowPolicyReplicationCommitLocked(replication_payload, if (replication_outbox) |outbox| outbox.key else null, &apply_held, &replication_mutation);
             return if (prior_phase_bytes != null) expected_receipt else null;
@@ -10138,17 +10151,7 @@ pub const DB = struct {
                     const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
                     try stage_txn.put(marker.key, marker.value);
                 }
-                if (replication_outbox) |outbox| try stage_txn.put(outbox.key, outbox.value);
-                if (replication_outbox != null) {
-                    // Conservative on abort: the next admission performs an
-                    // apply-fenced empty scan and clears both fast-negative flags.
-                    self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-                    self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-                }
-                try stage_txn.commit();
-            }
-            if (replication_outbox != null) {
-                schedule_replication_recovery_on_exit = true;
+                try self.commitRowPolicyTransaction(&stage_txn, replication_outbox, &schedule_replication_recovery_on_exit);
             }
             diagnostic_stage = "durability";
             try self.finishRowPolicyReplicationCommitLocked(replication_payload, if (replication_outbox) |outbox| outbox.key else null, &apply_held, &replication_mutation);
@@ -10195,14 +10198,8 @@ pub const DB = struct {
                     const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
                     try txn.put(marker.key, marker.value);
                 }
-                if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
-                if (replication_outbox != null) {
-                    self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-                    self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-                }
-                try txn.commit();
+                try self.commitRowPolicyTransaction(&txn, replication_outbox, &schedule_replication_recovery_on_exit);
             }
-            if (replication_outbox != null) schedule_replication_recovery_on_exit = true;
             try self.finishRowPolicyReplicationCommitLocked(replication_payload, if (replication_outbox) |outbox| outbox.key else null, &apply_held, &replication_mutation);
             return null;
         }
@@ -10228,15 +10225,7 @@ pub const DB = struct {
                 const marker = replicationAppliedSequenceWrite(lsn, &replication_lsn_buf);
                 try txn.put(marker.key, marker.value);
             }
-            if (replication_outbox) |outbox| try txn.put(outbox.key, outbox.value);
-            if (replication_outbox != null) {
-                self.local_execution.durable_replication_outbox_maybe.store(true, .release);
-                self.local_execution.row_policy_replication_outbox_pending.store(true, .release);
-            }
-            try txn.commit();
-        }
-        if (replication_outbox != null) {
-            schedule_replication_recovery_on_exit = true;
+            try self.commitRowPolicyTransaction(&txn, replication_outbox, &schedule_replication_recovery_on_exit);
         }
         self.core.table_catalog = next;
         // Keep the old immutable bundle alive for previously admitted bound
@@ -79130,6 +79119,33 @@ fn prepareModeledDbSplitRoot(modeled_device: *storage_sim.ModeledDevice, path: [
         if (std.mem.eql(u8, parent, ancestor)) break;
         parent = ancestor;
     }
+}
+
+test "row-policy coupled schema commit schedules outbox recovery on ambiguous local publication" {
+    var directory = try TestDirectory.init("policy-commit-fault");
+    defer directory.cleanup();
+    var device = storage_sim.ModeledDevice.init(std.testing.allocator);
+    defer device.deinit();
+    try prepareModeledDbSplitRoot(&device, directory.path());
+    var options = dbSplitModeledOpenOptions(&device);
+    options.start_index_workers = false;
+    options.start_independent_maintenance = false;
+    options.start_optional_runtimes = false;
+    var db = try DB.open(std.testing.allocator, directory.path(), options);
+    defer db.close();
+
+    var txn = try db.core.store.beginWriteTxn();
+    var schedule_recovery = false;
+    device.injectSyncFailure();
+    db.commitRowPolicyTransaction(&txn, .{ .key = "outbox", .value = "pending" }, &schedule_recovery) catch |err| {
+        txn.abort();
+        try std.testing.expectEqual(error.DurabilityOutcomeUnknown, err);
+        try std.testing.expect(schedule_recovery);
+        try std.testing.expect(db.local_execution.durable_replication_outbox_maybe.load(.acquire));
+        try std.testing.expect(db.local_execution.row_policy_replication_outbox_pending.load(.acquire));
+        return;
+    };
+    return error.ExpectedCommitFailure;
 }
 
 fn runDbSplitReplayCase(

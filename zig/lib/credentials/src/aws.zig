@@ -286,7 +286,7 @@ pub const CredentialCache = struct {
     ) !Lease {
         const source_key = credentialSourceKey(region, source);
         const io = try self.bindIo(http.io);
-        try context.check(io);
+        try context.check(http.io);
         self.mutex.lockUncancelable(io);
         if (self.closing) {
             self.mutex.unlock(io);
@@ -296,7 +296,7 @@ pub const CredentialCache = struct {
         self.mutex.unlock(io);
         defer self.finishCall(io);
         while (true) {
-            try context.check(io);
+            try context.check(http.io);
             const now = try currentUnixSeconds();
             self.mutex.lockUncancelable(io);
             if (self.closing) {
@@ -307,7 +307,7 @@ pub const CredentialCache = struct {
                 if (std.mem.eql(u8, &snapshot.source_key, &source_key) and snapshot.credentials.isFresh(now)) {
                     snapshot.retain();
                     self.mutex.unlock(io);
-                    return Lease.checked(snapshot, context, io);
+                    return Lease.checked(snapshot, context, http.io);
                 }
             }
 
@@ -318,12 +318,12 @@ pub const CredentialCache = struct {
                     if (std.mem.eql(u8, &snapshot.source_key, &source_key) and snapshot.credentials.isUnexpired(now)) {
                         snapshot.retain();
                         self.mutex.unlock(io);
-                        return Lease.checked(snapshot, context, io);
+                        return Lease.checked(snapshot, context, http.io);
                     }
                 }
                 if (context.isBounded()) {
                     self.mutex.unlock(io);
-                    try context.waitForRefresh(io);
+                    try context.waitForRefresh(http.io);
                 } else {
                     self.refreshed.waitUncancelable(io, &self.mutex);
                     self.mutex.unlock(io);
@@ -355,19 +355,20 @@ pub const CredentialCache = struct {
                 self.refreshed.broadcast(io);
                 self.mutex.unlock(io);
                 if (closing) return error.CredentialCacheClosed;
-                if (fallback) |snapshot| return Lease.checked(snapshot, context, io);
+                if (fallback) |snapshot| return Lease.checked(snapshot, context, http.io);
                 return err;
             };
-            return self.publishRefresh(alloc, source_key, fresh, context, io);
+            return self.publishRefresh(alloc, source_key, fresh, context, http.io);
         }
     }
 
-    fn publishRefresh(self: *CredentialCache, alloc: std.mem.Allocator, source_key: [32]u8, fresh: Credentials, context: RequestContext, io: std.Io) !Lease {
+    fn publishRefresh(self: *CredentialCache, alloc: std.mem.Allocator, source_key: [32]u8, fresh: Credentials, context: RequestContext, request_io: std.Io) !Lease {
+        const io = self.io.?; // Bound once for the cache mutex and condition.
         const snapshot = create: {
             var owned = fresh;
             errdefer owned.deinit(alloc);
             errdefer self.finishFailedRefresh(io);
-            try context.check(io);
+            try context.check(request_io);
             const snapshot = try alloc.create(Snapshot);
             snapshot.* = .{ .alloc = alloc, .source_key = source_key, .credentials = owned };
             break :create snapshot;
@@ -387,7 +388,7 @@ pub const CredentialCache = struct {
         self.refreshed.broadcast(io);
         self.mutex.unlock(io);
         if (old) |previous| previous.release();
-        return Lease.checked(snapshot, context, io);
+        return Lease.checked(snapshot, context, request_io);
     }
 
     fn finishFailedRefresh(self: *CredentialCache, io: std.Io) void {
@@ -1206,4 +1207,31 @@ test "AWS credential cache observes expiry before returning a lease or clone" {
     snapshot.retain();
     try std.testing.expectError(error.Timeout, CredentialCache.Lease.checked(snapshot, expired, io));
     try std.testing.expectEqual(@as(usize, 2), snapshot.refs.load(.acquire));
+}
+
+test "AWS credential cache hits use the requesting client's deadline clock" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var cache = CredentialCache{};
+    _ = try cache.bindIo(io);
+    defer cache.deinit(a);
+    const source: CredentialSource = .default;
+    const key = credentialSourceKey("us-east-1", source);
+    const creds = try dupCredentials(a, "id", "secret", null, null);
+    cache.refreshing = true;
+    var initial = try cache.publishRefresh(a, key, creds, .{}, io);
+    initial.release();
+
+    var vtable = io.vtable.*;
+    vtable.now = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .zero;
+        }
+    }.now;
+    var client = httpx.Client.init(a, .{ .userdata = io.userdata, .vtable = &vtable });
+    defer client.deinit();
+    var lease = try cache.getLeaseForSourceWithContext(a, &client, "us-east-1", source, .{ .deadline_ns = 1 });
+    defer lease.release();
+    try std.testing.expectEqualStrings("id", lease.credentials().access_key_id);
+    try std.testing.expectError(error.Timeout, cache.getLeaseForSourceWithContext(a, &client, "us-east-1", source, .{ .deadline_ns = 0 }));
 }

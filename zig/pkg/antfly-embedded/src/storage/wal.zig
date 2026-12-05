@@ -175,6 +175,7 @@ const AppendRequest = struct {
     initial_lsn: ?u64 = null,
     result: BatchAppendResult = .{ .first_lsn = 0, .count = 0 },
     err: ?anyerror = null,
+    maybe_applied: bool = false,
     done: bool = false,
 };
 
@@ -284,6 +285,7 @@ pub const WAL = struct {
     mutex: std.Io.Mutex = .init,
     completed: std.Io.Condition = .init,
     coordinator_active: bool = false,
+    exclusive_waiters: usize = 0,
     pending_head: ?*AppendRequest = null,
     pending_tail: ?*AppendRequest = null,
     stats: WalStats = .{},
@@ -388,14 +390,14 @@ pub const WAL = struct {
         };
     }
 
-    fn commitWrite(self: *WAL, txn: *Txn) !void {
+    fn commitWrite(self: *WAL, txn: *Txn, caller_progress: ?*backend_types.CommitProgress) !void {
         var progress: backend_types.CommitProgress = .{};
         const parent = backend_types.commit_progress;
         backend_types.commit_progress = &progress;
         defer backend_types.commit_progress = parent;
         txn.commit() catch |err| {
             if (progress.maybe_applied) {
-                if (parent) |outer| outer.maybe_applied = true;
+                if (caller_progress) |outer| outer.maybe_applied = true;
                 self.recovery_required.store(true, .release);
             }
             return err;
@@ -552,12 +554,16 @@ pub const WAL = struct {
 
         self.mutex.lockUncancelable(self.sync_io);
 
-        if (entries.len == 1) {
-            self.stats.append_calls += 1;
-        } else {
-            self.stats.append_batch_calls += 1;
+        while (self.exclusive_waiters != 0) self.completed.waitUncancelable(self.sync_io, &self.mutex);
+
+        if (initial_lsn == null) {
+            if (entries.len == 1) {
+                self.stats.append_calls += 1;
+            } else {
+                self.stats.append_batch_calls += 1;
+            }
+            self.stats.logical_entries += entries.len;
         }
-        self.stats.logical_entries += entries.len;
 
         self.enqueueAppendRequestLocked(&request);
         const leader = if (!self.coordinator_active) blk: {
@@ -578,8 +584,26 @@ pub const WAL = struct {
         }
 
         self.stats.total_wait_ns += self.elapsedSince(wait_started);
-        if (request.err) |err| return err;
+        if (request.err) |err| {
+            if (request.maybe_applied) {
+                if (backend_types.commit_progress) |progress| progress.maybe_applied = true;
+            }
+            return err;
+        }
         return request.result;
+    }
+
+    // An exclusive operation drains the already-admitted appenders. Keep new
+    // arrivals outside the queue until that drain and the exclusive write end.
+    fn lockExclusiveWriter(self: *WAL) void {
+        self.mutex.lockUncancelable(self.sync_io);
+        if (!self.coordinator_active) return;
+        self.exclusive_waiters += 1;
+        while (self.coordinator_active) {
+            self.completed.waitUncancelable(self.sync_io, &self.mutex);
+        }
+        self.exclusive_waiters -= 1;
+        if (self.exclusive_waiters == 0) self.completed.broadcast(self.sync_io);
     }
 
     /// Append one entry exactly once for `idempotency_key`.
@@ -599,11 +623,8 @@ pub const WAL = struct {
         const metadata_key = try idempotencyMetadataKeyAlloc(idempotency_key);
         defer std.heap.page_allocator.free(metadata_key);
 
-        self.mutex.lockUncancelable(self.sync_io);
+        self.lockExclusiveWriter();
         defer self.mutex.unlock(self.sync_io);
-        while (self.coordinator_active or self.pending_head != null) {
-            self.completed.waitUncancelable(self.sync_io, &self.mutex);
-        }
 
         const result: IdempotentAppendResult = committed: {
             var txn = try self.beginWriteTxn();
@@ -625,12 +646,15 @@ pub const WAL = struct {
             const metadata = try encodeIdempotencyMetadataAlloc(digest, lsn);
             defer std.heap.page_allocator.free(metadata);
             try txn.put(metadata_key, metadata);
-            try self.commitWrite(&txn);
+            try self.commitWrite(&txn, backend_types.commit_progress);
             self.next_lsn.store(next_lsn, .release);
             break :committed .{ .lsn = lsn, .appended = true };
         };
         if (result.appended or self.idempotent_completion_pending) {
             self.idempotent_completion_pending = true;
+            errdefer if (backend_types.commit_progress) |progress| {
+                progress.maybe_applied = true;
+            };
             if (self.sync_after_commit) _ = try self.store_owner.syncCommitDurability();
             try self.waitForCommitCompletion(self.commit_completion_delay_ns);
             self.idempotent_completion_pending = false;
@@ -643,17 +667,14 @@ pub const WAL = struct {
     pub fn injectCorruptEntryForTest(self: *WAL, lsn: u64) !void {
         if (!builtin.is_test) return error.Unsupported;
         if (lsn == 0 or lsn > self.lastLsn()) return error.InvalidLsn;
-        self.mutex.lockUncancelable(self.sync_io);
+        self.lockExclusiveWriter();
         defer self.mutex.unlock(self.sync_io);
-        while (self.coordinator_active or self.pending_head != null) {
-            self.completed.waitUncancelable(self.sync_io, &self.mutex);
-        }
         {
             var txn = try self.beginWriteTxn();
             errdefer txn.abort();
             const key = std.mem.toBytes(std.mem.nativeToBig(u64, lsn));
             try txn.put(&key, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
-            try self.commitWrite(&txn);
+            try self.commitWrite(&txn, backend_types.commit_progress);
         }
         if (self.sync_after_commit) _ = try self.store_owner.syncCommitDurability();
     }
@@ -683,11 +704,8 @@ pub const WAL = struct {
     /// Native capture uses the resulting immutable runs and deliberately omits
     /// the appendable physical WAL payloads.
     pub fn checkpointLsmWalAfterDurableBoundary(self: *WAL) !void {
-        self.mutex.lockUncancelable(self.sync_io);
+        self.lockExclusiveWriter();
         defer self.mutex.unlock(self.sync_io);
-        while (self.coordinator_active or self.pending_head != null) {
-            self.completed.waitUncancelable(self.sync_io, &self.mutex);
-        }
         try self.store_owner.checkpointLsmWalAfterDurableBoundary();
     }
 
@@ -706,11 +724,8 @@ pub const WAL = struct {
 
     /// Truncate all entries with LSN <= the given value.
     pub fn truncate(self: *WAL, up_to_lsn: u64) !void {
-        self.mutex.lockUncancelable(self.sync_io);
+        self.lockExclusiveWriter();
         defer self.mutex.unlock(self.sync_io);
-        while (self.coordinator_active or self.pending_head != null) {
-            self.completed.waitUncancelable(self.sync_io, &self.mutex);
-        }
         var txn = try self.beginWriteTxn();
         errdefer txn.abort();
 
@@ -745,21 +760,19 @@ pub const WAL = struct {
             };
         }
 
-        try self.commitWrite(&txn);
+        try self.commitWrite(&txn, backend_types.commit_progress);
     }
 
     /// Truncate all entries with LSN > the given value and move the append
     /// cursor back to keep_lsn + 1. Used by timeline rewind workflows that must
     /// discard divergent suffix records before following a promoted timeline.
     pub fn truncateAfter(self: *WAL, keep_lsn: u64) !void {
-        self.mutex.lockUncancelable(self.sync_io);
+        self.lockExclusiveWriter();
         defer self.mutex.unlock(self.sync_io);
 
-        while (self.coordinator_active or self.pending_head != null) {
-            self.completed.waitUncancelable(self.sync_io, &self.mutex);
-        }
-
         const next_lsn = try std.math.add(u64, keep_lsn, 1);
+        // An uncertain append can leave the durable cursor ahead of this one.
+        if (self.recovery_required.load(.acquire)) return error.CorruptWal;
         if (next_lsn >= self.nextLsn()) return;
 
         var txn = try self.beginWriteTxn();
@@ -792,7 +805,7 @@ pub const WAL = struct {
             };
         }
         try putNextLsnMeta(&txn, next_lsn);
-        try self.commitWrite(&txn);
+        try self.commitWrite(&txn, backend_types.commit_progress);
         self.next_lsn.store(next_lsn, .release);
     }
 
@@ -987,11 +1000,14 @@ pub const WAL = struct {
                 return;
             }
 
-            const attempt = self.commitAppendBatch(batch);
+            // The coordinator may execute a different caller's transaction.
+            var progress: backend_types.CommitProgress = .{};
+            const attempt = self.commitAppendBatch(batch, &progress);
 
             self.mutex.lockUncancelable(self.sync_io);
-            self.recordCommitStatsLocked(batch, attempt.stats, coalesce_ns);
+            self.recordCommitStatsLocked(batch, attempt, coalesce_ns);
 
+            var offset: usize = 0;
             var current = batch.head;
             while (current) |request| {
                 current = request.next;
@@ -999,13 +1015,15 @@ pub const WAL = struct {
                 switch (attempt.result) {
                     .success => |success| {
                         request.result = .{
-                            .first_lsn = success.first_lsn + requestOffsetInBatch(batch.head, request),
+                            .first_lsn = success.first_lsn + offset,
                             .count = request.entries.len,
                         };
+                        offset += request.entries.len;
                         request.err = null;
                     },
                     .failure => |err| {
                         request.err = err;
+                        request.maybe_applied = progress.maybe_applied;
                     },
                 }
             }
@@ -1024,7 +1042,7 @@ pub const WAL = struct {
     fn shouldCoalesceWaitLocked(self: *WAL) bool {
         if (self.group_commit_window_ns == 0) return false;
         const head = self.pending_head orelse return false;
-        return head.next == null;
+        return head.next == null and head.initial_lsn == null and self.exclusive_waiters == 0;
     }
 
     fn effectiveCoalesceWindowNsLocked(self: *WAL) u64 {
@@ -1040,7 +1058,7 @@ pub const WAL = struct {
         return @min(self.group_commit_window_ns, baseline_ns);
     }
 
-    fn commitAppendBatch(self: *WAL, batch: CommitBatch) CommitAttempt {
+    fn commitAppendBatch(self: *WAL, batch: CommitBatch, progress: *backend_types.CommitProgress) CommitAttempt {
         var stats = CommitRunStats{
             .request_count = batch.request_count,
             .entry_count = batch.entry_count,
@@ -1095,7 +1113,7 @@ pub const WAL = struct {
 
         const lsm_stats_before = self.store_owner.lsmWriteStatsSnapshot();
         const commit_started = self.nowNs();
-        self.commitWrite(&txn) catch |err| {
+        self.commitWrite(&txn, progress) catch |err| {
             txn.abort();
             stats.commit_ns = self.elapsedSince(commit_started);
             return .{
@@ -1108,6 +1126,7 @@ pub const WAL = struct {
             stats.inner_segment_syncs = after.wal_segment_syncs -| before.wal_segment_syncs;
             stats.inner_index_syncs = after.wal_index_syncs -| before.wal_index_syncs;
         }
+        progress.maybe_applied = true;
         self.next_lsn.store(lsn, .release);
         if (self.sync_after_commit) {
             const sync_stats = self.store_owner.syncCommitDurability() catch |err| {
@@ -1140,8 +1159,15 @@ pub const WAL = struct {
         };
     }
 
-    fn recordCommitStatsLocked(self: *WAL, batch: CommitBatch, stats: CommitRunStats, coalesce_ns: u64) void {
-        _ = batch;
+    fn recordCommitStatsLocked(self: *WAL, batch: CommitBatch, attempt: CommitAttempt, coalesce_ns: u64) void {
+        // Bootstrap admission happens in the coordinator. A rejected position
+        // never enters a storage transaction or contributes a logical entry.
+        if (batch.head.?.initial_lsn != null) {
+            if (attempt.result == .failure and attempt.result.failure == error.WalLsnMismatch) return;
+            self.stats.append_calls += 1;
+            self.stats.logical_entries += 1;
+        }
+        const stats = attempt.stats;
         self.stats.total_coalesce_ns += coalesce_ns;
         self.stats.physical_commits += 1;
         if (stats.request_count > 1) {
@@ -1249,16 +1275,6 @@ fn modeledCommitBackendCompletionNs(commit_backend: CommitBackend) u64 {
         .worker_thread => 75 * std.time.ns_per_us,
         .async_io => 50 * std.time.ns_per_us,
     };
-}
-
-fn requestOffsetInBatch(head: ?*AppendRequest, target: *AppendRequest) usize {
-    var offset: usize = 0;
-    var current = head;
-    while (current) |request| : (current = request.next) {
-        if (request == target) return offset;
-        offset += request.entries.len;
-    }
-    unreachable;
 }
 
 fn nowNs() u64 {
@@ -2657,6 +2673,83 @@ test "wal backend commit refusal releases the group writer for the next append" 
     try std.testing.expectEqual(@as(u64, 1), try wal.append("retry"));
 }
 
+test "wal truncate drains admitted appends before later writers enter" {
+    const Gate = struct {
+        writing: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn wait(ctx: ?*anyopaque, _: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.writing.set(std.testing.io);
+            self.release.waitUncancelable(std.testing.io);
+        }
+
+        fn waitForTruncate(wal: *WAL) !void {
+            const io = std.testing.io;
+            const start = std.Io.Timestamp.now(io, .awake);
+            while (start.durationTo(std.Io.Timestamp.now(io, .awake)).toSeconds() < 3) {
+                wal.mutex.lockUncancelable(wal.sync_io);
+                const waiting = wal.exclusive_waiters != 0;
+                wal.mutex.unlock(wal.sync_io);
+                if (waiting) return;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+    const io = std.testing.io;
+    var gate = Gate{};
+    var wal = try WAL.open("/wal-exclusive-drain", .{
+        .backend = .lsm_memory,
+        .artificial_sync_delay_ns = 1,
+        .commit_scheduler = .{ .ctx = &gate, .wait_ns_fn = Gate.wait },
+    });
+    defer wal.close();
+    var first = try io.concurrent(WAL.append, .{ &wal, "first" });
+    defer {
+        gate.release.set(io);
+        _ = first.await(io) catch {};
+    }
+    try gate.writing.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(3) } });
+    var trim = try io.concurrent(WAL.truncate, .{ &wal, 2 });
+    defer {
+        gate.release.set(io);
+        _ = trim.await(io) catch {};
+    }
+    try Gate.waitForTruncate(&wal);
+    var second = try io.concurrent(WAL.append, .{ &wal, "second" });
+    gate.release.set(io);
+    try std.testing.expectEqual(@as(u64, 2), try second.await(io));
+    try trim.await(io);
+    try std.testing.expectEqual(@as(u64, 1), try first.await(io));
+    try std.testing.expect(try wal.readAt(std.testing.allocator, 1) == null);
+    const retained = (try wal.readAt(std.testing.allocator, 2)) orelse return error.MissingEntry;
+    defer std.testing.allocator.free(retained.data);
+    try std.testing.expectEqualStrings("second", retained.data);
+}
+
+test "wal group failure belongs to its queued requests and leaves the coordinator context alone" {
+    var device = storage_sim.ModeledDevice.init(std.testing.allocator);
+    defer device.deinit();
+    var wal = try WAL.open("/wal-group-uncertain", .{ .backend = .lsm, .storage = device.storage() });
+    defer wal.close();
+    var first: AppendRequest = .{ .entries = &.{"first"} };
+    var second: AppendRequest = .{ .entries = &.{"second"} };
+    wal.enqueueAppendRequestLocked(&first);
+    wal.enqueueAppendRequestLocked(&second);
+    wal.coordinator_active = true;
+    var unrelated: backend_types.CommitProgress = .{};
+    backend_types.commit_progress = &unrelated;
+    defer backend_types.commit_progress = null;
+    device.injectSyncFailure();
+    wal.driveAppendCoordinator();
+    for ([_]*AppendRequest{ &first, &second }) |request| {
+        try std.testing.expectEqual(error.InjectedSyncFault, request.err.?);
+        try std.testing.expect(request.done and request.maybe_applied);
+    }
+    try std.testing.expect(!unrelated.maybe_applied);
+}
+
 test "wal lsm sync boundary failures recover a valid acknowledged prefix" {
     const sync_failure_needles = [_][]const u8{
         "/wal/00000000000000000001.log",
@@ -2694,6 +2787,7 @@ test "wal lsm sync boundary failures recover a valid acknowledged prefix" {
         try device_model.injectSyncFailureForPathContains(needle);
         try std.testing.expectError(error.InjectedSyncFault, crashed_wal.append("uncertain"));
         try std.testing.expectError(error.CorruptWal, crashed_wal.append("before recovery"));
+        try std.testing.expectError(error.CorruptWal, crashed_wal.truncateAfter(1));
         try device_model.device().crash();
         crashed_wal.abandonAfterCrash();
 
@@ -3037,7 +3131,11 @@ test "wal post-commit completion failure does not reuse durable lsn" {
     });
     defer wal.close();
 
+    var progress: backend_types.CommitProgress = .{};
+    backend_types.commit_progress = &progress;
+    defer backend_types.commit_progress = null;
     try std.testing.expectError(error.InjectedCompletionFailure, wal.appendIdempotent("key", "digest", "first"));
+    try std.testing.expect(progress.maybe_applied);
     const retry = try wal.appendIdempotent("key", "digest", "first");
     try std.testing.expect(!retry.appended);
     try std.testing.expectEqual(@as(u64, 1), retry.lsn);
@@ -3046,7 +3144,9 @@ test "wal post-commit completion failure does not reuse durable lsn" {
     _ = try wal.appendIdempotent("key", "digest", "first");
     try std.testing.expectEqual(@as(u32, 2), failing_completion.calls);
     failing_completion.calls = 0;
+    progress.maybe_applied = false;
     try std.testing.expectError(error.InjectedCompletionFailure, wal.append("second"));
+    try std.testing.expect(progress.maybe_applied);
     try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
 
     const entries = try wal.iterateFrom(std.testing.allocator, 1);
@@ -3070,6 +3170,10 @@ test "wal concurrent progress observes committed positions across timeline rewin
     defer wal.close();
     try std.testing.expectEqual(@as(u64, 7), try wal.appendAt(7, "initial"));
     try std.testing.expectError(error.WalLsnMismatch, wal.appendAt(33, "duplicate bootstrap"));
+    const bootstrap_stats = wal.statsSnapshot();
+    try std.testing.expectEqual(@as(u64, 1), bootstrap_stats.append_calls);
+    try std.testing.expectEqual(@as(u64, 1), bootstrap_stats.logical_entries);
+    try std.testing.expectEqual(@as(u64, 1), bootstrap_stats.physical_commits);
     const Observer = struct {
         wal: *WAL,
         started: std.Io.Event = .unset,
@@ -3115,14 +3219,15 @@ test "wal group commit coalesces concurrent appends" {
     });
     defer wal.close();
 
-    const alpha_entries = [_][]const u8{"alpha"};
+    const alpha_entries = [_][]const u8{ "alpha", "middle" };
     const beta_entries = [_][]const u8{"beta"};
     var request_a = AppendRequest{ .entries = &alpha_entries };
     var request_b = AppendRequest{ .entries = &beta_entries };
 
     wal.mutex.lockUncancelable(wal.sync_io);
-    wal.stats.append_calls += 2;
-    wal.stats.logical_entries += 2;
+    wal.stats.append_calls += 1;
+    wal.stats.append_batch_calls += 1;
+    wal.stats.logical_entries += 3;
     wal.enqueueAppendRequestLocked(&request_a);
     wal.enqueueAppendRequestLocked(&request_b);
     wal.coordinator_active = true;
@@ -3136,13 +3241,13 @@ test "wal group commit coalesces concurrent appends" {
     if (request_b.err) |err| return err;
 
     try std.testing.expectEqual(@as(u64, 1), request_a.result.first_lsn);
-    try std.testing.expectEqual(@as(usize, 1), request_a.result.count);
-    try std.testing.expectEqual(@as(u64, 2), request_b.result.first_lsn);
+    try std.testing.expectEqual(@as(usize, 2), request_a.result.count);
+    try std.testing.expectEqual(@as(u64, 3), request_b.result.first_lsn);
     try std.testing.expectEqual(@as(usize, 1), request_b.result.count);
 
     const stats = wal.statsSnapshot();
-    try std.testing.expectEqual(@as(u64, 2), stats.append_calls);
-    try std.testing.expectEqual(@as(u64, 2), stats.logical_entries);
+    try std.testing.expectEqual(@as(u64, 1), stats.append_calls);
+    try std.testing.expectEqual(@as(u64, 3), stats.logical_entries);
     try std.testing.expectEqual(@as(u64, 1), stats.physical_commits);
     try std.testing.expectEqual(@as(u64, 1), stats.grouped_commits);
     try std.testing.expectEqual(@as(u64, 2), stats.grouped_requests);
@@ -3153,9 +3258,10 @@ test "wal group commit coalesces concurrent appends" {
         for (entries) |entry| std.testing.allocator.free(entry.data);
         std.testing.allocator.free(entries);
     }
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqual(@as(usize, 3), entries.len);
     try std.testing.expectEqualStrings("alpha", entries[0].data);
-    try std.testing.expectEqualStrings("beta", entries[1].data);
+    try std.testing.expectEqualStrings("middle", entries[1].data);
+    try std.testing.expectEqualStrings("beta", entries[2].data);
 }
 
 test "wal async-io group commit coalesces concurrent appends" {
