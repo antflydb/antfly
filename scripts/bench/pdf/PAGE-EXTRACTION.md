@@ -118,6 +118,10 @@ the two truncations. The seven regional invocations took 216.8 seconds.
 These times include a fresh process and model load per call and Nsight tracing.
 Only two of the twelve child processes yielded usable kernel timelines, so
 the run does not establish aggregate CUDA device time or warm service throughput.
+A separate unprofiled full-page retry at 8,192 tokens on each ledger image
+reached the 180-second per-request deadline twice. Neither produced a scored
+result. The trial cannot establish whether a longer deadline would recover
+more text.
 
 To reproduce, copy `reader-route-pages.json` into a private working directory.
 For the numeric IDs, verify the local source window against `window_sha256`
