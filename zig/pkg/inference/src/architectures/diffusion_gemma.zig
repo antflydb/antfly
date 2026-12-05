@@ -2119,9 +2119,18 @@ fn compareCheckpointRefinement(cb: *const ops.ComputeBackend, fixture: []const u
     defer prompt.deinit();
     var canvas = try reader.readTensor("canvas_ids");
     defer canvas.deinit();
+    const prefill_start = clock.monotonicNs();
     try model.encodePrompt(cb, prompt.asInt64(), cache, null, vision);
+    try cb.synchronize();
+    const prompt_ready = clock.monotonicNs();
     const result = try model.refine(cb, canvas.asInt64(), cache, null, null);
     defer cb.free(result);
+    try cb.synchronize();
+    std.debug.print("first refinement load_ms={d} prefill_ms={d} refine_ms={d}\n", .{
+        (loaded - load_start) / std.time.ns_per_ms,
+        (prompt_ready - prefill_start) / std.time.ns_per_ms,
+        (clock.monotonicNs() - prompt_ready) / std.time.ns_per_ms,
+    });
     for (cache) |entry| try std.testing.expectEqual(prompt.asInt64().len, entry.positions);
     var expected = try reader.readTensor("first_logits");
     defer expected.deinit();
