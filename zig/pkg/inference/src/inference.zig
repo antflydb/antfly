@@ -334,6 +334,7 @@ test {
     _ = @import("architectures/gemma4_runtime.zig");
     _ = @import("architectures/gemma4_projector.zig");
     _ = @import("architectures/gemma4_multimodal.zig");
+    _ = @import("architectures/diffusion_gemma_session.zig");
     _ = @import("ops/cuda/video.zig");
     _ = @import("pipelines/embedding_gemma2.zig");
     _ = @import("embedding_trace.zig");
