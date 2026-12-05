@@ -8397,8 +8397,24 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
         if (comptime build_options.enable_cuda) {
             var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
             defer compute.deinit();
-            const device = try compute.deviceMemoryInfo();
+            var device = try compute.deviceMemoryInfo();
             var budget = try admitDiffusionText(plan, opts, device.total_bytes);
+            if (budget.backendTotalBytes() > device.free_bytes and @import("builtin").os.tag == .linux and
+                @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
+                (try compute.ctx.driver.defaultDeviceMemory()).unified)
+            {
+                // On integrated Linux CUDA devices the driver can report MemFree
+                // even when our read-only expert banks are in reclaimable cache.
+                // Release the last banks first to preserve the next upload's pages.
+                var remaining = gguf.parsed.tensors.len;
+                while (remaining > 0 and budget.backendTotalBytes() > device.free_bytes) {
+                    remaining -= 1;
+                    const tensor = gguf.parsed.tensors[remaining];
+                    if (!std.mem.endsWith(u8, tensor.name, "_exps.weight") or tensor.tensor_type != .known or tensor.tensor_type.known != .BF16) continue;
+                    gguf.discardTensorFileCache(tensor.name);
+                    device = try compute.deviceMemoryInfo();
+                }
+            }
             if (budget.backendTotalBytes() > device.free_bytes) {
                 std.log.err("diffusion CUDA admission requires {d} bytes on the device, driver reports {d} free of {d}", .{ budget.backendTotalBytes(), device.free_bytes, device.total_bytes });
                 return error.MemoryBudgetExceeded;
