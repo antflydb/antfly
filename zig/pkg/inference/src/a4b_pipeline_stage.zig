@@ -22,6 +22,21 @@ const model = @import("models/gpt.zig");
 const ops = @import("ops/ops.zig");
 const generation = @import("pipelines/generation.zig");
 
+pub fn usesDeviceKv(stage: ?[2]u16, media: bool, f16_kv: bool, layer_count: usize) bool {
+    const layers = stage orelse return true;
+    return layers[0] == 0 or (media and f16_kv and layer_count == 30 and layers[0] == 1 and layers[1] == layer_count);
+}
+
+test "device KV stays scoped to the qualified visual suffix" {
+    try std.testing.expect(usesDeviceKv(null, false, false, 30));
+    try std.testing.expect(usesDeviceKv(.{ 0, 1 }, false, true, 30));
+    try std.testing.expect(usesDeviceKv(.{ 1, 30 }, true, true, 30));
+    try std.testing.expect(!usesDeviceKv(.{ 1, 30 }, false, true, 30));
+    try std.testing.expect(!usesDeviceKv(.{ 1, 30 }, true, false, 30));
+    try std.testing.expect(!usesDeviceKv(.{ 1, 29 }, true, true, 30));
+    try std.testing.expect(!usesDeviceKv(.{ 29, 30 }, true, true, 30));
+}
+
 pub fn run(
     allocator: std.mem.Allocator,
     io: std.Io,
