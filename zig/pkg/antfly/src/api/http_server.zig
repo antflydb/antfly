@@ -140,6 +140,7 @@ const internal_group_operations = @import("internal_group_operations.zig");
 const contextual_operations = @import("contextual_operations.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
 var batch_conflict_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
+var batch_backpressure_diagnostic_gate: http_route_helpers.RelationalReadDiagnosticGate = .{};
 const transactions_api = @import("transactions.zig");
 const docstore_mod = if (builtin.is_test) @import("antfly_local_sources").storage_docstore else struct {};
 const routes = @import("http_routes.zig");
@@ -1625,12 +1626,14 @@ test "session maintenance activation follows current range leadership without fo
         }
         fn lookup(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, key: []const u8, options: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (!std.mem.eql(u8, table, "rows") or consistency != .read_index) return error.TestUnexpectedLookup;
+            if (!std.mem.eql(u8, table, "rows")) return error.TestUnexpectedLookup;
             const range: usize = if (key.len == 0) 0 else if (std.mem.eql(u8, key, "m")) 1 else return error.TestUnexpectedLookup;
             if (self.leader != 0 and self.leader != @as(u64, if (range == 0) 10 else 20)) return error.TestFollowerLookup;
             if (options.relational_activation_json.len != 0 and options.relational_topology_json.len == 0) {
+                try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
                 self.activation_reads[range] += 1;
             } else if (options.relational_topology_json.len != 0 and options.relational_activation_json.len == 0) {
+                try std.testing.expectEqual(raft_mod.ReadConsistency.stale, consistency);
                 self.generation_gc_reads[range] += 1;
             } else return error.TestUnexpectedLookup;
             return null;
@@ -7051,10 +7054,13 @@ pub const ApiHttpServer = struct {
             return;
         }
         _ = try @import("relational_activation_worker.zig").runPage(self.alloc, reader, writer, snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
+        // This read only proposes a GC page. Owner apply rechecks namespace,
+        // progress and scanned values before deleting anything. A stale empty
+        // response simply leaves discovery to the next scheduled pass.
         var page_response = (reader.lookup(self.alloc, table.name, owner.start_key, .{
             .relational_topology_json = "{\"mode\":\"generation_gc\"}",
             .execution_deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
-        }, .read_index) catch |err| switch (err) {
+        }, .stale) catch |err| switch (err) {
             error.UnsupportedOperation => return,
             else => return err,
         }) orelse return;
@@ -17350,7 +17356,11 @@ pub const ApiHttpServer = struct {
             error.TextMergeRuntimeShutdown,
             error.RetainedEffectsFull,
             error.HistoryFull,
-            => return error.Backpressured,
+            => {
+                if (batch_backpressure_diagnostic_gate.admit(platform_time.monotonicNs()))
+                    std.log.warn("public batch backpressured table={s} class={s}", .{ table_name, @errorName(err) });
+                return error.Backpressured;
+            },
             error.DenseRepairBackpressure => return error.DenseRepairBackpressure,
             // Index definitions commit before their physical activation job.
             // A full-index batch that reaches an older resident writer has

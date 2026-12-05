@@ -36213,18 +36213,23 @@ pub const DB = struct {
             .generation_gc => {
                 self.core.lockApplyShared();
                 defer self.core.unlockApplyShared();
-                // GC preparation scans a bounded key range. Probe transactions
-                // support point reads only and cannot open the required cursor.
-                var read = try self.core.store.beginReadTxn();
-                defer read.abort();
-                if (try @import("relational/integrity/topology.zig").current(&read) != null) {
-                    try @import("relational/integrity/json.zig").write(@as(?@import("relational/integrity/generation_retirement.zig").GcCommand, null), &stream);
-                } else {
-                    var page = try @import("relational/integrity/generation_retirement.zig").prepareGcPage(alloc, &read, 64, 512 * 1024);
-                    defer if (page) |*owned_page| owned_page.deinit();
-                    const value: ?@import("relational/integrity/generation_retirement.zig").GcCommand = if (page) |*owned_page| owned_page.command(0, self.core.identity_namespace) else null;
-                    try @import("relational/integrity/json.zig").write(value, &stream);
-                }
+                const retirement = @import("relational/integrity/generation_retirement.zig");
+                const pending = pending: {
+                    var probe = try self.core.store.beginProbeTxn();
+                    defer probe.abort();
+                    if (try @import("relational/integrity/topology.zig").current(&probe) != null) break :pending false;
+                    break :pending try retirement.hasPendingGc(&probe);
+                };
+                // The apply lock covers both reads. Only a live GC page needs a
+                // cursor; release the point probe before opening its snapshot.
+                var page = if (pending) page: {
+                    var read = try self.core.store.beginReadTxn();
+                    defer read.abort();
+                    break :page try retirement.prepareGcPage(alloc, &read, 64, 512 * 1024);
+                } else null;
+                defer if (page) |*owned_page| owned_page.deinit();
+                const value: ?retirement.GcCommand = if (page) |*owned_page| owned_page.command(0, self.core.identity_namespace) else null;
+                try @import("relational/integrity/json.zig").write(value, &stream);
             },
             .handoff_progress => {
                 self.core.lockApplyShared();
