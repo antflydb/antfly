@@ -304,6 +304,14 @@ def main():
     )
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument(
+        "--output-tokens",
+        nargs="+",
+        type=int,
+        choices=(16, 128, 512),
+        default=(16, 128, 512),
+        help="Output lengths to compare, in launch order (default: 16 128 512)",
+    )
+    parser.add_argument(
         "--warm-files",
         action="store_true",
         help="Read the decoder and projector before each timed process launch",
@@ -337,7 +345,7 @@ def main():
                 raise ValueError(f"duplicate receipt for {record['case']}")
             completed[record["case"]] = record
     with path.open("a" if args.resume else "x") as records:
-        for n in (16, 128, 512):
+        for n in dict.fromkeys(args.output_tokens):
             for rep in range(args.rounds):
                 for kind in FIXTURES:
                     for engine in (
