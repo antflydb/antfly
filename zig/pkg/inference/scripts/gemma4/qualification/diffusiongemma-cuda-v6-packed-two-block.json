@@ -1,0 +1,17 @@
+{
+  "case": "long",
+  "rep": 0,
+  "engine": "native",
+  "pack": true,
+  "fresh_s": 266.7162279209588,
+  "text_sha256": "34bb453a58b789f6f7a6208d3b4ceeb044dc0051d1a3bec7b2aa210b7cd4c070",
+  "loaded_s": 244.550264882,
+  "first_commit_s": 153.268422251,
+  "steps": 27,
+  "blocks": 2,
+  "output": 512,
+  "native_frozen_ids": false,
+  "peak_rss": 5834715136,
+  "peak_cuda": 60492735504,
+  "output_i32le_sha256": "e4cdfd390a666e4c27c3473393d3117ed3927ff078616657f6f94d8ee03b4d5d"
+}

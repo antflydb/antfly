@@ -1090,3 +1090,9 @@ python3 capture_diffusiongemma_refinement.py "$CHECKPOINT" two-passes.safetensor
 ```
 
 The existing whole-text-model first-refinement hardware test accepts the absolute path to the two-pass fixture in `ANTFLY_DIFFUSIONGEMMA_FIRST_REFINEMENT`. Set `ANTFLY_DIFFUSIONGEMMA_TEST_FULL_CONDITIONING` to the absolute conditioning fixture path and `ANTFLY_DIFFUSIONGEMMA_TEST_SECOND_REFINEMENT=1` to compare the second canvas against the same encoder cache.
+
+### Packaged CUDA packed experts on the 512-token LSM request
+
+The first v6 run with packed expert rows completed both blocks in 27 passes. It took 244.550 s for the loaded request, with first committed text at 153.268 s and exit at 266.716 s. All 512 output IDs reproduced the preceding grouped-expert run (I32LE SHA-256 `e4cdfd390a666e4c27c3473393d3117ed3927ff078616657f6f94d8ee03b4d5d`). Its loaded request took 398.541 s. The v6 harness warmed the checkpoint pages before launch. Against the streamed-path sequence, 47 leading IDs and 74 positions overall matched. [Packaged v6 request](diffusiongemma-cuda-v6-packed-two-block.json) · [Prior grouped and streamed sequences](diffusiongemma-cuda-streamed-resident-lsm-continuation.csv)
+
+Separately, reusing CUDA linear workspace on the 11-token reference fixture reduced a repeated identical refinement from 2.881 s to 0.698 s with packed rows in both arms. Both first passes matched all 67,108,864 reference logits. One process per arm contributed to this pair. [Workspace reuse timings, counts and hashes](diffusiongemma-cuda-packed-workspace-v6.json)
