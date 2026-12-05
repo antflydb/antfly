@@ -556,3 +556,11 @@ for mode in 0 1; do
     cat "qkv-first-pass-$mode.log"
 done
 ```
+
+### Resident public CUDA HTTP on Glowworm
+
+The public CUDA executable `e6a7e6404781f340f339b1db9f491bdf55c7bea97273c42bfa4a3e7fa9dc57b4` served the verified BF16 decoder and BF16 vision companion through `antfly inference run`. The cold Paris request completed in 164.258 s. The warm stream published “Paris” at 15.665 s and finished at 15.674 s. The one-token request returned one completion token, empty visible content and the length finish reason. The invoice request used 287 prompt positions and answered “The invoice number is 12345.” in 27.819 s. The CUDA worker recorded peak process RSS of 5,898,744 KiB. The highest per-process NVIDIA device-memory sample after text warmup was 15,079 MiB. These counters describe different aspects of GB10 unified memory. [Per-request receipts](diffusiongemma-cuda-public-http.csv)
+
+In a separate cold server process, both the admission and active-generation gauges started at zero and reached one at the first committed text of a 512-token request (190.906 s). The client closed the stream there. Both gauges returned to zero within 30.646 s and the same server then answered “Paris” with a stop finish reason. The queued cancellation counter remained at zero throughout this already-running request. The gauges establish release of the request's resources. [Disconnect measurements](diffusiongemma-cuda-public-disconnect.csv)
+
+On this build, a request containing one MP4 and text received HTTP 400 with `INVALID_MEDIA_LAYOUT` in both clip orders. The streaming endpoint sent the same error after opening its event stream. The DiffusionGemma request validator counted video frames as image attachments while checking for mixed inputs. Revision `0a6ee4e8c0` checks for explicit image attachments in that branch.
