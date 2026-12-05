@@ -5740,6 +5740,7 @@ test "source vector payloads share recovered WAL bytes through snapshots and app
     var snapshot = try opened.clone(alloc);
     defer snapshot.deinit();
     try std.testing.expect(opened.wal_tree != null and snapshot.wal_tree == opened.wal_tree);
+    try std.testing.expectEqual(@as(u32, 2), opened.wal_tree.?.upsert_count);
     const recovered = (try snapshot.get("a", 1, 1)).vector;
     try std.testing.expect(value.bytes.ptr == recovered.bytes.ptr);
     var decoded: [1]f32 = undefined;
@@ -5749,6 +5750,7 @@ test "source vector payloads share recovered WAL bytes through snapshots and app
     defer encoded.deinit();
     var next = try opened.prepareWalSuccessor(alloc, &encoded, true);
     defer next.deinit();
+    try std.testing.expectEqual(@as(u32, 3), next.wal_tree.?.upsert_count);
     try std.testing.expectEqualSlices(f32, &.{4}, try (try next.get("a", 2, 2)).vector.decodeInto(&decoded));
     try std.testing.expectEqualSlices(f32, &.{2}, try (try snapshot.get("a", 2, null)).vector.decodeInto(&decoded));
 }

@@ -7484,6 +7484,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     // The storage support artifact owns vector payload tests; keep their focused target.
 
     const native_vector_store_test_mod = makeLmdbModule(b, "pkg/antfly/src/native_vector_store_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    native_vector_store_test_mod.addImport("antfly_regex", regex_mod);
+    native_vector_store_test_mod.addImport("antfly_schema_openapi", options.antfly_imports.schema_openapi);
     antfly_imports.configureRuntimeContracts(native_vector_store_test_mod);
     native_vector_store_test_mod.addImport("storage_engine_errors", antfly_imports.storage_boundary.engine_errors);
     native_vector_store_test_mod.addImport("antfly_test_error_logs", antfly_imports.storage_boundary.test_error_logs);

@@ -51,6 +51,9 @@ pub const Node = struct {
     left: ?*Node,
     right: ?*Node,
     height: u8,
+    // A committed WAL is bounded to 512 MiB. Keep bitmap GC admission
+    // constant-time under the source lock, including after checkpoint cuts.
+    upsert_count: u32,
     min_batch: u64,
     max_batch: u64,
 
@@ -77,6 +80,8 @@ pub const Node = struct {
             .left = if (left) |n| n.retain() else null,
             .right = if (right) |n| n.retain() else null,
             .height = @max(h(left), h(right)) + 1,
+            .upsert_count = @as(u32, @intFromBool(record.kind == .upsert)) +
+                (if (left) |n| n.upsert_count else 0) + (if (right) |n| n.upsert_count else 0),
             .min_batch = @min(record.batch_id, @min(if (left) |n| n.min_batch else record.batch_id, if (right) |n| n.min_batch else record.batch_id)),
             .max_batch = @max(record.batch_id, @max(if (left) |n| n.max_batch else record.batch_id, if (right) |n| n.max_batch else record.batch_id)),
         };
@@ -325,6 +330,7 @@ fn testCheckpointFilter(alloc: Allocator, count: usize) !void {
         const tail = try Node.afterBatch(alloc, root, floor);
         defer if (tail) |n| n.release();
         try verifyBalance(tail);
+        try std.testing.expectEqual(count - floor, if (tail) |n| n.upsert_count else 0);
         for (0..count) |i| {
             var key_buf: [32]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buf, "key-{d}", .{(i * 17) % count});
@@ -371,6 +377,7 @@ test "vector WAL views retain old revisions and payload ownership" {
     try second.commit(2, 2);
     const newer = (try extend(alloc, old, second.bytes())).?;
     defer newer.release();
+    try std.testing.expectEqual(@as(u32, 1), newer.upsert_count);
     const hash = @import("antfly_vectorindex").vector_block.keyHash("key");
     try std.testing.expectEqual(wal.Kind.upsert, Node.lookup(old, "key", hash, 2).?.kind);
     try std.testing.expectEqual(wal.Kind.upsert, Node.lookup(newer, "key", hash, 1).?.kind);
