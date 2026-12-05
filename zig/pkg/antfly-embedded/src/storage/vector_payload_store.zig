@@ -513,10 +513,9 @@ pub const Store = struct {
         // Positional batches retain a read lease outside SourceLock. Copying
         // every segment's metadata for each bounded batch makes lease creation
         // grow with the entire table instead of the requested vectors.
-        if (self.shared_catalog or self.usesPublishedReads()) {
-            try opened.shareSegmentCatalog();
-            try opened.shareRecoveredWal();
-        }
+        if (self.shared_catalog or self.usesPublishedReads()) try opened.shareSegmentCatalog();
+        // Even without published readers, the first writer needs a successor.
+        try opened.shareRecoveredWal();
     }
 
     fn prepareOpened(self: *Store, next: *native.Opened) !void {
@@ -5723,8 +5722,9 @@ test "source vector payloads share recovered WAL bytes through snapshots and app
         .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{2} },
         .{ .kind = .upsert, .key = "b", .source_sequence = 1, .revision = 1, .vector = &.{3} },
     }, 1, .{});
-    var opened = try native.Store.openWithBlocks(alloc, memory.storage(), root);
-    defer opened.deinit();
+    var source: Store = .{ .alloc = alloc, .read_only = false, .opened = try native.Store.openWithBlocks(alloc, memory.storage(), root) };
+    defer source.deinit();
+    const opened = &source.opened;
     const value = (try opened.get("a", 1, 1)).vector;
     // Fail after one subtree was allocated. Both the records and their
     // backing bytes must still be owned by the replay for a retry.
@@ -5734,7 +5734,8 @@ test "source vector payloads share recovered WAL bytes through snapshots and app
     opened.store.alloc = alloc;
     try std.testing.expectError(error.OutOfMemory, failed);
     try std.testing.expect(!opened.wal_tree_initialized);
-    try opened.shareRecoveredWal();
+    try source.prepareReadCatalog(opened);
+    try std.testing.expect(opened.shared_catalog == null);
     try std.testing.expectEqual(@as(usize, 0), opened.wal_bytes.len);
     var snapshot = try opened.clone(alloc);
     defer snapshot.deinit();
