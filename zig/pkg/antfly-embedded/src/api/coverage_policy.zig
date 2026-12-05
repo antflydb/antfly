@@ -95,10 +95,23 @@ pub fn validateRecipeFields(value: std.json.Value) !void {
             if (kind == .string and std.mem.eql(u8, kind.string, "embedding")) try validateEmbedderRetrieval(producer);
         }
         if (producer.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+        try validateDecisionProducer(producer);
     };
     if (value.object.contains("producer_json")) return error.UseTypedProducer;
     if (value.object.contains("chunker_json")) return error.UseTypedChunker;
     if (value.object.contains("scorer_json")) return error.UseTypedScorer;
+}
+
+pub fn validateDecisionProducer(producer: std.json.Value) !void {
+    if (producer != .object) return;
+    const kind = producer.object.get("type") orelse return;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "decision")) return;
+    const config = producer.object.get("config") orelse return;
+    if (config != .object) return;
+    const embedders = config.object.get("embedders") orelse return;
+    if (embedders != .object) return;
+    var it = embedders.object.iterator();
+    while (it.next()) |entry| try validateEmbedderRetrieval(entry.value_ptr.*);
 }
 
 fn validateEmbedderRetrieval(value: std.json.Value) !void {

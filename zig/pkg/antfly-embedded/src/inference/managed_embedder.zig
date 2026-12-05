@@ -6474,29 +6474,7 @@ fn parseEmbedderConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !embeddings_types.Config {
-    if (value != .object) return error.InvalidEmbedderConfig;
-    const parsed = try std.json.parseFromValue(embeddings_openapi.EmbedderConfig, alloc, value, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    var config = parsed.value;
-    // Released recipes stored the role settings at the root. Preserve the
-    // exact strings when reconstructing their semantic identity.
-    var retrieval = config.retrieval orelse embeddings_openapi.EmbeddingRetrievalConfig{};
-    inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
-        if (value.object.get(field)) |old| {
-            if (old != .null) {
-                if (old != .string) return error.InvalidEmbedderConfig;
-                if (@field(retrieval, field)) |nested| {
-                    if (!std.mem.eql(u8, nested, old.string)) return error.InvalidEmbedderConfig;
-                }
-                @field(retrieval, field) = old.string;
-            }
-        }
-    }
-    config.retrieval = retrieval;
-    return try embeddings_types.configFromOpenApi(alloc, config);
+    return embeddings_types.parseStoredConfigFromValue(alloc, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 fn resolveEmbedderRequestsPerMinute(value: std.json.Value, provider: ProviderKind) !u32 {

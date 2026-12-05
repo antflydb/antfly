@@ -900,6 +900,17 @@ def qualify_cohere(binary, old_binary, release, evidence, seed_only, verify_only
     documents = {"red apple": [1, 0, 0], "blue sky": [0, 1, 0]}
     embedding_calls = []
 
+    def wait_for_color_decision(server, key, body):
+        def read_decision():
+            row = server.request(
+                "GET", f"/tables/upgrade/documents/{key}?fields=body,_artifacts.color"
+            )
+            assert row["body"] == body
+            value = row.get("_artifacts", {}).get("color", {}).get("value")
+            return json.loads(value) if isinstance(value, str) else value
+
+        return wait(read_decision, "materialized color decision")
+
     class Cohere(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -921,6 +932,43 @@ def qualify_cohere(binary, old_binary, release, evidence, seed_only, verify_only
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+    decision = {
+        "kind": "asset",
+        "field": "decision_input",
+        "content_type": "application/json",
+        "producer": {
+            "type": "decision",
+            "config": {
+                "version": "v1",
+                "decider": {
+                    "decision_method": "embedding_similarity",
+                    "embedder": "dense",
+                    "embedding_options": {
+                        "dimensions": 3,
+                        "task_type": "CLASSIFICATION",
+                    },
+                },
+                "embedders": {
+                    "dense": {
+                        "provider": "cohere",
+                        "model": "embed-v4.0",
+                        "dimensions": 3,
+                        "input_type": "classification",
+                        "document_input_type": "search_document",
+                    }
+                },
+                "questions": [
+                    {
+                        "name": "color",
+                        "type": "choice",
+                        "instructions": "Choose a color.",
+                        "choices": [{"value": "red"}, {"value": "blue"}],
+                    }
+                ],
+            },
+        },
+    }
 
     fixed_port = json.loads(port_file.read_text()) if verify_only else 0
     with ThreadingHTTPServer(("127.0.0.1", fixed_port), Cohere) as provider:
@@ -958,6 +1006,11 @@ def qualify_cohere(binary, old_binary, release, evidence, seed_only, verify_only
                                 },
                             },
                         )
+                        server.request(
+                            "PUT",
+                            "/tables/upgrade/artifacts/color/enrichment",
+                            decision,
+                        )
                         embedding_calls.clear()
                         server.batch(
                             {
@@ -991,11 +1044,36 @@ def qualify_cohere(binary, old_binary, release, evidence, seed_only, verify_only
                                 )
                                 == expected
                             )
-                    assert embedding_calls == [
-                        ("classification", text) for text, _ in probes
-                    ], embedding_calls
+                        assert embedding_calls == [
+                            ("classification", text) for text, _ in probes
+                        ], embedding_calls
+                        # Exercise the frozen decision after recovery and compare its provenance.
+                        key = f"write-{label}"
+                        body = f"blue write {label}"
+                        server.batch(
+                            {
+                                key: {
+                                    "_type": "doc",
+                                    "body": body,
+                                    "decision_input": body,
+                                }
+                            }
+                        )
+
+                        result = wait_for_color_decision(server, key, body)
+                        assert result["answers"][0]["choice"] == "blue", result
+                        digest = result["provenance"]["specification_hash"]
+                        hash_file = evidence / "cohere-decision-hash.json"
+                        if label == "released-control":
+                            hash_file.write_text(json.dumps(digest))
+                        else:
+                            assert digest == json.loads(hash_file.read_text()), digest
+                        server.batch(deletes=[key])
+                    assert documents.keys().isdisjoint(
+                        text for _, text in embedding_calls
+                    ), embedding_calls
                 print(
-                    f"{release}: fixed Cohere role and stored vectors verified",
+                    f"{release}: fixed Cohere role, stored vectors and decision catalog reads/writes verified",
                     flush=True,
                 )
         finally:

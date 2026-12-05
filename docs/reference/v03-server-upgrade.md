@@ -18,4 +18,4 @@ python3 scripts/ci/qualify-v03-server-upgrade.py \
 
 Use a separate evidence directory for each additional suite. Use `--standby-only` for standby WAL, seed publication, restore, activation and restart. Use `--schema-only` for TTL and schema history, `--managed-only --chunked` for chunk-backed embedding indexes, and `--swarm-only` for stopped Raft groups. The `--seed-only` and `--verify-only` options split fixture creation from candidate verification.
 
-Use `--cohere-only` to verify that an index written with a fixed Cohere input role reopens, uses the same role for semantic queries and serves its existing document vectors.
+Use `--cohere-only` to verify that an index written with a fixed Cohere input role reopens, uses the same role for semantic queries and serves its existing document vectors. After reopening, the fixture writes a new document, checks the materialized decision, and compares its specification hash with the one recorded by the release binary.

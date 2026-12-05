@@ -1486,6 +1486,32 @@ fn validateUniqueExtensionMemberIdentities(members: []const ExtensionMember) !vo
     }
 }
 
+// Package declarations can carry typed or serialized asset producers. Check
+// only newly declared members, before they join a catalog with v0.3 recipes.
+fn validateDeclaredDecisionProducer(alloc: std.mem.Allocator, recipe: std.json.Value) !void {
+    if (recipe != .object) return;
+    const kind = recipe.object.get("kind") orelse return;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "asset")) return;
+    const policy = @import("antfly_local_sources").api_coverage_policy;
+    if (recipe.object.get("producer")) |producer| try policy.validateDecisionProducer(producer);
+    if (recipe.object.get("producer_json")) |raw| {
+        if (raw != .string or raw.string.len == 0) return;
+        const producer = try std.json.parseFromSlice(std.json.Value, alloc, raw.string, .{});
+        defer producer.deinit();
+        try policy.validateDecisionProducer(producer.value);
+    }
+}
+
+fn validateDeclaredDecisionProducers(alloc: std.mem.Allocator, object: ExtensionObjectDecl) !void {
+    if (object.kind != .index and object.kind != .enrichment) return;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, object.config_json, .{});
+    defer parsed.deinit();
+    if (object.kind == .enrichment) return validateDeclaredDecisionProducer(alloc, parsed.value);
+    if (parsed.value != .object) return;
+    const entries = parsed.value.object.get("enrichments") orelse return;
+    if (entries == .array) for (entries.array.items) |entry| try validateDeclaredDecisionProducer(alloc, entry);
+}
+
 fn memberFromObjectAlloc(
     alloc: std.mem.Allocator,
     extension_name: []const u8,
@@ -1497,6 +1523,7 @@ fn memberFromObjectAlloc(
     // Enforce scope before lifecycle planning resolves the storage binding.
     if (scope.kind == .table and object.table_name.len != 0 and
         !std.mem.eql(u8, scope.table_name, object.table_name)) return error.MemberTableOutsideScope;
+    validateDeclaredDecisionProducers(alloc, object) catch |err| return if (err == error.OutOfMemory) err else error.InvalidExtensionEnrichment;
     const table_name = if (object.table_name.len > 0)
         object.table_name
     else if (scope.kind == .table)
