@@ -618,3 +618,21 @@ On M4 Max, four ReleaseFast runs of one checkpoint-backed executable recorded th
 | Both | 0.007271 | 250 | 240 |
 
 The autonomous decoder first exceeds 0.03 hidden-state relative L2 at layer 5 (0.040654). Its attention, shared FFN and routed FFN outputs have errors 0.020024, 0.012943 and 0.098629 respectively. Supplying reference routes throughout reduces layer 5 routed FFN error to 0.006423. With only reference hidden inputs, decoder layer 24 has the largest local hidden-state error (0.018710). Supplying the same inputs and exact routes reduces that layer to 0.003379. Of the 240 native decoder route mismatches on reference hidden inputs, 179 occur at tied cutoffs and 61 at positive margins. The production qualification criterion remains 0.03 on autonomous logits. The ReleaseFast trace binary had SHA-256 `22e3195639b7aa7a3751a398541af025ff2e0cf85575f0c504bab6e184abf821`. [All measured native route margins and hidden-state errors, with branch outputs at layers 0 and 5](diffusiongemma-metal-depth-routes.csv)
+
+### Grouped expert reduction on frozen and autonomous activations
+
+The pinned Transformers checkpoint uses eager attention and the `grouped_mm` expert implementation. The latter groups token/expert pairs for the projections, multiplies the BF16 down projection by the FP32 routing weight, restores token/top-eight rank order, sums in FP32, then casts to BF16. Native streamed experts round each product and each partial sum to BF16 in ascending expert-ID order. The reference capture now pins and records both implementations.
+
+An independent CPU replay loaded just the layer 24 weights and the original encoder/decoder layer 23 outputs. It computed the encoder prefix first and supplied this cache to the decoder. Grouped execution reproduced all 30,976 encoder and 720,896 decoder layer 24 output values exactly. Switching the CPU expert implementation to eager already changed 6,833 encoder output values (relative L2 0.002224). This verifies the expert implementation used for this fixture.
+
+On M4 Max, supplying the **same reference residual, eight IDs and eight weights** to the native layer 24 routed branch gives the following errors against the original CPU post-normalized routed output. Each 256-row FP32 rank buffer required 22 MiB. FP32 streaming in expert order required no rank buffer.
+
+| Weighted expert reduction | Layer 24 encoder relative L2 | Layer 24 decoder relative L2 | Autonomous full-logit L2 / argmax matches out of 256 |
+|---|---:|---:|---:|
+| BF16 product and partial sums, expert order | 0.004441 | 0.004769 | 0.215644 / 165 |
+| FP32 product and sum, top-eight rank order | 0.001001 | 0.001113 | 0.222355 / 127 |
+| FP32 product and sum, expert order | 0.001001 | 0.001113 | 0.211303 / 149 |
+
+On Metal, supplying the previous reference hidden states and routing throughout reduced the grouped rank-order logit error to 0.007148 (249/256). The same intervention with the native BF16 mix gave 0.007271 (250/256). Independent Glowworm CUDA runs using the original CUDA reference and their own routes gave 0.260621 (159/256) with the BF16 mix and 0.292725 (68/256) with the FP32 rank-order mix. Their process times including loading and comparison were 58.70 and 43.37 seconds and peak RSS was 6,055,940 and 6,056,348 KiB. These single runs qualify numerics. Both devices retain their production reduction.
+
+To check the isolated expert branch, capture the desired layer with `--layer-output-dir` and `--layer-output-index 24`, set `ANTFLY_DIFFUSIONGEMMA_ISOLATED_EXPERT_FIXTURE` to one encoder or decoder layer capture and `ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF` to the BF16 generator, then run the inference test filtered to `routed experts on reference residual and routes`. The two verified layer 24 fixture SHA-256s were `23eb0b212a9b5ece5452256a02185c0829178627aa29a6e993f6ba9edb3496a2` (encoder) and `7a915e29dc14b45eebc637dc1c58b567f2d2dbde133096ae15c6d59695792478` (decoder). The Metal and CUDA full-pass mixed-reduction trial executables had SHA-256s `48410987d4bcf978519e4d9b38aa2ac277f27c70f59681dcc46eb4405c22d007` and `b14c7cda56fd9a776557c72072aef2874ed9569f3554c303d8aa006fcff03a7c`, respectively.

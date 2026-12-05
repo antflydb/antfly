@@ -118,7 +118,7 @@ def capture_decoder_projections(directory):
 
 
 @contextmanager
-def capture_layer_outputs(network, directory):
+def capture_layer_outputs(network, directory, layer_index=None):
     if directory is None:
         yield
         return
@@ -179,7 +179,9 @@ def capture_layer_outputs(network, directory):
     with ExitStack() as stack:
         for layer in network.modules():
             side = types.get(type(layer))
-            if side is None:
+            if side is None or (
+                layer_index is not None and layer.self_attn.layer_idx != layer_index
+            ):
                 continue
             key = (side, layer.self_attn.layer_type)
             if key not in captures:
@@ -188,8 +190,13 @@ def capture_layer_outputs(network, directory):
                 record_layer(layer, tensors, stack)
         yield
 
+    expected_kinds = (
+        ("sliding_attention", "full_attention")
+        if layer_index is None
+        else (network.config.text_config.layer_types[layer_index],)
+    )
     if set(captures) != {
-        (s, k) for s in types.values() for k in ("sliding_attention", "full_attention")
+        (side, kind) for side in types.values() for kind in expected_kinds
     }:
         raise ValueError("incomplete encoder/decoder layer coverage")
     for (side, kind), (index, tensors) in captures.items():
@@ -292,6 +299,11 @@ def main():
         help="Capture encoder and decoder residuals, expert routing, branch outputs and final hidden states",
     )
     parser.add_argument(
+        "--layer-output-index",
+        type=int,
+        help="Capture this layer in both stacks (default: first sliding and full layers)",
+    )
+    parser.add_argument(
         "--router-output-dir",
         type=Path,
         help="Save first-pass router probabilities, selected experts and scaled weights for every layer",
@@ -313,8 +325,18 @@ def main():
         dtype=torch.bfloat16,
         device_map=args.device,
         attn_implementation="eager",
+        experts_implementation="grouped_mm",
         local_files_only=True,
     ).eval()
+    if args.layer_output_index is not None:
+        if args.layer_output_dir is None:
+            parser.error("--layer-output-index requires --layer-output-dir")
+        if (
+            not 0
+            <= args.layer_output_index
+            < model.config.text_config.num_hidden_layers
+        ):
+            parser.error("--layer-output-index is outside the checkpoint layer range")
     prompt = tokenizer(args.prompt, return_tensors="pt").input_ids.to(args.device)
     generator = torch.Generator().manual_seed(args.seed)
     canvas = torch.randint(
@@ -337,7 +359,9 @@ def main():
         handle = module.register_forward_hook(capture_conditioning)
     with torch.inference_mode():
         with (
-            capture_layer_outputs(model, args.layer_output_dir),
+            capture_layer_outputs(
+                model, args.layer_output_dir, args.layer_output_index
+            ),
             capture_router_tables(model, args.router_output_dir),
             capture_decoder_attention(args.attention_output_dir),
             capture_decoder_projections(args.projection_output_dir),
@@ -399,7 +423,8 @@ def main():
                 "transformers": transformers.__version__,
                 "seed": str(args.seed),
                 "prompt": args.prompt,
-                "attention": "eager",
+                "attention": model.config.text_config._attn_implementation,
+                "experts": model.config.text_config._experts_implementation,
             },
         )
 

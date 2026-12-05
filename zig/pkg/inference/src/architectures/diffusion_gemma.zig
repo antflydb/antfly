@@ -1435,6 +1435,43 @@ fn compareRouteWeights(cb: *const ops.ComputeBackend, reader: anytype, routes: o
     try std.testing.expect(relative < 0.005);
 }
 
+fn compareIsolatedExperts(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
+    const gguf = try stores.GgufStore.initAbsolute(allocator, path);
+    defer gguf.tensorStore().deinit();
+    gguf.tensorStore().preserveFileCacheOnDeinit();
+    const config = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, gguf.tensorStore());
+    var reader = try @import("../models/safetensors.zig").MMapReader.openFileAbsolute(allocator, fixture);
+    defer reader.deinit();
+    const layer = try std.fmt.parseInt(usize, reader.header.metadata.get("layer") orelse return error.InvalidFixture, 10);
+    const residual = try fixtureTensor(&reader, cb, "residual");
+    defer cb.free(residual);
+    var ids = try reader.readTensor("topk_ids");
+    defer ids.deinit();
+    var weights = try reader.readTensor("topk_weights");
+    defer weights.deinit();
+    if (ids.dtype != .i64 or weights.dtype != .f32 or ids.shape.len != 2 or !std.mem.eql(i64, ids.shape, weights.shape) or ids.shape[1] != config.num_experts_per_tok) return error.InvalidFixture;
+    const native_ids = try allocator.alloc(u32, ids.asInt64().len);
+    defer allocator.free(native_ids);
+    for (native_ids, ids.asInt64()) |*dest, id| dest.* = std.math.cast(u32, id) orelse return error.InvalidFixture;
+    const moe = try RoutedExperts.loadGguf(cb, allocator, gguf.tensorStore(), config, layer);
+    defer moe.deinit(cb);
+    const output = try moe.forward(cb, allocator, residual, .{
+        .expert_ids = native_ids,
+        .route_weights = @constCast(weights.asFloat32()),
+        .rows = std.math.cast(usize, ids.shape[0]) orelse return error.InvalidFixture,
+        .top_k = config.num_experts_per_tok,
+    }, null);
+    defer cb.free(output);
+    try compareAttentionOutput(cb, output, &reader, "routed_output", 0.03);
+}
+
+test "DiffusionGemma routed experts on reference residual and routes" {
+    const fixture = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_ISOLATED_EXPERT_FIXTURE") orelse return error.SkipZigTest;
+    try checkOnDevice(fixture, compareIsolatedExperts);
+}
+
 fn compareLayerFixtures(cb: *const ops.ComputeBackend, directory: []const u8) !void {
     const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.MissingCheckpoint;
     const allocator = std.testing.allocator;
