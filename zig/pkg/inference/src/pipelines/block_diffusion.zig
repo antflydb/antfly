@@ -869,5 +869,52 @@ test "CUDA categorical entropy matches full captured refinement logits" {
         std.debug.print("CUDA categorical temperature={d} rows={d} values={d} argmax_errors={d} sample_errors={d} conditioning_errors={d} max_entropy_error={e}\n", .{ temperature, canvas_length, values.len, argmax_errors, sample_errors, signal_errors, max_entropy_error });
         try std.testing.expectEqual(@as(usize, 0), argmax_errors + sample_errors + signal_errors);
         try std.testing.expect(max_entropy_error <= 1e-5);
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_BENCHMARK_SAMPLER"))
+            try benchmarkCapturedSampler(&cb, logits, width, &uniforms, temperature);
+    }
+}
+
+/// Each arm starts from the same device-resident logits. The host request
+/// already owns its BF16 signal buffer. The device request allocates its result
+/// inside the timed operation and synchronizes when reading the row outcomes.
+fn benchmarkCapturedSampler(
+    cb: *const @import("../ops/ops.zig").ComputeBackend,
+    logits: @import("../ops/ops.zig").CT,
+    width: usize,
+    uniforms: *const [canvas_length]f32,
+    temperature: f32,
+) !void {
+    const now = @import("antfly_platform").time.monotonicNs;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    const allocator = std.testing.allocator;
+    const host_signal = try allocator.alloc(u16, canvas_length * width);
+    defer allocator.free(host_signal);
+    var host: Pass = undefined;
+    var device: [canvas_length]cuda.CategoricalPosition = undefined;
+    for (0..4) |pair| {
+        for (0..2) |arm| {
+            if ((pair + arm) % 2 == 0) {
+                const start = now();
+                const rows = try cb.toFloat32(logits, allocator);
+                defer allocator.free(rows);
+                const downloaded = now();
+                try sampleCanvas(rows, host_signal, width, temperature, uniforms, &host, null);
+                const finish = now();
+                std.debug.print("CUDA captured sampler pair={d} temp={d} arm=host download_us={d} sample_us={d} total_us={d}\n", .{
+                    pair, temperature, (downloaded - start) / std.time.ns_per_us, (finish - downloaded) / std.time.ns_per_us, (finish - start) / std.time.ns_per_us,
+                });
+            } else {
+                const start = now();
+                const signal = try cuda.sampleCategoricalEntropyRows(cb, logits, uniforms, &device, width, temperature);
+                defer cb.free(signal);
+                const finish = now();
+                std.debug.print("CUDA captured sampler pair={d} temp={d} arm=device total_us={d}\n", .{ pair, temperature, (finish - start) / std.time.ns_per_us });
+            }
+        }
+        for (device, 0..) |row, i| {
+            try std.testing.expectEqual(host.argmax[i], row.argmax);
+            try std.testing.expectEqual(host.sampled[i], row.sampled);
+            try std.testing.expectApproxEqAbs(host.entropy[i], row.entropy, 1e-5);
+        }
     }
 }
