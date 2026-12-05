@@ -189,6 +189,21 @@ async def relay_stage(
     return generated, first_token, prefill_frames
 
 
+# Native request limits use the same names on the public command and its workers.
+MEMORY_LIMITS = (
+    "host_budget_mb",
+    "backend_budget_mb",
+    "combined_budget_mb",
+    "kv_budget_mb",
+    "scratch_budget_mb",
+)
+
+
+def add_memory_limits(parser):
+    for name in MEMORY_LIMITS:
+        parser.add_argument("--" + name.replace("_", "-"), type=int, metavar="MIB")
+
+
 async def benchmark(args):
     image_paths = getattr(args, "image", None)
     video_paths = getattr(args, "video", None)
@@ -305,8 +320,10 @@ async def benchmark(args):
                 command.append("--a4b-stage-forwarded-prompt")
             if idx in device_kv_stages:
                 command.append("--a4b-text-device-kv")
-            if args.kv_budget_mb is not None:
-                command.extend(["--kv-budget-mb", str(args.kv_budget_mb)])
+            for name in MEMORY_LIMITS:
+                limit = getattr(args, name, None)
+                if limit is not None:
+                    command.extend(["--" + name.replace("_", "-"), str(limit)])
             if args.prefill_chunk_size is not None:
                 command.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
@@ -554,9 +571,7 @@ def main():
         metavar=("INDEX", "MIB"),
         help="Stream weights on this zero-based stage with the given memory budget",
     )
-    parser.add_argument(
-        "--kv-budget-mb", type=int, help="KV budget on each stage for long prompts"
-    )
+    add_memory_limits(parser)
     parser.add_argument(
         "--prefill-chunk-size", type=int, help="Prompt rows per stage submission"
     )
@@ -698,7 +713,7 @@ def public_generate(argv):
         "--streamed-stage", nargs=2, type=int, action="append", default=[]
     )
     parser.add_argument("--prefill-chunk-size", type=int)
-    parser.add_argument("--kv-budget-mb", type=int)
+    add_memory_limits(parser)
     parser.add_argument("--raw-prompt", action="store_true")
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--disable-thinking", action="store_true")
@@ -746,7 +761,7 @@ def public_generate(argv):
         "coordinator_worker",
         "worker_known_hosts",
         "prefill_chunk_size",
-        "kv_budget_mb",
+        *MEMORY_LIMITS,
     ):
         value = getattr(opts, key)
         if value is not None:

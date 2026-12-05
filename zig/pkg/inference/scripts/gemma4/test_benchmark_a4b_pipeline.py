@@ -66,6 +66,8 @@ r, w = sys.stdin.buffer, sys.stdout.buffer
 args = sys.argv
 lo, hi = map(int, args[args.index('--a4b-pipeline-stage') + 1].split(':'))
 limit = int(args[args.index('--max-tokens') + 1])
+for flag, value in [('--backend-budget-mb','20480'),('--combined-budget-mb','40960'),('--host-budget-mb','8192'),('--scratch-budget-mb','512')]:
+    assert args[args.index(flag) + 1] == value
 if '--a4b-text-device-kv' in args:
     assert lo == 1 and hi == 15 and '--video' not in args and '--image' not in args
 raw = '--raw-prompt' in args
@@ -120,6 +122,14 @@ w.flush()
                 hashlib.sha256(b"fixture").hexdigest(),
                 "--disable-thinking",
                 "--print-token-ids",
+                "--backend-budget-mb",
+                "20480",
+                "--combined-budget-mb",
+                "40960",
+                "--host-budget-mb",
+                "8192",
+                "--scratch-budget-mb",
+                "512",
             ]
             for end in ("1", "15", "30"):
                 command += ["--a4b-worker", "local", str(worker), "-", end]
