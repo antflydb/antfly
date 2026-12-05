@@ -26,10 +26,12 @@ from pathlib import Path
 from benchmark_a4b_media import llama_receipt, token_digest, token_lines
 
 
-def compare_pair(native_path, llama_path, modality, length, rep):
+def compare_pair(
+    native_path, llama_path, modality, length, rep, expected_prompt_sha256=None
+):
     native = json.loads(native_path.read_text())["token_ids"]
     log = llama_path.read_text()
-    receipt = llama_receipt(log, modality)
+    receipt = llama_receipt(log, modality, expected_prompt_sha256)
     header = re.search(r"qualify expanded_positions=(\d+) requested=(\d+)", log)
     if not header or (int(header[1]), int(header[2])) != (
         receipt["prompt_positions"],
@@ -60,7 +62,15 @@ def main():
     parser.add_argument(
         "--native-label", default="antfly", help="Native engine label in run filenames"
     )
+    parser.add_argument(
+        "--video-prompt-sha256",
+        help="Expected digest of a custom expanded video prompt",
+    )
     args = parser.parse_args()
+    if args.video_prompt_sha256 and not re.fullmatch(
+        r"[0-9a-f]{64}", args.video_prompt_sha256
+    ):
+        parser.error("--video-prompt-sha256 requires 64 lowercase hexadecimal digits")
     # Check both directions so an incomplete pair cannot silently disappear.
     cases = set()
     for pattern in (f"*-{args.native_label}.json", "*-llama.stderr"):
@@ -78,6 +88,7 @@ def main():
             modality,
             length,
             rep,
+            args.video_prompt_sha256 if modality == "video" else None,
         )
         if writer is None:
             writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")

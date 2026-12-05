@@ -129,6 +129,8 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
 
 def command(args, engine, kind, n, timing):
     prompt, limit, _ = FIXTURES[kind]
+    if kind == "video" and getattr(args, "video_prompt", None) is not None:
+        prompt = args.video_prompt
     media = [f"--{kind}", str(getattr(args, kind))]
     if engine == "llama":
         if args.llama_gpu_layers is not None:
@@ -302,6 +304,7 @@ def main():
         default="auto",
         help="Auto uses 'inference generate' for antfly and 'generate' for standalone binaries",
     )
+    parser.add_argument("--video-prompt", help="Video question to run on both engines")
     parser.add_argument(
         "--video-prompt-sha256",
         help="Expected little-endian int64 ID digest from the native expanded video prompt",
@@ -342,6 +345,13 @@ def main():
         help="Stream the native answer and time delivery of the first rendered token on either pipe",
     )
     args = parser.parse_args()
+    if args.video_prompt is not None:
+        if not args.video_prompt.strip() or not args.video_prompt_sha256:
+            parser.error(
+                "--video-prompt needs a question and its expanded --video-prompt-sha256"
+            )
+        if args.first_visible_token:
+            parser.error("--first-visible-token requires the frozen first-word fixture")
     if args.video_prompt_sha256 and not re.fullmatch(
         r"[0-9a-f]{64}", args.video_prompt_sha256
     ):
