@@ -108,7 +108,7 @@ pub const Counters = struct {
 
     fn sum(c: *const Counters, f: Field) u64 {
         var n: u64 = 0;
-        for (&c.stripes) |*line| n +%= line.values[@intFromEnum(f)].load(.monotonic);
+        for (&c.stripes) |*line| n +%= line.values[@backingInt(f)].load(.monotonic);
         return n;
     }
 
@@ -127,7 +127,7 @@ pub const Counters = struct {
     /// Starts shadow evidence over, for a newly installed or promoted policy.
     pub fn resetShadow(c: *Counters) void {
         for (&c.stripes) |*line| for ([_]Field{ .shadow_evaluations, .shadow_disagreements, .shadow_violations }) |f| {
-            line.values[@intFromEnum(f)].store(0, .monotonic);
+            line.values[@backingInt(f)].store(0, .monotonic);
         };
     }
 
@@ -136,12 +136,12 @@ pub const Counters = struct {
     /// share of every thread's calls.
     pub fn sample(c: *Counters, every: u32) bool {
         if (every <= 1) return true;
-        const n = c.stripes[stripe.index()].values[@intFromEnum(Field.ticks)].fetchAdd(1, .monotonic);
+        const n = c.stripes[stripe.index()].values[@backingInt(Field.ticks)].fetchAdd(1, .monotonic);
         return n % every == 0;
     }
 
     fn bump(c: *Counters, f: Field) void {
-        _ = c.stripes[stripe.index()].values[@intFromEnum(f)].fetchAdd(1, .monotonic);
+        _ = c.stripes[stripe.index()].values[@backingInt(f)].fetchAdd(1, .monotonic);
     }
 };
 
