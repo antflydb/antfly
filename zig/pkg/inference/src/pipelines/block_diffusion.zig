@@ -515,6 +515,7 @@ pub fn generate(request: anytype, max_new_tokens: usize, eos_ids: []const u32, c
     const prefill_start = monotonicNs();
     try request.encodePrompt();
     result.prompt_prefill_ns = monotonicNs() - prefill_start;
+    const trace_passes = @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES");
     var canvas: Tokens = undefined;
     var pass: Pass = undefined;
     while (result.emitted_tokens < max_new_tokens) {
@@ -525,6 +526,15 @@ pub fn generate(request: anytype, max_new_tokens: usize, eos_ids: []const u32, c
         while (true) {
             try request.check();
             try request.decodePass(&canvas, refinement.temperature(config), &pass);
+            if (trace_passes) {
+                const hash = std.hash.Wyhash.hash;
+                std.log.info("diffusion_pass block={d} pass={d} canvas={x:0>16} argmax={x:0>16} sampled={x:0>16} entropy={x:0>16} noise={x:0>16}", .{
+                    result.committed_blocks,                 refinement.completed_steps,
+                    hash(0, std.mem.asBytes(&canvas)),       hash(0, std.mem.asBytes(&pass.argmax)),
+                    hash(0, std.mem.asBytes(&pass.sampled)), hash(0, std.mem.asBytes(&pass.entropy)),
+                    hash(0, std.mem.asBytes(&pass.noise)),
+                });
+            }
             result.decoder_passes += 1;
             if (try refinement.advance(config, &pass.entropy, &pass.argmax, &pass.sampled, &pass.noise, &canvas) == .commit) break;
         }
