@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const codec = @import("antfly_local_sources").storage_encrypted_backup;
-const Keyring = @import("common/secret_keyring.zig").Keyring;
+const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
 
 test "encrypted backup stream authenticates every chunk and its end before publication" {
     const alloc = std.testing.allocator;
@@ -73,7 +73,7 @@ test "encrypted backup stream authenticates every chunk and its end before publi
 }
 
 test "encrypted backup stream stages bundled companion only after complete authentication" {
-    const files = @import("common/backup_files.zig");
+    const files = @import("antfly_local_sources").common_backup_files;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

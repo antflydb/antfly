@@ -15,8 +15,8 @@
 
 const std = @import("std");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
-const sources = @import("antfly_local_sources");
-const codec = sources.storage_encrypted_backup;
+const codec = @import("../storage/encrypted_backup.zig");
+const backup_codec = @import("../storage/backup_codec.zig");
 const Keyring = @import("secret_keyring.zig").Keyring;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
@@ -70,16 +70,13 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     var read_buf: [8192]u8 = undefined;
     var reader = source.reader(io, &read_buf);
     if (operation == .encrypt) {
-        if (!sources.storage_backup_codec.isAfbFormat(try reader.interface.peek(8))) return error.InvalidMagic;
+        if (!backup_codec.isAfbFormat(try reader.interface.peek(8))) return error.InvalidMagic;
         if (operation.encrypt.expected) |identity| if (identity.size != stat.size) return error.BackupArtifactIntegrityMismatch;
     }
-    const tmp = try randomName(alloc, io, output, ".partial-");
-    defer alloc.free(tmp);
-    var file = try cwd.createFile(io, tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    errdefer deleteFile(io, tmp) catch {};
-    defer file.close(io);
+    var staged = try StagedOutput.create(alloc, io, output);
+    defer staged.deinit(alloc, io);
     var write_buf: [8192]u8 = undefined;
-    var writer = file.writer(io, &write_buf);
+    var writer = staged.file.writer(io, &write_buf);
     var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
     var limit_buf: [8192]u8 = undefined;
     var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
@@ -101,9 +98,38 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     }
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     try writer.end();
-    try file.sync(io);
-    try publishTemporaryFileNoReplace(io, tmp, output);
+    try staged.publish(io);
 }
+
+pub const StagedOutput = struct {
+    path: []const u8,
+    destination: []const u8,
+    file: std.Io.File,
+    state: enum { writing, closed, published } = .writing,
+
+    pub fn create(alloc: Allocator, io: std.Io, destination: []const u8) !StagedOutput {
+        if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
+        const path = try randomName(alloc, io, destination, ".partial-");
+        errdefer alloc.free(path);
+        const file = try Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        return .{ .path = path, .destination = destination, .file = file };
+    }
+
+    pub fn publish(self: *StagedOutput, io: std.Io) !void {
+        try self.file.sync(io);
+        self.file.close(io);
+        self.state = .closed;
+        try publishTemporaryFileNoReplace(io, self.path, self.destination);
+        self.state = .published;
+    }
+
+    pub fn deinit(self: *StagedOutput, alloc: Allocator, io: std.Io) void {
+        if (self.state == .writing) self.file.close(io);
+        if (self.state != .published) deleteFile(io, self.path) catch {};
+        alloc.free(self.path);
+        self.* = undefined;
+    }
+};
 
 pub const Input = struct {
     path: []const u8,

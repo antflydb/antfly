@@ -24,7 +24,7 @@ const portable_backup = antfly.portable_backup;
 const backup_bundle_io = antfly.backup_bundle_io;
 const backups_api = antfly.public_api.backups;
 const fs_paths = antfly.common.fs_paths;
-const encrypted = @import("../../common/backup_files.zig");
+const encrypted = @import("antfly_local_sources").common_backup_files;
 const publishTemporaryFileNoReplace = encrypted.publishTemporaryFileNoReplace;
 const deleteFile = encrypted.deleteFile;
 
@@ -398,20 +398,11 @@ fn writeBundleFromLocalBackup(
     var manifest_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(source_manifest_bytes, &manifest_digest, .{});
 
-    if (std.fs.path.dirname(output_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
-    var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
-    const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.partial-{s}", .{ output_path, &nonce_hex });
-    defer allocator.free(temporary_path);
-    var file = try fs_paths.createFilePortable(io, temporary_path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
-    var temporary_exists = true;
-    defer if (temporary_exists) deleteFile(io, temporary_path) catch {};
-    var file_open = true;
-    defer if (file_open) file.close(io);
+    var staged = try encrypted.StagedOutput.create(allocator, io, output_path);
+    defer staged.deinit(allocator, io);
     var writer_buffer: [256 * 1024]u8 = undefined;
-    var writer = file.writer(io, &writer_buffer);
-    var ring: @import("../../common/secret_keyring.zig").Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path orelse "" };
+    var writer = staged.file.writer(io, &writer_buffer);
+    var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path orelse "" };
     var sealer = if (keyring_path != null)
         try @import("antfly_local_sources").storage_encrypted_backup.Sealer.init(allocator, io, ring.provider(), "", &writer.interface)
     else
@@ -427,11 +418,7 @@ fn writeBundleFromLocalBackup(
     );
     if (sealer) |*cipher| try cipher.finish();
     try writer.end();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    try publishTemporaryFileNoReplace(io, temporary_path, output_path);
-    temporary_exists = false;
+    try staged.publish(io);
 }
 
 fn publishPortableBackup(

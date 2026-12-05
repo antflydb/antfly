@@ -716,6 +716,19 @@ fn readPortableCompanion(
     return manifest;
 }
 
+/// Detached archives may carry migration state in the companion. Validate it
+/// against the same open descriptor that will populate the unpublished Lite DB.
+pub fn validateLiteRestoreCompanion(alloc: Allocator, io: std.Io, path: []const u8, source: std.Io.File, stat: std.Io.File.Stat) !void {
+    var manifest = try readPortableCompanion(alloc, path, null) orelse return;
+    defer manifest.deinit(alloc);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    try backups_api.hashFileContents(io, source, stat, &hash);
+    var digest: [32]u8 = undefined;
+    hash.final(&digest);
+    try verifyPortableCompanion(&manifest, stat.size, &std.fmt.bytesToHex(digest, .lower));
+    if (hasActiveMigration(&manifest)) return error.UnsupportedBackupMigrationState;
+}
+
 fn verifyPortableCompanion(manifest: *const backups_api.TableBackupManifest, size_bytes: u64, sha256: []const u8) !void {
     const shard = manifest.shards[0];
     if (shard.artifact_size_bytes != size_bytes or !std.mem.eql(u8, shard.artifact_sha256, sha256))

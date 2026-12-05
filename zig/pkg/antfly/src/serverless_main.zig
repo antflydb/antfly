@@ -112,7 +112,7 @@ pub fn runFromIterator(
         if (legacy_secret_path) |path| &.{path} else &.{},
     );
     defer if (secret_store) |*store| store.deinit();
-    var native_keys: @import("common/secret_keyring.zig").Keyring = undefined;
+    var native_keys: @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     var native_objects: ?@import("antfly_local_sources").serverless_object_store_support.OpenedObjectStore = null;
     defer if (native_objects) |*objects| objects.deinit();
     var native_secrets: ?@import("serverless/secret_store.zig").Store = null;

@@ -5626,7 +5626,7 @@ test "opaque metadata secret collection preserves binary ciphertext across owner
     defer alloc.free(keyring_path);
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
     defer alloc.free(path);
-    var keys = @import("../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
+    var keys = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = alloc, .io = std.testing.io, .path = keyring_path };
     const identity = records.Identity{ .scope = "scope", .key = "token", .revision = 1 };
     const envelope = try records.seal(alloc, std.testing.io, keys.provider(), identity, "\x00\xff\xfe\x01");
     defer alloc.free(envelope);

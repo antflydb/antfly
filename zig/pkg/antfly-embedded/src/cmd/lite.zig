@@ -29,6 +29,9 @@ const db_mod = antfly.db;
 const db_types = db_mod.types;
 const batch_api = antfly.public_api.batch;
 const query_api = antfly.public_api.query;
+const backup_files = @import("../common/backup_files.zig");
+const backup_encryption = @import("../storage/encrypted_backup.zig");
+const Keyring = @import("../common/secret_keyring.zig").Keyring;
 const backup_codec = antfly.backup_codec;
 const portable_backup = antfly.portable_backup;
 const lite_paths = antfly.lite.paths;
@@ -445,8 +448,12 @@ fn runUntilIdle(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterat
 pub fn backup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
-    const out_path = parseOutFlag(args);
-    try requireAfbPath(out_path);
+    const options = try parseArchiveOptions(args, .backup);
+    const out_path = options.path;
+    if (options.keyring == null and std.mem.endsWith(u8, out_path, ".afe")) return error.BackupKeyRequired;
+    if (options.keyring != null) {
+        if (!std.mem.endsWith(u8, out_path, ".afe")) return error.InvalidArguments;
+    } else try requireAfbPath(out_path);
 
     var lite = try LiteDb.open(allocator, path, .query_readonly);
     defer lite.close();
@@ -455,13 +462,27 @@ pub fn backup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator
         return err;
     };
 
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(allocator);
-    try portable_backup.exportPortable(allocator, lite.db.core.store, &out);
-    try portable_backup.validatePortable(allocator, out.items);
-    try writeFileAtomically(allocator, io, out_path, out.items);
-
-    cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
+    if (options.keyring) |keyring_path| {
+        var staged = try backup_files.StagedOutput.create(allocator, io, out_path);
+        defer staged.deinit(allocator, io);
+        var buffer: [8192]u8 = undefined;
+        var writer = staged.file.writer(io, &buffer);
+        var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
+        var sealer = try backup_encryption.Sealer.init(allocator, io, keyring.provider(), "", &writer.interface);
+        defer sealer.deinit(allocator);
+        try portable_backup.exportPortableToWriter(allocator, lite.db.core.store, &sealer.interface);
+        try sealer.finish();
+        try writer.end();
+        try staged.publish(io);
+        cli.writeStdout(io, "{\"format\":\"afe\",\"path\":");
+    } else {
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(allocator);
+        try portable_backup.exportPortable(allocator, lite.db.core.store, &out);
+        try portable_backup.validatePortable(allocator, out.items);
+        try writeFileAtomically(allocator, io, out_path, out.items);
+        cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
+    }
     try writeJsonString(allocator, io, out_path);
     cli.writeStdout(io, "}\n");
 }
@@ -532,38 +553,19 @@ fn copyStableAfliteToPath(allocator: Allocator, io: std.Io, path: []const u8, ou
 
 pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const source_path = args.next() orelse cli.fatal("backup path is required", .{});
-    try requireRestoreSourcePath(source_path);
-    var out_path: ?[]const u8 = null;
-    var replace = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
-            out_path = args.next();
-        } else if (std.mem.eql(u8, arg, "--replace")) {
-            replace = true;
-        } else {
-            cli.fatal("unknown restore argument: {s}", .{arg});
-        }
-    }
-    const resolved_out = out_path orelse cli.fatal("--out is required", .{});
-    try restoreFromSourceFile(allocator, io, source_path, resolved_out, replace);
+    const options = try parseArchiveOptions(args, .restore);
+    const input = try options.prepare(allocator, io, source_path, options.path);
+    defer input.deinit(allocator, io);
+    try restoreFromSourceFile(allocator, io, input.path, options.path, options.replace);
 }
 
 fn importBackup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
-    var from_path: ?[]const u8 = null;
-    var replace = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--from")) {
-            from_path = args.next();
-        } else if (std.mem.eql(u8, arg, "--replace")) {
-            replace = true;
-        } else {
-            cli.fatal("unknown import argument: {s}", .{arg});
-        }
-    }
-    const resolved_from = from_path orelse cli.fatal("--from is required", .{});
-    importFromSourceFile(allocator, io, resolved_from, path, replace) catch |err| switch (err) {
+    const options = try parseArchiveOptions(args, .import);
+    const input = try options.prepare(allocator, io, options.path, path);
+    defer input.deinit(allocator, io);
+    importFromSourceFile(allocator, io, input.path, path, options.replace) catch |err| switch (err) {
         error.AfliteImportRequiresReplace => cli.fatal("importing a .aflite snapshot over an existing target requires --replace", .{}),
         error.LiteImportTargetNotEmpty => cli.fatal("target database is not empty; pass --replace to replace it: {s}", .{path}),
         else => return err,
@@ -685,6 +687,7 @@ fn publishRestoreFromSourceFileLocked(
     defer source_file.close(io);
     const source_stat = try source_file.stat(io);
     if (source_stat.size > max_afb_file_bytes) return error.StreamTooLong;
+    try lite_restore_staging.validateLiteRestoreCompanion(allocator, io, source_path, source_file, source_stat);
 
     const tmp_path = try restoreTempPathAlloc(allocator, out_path);
     defer allocator.free(tmp_path);
@@ -1187,16 +1190,44 @@ fn parseReadFileFlag(args: *std.process.Args.Iterator) []const u8 {
     return file_path orelse cli.fatal("--file is required", .{});
 }
 
-fn parseOutFlag(args: *std.process.Args.Iterator) []const u8 {
-    var out_path: ?[]const u8 = null;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
-            out_path = args.next();
-        } else {
-            cli.fatal("unknown argument: {s}", .{arg});
-        }
+const ArchiveOptions = struct {
+    path: []const u8,
+    keyring: ?[]const u8,
+    staging_dir: ?[]const u8,
+    replace: bool,
+
+    fn prepare(self: ArchiveOptions, alloc: Allocator, io: std.Io, source: []const u8, target: []const u8) !backup_files.Input {
+        if (!std.mem.endsWith(u8, source, ".afe")) try requireRestoreSourcePath(source);
+        if (std.mem.eql(u8, source, target) or try pathsReferToSameExistingFile(alloc, io, source, target)) return error.InvalidArguments;
+        if (self.keyring == null and !std.mem.endsWith(u8, source, ".afe")) return .{ .path = source };
+        return backup_files.prepare(alloc, io, source, self.keyring, self.staging_dir orelse ".", backup_files.default_input_limit, max_afb_file_bytes);
     }
-    return out_path orelse cli.fatal("--out is required", .{});
+};
+
+fn parseArchiveOptions(args: *std.process.Args.Iterator, operation: enum { backup, restore, import }) !ArchiveOptions {
+    var path: ?[]const u8 = null;
+    var keyring: ?[]const u8 = null;
+    var staging_dir: ?[]const u8 = null;
+    var replace = false;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--replace") and operation != .backup) {
+            replace = true;
+            continue;
+        }
+        const field = if (std.mem.eql(u8, arg, "--keyring"))
+            &keyring
+        else if (std.mem.eql(u8, arg, "--staging-dir") and operation != .backup)
+            &staging_dir
+        else if (operation == .import and std.mem.eql(u8, arg, "--from"))
+            &path
+        else if (operation != .import and (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")))
+            &path
+        else
+            return error.UnknownArgument;
+        if (field.* != null) return error.DuplicateArgument;
+        field.* = args.next() orelse return error.MissingArgument;
+    }
+    return .{ .path = path orelse return error.MissingArgument, .keyring = keyring, .staging_dir = staging_dir, .replace = replace };
 }
 
 fn parseNameFlag(args: *std.process.Args.Iterator, flag_name: []const u8) []const u8 {
@@ -1386,12 +1417,12 @@ fn printUsage(argv0: []const u8) void {
         \\  schema get <db.aflite>
         \\  schema set <db.aflite> --file schema.json
         \\  run-until-idle <db.aflite>
-        \\  backup <db.aflite> --out backup.afb
+        \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE]
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
-        \\  restore <backup.afb> --out <db.aflite> [--replace]
+        \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--staging-dir DIR] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
-        \\  import <db.aflite> --from <backup.afb|source.aflite> [--replace]
+        \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--staging-dir DIR] [--replace]
         \\  promote <db.aflite> --target <url> --table <name> --connection <reader> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--no-wait] [--wait-timeout <seconds>]
         \\  check <db.aflite>
         \\  compact <db.aflite>

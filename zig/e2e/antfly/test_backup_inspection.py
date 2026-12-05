@@ -275,3 +275,68 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
     assert not unpublished.exists()
     assert not list(tmp_path.glob(".antfly-restore-*"))
     assert not list(tmp_path.glob("*.partial-*"))
+
+
+def test_lite_encrypted_export_restore_and_import(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    def lite(*args, check=True):
+        return subprocess.run(
+            [binary, "lite", *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            check=check,
+            timeout=30,
+        )
+
+    key = tmp_path / "key.json"
+    key.write_text(
+        json.dumps(
+            {"active": "lite", "keys": [{"id": "lite", "key": os.urandom(32).hex()}]}
+        )
+    )
+    key.chmod(0o600)
+    source = tmp_path / "source.aflite"
+    archive = tmp_path / "backup.afe"
+    batch = tmp_path / "batch.json"
+    query = tmp_path / "query.json"
+    value = "private-document-marker-459"
+    batch.write_text(json.dumps({"inserts": {"doc": {"message": value}}}))
+    query.write_text(json.dumps({"full_text_search": {"match_all": {}}}))
+    lite("init", source)
+    lite("batch", source, "--file", batch)
+    lite("run-until-idle", source)
+    result = lite("backup", source, "--out", archive, "--keyring", key)
+    assert json.loads(result.stdout)["format"] == "afe"
+    assert value.encode() not in archive.read_bytes()
+    assert (
+        lite(
+            "backup", source, "--out", archive, "--keyring", key, check=False
+        ).returncode
+        != 0
+    )
+    source.unlink()
+    restored = tmp_path / "restored.aflite"
+    imported = tmp_path / "imported.aflite"
+    lite("restore", archive, "--out", restored, "--keyring", key)
+    lite("init", imported)
+    lite("import", imported, "--from", archive, "--keyring", key)
+    for db in (restored, imported):
+        result = json.loads(lite("query", db, "--file", query).stdout)
+        assert result["responses"][0]["hits"]["hits"][0]["_id"] == "doc"
+    damaged = tmp_path / "bad.afe"
+    damaged.write_bytes(archive.read_bytes()[:-1])
+    before = hashlib.sha256(restored.read_bytes()).digest()
+    result = lite(
+        "restore",
+        damaged,
+        "--out",
+        restored,
+        "--replace",
+        "--keyring",
+        key,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert hashlib.sha256(restored.read_bytes()).digest() == before
+    assert not list(tmp_path.glob(".antfly-restore-*"))

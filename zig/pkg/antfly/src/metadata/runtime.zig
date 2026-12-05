@@ -1255,7 +1255,7 @@ pub fn runFromIterator(
     // exposed by the same admin listener.
     antfly.common.listener_security.warnIfUnauthenticated("metadata admin", admin_listener.bind_host, admin_listener.bind_port, effective_auth_enabled);
 
-    var native_keys: @import("../common/secret_keyring.zig").Keyring = undefined;
+    var native_keys: @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     var native_secrets: ?@import("secret_store.zig").Store = null;
     defer if (native_secrets) |*store| store.deinit();
     if (secret_store_initialized) {
