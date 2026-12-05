@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const producer_identity = @import("../inference/embedding_producer_identity.zig");
 const coverage_identity = @import("../storage/coverage_identity.zig");
 
 /// Private catalog identity for the desired index incarnation. It is assigned
@@ -73,9 +74,11 @@ pub fn parse(value: std.json.Value) !Policy {
     return error.InvalidCoveragePolicy;
 }
 
+pub const nested_embedding_retrieval_message = "use embedder.retrieval for query_input_type, document_input_type and query_instruction; keep explicit role overrides and use the fixed Cohere input_type for any missing role";
+
 pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.UseNestedEmbeddingRetrieval => "put query_input_type, document_input_type and query_instruction under embedder.retrieval",
+        error.UseNestedEmbeddingRetrieval => nested_embedding_retrieval_message,
         error.UseTypedProducer => "replace producer_json with a producer object",
         error.UseTypedChunker => "replace chunker_json with a chunker object",
         error.UseEmbeddingSources => "use sources on the index and source_artifact_name on the embedding enrichment",
@@ -85,36 +88,93 @@ pub fn recipeFieldErrorMessage(err: anyerror) ?[]const u8 {
     };
 }
 
-pub fn validateRecipeFields(value: std.json.Value) !void {
-    if (value != .object) return;
-    if (value.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
-    if (value.object.get("producer")) |producer| if (producer == .object) {
-        if (value.object.get("kind")) |kind| {
-            if (kind == .string and std.mem.eql(u8, kind.string, "embedding")) try validateEmbedderRetrieval(producer);
+pub const RecipeAdmission = union(enum) {
+    request,
+    extension_package: std.mem.Allocator,
+
+    pub fn validateRecipe(self: RecipeAdmission, value: std.json.Value) !void {
+        if (value != .object) return;
+        const kind = value.object.get("kind");
+        if (value.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+        if (value.object.get("producer")) |producer| try validateProducerRetrieval(self, kind, producer);
+        switch (self) {
+            .request => {
+                if (value.object.contains("producer_json")) return error.UseTypedProducer;
+                if (value.object.contains("chunker_json")) return error.UseTypedChunker;
+                if (value.object.contains("scorer_json")) return error.UseTypedScorer;
+            },
+            .extension_package => |alloc| {
+                // Package members may encode their producer as JSON text.
+                const raw = value.object.get("producer_json") orelse return;
+                const recipe_kind = kind orelse return;
+                if (recipe_kind != .string or !(std.mem.eql(u8, recipe_kind.string, "asset") or
+                    std.mem.eql(u8, recipe_kind.string, "embedding"))) return;
+                if (raw == .object) return validateProducerRetrieval(self, kind, raw);
+                if (raw != .string or raw.string.len == 0) return;
+                const producer = try std.json.parseFromSlice(std.json.Value, alloc, raw.string, .{});
+                defer producer.deinit();
+                try validateProducerRetrieval(self, kind, producer.value);
+            },
         }
-        if (producer.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
-    };
-    if (value.object.contains("producer_json")) return error.UseTypedProducer;
-    if (value.object.contains("chunker_json")) return error.UseTypedChunker;
-    if (value.object.contains("scorer_json")) return error.UseTypedScorer;
+    }
+
+    pub fn validateIndex(self: RecipeAdmission, value: std.json.Value) !void {
+        if (value != .object) return;
+        if (self == .request) {
+            if (value.object.contains("embedding_name") or value.object.contains("source_artifact_name")) return error.UseEmbeddingSources;
+            if (value.object.contains("ttl_duration")) return error.UseGraphTtl;
+        }
+        try self.validateRecipe(value);
+        if (value.object.get("artifact")) |artifact| try self.validateRecipe(artifact);
+        for ([_][]const u8{ "enrichments", "resolvers" }) |key| {
+            const entries = value.object.get(key) orelse continue;
+            if (entries == .array) for (entries.array.items) |entry| try self.validateRecipe(entry);
+        }
+    }
+};
+
+pub fn validateRecipeFields(value: std.json.Value) !void {
+    return RecipeAdmission.validateRecipe(.request, value);
+}
+
+pub fn validateIndexRecipeFields(value: std.json.Value) !void {
+    return RecipeAdmission.validateIndex(.request, value);
+}
+
+fn validateProducerRetrieval(admission: RecipeAdmission, kind: ?std.json.Value, producer: std.json.Value) !void {
+    if (producer != .object) return;
+    if (kind) |k| {
+        if (k == .string and std.mem.eql(u8, k.string, "embedding")) {
+            // A package may pin an embedding to its executable index owner.
+            // The catalog verifies the parsed identity against that owner.
+            if (admission == .extension_package and try producer_identity.parse(producer) != null) return;
+            try validateEmbedderRetrieval(producer);
+        }
+    }
+    if (producer.object.get("embedder")) |embedder| try validateEmbedderRetrieval(embedder);
+    try validateDecisionProducer(producer);
+}
+
+fn validateDecisionProducer(producer: std.json.Value) !void {
+    if (producer != .object) return;
+    const kind = producer.object.get("type") orelse return;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "decision")) return;
+    const config = producer.object.get("config") orelse return;
+    if (config != .object) return;
+    const embedders = config.object.get("embedders") orelse return;
+    if (embedders != .object) return;
+    var it = embedders.object.iterator();
+    while (it.next()) |entry| try validateEmbedderRetrieval(entry.value_ptr.*);
 }
 
 fn validateEmbedderRetrieval(value: std.json.Value) !void {
     if (value != .object) return;
+    if (value.object.get("provider")) |provider| {
+        if (provider == .string and std.mem.eql(u8, provider.string, "cohere") and value.object.contains("input_type"))
+            return error.UseNestedEmbeddingRetrieval;
+    }
     inline for (.{ "query_input_type", "document_input_type", "query_instruction" }) |field| {
         if (value.object.contains(field)) return error.UseNestedEmbeddingRetrieval;
-    }
-}
-
-pub fn validateIndexRecipeFields(value: std.json.Value) !void {
-    if (value != .object) return;
-    if (value.object.contains("embedding_name") or value.object.contains("source_artifact_name")) return error.UseEmbeddingSources;
-    if (value.object.contains("ttl_duration")) return error.UseGraphTtl;
-    try validateRecipeFields(value);
-    if (value.object.get("artifact")) |artifact| try validateRecipeFields(artifact);
-    for ([_][]const u8{ "enrichments", "resolvers" }) |key| {
-        const entries = value.object.get(key) orelse continue;
-        if (entries == .array) for (entries.array.items) |entry| try validateRecipeFields(entry);
     }
 }
 

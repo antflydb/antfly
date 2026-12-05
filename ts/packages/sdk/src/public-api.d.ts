@@ -18498,7 +18498,10 @@ export interface components {
          * @example {
          *       "provider": "cohere",
          *       "model": "embed-english-v3.0",
-         *       "input_type": "search_document"
+         *       "retrieval": {
+         *         "query_input_type": "search_query",
+         *         "document_input_type": "search_document"
+         *       }
          *     }
          */
         CohereEmbedderConfig: {
@@ -18515,14 +18518,6 @@ export interface components {
             model: string;
             /** @description The Cohere API key. Can also be set via COHERE_API_KEY environment variable. */
             api_key?: string;
-            /**
-             * @deprecated
-             * @description Legacy fixed input type applied to every embedding operation. When omitted,
-             *     Antfly derives `search_query` for semantic searches and `search_document`
-             *     for indexed documents. Prefer the role-specific fields under `retrieval`.
-             * @enum {string}
-             */
-            input_type?: "search_document" | "search_query" | "classification" | "clustering";
             /**
              * @description How to handle inputs longer than the max token length.
              * @default END

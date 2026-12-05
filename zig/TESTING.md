@@ -326,7 +326,6 @@ per-metric recall harness against them. The datasets are not committed; they are
 pinned by SHA-256 in `testdata/vectorsets.manifest.json` and cached under
 `antfly-vectorsets/` in the conformance fixture directory (see below), so every
 worktree shares one copy. Missing datasets fail this target instead of skipping.
-`antfly-recall-test` remains as a deprecated alias.
 
 For ad hoc runs of the individual pieces, point them at the fetched datasets:
 

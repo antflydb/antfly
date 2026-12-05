@@ -1034,9 +1034,6 @@ const (
 	TransformOpTypeMax         = oapi.TransformOpTypeMAX
 	TransformOpTypeAddToSet    = oapi.TransformOpTypeADDTOSET
 
-	// SyncLevelEmbeddings is a compatibility alias for waiting on all managed index writes.
-	SyncLevelEmbeddings = oapi.SyncLevelFullIndex
-
 	// EdgeDirection values
 	EdgeDirectionBoth = oapi.EdgeDirectionBoth
 	EdgeDirectionIn   = oapi.EdgeDirectionIn

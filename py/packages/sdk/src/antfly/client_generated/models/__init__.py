@@ -231,7 +231,6 @@ from .cluster_status_deployment_mode import ClusterStatusDeploymentMode
 from .cluster_topology import ClusterTopology
 from .cluster_topology_deployment_mode import ClusterTopologyDeploymentMode
 from .cohere_embedder_config import CohereEmbedderConfig
-from .cohere_embedder_config_input_type import CohereEmbedderConfigInputType
 from .cohere_embedder_config_provider import CohereEmbedderConfigProvider
 from .cohere_embedder_config_truncate import CohereEmbedderConfigTruncate
 from .cohere_reranker_config import CohereRerankerConfig
@@ -3075,7 +3074,6 @@ __all__ = (
     "ClusterTopology",
     "ClusterTopologyDeploymentMode",
     "CohereEmbedderConfig",
-    "CohereEmbedderConfigInputType",
     "CohereEmbedderConfigProvider",
     "CohereEmbedderConfigTruncate",
     "CohereRerankerConfig",

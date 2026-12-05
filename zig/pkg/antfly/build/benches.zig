@@ -1104,7 +1104,6 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     );
     recall_ci_test_step.dependOn(&run_recall_checks.step);
     // Deprecated name kept so in-flight scripts and branches keep working.
-    b.step("antfly-recall-test", "Deprecated alias for antfly-recall-conformance").dependOn(recall_ci_test_step);
 
     return .{
         .recall_ci_test_step = recall_ci_test_step,

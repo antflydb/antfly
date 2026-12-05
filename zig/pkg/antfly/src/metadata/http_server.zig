@@ -3548,6 +3548,7 @@ pub const MetadataHttpServer = struct {
             error.InvalidCreateTableRequest,
             error.InvalidCreateIndexRequest,
             error.InvalidTableIndexMetadata,
+            error.InvalidEmbeddingArtifactProducer,
             error.InvalidExtensionEnrichment,
             error.InvalidEnrichmentConfig,
             error.ConflictingEnrichmentConfig,

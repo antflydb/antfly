@@ -40,6 +40,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 
 def wait(check, description, timeout=120):
@@ -892,6 +893,193 @@ def qualify(binary, release, evidence, formats):
     )
 
 
+def qualify_cohere(binary, old_binary, release, evidence, seed_only, verify_only):
+    """Verify role selection at the provider and detect document re-embedding on reopen."""
+    root = evidence / "cohere"
+    port_file = evidence / "cohere-port.json"
+    documents = {"red apple": [1, 0, 0], "blue sky": [0, 1, 0]}
+    embedding_calls = []
+
+    def wait_for_color_decision(server, key, body):
+        def read_decision():
+            row = server.request(
+                "GET", f"/tables/upgrade/documents/{key}?fields=body,_artifacts.color"
+            )
+            assert row["body"] == body
+            value = row.get("_artifacts", {}).get("color", {}).get("value")
+            return json.loads(value) if isinstance(value, str) else value
+
+        return wait(read_decision, "materialized color decision")
+
+    class Cohere(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            texts = request["texts"]
+            embedding_calls.extend((request["input_type"], text) for text in texts)
+            if self.path != "/v2/embed" or request["input_type"] != "classification":
+                self.send_error(400)
+                return
+            vectors = [
+                documents["blue sky"] if "blue" in text else documents["red apple"]
+                for text in texts
+            ]
+            raw = json.dumps({"embeddings": {"float": vectors}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    decision = {
+        "kind": "asset",
+        "field": "decision_input",
+        "content_type": "application/json",
+        "producer": {
+            "type": "decision",
+            "config": {
+                "version": "v1",
+                "decider": {
+                    "decision_method": "embedding_similarity",
+                    "embedder": "dense",
+                    "embedding_options": {
+                        "dimensions": 3,
+                        "task_type": "CLASSIFICATION",
+                    },
+                },
+                "embedders": {
+                    "dense": {
+                        "provider": "cohere",
+                        "model": "embed-v4.0",
+                        "dimensions": 3,
+                        "input_type": "classification",
+                        "document_input_type": "search_document",
+                    }
+                },
+                "questions": [
+                    {
+                        "name": "color",
+                        "type": "choice",
+                        "instructions": "Choose a color.",
+                        "choices": [{"value": "red"}, {"value": "blue"}],
+                    }
+                ],
+            },
+        },
+    }
+
+    fixed_port = json.loads(port_file.read_text()) if verify_only else 0
+    with ThreadingHTTPServer(("127.0.0.1", fixed_port), Cohere) as provider:
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
+        try:
+            with patch.dict(
+                os.environ,
+                {
+                    "COHERE_BASE_URL": f"http://127.0.0.1:{provider.server_port}",
+                    "COHERE_API_KEY": "upgrade-local-test",
+                },
+            ):
+                if not verify_only:
+                    assert not root.exists(), f"fixture already exists: {root}"
+                    version = subprocess.check_output(
+                        [str(old_binary), "--version"],
+                        text=True,
+                        stderr=subprocess.STDOUT,
+                    )
+                    assert release.removeprefix("v") in version, version
+                    port_file.write_text(json.dumps(provider.server_port))
+                    with Server(old_binary, root, "released-create") as server:
+                        server.request("POST", "/tables/upgrade", {"schema": SCHEMA})
+                        server.request(
+                            "POST",
+                            "/tables/upgrade/indexes/managed",
+                            {
+                                "type": "embeddings",
+                                "field": "body",
+                                "dimension": 3,
+                                "embedder": {
+                                    "provider": "cohere",
+                                    "model": "embed-v4.0",
+                                    "input_type": "classification",
+                                },
+                            },
+                        )
+                        server.request(
+                            "PUT",
+                            "/tables/upgrade/artifacts/color/enrichment",
+                            decision,
+                        )
+                        embedding_calls.clear()
+                        server.batch(
+                            {
+                                "a": {"_type": "doc", "body": "red apple"},
+                                "b": {"_type": "doc", "body": "blue sky"},
+                            }
+                        )
+                        assert sorted(embedding_calls) == [
+                            ("classification", text) for text in sorted(documents)
+                        ], embedding_calls
+                checks = []
+                if not verify_only:
+                    checks.append((old_binary, "released-control"))
+                if not seed_only:
+                    checks.append((binary, "candidate"))
+                for executable, label in checks:
+                    embedding_calls.clear()
+                    probes = [
+                        (f"{color} {label} {time.time_ns()}", ids)
+                        for color, ids in (("red", ["a", "b"]), ("blue", ["b", "a"]))
+                    ]
+                    with Server(executable, root, label) as server:
+                        for text, expected in probes:
+                            assert (
+                                server.ids(
+                                    {
+                                        "semantic_search": text,
+                                        "indexes": ["managed"],
+                                        "limit": 2,
+                                    }
+                                )
+                                == expected
+                            )
+                        assert embedding_calls == [
+                            ("classification", text) for text, _ in probes
+                        ], embedding_calls
+                        # Exercise the frozen decision after recovery and compare its provenance.
+                        key = f"write-{label}"
+                        body = f"blue write {label}"
+                        server.batch(
+                            {
+                                key: {
+                                    "_type": "doc",
+                                    "body": body,
+                                    "decision_input": body,
+                                }
+                            }
+                        )
+
+                        result = wait_for_color_decision(server, key, body)
+                        assert result["answers"][0]["choice"] == "blue", result
+                        digest = result["provenance"]["specification_hash"]
+                        hash_file = evidence / "cohere-decision-hash.json"
+                        if label == "released-control":
+                            hash_file.write_text(json.dumps(digest))
+                        else:
+                            assert digest == json.loads(hash_file.read_text()), digest
+                        server.batch(deletes=[key])
+                    assert documents.keys().isdisjoint(
+                        text for _, text in embedding_calls
+                    ), embedding_calls
+                print(
+                    f"{release}: fixed Cohere role, stored vectors and decision catalog reads/writes verified",
+                    flush=True,
+                )
+        finally:
+            provider.shutdown()
+
+
 def qualify_managed(
     binary,
     old_binary,
@@ -1116,6 +1304,11 @@ def main():
         action="store_true",
         help="Use released mock chunking with --managed-only (use a separate evidence directory)",
     )
+    parser.add_argument(
+        "--cohere-only",
+        action="store_true",
+        help="Qualify fixed-role Cohere indexes written by a release",
+    )
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument(
         "--backup-format",
@@ -1153,6 +1346,16 @@ def main():
         binary = Path(path).resolve()
         evidence = args.work_dir.resolve() / release
         evidence.mkdir(parents=True, exist_ok=True)
+        if args.cohere_only:
+            qualify_cohere(
+                args.new_bin.resolve() if args.new_bin else None,
+                binary,
+                release,
+                evidence,
+                args.seed_only,
+                args.verify_only,
+            )
+            continue
         if args.managed_only:
             qualify_managed(
                 args.new_bin.resolve() if args.new_bin else None,

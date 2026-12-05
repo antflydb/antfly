@@ -31,6 +31,7 @@ const query_request_diagnostics = @import("query_request_diagnostics.zig");
 const common_secrets = @import("antfly_local_sources").common_secrets;
 const common_config = @import("antfly_local_sources").common_config;
 const http_route_helpers = @import("http_route_helpers.zig");
+const coverage_policy = @import("antfly_local_sources").api_coverage_policy;
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const operation = @import("antfly_local_sources").api_operation;
 const reranking_contract = @import("antfly_reranking");
@@ -2607,7 +2608,7 @@ pub fn handleTableCreateIndex(
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_index_request\",\"message\":\"embedder.api_url denied inference access; check endpoint credentials and permissions. For local Antfly inference omit embedder.api_url. An HTTP /ai/v1 endpoint requires public_inference.enabled and inference permissions.\",\"retryable\":false}"), .json = true },
         error.UseEmbeddingSources => return .{ .status = 400, .body = try alloc.dupe(u8, "use sources on the index and source_artifact_name on the embedding enrichment") },
         error.UseGraphTtl => return .{ .status = 400, .body = try alloc.dupe(u8, "replace ttl_duration with ttl.duration") },
-        error.UseNestedEmbeddingRetrieval => return .{ .status = 400, .body = try alloc.dupe(u8, "put query_input_type, document_input_type and query_instruction under embedder.retrieval") },
+        error.UseNestedEmbeddingRetrieval => return .{ .status = 400, .body = try alloc.dupe(u8, coverage_policy.nested_embedding_retrieval_message) },
         error.UseTypedProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace producer_json with a producer object") },
         error.UseTypedScorer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace scorer_json with a scorer object") },
         error.UseTypedChunker => return .{ .status = 400, .body = try alloc.dupe(u8, "replace chunker_json with a chunker object") },
@@ -2718,7 +2719,7 @@ pub fn handlePutArtifactEnrichment(
         error.ModelNotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "{\"error\":\"model_not_found\",\"message\":\"model not found while validating the enrichment or existing table configuration; inspect authenticated model discovery\",\"retryable\":false}"), .json = true },
         error.AmbiguousModelIdentifier => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"ambiguous_model\",\"message\":\"model selection matches multiple installed artifacts; specify a variant and revision\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, inference_endpoint_access_denied_message) },
-        error.UseNestedEmbeddingRetrieval => return .{ .status = 400, .body = try alloc.dupe(u8, "put query_input_type, document_input_type and query_instruction under embedder.retrieval") },
+        error.UseNestedEmbeddingRetrieval => return .{ .status = 400, .body = try alloc.dupe(u8, coverage_policy.nested_embedding_retrieval_message) },
         error.UseTypedProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace producer_json with a producer object") },
         error.UseTypedScorer => return .{ .status = 400, .body = try alloc.dupe(u8, "replace scorer_json with a scorer object") },
         error.UseTypedChunker => return .{ .status = 400, .body = try alloc.dupe(u8, "replace chunker_json with a chunker object") },

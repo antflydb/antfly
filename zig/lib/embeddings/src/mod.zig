@@ -241,7 +241,7 @@ pub const Config = struct {
 pub fn parseConfigFromSlice(alloc: Allocator, raw: []const u8) !Config {
     const parsed = try json.parseFromSlice(openapi.EmbedderConfig, alloc, raw, .{});
     defer parsed.deinit();
-    return try configFromOpenApi(alloc, parsed.value);
+    return try newConfigFromOpenApi(alloc, parsed.value);
 }
 
 test "antfly model identity survives config admission cloning and serialization" {
@@ -267,7 +267,64 @@ test "antfly model identity survives config admission cloning and serialization"
 pub fn parseConfigFromValue(alloc: Allocator, value: json.Value) !Config {
     const parsed = try json.parseFromValue(openapi.EmbedderConfig, alloc, value, .{});
     defer parsed.deinit();
-    return try configFromOpenApi(alloc, parsed.value);
+    return try newConfigFromOpenApi(alloc, parsed.value);
+}
+
+/// Reconstruct a released recipe without changing role precedence or producer identity.
+pub fn parseStoredConfigFromValue(alloc: Allocator, value: json.Value, options: json.ParseOptions) !Config {
+    if (value != .object) return error.InvalidEmbedderConfig;
+    const legacy_fields = .{ "query_input_type", "document_input_type", "query_instruction" };
+    // A strict frozen specification accepts only the three retired keys in
+    // addition to the current schema. Index catalogs already allow extra metadata.
+    var filtered: ?std.json.ObjectMap = null;
+    defer if (filtered) |*fields| fields.deinit(alloc);
+    if (!options.ignore_unknown_fields) {
+        inline for (legacy_fields) |field| {
+            if (value.object.contains(field)) {
+                if (filtered == null) filtered = try value.object.clone(alloc);
+                _ = filtered.?.swapRemove(field);
+            }
+        }
+    }
+    const current = if (filtered) |fields| json.Value{ .object = fields } else value;
+    const parsed = try json.parseFromValue(openapi.EmbedderConfig, alloc, current, options);
+    defer parsed.deinit();
+    var config = parsed.value;
+    // Released recipes stored the role settings at the root. Preserve the
+    // exact strings when reconstructing their semantic identity.
+    var retrieval = config.retrieval orelse openapi.EmbeddingRetrievalConfig{};
+    inline for (legacy_fields) |field| {
+        if (value.object.get(field)) |old| {
+            if (old != .null) {
+                if (old != .string) return error.InvalidEmbedderConfig;
+                if (@field(retrieval, field)) |nested| {
+                    if (!std.mem.eql(u8, nested, old.string)) return error.InvalidEmbedderConfig;
+                }
+                @field(retrieval, field) = old.string;
+            }
+        }
+    }
+    config.retrieval = retrieval;
+    return try configFromOpenApi(alloc, config);
+}
+
+test "frozen embedder preserves released roles and rejects conflicts and unknown fields" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{"provider":"cohere","model":"m","input_type":"classification","query_input_type":"search_query","retrieval":{"query_input_type":"search_query"}}
+    ;
+    const parsed = try json.parseFromSlice(json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    var saved = try parseStoredConfigFromValue(alloc, parsed.value, .{});
+    defer saved.deinit(alloc);
+    try std.testing.expectEqualStrings("classification", saved.input_type);
+    try std.testing.expectEqualStrings("search_query", saved.query_input_type);
+    var value = parsed.value;
+    try value.object.put(parsed.arena.allocator(), "unknown_setting", .{ .bool = true });
+    try std.testing.expectError(error.UnknownField, parseStoredConfigFromValue(alloc, value, .{}));
+    _ = value.object.swapRemove("unknown_setting");
+    value.object.getPtr("query_input_type").?.* = .{ .string = "clustering" };
+    try std.testing.expectError(error.InvalidEmbedderConfig, parseStoredConfigFromValue(alloc, value, .{}));
 }
 
 pub fn stringifyAlloc(alloc: Allocator, cfg: Config) ![]u8 {
@@ -275,6 +332,13 @@ pub fn stringifyAlloc(alloc: Allocator, cfg: Config) ![]u8 {
     return try json.Stringify.valueAlloc(alloc, openApiFromConfig(cfg), .{});
 }
 
+fn newConfigFromOpenApi(alloc: Allocator, generated: openapi.EmbedderConfig) !Config {
+    if (generated.input_type != null and std.mem.eql(u8, generated.provider orelse "", "cohere"))
+        return error.UnsupportedEmbeddingRetrievalConfig;
+    return try configFromOpenApi(alloc, generated);
+}
+
+// Persisted recipes may still carry v0.3's fixed Cohere role.
 pub fn configFromOpenApi(alloc: Allocator, generated: openapi.EmbedderConfig) !Config {
     const provider_name = generated.provider orelse return error.InvalidEmbedderConfig;
     const cfg = Config{
@@ -455,7 +519,7 @@ test "embedder config rejects retrieval controls a provider would ignore" {
     const alloc = std.testing.allocator;
     const Case = struct { raw: []const u8, supported: bool };
     const cases = [_]Case{
-        .{ .raw = "{\"provider\":\"cohere\",\"model\":\"embed-v4.0\",\"input_type\":\"search_document\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = true },
+        .{ .raw = "{\"provider\":\"cohere\",\"model\":\"embed-v4.0\",\"input_type\":\"search_document\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = false },
         .{ .raw = "{\"provider\":\"gemini\",\"model\":\"gemini-embedding-001\",\"retrieval\":{\"query_input_type\":\"RETRIEVAL_QUERY\"}}", .supported = true },
         .{ .raw = "{\"provider\":\"vertex\",\"model\":\"gemini-embedding-001\",\"retrieval\":{\"document_input_type\":\"RETRIEVAL_DOCUMENT\"}}", .supported = true },
         .{ .raw = "{\"provider\":\"bedrock\",\"model\":\"cohere.embed-v4:0\",\"retrieval\":{\"query_input_type\":\"search_query\"}}", .supported = true },

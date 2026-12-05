@@ -32982,6 +32982,7 @@ fn extensionLifecycleContextualResponse(alloc: std.mem.Allocator, err: anyerror)
         error.InvalidCreateTableRequest,
         error.InvalidCreateIndexRequest,
         error.InvalidTableIndexMetadata,
+        error.InvalidEmbeddingArtifactProducer,
         error.InvalidExtensionEnrichment,
         error.InvalidEnrichmentConfig,
         error.ConflictingEnrichmentConfig,
