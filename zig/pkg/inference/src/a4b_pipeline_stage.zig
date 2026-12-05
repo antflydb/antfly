@@ -51,6 +51,7 @@ pub fn run(
     tokens: usize,
     prefill_chunk: usize,
     state: *generation.NativeDecodeState,
+    tokenizer: @import("inference_tokenizer").Tokenizer,
 ) !void {
     if (@import("builtin").target.cpu.arch.endian() != .little or
         !@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(cfg) or
@@ -93,7 +94,12 @@ pub fn run(
     try w.flush();
     const run_mode = try r.take(4);
     const compressed = std.mem.eql(u8, run_mode, "RUNZ");
-    if (!compressed and !std.mem.eql(u8, run_mode, "RUN1")) return error.InvalidArguments;
+    const stop_at_eos = std.mem.eql(u8, run_mode, "GEN1");
+    const return_text = stop_at_eos or std.mem.eql(u8, run_mode, "GENF");
+    if (!return_text and !compressed and !std.mem.eql(u8, run_mode, "RUN1")) return error.InvalidArguments;
+    var output_ids: std.ArrayList(i32) = .empty;
+    defer output_ids.deinit(allocator);
+    const stop_word = std.math.maxInt(u32);
     const scratch = if (compressed) try allocator.create(wire.Scratch) else null;
     defer if (scratch) |buffer| allocator.destroy(buffer);
 
@@ -110,12 +116,17 @@ pub fn run(
             if (prefill) {
                 if (prepared_embeddings) |prepared| break :blk try cb.sliceRows2D(allocator, prepared, consumed, rows, cfg.hidden_size);
             }
-            if (!prefill and !last) previous = try r.takeInt(u32, .little);
+            if (!prefill and !last) {
+                previous = try r.takeInt(u32, .little);
+                if (return_text and previous == stop_word) return;
+            }
             if (!prefill and previous >= cfg.vocab_size) return error.InvalidTokenId;
             const step_ids: []const i64 = if (prefill) ids[consumed..][0..rows] else &.{previous};
             break :blk try gpt.lookupScaledTokenEmbeddings(cb, allocator, cfg, weight, step_ids, rows, cfg.hidden_size);
         } else blk: {
-            if (try r.takeInt(u32, .little) != seq or try r.takeInt(u32, .little) != rows) return error.InvalidArguments;
+            const position = try r.takeInt(u32, .little);
+            if (return_text and !prefill and position == stop_word) return;
+            if (position != seq or try r.takeInt(u32, .little) != rows) return error.InvalidArguments;
             const values = incoming[0 .. rows * cfg.hidden_size];
             if (prefill and rows > 1 and scratch != null) {
                 try scratch.?.read(r, std.mem.sliceAsBytes(values));
@@ -140,9 +151,23 @@ pub fn run(
             const token = try gpt.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, cfg, .{ .hidden = normalized, .total_rows = rows });
             defer if (token.token_tensor) |t| cb.free(t);
             previous = @intCast(token.token_id);
+            if (stop_at_eos and cfg.isEosToken(@intCast(token.token_id))) {
+                try w.writeInt(u32, stop_word, .little);
+                break;
+            }
             try w.writeInt(u32, @intCast(token.token_id), .little);
+            if (return_text) try output_ids.append(allocator, @intCast(token.token_id));
         }
         try w.flush();
         if (consumed == prompt_len) generated += 1;
+    }
+    if (last and return_text) {
+        // Decode the complete token sequence so byte-fallback pieces can form
+        // one Unicode scalar across multiple tokens.
+        const text = try tokenizer.decode(allocator, output_ids.items);
+        defer allocator.free(text);
+        try w.writeInt(u64, @intCast(text.len), .little);
+        try w.writeAll(text);
+        try w.flush();
     }
 }
