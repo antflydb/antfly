@@ -1,0 +1,5 @@
+scope,kernel,verified_packed_bytes,fp64_samples,relative_l2,max_abs
+down,antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32,142737408,1536,8.81808227e-08,8.16769898e-07
+gate_up,antfly_routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32,285474816,1536,2.17119431e-07,2.57281367e-06
+both,antfly_routed_gate_up_q4_0_planes8_q8_1_mma16x16_f32,428212224,1536,2.17119431e-07,2.57281367e-06
+both,antfly_routed_down_q4_0_planes8_q8_1_mma16x16_f32,428212224,1536,9.13234063e-08,7.14790076e-07
