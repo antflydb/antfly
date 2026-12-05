@@ -112,8 +112,8 @@ test("Laya WebGPU pointer/Q8 parity and explicit packed CPU fallback", {
       );
       const output = await page.evaluate(
         async ({ packageUrl, payload, request, precision }) => {
-          const { InferenceClient } = await import(packageUrl),
-            client = new InferenceClient();
+          const { Inference } = await import(packageUrl),
+            client = new Inference();
           try {
             const model = await client.loadModel(
               new Map(payload.map(([p, b]) => [p, new Blob([new Uint8Array(b)])])),

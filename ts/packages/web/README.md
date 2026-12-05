@@ -179,7 +179,7 @@ The request's `model` string labels the response; `loadModel()` selects the bund
 V1 extraction offsets are UTF-8 bytes; v2 reports `offset_unit` per input.
 `validateExtraction()` and `validateDecision()` return `{ valid: true,
 encoded_tokens }` inside a `ValidationResult`. Invalid requests leave the model
-usable. `InferenceClient`, `run()`, `validateRequest()`, `runExtension()` and
+usable. `run()`, `validateRequest()`, `runExtension()` and
 `validateExtension()` remain compatibility APIs for the earlier model-specific
 wire; new consumers should use `Inference` and the public task methods. Compatibility
 methods enforce the same declared task and capability restrictions. Catalog

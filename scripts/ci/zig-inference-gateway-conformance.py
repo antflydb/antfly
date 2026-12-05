@@ -2895,6 +2895,12 @@ def verify_connection_policy(invoke, log_path: Path):
     decided = invoke("/ai/v1/decisions", decision_request)
     assert decided["answers"][0]["probability"] == 0.9, decided
     assert ("POST", "/ai/v1/decisions", "decision-poc") in Upstream.billing_headers
+    before_alias = len(Upstream.billing_headers)
+    aliased = invoke("/ai/v1/decide", decision_request)
+    assert aliased["answers"] == decided["answers"], aliased
+    assert ("POST", "/ai/v1/decisions", "decision-poc") in Upstream.billing_headers[
+        before_alias:
+    ]
     before_sql_decision = len(Upstream.billing_headers)
     sql_decision = invoke(
         "/db/v1/sql",

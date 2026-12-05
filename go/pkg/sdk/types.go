@@ -530,16 +530,6 @@ type (
 	GraphRelationshipPropertyPredicateValueType = oapi.GraphRelationshipPropertyPredicateValueType
 	GraphEdgeWeightRange                        = oapi.GraphEdgeWeightRange
 	GraphPathObjective                          = oapi.GraphPathObjective
-
-	// Graph traversal types
-	TraverseResponse = oapi.TraverseResponse
-
-	// Path types
-	Path               = oapi.Path
-	PathEdge           = oapi.PathEdge
-	PathFindRequest    = oapi.PathFindRequest
-	PathFindResult     = oapi.PathFindResult
-	PathFindWeightMode = oapi.PathFindWeightMode
 )
 
 const (
@@ -1066,11 +1056,6 @@ const (
 	GraphArtifactNodeMappingConfigModelDocument       = oapi.GraphArtifactNodeMappingConfigModelDocument
 	GraphArtifactNodeMappingConfigModelExternal       = oapi.GraphArtifactNodeMappingConfigModelExternal
 	GraphBoundedTraversalConfigLawProvenanceSemiring  = oapi.GraphBoundedTraversalConfigLawProvenanceSemiring
-
-	// PathFindWeightMode values
-	PathFindWeightModeMaxWeight = oapi.PathFindWeightModeMaxWeight
-	PathFindWeightModeMinHops   = oapi.PathFindWeightModeMinHops
-	PathFindWeightModeMinWeight = oapi.PathFindWeightModeMinWeight
 
 	// GraphPathObjective values
 	GraphPathObjectiveMinHops          = oapi.GraphPathObjectiveMinHops

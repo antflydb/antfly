@@ -23,6 +23,18 @@ pub const catalog = [_]Provider{
     .{ .id = "local", .label = "Local inference", .endpoint = "", .protocol = .local },
     .{ .id = "custom", .label = "Custom Decisions endpoint", .endpoint = "", .protocol = .decisions },
 };
+pub fn decisionEndpoint(allocator: std.mem.Allocator, endpoint: []const u8) ![]const u8 {
+    const base = std.mem.trimEnd(u8, endpoint, "/");
+    if (std.mem.endsWith(u8, base, "/decisions") or std.mem.endsWith(u8, base, "/decide")) return base;
+    return std.fmt.allocPrint(allocator, "{s}/decisions", .{base});
+}
+
+test "decision endpoint accepts both spellings" {
+    for ([_][]const u8{ "https://example.org/ai/v1/decisions", "https://example.org/ai/v1/decide" }) |endpoint| {
+        try std.testing.expectEqualStrings(endpoint, try decisionEndpoint(std.testing.allocator, endpoint));
+    }
+}
+
 pub fn get(id: []const u8) ?Provider {
     for (catalog) |provider| if (std.mem.eql(u8, id, provider.id)) return provider;
     return null;

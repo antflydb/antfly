@@ -1433,13 +1433,13 @@ paths:
         probabilities from raw cosine similarities.
       tags:
       - Inference
-      requestBody:
+      requestBody: &decisionRequestBody
         required: true
         content:
           application/json:
             schema:
               $ref: '../ai/decision.yaml#/components/schemas/DecisionRequest'
-      responses:
+      responses: &decisionResponses
         '200':
           description: Named decision answers, diagnostics and aggregate token usage
           content:
@@ -1466,6 +1466,16 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/TransientCapacity'
+
+  /decide:
+    post:
+      operationId: decideAlias
+      summary: Answer named decision questions (imperative alias)
+      description: Alias for POST /decisions with the same request and response.
+      tags:
+      - Inference
+      requestBody: *decisionRequestBody
+      responses: *decisionResponses
 
   /extract:
     post:

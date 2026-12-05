@@ -133,7 +133,7 @@ pub fn auth(parent_a: std.mem.Allocator, io: std.Io, env: *const std.process.Env
         c.endpoint = try @import("terminal.zig").prompt(a, io, "Decisions base URL: ", false);
         base_url = true;
     }
-    if (provider.protocol != .local and base_url and !std.mem.endsWith(u8, c.endpoint, "/decisions")) c.endpoint = try std.fmt.allocPrint(a, "{s}/decisions", .{std.mem.trimEnd(u8, c.endpoint, "/")});
+    if (provider.protocol != .local and base_url) c.endpoint = try providers.decisionEndpoint(a, c.endpoint);
     if (provider.protocol != .local) try providers.validateCustom(c.endpoint);
     if (c.model == null and interactive) {
         c.model = try @import("terminal.zig").prompt(a, io, "Decision model: ", false);

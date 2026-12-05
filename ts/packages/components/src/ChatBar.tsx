@@ -92,8 +92,7 @@ export default function ChatBar({
 
   const resolvedTable = resolveTable(table, defaultTable);
   const followUpsVisible =
-    showFollowUpQuestions ??
-    (followUpCount !== undefined || (steps?.followup != null && steps.followup.enabled !== false));
+    showFollowUpQuestions ?? (followUpCount !== undefined || steps?.followup != null);
 
   const config = useMemo<ChatConfig>(
     () => ({

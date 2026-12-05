@@ -48,6 +48,7 @@ pub fn isInteractiveGeneratePath(path: []const u8) bool {
         if (!std.mem.startsWith(u8, path, prefix)) continue;
         const suffix = path[prefix.len..];
         if (std.mem.eql(u8, suffix, "/decisions") or
+            std.mem.eql(u8, suffix, "/decide") or
             std.mem.eql(u8, suffix, "/generate") or
             std.mem.eql(u8, suffix, "/generate/batch") or
             std.mem.eql(u8, suffix, "/chat/completions") or

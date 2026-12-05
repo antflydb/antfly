@@ -226,11 +226,3 @@ export function getCitedResourceIds(summary: string): string[] {
 
   return Array.from(uniqueIds);
 }
-
-/**
- * @deprecated Use getCitedResourceIds instead. This function name is deprecated.
- * Extract all cited resource IDs from a summary text.
- */
-export function getCitedDocumentIds(summary: string): string[] {
-  return getCitedResourceIds(summary);
-}
