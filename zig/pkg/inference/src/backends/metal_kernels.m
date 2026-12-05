@@ -1917,6 +1917,9 @@ typedef struct termite_metal_decode_runtime {
     // shape is admitted through the high-memory umbrella with its own rollback.
     // TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED remains the global switch.
     id<MTLComputePipelineState> attention_flash_generated_pipeline;
+    id<MTLComputePipelineState> flash_prefill_hd256_variant;
+    uint32_t flash_prefill_variant_keys;
+    uint8_t flash_prefill_variant_reported;
     // Low-memory generated flash-prefill route for Gemma4's 512-d global heads.
     // Capability-gated at dispatch and independently kill-switchable.
     id<MTLComputePipelineState> attention_flash_hd512_generated_pipeline;
@@ -2406,6 +2409,7 @@ typedef struct termite_metal_decode_runtime {
     uint8_t a4b_specialized_id_reported;
     uint8_t a4b_selected_page_moe_reported;
     uint8_t a4b_route_select_tg_reported;
+    uint8_t a4b_prefill_route_select_tg_reported;
     uint8_t a4b_lm_head_nbodd_reported;
     uint8_t a4b_argmax_tg_reported;
     uint8_t a4b_route_slots_fold_valid;
@@ -10284,6 +10288,131 @@ static NSString *termite_metal_shader_source(void) {
            "    simdgroup_float8x8 minv; simdgroup_load(minv, sdiag, 8u); for (uint dt = 0u; dt < 8u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, minv, mo[dt]); mo[dt] = scaled; }\n"
            "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 512u + dslice + dt * 8u, q_stride); return; }\n"
            "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 8u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 256u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 512u + owner * 64u + d] = so[i]; } }\n"
+           "}\n"
+           "kernel void paged_attention_f16kv_hd256_q8_k64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n"
+           "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n"
+           "    const float scale = rsqrt(256.0f); const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_head_base = (h / heads_per_group) * 256u;\n"
+           "    const uint q_stride = p.num_heads * 256u; const uint k_row_halfs = p.key_row_bytes / 2u;\n"
+           "    threadgroup half *sq = (threadgroup half *)shmem;\n"
+           "    threadgroup char *fb = shmem + 8u * 256u * 2u;\n"
+           "    threadgroup float *ss = (threadgroup float *)fb;\n"
+           "    threadgroup half *sp = (threadgroup half *)(fb + 2048u);\n"
+           "    threadgroup uint *sphys = (threadgroup uint *)(fb + 3072u);\n"
+           "    threadgroup float *sM = (threadgroup float *)(fb + 3328u);\n"
+           "    threadgroup float *sS = (threadgroup float *)(fb + 3360u);\n"
+           "    threadgroup float *sdiag = (threadgroup float *)(fb + 3424u);\n"
+           "    threadgroup float *so = (threadgroup float *)(fb + 3680u);\n"
+           "    const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
+           "    const device half *k_half = reinterpret_cast<const device half *>(encoded_key);\n"
+           "    for (uint i = uint(tid); i < 8u * 256u; i += 128u) { uint j = i / 256u; uint d = i - j * 256u; uint qi = q0 + j; sq[i] = qi < p.q_len ? half(q[qi * q_stride + h * 256u + d] * scale) : half(0.0f); }\n"
+           "    if (tid < 8u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; }\n"
+           "    if (tid < 64u) sdiag[tid] = 0.0f;\n"
+           "    const uint dslice = uint(sgitg) * 64u;\n"
+           "    simdgroup_float8x8 mo[8];\n"
+           "    for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    const uint q_last = min(q0 + 7u, p.q_len - 1u); const uint tile_first_q = p.query_position_offset + q0; const uint tile_last_q = p.query_position_offset + q_last;\n"
+           "    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) { const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) { const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / 64u) * 64u; } }\n"
+           "    for (uint kc = kc_start; kc < p.kv_tokens; kc += 64u) {\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + 63u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n"
+           "        if (tid < 64u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint kt = 0u; kt < 2u; ++kt) {\n"
+           "            uint ktile = uint(sgitg) + kt * 4u;\n"
+           "            simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "            uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n"
+           "            simdgroup_store(ms, ss + ktile * 8u, 64u, 0, false);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint jj = 0u; jj < 2u; ++jj) {\n"
+           "            uint j = uint(sgitg) + jj * 4u; uint qi = q0 + j; uint query_pos = p.query_position_offset + qi;\n"
+           "            float m_old = sM[j]; float row_max = -3.402823466e+38f; float scs[2];\n"
+           "            for (uint kl = 0u; kl < 2u; ++kl) {\n"
+           "                uint kk = uint(lane) + kl * 32u; uint ki = kc + kk;\n"
+           "                bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;\n"
+           "                if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; }\n"
+           "                float sc = allowed ? ss[j * 64u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f;\n"
+           "                scs[kl] = sc; row_max = max(row_max, sc);\n"
+           "            }\n"
+           "            row_max = simd_max(row_max); float m_new = max(m_old, row_max); float corr = 1.0f;\n"
+           "            if (m_new > -3.0e+38f) corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f;\n"
+           "            float row_sum_local = 0.0f;\n"
+           "            for (uint kl = 0u; kl < 2u; ++kl) {\n"
+           "                uint kk = uint(lane) + kl * 32u; float sc = scs[kl]; float e = (m_new > -3.0e+38f && sc > -3.0e+38f) ? exp(sc - m_new) : 0.0f;\n"
+           "                sp[j * 64u + kk] = half(e); row_sum_local += e;\n"
+           "            }\n"
+           "            float row_sum = simd_sum(row_sum_local);\n"
+           "            if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u);\n"
+           "        for (uint i = 0u; i < 8u; ++i) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[i]); mo[i] = scaled; }\n"
+           "        for (uint kk8 = 0u; kk8 < 8u; ++kk8) { uint phys = sphys[kk8 * 8u]; simdgroup_half8x8 mp; simdgroup_load(mp, sp + kk8 * 8u, 64u); for (uint dt = 0u; dt < 8u; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_half8x8 mv; if (kc + kk8 * 8u + 8u <= p.kv_tokens) { const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(mo[dt], mp, mv, mo[dt]); } }\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (tid < 8u) { float denom = sS[tid]; sdiag[uint(tid) * 8u + uint(tid)] = denom > 0.0f ? 1.0f / denom : 0.0f; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    simdgroup_float8x8 minv; simdgroup_load(minv, sdiag, 8u);\n"
+           "    for (uint dt = 0u; dt < 8u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, minv, mo[dt]); mo[dt] = scaled; }\n"
+           "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 256u + dslice + dt * 8u, q_stride); return; }\n"
+           "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 4u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 128u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 256u + owner * 64u + d] = so[i]; } }\n"
+           "}\n"
+           "kernel void paged_attention_f16kv_hd256_q8_k32_skip_rescale(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n"
+           "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n"
+           "    const float scale = rsqrt(256.0f); const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_head_base = (h / heads_per_group) * 256u;\n"
+           "    const uint q_stride = p.num_heads * 256u; const uint k_row_halfs = p.key_row_bytes / 2u;\n"
+           "    threadgroup half *sq = (threadgroup half *)shmem;\n"
+           "    threadgroup char *fb = shmem + 8u * 256u * 2u;\n"
+           "    threadgroup float *ss = (threadgroup float *)fb;\n"
+           "    threadgroup half *sp = (threadgroup half *)(fb + 1024u);\n"
+           "    threadgroup uint *sphys = (threadgroup uint *)(fb + 1536u);\n"
+           "    threadgroup float *sM = (threadgroup float *)(fb + 1664u);\n"
+           "    threadgroup float *sS = (threadgroup float *)(fb + 1696u);\n"
+           "    threadgroup atomic_uint *schanged = (threadgroup atomic_uint *)(fb + 1728u);\n"
+           "    threadgroup float *sdiag = (threadgroup float *)(fb + 1760u);\n"
+           "    threadgroup float *so = (threadgroup float *)(fb + 2016u);\n"
+           "    const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
+           "    const device half *k_half = reinterpret_cast<const device half *>(encoded_key);\n"
+           "    for (uint i = uint(tid); i < 8u * 256u; i += 128u) { uint j = i / 256u; uint d = i - j * 256u; uint qi = q0 + j; sq[i] = qi < p.q_len ? half(q[qi * q_stride + h * 256u + d] * scale) : half(0.0f); }\n"
+           "    if (tid < 8u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; }\n"
+           "    if (tid < 64u) sdiag[tid] = 0.0f;\n"
+           "    const uint dslice = uint(sgitg) * 64u;\n"
+           "    simdgroup_float8x8 mo[8];\n"
+           "    for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    const uint q_last = min(q0 + 7u, p.q_len - 1u); const uint tile_first_q = p.query_position_offset + q0; const uint tile_last_q = p.query_position_offset + q_last;\n"
+           "    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) { const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) { const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / 32u) * 32u; } }\n"
+           "    for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u) {\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + 31u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n"
+           "        if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }\n"
+           "        if (tid == 0u) atomic_store_explicit(schanged, 0u, memory_order_relaxed);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        uint phys = sphys[uint(sgitg) * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n"
+           "        simdgroup_store(ms, ss + uint(sgitg) * 8u, 32u, 0, false);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint jj = 0u; jj < 2u; ++jj) {\n"
+           "            uint j = uint(sgitg) + jj * 4u; uint qi = q0 + j; uint query_pos = p.query_position_offset + qi; uint kk = uint(lane); uint ki = kc + kk;\n"
+           "            bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;\n"
+           "            if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; }\n"
+           "            float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f;\n"
+           "            float m_old; float m_new; float corr; float row_sum;\n"
+           "            antfly_attention_online_row32(sc, sM, j, sp, j * 32u + kk, m_old, m_new, corr, row_sum);\n"
+           "            if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; if (m_new > m_old) atomic_fetch_or_explicit(schanged, 1u, memory_order_relaxed); }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        if (atomic_load_explicit(schanged, memory_order_relaxed) != 0u) { simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u); for (uint i = 0u; i < 8u; ++i) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[i]); mo[i] = scaled; } }\n"
+           "        for (uint kk8 = 0u; kk8 < 4u; ++kk8) { uint phys = sphys[kk8 * 8u]; simdgroup_half8x8 mp; simdgroup_load(mp, sp + kk8 * 8u, 32u); for (uint dt = 0u; dt < 8u; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_half8x8 mv; if (kc + kk8 * 8u + 8u <= p.kv_tokens) { const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(mo[dt], mp, mv, mo[dt]); } }\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (tid < 8u) { float denom = sS[tid]; sdiag[uint(tid) * 8u + uint(tid)] = denom > 0.0f ? 1.0f / denom : 0.0f; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    simdgroup_float8x8 minv; simdgroup_load(minv, sdiag, 8u);\n"
+           "    for (uint dt = 0u; dt < 8u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, minv, mo[dt]); mo[dt] = scaled; }\n"
+           "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 256u + dslice + dt * 8u, q_stride); return; }\n"
+           "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 4u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 128u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 256u + owner * 64u + d] = so[i]; } }\n"
            "}\n"
            "kernel void termite_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n"
            "    antfly_projection_k_tile<antfly_projection_decode_q4_k, antfly_projection_plain, 4u, 4u, 4u>(input, weight_q4_k, nullptr, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n"
@@ -31805,6 +31934,29 @@ static bool termite_metal_generated_flash_prefill_shape_enabled(
         (num_heads == 8u && num_kv_heads == 2u && sliding_window == 512u);
 }
 
+static id<MTLComputePipelineState> antfly_select_flash_prefill_pipeline(
+    termite_metal_decode_runtime *runtime, size_t num_heads, size_t num_kv_heads,
+    size_t head_dim, size_t sliding_window, size_t *memory_bytes
+) {
+    *memory_bytes = TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim);
+    id<MTLComputePipelineState> variant = runtime->flash_prefill_hd256_variant;
+    if (variant == nil || !runtime->grouped_flash_prefill ||
+        !termite_metal_a4b_flash_prefill_hd256_shape(num_heads, num_kv_heads, head_dim, sliding_window))
+        return runtime->attention_flash_generated_pipeline;
+    // The renderer allocates 52 bytes per key for its shared scores,
+    // probabilities, physical indices, and softmax workspace.
+    const size_t scratch = *memory_bytes + 52u * (runtime->flash_prefill_variant_keys - TERMITE_METAL_GENERATED_FLASH_KEY_CHUNK);
+    if (variant.threadExecutionWidth != 32 || variant.maxTotalThreadsPerThreadgroup < TERMITE_METAL_GENERATED_FLASH_THREADS ||
+        runtime->device.maxThreadgroupMemoryLength < scratch) return runtime->attention_flash_generated_pipeline;
+    *memory_bytes = scratch;
+    if (!runtime->flash_prefill_variant_reported) {
+        fprintf(stderr, "metal_hd256_flash_variant: query_tile=8 key_tile=%u skip_rescale=%d scratch_bytes=%zu\n",
+            runtime->flash_prefill_variant_keys, runtime->flash_prefill_variant_keys == 32u, scratch);
+        runtime->flash_prefill_variant_reported = 1u;
+    }
+    return variant;
+}
+
 static bool termite_metal_generated_flash_prefill_eligible(
     termite_metal_decode_runtime *runtime,
     uint32_t format,
@@ -32974,8 +33126,9 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         sliding_window,
         softcap,
         sinks);
+    size_t selected_flash_memory = 0;
     id<MTLComputePipelineState> prefill_sg_pipeline = generated_prefill_sg
-        ? runtime->attention_flash_generated_pipeline
+        ? antfly_select_flash_prefill_pipeline(runtime, num_heads, num_kv_heads, head_dim, sliding_window, &selected_flash_memory)
         : runtime->attention_paged_prefill_sg_pipeline;
     id<MTLComputePipelineState> prefill_hd512_pipeline = runtime->attention_flash_hd512_generated_pipeline;
     const bool use_prefill_hd512 = format == 3u &&
@@ -33054,7 +33207,7 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         const size_t prefill_sg_memory_bytes = generated_prefill_sg
-            ? TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim)
+            ? selected_flash_memory
             : TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim);
         [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(prefill_sg_memory_bytes) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
@@ -36410,6 +36563,14 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         // hand-written route; the disable flag is the production kill switch.
         if (!termite_metal_generated_flash_prefill_disabled()) {
             runtime->attention_flash_generated_pipeline = termite_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_prefill_flash_generated_msl_v1");
+            const char *variant = getenv("ANTFLY_INFERENCE_METAL_HD256_FLASH");
+            if (variant != NULL && strcmp(variant, "k64") == 0) {
+                runtime->flash_prefill_variant_keys = 64u;
+                runtime->flash_prefill_hd256_variant = termite_metal_make_pipeline(device, precise_library, @"paged_attention_f16kv_hd256_q8_k64");
+            } else if (variant != NULL && strcmp(variant, "k32-skip-rescale") == 0) {
+                runtime->flash_prefill_variant_keys = 32u;
+                runtime->flash_prefill_hd256_variant = termite_metal_make_pipeline(device, precise_library, @"paged_attention_f16kv_hd256_q8_k32_skip_rescale");
+            }
         }
         if (!termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_PREFILL_FLASH_HD512")))
         {
@@ -36889,6 +37050,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
     runtime->attention_1x_generated_pipeline = nil;
     runtime->attention_flash_generated_pipeline = nil;
+    runtime->flash_prefill_hd256_variant = nil;
     runtime->attention_flash_hd512_generated_pipeline = nil;
     runtime->attention_decode_gqa_split_stage_pipeline = nil;
     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
@@ -57333,8 +57495,12 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
         (rows != 1 ||
          runtime->moe_checkpoint_layer_miss_buffer == nil ||
          layer_index >= runtime->moe_checkpoint_layer_count)) return -3;
+    // Each SIMD group selects the eight routes of one independent prompt
+    // row. It keeps the scalar denominator and tie-breaking order.
+    const bool grouped_prefill_routes = runtime->grouped_flash_prefill && rows >= 128u && rows <= 896u &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GROUPED_PREFILL_ROUTE_SELECT"));
     const bool use_a4b_route_select_tg =
-        rows == 1u && num_experts == 128u && top_k == 8u &&
+        (rows == 1u || grouped_prefill_routes) && num_experts == 128u && top_k == 8u &&
         termite_metal_a4b_high_memory_feature_enabled(
             "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_TG",
             "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_TG");
@@ -57426,6 +57592,11 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
             [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT] offset:0 atIndex:6];
         }
         if (use_a4b_route_select_tg) {
+            if (grouped_prefill_routes && !runtime->a4b_prefill_route_select_tg_reported) {
+                fprintf(stderr, "metal_a4b_prefill_route_select: rows=%zu experts=128 top_k=8 register=%d\n",
+                    rows, use_a4b_route_select_register);
+                runtime->a4b_prefill_route_select_tg_reported = 1u;
+            }
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1u, 1u), MTLSizeMake(32u, 1u, 1u));
         } else {
             NSUInteger width = runtime->moe_route_select_pipeline.maxTotalThreadsPerThreadgroup;
@@ -70156,8 +70327,9 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         sliding_window,
         softcap,
         sinks);
+    size_t selected_flash_memory = 0;
     id<MTLComputePipelineState> prefill_sg_pipeline = generated_prefill_sg
-        ? runtime->attention_flash_generated_pipeline
+        ? antfly_select_flash_prefill_pipeline(runtime, num_heads, num_kv_heads, head_dim, sliding_window, &selected_flash_memory)
         : runtime->attention_paged_prefill_sg_pipeline;
     id<MTLComputePipelineState> prefill_hd512_pipeline = runtime->attention_flash_hd512_generated_pipeline;
     const bool use_prefill_hd512 = !has_explicit_positions && format == 3u &&
@@ -70234,7 +70406,7 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         const size_t prefill_sg_memory_bytes = generated_prefill_sg
-            ? TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim)
+            ? selected_flash_memory
             : TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim);
         [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(prefill_sg_memory_bytes) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
