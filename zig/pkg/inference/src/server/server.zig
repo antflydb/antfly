@@ -6544,29 +6544,34 @@ pub const Node = struct {
     const InklingCuda = @import("../architectures/inkling2_session.zig");
     const InklingMetal = @import("../architectures/inkling2_session_metal.zig");
 
-    const InklingEagerRuntime = union(enum) {
+    const Qwen4Cuda = @import("../architectures/qwen4_session.zig");
+    const ResidentGenerator = union(enum) {
+        qwen4: *Qwen4Cuda.Runtime,
         cuda: *InklingCuda.Runtime,
         metal: *InklingMetal.Runtime,
 
-        fn fromSession(session: backends_mod.Session) ?InklingEagerRuntime {
+        fn fromSession(session: backends_mod.Session) ?ResidentGenerator {
             if (comptime build_options.enable_metal) {
                 if (InklingMetal.Runtime.fromSession(session)) |resident| return .{ .metal = resident };
             }
             if (comptime build_options.enable_cuda) {
+                if (Qwen4Cuda.Runtime.fromSession(session)) |model| return .{ .qwen4 = model };
                 if (InklingCuda.Runtime.fromSession(session)) |resident| return .{ .cuda = resident };
             }
             return null;
         }
 
-        fn maxActiveRequests(self: InklingEagerRuntime) usize {
+        fn maxActiveRequests(self: ResidentGenerator) usize {
             return switch (self) {
+                .qwen4 => Qwen4Cuda.max_active_requests,
                 .cuda => InklingCuda.max_active_requests,
                 .metal => InklingMetal.max_active_requests,
             };
         }
 
-        fn init(self: InklingEagerRuntime, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, control: InferenceExecutionControl, input: []const generation.Message, config: generation.GenerationConfig, limit: ?usize) !InklingEagerPipeline {
+        fn init(self: ResidentGenerator, allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, control: InferenceExecutionControl, input: []const generation.Message, config: generation.GenerationConfig, limit: ?usize) !ResidentPipeline {
             return switch (self) {
+                .qwen4 => |resident| if (comptime build_options.enable_cuda) .{ .qwen4 = try Qwen4Cuda.Pipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) } else unreachable,
                 .cuda => |resident| if (comptime build_options.enable_cuda)
                     .{ .cuda = try InklingCuda.Pipeline.init(allocator, resident, model.session, model.getTokenizer(), control, input, config, limit) }
                 else
@@ -6583,19 +6588,22 @@ pub const Node = struct {
         }
     };
 
-    const InklingEagerPipeline = union(enum) {
+    const ResidentPipeline = union(enum) {
+        qwen4: Qwen4Cuda.Pipeline,
         cuda: InklingCuda.Pipeline,
         metal: InklingMetal.ServingPipeline,
 
-        fn deinit(self: *InklingEagerPipeline) void {
+        fn deinit(self: *ResidentPipeline) void {
             switch (self.*) {
+                .qwen4 => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .cuda => |*pipeline| if (comptime build_options.enable_cuda) pipeline.deinit() else unreachable,
                 .metal => |*pipeline| if (comptime build_options.enable_metal) pipeline.deinit() else unreachable,
             }
         }
 
-        fn generate(self: *InklingEagerPipeline, input: []const generation.Message, config: generation.GenerationConfig, stream: ?DirectGenerateStream) !generation.GenerationResult {
+        fn generate(self: *ResidentPipeline, input: []const generation.Message, config: generation.GenerationConfig, stream: ?DirectGenerateStream) !generation.GenerationResult {
             return switch (self.*) {
+                .qwen4 => |*pipeline| if (comptime build_options.enable_cuda) generateWith(pipeline, input, config, stream) else unreachable,
                 .cuda => |*pipeline| if (comptime build_options.enable_cuda)
                     generateWith(pipeline, input, config, stream)
                 else
@@ -6829,9 +6837,9 @@ pub const Node = struct {
         if (timing != null) {
             std.log.info("direct generator loaded model={s} backend={s}", .{ model_name, @tagName(model.session.backend()) });
         }
-        if (InklingEagerRuntime.fromSession(model.session)) |resident| {
+        if (ResidentGenerator.fromSession(model.session)) |resident| {
             if (a4b_request != null or prompt_cache_key != null or preflight.audio_transcription)
-                return error.UnsupportedInkling2Request;
+                return if (resident == .qwen4) error.UnsupportedQwen4Request else error.UnsupportedInkling2Request;
             const slot = try model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, resident.maxActiveRequests()));
             defer slot.release();
             const config: generation.GenerationConfig = .{ .max_tokens = max_tokens };
@@ -15518,6 +15526,7 @@ pub const Node = struct {
         var text_bytes: usize = 0;
         var media_count: usize = 0;
         for (body.messages) |msg| {
+            if (msg.reasoning_content) |thought| text_bytes +|= thought.len;
             if (msg.tool_call_id) |id| text_bytes +|= id.len;
             if (msg.tool_calls) |calls| for (calls) |call| {
                 text_bytes +|= call.id.len;
@@ -17695,7 +17704,6 @@ pub const Node = struct {
         var parsed_body_value: ?std.json.Parsed(std.json.Value) = null;
         defer if (parsed_body_value) |*owned| owned.deinit();
         if (std.mem.indexOf(u8, request_json, "chat_template_kwargs") != null or
-            std.mem.indexOf(u8, request_json, "reasoning_effort") != null or
             std.mem.indexOfScalar(u8, request_json, '\\') != null)
         {
             parsed_body_value = @import("antfly-json").parseValueLossless(ctx.allocator, request_json) catch null;
@@ -18155,6 +18163,7 @@ pub const Node = struct {
             .max_tokens = configured_max_tokens,
             .ignore_eos = body.ignore_eos orelse false,
             .enable_thinking = if (body.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null,
+            .reasoning_effort = body.reasoning_effort,
             .temperature = sampling.temperature,
             .top_p = sampling.top_p,
             .top_k = numeric.top_k,
@@ -18340,6 +18349,25 @@ pub const Node = struct {
             .has_video = owned_messages.decoded_video.len > 0,
         }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
 
+        if (comptime build_options.enable_cuda) {
+            if (Qwen4Cuda.Runtime.fromSession(model.session)) |resident| {
+                if (body.context_management != null or body.kv_cache != null or native_transfer != null or requested_draft_model_name != null or
+                    body.speculation_calibration != null or tool_parser != null or inkling_tools.items.len != 0 or body.tool_choice != null or wants_logprobs or
+                    backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
+                    return generationErrorResponse(ctx, error.UnsupportedQwen4Request);
+                var pipeline = Qwen4Cuda.Pipeline.init(ctx.allocator, resident, model.session, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item) catch |err| return generationErrorResponse(ctx, err);
+                defer pipeline.deinit();
+                const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, Qwen4Cuda.max_active_requests)) catch |err| {
+                    if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);
+                    return inferenceFailureResponse(ctx, err);
+                };
+                defer slot.release();
+                if (want_stream) return self.streamGenerate(ctx, body.model, &pipeline, null, messages.items, config, null, include_stream_usage, null, completion);
+                var result = pipeline.generate(messages.items, config) catch |err| return generationErrorResponse(ctx, err);
+                defer result.deinit();
+                return self.finishGenerate(ctx, body, result, config, null, null, null);
+            }
+        }
         if (comptime build_options.enable_metal) {
             const inkling = @import("../architectures/inkling2_session_metal.zig");
             if (inkling.Runtime.fromSession(model.session)) |resident| {
@@ -18347,7 +18375,7 @@ pub const Node = struct {
                     body.speculation_calibration != null or tool_parser != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
-                const raw_effort = if (parsed_body_value) |owned| if (owned.value == .object) owned.value.object.get("reasoning_effort") else null else null;
+                const raw_effort = body.reasoning_effort;
                 const ChatOptions = @import("../architectures/inkling2_chat.zig").ChatOptions;
                 const effort = if (raw_effort) |value| ChatOptions.parseEffort(value) catch |err|
                     return generationErrorResponse(ctx, err) else null;
@@ -18380,7 +18408,7 @@ pub const Node = struct {
                     body.speculation_calibration != null or tool_parser != null or wants_logprobs or
                     backend_selection.graph_mode_requested or backend_selection.compiled_partition_backend != null)
                     return generationErrorResponse(ctx, error.UnsupportedInkling2Request);
-                const raw_effort = if (parsed_body_value) |owned| if (owned.value == .object) owned.value.object.get("reasoning_effort") else null else null;
+                const raw_effort = body.reasoning_effort;
                 const effort = if (raw_effort) |value| inkling.ChatOptions.parseEffort(value) catch |err|
                     return generationErrorResponse(ctx, err) else null;
                 var pipeline = inkling.Pipeline.initChat(ctx.allocator, resident, model.session, model.getTokenizer(), execution_control, messages.items, config, executor_contract.batch.max_input_tokens_per_item, .{
@@ -20128,6 +20156,7 @@ pub const Node = struct {
                 .role = role,
                 .content = content,
                 .content_is_null = msg.content == null,
+                .reasoning_content = msg.reasoning_content,
                 .tool_calls = tool_calls,
                 .tool_call_id = msg.tool_call_id,
                 .image_bytes = msg_img_slice,
@@ -20329,6 +20358,7 @@ pub const Node = struct {
             .max_tokens = numeric.max_tokens,
             .ignore_eos = body.ignore_eos orelse false,
             .enable_thinking = if (body.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null,
+            .reasoning_effort = body.reasoning_effort,
             .temperature = sampling.temperature,
             .top_p = sampling.top_p,
             .top_k = numeric.top_k,
@@ -21214,7 +21244,7 @@ pub const Node = struct {
                     prompt_estimates[idx] = null;
                 };
 
-                if (InklingEagerRuntime.fromSession(model.session)) |resident| {
+                if (ResidentGenerator.fromSession(model.session)) |resident| {
                     for (group_indices.items) |idx| {
                         pending[idx] = false;
                         const item = body.requests[idx].body;
@@ -46957,6 +46987,9 @@ fn generationRequestFailure(err: anyerror) ?GenerationRequestFailure {
         error.InvalidInkling2Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "reasoning_effort must be a supported effort name or a number between 0 and 0.99", .retryable = false },
         error.InvalidInkling2ToolHistory => .{ .status = 400, .code = "INVALID_REQUEST", .message = "invalid Inkling 2 tool definition or tool message history", .retryable = false },
         error.InvalidInkling2ToolOutput => .{ .status = 422, .code = "INVALID_TOOL_OUTPUT", .message = "Inkling 2 did not emit a complete call to a declared tool", .retryable = false },
+        error.InvalidQwen4Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "Qwen4 reasoning_effort must be off, low, high, or xhigh", .retryable = false },
+        error.ConflictingQwen4Effort => .{ .status = 400, .code = "INVALID_REQUEST", .message = "Qwen4 reasoning_effort conflicts with enable_thinking", .retryable = false },
+        error.UnsupportedQwen4Request => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Qwen4 CUDA supports greedy text generation", .retryable = false },
         error.UnsupportedInkling2Request => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Inkling 2 does not support the requested generation option", .retryable = false },
         error.UnsupportedInkling2Speculation => .{ .status = 400, .code = "UNSUPPORTED_FEATURE", .message = "Inkling 2 speculation requires mtp.safetensors, greedy decoding and speculative_k between 1 and 7", .retryable = false },
         error.InvalidInkling2Context, error.InferenceInputTokensExceeded => .{ .status = 400, .code = "INPUT_TOKENS_EXCEEDED", .message = "the generation request exceeds the input or model context limit", .retryable = false },

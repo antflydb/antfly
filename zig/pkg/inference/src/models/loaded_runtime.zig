@@ -524,10 +524,10 @@ pub const Runtime = struct {
 
         // Embedding checkpoints can ship their decoder backbone's chat
         // template, but embedding execution never uses it. Qwen rerankers use
-        // their explicit scoring templates. Inkling renders its own CUDA prompt.
+        // their explicit scoring templates. Inkling and Qwen4 render their own prompts.
         var chat_template_failed = false;
         const needs_chat_template = man.model_type != .embedder and
-            !man.isQwen3TextReranker() and !man.isQwen3VlReranker() and !man.isInkling2();
+            !man.isQwen3TextReranker() and !man.isQwen3VlReranker() and !man.isInkling2() and !man.isQwen4();
         const chat_template_source: ?[]const u8 = if (man.isLightOnOcr3())
             @import("../readers/lightonocr3.zig").chat_template
         else

@@ -53,6 +53,7 @@ pub fn artifactCandidateForBackend(
     man: manifest_mod.ModelManifest,
     backend: backends.BackendType,
 ) ?ArtifactCandidateKind {
+    if (man.isQwen4() and (backend != .cuda or !man.usesGgufWeights())) return null;
     if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
     if (backend == .wasm) return if (man.onnx_path != null) .onnx else null;
     if (man.nativeWeightArtifactKind()) |artifact| {
@@ -515,6 +516,17 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     defer inspection.deinit(allocator);
     const assessment = model_compatibility.assessInspection(&candidate_manifest, inspection);
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
+    if (man.isQwen4()) {
+        const qwen = @import("../architectures/qwen4_graph.zig");
+        if (backend != .cuda or candidate != .gguf or manifestRequiresInput(man, "image") or manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video"))
+            return .{ .level = .incompatible, .code = .unsupported_backend, .message = "Qwen4 CUDA supports text generation from GGUF on GB10" };
+        var mapped = try c_file.MmapRegion.init(allocator, man.gguf_path.?);
+        mapped.preserveFileCacheOnDeinit();
+        defer mapped.deinit();
+        if (!qwen.matchesRelease(mapped.data.len, mapped.data[0..@min(qwen.header_bytes, mapped.data.len)]))
+            return .{ .level = .incompatible, .code = .artifact_unreadable, .message = "Qwen4 CUDA requires the qualified Qwen4-35B-A3B Q4_K_M checkpoint" };
+        return summaryFromAssessment(assessment);
+    }
     if (candidate == .gguf and man.isInkling2()) {
         const requires_image = manifestRequiresInput(man, "image");
         if (manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video")) return .{
