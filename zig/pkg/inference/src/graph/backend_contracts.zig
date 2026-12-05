@@ -1059,6 +1059,9 @@ pub const ForwardKvReuse = struct {
 };
 
 pub const AttentionContext = struct {
+    /// Borrowed backend identity for a read-only donor. Backends compare it
+    /// with their verified storage owner and never dereference this field.
+    read_only_kv_owner: ?*anyopaque = null,
     forward_kv_reuse: ?ForwardKvReuse = null,
     dense_attention_rows: ?DenseAttentionRowsBinding = null,
     dense_attention_prefix: ?DenseAttentionPrefixBinding = null,

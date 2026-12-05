@@ -703,6 +703,8 @@ pub const DecodeContext = struct {
     /// commits only the second inputs verified by greedy target selection.
     verified_greedy_transaction: ?*anyopaque = null,
     dense_ffn_program: ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.DenseFfnProgram = null,
+    /// Identity of the target backend lending read-only KV to a draft model.
+    read_only_kv_owner: ?*anyopaque = null,
     forward_kv_reuse: ?backend_contracts.ForwardKvReuse = null,
     attention_mode: AttentionMode = .full_recompute,
     total_sequence_len: usize,
@@ -11480,6 +11482,7 @@ fn attentionContext(seq_len: usize, decode_context: ?*const DecodeContext) ops.A
 
     return .{
         .forward_kv_reuse = dc.forward_kv_reuse,
+        .read_only_kv_owner = dc.read_only_kv_owner,
         .mode = switch (dc.attention_mode) {
             .full_recompute => .dense_causal,
             .paged_prefill => .paged_prefill,

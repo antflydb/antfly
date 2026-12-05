@@ -35125,7 +35125,27 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     // Attest the concrete hook and SAME runtime before any descriptor cast.
     if (hook.vtable != &CudaKvDeviceStorage.hook_vtable or hook.ctx != runtime) return error.InvalidPagedKvState;
     const device_storage: *CudaKvDeviceStorage = @ptrCast(@alignCast(runtime));
-    if (device_storage.compute != self or device_storage.dtype != storage.storage.config.dtype or paged.page_size_tokens != storage.storage.config.page_size_tokens) return error.InvalidPagedKvState;
+    if (device_storage.dtype != storage.storage.config.dtype or paged.page_size_tokens != storage.storage.config.page_size_tokens) return error.InvalidPagedKvState;
+    if (device_storage.compute != self) {
+        const owner = device_storage.compute;
+        if (!attention.skip_kv_write or device_storage.dtype != .f16 or
+            attention.read_only_kv_owner != @as(*anyopaque, @ptrCast(owner))) return error.InvalidPagedKvState;
+        const owner_cb = owner.computeBackend();
+        const caller_cb = self.computeBackend();
+        if (!canCopyPeerStage(&owner_cb, &caller_cb, q_ct) or attention.attention_sink.hasMetadata() or
+            self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.bounded_decode_graph.active or
+            owner.debug_cuda_graph_capture_active or owner.ctx.debug_graph_capture_active or owner.bounded_decode_graph.active) return error.InvalidPagedKvState;
+        // The target stream owns both the block table and the donor KV. Move
+        // the query there and fence the result back before either stream can
+        // reuse its source memory, using the ordinary CUDA peer-copy contract.
+        const query = (try owner_cb.copyTensorFromBackend(&caller_cb, q_ct)) orelse return error.UnsupportedBackend;
+        defer owner_cb.free(query);
+        const bias = if (attn_bias_ct) |tensor| (try owner_cb.copyTensorFromBackend(&caller_cb, tensor)) orelse return error.UnsupportedBackend else null;
+        defer if (bias) |tensor| owner_cb.free(tensor);
+        const result = try gqaPagedAttentionWithCompressedDeviceKv(owner, query, bias, attention, paged, batch, num_heads, num_kv_heads, head_dim);
+        defer owner_cb.free(result);
+        return (try caller_cb.copyTensorFromBackend(&owner_cb, result)) orelse error.UnsupportedBackend;
+    }
     const expected_key = try device_storage.layerKey(kv.sequence_id, attention.layer_index);
     const layer_key: u64 = @intCast(paged.slot);
     if (layer_key != expected_key) return error.InvalidPagedKvState;
@@ -64081,6 +64101,12 @@ test "CUDA reserved paged read rejects copied foreign hooks and invalid runtime 
     storage.device_write_hook = .{ .ctx = &other, .vtable = &CudaKvDeviceStorage.hook_vtable };
     try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, attention, paged, 1, 1, 1, 32));
     try std.testing.expect(!CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
+    var donor_read = attention;
+    donor_read.read_only_kv_owner = @ptrCast(&foreign);
+    try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, donor_read, paged, 1, 1, 1, 32));
+    donor_read.skip_kv_write = true;
+    donor_read.read_only_kv_owner = @ptrCast(&expected);
+    try std.testing.expectError(error.InvalidPagedKvState, gqaPagedAttentionWithCompressedDeviceKv(&expected, @ptrCast(&query), null, donor_read, paged, 1, 1, 1, 32));
     other.compute = &expected;
     try std.testing.expect(CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
     try std.testing.expect(try CudaCompute.lightOnGraphKvWords(&backend, &storage, 1, 16, 16, &.{0}, &graph_words) == null);

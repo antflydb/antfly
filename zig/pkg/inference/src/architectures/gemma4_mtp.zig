@@ -551,6 +551,15 @@ fn isMissingWeight(err: anyerror) bool {
     return err == error.MissingWeight or err == error.WeightNotFound;
 }
 
+fn assistantDecodeContext(target: *const ops.ComputeBackend, draft: *const ops.ComputeBackend, source: *const gpt_arch.DecodeContext) gpt_arch.DecodeContext {
+    var context = source.*;
+    if (target.kind() != .cuda or draft.kind() != .cuda or target.ptr == draft.ptr) return context;
+    const kv = context.kv_cache orelse return context;
+    const storage = context.kv_storage orelse kv.kv_storage orelse return context;
+    if (storage.storage.config.dtype == .f16) context.read_only_kv_owner = target.ptr;
+    return context;
+}
+
 /// Run one Gemma 4 MTP assistant draft step.
 ///
 /// Gemma 4 assistant checkpoints are query-only draft heads. They consume the
@@ -630,7 +639,8 @@ pub fn draftToken(request: DraftRequest) !DraftResult {
     try traceBackendStage(request.draft_cb, allocator, "assistant_input", assistant_input);
 
     const assistant_started_at = profileNow(request.profile_enabled);
-    const assistant_hidden = if (mtpAssistantReplayEnabled()) blk: {
+    const assistant_context = assistantDecodeContext(request.target_cb, request.draft_cb, request.decode_context);
+    const assistant_hidden = if (assistant_context.read_only_kv_owner == null and mtpAssistantReplayEnabled()) blk: {
         const hidden_result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0OverridesCudaReplay(
             request.draft_cb,
             allocator,
@@ -639,7 +649,7 @@ pub fn draftToken(request: DraftRequest) !DraftResult {
             .{},
             1,
             request.decode_context.total_sequence_len,
-            request.decode_context,
+            &assistant_context,
             null,
             "gpt.mtp_assistant_final_hidden",
         );
@@ -656,7 +666,7 @@ pub fn draftToken(request: DraftRequest) !DraftResult {
         .{},
         1,
         request.decode_context.total_sequence_len,
-        request.decode_context,
+        &assistant_context,
         null,
     );
     defer request.draft_cb.free(assistant_hidden);
@@ -838,7 +848,8 @@ pub fn draftTokenDevice(request: DraftDeviceRequest) !DraftDeviceResult {
     profile.preprojection_ns = profileElapsedNs(preprojection_started_at);
 
     const assistant_started_at = profileNow(request.profile_enabled);
-    const assistant_hidden = if (mtpAssistantReplayEnabled()) blk: {
+    const assistant_context = assistantDecodeContext(request.target_cb, request.draft_cb, request.decode_context);
+    const assistant_hidden = if (assistant_context.read_only_kv_owner == null and mtpAssistantReplayEnabled()) blk: {
         const hidden_result = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0OverridesCudaReplay(
             request.draft_cb,
             allocator,
@@ -847,7 +858,7 @@ pub fn draftTokenDevice(request: DraftDeviceRequest) !DraftDeviceResult {
             .{},
             1,
             request.decode_context.total_sequence_len,
-            request.decode_context,
+            &assistant_context,
             null,
             "gpt.mtp_assistant_final_hidden",
         );
@@ -864,7 +875,7 @@ pub fn draftTokenDevice(request: DraftDeviceRequest) !DraftDeviceResult {
         .{},
         1,
         request.decode_context.total_sequence_len,
-        request.decode_context,
+        &assistant_context,
         null,
     );
     defer request.draft_cb.free(assistant_hidden);
