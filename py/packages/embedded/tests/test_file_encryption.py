@@ -172,3 +172,56 @@ def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):
         with pytest.raises(af.errors.InvalidArgumentError):
             af.create(dest, file_keyring=ring, **options)
         assert not dest.exists()
+
+
+def test_encrypted_multitable_archive_recovers_under_independent_keys(require_native, tmp_path):
+    source = tmp_path / "original.aflite"
+    writer = write_ring(tmp_path / "writer.json")
+    archive_key = write_ring(tmp_path / "archive.json")
+    recovery = write_ring(tmp_path / "recovery.json")
+    archive = tmp_path / "complete.afe"
+    scoped = tmp_path / "patients.afe"
+    scratch = tmp_path / "stage"
+    scratch.mkdir(mode=0o700)
+    marker = secrets.token_hex(48 * 1024)
+    with af.create(source, file_keyring=writer) as db:
+        db.create_table("patients", {})
+        db.create_table("billing", {})
+        for table in ("patients", "billing"):
+            with db.open_table(table) as child:
+                child.batch_json({"inserts": {"named": {"table": table, "note": marker}}})
+        db.sql("CREATE TABLE vitals (id BIGINT PRIMARY KEY, note TEXT)")
+        db.sql("INSERT INTO vitals (_id,id,note) VALUES ('one',1,'clinical-note')")
+        db.backup_to_file(archive, keyring=archive_key)
+        db.backup_to_file(scoped, keyring=archive_key, tables=["patients", "vitals"])
+        original = archive.read_bytes()
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(archive, keyring=recovery)
+        assert archive.read_bytes() == original
+
+    writer.unlink()
+    source.unlink()
+    damaged = tmp_path / "incomplete.afe"
+    damaged.write_bytes(original[:-1])
+    assert marker[:64].encode() not in original
+    assert b"clinical-note" not in original
+    for backup, has_billing in ((archive, True), (scoped, False)):
+        dest = tmp_path / f"{backup.stem}.aflite"
+        with af.create(dest, file_keyring=recovery) as target:
+            for artifact, keys in ((damaged, archive_key), (backup, recovery)):
+                with pytest.raises(af.errors.InvalidArgumentError):
+                    target.import_encrypted_file(artifact, keyring=keys, staging_dir=scratch)
+                assert list(scratch.iterdir()) == []
+            target.import_encrypted_file(backup, keyring=archive_key, staging_dir=scratch)
+            assert list(scratch.iterdir()) == []
+        with af.open_readonly(dest, file_keyring=recovery) as reader:
+            assert reader.sql("SELECT note FROM vitals")["rows"] == [["clinical-note"]]
+            with reader.open_table("patients") as patients:
+                assert patients.lookup("named") == {"table": "patients", "note": marker}
+            if has_billing:
+                with reader.open_table("billing") as billing:
+                    assert billing.lookup("named") == {"table": "billing", "note": marker}
+            else:
+                assert "billing" not in reader.list_tables()
+            assert reader.check()["valid"]
+        assert marker[:64].encode() not in dest.read_bytes()

@@ -2922,4 +2922,23 @@ func TestEncryptedLiteSQLConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if _, err := db.BatchJSON([]byte(`{"inserts":{"record":{"title":"encrypted archive"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(dir, "logical.afe")
+	if err := db.BackupEncryptedFile(archive, ring, nil); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := CreateWithOptions(filepath.Join(dir, "restored.aflite"), OpenOptions{FileKeyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	if err := recovered.ImportEncryptedFile(archive, ring, dir); err != nil {
+		t.Fatal(err)
+	}
+	if row, err := recovered.LookupJSON("record"); err != nil || !strings.Contains(string(row), "encrypted archive") {
+		t.Fatalf("recovered record %s: %v", row, err)
+	}
+
 }

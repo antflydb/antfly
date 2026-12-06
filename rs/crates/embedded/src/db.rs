@@ -400,6 +400,42 @@ impl Database {
         })
     }
 
+    /// Stream a database backup into a new .afe file. Empty options select all tables.
+    pub fn backup_encrypted_file(
+        &self,
+        path: impl AsRef<Path>,
+        keyring: impl AsRef<Path>,
+        options: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let path = path_to_cstring(path.as_ref())?;
+        let keyring = path_to_cstring(keyring.as_ref())?;
+        self.with_input(options.as_ref(), |handle, options| unsafe {
+            sys::antfly_db_backup_encrypted_file(handle, path.as_ptr(), keyring.as_ptr(), options)
+        })
+    }
+
+    /// Import into an empty database, using private plaintext scratch in staging_dir.
+    pub fn import_encrypted_file(
+        &self,
+        path: impl AsRef<Path>,
+        keyring: impl AsRef<Path>,
+        staging_dir: impl AsRef<Path>,
+    ) -> Result<()> {
+        let path = path_to_cstring(path.as_ref())?;
+        let keyring = path_to_cstring(keyring.as_ref())?;
+        let stage = path_to_cstring(staging_dir.as_ref())?;
+        self.with_handle(|handle| {
+            check(unsafe {
+                sys::antfly_db_import_encrypted_file(
+                    handle,
+                    path.as_ptr(),
+                    keyring.as_ptr(),
+                    stage.as_ptr(),
+                )
+            })
+        })
+    }
+
     /// Imports a portable Antfly backup archive into this empty database.
     /// [`Error::OutcomeUnknown`] means the live handle adopted the imported
     /// generation, but crash durability could not be confirmed; inspect the

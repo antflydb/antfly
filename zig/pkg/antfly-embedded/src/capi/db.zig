@@ -4320,6 +4320,61 @@ pub fn antfly_db_backup_json(handle_ptr: ?*anyopaque, options: capi.Slice, out_b
     return .ok;
 }
 
+fn encryptedArchiveError(err: anyerror, context: []const u8) capi.ErrorCode {
+    return switch (err) {
+        error.Unavailable => capi.recordError(.invalid_argument, "archive wrapping key unavailable"),
+        error.CorruptInput, error.InvalidEncryptedBackup, error.EndOfStream => capi.recordError(.invalid_argument, "encrypted archive or wrapping key is invalid"),
+        error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.BackupManifestTooLarge => capi.recordError(.invalid_argument, "archive exceeds the size limit"),
+        error.UnsupportedBackupEncryption => capi.recordError(.unsupported, "unsupported archive encryption version"),
+        else => capi.mapErrorContext(err, context),
+    };
+}
+
+pub fn antfly_db_backup_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, options: capi.Slice) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_backup_encrypted_file), .{ .name = "antfly_db_backup_encrypted_file" }), .{ handle_ptr, path, keyring, options });
+    capi.clearLastError();
+    const output = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
+    if (!std.mem.endsWith(u8, output, ".afe") or key_path.len == 0 or (options.len != 0 and options.ptr == null)) return capi.mapError(error.InvalidArgument);
+    const guard = enterHandle(handle_ptr, .maintain) orelse return capi.mapError(error.InvalidArgument);
+    defer guard.leave();
+    if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
+    const handle = guard.handle;
+    @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
+    const Request = struct { tables: ?[]const []const u8 = null };
+    const request = std.json.parseFromSlice(Request, handle.alloc, if (options.len == 0) "{}" else options.bytes(), .{}) catch |err| return capi.mapError(err);
+    defer request.deinit();
+    @import("database_backup.zig").exportEncryptedFile(handle, output, key_path, request.value.tables) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    return .ok;
+}
+
+// Authenticate the entire archive before applying any mutations to the mounted database.
+pub fn antfly_db_import_encrypted_file(handle_ptr: ?*anyopaque, path: ?[*:0]const u8, keyring: ?[*:0]const u8, staging_dir: ?[*:0]const u8) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_import_encrypted_file), .{ .name = "antfly_db_import_encrypted_file" }), .{ handle_ptr, path, keyring, staging_dir });
+    capi.clearLastError();
+    const input = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const key_path = cStringSpan(keyring) orelse return capi.mapError(error.InvalidArgument);
+    const scratch = cStringSpan(staging_dir) orelse return capi.mapError(error.InvalidArgument);
+    if (handle_ptr == null or !std.mem.endsWith(u8, input, ".afe") or key_path.len == 0 or scratch.len == 0) return capi.mapError(error.InvalidArgument);
+    const guard = enterHandle(handle_ptr, .catalog) orelse return capi.mapError(error.InvalidArgument);
+    defer guard.leave();
+    if (guard.entry_error) |code| return capi.ensureError(code, @src().fn_name);
+    @import("tables.zig").requireDatabase(guard.handle) catch |err| return capi.mapError(err);
+    if (!liteOpenModeCanWrite(guard.handle.open_mode)) return capi.mapError(error.ReadOnly);
+    const a = std.heap.c_allocator;
+    var thread_io = std.Io.Threaded.init(a, .{});
+    defer thread_io.deinit();
+    const io = thread_io.io();
+    const files = @import("../common/backup_files.zig");
+    const prepared = files.prepare(a, io, input, key_path, scratch, files.default_input_limit, @import("../storage/lite/portable_restore.zig").max_afb_file_bytes) catch |err| return encryptedArchiveError(err, @src().fn_name);
+    defer prepared.deinit(a, io);
+    var image = @import("database_backup.zig").MappedBackup.open(io, prepared.path) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    defer image.deinit(io);
+    return importDatabaseImage(guard.handle, .fromSlice(image.bytes));
+}
+
 pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) callconv(.c) capi.ErrorCode {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_import_backup), .{ .name = "antfly_db_import_backup" }), .{ handle_ptr, backup });
@@ -4330,7 +4385,10 @@ pub fn antfly_db_import_backup(handle_ptr: ?*anyopaque, backup: capi.Slice) call
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
-    const handle = guard.handle;
+    return importDatabaseImage(guard.handle, backup);
+}
+
+fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
     @import("tables.zig").requireDatabase(handle) catch |err| return capi.mapError(err);
     if (!liteOpenModeCanWrite(handle.open_mode)) return capi.mapError(error.ReadOnly);
     @import("tables.zig").load(handle) catch |err| return capi.mapError(err);
@@ -12080,6 +12138,8 @@ comptime {
         "antfly_db_status_json",
         "antfly_db_backup",
         "antfly_db_backup_json",
+        "antfly_db_backup_encrypted_file",
+        "antfly_db_import_encrypted_file",
         "antfly_db_import_backup",
         "antfly_restore_backup_json",
         "antfly_restore_backup_file_json",

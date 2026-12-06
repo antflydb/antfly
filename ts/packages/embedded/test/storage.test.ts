@@ -98,6 +98,15 @@ describeWithLibrary("encrypted Lite storage", () => {
         } finally {
           await reader.close();
         }
+        const archive = join(dir, "logical.afe");
+        await db.backupEncryptedFile(archive, fileKeyring);
+        const recovered = await createWithOptions(join(dir, "restored.aflite"), { fileKeyring });
+        try {
+          await recovered.importEncryptedFile(archive, fileKeyring, dir);
+          expect(await recovered.lookup("doc")).toEqual({ title: "encrypted" });
+        } finally {
+          await recovered.close();
+        }
       } finally {
         await db.close();
       }

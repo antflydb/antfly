@@ -39,17 +39,17 @@ fn imageKey(key: []const u8) bool {
         std.mem.startsWith(u8, key, "\x00\x00__columnar__:");
 }
 
-fn integer(out: *std.ArrayList(u8), alloc: std.mem.Allocator, comptime T: type, value: T) !void {
-    var bytes: [@sizeOf(T)]u8 = undefined;
-    std.mem.writeInt(T, &bytes, value, .little);
-    try out.appendSlice(alloc, &bytes);
-}
-
 pub fn exportDatabase(handle: *h.Handle, out: *std.ArrayList(u8)) !void {
     return exportTables(handle, out, null);
 }
 
 pub fn exportTables(handle: *h.Handle, out: *std.ArrayList(u8), selected: ?[]const []const u8) !void {
+    var output = std.Io.Writer.Allocating.fromArrayList(handle.alloc, out);
+    defer out.* = output.toArrayList();
+    try exportTablesToWriter(handle, &output.writer, selected);
+}
+
+fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []const u8) !void {
     try tables.requireDatabase(handle);
     try tables.loadCatalog(handle);
     var requested: std.StringHashMapUnmanaged(void) = .empty;
@@ -101,19 +101,24 @@ pub fn exportTables(handle: *h.Handle, out: *std.ArrayList(u8), selected: ?[]con
             try io.sleep(.fromMilliseconds(1), .awake);
         }
     }
-    try out.appendSlice(handle.alloc, magic);
-    try integer(out, handle.alloc, u32, @intCast(count));
-    try integer(out, handle.alloc, u64, handle.embedded_next_table_id);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var hashing = sink.hashed(&hash, &buffer);
+    const out = &hashing.writer;
+    try out.writeAll(magic);
+    try out.writeInt(u32, @intCast(count), .little);
+    try out.writeInt(u64, handle.embedded_next_table_id, .little);
     for (owners, names) |db, name| {
         const jobs = try db.graphReplacementStatusAlloc(handle.alloc);
         defer jobs.deinit();
         var policy = try db.local_execution.row_policy_gate.enterRaw();
         defer policy.release();
-        try integer(out, handle.alloc, u32, @intCast(name.len));
-        try out.appendSlice(handle.alloc, name);
-        try integer(out, handle.alloc, u64, db.core.identity_namespace.table_id);
-        try integer(out, handle.alloc, u64, db.core.identity_namespace.shard_id);
-        try integer(out, handle.alloc, u64, db.core.identity_namespace.range_id);
+        try out.writeInt(u32, @intCast(name.len), .little);
+        try out.writeAll(name);
+        try out.writeInt(u64, db.core.identity_namespace.table_id, .little);
+        try out.writeInt(u64, db.core.identity_namespace.shard_id, .little);
+        try out.writeInt(u64, db.core.identity_namespace.range_id, .little);
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
         var cursor = try read.openCursor();
@@ -130,16 +135,35 @@ pub fn exportTables(handle: *h.Handle, out: *std.ArrayList(u8), selected: ?[]con
                     keys.matchesGraphGlobalEdgeContenderIndexName(kv.key, job.name)) break true;
             } else false;
             if (unpublished) continue;
-            try integer(out, handle.alloc, u32, @intCast(kv.key.len));
-            try integer(out, handle.alloc, u64, @intCast(kv.value.len));
-            try out.appendSlice(handle.alloc, kv.key);
-            try out.appendSlice(handle.alloc, kv.value);
+            try out.writeInt(u32, @intCast(kv.key.len), .little);
+            try out.writeInt(u64, @intCast(kv.value.len), .little);
+            try out.writeAll(kv.key);
+            try out.writeAll(kv.value);
         }
-        try integer(out, handle.alloc, u32, 0);
+        try out.writeInt(u32, 0, .little);
     }
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(out.items, &digest, .{});
-    try out.appendSlice(handle.alloc, &digest);
+    try out.flush();
+    try sink.writeAll(&hash.finalResult());
+}
+
+pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []const u8, selected: ?[]const []const u8) !void {
+    const a = handle.alloc;
+    const io = handle.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
+    var staged = try @import("../common/backup_files.zig").StagedOutput.create(a, io, path);
+    defer staged.deinit(a, io);
+    var buffer: [8192]u8 = undefined;
+    var writer = staged.file.writer(io, &buffer);
+    var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+    var archive = try @import("../storage/encrypted_backup.zig").Sealer.init(a, io, ring.provider(), "", &writer.interface);
+    defer archive.deinit(a);
+    var limited = @import("../storage/lite/restore_staging.zig").LimitedWriter.init(&archive.interface, lite_restore.max_afb_file_bytes);
+    exportTablesToWriter(handle, &limited.interface, selected) catch |err| {
+        if (limited.exceeded) return error.BackupExpansionLimitExceeded;
+        return err;
+    };
+    try archive.finish();
+    try writer.end();
+    try staged.publish(io);
 }
 
 const Reader = struct {

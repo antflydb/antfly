@@ -280,6 +280,21 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
         assert!(Database::open(&path, &OpenOptions::new()).is_err());
         let peer = Database::open(&path, &keyed).unwrap();
         drop(peer);
+        db.batch_json(r#"{"inserts":{"record":{"title":"encrypted archive"}}}"#)
+            .unwrap();
+        let archive = dir.join("logical.afe");
+        db.backup_encrypted_file(&archive, &ring, []).unwrap();
+        let recovered = Database::create(dir.join("restored.aflite"), &keyed).unwrap();
+        recovered
+            .import_encrypted_file(&archive, &ring, &dir)
+            .unwrap();
+        assert!(
+            String::from_utf8(recovered.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(recovered);
+
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     });

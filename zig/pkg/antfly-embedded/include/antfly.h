@@ -376,6 +376,14 @@ antfly_error_code antfly_db_backup(antfly_db *db, antfly_buffer *out);
  * Explicit scope includes default and exactly the named tables. Full backup
  * fails closed if any table is unavailable; it never silently omits data. */
 antfly_error_code antfly_db_backup_json(antfly_db *db, antfly_slice options_json, antfly_buffer *out);
+/** Stream a database archive to a new .afe file with an independent keyring.
+ * options_json may be empty or contain the same tables array as backup_json. */
+antfly_error_code antfly_db_backup_encrypted_file(antfly_db *db, const char *path,
+    const char *keyring, antfly_slice options_json);
+/** Authenticate the archive, using private plaintext scratch in staging_dir,
+ * then import into the empty mounted database under its existing file key. */
+antfly_error_code antfly_db_import_encrypted_file(antfly_db *db, const char *path,
+    const char *keyring, const char *staging_dir);
 antfly_error_code antfly_db_import_backup(antfly_db *db, antfly_slice backup);
 antfly_error_code antfly_restore_backup_json(
     const char *dest_path,

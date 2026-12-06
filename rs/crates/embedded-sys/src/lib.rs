@@ -524,6 +524,18 @@ unsafe extern "C" {
         options: antfly_slice,
         out: *mut antfly_buffer,
     ) -> antfly_error_code;
+    pub fn antfly_db_backup_encrypted_file(
+        db: *mut antfly_db,
+        path: *const c_char,
+        keyring: *const c_char,
+        options: antfly_slice,
+    ) -> antfly_error_code;
+    pub fn antfly_db_import_encrypted_file(
+        db: *mut antfly_db,
+        path: *const c_char,
+        keyring: *const c_char,
+        staging_dir: *const c_char,
+    ) -> antfly_error_code;
     pub fn antfly_db_import_backup(db: *mut antfly_db, backup: antfly_slice) -> antfly_error_code;
     pub fn antfly_restore_backup_json(
         dest_path: *const c_char,

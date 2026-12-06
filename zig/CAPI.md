@@ -589,6 +589,35 @@ file or directory generation before atomically publishing the whole database.
 Table IDs and the next-ID counter survive restoration; dropped namespaces
 are excluded. A SHA-256 digest covers the complete database archive.
 
+To encrypt the logical database backup with a separate recovery key, call
+`antfly_db_backup_encrypted_file` on the database handle. The exporter streams
+the primary rows and catalog through the archive cipher while it holds the
+same read fences as a plain export. The destination must be a new `.afe` file.
+An optional `tables` array includes the default table and the named selections.
+
+Import the result with `antfly_db_import_encrypted_file` on an empty mounted
+database. Supply a scratch directory on a protected volume for the private
+plaintext image. The importer authenticates the full archive before applying
+its normal database import checks. The destination retains its own file key.
+The embedded database archive and the single-table Lite CLI archive use
+different payload formats. Use the embedded import for a database archive.
+The offline `antfly backup verify` command authenticates either envelope.
+
+```python
+with af.open("source.aflite", file_keyring="writer.json") as source:
+    source.backup_to_file("all-tables.afe", keyring="archive.json")
+with af.create("recovered.aflite", file_keyring="destination.json") as target:
+    target.import_encrypted_file(
+        "all-tables.afe", keyring="archive.json", staging_dir="/encrypted/scratch"
+    )
+```
+
+| Binding | Export | Import into an empty database |
+| --- | --- | --- |
+| Go | `db.BackupEncryptedFile(path, keyring, optionsJSON)` | `db.ImportEncryptedFile(path, keyring, stagingDir)` |
+| Rust | `db.backup_encrypted_file(path, keyring, options_json)` | `db.import_encrypted_file(path, keyring, staging_dir)` |
+| Node | `db.backupEncryptedFile(path, keyring, { tables })` | `db.importEncryptedFile(path, keyring, stagingDir)` |
+
 Embedded SQL catalog DDL uses the shared schema translator and native schema
 publication. `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (...)`
 supports expression keys, direction/null ordering, INCLUDE columns and partial

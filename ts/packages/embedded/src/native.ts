@@ -229,6 +229,12 @@ export interface NativeLibrary {
   dbStatusJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbCapabilitiesJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbBackup: KoffiFunc<(handle: unknown, out: object) => number>;
+  dbBackupEncryptedFile?: KoffiFunc<
+    (handle: unknown, path: string, keyring: string, options: object) => number
+  >;
+  dbImportEncryptedFile?: KoffiFunc<
+    (handle: unknown, path: string, keyring: string, stagingDir: string) => number
+  >;
   dbImportBackup: KoffiFunc<(handle: unknown, backup: object) => number>;
   restoreBackupJson: KoffiFunc<
     (
@@ -512,6 +518,25 @@ function buildNative(): NativeLibrary {
     liteOpenWithKeyring = undefined;
     liteCreateWithKeyring = undefined;
   }
+  let dbBackupEncryptedFile: NativeLibrary["dbBackupEncryptedFile"];
+  let dbImportEncryptedFile: NativeLibrary["dbImportEncryptedFile"];
+  try {
+    dbBackupEncryptedFile = f("antfly_db_backup_encrypted_file", "uint32_t", [
+      PAntflyDb,
+      "str",
+      "str",
+      AntflySlice,
+    ]);
+    dbImportEncryptedFile = f("antfly_db_import_encrypted_file", "uint32_t", [
+      PAntflyDb,
+      "str",
+      "str",
+      "str",
+    ]);
+  } catch {
+    dbBackupEncryptedFile = undefined;
+    dbImportEncryptedFile = undefined;
+  }
   let dbArtifactOriginCountsJson: NativeLibrary["dbArtifactOriginCountsJson"];
   try {
     dbArtifactOriginCountsJson = f("antfly_db_artifact_origin_counts_json", "uint32_t", [
@@ -611,6 +636,8 @@ function buildNative(): NativeLibrary {
 
     dbStatusJson: f("antfly_db_status_json", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
     dbCapabilitiesJson: f("antfly_db_capabilities_json", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
+    dbBackupEncryptedFile,
+    dbImportEncryptedFile,
     dbBackup: f("antfly_db_backup", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
     dbImportBackup: f("antfly_db_import_backup", "uint32_t", [PAntflyDb, AntflySlice]),
     restoreBackupJson: f("antfly_restore_backup_json", "uint32_t", [

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import ctypes
 import enum
+import os
 import struct
 import threading
 from collections.abc import Sequence
@@ -455,10 +456,58 @@ class Database:
         inspect the handle and do not retry automatically."""
         self._with_input(self._lib.antfly_db_import_backup, bytes(backup))
 
-    def backup_to_file(self, path: str) -> None:
-        if not str(path).endswith(".afb"):
+    def backup_to_file(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        keyring: str | os.PathLike[str] | None = None,
+        tables: list[str] | None = None,
+    ) -> None:
+        """Write a portable backup, including named tables unless scoped.
+
+        With a keyring, stream to a new .afe file under an independent archive key.
+        """
+        if keyring is None:
+            if not str(path).endswith(".afb"):
+                raise errors.InvalidArgumentError()
+            _write_file_atomically(os.fspath(path), self.backup(tables=tables))
+            return
+        if not str(path).endswith(".afe"):
             raise errors.InvalidArgumentError()
-        _write_file_atomically(path, self.backup())
+        export = getattr(self._lib, "antfly_db_backup_encrypted_file", None)
+        if export is None:
+            raise errors.UnsupportedError(message="This native library lacks encrypted database archives")
+        options, _keep = _ffi.make_slice(encode_json_input({"tables": tables} if tables is not None else {}))
+        handle = self._acquire()
+        try:
+            errors.raise_for_code(export(ctypes.c_void_p(handle), _archive_path(path), _archive_path(keyring), options))
+        finally:
+            self._release()
+
+    def import_encrypted_file(
+        self, path: str | os.PathLike[str], *, keyring: str | os.PathLike[str], staging_dir: str | os.PathLike[str]
+    ) -> None:
+        """Authenticate a .afe archive and import it into this empty database.
+
+        staging_dir holds private plaintext scratch and should be on a protected volume.
+        """
+        if not str(path).endswith(".afe"):
+            raise errors.InvalidArgumentError()
+        restore = getattr(self._lib, "antfly_db_import_encrypted_file", None)
+        if restore is None:
+            raise errors.UnsupportedError(message="This native library lacks encrypted database archives")
+        handle = self._acquire()
+        try:
+            errors.raise_for_outcome_code(
+                restore(
+                    ctypes.c_void_p(handle),
+                    _archive_path(path),
+                    _archive_path(keyring),
+                    _archive_path(staging_dir),
+                )
+            )
+        finally:
+            self._release()
 
     # -- data ---------------------------------------------------------------
 
@@ -978,6 +1027,13 @@ def _build_participants(participants: Sequence[str]):
         keep.append(k)
         arr[i] = sl
     return arr, keep
+
+
+def _archive_path(path: str | os.PathLike[str]) -> bytes:
+    encoded = _ffi.path_to_bytes(path)
+    if not encoded or b"\0" in encoded:
+        raise errors.InvalidArgumentError()
+    return encoded
 
 
 def _write_file_atomically(path: str, data: bytes) -> None:

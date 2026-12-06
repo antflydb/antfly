@@ -595,6 +595,40 @@ func (db *DB) BackupJSON(options []byte) ([]byte, error) {
 	})
 }
 
+// BackupEncryptedFile streams a database backup to a new .afe file. optionsJSON
+// may be nil or contain the same table selection as BackupJSON.
+func (db *DB) BackupEncryptedFile(path, keyring string, optionsJSON []byte) error {
+	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 {
+		return InvalidArgument
+	}
+	cPath, cKey := C.CString(path), C.CString(keyring)
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cKey))
+	return db.withInput(optionsJSON, func(handle unsafe.Pointer, options C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_backup_encrypted_file((*C.antfly_db)(handle), cPath, cKey, options)
+	})
+}
+
+// ImportEncryptedFile recovers a .afe database archive into this empty handle.
+// stagingDir holds private plaintext scratch during authentication and import.
+func (db *DB) ImportEncryptedFile(path, keyring, stagingDir string) error {
+	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 || strings.IndexByte(stagingDir, 0) >= 0 {
+		return InvalidArgument
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	handle, release, err := db.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+	cPath, cKey, cStage := C.CString(path), C.CString(keyring), C.CString(stagingDir)
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cKey))
+	defer C.free(unsafe.Pointer(cStage))
+	return check(C.antfly_db_import_encrypted_file((*C.antfly_db)(handle), cPath, cKey, cStage))
+}
+
 // ImportBackup imports a portable Antfly backup archive into this empty
 // database. OutcomeUnknown means the live handle adopted the imported
 // generation, but crash durability could not be confirmed; inspect the handle

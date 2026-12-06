@@ -435,6 +435,28 @@ export class Database implements AsyncDisposable {
     return this.#invokeCode(this.#native.dbImportBackup, sliceOf(toRawBytes(backup)));
   }
 
+  /** Stream a database backup to a new .afe file using an independent keyring. */
+  async backupEncryptedFile(
+    path: string,
+    keyring: string,
+    options: { tables?: string[] } = {}
+  ): Promise<void> {
+    const fn = this.#native.dbBackupEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+    if ([path, keyring].some((value) => value.includes("\0")))
+      throw new InvalidArgumentError("Invalid archive or keyring path");
+    await this.#invokeCode(fn, path, keyring, jsonSlice(options));
+  }
+
+  /** Import a .afe archive using private plaintext scratch in stagingDir. */
+  async importEncryptedFile(path: string, keyring: string, stagingDir: string): Promise<void> {
+    const fn = this.#native.dbImportEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+    if ([path, keyring, stagingDir].some((value) => value.includes("\0")))
+      throw new InvalidArgumentError("Invalid archive, keyring or staging path");
+    await this.#invokeCode(fn, path, keyring, stagingDir);
+  }
+
   async backupToFile(path: string): Promise<void> {
     if (!path.endsWith(".afb")) throw new InvalidArgumentError("path must end with .afb");
     await writeFileAtomically(path, await this.backup());
