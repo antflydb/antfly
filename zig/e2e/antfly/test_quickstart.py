@@ -2724,7 +2724,7 @@ def test_grouped_reranker_uses_matched_passage_and_preserves_missing_inputs(
     backup_api.batch_write(
         table,
         inserts={
-            "0/a": {"body": "common alpha " * 8, "text": "beta"},
+            "0/a": {"title": "receipt", "body": "common alpha " * 8, "text": "beta"},
             "8/b": {"body": "common passage " * 8, "summary": "alpha"},
             "z/c": {"body": "common beta " * 8, "summary": "beta", "text": "alpha"},
         },
@@ -2765,7 +2765,7 @@ def test_grouped_reranker_uses_matched_passage_and_preserves_missing_inputs(
         )
 
     fused = wait_until(ready, timeout_s=30, interval_s=0.25)
-    assert fused is not None
+    assert fused is not None, query()
     passages = query("text")
     assert passages["profile"]["reranker"]["documents_reranked"] == 3
     hits = passages["hits"]["hits"]
@@ -2773,7 +2773,7 @@ def test_grouped_reranker_uses_matched_passage_and_preserves_missing_inputs(
     assert [h["_score"] for h in hits] == pytest.approx([0.95, 0.6, 0.1])
     for hit, word in zip(hits, ["beta", "alpha", "passage"], strict=True):
         assert word in hit["hierarchy"]["matches"][0]["_source"]["text"]
-        assert not hit["_source"]
+        assert hit["_source"] == ({"title": "receipt"} if hit["_id"] == "0/a" else {})
 
     summaries = query("summary")
     assert summaries["profile"]["reranker"]["documents_reranked"] == 2
