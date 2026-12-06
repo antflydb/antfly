@@ -5258,6 +5258,9 @@ pub const SharedReadHandle = struct {
 };
 
 pub const OpenOptions = struct {
+    /// Require an authenticated encrypted checkpoint file. The provider is
+    /// used only during open.
+    file_key_provider: ?ProtectedHeader.KeyProvider = null,
     /// Recovery can resume here when the inode, physical fold, and
     /// sealed WAL generation agree.
     redo_recovery_base: ?RedoRecoveryCursor = null,
@@ -5498,6 +5501,8 @@ const LockFile = struct {
 };
 
 pub const CreateOptions = struct {
+    /// Wrap a fresh data key before writing the checkpoint file.
+    file_key_provider: ?ProtectedHeader.KeyProvider = null,
     indexed_reclamation: bool = false,
     versioned_text_required: bool = false,
     exclusive: bool = false,
@@ -7164,9 +7169,9 @@ pub const MergedCursor = struct {
 const debug_commit_span_tracking = std.debug.runtime_safety;
 
 pub const NativeFile = struct {
-    // Borrowed from the file-key owner. Public create/open must select this
-    // only after authenticating the on-disk format and encryption policy.
-    page_cipher: ?*const redo_log.FileCipher = null,
+    // Owned by this handle. Its address stays stable when NativeFile moves.
+    page_cipher: ?*redo_log.FileCipher = null,
+
     allocator: Allocator,
     /// The default constructors own this Threaded runtime. Borrowed-I/O
     /// constructors leave it undefined and retain `borrowed_io` instead. This
@@ -7738,6 +7743,24 @@ pub const NativeFile = struct {
     /// most recently configured it, not just the one in effect at creation.
     redo_log_budget_bytes: u64 = 0,
 
+    fn decodeDiskHeader(self: *const NativeFile, bytes: *const [header_size]u8) !Header {
+        if (self.page_cipher) |cipher| return ProtectedHeader.decodeWithKey(bytes, cipher);
+        return decodeHeader(bytes);
+    }
+
+    fn writeDiskHeader(self: *NativeFile, next: Header) !void {
+        const io = self.runtimeIo();
+        var encoded: [header_size]u8 = undefined;
+        if (self.page_cipher) |key| {
+            var previous: [header_size]u8 = undefined;
+            try readHeaderExactAt(self.file, io, &previous);
+            _ = try ProtectedHeader.decodeWithKey(&previous, key);
+            const start = try ProtectedHeader.payloadStart(&previous);
+            try ProtectedHeader.encode(&encoded, io, next, key, previous[ProtectedHeader.envelope_at..start]);
+        } else encodeHeader(&encoded, next);
+        try self.file.writePositionalAll(io, &encoded, 0);
+    }
+
     pub fn open(allocator: Allocator, path: []const u8, read_only: bool) !NativeFile {
         return try openWithOptions(allocator, path, .{ .read_only = read_only });
     }
@@ -7816,18 +7839,28 @@ pub const NativeFile = struct {
 
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(file, io, &header_bytes);
-        var header = try decodeHeader(&header_bytes);
+        const cipher = if (opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
+        errdefer if (cipher) |key| allocator.destroy(key);
+        var header = if (opts.file_key_provider) |provider| protected: {
+            var opened = try ProtectedHeader.unlock(allocator, provider, &header_bytes);
+            defer opened.cipher.deinit();
+            cipher.?.* = opened.cipher;
+            break :protected opened.header;
+        } else try decodeHeader(&header_bytes);
+        errdefer if (cipher) |key| key.deinit();
+        if (cipher != null and header.redo_log_capacity != 0) return error.EncryptedLiteRedoOpenUnsupported;
         const file_stat = try file.stat(io);
         if (!opts.read_only and file_stat.nlink > 1) return error.HardLinkedDatabase;
         const file_size = file_stat.size;
-        header.checkpoints = loadCheckpointSlots(null, file, io, header.page_size, file_size);
+        header.checkpoints = loadCheckpointSlots(cipher, file, io, header.page_size, file_size);
         // Only a writer (not a read-only probe) may truncate a rejected
         // fallback candidate's tail away.
-        const recovered = try recoverActiveCheckpoint(null, file, io, header, file_size, !opts.read_only and !header.protected_redo);
+        const recovered = try recoverActiveCheckpoint(cipher, file, io, header, file_size, !opts.read_only and !header.protected_redo);
         header.active_checkpoint = recovered.index;
 
         var result = NativeFile{
             .allocator = allocator,
+            .page_cipher = cipher,
             .io_impl = owned_io_impl,
             .borrowed_io = borrowed_io,
             .path = owned_path,
@@ -7951,39 +7984,36 @@ pub const NativeFile = struct {
     }
 
     pub fn create(allocator: Allocator, path: []const u8) !NativeFile {
-        return try createWithMode(allocator, path, false, false, null, "", false, false, false);
+        return createWithOptions(allocator, path, .{});
     }
 
     pub fn createNew(allocator: Allocator, path: []const u8) !NativeFile {
-        return try createWithMode(allocator, path, true, false, null, "", false, false, false);
+        return createWithOptions(allocator, path, .{ .exclusive = true });
     }
 
     pub fn createWithOptions(allocator: Allocator, path: []const u8, opts: CreateOptions) !NativeFile {
-        return try createWithMode(allocator, path, opts.exclusive, opts.no_sync, opts.resource_manager, opts.writer_lock_marker, opts.indexed_reclamation, opts.full_fsync, opts.versioned_text_required);
+        var io_impl = threaded_io_limits.initService(allocator);
+        errdefer io_impl.deinit();
+        return createWithRuntime(allocator, path, opts, io_impl, null);
     }
 
     /// Creates a Lite file using a caller-owned std.Io runtime. The runtime
     /// must outlive the returned file.
     pub fn createWithIo(allocator: Allocator, io: std.Io, path: []const u8, opts: CreateOptions) !NativeFile {
-        return try createWithRuntime(allocator, path, opts.exclusive, opts.no_sync, opts.resource_manager, opts.writer_lock_marker, undefined, io, opts.indexed_reclamation, opts.full_fsync, opts.versioned_text_required);
+        return createWithRuntime(allocator, path, opts, undefined, io);
     }
 
     /// Creates a file with a log-structured commit region (docs/design/
     /// lite-performance/lite-single-commit-write-path.md §9, build step
-    /// (c)): bootstraps an ordinary file via `createWithIo`, then upgrades
-    /// it in place via `enableRedoLog`. A separate entry point rather than
-    /// a new `CreateOptions` field, deliberately: `CreateOptions` also
-    /// feeds `createWithMode`/`createWithOptions`, whose positional-param
-    /// plumbing into `createWithRuntime` has no slot for this, so a field
-    /// that only one of several constructors actually honored would be a
-    /// silent trap for a caller using any of the others. `opts.indexed_reclamation`
-    /// may be `true` or `false`: combining indexed reclamation with a redo
+    /// (c)): bootstraps a file via `createWithIo`, then reserves the log
+    /// via `enableRedoLog`. Combining indexed reclamation with a redo
     /// log is supported (§9, redo+indexed_reclamation work) -- `enableRedoLog`
     /// reserves the log region's page-id span starting after whatever
     /// pages `createWithIo`'s own bootstrap (indexed or not) already
     /// allocated, rather than assuming a fixed `reserved_header_pages`
     /// start.
     pub fn createWithRedoLog(allocator: Allocator, io: std.Io, path: []const u8, opts: CreateOptions, redo_log_capacity_bytes: u64) !NativeFile {
+        if (opts.file_key_provider != null) return error.EncryptedLiteRedoOpenUnsupported;
         var file = try createWithIo(allocator, io, path, opts);
         errdefer file.close();
         try file.enableRedoLog(redo_log_capacity_bytes, !opts.no_sync);
@@ -7996,6 +8026,7 @@ pub const NativeFile = struct {
     /// default-for-new-files policy (docstore.zig's `Store.createWithOptions`)
     /// needs this: it is reached whenever a caller passes no `opts.io`.
     pub fn createWithRedoLogOwnedIo(allocator: Allocator, path: []const u8, opts: CreateOptions, redo_log_capacity_bytes: u64) !NativeFile {
+        if (opts.file_key_provider != null) return error.EncryptedLiteRedoOpenUnsupported;
         var file = try createWithOptions(allocator, path, opts);
         errdefer file.close();
         try file.enableRedoLog(redo_log_capacity_bytes, !opts.no_sync);
@@ -8105,6 +8136,7 @@ pub const NativeFile = struct {
     /// ahead of the free-map page's own last-written content), so it
     /// keeps the simpler direct bump.
     fn enableRedoLog(self: *NativeFile, capacity_bytes: u64, segmented: bool) !void {
+        if (self.page_cipher != null) return error.EncryptedLiteRedoOpenUnsupported;
         std.debug.assert(self.redo == null);
         const page_size: u64 = self.header.page_size;
         const frontier_pages: u64 = if (self.no_sync) 0 else redo_frontier_page_count;
@@ -8314,7 +8346,7 @@ pub const NativeFile = struct {
     fn adoptOnDiskCheckpoint(self: *NativeFile, io: std.Io) !void {
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(self.file, io, &header_bytes);
-        var fresh_header = try decodeHeader(&header_bytes);
+        var fresh_header = try self.decodeDiskHeader(&header_bytes);
         const file_size = (try self.file.stat(io)).size;
         fresh_header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, fresh_header.page_size, file_size);
         const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, fresh_header, file_size, false);
@@ -8546,7 +8578,7 @@ pub const NativeFile = struct {
         const io = self.runtimeIo();
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(self.file, io, &header_bytes);
-        var header = try decodeHeader(&header_bytes);
+        var header = try self.decodeDiskHeader(&header_bytes);
         header.checkpoints[header.active_checkpoint] = known;
         const previous = (try readDurableFrontier(self.allocator, self.file, io, header)) orelse return error.NativeRedoLogCorrupt;
         const own_claim = ownSidecarWriterClaim(io, sidecar_identity);
@@ -10936,7 +10968,7 @@ pub const NativeFile = struct {
 
         var raw: [header_size]u8 = undefined;
         try readHeaderExactAt(self.file, io, &raw);
-        var disk = try decodeHeader(&raw);
+        var disk = try self.decodeDiskHeader(&raw);
         disk.checkpoints = self.header.checkpoints;
         disk.active_checkpoint = self.header.active_checkpoint;
         if (!std.meta.eql(disk, self.header)) return null;
@@ -11064,7 +11096,7 @@ pub const NativeFile = struct {
             if (published.checkpoint_sequence > redo.checkpoint_sequence) {
                 var header_bytes: [header_size]u8 = undefined;
                 try readHeaderExactAt(self.file, io, &header_bytes);
-                var header = try decodeHeader(&header_bytes);
+                var header = try self.decodeDiskHeader(&header_bytes);
                 const file_size = (try self.file.stat(io)).size;
                 header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, header.page_size, file_size);
                 const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, header, file_size, false);
@@ -11190,34 +11222,12 @@ pub const NativeFile = struct {
         mapped.pinReader(slot, @max(redo.durable_sequence, 1));
     }
 
-    fn createWithMode(
-        allocator: Allocator,
-        path: []const u8,
-        exclusive: bool,
-        no_sync: bool,
-        resource_manager: ?*resource_manager_mod.ResourceManager,
-        writer_lock_marker: []const u8,
-        indexed: bool,
-        full_fsync: bool,
-        versioned_text_required: bool,
-    ) !NativeFile {
-        var io_impl = threaded_io_limits.initService(allocator);
-        errdefer io_impl.deinit();
-        return try createWithRuntime(allocator, path, exclusive, no_sync, resource_manager, writer_lock_marker, io_impl, null, indexed, full_fsync, versioned_text_required);
-    }
-
     fn createWithRuntime(
         allocator: Allocator,
         path: []const u8,
-        exclusive: bool,
-        no_sync: bool,
-        resource_manager: ?*resource_manager_mod.ResourceManager,
-        writer_lock_marker: []const u8,
+        opts: CreateOptions,
         io_impl: std.Io.Threaded,
         borrowed_io: ?std.Io,
-        indexed: bool,
-        full_fsync: bool,
-        versioned_text_required: bool,
     ) !NativeFile {
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
@@ -11247,17 +11257,25 @@ pub const NativeFile = struct {
         const writer_lock = try acquireWriterLock(allocator, io, path);
         var writer_lock_file = writer_lock.file;
         errdefer writer_lock_file.close(io);
-        if (writer_lock_marker.len > 0) {
-            try writer_lock_file.writePositionalAll(io, writer_lock_marker, 0);
-            try writer_lock_file.setLength(io, writer_lock_marker.len);
-            if (!no_sync) try writer_lock_file.sync(io);
+        if (opts.writer_lock_marker.len > 0) {
+            try writer_lock_file.writePositionalAll(io, opts.writer_lock_marker, 0);
+            try writer_lock_file.setLength(io, opts.writer_lock_marker.len);
+            if (!opts.no_sync) try writer_lock_file.sync(io);
         }
 
         var encoded: [header_size]u8 = undefined;
-        var initialized_header: Header = .{ .versioned_text_required = versioned_text_required };
-        encodeHeader(&encoded, initialized_header);
+        var initialized_header: Header = .{ .versioned_text_required = opts.versioned_text_required };
+        const cipher = if (opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
+        errdefer if (cipher) |key| allocator.destroy(key);
+        if (cipher) |key| key.* = try redo_log.FileCipher.create(io);
+        errdefer if (cipher) |key| key.deinit();
+        if (cipher) |key| {
+            const envelope = try key.wrap(allocator, io, opts.file_key_provider.?);
+            defer allocator.free(envelope);
+            try ProtectedHeader.encode(&encoded, io, initialized_header, key, envelope);
+        } else encodeHeader(&encoded, initialized_header);
 
-        const replace_existing = !exclusive and pathExists(io, path);
+        const replace_existing = !opts.exclusive and pathExists(io, path);
         const replacement_path = if (replace_existing)
             try realPathAlloc(allocator, io, path)
         else
@@ -11278,7 +11296,7 @@ pub const NativeFile = struct {
         const create_path = staging_path orelse create_target;
         var file = try createDataFile(io, create_path, .{
             .truncate = true,
-            .exclusive = exclusive,
+            .exclusive = opts.exclusive,
         });
         var file_open = true;
         errdefer if (file_open) file.close(io);
@@ -11291,15 +11309,10 @@ pub const NativeFile = struct {
         // decodePagePayload's magic check) until something actually
         // publishes to it.
         try file.setLength(io, reserved_header_pages * @as(u64, default_page_size));
-        {
-            var slot_buf: [max_page_size]u8 = undefined;
-            const slot_page = slot_buf[0..default_page_size];
-            encodeCheckpointSlotPage(slot_page, initialized_header.checkpoints[0]);
-            try file.writePositionalAll(io, slot_page, slotPhysicalPage(0) * @as(u64, default_page_size));
-        }
-        if (indexed) {
+        try writeSlotPageTo(cipher, file, io, default_page_size, 0, initialized_header.checkpoints[0]);
+        if (opts.indexed_reclamation) {
             // Finish every fallible initialization step on the private inode.
-            var staged = NativeFile{ .allocator = allocator, .io_impl = undefined, .borrowed_io = io, .path = owned_path, .file = file, .header = initialized_header, .read_only = false, .no_sync = no_sync, .page_cache_enabled = .init(false) };
+            var staged = NativeFile{ .allocator = allocator, .page_cipher = cipher, .io_impl = undefined, .borrowed_io = io, .path = owned_path, .file = file, .header = initialized_header, .read_only = false, .no_sync = opts.no_sync, .page_cache_enabled = .init(false) };
             defer staged.invalidateLedger();
             defer staged.page_cache.deinit(allocator);
             // `staged` never goes through `close()` (it shares `file`/`path`/
@@ -11317,7 +11330,7 @@ pub const NativeFile = struct {
             try staged.initializeIndexedAllocator();
             initialized_header = staged.header;
         }
-        if (!no_sync) {
+        if (!opts.no_sync) {
             try file.sync(io);
         }
         if (staging_path) |tmp_path| {
@@ -11327,10 +11340,10 @@ pub const NativeFile = struct {
                 deleteFilePath(io, tmp_path) catch {};
                 return err;
             };
-            if (!no_sync) try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
+            if (!opts.no_sync) try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
             file = (try openDataFile(io, path, .writer, false)).file;
             file_open = true;
-        } else if (!no_sync) {
+        } else if (!opts.no_sync) {
             try fs_paths.syncDirPortable(io, std.fs.path.dirname(create_target) orelse ".");
         }
 
@@ -11347,6 +11360,7 @@ pub const NativeFile = struct {
         inode_lock.warmRegion(inode_entry, io) catch {};
 
         var result = NativeFile{
+            .page_cipher = cipher,
             .allocator = allocator,
             .io_impl = owned_io_impl,
             .borrowed_io = borrowed_io,
@@ -11356,14 +11370,14 @@ pub const NativeFile = struct {
             .inode_lock_ref = .init(inode_entry),
             .header = initialized_header,
             .read_only = false,
-            .no_sync = no_sync,
+            .no_sync = opts.no_sync,
             .page_cache_enabled = .init(true),
             .durability_policy = if (borrowed_io == null)
-                (if (full_fsync) .full_fsync else .default)
+                (if (opts.full_fsync) .full_fsync else .default)
             else
                 null,
         };
-        if (resource_manager) |manager| result.page_cache.attachResourceManager(manager);
+        if (opts.resource_manager) |manager| result.page_cache.attachResourceManager(manager);
         // Already reserved (see this function's own top, before any of
         // the replacement/rename dance above could commit) -- moved in
         // now that construction can no longer fail. Pre-paying for this
@@ -11509,6 +11523,10 @@ pub const NativeFile = struct {
             self.inode_lock_ref.store(null, .release);
         }
         if (self.shared_reader) |shared| shared.release(io) else self.file.close(io);
+        if (self.page_cipher) |cipher| {
+            cipher.deinit();
+            self.allocator.destroy(cipher);
+        }
         self.allocator.free(self.path);
         if (self.borrowed_io == null) self.io_impl.deinit();
         self.* = undefined;
@@ -11766,7 +11784,7 @@ pub const NativeFile = struct {
         }
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(self.file, io, &header_bytes);
-        var disk_header = try decodeHeader(&header_bytes);
+        var disk_header = try self.decodeDiskHeader(&header_bytes);
         if (disk_header.protected_redo and !self.no_sync) {
             const seal = (try readDurableFrontier(self.allocator, self.file, io, disk_header)) orelse return error.NativeRedoLogCorrupt;
             if (seal.frontier.sequence > fold_sequence) return true;
@@ -11967,7 +11985,7 @@ pub const NativeFile = struct {
         {
             var geometry_bytes: [header_size]u8 = undefined;
             try readHeaderExactAt(self.file, io, &geometry_bytes);
-            const geometry = try decodeHeader(&geometry_bytes);
+            const geometry = try self.decodeDiskHeader(&geometry_bytes);
             if (geometry.redo_log_offset != self.header.redo_log_offset or geometry.redo_log_capacity != self.header.redo_log_capacity) {
                 self.header.redo_log_offset = geometry.redo_log_offset;
                 self.header.redo_log_capacity = geometry.redo_log_capacity;
@@ -11981,7 +11999,7 @@ pub const NativeFile = struct {
         if (redo.tail_source == .unknown) {
             var header_bytes: [header_size]u8 = undefined;
             try readHeaderExactAt(self.file, io, &header_bytes);
-            const disk_header = try decodeHeader(&header_bytes);
+            const disk_header = try self.decodeDiskHeader(&header_bytes);
             const file_size = (try self.file.stat(io)).size;
             const slots = loadCheckpointSlots(self.page_cipher, self.file, io, disk_header.page_size, file_size);
             var probe_header = disk_header;
@@ -12431,7 +12449,7 @@ pub const NativeFile = struct {
         // staleness path instead of the cross-process one.
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(self.file, io, &header_bytes);
-        var header = try decodeHeader(&header_bytes);
+        var header = try self.decodeDiskHeader(&header_bytes);
         const file_size = (try self.file.stat(io)).size;
         header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, header.page_size, file_size);
         const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, header, file_size, false);
@@ -14415,9 +14433,7 @@ pub const NativeFile = struct {
         // indexed_reclamation (and the identity namespace) are final: the
         // magic bytes and reader_epoch_namespace this function just set
         // must land on disk, since nothing else here rewrites the header.
-        var header_buf: [header_size]u8 = undefined;
-        encodeHeader(&header_buf, self.header);
-        try self.file.writePositionalAll(self.runtimeIo(), &header_buf, 0);
+        try self.writeDiskHeader(self.header);
         var pages = try self.pageAllocatorFromFreeMap(self.activeCheckpoint());
         defer pages.deinit();
         var checkpoint = self.activeCheckpoint();
@@ -19755,6 +19771,7 @@ pub const NativeFile = struct {
     }
 
     fn prepareCompactImage(self: *NativeFile, destination: []const u8, snapshot_sequence: ?u64, cancel: ?*const maintenance.CancelToken) !VacuumImage {
+        if (self.page_cipher != null) return error.EncryptedLiteCompactionUnsupported;
         if (cancel) |token| try token.check();
 
         const io = self.runtimeIo();
@@ -20153,7 +20170,7 @@ pub const NativeFile = struct {
             } else {
                 try self.copySnapshotRange(out_file, buffer, 0, snapshot_size, cancel);
             }
-            var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
+            var destination = NativeFile{ .allocator = self.allocator, .io_impl = undefined, .borrowed_io = io, .path = @constCast(dest_path), .file = out_file, .page_cipher = self.page_cipher, .header = self.header, .no_sync = false, .page_cache_enabled = .init(false) };
             defer destination.page_cache.deinit(self.allocator);
             // See `copyExternalValue`'s matching comment: `destination` never
             // closes, so its manifest tracking state (populated by the
@@ -24551,7 +24568,7 @@ pub const NativeFile = struct {
         // `redo_folded_through` stamp. Debug-only: a real decode plus a
         // full-struct comparison on every durable publish is not free.
         if (builtin.mode == .debug) {
-            const written = decodeCheckpointSlotPage(slot_page) catch |err|
+            const written = decodeDiskSlot(self.page_cipher, slot_page, next_slot) catch |err|
                 std.debug.panic("lite: durable publish wrote an undecodable checkpoint slot: {s}", .{@errorName(err)});
             std.debug.assert(std.meta.eql(written, self.header.checkpoints[next_slot]));
         }
@@ -24730,9 +24747,7 @@ pub const NativeFile = struct {
         // The free-map seal binds the checkpoint, not the namespace, so it
         // stays valid without re-stamping (`allocatorRootBinding`).
         const next = self.header;
-        var encoded: [header_size]u8 = undefined;
-        encodeHeader(&encoded, next);
-        try self.file.writePositionalAll(self.runtimeIo(), &encoded, 0);
+        try self.writeDiskHeader(next);
         self.header = next;
         self.last_synced_header = null;
         self.allocator_verification_base = null;
@@ -24781,6 +24796,7 @@ pub const NativeFile = struct {
     /// The supplied destination is the canonical path captured by staging.
     pub fn replaceWithPreparedGenerationAt(self: *NativeFile, prepared: *NativeFile, canonical_destination: ?[]const u8) !GenerationPublicationOutcome {
         if (self.read_only or prepared.read_only) return error.ReadOnly;
+        if (self.page_cipher != null or prepared.page_cipher != null) return error.EncryptedLiteCompactionUnsupported;
         if (std.mem.eql(u8, self.path, prepared.path) or self.sameDataFile(prepared)) return error.InvalidNativeSnapshotPath;
 
         const io = self.runtimeIo();
@@ -26736,12 +26752,16 @@ fn loadCheckpointSlot(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io
     var buf: [max_page_size]u8 = undefined;
     const read = file.readPositionalAll(io, buf[0..page_size], offset) catch return .{ .page_count = 0 };
     if (read != page_size) return .{ .page_count = 0 };
+    return decodeDiskSlot(cipher, buf[0..page_size], index) catch .{ .page_count = 0 };
+}
+
+fn decodeDiskSlot(cipher: ?*const redo_log.FileCipher, page: []u8, index: u8) !CheckpointSlot {
     if (cipher) |key| {
-        const payload = page_size - redo_log.FileCipher.overhead;
-        key.openAt(slot_domain, offset, &[0]u8{}, buf[0..page_size], buf[0..payload]) catch return .{ .page_count = 0 };
-        @memset(buf[payload..page_size], 0);
+        const payload = page.len - redo_log.FileCipher.overhead;
+        try key.openAt(slot_domain, slotPhysicalPage(index) * @as(u64, page.len), &[0]u8{}, page, page[0..payload]);
+        @memset(page[payload..], 0);
     }
-    return decodeCheckpointSlotPage(buf[0..page_size]) catch .{ .page_count = 0 };
+    return decodeCheckpointSlotPage(page);
 }
 
 fn loadCheckpointSlots(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, page_size: u32, file_size: u64) [checkpoint_slot_count]CheckpointSlot {
@@ -45065,7 +45085,8 @@ test "lite encrypted backing pages preserve page alignment and authenticate coal
     defer cipher.deinit();
     var file = try NativeFile.createWithIo(a, io, path, .{});
     defer file.close();
-    file.page_cipher = &cipher;
+    file.page_cipher = try a.create(redo_log.FileCipher);
+    file.page_cipher.?.* = cipher;
     const size: usize = file.header.page_size;
     try std.testing.expectEqual(size - page_header_size - redo_log.FileCipher.overhead, file.maxPagePayloadBytes());
 
@@ -45227,6 +45248,71 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
     var clear: [header_size]u8 = undefined;
     encodeHeader(&clear, header);
     try std.testing.expectError(error.UnsupportedNativeFormatVersion, ProtectedHeader.unlock(a, provider.provider(), &clear));
+}
+
+test "lite encrypted native checkpoint file creates reopens commits and exports a protected snapshot" {
+    for ([_]bool{ false, true }) |indexed| try testEncryptedCheckpointLifecycle(indexed);
+}
+
+fn testEncryptedCheckpointLifecycle(indexed: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "documents.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "offline-keys");
+    defer a.free(key_path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    try tmp.dir.writeFile(io, .{ .sub_path = "offline-keys", .data = "{\"active\":\"offline\",\"keys\":[{\"id\":\"offline\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}" });
+    const id = "confidential document identifier";
+    const marker = "confidential document contents";
+    const contents = try a.alloc(u8, marker.len * 550);
+    defer a.free(contents);
+    for (0..550) |i| @memcpy(contents[i * marker.len ..][0..marker.len], marker);
+    const segment = "derived private index segments";
+    const artifact = try a.alloc(u8, segment.len * 240);
+    defer a.free(artifact);
+    for (0..240) |i| @memcpy(artifact[i * segment.len ..][0..segment.len], segment);
+    {
+        var writer = try NativeFile.createWithIo(a, io, path, .{ .indexed_reclamation = indexed, .file_key_provider = ring.provider() });
+        defer writer.close();
+        try writer.putDocument("first", "retained across reopen");
+    }
+    {
+        var writer = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider() });
+        defer writer.close();
+        try writer.putDocument(id, contents);
+        try writer.putIndexCatalogRecord("private index id", artifact);
+    }
+    const raw_file = try tmp.dir.readFileAlloc(io, "documents.aflite", a, .limited(1 << 22));
+    defer a.free(raw_file);
+    try std.testing.expect(std.mem.indexOf(u8, raw_file, id) == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_file, marker) == null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_file, "derived private index segments") == null);
+    try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.openWithIo(a, io, path, .{ .read_only = true }));
+    var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = ring.provider(), .pin_read_checkpoint = true });
+    defer reader.close();
+    const value = (try reader.getDocumentAlloc(a, id)).?;
+    defer a.free(value);
+    try std.testing.expectEqualStrings(contents, value);
+    const snapshot = try testPath(a, tmp, "snapshot.aflite");
+    defer a.free(snapshot);
+    _ = try reader.copyStableSnapshotToPath(snapshot, false);
+    try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.openWithIo(a, io, snapshot, .{ .read_only = true }));
+    var snapshot_reader = try NativeFile.openWithIo(a, io, snapshot, .{ .read_only = true, .file_key_provider = ring.provider() });
+    defer snapshot_reader.close();
+    const saved = (try snapshot_reader.getDocumentAlloc(a, id)).?;
+    defer a.free(saved);
+    try std.testing.expectEqualStrings(contents, saved);
+    const first = (try snapshot_reader.getDocumentAlloc(a, "first")).?;
+    defer a.free(first);
+    try std.testing.expectEqualStrings("retained across reopen", first);
+    const index_record = (try snapshot_reader.getIndexCatalogRecordAlloc(a, "private index id")).?;
+    defer a.free(index_record);
+    try std.testing.expectEqualStrings(artifact, index_record);
+    try tmp.dir.writeFile(io, .{ .sub_path = "offline-keys", .data = "{\"active\":\"offline\",\"keys\":[{\"id\":\"offline\",\"key\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}" });
+    try std.testing.expectError(error.CorruptInput, NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = ring.provider() }));
 }
 
 test "lite encrypted checkpoint recovery authenticates slot ownership and manifest pages" {
