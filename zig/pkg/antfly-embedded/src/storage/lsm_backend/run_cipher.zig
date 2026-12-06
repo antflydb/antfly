@@ -1,0 +1,243 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Immutable sorted runs. The table encoder patches two words in its first
+//! 20 bytes at finish. Keep that prefix in the authenticated footer so even
+//! those patches require no seek, second encryption or plaintext scratch.
+const std = @import("std");
+const Source = @import("../../segment_source.zig").Source;
+const storage_io = @import("storage_io.zig");
+const table = @import("../lsm/table_file.zig");
+const Aead = std.crypto.aead.aes_gcm.Aes256Gcm;
+const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+const Key = [Aead.key_length]u8;
+const Salt = [32]u8;
+const prefix_len = 20;
+pub const block_len = 4096;
+pub const batch_blocks = (256 * 1024) / block_len;
+const stride = block_len + Aead.tag_length;
+const footer_len = 48 + prefix_len + Aead.tag_length;
+const magic = "AFSR";
+const footer_slot = std.math.maxInt(u64);
+
+pub const Protection = struct {
+    key: Key,
+    io: std.Io,
+
+    pub fn initForStore(io: std.Io, table_key: *const Key, store_id: [16]u8) Protection {
+        var mac = Hmac.init(table_key);
+        mac.update("antfly/directory-runs/store-key/v1");
+        mac.update(&store_id);
+        var result: Protection = .{ .io = io, .key = undefined };
+        mac.final(&result.key);
+        return result;
+    }
+
+    fn fileKey(self: *const Protection, run_id: u64, salt: *const Salt) Key {
+        var mac = Hmac.init(&self.key);
+        mac.update("antfly/directory-runs/publication/v1");
+        var id: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id, run_id, .little);
+        mac.update(&id);
+        mac.update(salt);
+        var result: Key = undefined;
+        mac.final(&result);
+        return result;
+    }
+
+    pub fn deinit(self: *Protection) void {
+        std.crypto.secureZero(u8, &self.key);
+    }
+};
+
+fn nonce(slot: u64) [Aead.nonce_length]u8 {
+    var result: [Aead.nonce_length]u8 = @splat(0);
+    std.mem.writeInt(u64, result[4..], slot, .little);
+    return result;
+}
+
+pub fn physicalSize(logical: u64) !u64 {
+    const body = logical -| prefix_len;
+    const blocks = try std.math.divCeil(u64, body, block_len);
+    const tags = try std.math.mul(u64, blocks, Aead.tag_length);
+    return std.math.add(u64, try std.math.add(u64, body, tags), footer_len);
+}
+
+pub const Writer = struct {
+    destination: *storage_io.AtomicWriteSink,
+    key: Key,
+    salt: Salt,
+    prefix: [prefix_len]u8 = @splat(0),
+    // Encrypt directly in the output batch. Filesystem writes remain large
+    // even though a point query only needs to authenticate a 4 KiB page.
+    buffer: [batch_blocks * stride]u8 = undefined,
+    ready: usize = 0,
+    length: usize = 0,
+    slot: u64 = 0,
+    used: usize = 0,
+    sealed: bool = false,
+
+    pub fn init(self: *Writer, destination: *storage_io.AtomicWriteSink, protection: *const Protection, id: u64) !void {
+        var salt: Salt = undefined;
+        try protection.io.randomSecure(&salt);
+        self.* = .{ .key = protection.fileKey(id, &salt), .salt = salt, .destination = destination };
+    }
+
+    pub fn deinit(self: *Writer) void {
+        std.crypto.secureZero(u8, &self.key);
+        std.crypto.secureZero(u8, &self.prefix);
+        std.crypto.secureZero(u8, self.buffer[self.ready..][0..self.used]);
+    }
+
+    pub fn sink(self: *Writer) table.TableSink {
+        return .{ .ptr = self, .vtable = &.{ .len = len, .append_slice = append, .append_byte = appendByte, .write_at = patch } };
+    }
+
+    fn len(raw: *anyopaque) usize {
+        const self: *Writer = @ptrCast(@alignCast(raw));
+        return self.length;
+    }
+
+    fn writeBatch(self: *Writer) !void {
+        if (self.ready == 0) return;
+        try self.destination.appendSlice(self.buffer[0..self.ready]);
+        self.ready = 0;
+    }
+
+    fn sealPage(self: *Writer) !void {
+        if (self.used == 0) return;
+        const page = self.buffer[self.ready..];
+        const data = page[0..self.used];
+        Aead.encrypt(data, page[self.used..][0..Aead.tag_length], data, "", nonce(self.slot), self.key);
+        self.ready += self.used + Aead.tag_length;
+        self.slot += 1;
+        self.used = 0;
+        if (self.ready == self.buffer.len) try self.writeBatch();
+    }
+
+    fn append(raw: *anyopaque, input: []const u8) !void {
+        const self: *Writer = @ptrCast(@alignCast(raw));
+        if (self.sealed) return error.InvalidTableFile;
+        // An uncertain partial write consumes its nonce. Only abort may follow.
+        errdefer self.sealed = true;
+        const next_len = try std.math.add(usize, self.length, input.len);
+        const n = @min(prefix_len -| self.length, input.len);
+        if (n != 0) @memcpy(self.prefix[self.length..][0..n], input[0..n]);
+        var remaining = input[n..];
+        while (remaining.len != 0) {
+            const count = @min(remaining.len, block_len - self.used);
+            @memcpy(self.buffer[self.ready + self.used ..][0..count], remaining[0..count]);
+            self.used += count;
+            remaining = remaining[count..];
+            if (self.used == block_len) try self.sealPage();
+        }
+        self.length = next_len;
+    }
+
+    fn appendByte(raw: *anyopaque, byte: u8) !void {
+        try append(raw, &.{byte});
+    }
+
+    fn patch(raw: *anyopaque, offset: usize, bytes: []const u8) !void {
+        const self: *Writer = @ptrCast(@alignCast(raw));
+        if (self.sealed) return error.InvalidTableFile;
+        const limit = @min(prefix_len, self.length);
+        if (offset > limit or bytes.len > limit - offset) return error.InvalidAtomicWriteOffset;
+        @memcpy(self.prefix[offset..][0..bytes.len], bytes);
+    }
+
+    pub fn finish(self: *Writer) !void {
+        if (self.sealed) return error.InvalidTableFile;
+        self.sealed = true;
+        try self.sealPage();
+        try self.writeBatch();
+        var footer: [footer_len]u8 = undefined;
+        footer[0..4].* = magic.*;
+        std.mem.writeInt(u16, footer[4..6], 1, .little);
+        std.mem.writeInt(u16, footer[6..8], block_len, .little);
+        footer[8..40].* = self.salt;
+        std.mem.writeInt(u64, footer[40..48], self.length, .little);
+        Aead.encrypt(footer[48..][0..prefix_len], footer[48 + prefix_len ..], &self.prefix, footer[0..48], nonce(footer_slot), self.key);
+        try self.destination.appendSlice(&footer);
+    }
+};
+
+/// Immutable after open. Concurrent reads have independent scratch and each
+/// read checks the entire tag of every block it touches.
+pub const Reader = struct {
+    // Borrow the same pinned ciphertext generation for the entire reader lifetime.
+    source: Source,
+    key: Key,
+    prefix: [prefix_len]u8,
+    length: u64,
+
+    pub fn open(source: Source, protection: *const Protection, id: u64) !Reader {
+        if (source.len() < footer_len) return error.InvalidTableFile;
+        var footer: [footer_len]u8 = undefined;
+        try source.readInto(source.len() - footer_len, &footer);
+        if (!std.mem.eql(u8, footer[0..4], magic)) return error.InvalidTableFile;
+        if (std.mem.readInt(u16, footer[4..6], .little) != 1 or
+            std.mem.readInt(u16, footer[6..8], .little) != block_len) return error.UnsupportedVersion;
+        var self: Reader = .{ .source = source, .key = protection.fileKey(id, footer[8..40]), .length = std.mem.readInt(u64, footer[40..48], .little), .prefix = undefined };
+        errdefer self.deinit();
+        try Aead.decrypt(&self.prefix, footer[48..][0..prefix_len], footer[48 + prefix_len ..].*, footer[0..48], nonce(footer_slot), self.key);
+        if (try physicalSize(self.length) != source.len()) return error.InvalidTableFile;
+        return self;
+    }
+
+    pub fn deinit(self: *Reader) void {
+        std.crypto.secureZero(u8, &self.key);
+        std.crypto.secureZero(u8, &self.prefix);
+    }
+
+    pub fn readInto(self: *const Reader, offset: u64, out: []u8) !void {
+        if (offset > self.length or out.len > self.length - offset) return error.EndOfStream;
+        if (out.len == 0) return;
+        errdefer std.crypto.secureZero(u8, out);
+        const n: usize = @intCast(@min(prefix_len -| offset, out.len));
+        if (n != 0) @memcpy(out[0..n], self.prefix[@intCast(offset)..][0..n]);
+        if (n == out.len) return;
+        var scratch: [stride]u8 = undefined;
+        var plaintext_used: usize = 0;
+        defer std.crypto.secureZero(u8, scratch[0..plaintext_used]);
+        var done = n;
+        while (done < out.len) {
+            const body_offset = offset + done - prefix_len;
+            const slot = body_offset / block_len;
+            const within: usize = @intCast(body_offset % block_len);
+            const size: usize = @intCast(@min(block_len, self.length - prefix_len - slot * block_len));
+            const start = slot * stride;
+            const wire_len = size + Aead.tag_length;
+            const wire = switch (self.source) {
+                .contiguous => |mapped| mapped[@intCast(start)..][0..wire_len],
+                .ranges => blk: {
+                    try self.source.readInto(start, scratch[0..wire_len]);
+                    break :blk scratch[0..wire_len];
+                },
+            };
+            const take = @min(out.len - done, size - within);
+            const target = out[done..][0..take];
+            if (take == size) {
+                // Full pages decrypt straight into the caller's result.
+                try Aead.decrypt(target, wire[0..size], wire[size..][0..Aead.tag_length].*, "", nonce(slot), self.key);
+            } else {
+                plaintext_used = @max(plaintext_used, size);
+                try Aead.decrypt(scratch[0..size], wire[0..size], wire[size..][0..Aead.tag_length].*, "", nonce(slot), self.key);
+                @memcpy(target, scratch[within..][0..take]);
+            }
+            done += take;
+        }
+    }
+};

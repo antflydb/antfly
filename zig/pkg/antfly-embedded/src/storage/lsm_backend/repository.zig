@@ -23,6 +23,9 @@ const lsm_table_file = @import("../lsm/table_file.zig");
 const resource_manager_mod = @import("../resource_manager.zig");
 const state_mod = @import("state.zig");
 const storage_io = @import("storage_io.zig");
+const segments = @import("../../segment_source.zig");
+const run_cipher = @import("run_cipher.zig");
+pub const RunProtection = run_cipher.Protection;
 pub const manifest_set = @import("manifest_set.zig");
 pub const ObsoleteLedger = @import("obsolete_ledger.zig").Ledger;
 
@@ -1641,15 +1644,18 @@ pub fn loadRunFooterWithStorage(
     );
     defer trailer.deinit(allocator);
 
-    const file_size = trailer.file_size;
+    return decodeRunFooter(trailer.file_size, trailer.bytes);
+}
+
+fn decodeRunFooter(file_size: u64, bytes: []const u8) !lsm_table_file.Footer {
     if (file_size > max_run_file_read_bytes) return error.FileTooBig;
     if (file_size < lsm_table_file.header_len + lsm_table_file.footer_len)
         return error.InvalidTableFile;
 
     const footer_offset_u64 = file_size - lsm_table_file.footer_len;
-    if (!lsm_table_file.hasFooterMagic(trailer.bytes)) return error.UnsupportedVersion;
+    if (!lsm_table_file.hasFooterMagic(bytes)) return error.UnsupportedVersion;
 
-    const footer = try lsm_table_file.decodeFooterBytes(trailer.bytes);
+    const footer = try lsm_table_file.decodeFooterBytes(bytes);
     const footer_offset: usize = @intCast(footer_offset_u64);
     if (footer.metadata_offset > footer_offset or
         footer.metadata_len != footer_offset - footer.metadata_offset)
@@ -1658,6 +1664,43 @@ pub fn loadRunFooterWithStorage(
     }
     return footer;
 }
+
+/// Pins one native run generation, including across rename and unlink. Only
+/// ciphertext is mapped. The table index and point reads decrypt on demand.
+pub const ProtectedRunFile = struct {
+    artifact: segments.MappedArtifact,
+    reader: run_cipher.Reader,
+
+    pub fn open(storage: storage_io.Storage, allocator: Allocator, root: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
+        const path = try runPath(allocator, root, id);
+        defer allocator.free(path);
+        var artifact = try storage.mapDirectImmutableArtifact(allocator, path);
+        errdefer artifact.deinit();
+        if (artifact.bytes.len > max_run_file_read_bytes) return error.FileTooBig;
+        const reader = try run_cipher.Reader.open(.{ .contiguous = artifact.bytes }, protection, id);
+        return .{ .artifact = artifact, .reader = reader };
+    }
+
+    pub fn deinit(self: *ProtectedRunFile) void {
+        self.reader.deinit();
+        self.artifact.deinit();
+    }
+
+    pub fn readInto(self: *const ProtectedRunFile, offset: u64, out: []u8) !void {
+        return self.reader.readInto(offset, out);
+    }
+
+    pub fn loadIndex(self: *const ProtectedRunFile, allocator: Allocator) !lsm_table_file.TableIndex {
+        var bytes: [lsm_table_file.footer_len]u8 = undefined;
+        if (self.reader.length < bytes.len) return error.InvalidTableFile;
+        try self.readInto(self.reader.length - bytes.len, &bytes);
+        const footer = try decodeRunFooter(self.reader.length, &bytes);
+        const metadata = try allocator.alloc(u8, footer.metadata_len);
+        defer allocator.free(metadata);
+        try self.readInto(footer.metadata_offset, metadata);
+        return lsm_table_file.decodeIndexFromFooterAlloc(allocator, footer, metadata);
+    }
+};
 
 /// Validate the checksummed manifest's exact physical run size during mount.
 /// This preserves lazy table I/O while ensuring an oversized run is rejected
@@ -1945,7 +1988,10 @@ pub const StreamingRunFileWriter = struct {
     path: []u8 = &.{},
     writer: storage_io.AtomicWriteSink = undefined,
     writer_active: bool = false,
-    adapter: BufferedAtomicTableSink = undefined,
+    adapter: union(enum) {
+        plain: BufferedAtomicTableSink,
+        protected: *run_cipher.Writer,
+    } = undefined,
     adapter_active: bool = false,
     sink: lsm_table_file.TableSink = undefined,
     encoder: lsm_table_file.StreamingEncoder = undefined,
@@ -1969,10 +2015,28 @@ pub const StreamingRunFileWriter = struct {
         resource_manager: ?*resource_manager_mod.ResourceManager,
         cache_intent: storage_io.AtomicWriteCacheIntent,
     ) !void {
+        return self.initWithProtection(storage, allocator, root_dir, run_id, expected_entries, max_file_bytes, bloom_config, compression_policy, prefix_extractor, resource_manager, cache_intent, null);
+    }
+
+    pub fn initWithProtection(
+        self: *StreamingRunFileWriter,
+        storage: storage_io.Storage,
+        allocator: Allocator,
+        root_dir: []const u8,
+        run_id: u64,
+        expected_entries: usize,
+        max_file_bytes: usize,
+        bloom_config: bloom.Config,
+        compression_policy: lsm_table_file.CompressionPolicy,
+        prefix_extractor: lsm_table_file.PrefixExtractor,
+        resource_manager: ?*resource_manager_mod.ResourceManager,
+        cache_intent: storage_io.AtomicWriteCacheIntent,
+        protection: ?*const RunProtection,
+    ) !void {
         self.* = .{
             .allocator = allocator,
             .resource_manager = resource_manager,
-            .max_file_bytes = max_file_bytes,
+            .max_file_bytes = if (protection != null) @min(max_file_bytes, max_run_file_read_bytes) else max_file_bytes,
         };
         try ensureOpenDirsWithStorage(storage, root_dir);
         self.path = try runPath(allocator, root_dir, run_id);
@@ -1989,14 +2053,18 @@ pub const StreamingRunFileWriter = struct {
             self.writer_active = false;
         }
 
-        self.adapter = try BufferedAtomicTableSink.init(allocator, &self.writer);
-        self.adapter_active = true;
-        errdefer {
-            self.adapter.deinit();
-            self.adapter_active = false;
+        if (protection) |scope| {
+            const cipher = try allocator.create(run_cipher.Writer);
+            errdefer allocator.destroy(cipher);
+            try cipher.init(&self.writer, scope, run_id);
+            self.adapter = .{ .protected = cipher };
+            self.sink = cipher.sink();
+        } else {
+            self.adapter = .{ .plain = try BufferedAtomicTableSink.init(allocator, &self.writer) };
+            self.sink = self.adapter.plain.sink();
         }
-
-        self.sink = self.adapter.sink();
+        self.adapter_active = true;
+        errdefer self.releaseAdapter();
         self.encoder = try lsm_table_file.StreamingEncoder.init(allocator, &self.sink, expected_entries, .{
             .block_compression = compression_policy,
             .prefix_extractor = prefix_extractor,
@@ -2012,10 +2080,7 @@ pub const StreamingRunFileWriter = struct {
             self.encoder.deinit();
             self.encoder_active = false;
         }
-        if (self.adapter_active) {
-            self.adapter.deinit();
-            self.adapter_active = false;
-        }
+        if (self.adapter_active) self.releaseAdapter();
         if (self.writer_active) {
             self.writer.abort();
             self.writer_active = false;
@@ -2027,36 +2092,58 @@ pub const StreamingRunFileWriter = struct {
         self.* = undefined;
     }
 
+    fn releaseAdapter(self: *StreamingRunFileWriter) void {
+        switch (self.adapter) {
+            .plain => |*plain| plain.deinit(),
+            .protected => |cipher| {
+                cipher.deinit();
+                self.allocator.destroy(cipher);
+            },
+        }
+        self.adapter_active = false;
+    }
+
+    fn physicalSize(self: *const StreamingRunFileWriter, logical: usize) !u64 {
+        return switch (self.adapter) {
+            .plain => logical,
+            .protected => try run_cipher.physicalSize(logical),
+        };
+    }
+
     pub fn appendEntry(self: *StreamingRunFileWriter, entry: lsm_table_file.Entry) !void {
         try self.encoder.appendEntry(entry);
         self.observeBuilderWorkingSet(false);
     }
 
     pub fn canAppendEntry(self: *const StreamingRunFileWriter, entry: lsm_table_file.Entry) bool {
-        return (self.encoder.encodedSizeUpperBoundAfterEntry(entry) catch return false) <= self.max_file_bytes;
+        const bound = self.encoder.encodedSizeUpperBoundAfterEntry(entry) catch return false;
+        return (self.physicalSize(bound) catch return false) <= self.max_file_bytes;
     }
 
     pub fn finish(self: *StreamingRunFileWriter) !PersistedStreamingRunFile {
         self.observeBuilderWorkingSet(true);
         var encoded = try self.encoder.finish();
         errdefer encoded.filter.deinit(self.allocator);
-        if (encoded.size_bytes > self.max_file_bytes) return error.TableFileTooLarge;
+        const physical = try self.physicalSize(encoded.size_bytes);
+        if (physical > self.max_file_bytes) return error.TableFileTooLarge;
         self.observeBuilderWorkingSet(true);
         self.encoder_active = false;
         self.encoder.deinit();
         self.observeBuilderWorkingSet(true);
-        try self.adapter.flush();
+        switch (self.adapter) {
+            .plain => |*plain| try plain.flush(),
+            .protected => |cipher| try cipher.finish(),
+        }
         self.writer_active = false;
         try self.writer.finish();
-        self.adapter.deinit();
-        self.adapter_active = false;
+        self.releaseAdapter();
         self.releaseBuilderWorkingSet();
 
         const path = self.path;
         self.path = &.{};
         return .{
             .path = path,
-            .size_bytes = @intCast(encoded.size_bytes),
+            .size_bytes = physical,
             .entry_count = encoded.entry_count,
             .compression_stats = encoded.compression_stats,
             .filter = encoded.filter,
@@ -2075,7 +2162,10 @@ pub const StreamingRunFileWriter = struct {
 
     fn builderWorkingSetBytes(self: *const StreamingRunFileWriter) u64 {
         var bytes: u64 = 0;
-        if (self.adapter_active) bytes +|= self.adapter.buffer.len;
+        if (self.adapter_active) bytes +|= switch (self.adapter) {
+            .plain => |plain| plain.buffer.len,
+            .protected => @sizeOf(run_cipher.Writer),
+        };
         if (self.encoder_active) bytes +|= self.encoder.workingSetBytes();
         return bytes;
     }
@@ -2483,4 +2573,298 @@ test "repository table builder peak stays below whole-run logical payload" {
     try std.testing.expect(builder_stats.peak_bytes >= table_write_buffer_size);
     try std.testing.expect(builder_stats.peak_bytes < logical_payload_bytes / 2);
     try std.testing.expect(run.size_bytes > logical_payload_bytes);
+}
+
+test "protected sorted run streams real table keys and values and pins its generation" {
+    const a = std.testing.allocator;
+    var native = try storage_io.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var path_buf: [256]u8 = undefined;
+    const path_z = tmpPath(&path_buf, "protected-run");
+    defer cleanupTmp(path_z);
+    const root = std.mem.span(path_z);
+    var protection = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(2));
+    defer protection.deinit();
+    var value: [8192]u8 = undefined;
+    const secret = "patient-private-notes";
+    const path = try runPath(a, root, 42);
+    defer a.free(path);
+    var previous: ?ProtectedRunFile = null;
+    defer if (previous) |*old| old.deinit();
+    for (0..2) |generation| {
+        @memset(&value, @intCast('a' + generation));
+        @memcpy(value[0..secret.len], secret);
+        var writer: StreamingRunFileWriter = undefined;
+        try writer.initWithProtection(storage, a, root, 42, 48, max_run_file_read_bytes, .{}, .none, .none, null, .cold_sequential, &protection);
+        defer writer.deinit();
+        for (0..48) |i| {
+            var key_buf: [40]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "patient-secret-key-{d:0>3}", .{i});
+            try writer.appendEntry(.{ .namespace_name = "sensitive-namespace", .key = key, .value = &value });
+        }
+        var persisted = try writer.finish();
+        defer a.free(persisted.path);
+        defer persisted.filter.deinit(a);
+        const raw = try storage.readFileAlloc(a, path, max_run_file_read_bytes);
+        defer a.free(raw);
+        try std.testing.expectEqual(persisted.size_bytes, raw.len);
+        for ([_][]const u8{ "patient-secret-key-", secret, "sensitive-namespace", lsm_table_file.footer_magic }) |marker|
+            try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+        try std.testing.expectError(error.UnsupportedVersion, loadRunFooterWithStorage(storage, a, path));
+        var wrong = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(3));
+        defer wrong.deinit();
+        try std.testing.expectError(error.AuthenticationFailed, ProtectedRunFile.open(storage, a, root, 42, &wrong));
+        var file = try ProtectedRunFile.open(storage, a, root, 42, &protection);
+        defer if (generation != 0) file.deinit();
+        if (generation == 0) previous = file;
+        var index = try file.loadIndex(a);
+        defer index.deinit(a);
+        const key = "patient-secret-key-023";
+        const block = index.findBlockIndex("sensitive-namespace", key) orelse return error.NotFound;
+        const window = index.blockWindow(block);
+        const bytes = try a.alloc(u8, window.physicalLen());
+        defer a.free(bytes);
+        const offset = lsm_table_file.header_len + window.physicalRelativeOffset();
+        try file.readInto(offset, bytes);
+        const found = (try lsm_table_file.findExactEntryInBlock(&index, bytes, block, "sensitive-namespace", key)).?;
+        try std.testing.expectEqualSlices(u8, &value, found.entry.value);
+        if (generation != 0) {
+            try previous.?.readInto(offset, bytes);
+            const old = (try lsm_table_file.findExactEntryInBlock(&index, bytes, block, "sensitive-namespace", key)).?;
+            try std.testing.expectEqual(@as(u8, 'a'), old.entry.value[secret.len]);
+        }
+    }
+}
+
+test "protected sorted run validates publication identity and bounds physical range traffic" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(7), @splat(4));
+    defer scope.deinit();
+    const Counting = struct {
+        wire: []const u8,
+        reads: usize = 0,
+        bytes: usize = 0,
+        fn read(raw: *anyopaque, offset: u64, out: []u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            @memcpy(out, self.wire[@intCast(offset)..][0..out.len]);
+            self.reads += 1;
+            self.bytes += out.len;
+        }
+        fn close(_: *anyopaque) void {}
+        fn source(self: *@This()) segments.Source {
+            return .{ .ranges = .{ .ptr = self, .length = self.wire.len, .read_into = read, .close = close } };
+        }
+    };
+    const b = run_cipher.block_len;
+    const prefix = lsm_table_file.header_len;
+    const data = try a.alloc(u8, 8 * b + prefix + 5);
+    defer a.free(data);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i ^ (i / b));
+    const keep = try a.dupe(u8, data);
+    defer a.free(keep);
+    const path = "/candidate";
+    for ([_]usize{ 0, 1, prefix - 1, prefix, prefix + 1, prefix + b - 1, prefix + b, prefix + b + 1, data.len }) |size| {
+        var dest = try storage.beginAtomicWrite(a, path);
+        var owned = true;
+        defer if (owned) dest.abort();
+        var writer: run_cipher.Writer = undefined;
+        try writer.init(&dest, &scope, 9);
+        defer writer.deinit();
+        var sink = writer.sink();
+        try sink.appendSlice(data[0 .. size / 2]);
+        try sink.appendSlice(data[size / 2 .. size]);
+        if (size >= prefix) {
+            try sink.writeAt(3, "done");
+            @memcpy(keep[3..7], "done");
+            try std.testing.expectError(error.InvalidAtomicWriteOffset, sink.writeAt(prefix, "x"));
+        }
+        try writer.finish();
+        try std.testing.expectError(error.InvalidTableFile, sink.appendByte(0));
+        owned = false;
+        try dest.finish();
+        const bytes = try storage.readFileAlloc(a, path, data.len + 512);
+        defer a.free(bytes);
+        try std.testing.expectEqual(try run_cipher.physicalSize(size), bytes.len);
+        var counts = Counting{ .wire = bytes };
+        const source = counts.source();
+        var reader = try run_cipher.Reader.open(source, &scope, 9);
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(usize, 1), counts.reads);
+        try std.testing.expectEqual(try run_cipher.physicalSize(0), counts.bytes);
+        const actual = try a.alloc(u8, size);
+        defer a.free(actual);
+        try reader.readInto(0, actual);
+        try std.testing.expectEqualSlices(u8, keep[0..size], actual);
+        try reader.readInto(size, &.{});
+        try std.testing.expectError(error.EndOfStream, reader.readInto(size + 1, &.{}));
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(source, &scope, 10));
+        if (size != data.len) continue;
+
+        counts.bytes = 0;
+        counts.reads = 0;
+        var one: [1]u8 = undefined;
+        try reader.readInto(prefix + 5 * b + 2, &one);
+        try std.testing.expectEqual(data[prefix + 5 * b + 2], one[0]);
+        try std.testing.expectEqual(@as(usize, 1), counts.reads);
+        try std.testing.expectEqual(b + 16, counts.bytes);
+        try reader.readInto(3, &one);
+        try std.testing.expectEqual(@as(usize, 1), counts.reads);
+
+        const stride = b + 16;
+        std.mem.swap([stride]u8, bytes[0..stride], bytes[stride..][0..stride]);
+        try std.testing.expectError(error.AuthenticationFailed, reader.readInto(prefix, &one));
+        try std.testing.expectEqual(@as(u8, 0), one[0]);
+        std.mem.swap([stride]u8, bytes[0..stride], bytes[stride..][0..stride]);
+        bytes[2 * stride - 1] ^= 1;
+        const crossing = actual[0 .. b + 1];
+        @memset(crossing, 0xaa);
+        try std.testing.expectError(error.AuthenticationFailed, reader.readInto(prefix, crossing));
+        try std.testing.expect(std.mem.allEqual(u8, crossing, 0));
+        bytes[2 * stride - 1] ^= 1;
+
+        bytes[bytes.len - 1] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(source, &scope, 9));
+        bytes[bytes.len - 1] ^= 1;
+        // Keep a valid trailer but drop a body byte. Its authenticated length
+        // must match the physical extent from the pinned source.
+        const footer_len: usize = @intCast(try run_cipher.physicalSize(0));
+        @memmove(bytes[bytes.len - footer_len - 1 ..][0..footer_len], bytes[bytes.len - footer_len ..]);
+        try std.testing.expectError(error.InvalidTableFile, run_cipher.Reader.open(.{ .contiguous = bytes[0 .. bytes.len - 1] }, &scope, 9));
+    }
+}
+
+test "protected sorted run rejects an uncertain append and preserves the published file" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const path = "/existing-run";
+    try storage.writeFileAbsolute(path, "published generation");
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(3));
+    defer scope.deinit();
+
+    const Fault = struct {
+        backing: storage_io.AtomicWriteSink,
+        fn append(raw: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try self.backing.appendSlice(bytes);
+            return error.InjectedWriteFault;
+        }
+        fn len(_: *anyopaque) usize {
+            unreachable;
+        }
+        fn write(_: *anyopaque, _: usize, _: []const u8) !void {
+            unreachable;
+        }
+        fn crc(_: *anyopaque, _: usize) !u32 {
+            unreachable;
+        }
+        fn crcRange(_: *anyopaque, _: usize, _: usize) !u32 {
+            unreachable;
+        }
+        fn finish(_: *anyopaque) !void {
+            unreachable;
+        }
+        fn abort(_: *anyopaque) void {
+            unreachable;
+        }
+        const vtable: storage_io.AtomicWriteSink.VTable = .{
+            .append_slice = append,
+            .len = len,
+            .write_at = write,
+            .crc32_prefix = crc,
+            .crc32_range = crcRange,
+            .finish = finish,
+            .abort = abort,
+        };
+    };
+    {
+        var fault = Fault{ .backing = try storage.beginAtomicWrite(a, path) };
+        defer fault.backing.abort();
+        var dest: storage_io.AtomicWriteSink = .{ .ptr = &fault, .vtable = &Fault.vtable };
+        var writer: run_cipher.Writer = undefined;
+        try writer.init(&dest, &scope, 8);
+        defer writer.deinit();
+        var sink = writer.sink();
+        const page: [run_cipher.block_len]u8 = @splat(42);
+        try sink.appendSlice(page[0..lsm_table_file.header_len]);
+        for (1..run_cipher.batch_blocks) |_| try sink.appendSlice(&page);
+        try std.testing.expectError(error.InjectedWriteFault, sink.appendSlice(&page));
+        try std.testing.expectError(error.InvalidTableFile, sink.appendByte(7));
+        try std.testing.expectError(error.InvalidTableFile, sink.writeAt(0, "x"));
+        try std.testing.expectError(error.InvalidTableFile, writer.finish());
+    }
+    const original = try storage.readFileAlloc(a, path, 128);
+    defer a.free(original);
+    try std.testing.expectEqualStrings("published generation", original);
+}
+
+test "protected sorted run opens the independent AES GCM fixture" {
+    // Generated with Node's OpenSSL-backed aes-256-gcm, HMAC-SHA256, and the
+    // public AFSR layout. The salt is bytes 0..31 and the store/run are 2/42.
+    const hex =
+        "35437c8f2dbd678ad01ba7757fec7ab2cd0e74121f195635f1571994f73e4409ac2e2dbdae895e6564634cb88fddca1f" ++
+        "174f79654146535201000010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
+        "000000005afbc7e9fe9e4a300ba93aaf0af5fddf058d3d9995b618eb2f734311f93e42b0870bf3cc";
+    var wire: [hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&wire, hex);
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(2));
+    defer scope.deinit();
+    var reader = try run_cipher.Reader.open(.{ .contiguous = &wire }, &scope, 42);
+    defer reader.deinit();
+    const expected = "block-header-prefix!Independent AES-GCM sorted-run test.";
+    var actual: [expected.len]u8 = undefined;
+    try reader.readInto(0, &actual);
+    try std.testing.expectEqualStrings(expected, &actual);
+}
+
+test "protected sorted run decodes native compressed blocks and keeps prior file on size rejection" {
+    const a = std.testing.allocator;
+    var native = try storage_io.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var scope = RunProtection.initForStore(std.testing.io, &@splat(3), @splat(4));
+    defer scope.deinit();
+    const value: [8192]u8 = @splat(141);
+    const id = 4;
+    for ([_]bool{ false, true }) |small_cap| {
+        var writer: StreamingRunFileWriter = undefined;
+        try writer.initWithProtection(native.storage(), a, root, id, 96, if (small_cap) 64 else 256 * 1024, .{}, .snappy_adaptive, .first_separator, null, .normal, &scope);
+        defer writer.deinit();
+        for (0..96) |i| {
+            var buf: [20]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buf, "private:{d:0>3}", .{i});
+            try writer.appendEntry(.{ .namespace_name = "table", .key = key, .value = &value });
+        }
+        if (small_cap) {
+            try std.testing.expectError(error.TableFileTooLarge, writer.finish());
+        } else {
+            var saved = try writer.finish();
+            defer saved.filter.deinit(a);
+            defer a.free(saved.path);
+            try std.testing.expect(saved.size_bytes < 96 * value.len / 4);
+        }
+    }
+    var file = try ProtectedRunFile.open(native.storage(), a, root, id, &scope);
+    defer file.deinit();
+    var index = try file.loadIndex(a);
+    defer index.deinit(a);
+    const key = "private:047";
+    const block = index.findBlockIndex("table", key) orelse return error.NotFound;
+    const window = index.blockWindow(block);
+    try std.testing.expect(window.compression != .none);
+    const bytes = try a.alloc(u8, window.physicalLen());
+    defer a.free(bytes);
+    try file.readInto(index.entry_data_start + window.physicalRelativeOffset(), bytes);
+    const decoded = try lsm_table_file.decodeBlockPayloadAlloc(a, window.compression, bytes, window.len, window.checksum);
+    defer a.free(decoded);
+    const entry = (try lsm_table_file.findExactEntryInBlock(&index, decoded, block, "table", key)).?;
+    try std.testing.expectEqualSlices(u8, &value, entry.entry.value);
 }

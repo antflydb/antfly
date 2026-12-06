@@ -388,6 +388,53 @@ filesystem append and sync operations.
   --flush-threshold 100000 --wal-sync-on-commit --wal-protected
 ```
 
+### Immutable directory run files
+
+The directory repository can write a protected sorted run with
+`StreamingRunFileWriter.initWithProtection` and open it with
+`ProtectedRunFile.open`. Selection is currently per repository call. A live
+directory database still requires encrypted volumes. Its normal flush,
+compaction, catalog and snapshot paths need a common policy before an operator
+can select table encryption.
+
+The writer compresses the table before encryption. Keys, values, namespace
+names, Bloom filters and the routing index inside the file all receive the same
+protection. Separate LSM manifests can still contain key bounds and namespaces.
+The file length is visible.
+
+Each publication draws a fresh 256-bit salt. HMAC-SHA-256 derives a store key
+from the caller's table key and store ID, then derives a publication key from
+the store key, run ID and salt. Each 4 KiB page uses AES-256-GCM with its page
+number as the nonce under that publication key. A reserved nonce authenticates
+the footer and encrypts the 20-byte table prefix. The encoder can fill in its
+final entry count and size in that prefix while streaming the rest of the run
+once. The writer batches 64 pages per filesystem write and publishes through
+the storage engine's existing atomic writer. A failed write requires a fresh
+writer and salt.
+
+An open reader pins the ciphertext generation and authenticates its footer and
+physical size. A range read verifies each page it touches. A one-byte body
+read fetches at most 4,112 bytes from a range source. An open does not verify
+unread pages. An earlier complete generation under the same store and run ID
+can still authenticate. Detecting whole-file rollback requires an independent
+trusted generation record. [Sorted-run format](pkg/antfly-embedded/src/storage/lsm_backend/run_cipher.zig)
+· [Repository writer and reader](pkg/antfly-embedded/src/storage/lsm_backend/repository.zig)
+
+In six paired ReleaseFast trials on macOS arm64, each run held 8,192 rows with
+2 KiB values and compression disabled. The protected file occupied 17,185,760
+bytes versus 17,118,816 bytes for the ordinary run, an increase of 0.39%.
+Median time to build and publish was 19.5 ms with encryption and 11.7 ms for
+the ordinary run. Reading and hashing 512 warm 4 KiB ranges took 1.82 ms and
+0.225 ms respectively. Both readers returned identical bytes. These timings
+measure the file layer on one machine. They exclude table queries and KMS
+calls. From `zig/` run the paired benchmark with the following command.
+[Benchmark](pkg/antfly/src/storage_contention_benchmark.zig)
+
+```sh
+zig build lite-native-test -Doptimize=ReleaseFast \
+  '-Dtest-filter=storage contention benchmark protected sorted runs'
+```
+
 ## Delivery and acceptance
 
 1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
