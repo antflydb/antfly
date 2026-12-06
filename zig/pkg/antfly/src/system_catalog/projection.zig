@@ -81,6 +81,14 @@ test "table listing omits control-only store and runtime capabilities for releas
     var listing = try std.json.parseFromSlice(TableListing, a, bytes, .{});
     defer listing.deinit();
     try std.testing.expectEqual(@as(u64, 17), listing.value.stores[0].runtime_statuses[0].doc_count);
+    const report = metadata.StoreStatusReport{ .store_id = 2, .runtime_statuses = &runtime };
+    const current = try std.json.Stringify.valueAlloc(a, report, .{});
+    defer a.free(current);
+    try std.testing.expect(std.mem.indexOf(u8, current, "\"source_authority\"") != null);
+    runtime[0].source_authority = null;
+    const released = try std.json.Stringify.valueAlloc(a, report, .{});
+    defer a.free(released);
+    try std.testing.expect(std.mem.indexOf(u8, released, "\"source_authority\"") == null);
 }
 
 /// Portable primary state, with logical identities and physical topology

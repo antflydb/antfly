@@ -651,16 +651,13 @@ def qualify_rpc(released, coordinator, worker, evidence):
                     ),
                     "two-shard RPC table creation",
                 )
-                swarm.data.batch(
-                    {
-                        "a": {
-                            "device_id": "sensor",
-                            "region": "west",
-                            "observed_at": "2026-11-06T12:01:00Z",
-                            "temperature": 10,
-                        }
-                    }
-                )
+                reading = {
+                    "device_id": "sensor",
+                    "region": "west",
+                    "observed_at": "2026-11-06T12:01:00Z",
+                    "temperature": 10,
+                }
+                swarm.data.batch({"a": reading})
             groups.clear()
             saw_typed_page.clear()
             with Swarm(
@@ -749,7 +746,28 @@ def qualify_rpc(released, coordinator, worker, evidence):
                 assert values == [b"10"], values
                 # These projections are decoded strictly by the released worker.
                 swarm.data.request("GET", "/tables")
-                swarm.data.request("GET", "/tables/upgrade")
+                table_id = int(swarm.data.request("GET", "/tables/upgrade")["table_id"])
+                # A second row proves the coordinator accepted a report from the
+                # restarted worker. A retained pre-upgrade report only saw one.
+                swarm.data.batch(
+                    {"b": {**reading, "device_id": "second", "temperature": 20}}
+                )
+
+                def fresh_status():
+                    url = f"http://127.0.0.1:{ports[0]}/metadata/v1/admin/snapshot"
+                    with urllib.request.urlopen(url, timeout=5) as response:
+                        snapshot = json.load(response)
+                    return (
+                        sum(
+                            group["doc_count"]
+                            for store in snapshot["stores"]
+                            for group in store["runtime_statuses"]
+                            if int(group["table_id"]) == table_id
+                        )
+                        == 2
+                    )
+
+                wait(fresh_status, "fresh worker document counts on metadata")
         finally:
             proxy.shutdown()
             thread.join()

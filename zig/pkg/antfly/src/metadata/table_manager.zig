@@ -1205,6 +1205,23 @@ pub const RuntimeEnrichmentStatusReport = struct {
 };
 
 pub const RuntimeGroupStatusReport = struct {
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "source_authority")) {
+                // A released metadata decoder rejects the key even when null.
+                if (self.source_authority) |authority| {
+                    try writer.objectField(name);
+                    try writer.write(authority);
+                }
+            } else {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
     table_id: u64 = 0,
     table_name: []const u8 = "",
     group_id: u64 = 0,
