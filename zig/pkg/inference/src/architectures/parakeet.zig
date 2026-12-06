@@ -203,13 +203,14 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
         break :blk try cb.relu(conv);
     };
     for (1..config.subsamplingLayers()) |stage| {
-        defer cb.free(hidden);
+        const previous = hidden;
+        defer cb.free(previous);
         const dw_index = 2 + 3 * (stage - 1);
         const dw_w = try w.get("encoder.subsampling.layers.{d}.weight", .{dw_index});
         defer cb.free(dw_w);
         const dw_b = try w.get("encoder.subsampling.layers.{d}.bias", .{dw_index});
         defer cb.free(dw_b);
-        const depthwise = try cb.conv2d(hidden, dw_w, dw_b, 1, channels, channels, height, width, kernel, kernel, stride, stride, padding, padding, channels);
+        const depthwise = try cb.conv2d(previous, dw_w, dw_b, 1, channels, channels, height, width, kernel, kernel, stride, stride, padding, padding, channels);
         defer cb.free(depthwise);
         height = convOut(height, kernel, stride, padding);
         width = convOut(width, kernel, stride, padding);
@@ -390,11 +391,15 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     }
     const channel_major = try cb.primTranspose(glu, &.{ 1, 0 }, &shapeI64(.{ t, d }));
     defer cb.free(channel_major);
-    const depthwise = try cb.conv2d(channel_major, folded.weight, folded.bias, 1, d, d, t, 1, kernel, 1, 1, 1, (kernel - 1) / 2, 0, d);
+    const channel_image = try cb.primReshape(channel_major, &shapeI64(.{ 1, d, t, 1 }));
+    defer cb.free(channel_image);
+    const depthwise = try cb.conv2d(channel_image, folded.weight, folded.bias, 1, d, d, t, 1, kernel, 1, 1, 1, (kernel - 1) / 2, 0, d);
     defer cb.free(depthwise);
     const activated = try cb.silu(depthwise);
     defer cb.free(activated);
-    const time_major = try cb.primTranspose(activated, &.{ 1, 0 }, &shapeI64(.{ d, t }));
+    const channel_rows = try cb.primReshape(activated, &shapeI64(.{ d, t }));
+    defer cb.free(channel_rows);
+    const time_major = try cb.primTranspose(channel_rows, &.{ 1, 0 }, &shapeI64(.{ d, t }));
     defer cb.free(time_major);
     return w.linear(time_major, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
 }
@@ -532,9 +537,13 @@ const Predictor = struct {
         for (0..self.config.num_decoder_layers) |layer| {
             const state = try cb.fromFloat32Shape(self.hidden[layer * h ..][0..h], &shapeI32(.{ 1, h }));
             defer cb.free(state);
-            const from_input = try w.linear(x, 1, h, 4 * h, false, "decoder.lstm.weight_ih_l{d}", .{layer});
+            const w_ih = try w.get("decoder.lstm.weight_ih_l{d}", .{layer});
+            defer cb.free(w_ih);
+            const from_input = try cb.linearNoBias(x, w_ih, 1, h, 4 * h);
             defer cb.free(from_input);
-            const from_state = try w.linear(state, 1, h, 4 * h, false, "decoder.lstm.weight_hh_l{d}", .{layer});
+            const w_hh = try w.get("decoder.lstm.weight_hh_l{d}", .{layer});
+            defer cb.free(w_hh);
+            const from_state = try cb.linearNoBias(state, w_hh, 1, h, 4 * h);
             defer cb.free(from_state);
             const total = try cb.add(from_input, from_state);
             defer cb.free(total);
@@ -556,8 +565,9 @@ const Predictor = struct {
                 cell[j] = f_gate * cell[j] + i_gate * g_gate;
                 hidden[j] = o_gate * std.math.tanh(cell[j]);
             }
+            const next = try cb.fromFloat32Shape(hidden, &shapeI32(.{ 1, h }));
             cb.free(x);
-            x = try cb.fromFloat32Shape(hidden, &shapeI32(.{ 1, h }));
+            x = next;
         }
         const projected = try w.linear(x, 1, h, h, true, "decoder.decoder_projector", .{});
         defer cb.free(projected);
