@@ -451,7 +451,8 @@ pub const RoutedExperts = struct {
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
             // Pack adjacent routed activations once. Bound each submission so a
             // cancelled request can stop between groups even on a full canvas.
-            const group_size = 8;
+            const max_group_size = 32;
+            const group_size: usize = if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS")) max_group_size else 8;
             const matrix_bytes = @divExact(bank.bytes.len, self.experts);
             var begin: usize = 0;
             while (begin < ends.len) : (begin += group_size) {
@@ -460,7 +461,7 @@ pub const RoutedExperts = struct {
                 const first_row = if (begin == 0) 0 else ends[begin - 1];
                 const rows = ends[end - 1] - first_row;
                 if (rows == 0) continue;
-                var counts: [group_size]usize = undefined;
+                var counts: [max_group_size]usize = undefined;
                 var previous = first_row;
                 for (ends[begin..end], counts[0 .. end - begin]) |limit, *count| {
                     count.* = limit - previous;

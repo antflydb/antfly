@@ -1,0 +1,245 @@
+{
+  "native_binary_sha256": "7c32cf9601e70058882030a2d1360b6c216433162007944fad19f7b537f6a75f",
+  "checkpoint_revision": "cd40195554d3cfcb56f34b9adfb66efc790ed5b6",
+  "backend": "Glowworm GB10 CUDA, uploaded BF16 experts",
+  "upstream": "Transformers BF16 eager attention and grouped_mm experts",
+  "method": "Recorded each native input canvas, temperature and output argmax at decodePass. Upstream computed its own logits and conditioning and appended its first finalized argmax block to its own KV cache.",
+  "trace_sha256": "46ef292496875f1ab0681b5cc9fd6c9823e00c1057b74841d8b28388df3b82c9",
+  "prompt_tokens": 45,
+  "output_tokens": 512,
+  "output_ids_i32le_sha256": "d63a6ad410af88100864409cd946930525bcacd48061da80a659f10b28f883da",
+  "passes": [
+    {
+      "block": 0,
+      "step": 0,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.800000011920929
+    },
+    {
+      "block": 0,
+      "step": 1,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7916666865348816
+    },
+    {
+      "block": 0,
+      "step": 2,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7833333015441895
+    },
+    {
+      "block": 0,
+      "step": 3,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7749999761581421
+    },
+    {
+      "block": 0,
+      "step": 4,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7666666507720947
+    },
+    {
+      "block": 0,
+      "step": 5,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7583333253860474
+    },
+    {
+      "block": 0,
+      "step": 6,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.75
+    },
+    {
+      "block": 0,
+      "step": 7,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7416666746139526
+    },
+    {
+      "block": 0,
+      "step": 8,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7333333492279053
+    },
+    {
+      "block": 0,
+      "step": 9,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7250000238418579
+    },
+    {
+      "block": 0,
+      "step": 10,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7166666984558105
+    },
+    {
+      "block": 0,
+      "step": 11,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7083333730697632
+    },
+    {
+      "block": 0,
+      "step": 12,
+      "cache_tokens": 45,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7000000476837158
+    },
+    {
+      "block": 1,
+      "step": 0,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.800000011920929
+    },
+    {
+      "block": 1,
+      "step": 1,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7916666865348816
+    },
+    {
+      "block": 1,
+      "step": 2,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7833333015441895
+    },
+    {
+      "block": 1,
+      "step": 3,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7749999761581421
+    },
+    {
+      "block": 1,
+      "step": 4,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7666666507720947
+    },
+    {
+      "block": 1,
+      "step": 5,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7583333253860474
+    },
+    {
+      "block": 1,
+      "step": 6,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.75
+    },
+    {
+      "block": 1,
+      "step": 7,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7416666746139526
+    },
+    {
+      "block": 1,
+      "step": 8,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7333333492279053
+    },
+    {
+      "block": 1,
+      "step": 9,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7250000238418579
+    },
+    {
+      "block": 1,
+      "step": 10,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7166666984558105
+    },
+    {
+      "block": 1,
+      "step": 11,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7083333730697632
+    },
+    {
+      "block": 1,
+      "step": 12,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.7000000476837158
+    },
+    {
+      "block": 1,
+      "step": 13,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.6916667222976685
+    },
+    {
+      "block": 1,
+      "step": 14,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.6833333373069763
+    },
+    {
+      "block": 1,
+      "step": 15,
+      "cache_tokens": 301,
+      "argmax_matches": 256,
+      "max_argmax_logit_delta": 0,
+      "temperature": 0.675000011920929
+    }
+  ]
+}
