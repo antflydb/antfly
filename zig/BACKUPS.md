@@ -211,6 +211,17 @@ the destination after the authenticated end frame and physical EOF. They use
 an exclusive temporary file, file sync and a no-replace link at the destination.
 See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
 
+To compare Lite export and restore costs, run the benchmark from the repository
+root with an existing directory on the volume being measured. It builds one
+synthetic Lite database, alternates plaintext and encrypted trials, and checks
+generated document values after each restore. Its JSON output records wall
+time, per-process peak RSS and total archive bytes, including sidecars.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --rows 512 --value-bytes 32768 --repeats 4
+```
+
 To exercise cold recovery on macOS, build the Antfly binary and run this from
 the `zig/` directory. The test mounts disposable AES-256 encrypted APFS
 images for the standalone source, retained export, recovery key and replacement
