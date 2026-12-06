@@ -8,7 +8,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 
 | Scope | Evidence on the implementation branch | Qualification still needed |
 | --- | --- | --- |
-| Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Exercise distributed nodes, failover volumes and retained cloud backups. |
+| Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. A six-process Raft deployment also restored all three portable shards to a fresh cluster after failover, rewrap and source-volume destruction. Each replacement data endpoint served the write committed while the original leader’s disk was offline. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Qualify other volume providers and restore retained cloud backups with production recovery roles. |
 | S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, the retained snapshot that supplied a replacement volume, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
 | Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Offline verification authenticates the whole archive and reports its wrapping key ID and ciphertext digest without staging plaintext. Restore uses private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
@@ -168,6 +168,28 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 - **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. For protection that travels with the file, supply a file keyring to the Lite CLI or embedded client, or implement a native Zig key provider. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
 - **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
 - **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For a retained AFB that must stay confidential after download, use `antfly backup encrypt` while the plaintext archive is still on trusted storage. Track any surviving plaintext copies through their retention period.
+
+### Exercise failover with an encrypted data volume offline
+
+On macOS, run the recovery drill from the repository root with the built CLI
+and the Python end-to-end test environment. It uses temporary AES-256 encrypted
+APFS disk images and loopback addresses.
+
+```sh
+ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+  zig/e2e/antfly/.venv/bin/python -m pytest -q \
+  zig/e2e/antfly/test_encrypted_volume_recovery.py::test_distributed_recovery_with_offline_leader_volume
+```
+
+The drill places each of three data replicas on its own volume. It writes a
+document in each shard, kills one shard leader, detaches its volume and writes
+through the elected successor. After reattachment it waits for all three
+voters per shard. It exports a portable backup and rewraps the archive for an
+independent recovery key. The final check destroys the source volumes before
+restoring to a fresh six-process cluster. It verifies all three documents
+through each replacement data endpoint, including the value committed while
+the disk was offline. The macOS arm64 run passed in 69 seconds with the
+Raft bootstrap fix in `70d72bb3c5`.
 
 ### Using an AWS KMS wrapping key
 
