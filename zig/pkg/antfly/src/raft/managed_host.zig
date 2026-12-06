@@ -1012,6 +1012,10 @@ const ReplicaBackupRestoreBootstrapper = struct {
             try kernel_owner_client.Snapshot.applyRestoreBootstrap(.{
                 .replica_root_dir = kernel_owner_abi.BorrowedBytes.fromSlice(self.replica_root_dir),
                 .group_id = record.group_id,
+                .destination_table_name = .fromSlice(restore.destination_table_name),
+                .destination_table_id = restore.destination_table_id,
+                .destination_shard_id = restore.destination_shard_id,
+                .destination_range_id = restore.destination_range_id,
                 .backup_id = kernel_owner_abi.BorrowedBytes.fromSlice(restore.backup_id),
                 .artifact_backup_id = kernel_owner_abi.BorrowedBytes.fromSlice(restore.artifact_backup_id),
                 .location = kernel_owner_abi.BorrowedBytes.fromSlice(restore.location),

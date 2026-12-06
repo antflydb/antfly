@@ -8034,7 +8034,13 @@ pub fn storageRestoreApplyBootstrap(
     request: *const kernel_owner_abi.RestoreBootstrapRequest,
 ) callconv(.c) kernel_owner_abi.Status {
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if (request.replica_root_dir.slice().len == 0 or request.group_id == 0)
+    for ([_]kernel_owner_abi.BorrowedBytes{
+        request.replica_root_dir,    request.destination_table_name, request.backup_id,
+        request.artifact_backup_id,  request.location,               request.snapshot_path,
+        request.connection,          request.artifact_sha256,        request.native_manifest_sha256,
+        request.required_capability,
+    }) |bytes| if (!borrowedBytesValid(bytes)) return .invalid_argument;
+    if (request.replica_root_dir.len == 0 or request.group_id == 0)
         return .invalid_argument;
 
     const secret_store: ?*common_secrets.FileStore = if (request.secret_store) |ptr|
@@ -8046,6 +8052,10 @@ pub fn storageRestoreApplyBootstrap(
     else
         null;
     const restore = raft_catalog.BackupRestoreBootstrapRecord{
+        .destination_table_name = request.destination_table_name.slice(),
+        .destination_table_id = request.destination_table_id,
+        .destination_shard_id = request.destination_shard_id,
+        .destination_range_id = request.destination_range_id,
         .backup_id = request.backup_id.slice(),
         .artifact_backup_id = request.artifact_backup_id.slice(),
         .location = request.location.slice(),

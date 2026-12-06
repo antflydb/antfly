@@ -83,7 +83,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 141 distinguishes deferred graph installation from an admitted write plan.
 /// Reconciliation returns whether a durably advanced repair is ready for another slice.
 // The immutable state header and DB maintenance owners have new lifetime metadata.
-pub const abi_version: u32 = 143;
+// Version 144 carries the destination namespace through Raft restore bootstrap.
+pub const abi_version: u32 = 144;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -2067,6 +2068,10 @@ pub const RestoreBootstrapRequest = extern struct {
     required_capability: BorrowedBytes = .{},
     secret_store: ?*anyopaque = null,
     node_config: ?*const anyopaque = null,
+    destination_table_name: BorrowedBytes = .{},
+    destination_table_id: u64 = 0,
+    destination_shard_id: u64 = 0,
+    destination_range_id: u64 = 0,
 };
 
 pub const RestorePrepareState = enum(u32) {

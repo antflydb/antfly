@@ -3255,6 +3255,15 @@ test "opaque storage owner validates ABI and destruction is idempotent" {
         abi.Status.invalid_abi,
         abi.antfly_storage_restore_apply_bootstrap(&invalid_restore_bootstrap),
     );
+    invalid_restore_bootstrap = .{
+        .replica_root_dir = .fromSlice("."),
+        .group_id = 7,
+        .destination_table_name = .{ .len = 1 },
+    };
+    try std.testing.expectEqual(
+        abi.Status.invalid_argument,
+        abi.antfly_storage_restore_apply_bootstrap(&invalid_restore_bootstrap),
+    );
     try std.testing.expectEqual(
         abi.Status.invalid_abi,
         abi.antfly_storage_owner_restore_repair(null, &invalid_restore),
