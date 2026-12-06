@@ -1165,6 +1165,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     write_implementation_imports.runtime = @import("lake_execution_tests.zig").sourceImports(b, antfly_imports);
     write_implementation_imports.configure(b, write_implementation_module, true);
     write_implementation_module.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const mixed_partials = b.addTest(.{
+        .root_module = write_implementation_module,
+        .filters = &.{"hosted mixed algebraic fallback"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-hosted-partials-fallback-test", "Verify partial-plan fallback, cancellation, and result ownership").dependOn(&b.addRunArtifact(mixed_partials).step);
     const lsm_selection_bench = b.addTest(.{
         .root_module = write_implementation_module,
         .filters = &.{"LSM table maintenance selection compares"},
@@ -1191,6 +1197,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configureConsumer(b, api_table_reads_docid_test_mod);
     api_table_reads_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const fanout_benchmark = @import("linked_tests.zig").add(b, .{
+        .name = "distributed-fanout-memory-benchmark",
+        .root_module = api_table_reads_docid_test_mod,
+        .filters = &.{"benchmark distributed fanout retained bytes"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-distributed-fanout-benchmark", "Measure shard scratch and search merge memory and latency").dependOn(&fanout_benchmark.run(b).step);
     const index_alias_tests = @import("linked_tests.zig").add(b, .{
         .name = "index-alias-tests",
         .root_module = api_table_reads_docid_test_mod,
@@ -1284,6 +1297,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "provisioned predicate-only batch validates matching and stale versions",
             "provisioned single-group commit preserves transaction graph transform contract",
             "raft single-group fast path retains ordinary graph transforms and rejects protected effects",
+            "single group write cancels inside catalog capture",
             "resident writer repair state distinguishes clean and metadata-pending writers",
             "api http client preserves group doc identity conflicts",
             "api http client transports txn resolve cancellation and visibility reason",
@@ -1643,6 +1657,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_api_graph_wire_test_step = b.step("lib-api-graph-wire-test", "Run canonical internal graph wire-contract regressions");
     lib_api_graph_wire_test_step.dependOn(&run_lib_api_graph_wire_tests.step);
     const lib_api_distributed_query_availability_runtime_filters = &.{
+        "distributed fanout stops after cancellation",
+        "distributed fanout scratch honors",
+        "distributed partial fallback preserves",
+        "external lake native reader pool amortizes",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
     };
@@ -1946,7 +1964,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     evaluation_graph_step.dependOn(&evaluation_public_graph.step);
     evaluation_graph_step.dependOn(&evaluation_distributed_graph.step);
     const run_api_table_writes_docid_tests = @import("linked_tests.zig").runPair(b, api_table_writes_docid_tests, write_implementation_tests);
-    const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{"raft single-group fast path retains ordinary graph transforms and rejects protected effects"});
+    const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{ "raft single-group fast path retains ordinary graph transforms and rejects protected effects", "single group write cancels inside catalog capture" });
     graph_atomic_lane_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);

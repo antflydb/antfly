@@ -973,6 +973,11 @@ test "catalog table topology is order independent and detects range mutation" {
 }
 
 pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot {
+    return captureSnapshotWithBudget(alloc, source, .{});
+}
+
+pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
+    try budget.checkpoint();
     const SourceType = @TypeOf(source);
     const SourceDeclType = switch (@typeInfo(SourceType)) {
         .pointer => |pointer| pointer.child,
@@ -991,11 +996,14 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     if (@hasDecl(SourceDeclType, "getProjectedReallocationRequest")) {
         snapshot.reallocation_request = try source.getProjectedReallocationRequest();
     }
+    try budget.checkpoint();
     snapshot.tables = try source.listProjectedTables(alloc);
+    try budget.checkpoint();
     snapshot.ranges = try source.listProjectedRanges(alloc);
     if (@hasDecl(SourceDeclType, "listProjectedNodes")) {
         snapshot.nodes = try source.listProjectedNodes(alloc);
     }
+    try budget.checkpoint();
     snapshot.stores = try source.listProjectedStores(alloc);
     snapshot.placement_intents = try source.listProjectedPlacementIntents(alloc);
     if (@hasDecl(SourceDeclType, "listProjectedShuffleJoinLeases")) {
@@ -1028,7 +1036,9 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     if (@hasDecl(SourceDeclType, "listProjectedExtensionDependencies")) {
         snapshot.extension_dependencies = try source.listProjectedExtensionDependencies(alloc);
     }
+    try budget.checkpoint();
     snapshot.replication_source_action_hints = try deriveReplicationSourceActionHints(alloc, snapshot.tables, snapshot.replication_source_statuses);
+    try budget.checkpoint();
     snapshot.split_transitions = try source.listProjectedSplitTransitions(alloc);
     snapshot.merge_transitions = try source.listProjectedMergeTransitions(alloc);
     if (@hasDecl(SourceDeclType, "observeSplitTransition")) {
@@ -1041,6 +1051,7 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     defer if (merged_split_observations.len > 0) alloc.free(merged_split_observations);
     const merged_merge_observations = try cloneMergeRuntimeObservations(alloc, snapshot.merge_observations);
     defer if (merged_merge_observations.len > 0) alloc.free(merged_merge_observations);
+    try budget.checkpoint();
     snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(
         alloc,
         snapshot.tables,
@@ -1053,6 +1064,7 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
         merged_split_observations,
         merged_merge_observations,
     );
+    try budget.checkpoint();
     return snapshot;
 }
 

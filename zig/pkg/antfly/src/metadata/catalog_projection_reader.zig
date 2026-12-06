@@ -521,7 +521,18 @@ pub const CatalogProjectionReader = struct {
         table_name: []const u8,
         deadline_ns: ?u64,
     ) !metadata_api.CatalogRoutingSnapshot {
-        var lease = try self.snapshotLease(alloc, metadata_group_id, source, deadline_ns);
+        return self.tableRoutingSnapshotWithBudget(alloc, metadata_group_id, source, table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn tableRoutingSnapshotWithBudget(
+        self: *CatalogProjectionReader,
+        alloc: std.mem.Allocator,
+        metadata_group_id: u64,
+        source: Source,
+        table_name: []const u8,
+        budget: @import("../api/table_catalog.zig").RoutingBudget,
+    ) !metadata_api.CatalogRoutingSnapshot {
+        var lease = try self.snapshotLeaseWithBudget(alloc, metadata_group_id, source, budget);
         defer lease.deinit();
         const snapshot = lease.snapshot();
         const table_index = snapshot.table_name_indexes.get(table_name) orelse return .{
@@ -563,14 +574,14 @@ pub const CatalogProjectionReader = struct {
             alloc.free(ranges);
         }
         for (table_ranges) |range| {
-            try ensureBeforeDeadline(deadline_ns);
+            try budget.checkpoint();
             // A point projection also supplies physical-owner admission.
             // Restore proof bindings must survive alongside schema/indexes;
             // compact catalog-wide routing deliberately strips them.
             ranges[cloned] = try metadata_table_manager.cloneRange(alloc, range);
             cloned += 1;
         }
-        try ensureBeforeDeadline(deadline_ns);
+        try budget.checkpoint();
         return .{
             .metadata_group_id = metadata_group_id,
             .metadata_incarnation = snapshot.metadata_incarnation,

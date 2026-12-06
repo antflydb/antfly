@@ -1490,6 +1490,7 @@ fn resolveModels(
 
     // Pending live fetches after cache lookups and local fast paths.
     var pending = std.ArrayListUnmanaged(struct { index: usize, job: *ModelsJob }).empty;
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(arena);
     defer for (pending.items) |item| item.job.arena_state.deinit();
 
     for (instances, 0..) |instance, i| {
@@ -1574,7 +1575,7 @@ fn resolveModels(
                 .task = "discover",
                 .model = "",
             } else null,
-            .arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena_state = std.heap.ArenaAllocator.init(scratch.allocator()),
             .cache = cache,
             .cache_key = cache_key,
             .request_started_ns = now_ns,
@@ -1603,7 +1604,7 @@ fn resolveModels(
                     item.job.err = err;
                 };
             }
-            group.await(io) catch {};
+            try group.await(io);
         } else {
             for (pending.items[offset..end]) |item| item.job.run() catch |err| {
                 item.job.err = err;
@@ -1717,6 +1718,7 @@ fn resolveExternalIoProbes(
         job: *ObjectProbeJob,
     };
     var pending = std.ArrayListUnmanaged(Pending).empty;
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(arena);
     defer for (pending.items) |item| item.job.arena_state.deinit();
     const now_ns = platform_time.monotonicNs();
 
@@ -1767,7 +1769,7 @@ fn resolveExternalIoProbes(
         job.* = .{
             .cfg = cfg,
             .timeout_ms = @max(opts.timeout_ms, 1),
-            .arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena_state = std.heap.ArenaAllocator.init(scratch.allocator()),
             .cache = cache,
             .cache_key = cache_key,
             .request_started_ns = now_ns,
@@ -1790,7 +1792,7 @@ fn resolveExternalIoProbes(
                     item.job.err = err;
                 };
             }
-            group.await(runtime_io) catch {};
+            try group.await(runtime_io);
         } else {
             for (pending.items[offset..end]) |item| item.job.run() catch |err| {
                 item.job.err = err;

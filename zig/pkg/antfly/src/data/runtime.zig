@@ -34543,6 +34543,7 @@ const RemoteMetadataSource = struct {
                 .repair_route = remoteRepairRoute,
                 .routing_snapshot = remoteRoutingSnapshot,
                 .table_routing_snapshot = remoteTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = remoteTableRoutingWithBudget,
                 .linearizable_routing_snapshot = remoteLinearizableRoutingSnapshot,
                 .linearizable_table_routing_snapshot = remoteLinearizableTableRoutingSnapshot,
                 .owner_readiness = remoteOwnerReadiness,
@@ -36109,10 +36110,19 @@ const RemoteMetadataSource = struct {
         deadline_ns: ?u64,
         linearizable: bool,
     ) !antfly.metadata_api.CatalogRoutingSnapshot {
-        const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline|
-            .{ .deadline_ns = deadline, .io = self.io }
-        else
-            null;
+        return remoteTableRoutingWithBudget(self, table_name, self.catalogSource().budget(deadline_ns), linearizable);
+    }
+
+    fn remoteTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, input_budget: antfly.public_api.table_catalog.RoutingBudget, linearizable: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
+        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
+        var budget = self.catalogSource().budget(null);
+        budget.cancellation = input_budget.cancellation;
+        budget.deadline_ns = budget.deadlineFrom(input_budget);
+        try budget.checkpoint();
+        const bounded = budget.deadline_ns != null or budget.cancellation.ptr != null;
+        const deadline = budget.deadline_ns orelse (self.awakeNs() +| remote_metadata_snapshot_timeout_ns);
+        var cancellation = antfly.common.http.http_common.RequestCancellation.fromToken(budget.cancellation);
+        const outer_budget: ?antfly.metadata_http_client.RequestBudget = if (bounded) .{ .deadline_ns = deadline, .io = self.io, .cancellation = &cancellation } else null;
         var last_err: anyerror = error.MissingMetadataApi;
         // An N-1 admin snapshot has no ordered catalog revision. Try every
         // revisioned peer before using that adapter: otherwise read affinity
@@ -36125,13 +36135,13 @@ const RemoteMetadataSource = struct {
         const start_index = self.metadataReadApiIndexForAttemptWithBudget(0, outer_budget) catch |err|
             return normalizeCatalogRoutingSnapshotError(err);
         for (0..self.base_uris.len) |attempt| {
-            ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
+            try budget.checkpoint();
+            ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             const index = (start_index + attempt) % self.base_uris.len;
-            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline| blk: {
-                const now_ns = self.awakeNs();
-                // Discovered legacy peers still need a turn after the
-                // revisioned probes; the last probe must not spend their budget.
-                break :blk .{ .deadline_ns = catalogRoutingAttemptDeadline(now_ns, deadline, self.base_uris.len - attempt + legacy_endpoints.items.len), .io = self.io };
+            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (bounded) .{
+                .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, self.base_uris.len - attempt + legacy_endpoints.items.len),
+                .io = self.io,
+                .cancellation = &cancellation,
             } else null;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
@@ -36148,40 +36158,45 @@ const RemoteMetadataSource = struct {
                 continue;
             };
             defer parsed.deinit();
-            const owned = self.ownedTableRoutingSnapshotUntil(
+            var owned = self.ownedTableRoutingSnapshotUntil(
                 parsed.value.metadata_group_id,
                 parsed.value.metadata_incarnation,
                 parsed.value.catalog_revision,
                 table_name,
                 parsed.value.tables,
                 parsed.value.ranges,
-                if (attempt_budget) |budget| budget.deadline_ns else null,
+                attempt_budget,
             ) catch |err| {
                 last_err = err;
                 continue;
             };
-            self.noteMetadataReadSuccess(index);
+            errdefer freeRoutingSnapshotOwned(self.alloc, &owned);
+            try budget.checkpoint();
+            self.noteMetadataReadSuccessWithBudget(index, outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             return owned;
         }
         for (legacy_endpoints.items, 0..) |index, attempt| {
-            ensureBudgetActive(outer_budget) catch return error.CatalogRoutingSnapshotTimeout;
-            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (deadline_ns) |deadline|
-                .{ .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, legacy_endpoints.items.len - attempt), .io = self.io }
-            else
-                null;
+            try budget.checkpoint();
+            ensureBudgetActive(outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
+            const attempt_budget: ?antfly.metadata_http_client.RequestBudget = if (bounded) .{
+                .deadline_ns = catalogRoutingAttemptDeadline(self.awakeNs(), deadline, legacy_endpoints.items.len - attempt),
+                .io = self.io,
+                .cancellation = &cancellation,
+            } else null;
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var metadata_client = self.metadataClient(arena.allocator());
-            const legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
+            var legacy = self.fetchLegacyTableRoutingSnapshotAtEndpoint(&metadata_client, index, table_name, attempt_budget, linearizable) catch |err| {
                 last_err = normalizeCatalogRoutingSnapshotError(err);
                 continue;
             };
-            self.noteMetadataReadSuccess(index);
+            errdefer freeRoutingSnapshotOwned(self.alloc, &legacy);
+            try budget.checkpoint();
+            self.noteMetadataReadSuccessWithBudget(index, outer_budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
             return legacy;
         }
-        if (deadline_ns) |deadline| {
-            if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-        }
+        try budget.checkpoint();
+        if (bounded and self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
         return last_err;
     }
 
@@ -36456,7 +36471,7 @@ const RemoteMetadataSource = struct {
             table_name,
             parsed.value.tables,
             parsed.value.ranges,
-            if (budget) |value| value.deadline_ns else null,
+            budget,
         );
     }
 
@@ -36468,17 +36483,13 @@ const RemoteMetadataSource = struct {
         table_name: []const u8,
         source_tables: []const antfly.metadata.table_manager.TableRecord,
         source_ranges: []const antfly.metadata.table_manager.RangeRecord,
-        deadline_ns: ?u64,
+        budget: ?antfly.metadata_http_client.RequestBudget,
     ) !antfly.metadata_api.CatalogRoutingSnapshot {
-        if (deadline_ns) |deadline| {
-            if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-        }
-        try self.acceptMetadataIdentity(metadata_group_id, metadata_incarnation);
+        ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
+        self.acceptMetadataIdentityWithBudget(metadata_group_id, metadata_incarnation, budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
         const source_table = blk: {
             for (source_tables) |*table| {
-                if (deadline_ns) |deadline| {
-                    if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-                }
+                ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
                 if (std.mem.eql(u8, table.name, table_name)) break :blk table;
             }
             break :blk null;
@@ -36494,9 +36505,7 @@ const RemoteMetadataSource = struct {
         var range_count: usize = 0;
         if (source_table) |table| {
             for (source_ranges) |range| {
-                if (deadline_ns) |deadline| {
-                    if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-                }
+                ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
                 if (range.table_id == table.table_id) range_count += 1;
             }
         }
@@ -36509,9 +36518,7 @@ const RemoteMetadataSource = struct {
         if (source_table) |table| {
             for (source_ranges) |range| {
                 if (range.table_id != table.table_id) continue;
-                if (deadline_ns) |deadline| {
-                    if (self.awakeNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-                }
+                ensureBudgetActive(budget) catch |err| return normalizeCatalogRoutingSnapshotError(err);
                 // Point reads feed storage-owner admission and must retain the
                 // immutable restore binding; only catalog-wide routes are compact.
                 ranges[initialized] = try antfly.metadata.table_manager.cloneRange(self.alloc, range);
@@ -71386,7 +71393,7 @@ fn implementationTests() type {
                 try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.remoteTableRoutingSnapshotWithMode("docs", deadline, linearizable));
             }
             try std.testing.expectEqual(calls_before_expiry, stub.calls);
-            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.ownedTableRoutingSnapshotUntil(1, @splat('1'), 9, "docs", captured.tables, captured.ranges, deadline));
+            try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, source.ownedTableRoutingSnapshotUntil(1, @splat('1'), 9, "docs", captured.tables, captured.ranges, .{ .deadline_ns = deadline, .io = source.io }));
             vopr_io.monotonic_ns += metadata_snapshot_cache_ttl_ms * std.time.ns_per_ms;
             var refreshed = try source.remoteRoutingSnapshotWithMode(@intCast(vopr_io.monotonic_ns + std.time.ns_per_s), false);
             defer RemoteMetadataSource.remoteFreeRoutingSnapshot(&source, &refreshed);

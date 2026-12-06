@@ -22994,10 +22994,13 @@ pub const ProvisionedTableWriteSource = struct {
         self.beginTableRequest(table_req.table_name);
         defer self.endTableRequest(table_req.table_name);
 
-        var routing = (try table_catalog.transactionRoutingSnapshot(
+        var budget = self.catalog.budget(null);
+        budget.cancellation = cancellation;
+        var routing = (try table_catalog.transactionRoutingSnapshotWithBudget(
             alloc,
             self.catalog,
             table_req.table_name,
+            budget,
         )) orelse return null;
         defer routing.deinit(alloc);
         const captured_table = tables_api.findTableByName(&routing.snapshot, table_req.table_name) orelse return null;
@@ -23005,7 +23008,8 @@ pub const ProvisionedTableWriteSource = struct {
 
         var group_id_opt: ?u64 = null;
         const resolveOpGroup = struct {
-            fn run(current: *?u64, route: *const table_catalog.TransactionRoutingSnapshot, key: []const u8) !void {
+            fn run(current: *?u64, route: *const table_catalog.TransactionRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
+                try budget_.checkpointIndex(index);
                 const group_id = route.resolveGroupForKey(key) orelse return error.NotFound;
                 if (current.*) |existing| {
                     if (existing != group_id) return error.MultipleGroups;
@@ -23014,19 +23018,19 @@ pub const ProvisionedTableWriteSource = struct {
                 }
             }
         }.run;
-        for (table_req.writes) |write| resolveOpGroup(&group_id_opt, &routing, write.key) catch |err| switch (err) {
+        for (table_req.writes, 0..) |write, i| resolveOpGroup(&group_id_opt, &routing, write.key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
-        for (table_req.deletes) |key| resolveOpGroup(&group_id_opt, &routing, key) catch |err| switch (err) {
+        for (table_req.deletes, 0..) |key, i| resolveOpGroup(&group_id_opt, &routing, key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
-        for (table_req.transforms) |transform| resolveOpGroup(&group_id_opt, &routing, transform.key) catch |err| switch (err) {
+        for (table_req.transforms, 0..) |transform, i| resolveOpGroup(&group_id_opt, &routing, transform.key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
-        for (table_req.predicates) |predicate| resolveOpGroup(&group_id_opt, &routing, predicate.key) catch |err| switch (err) {
+        for (table_req.predicates, 0..) |predicate, i| resolveOpGroup(&group_id_opt, &routing, predicate.key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
@@ -23087,18 +23091,22 @@ pub const ProvisionedTableWriteSource = struct {
             table_req.row_policy_principal_proof.len != 0 or table_req.row_policy_database.len != 0 or table_req.row_policy_admitted_at_seconds != 0 or
             table_req.relational_integrity_generation_set != null or table_req.restore_staging_scope != null or table_req.restore_staging_plan_id != null or table_req.relational_repair) return null;
 
-        var routing = (try table_catalog.tableRoutingSnapshotForWrite(
+        var budget = self.catalog.budget(null);
+        budget.deadline_ns = budget.nowNs() +| write_routing_snapshot_timeout_ns;
+        budget.cancellation = cancellation;
+        var routing = (try table_catalog.tableRoutingSnapshotForWriteWithBudget(
             alloc,
             self.catalog,
             table_req.table_name,
-            self.catalog.budget(null).nowNs() +| write_routing_snapshot_timeout_ns,
+            budget,
         )) orelse return null;
         defer routing.deinit(alloc);
         if (routing.execution == .native_local) return null;
 
         var selected_route: ?table_catalog.CatalogGroupRoute = null;
         const resolveOpGroup = struct {
-            fn run(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8) !void {
+            fn run(current: *?table_catalog.CatalogGroupRoute, route_snapshot: *const table_catalog.AuthoritativeTableRoutingSnapshot, key: []const u8, budget_: table_catalog.RoutingBudget, index: usize) !void {
+                try budget_.checkpointIndex(index);
                 const route = route_snapshot.resolveRouteForKey(key) orelse return error.NotFound;
                 if (current.*) |existing| {
                     if (!std.meta.eql(existing, route)) return error.MultipleGroups;
@@ -23108,15 +23116,15 @@ pub const ProvisionedTableWriteSource = struct {
             }
         }.run;
 
-        for (table_req.writes) |write| resolveOpGroup(&selected_route, &routing, write.key) catch |err| switch (err) {
+        for (table_req.writes, 0..) |write, i| resolveOpGroup(&selected_route, &routing, write.key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
-        for (table_req.deletes) |key| resolveOpGroup(&selected_route, &routing, key) catch |err| switch (err) {
+        for (table_req.deletes, 0..) |key, i| resolveOpGroup(&selected_route, &routing, key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
-        for (table_req.transforms) |transform| resolveOpGroup(&selected_route, &routing, transform.key) catch |err| switch (err) {
+        for (table_req.transforms, 0..) |transform, i| resolveOpGroup(&selected_route, &routing, transform.key, budget, i) catch |err| switch (err) {
             error.MultipleGroups => return null,
             else => return err,
         };
@@ -35060,6 +35068,55 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), clock.calls);
         }
 
+        test "single group write cancels inside catalog capture before batch admission" {
+            const Fixture = struct {
+                stopped: std.atomic.Value(bool) = .init(false),
+                captures: usize = 0,
+                effects: usize = 0,
+                fn cancel(self: *@This(), budget: table_catalog.RoutingBudget) !void {
+                    self.captures += 1;
+                    self.stopped.store(true, .release);
+                    try budget.checkpoint();
+                    return error.MissingCallerCancellation;
+                }
+                fn admin(raw: *anyopaque, budget: table_catalog.RoutingBudget) !metadata_api.AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try self.cancel(budget);
+                    unreachable;
+                }
+                fn point(raw: *anyopaque, _: []const u8, budget: table_catalog.RoutingBudget, _: bool) !metadata_api.CatalogRoutingSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    try self.cancel(budget);
+                    unreachable;
+                }
+                fn native(raw: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, table: []const u8, request: db_mod.types.BatchRequest, _: db_mod.types.CancellationToken) !void {
+                    return batch(raw, a, fence.route.group_id, table, request);
+                }
+                fn batch(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.BatchRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.effects += 1;
+                }
+            };
+            var fixture: Fixture = .{};
+            var vtable = ProvisionedWriteCoalesceTestCatalog.iface().vtable.*;
+            vtable.admin_snapshot_with_budget = Fixture.admin;
+            vtable.table_routing_snapshot_with_budget = Fixture.point;
+            var source = ProvisionedTableWriteSource.init("unused", .{ .ptr = &fixture, .vtable = &vtable });
+            defer source.deinit();
+            const token = db_mod.types.CancellationToken.fromAtomic(&fixture.stopped);
+            const req: distributed_txn.TableCommitRequest = .{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} };
+            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            fixture.stopped.store(false, .release);
+            _ = source.withRaftBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
+            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            fixture.stopped.store(false, .release);
+            var native_req = req;
+            native_req.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1, .owner = null };
+            try std.testing.expectError(error.Canceled, distributed_txn.executeNativeAtomicBatch(std.testing.allocator, source.catalog, .{ .ptr = &fixture, .apply = Fixture.native }, &.{native_req}, 1, .write, token));
+            try std.testing.expectEqual(3, fixture.captures);
+            try std.testing.expectEqual(0, fixture.effects);
+        }
+
         test "SQL relation lifetime native fast paths retain owner authority by declining both Raft and local shortcuts" {
             const p = @import("antfly_local_sources").common_topology_records.RelationPersistence;
             const Catalog = struct {
@@ -35121,6 +35178,7 @@ fn consumerTests() type {
             const Capture = struct {
                 calls: usize = 0,
                 transforms: usize = 0,
+                expected_transforms: usize = 1,
                 requirement: ?db_mod.types.CommitRequires = null,
 
                 fn batchGroup(
@@ -35141,8 +35199,9 @@ fn consumerTests() type {
 
                 fn batchGroupRouted(ptr: *anyopaque, allocator: std.mem.Allocator, route_capability: metadata_api.CatalogRouteFence, table_name: []const u8, req: db_mod.types.BatchRequest, _: db_mod.types.CancellationToken) !void {
                     try std.testing.expectEqual(@as(u64, 7), route_capability.table_id);
-                    try std.testing.expect(req.transforms.len == 1);
-                    if (req.transforms[0].operations.len == 2) {
+                    const capture: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(capture.expected_transforms, req.transforms.len);
+                    if (req.transforms.len == 1 and req.transforms[0].operations.len == 2) {
                         try std.testing.expectEqual(.inc, req.transforms[0].operations[0].op);
                         try std.testing.expectEqualStrings("n", req.transforms[0].operations[0].path);
                         try std.testing.expectEqual(.push, req.transforms[0].operations[1].op);
@@ -35210,6 +35269,7 @@ fn consumerTests() type {
             try std.testing.expect(ordinary == .committed);
             try std.testing.expectEqual(@as(usize, 2), capture.calls);
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
+            capture.expected_transforms = 0;
             for ([_]db_mod.types.CommitRequires{ .direct_enrichments, .none }) |requirement| {
                 _ = try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
                     .table_name = "docs",

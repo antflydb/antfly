@@ -1489,13 +1489,15 @@ pub const Operations = struct {
         }) orelse error.NotFound;
     }
 
-    pub fn algebraicPartials(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) Error!query_api.QueryResponse {
+    pub fn algebraicPartials(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) (Error || error{OutOfMemory})!query_api.QueryResponse {
         try request.ensureActive();
         const reads = try self.routedReads(alloc, request, group_id);
         return (reads.algebraicPartialsGroupLocal(alloc, group_id, table_name, body) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
-                error.InvalidQueryRequest, error.UnsupportedQueryRequest => error.InvalidArgument,
+                error.InvalidQueryRequest => error.InvalidArgument,
+                error.HllCardinalityUnavailable, error.UnsupportedQueryRequest => error.Unsupported,
+                error.OutOfMemory => error.OutOfMemory,
                 error.TableNotFound, error.UnknownGroup => error.NotFound,
                 else => error.Internal,
             };

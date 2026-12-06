@@ -9415,12 +9415,16 @@ pub const MetadataService = struct {
     }
 
     pub fn catalogTableRoutingSnapshot(self: *MetadataService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
-        return try self.catalog_projection_reader.tableRoutingSnapshot(
+        return self.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn catalogTableRoutingWithBudget(self: *MetadataService, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.CatalogRoutingSnapshot {
+        return try self.catalog_projection_reader.tableRoutingSnapshotWithBudget(
             self.alloc,
             self.metadata_group_id,
             self.catalogProjectionSource(),
             table_name,
-            deadline_ns,
+            budget,
         );
     }
 
@@ -14814,12 +14818,16 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn catalogTableRoutingSnapshot(self: *MetadataHttpService, table_name: []const u8, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
-        return try self.catalog_projection_reader.tableRoutingSnapshot(
+        return self.catalogTableRoutingWithBudget(table_name, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn catalogTableRoutingWithBudget(self: *MetadataHttpService, table_name: []const u8, budget: @import("../api/table_catalog.zig").RoutingBudget) !metadata_api.CatalogRoutingSnapshot {
+        return try self.catalog_projection_reader.tableRoutingSnapshotWithBudget(
             self.alloc,
             self.metadata_group_id,
             self.catalogProjectionSource(),
             table_name,
-            deadline_ns,
+            budget,
         );
     }
 
