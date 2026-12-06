@@ -19,6 +19,7 @@ import json
 import os
 import plistlib
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,9 @@ def keyring(path, key_id):
     or os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
     reason="requires opt-in to mounting disposable encrypted APFS images",
 )
-def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+@pytest.mark.parametrize("rotation", ["rewrap", "rekey"])
+def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotation):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     env = {
         **os.environ,
@@ -153,14 +156,19 @@ def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
     env.pop("ANTFLY_TOKEN", None)
 
     def cli(workdir, *args, check=True):
-        return subprocess.run(
+        result = subprocess.run(
             [binary, "--no-agent", *map(str, args)],
             env={**env, "TMPDIR": str(workdir)},
             cwd=workdir,
             capture_output=True,
             timeout=90,
-            check=check,
         )
+        if check and result.returncode:
+            pytest.fail(
+                f"antfly {args[0]} exited {result.returncode}\n"
+                + result.stderr.decode(errors="replace")[-3000:]
+            )
+        return result
 
     marker = secrets.token_hex(24)
     with encrypted_image("backup") as backup, encrypted_image("identity") as identity:
@@ -188,7 +196,7 @@ def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
                 "--table",
                 "patients",
                 "--format",
-                "portable",
+                backup_format,
                 "--backup-id",
                 "cold",
                 "--connection",
@@ -205,7 +213,7 @@ def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
             cli(
                 source,
                 "backup",
-                "rewrap",
+                rotation,
                 "--input",
                 original,
                 "--out",
@@ -223,12 +231,12 @@ def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
             node_on_volume(target, binary, monkeypatch) as (node, repo),
         ):
 
-            def restore(*credentials, check=True):
+            def restore(*credentials, archive=retained, check=True):
                 return cli(
                     target,
                     "restore",
                     "--input",
-                    retained,
+                    archive,
                     "--staging-dir",
                     target,
                     "--table",
@@ -245,8 +253,28 @@ def test_rotated_portable_backup_on_replacement_volume(monkeypatch):
                 )
 
             url = node.api_url + "/tables/recovered"
-            assert restore(check=False).returncode != 0
-            assert requests.get(url, timeout=10).status_code == 404
+            wrong_key = keyring(target / "wrong.json", "recovery")
+
+            def assert_unpublished(*credentials, archive=retained):
+                assert (
+                    restore(*credentials, archive=archive, check=False).returncode != 0
+                )
+                assert requests.get(url, timeout=10).status_code == 404
+                assert not list(target.glob(".antfly-restore-*"))
+
+            assert_unpublished()
+            assert_unpublished("--keyring", wrong_key)
+            damaged = target / "damaged.afe"
+            shutil.copyfile(retained, damaged)
+            with damaged.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                last_byte = stream.read(1)[0]
+                stream.seek(-1, os.SEEK_END)
+                stream.write(bytes([last_byte ^ 1]))
+            assert_unpublished("--keyring", recovery_key, archive=damaged)
+            with damaged.open("r+b") as stream:
+                stream.truncate(stream.seek(-1, os.SEEK_END))
+            assert_unpublished("--keyring", recovery_key, archive=damaged)
             restore("--keyring", recovery_key)
             row = requests.get(url + "/documents/row1", timeout=10)
             row.raise_for_status()

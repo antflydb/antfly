@@ -171,6 +171,11 @@ activation or renewal from briefly looking like a complete namespace.
   partial.
 - Native and portable are manifest values, never inferred from file extension
   or CLI flags during restore.
+- A native table manifest uses version 4 when the primary snapshot stores
+  dense payloads in the local vector store. Restore creates the destination
+  with that storage setting and checks the staged primary before publication.
+  Readers of versions 2 and 3 expect the primary LSM to own dense payloads.
+  A portable backup can move logical rows between storage layouts.
 - The AFB2 root manifest is sealed source identity. Import validates it before
   copying any artifact and never rewrites it for a renamed restore. Native
   staging instead derives a target-scoped restore envelope: the target table

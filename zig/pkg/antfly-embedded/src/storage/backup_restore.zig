@@ -646,6 +646,7 @@ fn prepareRestoreSnapshot(
             restore,
             &location,
             shard,
+            manifest,
             options,
         );
         std.log.info("native restore staged generation phase=prepared", .{});
@@ -705,6 +706,7 @@ fn applyManifestNativeRestore(
     restore: RestoreSource,
     location: *backups_api.BackupLocation,
     shard: *const backups_api.ShardSnapshot,
+    manifest: *const backups_api.TableBackupManifest,
     options: RestoreOptions,
 ) !db_mod.NativeRestoreOpenPlan {
     if (shard.native_manifest_size_bytes > db_mod.native_backup.max_manifest_bytes)
@@ -748,6 +750,7 @@ fn applyManifestNativeRestore(
         staged_generation.livePath(),
         .{
             .identity_namespace = options.expected_identity_namespace,
+            .table_storage = .{ .dense_embeddings = manifest.native_dense_embeddings orelse .primary_lsm },
             // The isolated candidate is rebound after integrity validation.
             // Ordinary restore/repair opens keep exact namespace validation.
             .prefer_existing_identity_namespace = if (options.expected_table_name) |name| try system_catalog.isRestoreTarget(name) else false,

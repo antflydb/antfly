@@ -15540,6 +15540,11 @@ pub const ApiHttpServer = struct {
         defer if (replacement_indexes) |value| self.alloc.free(value);
         if (replace_existing or created_metadata) {
             previous_definition = (try self.loadOwnedTableRecord(self.alloc, table_name)) orelse return error.TableNotFound;
+            // A physical generation reopens under the target's catalog storage
+            // settings. Reject a mismatch while the old generation is live.
+            if (manifest.format == .native and manifest.content_policy == .complete and
+                previous_definition.?.storage.dense_embeddings != (manifest.native_dense_embeddings orelse .primary_lsm))
+                return error.UnsupportedBackupFormat;
             // Keep authenticated source bytes for storage validation. Only the
             // destination definition loses source-owned operational checkpoints.
             if (!created_metadata) {
