@@ -7242,6 +7242,7 @@ pub const CudaCompute = struct {
     decoder_runtime_family_state: CudaDecoderRuntimeFamilyState = .{},
     mapped_bf16_funding: ?readonly_bank.Funding = null,
     prepared_bf16_banks: ?*Bf16BankPlacement = null,
+    pinned_bf16_file_upload: bool = false,
     run_budget: ?*run_memory.RunBudget = null,
     /// Execution scope distinguishes decode cohorts from prefill matrices.
     cooperative_decode_rows: usize = 0,
@@ -12433,7 +12434,7 @@ pub const CudaCompute = struct {
     /// transfer to final device storage. An event protects each slot on reuse.
     fn tryUploadFileThroughPinnedSlots(self: *CudaCompute, fd: std.posix.fd_t, file_offset: u64, destination: buffer_mod.DeviceBuffer) !bool {
         if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            !platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD")) return false;
+            !platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD", self.pinned_bf16_file_upload)) return false;
         const slot_bytes = 1024 * 1024;
         const slot_count = 4;
         if (destination.len < slot_bytes or self.ctx.driver.fns.cuMemFreeHost == null) return false;

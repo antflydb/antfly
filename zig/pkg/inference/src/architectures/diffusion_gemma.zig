@@ -163,7 +163,7 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
         // A split or converted tensor may not borrow the primary GGUF. Only
         // use its descriptor after checking the complete source range.
-        const mapping = if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FILE_PROJECTIONS")) store.primaryGgufMapping() else null;
+        const mapping = if (arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_FILE_PROJECTIONS")) store.primaryGgufMapping() else null;
         const mapped = if (mapping) |primary| @import("../util/c_file.zig").mappedSliceOffset(primary.bytes, loaded.tensor.data) != null else false;
         const bank = try compute.uploadBf16Bank(loaded.tensor.data, if (mapped) mapping.?.bytes else null, if (mapped) mapping.?.fd else null, .projection);
         defer cb.free(bank);

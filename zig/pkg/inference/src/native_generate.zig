@@ -8491,6 +8491,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                 if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
                     if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
                         plan = resident_plan;
+                        compute.pinned_bf16_file_upload = true;
                         if (media_inputs.projector) |projector| projector.diffusion_source = true;
                         std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
                     } else |err| {
