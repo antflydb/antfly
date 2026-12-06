@@ -21,6 +21,7 @@ import asyncio
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import shutil
 import struct
@@ -109,6 +110,7 @@ async def relay_stage(
     prefill_read_ahead=False,
     compress_prefill=False,
     stopped=None,
+    traffic=None,
 ):
     proc = workers[idx]
     following = workers[idx + 1] if idx + 1 < len(workers) else None
@@ -132,6 +134,10 @@ async def relay_stage(
             raise
         if header != struct.pack("<2I", position, rows):
             raise ValueError(f"stage {idx} returned an invalid KV position")
+        if traffic is not None:
+            counts = traffic["prefill" if position <= prompt_len else "decode"]
+            counts["worker_to_coordinator_bytes"] += len(header)
+            counts["frames"] += 1
         if position <= prompt_len:
             frame = {
                 "position": position,
@@ -166,12 +172,17 @@ async def relay_stage(
                         following.stdin.write(header)
                         header = b""
                     await send(following, block)
+            if traffic is not None:
+                counts["worker_to_coordinator_bytes"] += wire_bytes
+                counts["coordinator_to_next_bytes"] += 8 + wire_bytes
             if position <= prompt_len:
                 frame["raw_payload_bytes"] = rows * width * 4
                 frame["wire_payload_bytes"] = wire_bytes
                 frame["relay_finished_seconds"] = time.monotonic() - ready
         elif position >= prompt_len:
             token = await proc.stdout.readexactly(4)
+            if traffic is not None:
+                counts["worker_to_coordinator_bytes"] += 4
             arrived = time.monotonic()
             if first_token is None:
                 first_token = arrived
@@ -182,10 +193,16 @@ async def relay_stage(
             if stopped is not None and token == b"\xff" * 4:
                 stopped.set()
                 if position < prompt_len + tokens - 1:
+                    if traffic is not None:
+                        counts["stop_messages"] += len(workers) - 1
+                        counts["coordinator_to_next_bytes"] += 4 * (len(workers) - 1)
                     await asyncio.gather(*(send(peer, token) for peer in workers[:-1]))
                 break
             generated.append(struct.unpack("<I", token)[0])
             if len(generated) < tokens and len(workers) > 1:
+                if traffic is not None:
+                    counts["token_feedback_messages"] += 1
+                    counts["coordinator_to_next_bytes"] += 4
                 await send(workers[0], token)
     return generated, first_token, prefill_frames
 
@@ -203,6 +220,30 @@ MEMORY_LIMITS = (
 def add_memory_limits(parser):
     for name in MEMORY_LIMITS:
         parser.add_argument("--" + name.replace("_", "-"), type=int, metavar="MIB")
+
+
+def worker_boundary_timings(log_path):
+    pattern = re.compile(
+        r"a4b_boundary seq=\d+ rows=\d+ prefill=([01]) "
+        r"input_wait_ns=(\d+) compute_readback_ns=(\d+) write_ns=(\d+)"
+    )
+    phases = {}
+    with log_path.open(errors="replace") as log:
+        for line in log:
+            match = pattern.search(line)
+            if match is None:
+                continue
+            phase = "prefill" if match[1] == "1" else "decode"
+            totals = phases.setdefault(
+                phase,
+                dict(frames=0, input_wait_ns=0, compute_readback_ns=0, write_ns=0),
+            )
+            totals["frames"] += 1
+            for index, name in enumerate(
+                ("input_wait_ns", "compute_readback_ns", "write_ns"), 2
+            ):
+                totals[name] += int(match[index])
+    return phases or None
 
 
 async def benchmark(args):
@@ -324,6 +365,8 @@ async def benchmark(args):
                 command.extend(["--prefill-chunk-size", str(args.prefill_chunk_size)])
             log = (args.out_dir / f"stage-{idx}.log").open("xb")
             logs.append(log)
+            if getattr(args, "trace_shard_boundaries", False):
+                command = ["env", "ANTFLY_A4B_TRACE_BOUNDARIES=1", *command]
             proc = await asyncio.create_subprocess_exec(
                 *on_host(host, command, known_hosts),
                 stdin=asyncio.subprocess.PIPE,
@@ -376,6 +419,21 @@ async def benchmark(args):
         # process earlier chunks. A sampled token still gates every decode step.
         stage_seconds = [0.0] * len(workers)
         boundaries = [0.0] * len(workers)
+        traffic = None
+        if getattr(args, "trace_shard_boundaries", False):
+            traffic = [
+                {
+                    phase: dict(
+                        frames=0,
+                        worker_to_coordinator_bytes=0,
+                        coordinator_to_next_bytes=0,
+                        token_feedback_messages=0,
+                        stop_messages=0,
+                    )
+                    for phase in ("prefill", "decode")
+                }
+                for _ in workers
+            ]
         links = [
             asyncio.create_task(
                 relay_stage(
@@ -391,6 +449,7 @@ async def benchmark(args):
                     args.prefill_read_ahead,
                     compress_prefill,
                     stopped,
+                    traffic[idx] if traffic is not None else None,
                 )
             )
             for idx in range(len(workers))
@@ -415,6 +474,12 @@ async def benchmark(args):
             proc.stdin.close()
         if any(await asyncio.gather(*(p.wait() for p in workers))):
             raise RuntimeError("a worker failed during shutdown")
+        if traffic is not None:
+            response["shard_boundary_traffic"] = traffic
+            response["shard_worker_timings"] = [
+                worker_boundary_timings(args.out_dir / f"stage-{idx}.log")
+                for idx in range(len(workers))
+            ]
         return {
             **response,
             "workers": args.worker,
@@ -572,6 +637,11 @@ def main():
     )
     add_memory_limits(parser)
     parser.add_argument(
+        "--trace-shard-boundaries",
+        action="store_true",
+        help="Record per-stage relay bytes, token feedback, worker wait, compute and write times",
+    )
+    parser.add_argument(
         "--prefill-chunk-size", type=int, help="Prompt rows per stage submission"
     )
     parser.add_argument(
@@ -724,6 +794,11 @@ def public_generate(argv):
     )
     parser.add_argument("--prefill-chunk-size", type=int)
     add_memory_limits(parser)
+    parser.add_argument(
+        "--trace-shard-boundaries",
+        action="store_true",
+        help="Record per-stage relay bytes, token feedback, worker wait, compute and write times",
+    )
     parser.add_argument("--raw-prompt", action="store_true")
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--disable-thinking", action="store_true")
@@ -778,7 +853,12 @@ def public_generate(argv):
         value = getattr(opts, key)
         if value is not None:
             run.extend(["--" + key.replace("_", "-"), str(value)])
-    for key in ("raw_prompt", "ignore_eos", "disable_thinking"):
+    for key in (
+        "raw_prompt",
+        "ignore_eos",
+        "disable_thinking",
+        "trace_shard_boundaries",
+    ):
         if getattr(opts, key):
             run.append("--" + key.replace("_", "-"))
     for key in ("image", "video"):

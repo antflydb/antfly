@@ -103,6 +103,8 @@ pub fn run(
     const scratch = if (compressed) try allocator.create(wire.Scratch) else null;
     defer if (scratch) |buffer| allocator.destroy(buffer);
 
+    const clock = @import("antfly_platform").time.monotonicNs;
+    const trace_boundaries = @import("antfly_platform").env.getenvBool("ANTFLY_A4B_TRACE_BOUNDARIES");
     var generated: usize = 0;
     var consumed: usize = 0;
     var previous: i64 = 0;
@@ -112,6 +114,8 @@ pub fn run(
         if (prefill) try state.appendPrefillChunk(rows) else try state.appendGeneratedToken();
         const seq = state.total_tokens;
         var context = state.gptDecodeContext(seq, rows);
+        const begin_ns = if (trace_boundaries) clock() else 0;
+        var input_ready_ns = begin_ns;
         const hidden = if (embedding) |weight| blk: {
             if (prefill) {
                 if (prepared_embeddings) |prepared| break :blk try cb.sliceRows2D(allocator, prepared, consumed, rows, cfg.hidden_size);
@@ -120,6 +124,7 @@ pub fn run(
                 previous = try r.takeInt(u32, .little);
                 if (return_text and previous == stop_word) return;
             }
+            if (trace_boundaries) input_ready_ns = clock();
             if (!prefill and previous >= cfg.vocab_size) return error.InvalidTokenId;
             const step_ids: []const i64 = if (prefill) ids[consumed..][0..rows] else &.{previous};
             break :blk try gpt.lookupScaledTokenEmbeddings(cb, allocator, cfg, weight, step_ids, rows, cfg.hidden_size);
@@ -131,6 +136,7 @@ pub fn run(
             if (prefill and rows > 1 and scratch != null) {
                 try scratch.?.read(r, std.mem.sliceAsBytes(values));
             } else try r.readSliceAll(std.mem.sliceAsBytes(values));
+            if (trace_boundaries) input_ready_ns = clock();
             break :blk try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(cfg.hidden_size) });
         };
         const result = try gpt.forwardA4bStage(cb, allocator, cfg, hidden, layers[0], layers[1], &context);
@@ -138,9 +144,14 @@ pub fn run(
         if (prefill) consumed += rows;
         try w.writeInt(u32, @intCast(seq), .little);
         try w.writeInt(u32, @intCast(rows), .little);
+        var output_ready_ns: u64 = 0;
+        defer if (trace_boundaries and output_ready_ns != 0) {
+            std.log.info("a4b_boundary seq={d} rows={d} prefill={d} input_wait_ns={d} compute_readback_ns={d} write_ns={d}", .{ seq, rows, @intFromBool(prefill), input_ready_ns - begin_ns, output_ready_ns - input_ready_ns, clock() - output_ready_ns });
+        };
         if (!last) {
             const output_rows = try cb.toFloat32(result, allocator);
             defer allocator.free(output_rows);
+            if (trace_boundaries) output_ready_ns = clock();
             if (output_rows.len != rows * cfg.hidden_size) return error.InvalidShape;
             if (prefill and rows > 1 and scratch != null) {
                 try scratch.?.write(w, std.mem.sliceAsBytes(output_rows));
@@ -150,6 +161,7 @@ pub fn run(
             defer if (normalized != result) cb.free(normalized);
             const token = try gpt.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, cfg, .{ .hidden = normalized, .total_rows = rows });
             defer if (token.token_tensor) |t| cb.free(t);
+            if (trace_boundaries) output_ready_ns = clock();
             previous = @intCast(token.token_id);
             if (stop_at_eos and cfg.isEosToken(@intCast(token.token_id))) {
                 try w.writeInt(u32, stop_word, .little);
@@ -157,6 +169,10 @@ pub fn run(
             }
             try w.writeInt(u32, @intCast(token.token_id), .little);
             if (return_text) try output_ids.append(allocator, @intCast(token.token_id));
+        }
+        if (trace_boundaries and output_ready_ns == 0) {
+            try cb.synchronize();
+            output_ready_ns = clock();
         }
         try w.flush();
         if (consumed == prompt_len) generated += 1;

@@ -91,6 +91,7 @@ for step in range(limit):
         token = r.read(4)
         if token == b'\\xff'*4: break
         assert int.from_bytes(token, 'little') == step - 1
+    print(f"a4b_boundary seq={step + 1} rows=1 prefill={int(step == 0)} input_wait_ns=2 compute_readback_ns=3 write_ns=5", file=sys.stderr)
     w.write(h)
     if hi < 30:
         w.write(bytes(11264))
@@ -121,6 +122,7 @@ w.flush()
                 "--a4b-sha256",
                 hashlib.sha256(b"fixture").hexdigest(),
                 "--disable-thinking",
+                "--trace-shard-boundaries",
                 "--print-token-ids",
                 "--backend-budget-mb",
                 "20480",
@@ -185,6 +187,32 @@ w.flush()
                     self.assertEqual(proc.stdout, response + "\n")
                     result = json.loads(receipt.read_text())
                     self.assertEqual(result["token_ids"], ids)
+                    traffic = result["shard_boundary_traffic"]
+                    self.assertEqual(len(traffic), 3)
+                    for stage in result["shard_worker_timings"]:
+                        self.assertEqual(stage["prefill"]["frames"], 1)
+                        for phase in stage.values():
+                            for key, cost in (
+                                ("input_wait_ns", 2),
+                                ("compute_readback_ns", 3),
+                                ("write_ns", 5),
+                            ):
+                                self.assertEqual(phase[key], cost * phase["frames"])
+                    final_stage = traffic[-1]
+                    feedback = sum(
+                        p["token_feedback_messages"] for p in final_stage.values()
+                    )
+                    stops = sum(p["stop_messages"] for p in final_stage.values())
+                    self.assertEqual(feedback, min(len(ids), limit - 1))
+                    self.assertEqual(
+                        stops, 2 if reason == "stop" and len(ids) + 1 < limit else 0
+                    )
+                    self.assertEqual(
+                        sum(
+                            p["coordinator_to_next_bytes"] for p in final_stage.values()
+                        ),
+                        4 * (feedback + stops),
+                    )
                     self.assertEqual(result["finish_reason"], reason)
                     self.assertEqual(
                         result["text_device_kv_stages"],

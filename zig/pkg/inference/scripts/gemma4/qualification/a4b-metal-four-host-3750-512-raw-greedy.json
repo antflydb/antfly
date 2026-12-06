@@ -1326,5 +1326,100 @@
         "decode_s": 3
       }
     }
+  },
+  "cold_worker_and_loaded_phase_seconds": {
+    "definitions": {
+      "cold_wall": "From launching distributed workers to completion including shutdown. Native verifies identical GGUF hashes across placements. Pinned starts three SSH forwards and RPC servers. Both use the already cached model file.",
+      "phase_sum": "Prefill plus decode with workers already started. This measures the loaded part of each cold invocation, not a second request to a persistent model.",
+      "fork_rpc_setup_and_shutdown": "Wall outside the llama-completion process including SSH forwards, RPC setup and cleanup."
+    },
+    "placements": {
+      "balanced": {
+        "pairs": [
+          {
+            "rep": 0,
+            "native_cold_wall": 260.08053008300004,
+            "fork_cold_wall": 444.43716329200004,
+            "native_phase_sum": 251.980416708,
+            "fork_phase_sum": 338.12587,
+            "native_verify": 6.9732678749999994,
+            "native_worker_startup": 0.8930965830000002,
+            "fork_rpc_setup_and_shutdown": 1.7871023339999965
+          },
+          {
+            "rep": 1,
+            "native_cold_wall": 267.907417917,
+            "fork_cold_wall": 322.39473220900027,
+            "native_phase_sum": 260.02185925000003,
+            "fork_phase_sum": 249.66831,
+            "native_verify": 6.859761875,
+            "native_worker_startup": 0.8021951659999997,
+            "fork_rpc_setup_and_shutdown": 2.1374111670002094
+          },
+          {
+            "rep": 2,
+            "native_cold_wall": 266.50522941699995,
+            "fork_cold_wall": 220.75643004200037,
+            "native_phase_sum": 258.67135650000006,
+            "fork_phase_sum": 148.92034,
+            "native_verify": 6.926863584,
+            "native_worker_startup": 0.6591423330000001,
+            "fork_rpc_setup_and_shutdown": 1.6962607920004302
+          }
+        ],
+        "medians": {
+          "native_cold_wall": 266.50522941699995,
+          "fork_cold_wall": 322.39473220900027,
+          "native_phase_sum": 258.67135650000006,
+          "fork_phase_sum": 249.66831,
+          "native_verify": 6.926863584,
+          "native_worker_startup": 0.8021951659999997,
+          "fork_rpc_setup_and_shutdown": 1.7871023339999965
+        }
+      },
+      "asymmetric": {
+        "pairs": [
+          {
+            "rep": 0,
+            "native_cold_wall": 176.49485037500006,
+            "fork_cold_wall": 392.2750652080001,
+            "native_phase_sum": 167.632948875,
+            "fork_phase_sum": 260.70828,
+            "native_verify": 7.538576916999999,
+            "native_worker_startup": 1.0507598330000008,
+            "fork_rpc_setup_and_shutdown": 1.6627188750001096
+          },
+          {
+            "rep": 1,
+            "native_cold_wall": 180.020563375,
+            "fork_cold_wall": 358.69955608300006,
+            "native_phase_sum": 172.023019709,
+            "fork_phase_sum": 246.20380999999998,
+            "native_verify": 6.941416084,
+            "native_worker_startup": 0.790150916,
+            "fork_rpc_setup_and_shutdown": 1.6691979580000407
+          },
+          {
+            "rep": 2,
+            "native_cold_wall": 178.39724087500002,
+            "fork_cold_wall": 394.872407459,
+            "native_phase_sum": 170.64092895800002,
+            "fork_phase_sum": 291.06641,
+            "native_verify": 6.9307652090000005,
+            "native_worker_startup": 0.5749886249999996,
+            "fork_rpc_setup_and_shutdown": 1.485335834000125
+          }
+        ],
+        "medians": {
+          "native_cold_wall": 178.39724087500002,
+          "fork_cold_wall": 392.2750652080001,
+          "native_phase_sum": 170.64092895800002,
+          "fork_phase_sum": 260.70828,
+          "native_verify": 6.941416084,
+          "native_worker_startup": 0.790150916,
+          "fork_rpc_setup_and_shutdown": 1.6627188750001096
+        }
+      }
+    }
   }
 }
