@@ -2604,6 +2604,49 @@ pub const RaftTableApplyStateMachine = struct {
         self.read_barriers.retireGroup(group_id);
     }
 
+    /// Per-mounted-group outcome observer. Keep it alive until the peer
+    /// drains, then deinitialize it before closing the table delegate.
+    pub const QuePaxaResults = struct {
+        table: *RaftTableApplyStateMachine,
+        pending: ?ApplyOutcomeToken = null,
+        term: u64 = 0,
+
+        pub fn observer(self: *@This()) antfly.raft.state_machine.QuePaxaCheckpointedApply.Observer {
+            return .{ .ptr = self, .apply = observe, .rejection = rejection };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            if (self.pending) |token| self.table.cancelRegisteredApplyOutcome(token);
+            self.* = undefined;
+        }
+
+        fn observe(ptr: *anyopaque, composite: raft_engine.runtime.storage_iface.StateMachine, group_id: u64, entry: raft_engine.core.Entry) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.pending) |token| {
+                if (token.group_id != group_id or token.index != entry.index or self.term != entry.term)
+                    return error.WrongApplicationResult;
+            } else {
+                self.pending = try self.table.registerApplyOutcomeToken(group_id, entry.index, entry.term);
+                self.term = entry.term;
+            }
+            // Retain the original waiter across a retryable apply. It can
+            // already contain a rejection if another output needs a retry.
+            try composite.applyReady(group_id, null, &.{entry}, &.{});
+            const outcome = self.table.takeRegisteredApplyOutcome(self.pending.?) orelse return error.RaftBatchWriteOutcomeUnknown;
+            self.pending = null;
+            return switch (outcome) {
+                .succeeded => null,
+                .failed => |failure| @tagName(failure),
+                .pending, .unknown => error.RaftBatchWriteOutcomeUnknown,
+            };
+        }
+
+        fn rejection(name: []const u8) anyerror {
+            const failure = std.meta.stringToEnum(ExpectedApplyFailure, name) orelse return error.UnsupportedApplicationResult;
+            return failure.toError();
+        }
+    };
+
     pub fn stateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
         return .{
             .ptr = self,

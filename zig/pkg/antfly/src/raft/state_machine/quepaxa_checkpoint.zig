@@ -19,9 +19,12 @@
 const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const raft = @import("raft_engine");
-const deliver = @import("quepaxa_apply.zig").deliver;
+const application_entry = @import("quepaxa_apply.zig");
+const results_mod = @import("quepaxa_results.zig");
 
 pub const CheckpointedApply = struct {
+    pub const Observer = results_mod.Observer;
+    pub const Mode = enum { create, recover };
     const filename = "quepaxa-applied.v1";
     const size = 92;
     io: std.Io,
@@ -33,23 +36,45 @@ pub const CheckpointedApply = struct {
     index: u64 = 0,
     hash: [32]u8 = @splat(0),
     uncertain: bool = false,
+    results: ?results_mod.Results = null,
+    resume_result: bool = false,
 
     /// Caller owns the directory handle and supplies the log while it is
     /// quiescent. Only provision an empty projection with create. Reopen an
     /// existing dataset with recover, even when its checkpoint is at zero.
-    pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: enum { create, recover }) !CheckpointedApply {
+    pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode) !CheckpointedApply {
+        return openInternal(io, dir, log, machine, mode, null);
+    }
+
+    pub fn openWithResults(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: Observer) !CheckpointedApply {
+        return openInternal(io, dir, log, machine, mode, observer);
+    }
+
+    fn openInternal(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: Mode, observer: ?Observer) !CheckpointedApply {
         const lock = dir.createFile(io, "quepaxa-applied.lock", .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
             error.WouldBlock => return error.ApplicationAlreadyOpen,
             else => return err,
         };
         errdefer lock.close(io);
         var self = CheckpointedApply{ .io = io, .dir = dir, .lock = lock, .machine = machine, .group = log.config.group, .application = log.config.application };
+        errdefer if (self.results) |results| results.file.close(io);
         if (mode == .create) {
+            if (observer) |obs| {
+                if (dir.openFile(io, filename, .{})) |existing| {
+                    existing.close(io);
+                    return error.PathAlreadyExists;
+                } else |err| if (err != error.FileNotFound) return err;
+                const file = try dir.createFile(io, results_mod.Results.filename, .{ .read = true, .truncate = false });
+                self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application };
+                if (try file.length(io) != 0) return error.ExistingApplicationResults;
+                try file.sync(io);
+                try fs.syncDirectoryHandlePortable(io, dir);
+            }
             try self.publish(0, try log.prefixHash(0), false);
         } else {
             var buffer: [size + 1]u8 = undefined;
             const bytes = try dir.readFile(io, filename, &buffer);
-            if (bytes.len != size or !std.mem.eql(u8, bytes[0..4], "QPC1")) return error.InvalidApplicationCheckpoint;
+            if (bytes.len != size or !std.mem.eql(u8, bytes[0..4], if (observer != null) "QPC2" else "QPC1")) return error.InvalidApplicationCheckpoint;
             var digest: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(bytes[0..60], &digest, .{});
             if (!std.mem.eql(u8, &digest, bytes[60..92])) return error.InvalidApplicationCheckpoint;
@@ -57,6 +82,11 @@ pub const CheckpointedApply = struct {
             self.index = std.mem.readInt(u64, bytes[20..28], .little);
             self.hash = bytes[28..60].*;
             if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
+            if (observer) |obs| {
+                const file = try dir.openFile(io, results_mod.Results.filename, .{ .mode = .read_write });
+                self.results = .{ .io = io, .file = file, .observer = obs, .group = self.group, .application = self.application };
+                self.resume_result = try self.results.?.recover(log, self.index, self.hash);
+            }
             // A previous process may have stopped after rename and before
             // directory fsync. Settle that publication before serving a read.
             try fs.syncDirectoryHandlePortable(io, dir);
@@ -65,6 +95,7 @@ pub const CheckpointedApply = struct {
     }
 
     pub fn deinit(self: *CheckpointedApply) void {
+        if (self.results) |results| results.file.close(self.io);
         self.lock.close(self.io);
         self.* = undefined;
     }
@@ -81,7 +112,23 @@ pub const CheckpointedApply = struct {
         const before = try self.appliedIndex(entry.slot.group);
         if (entry.slot.index != try std.math.add(u64, before, 1)) return error.NoncontiguousApplication;
         const hash = entry.extendPrefix(self.hash);
-        try deliver(self.machine, entry);
+        if (self.results) |results| {
+            const already_recorded = self.resume_result and (results.recoverRecord(entry.slot.index, entry.value, hash) catch |err| {
+                self.uncertain = true;
+                return err;
+            });
+            if (!already_recorded) {
+                const reason = results.observer.apply(results.observer.ptr, self.machine, self.group, application_entry.committedEntry(entry)) catch |err| {
+                    if (!self.machine.isApplyRetryable(self.group, err)) self.uncertain = true;
+                    return err;
+                };
+                results.append(entry.slot.index, entry.value, hash, reason) catch |err| {
+                    self.uncertain = true;
+                    return err;
+                };
+            }
+            self.resume_result = false;
+        } else try application_entry.deliver(self.machine, entry);
         self.publish(entry.slot.index, hash, true) catch |err| {
             self.uncertain = true;
             return err;
@@ -90,9 +137,15 @@ pub const CheckpointedApply = struct {
         self.hash = hash;
     }
 
+    pub fn checkResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !void {
+        if (index > try self.appliedIndex(group)) return error.ApplicationResultPending;
+        const results = self.results orelse return error.ApplicationResultsUnavailable;
+        try results.check(index, value, hash);
+    }
+
     fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {
         var bytes: [size]u8 = undefined;
-        bytes[0..4].* = "QPC1".*;
+        bytes[0..4].* = if (self.results != null) "QPC2".* else "QPC1".*;
         std.mem.writeInt(u64, bytes[4..12], self.group, .little);
         std.mem.writeInt(u64, bytes[12..20], self.application, .little);
         std.mem.writeInt(u64, bytes[20..28], index, .little);

@@ -455,3 +455,74 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
     try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = frame });
     try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
 }
+
+test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses damaged published receipts" {
+    const raft = @import("raft_engine");
+    const Cursor = sm.QuePaxaCheckpointedApply;
+    const Watch = struct {
+        applications: usize = 0,
+
+        fn apply(ptr: *anyopaque, machine: raft.runtime.storage_iface.StateMachine, group: u64, entry: raft.core.Entry) !?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try machine.applyReady(group, null, &.{entry}, &.{});
+            self.applications += 1;
+            return if (std.mem.eql(u8, entry.data, "reject")) "conflict" else null;
+        }
+
+        fn rejection(tag: []const u8) anyerror {
+            return if (std.mem.eql(u8, tag, "conflict")) error.IntentConflict else error.UnsupportedApplicationResult;
+        }
+    };
+    var watch: Watch = .{};
+    const observer: Cursor.Observer = .{ .ptr = &watch, .apply = Watch.apply, .rejection = Watch.rejection };
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 48);
+    defer cluster.deinit();
+    const p = &cluster.peers[0];
+    var rng = std.Random.DefaultPrng.init(22);
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    const dst = machine.stateMachine();
+    const io = std.testing.io;
+    const dir = cluster.dir.dir;
+    const cp = "quepaxa-applied.v1";
+    const journal = "quepaxa-results.v1";
+    {
+        var sink = try Cursor.openWithResults(io, dir, p.log, dst, .create, observer);
+        defer sink.deinit();
+        try std.testing.expectEqual(@as(u64, 1), try p.submitResult(1, "success", rng.random(), 32, &sink, 2));
+        try dir.rename(cp, dir, "previous", io);
+        try dir.createDir(io, cp, .default_dir);
+        if (p.submitResult(2, "reject", rng.random(), 32, &sink, 2)) |_| return error.ExpectedCheckpointFailure else |_| {}
+        try std.testing.expectEqual(2, watch.applications);
+        try std.testing.expectError(error.ApplicationRecoveryRequired, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(2)));
+        try dir.deleteDir(io, cp);
+        try dir.rename("previous", dir, cp, io);
+    }
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, dst, .recover));
+    {
+        var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
+        defer sink.deinit();
+        try std.testing.expectError(error.ApplicationResultPending, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(2)));
+        try std.testing.expectError(error.IntentConflict, p.submitResult(2, "reject", rng.random(), 32, &sink, 1));
+        try std.testing.expectEqual(2, watch.applications);
+        try std.testing.expectError(error.WrongApplicationHistory, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(1)));
+        try std.testing.expectError(error.WrongApplicationResult, sink.checkResult(group_id, 2, Log.digest(1, "success"), try p.log.prefixHash(2)));
+    }
+    const file = try dir.openFile(io, journal, .{ .mode = .read_write });
+    defer file.close(io);
+    const end = try file.length(io);
+    try file.writePositionalAll(io, "torn unpublished tail", end);
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+    try std.testing.expectEqual(@as(u64, 3), try p.submit(3, "later", rng.random(), 32));
+    {
+        var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
+        defer sink.deinit();
+        try std.testing.expectEqual(@as(u64, 3), try p.submitResult(3, "later", rng.random(), 32, &sink, 1));
+        try std.testing.expectEqual(3, watch.applications);
+        try file.writePositionalAll(io, "bad", 0);
+        try std.testing.expectError(error.InvalidApplicationResult, p.submitResult(1, "success", rng.random(), 32, &sink, 0));
+        try std.testing.expectError(error.IntentConflict, p.submitResult(2, "reject", rng.random(), 32, &sink, 0));
+    }
+    try file.setLength(io, end);
+    try std.testing.expectError(error.InvalidApplicationResultsLength, Cursor.openWithResults(io, dir, p.log, dst, .recover, observer));
+}

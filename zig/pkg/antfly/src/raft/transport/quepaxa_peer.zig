@@ -359,6 +359,16 @@ pub fn Peer(comptime Log: type) type {
             return index;
         }
 
+        /// An applied command can have a deterministic semantic rejection.
+        /// Return that original result on every retry, including after reopen.
+        pub fn submitResult(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submitApplied(request_id, bytes, random, max_rounds, sink, max_entries);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try sink.checkResult(self.log.config.group, index, Log.digest(request_id, bytes), try self.log.prefixHash(index));
+            return index;
+        }
+
         pub fn applyThrough(self: *Self, index: u64, sink: anytype, max_entries: usize) !void {
             var remaining = max_entries;
             while (true) switch (try self.advanceApplication(sink, index, &remaining)) {

@@ -498,3 +498,61 @@ test "a restarted preferred proposer preserves its fast decision across differen
         }
     }
 }
+
+test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const cfg: Log.Config = .{ .node = 1, .group = 7, .epoch = 3, .members = .{1} };
+    var wal = TestWal{ .allocator = a };
+    defer wal.deinit();
+    const value = Log.digest(42, "repeat");
+    const slots = 771;
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        try log.retain(value, 42, "repeat");
+        var i: u64 = slots;
+        while (i > 1) : (i -= 1) try log.learnFrom(1, try log.slot(i), value);
+        try std.testing.expectError(error.AppliedIndexAheadOfLog, log.prefixHash(1));
+        try log.learnFrom(1, try log.slot(1), value);
+        try std.testing.expectEqual(slots, log.committed);
+    }
+    var log = try Log.recover(a, &wal, cfg);
+    defer log.deinit();
+    var hash: [32]u8 = @splat(0);
+    for (0..slots + 1) |i| {
+        try std.testing.expectEqual(hash, try log.prefixHash(i));
+        hash = qp.membership.extend(hash, cfg.epoch, value);
+    }
+}
+
+test "historical result lookup crosses a sealed epoch within a hash anchor interval" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const cfg: Log.Config = .{ .node = 1, .group = 12, .epoch = 1, .members = .{1}, .ordered_membership = true };
+    var old_wal = TestWal{ .allocator = a };
+    defer old_wal.deinit();
+    var old = try Log.create(a, &old_wal, cfg);
+    defer old.deinit();
+    const value = Log.digest(1, "command");
+    try old.retain(value, 1, "command");
+    for (1..260) |i| try old.learnFrom(1, try old.slot(i), value);
+    const bytes = try qp.membership.encode(a, 2, &.{2});
+    defer a.free(bytes);
+    const seal = Log.sealDigest(bytes);
+    try old.retain(seal, 0, bytes);
+    try old.learnFrom(1, try old.slot(260), seal);
+
+    var successor_wal = TestWal{ .allocator = a };
+    defer successor_wal.deinit();
+    var installed = try Log.installSuccessor(a, &successor_wal, &old, 2, .{2});
+    defer installed.deinit();
+    for (261..517) |i| try installed.learnFrom(2, try installed.slot(i), value);
+    var reopened = try Log.recover(a, &successor_wal, installed.config);
+    defer reopened.deinit();
+    var hash: [32]u8 = @splat(0);
+    for (1..517) |i| {
+        hash = qp.membership.extend(hash, if (i <= 260) 1 else 2, if (i == 260) seal else value);
+        try std.testing.expectEqual(hash, try reopened.prefixHash(i));
+    }
+}

@@ -74,12 +74,26 @@ class Replica:
         line, self.buffer = self.buffer.split(b"\n", 1)
         return line.decode()
 
-    def request(self, command):
-        self.send(command)
-        return self.receive()
+    def request(self, command, *, retry_writer=False):
+        deadline = time.monotonic() + 5
+        while True:
+            self.send(command)
+            actual = self.receive()
+            if (
+                not retry_writer
+                or actual != "error RaftApplyWriterUnavailable"
+                or time.monotonic() >= deadline
+            ):
+                return actual
+            # The ordered writer may yield to a storage worker. Retry the
+            # identical request (including its ID) after that admission turn.
+            time.sleep(0.01)
 
     def check(self, command, response):
-        actual = self.request(command)
+        retry_writer = (
+            command == "read" or command.startswith("write ")
+        ) and response != "error RaftApplyWriterUnavailable"
+        actual = self.request(command, retry_writer=retry_writer)
         if actual != response:
             raise AssertionError(
                 f"replica {self.node} {command!r}: expected {response!r}, received {actual!r}"
@@ -305,7 +319,7 @@ def exercise_documents(binary, directory):
         )
 
     def state(peer, command, cursor, raw, count, applications=None):
-        line = peer.request(command)
+        line = peer.request(command, retry_writer=command == "read")
         observed = json.loads(line)
         expect(observed["cursor"], cursor)
         expect(observed["raw"], raw)
@@ -366,8 +380,60 @@ def exercise_documents(binary, directory):
         for peer in (b, c):
             state(peer, "read", 4, 4, 3)
 
+        def txn(number, phase, **fields):
+            return {"phase": phase, "txn_id": f"{number:032x}", **fields}
+
+        for number in (1, 2):
+            begin = txn(
+                number,
+                "begin",
+                begin_timestamp=str(100 + number),
+                created_at_ns=str(100 + number),
+                topology_epoch="1",
+                participants=["table2:00000004:docs:162"],
+            )
+            a.check(
+                f"write {100 + number} 8 {batch(_transaction=begin)}",
+                f"ok {4 + number}",
+            )
+        prepare_a, prepare_b = [
+            batch(
+                _transaction=txn(n, "prepare", topology_epoch="1"),
+                inserts={"counter": {"count": 10 + n}},
+            )
+            for n in (1, 2)
+        ]
+        a.check(f"write 107 8 {prepare_a}", "ok 7")
+        state(b, "read", 7, 7, 3)
+        # Lose the proposer's in-memory rejection before it publishes a result.
+        a.check("arm document", "armed")
+        a.check(f"write 108 8 {prepare_b}", "cut document")
+        a.kill()
+        b.check("arm retry_document", "armed")
+        b.check(f"write 108 8 {prepare_b}", "error RaftApplyWriterUnavailable")
+        b.check(f"write 108 8 {prepare_b}", "error IntentConflict")
+        state(b, "read", 8, 8, 3)
+        # Release the conflicting intent and submit identical bytes with a new
+        # request ID. Only the new request is allowed to acquire the intent.
+        resolve_a = batch(
+            _transaction=txn(1, "resolve", status="committed", commit_version="201")
+        )
+        b.check(f"write 109 8 {resolve_a}", "ok 9")
+        b.check(f"write 108 0 {prepare_b}", "error IntentConflict")
+        state(b, "read", 9, 9, 11)
+        b.check(f"write 110 8 {prepare_b}", "ok 10")
+        resolve_b = batch(
+            _transaction=txn(2, "resolve", status="committed", commit_version="202")
+        )
+        b.check(f"write 111 8 {resolve_b}", "ok 11")
+        start(a)
         for peer in nodes:
-            peer.check("seal", "ok 5")
+            state(peer, "read", 11, 11, 12)
+            peer.check(f"write 108 0 {prepare_b}", "error IntentConflict")
+            peer.check(f"write 110 0 {prepare_b}", "ok 10")
+
+        for peer in nodes:
+            peer.check("seal", "ok 12")
         a.kill()
         # Copy the complete, stopped application to one new voter. Its
         # successor WAL is supplied independently by a sealed donor.
@@ -388,11 +454,12 @@ def exercise_documents(binary, directory):
         endpoints = " ".join(peer.url for peer in new)
         for peer in new:
             peer.check(endpoints, "configured")
-        state(new[0], "inspect", 4, 4, 3, applications=0)
+        state(new[0], "inspect", 11, 11, 12, applications=0)
         for index, peer in enumerate(new):
-            state(peer, "read", 5, 5, 3, applications=1 if index == 0 else 5)
+            state(peer, "read", 12, 12, 12, applications=1 if index == 0 else 12)
             peer.check(f"write 4 0 {increment}", "ok 4")
-        new[0].check(f"write 5 8 {increment}", "ok 6")
+            peer.check(f"write 108 0 {prepare_b}", "error IntentConflict")
+        new[0].check(f"write 5 8 {increment}", "ok 13")
         for peer in new:
             peer.kill()
         for peer in new:
@@ -400,7 +467,8 @@ def exercise_documents(binary, directory):
         for peer in new:
             peer.check(endpoints, "configured")
         for peer in new:
-            state(peer, "read", 6, 6, 4)
+            state(peer, "read", 13, 13, 13)
+            peer.check(f"write 108 0 {prepare_b}", "error IntentConflict")
     finally:
         for peer in nodes + new:
             peer.kill(verify=False)

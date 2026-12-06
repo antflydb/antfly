@@ -34,7 +34,7 @@ const Mode = enum {
     }
 };
 
-const Cut = enum(u8) { none, vote, decision, projection, document, applied, inherited, activation };
+const Cut = enum(u8) { none, vote, decision, projection, document, retry_document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
@@ -42,6 +42,8 @@ const Fault = struct {
 
     fn documentBoundary(ptr: *anyopaque, cut: doc.Cut) !void {
         const self: *Fault = @ptrCast(@alignCast(ptr));
+        if (cut == .document and self.armed.cmpxchgStrong(.retry_document, .none, .acq_rel, .acquire) == null)
+            return error.RaftApplyWriterUnavailable;
         try self.visit(switch (cut) {
             .projection => .projection,
             .document => .document,
@@ -58,7 +60,7 @@ const Fault = struct {
             .applied => "cut applied\n",
             .inherited => "cut inherited\n",
             .activation => "cut activation\n",
-            .none => unreachable,
+            .none, .retry_document => unreachable,
         });
         self.stopped.waitUncancelable(self.io);
     }
@@ -105,6 +107,11 @@ const Sink = struct {
         if (self.checkpoint) |cp| return cp.appliedIndex(id);
         return self.machine.appliedIndex(id);
     }
+    pub fn checkResult(self: *Sink, id: u64, index: u64, value: u256, hash: [32]u8) !void {
+        const checkpoint = self.checkpoint orelse return error.ApplicationResultsUnavailable;
+        try checkpoint.checkResult(id, index, value, hash);
+    }
+
     pub fn applyEntry(self: *Sink, entry: Log.Entry) !void {
         if (self.checkpoint) |cp| try cp.applyEntry(entry) else try self.machine.applyEntry(entry);
         self.calls += 1;
@@ -152,6 +159,8 @@ const Control = struct {
             const bytes = args.rest();
             const index = if (std.mem.eql(u8, op, "commit"))
                 try self.peer.submit(id, bytes, self.rng.random(), 128)
+            else if (self.documents != null)
+                try self.peer.submitResult(id, bytes, self.rng.random(), 128, self.sink, budget)
             else
                 try self.peer.submitApplied(id, bytes, self.rng.random(), 128, self.sink, budget);
             return out.print("ok {d}\n", .{index});
@@ -209,7 +218,7 @@ pub fn main(init: std.process.Init) !void {
     const join = mode == .join or mode == .@"document-join" or mode == .@"document-join-retained";
     const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
     const voters = if (join or installed) successor else members;
-    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (documents_enabled) 0x444f4353 else 0, .ordered_membership = mode != .create and mode != .recover };
+    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
     var log = if (join) blk: {
         const donor = try std.fmt.parseInt(u64, args.next() orelse return error.MissingDonor, 10);
         const uri = args.next() orelse return error.MissingDonor;
@@ -236,7 +245,7 @@ pub fn main(init: std.process.Init) !void {
         try documents.init(root, &store, &fault, Fault.documentBoundary);
         errdefer documents.deinit();
         machine.delegate = documents.machine();
-        checkpoint = try sm.QuePaxaCheckpointedApply.open(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover);
+        checkpoint = try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());
         sink.checkpoint = &checkpoint;
     }
     defer if (documents_enabled) {

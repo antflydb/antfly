@@ -15,6 +15,7 @@ pub const Cut = enum { projection, document };
 pub const Documents = struct {
     storage: antfly.public_api.ProvisionedGroupStorage,
     delegate: antfly.data.runtime.RaftTableApplyStateMachine,
+    outcomes: antfly.data.runtime.RaftTableApplyStateMachine.QuePaxaResults,
     fault: *anyopaque,
     visit: *const fn (*anyopaque, Cut) anyerror!void,
 
@@ -23,6 +24,7 @@ pub const Documents = struct {
         errdefer self.storage.deinit();
         self.delegate = try antfly.data.runtime.RaftTableApplyStateMachine.init(a, root, catalog(), null);
         errdefer self.delegate.deinit();
+        self.outcomes = .{ .table = &self.delegate };
         self.fault = fault;
         self.visit = visit;
         self.delegate.attachProvisionedStorage(&self.storage);
@@ -31,6 +33,7 @@ pub const Documents = struct {
     }
 
     pub fn deinit(self: *Documents) void {
+        self.outcomes.deinit();
         self.delegate.deinit();
         self.storage.deinit();
     }

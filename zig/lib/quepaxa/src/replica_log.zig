@@ -27,6 +27,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
     return struct {
         const Self = @This();
+        const hash_stride = 256;
         pub const Config = struct {
             node: u64,
             group: u64,
@@ -138,6 +139,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         committed: u64 = 0,
         highest_observed: u64 = 0,
         sealed: ?u64 = null,
+        // One in-memory anchor per 256 committed slots bounds the work for
+        // a historical client receipt. WAL replay rebuilds these hashes.
+        prefix_anchors: std.ArrayList([32]u8) = .empty,
         prefix_hash: [32]u8 = @splat(0),
         // Sorted cut positions for inherited epochs. Slot numbers never reset.
         inherited_cuts: std.ArrayList(u64) = .empty,
@@ -206,6 +210,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         pub fn deinit(self: *Self) void {
             const a = self.store.a;
+            self.prefix_anchors.deinit(a);
             self.inherited_cuts.deinit(a);
             self.first_requests.deinit(a);
             self.decisions.deinit(a);
@@ -374,6 +379,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn reserveDecision(self: *Self, request: u128) !void {
+            // Filling a hole may make every buffered decision contiguous.
+            const next_count = try std.math.add(usize, self.decisions.count(), 1);
+            try self.prefix_anchors.ensureTotalCapacity(self.store.a, next_count / hash_stride);
             try self.decisions.ensureUnusedCapacity(self.store.a, 1);
             if (!self.first_requests.contains(request)) try self.first_requests.ensureUnusedCapacity(self.store.a, 1);
         }
@@ -381,7 +389,6 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         fn installDecision(self: *Self, index: u64, value: u256, request: u128, epoch: u64) void {
             if (self.config.ordered_membership) {
                 std.debug.assert(index == self.committed + 1);
-                self.prefix_hash = qp.membership.extend(self.prefix_hash, epoch, value);
                 if (self.payloads.get(value).?.successor_epoch != 0 and self.activated) self.sealed = index;
             }
             self.decisions.putAssumeCapacity(index, value);
@@ -390,7 +397,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const first = self.first_requests.get(request) orelse index;
                 self.first_requests.putAssumeCapacity(request, @min(first, index));
             }
-            while (self.committed != std.math.maxInt(u64) and self.decisions.contains(self.committed + 1)) self.committed += 1;
+            while (self.committed != std.math.maxInt(u64)) {
+                const next_value = self.decisions.get(self.committed + 1) orelse break;
+                self.committed += 1;
+                // Ordered epochs install one slot at a time. Only a fixed
+                // epoch can expose buffered decisions beyond this index.
+                const original_epoch = if (self.committed == index) epoch else self.config.epoch;
+                self.prefix_hash = qp.membership.extend(self.prefix_hash, original_epoch, next_value);
+                if (self.committed % hash_stride == 0) self.prefix_anchors.appendAssumeCapacity(self.prefix_hash);
+            }
         }
 
         /// Upper bound on the index of every local durable vote or learned
@@ -481,9 +496,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn prefixHash(self: *const Self, index: u64) ![32]u8 {
             try self.checkReady();
             if (index > self.committed) return error.AppliedIndexAheadOfLog;
-            if (self.config.ordered_membership and index == self.committed) return self.prefix_hash;
-            var hash: [32]u8 = @splat(0);
-            var i: u64 = 0;
+            if (index == self.committed) return self.prefix_hash;
+            const blocks: usize = @intCast(index / hash_stride);
+            var hash: [32]u8 = if (blocks == 0) @splat(0) else self.prefix_anchors.items[blocks - 1];
+            var i: u64 = index - index % hash_stride;
             while (i < index) {
                 i += 1;
                 hash = qp.membership.extend(hash, self.originalEpoch(i), self.decisions.get(i).?);
