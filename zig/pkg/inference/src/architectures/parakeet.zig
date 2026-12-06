@@ -111,47 +111,6 @@ fn addRowVector(cb: *const ComputeBackend, input: CT, vector: CT, rows: usize, d
     return cb.add(input, broadcast);
 }
 
-/// `[rows, heads * head_dim]` to `[heads, rows, head_dim]`.
-fn splitHeads(cb: *const ComputeBackend, input: CT, rows: usize, heads: usize, head_dim: usize) !CT {
-    const reshaped = try cb.primReshape(input, &shapeI64(.{ rows, heads, head_dim }));
-    defer cb.free(reshaped);
-    return cb.primTranspose(reshaped, &.{ 1, 0, 2 }, &shapeI64(.{ rows, heads, head_dim }));
-}
-
-/// `[heads, rows, head_dim]` to `[rows, heads * head_dim]`.
-fn mergeHeads(cb: *const ComputeBackend, input: CT, rows: usize, heads: usize, head_dim: usize) !CT {
-    const transposed = try cb.primTranspose(input, &.{ 1, 0, 2 }, &shapeI64(.{ heads, rows, head_dim }));
-    defer cb.free(transposed);
-    return cb.primReshape(transposed, &shapeI64(.{ rows, heads * head_dim }));
-}
-
-/// Batched `a [b, m, k] x b [b, n, k]^T -> [b, m, n]`.
-fn batchedScores(cb: *const ComputeBackend, a: CT, b: CT, batch: usize, m: usize, n: usize, k: usize) !CT {
-    return cb.primDotGeneral(a, b, &shapeI64(.{ batch, m, k }), &shapeI64(.{ batch, n, k }), &.{2}, &.{2}, &.{0}, &.{0});
-}
-
-/// Relative-position scores `raw [H, T, 2T-1]` (position index `k` holds
-/// relative distance `T-1-k`) to `[H, T, T]` with `out[h,i,j] = raw[h,i,T-1-i+j]`.
-/// This is the Transformer-XL pad/reshape shift, expressed with portable
-/// primitives so the scores never leave the backend.
-fn relShift(cb: *const ComputeBackend, allocator: std.mem.Allocator, raw: CT, heads: usize, t: usize) !CT {
-    const positions = 2 * t - 1;
-    const zeros = try allocator.alloc(f32, heads * t);
-    defer allocator.free(zeros);
-    @memset(zeros, 0);
-    const pad = try cb.fromFloat32Shape(zeros, &shapeI32(.{ heads, t, 1 }));
-    defer cb.free(pad);
-    const padded = try cb.primConcatPrim(pad, raw, 2, &shapeI64(.{ heads, t, 1 }), &shapeI64(.{ heads, t, positions }));
-    defer cb.free(padded);
-    const folded = try cb.primReshape(padded, &shapeI64(.{ heads, 2 * t, t }));
-    defer cb.free(folded);
-    const dropped = try cb.primSlice(folded, &shapeI64(.{ 0, 1, 0 }), &shapeI64(.{ heads, 2 * t, t }), &.{ 1, 1, 1 }, &shapeI64(.{ heads, 2 * t, t }));
-    defer cb.free(dropped);
-    const unfolded = try cb.primReshape(dropped, &shapeI64(.{ heads, t, positions }));
-    defer cb.free(unfolded);
-    return cb.primSlice(unfolded, &.{ 0, 0, 0 }, &shapeI64(.{ heads, t, t }), &.{ 1, 1, 1 }, &shapeI64(.{ heads, t, positions }));
-}
-
 /// Sinusoidal relative positions `[2T-1, D]` for distances `T-1 .. -(T-1)`,
 /// sin and cos interleaved per frequency.
 pub fn relativePositions(allocator: std.mem.Allocator, t: usize, dim: usize) ![]f32 {
@@ -344,34 +303,53 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
     const q_v = try addRowVector(cb, q, bias_v_flat, t, d);
     defer cb.free(q_v);
 
-    const qu_h = try splitHeads(cb, q_u, t, heads, head_dim);
-    defer cb.free(qu_h);
-    const qv_h = try splitHeads(cb, q_v, t, heads, head_dim);
-    defer cb.free(qv_h);
-    const k_h = try splitHeads(cb, k, t, heads, head_dim);
-    defer cb.free(k_h);
-    const v_h = try splitHeads(cb, v, t, heads, head_dim);
-    defer cb.free(v_h);
-    const r_h = try splitHeads(cb, r, p, heads, head_dim);
-    defer cb.free(r_h);
-
-    const content = try batchedScores(cb, qu_h, k_h, heads, t, t, head_dim);
-    defer cb.free(content);
-    const position_raw = try batchedScores(cb, qv_h, r_h, heads, t, p, head_dim);
-    defer cb.free(position_raw);
-    const position = try relShift(cb, allocator, position_raw, heads, t);
+    // softmax(((q + u) k^T + shift((q + v) r^T)) / sqrt(dh)) v: the content
+    // term runs inside dense attention, the position term is its additive bias.
+    const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
     defer cb.free(position);
-    const summed = try cb.add(content, position);
-    defer cb.free(summed);
-    const scaled = try scale(cb, summed, 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), heads * t * t);
-    defer cb.free(scaled);
-    const probs = try cb.primSoftmax(scaled, @intCast(t));
-    defer cb.free(probs);
-    const context = try cb.primDotGeneral(probs, v_h, &shapeI64(.{ heads, t, t }), &shapeI64(.{ heads, t, head_dim }), &.{2}, &.{1}, &.{0}, &.{0});
+    const context = try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
     defer cb.free(context);
-    const merged = try mergeHeads(cb, context, t, heads, head_dim);
-    defer cb.free(merged);
-    return w.linear(merged, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+    return w.linear(context, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
+}
+
+/// Scaled relative-position scores `[H, T, T]` with
+/// `out[h,i,j] = (q_v[i,h] . r[T-1-i+j,h]) / sqrt(dh)`: one `[T, dh] x
+/// [2T-1, dh]^T` product per head, then the Transformer-XL shift on the host
+/// while copying into the bias.
+fn positionBias(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_v: CT, r: CT, t: usize, heads: usize, head_dim: usize) !CT {
+    const d = heads * head_dim;
+    const p = 2 * t - 1;
+    const factor = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+    const q_host = try cb.toFloat32(q_v, allocator);
+    defer allocator.free(q_host);
+    const r_host = try cb.toFloat32(r, allocator);
+    defer allocator.free(r_host);
+    if (q_host.len != t * d or r_host.len != p * d) return error.InvalidInputShape;
+    const q_head = try allocator.alloc(f32, t * head_dim);
+    defer allocator.free(q_head);
+    const r_head = try allocator.alloc(f32, p * head_dim);
+    defer allocator.free(r_head);
+    const out = try allocator.alloc(f32, heads * t * t);
+    defer allocator.free(out);
+    for (0..heads) |h| {
+        for (0..t) |i| @memcpy(q_head[i * head_dim ..][0..head_dim], q_host[i * d + h * head_dim ..][0..head_dim]);
+        for (0..p) |i| @memcpy(r_head[i * head_dim ..][0..head_dim], r_host[i * d + h * head_dim ..][0..head_dim]);
+        const q_ct = try cb.fromFloat32Shape(q_head, &shapeI32(.{ t, head_dim }));
+        defer cb.free(q_ct);
+        const r_ct = try cb.fromFloat32Shape(r_head, &shapeI32(.{ p, head_dim }));
+        defer cb.free(r_ct);
+        const raw_ct = try cb.linearNoBias(q_ct, r_ct, t, head_dim, p);
+        defer cb.free(raw_ct);
+        const raw = try cb.toFloat32(raw_ct, allocator);
+        defer allocator.free(raw);
+        if (raw.len != t * p) return error.InvalidOutputShape;
+        const head = out[h * t * t ..][0 .. t * t];
+        for (0..t) |i| {
+            const row = raw[i * p + (t - 1 - i) ..][0..t];
+            for (head[i * t ..][0..t], row) |*dst, value| dst.* = value * factor;
+        }
+    }
+    return cb.fromFloat32Shape(out, &shapeI32(.{ heads, t, t }));
 }
 
 fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, t: usize) !CT {

@@ -268,7 +268,9 @@ pub const CliOptions = struct {
     audio_paths: []const []const u8,
     precision: Precision = .f32,
     weights: ?[]const u8 = null,
-    max_chunk_seconds: u32 = 300,
+    /// Longer audio is split into equal chunks no longer than this. The
+    /// native subsampling convolution caps a chunk near 80 seconds.
+    max_chunk_seconds: u32 = 60,
 };
 
 /// `transcribe <parakeet-dir> <audio>... [--precision f32|f16|q8_0|q4_0|q4_k] [--weights <file>]`.
