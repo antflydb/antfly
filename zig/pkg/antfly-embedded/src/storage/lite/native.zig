@@ -3157,7 +3157,7 @@ const RecordReadWindow = struct {
             self.count = 1;
             return self.bytes.?[0..size];
         }
-        try file.readBackingPages(self.bytes.?[0 .. count * size], page * size);
+        count = try file.readAheadBackingPages(self.bytes.?[0 .. count * size], page * size);
         self.first = page;
         self.file = file;
         self.count = if (bypass) 0 else count;
@@ -6447,7 +6447,7 @@ const PageWriteBatch = struct {
                         _ = file.test_page_write_calls.fetchAdd(1, .monotonic);
                         _ = file.test_page_writes.fetchAdd(@intCast(end - start), .monotonic);
                     }
-                    file.file.writePositionalAll(file.runtimeIo(), self.buffer[start * size .. end * size], self.page_ids[start] * @as(u64, size)) catch |zig017_err| {
+                    file.writeBackingPages(file.runtimeIo(), self.buffer[start * size .. end * size], self.page_ids[start] * @as(u64, size)) catch |zig017_err| {
                         zig017_return_error = zig017_err;
                         return zig017_err;
                     };
@@ -6479,7 +6479,7 @@ const PageWriteBatch = struct {
                 if (file.manifest_commits_enabled) {
                     try file.manifest_builder.reserveCapacity(file.allocator);
                 }
-                (file.file.writePositionalAll(file.runtimeIo(), self.buffer[start * size .. end * size], self.page_ids[start] * @as(u64, size)) catch |zig017_err| {
+                (file.writeBackingPages(file.runtimeIo(), self.buffer[start * size .. end * size], self.page_ids[start] * @as(u64, size)) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });
@@ -7164,6 +7164,9 @@ pub const MergedCursor = struct {
 const debug_commit_span_tracking = std.debug.runtime_safety;
 
 pub const NativeFile = struct {
+    // Borrowed from the file-key owner. Public create/open must select this
+    // only after authenticating the on-disk format and encryption policy.
+    page_cipher: ?*const redo_log.FileCipher = null,
     allocator: Allocator,
     /// The default constructors own this Threaded runtime. Borrowed-I/O
     /// constructors leave it undefined and retain `borrowed_io` instead. This
@@ -10008,7 +10011,7 @@ pub const NativeFile = struct {
             std.heap.page_allocator.free(staged_pages);
         }
         for (staged_pages) |p| {
-            try self.file.writePositionalAll(io, p.bytes, p.page_id * @as(u64, self.header.page_size));
+            try self.writeBackingPages(io, p.bytes, p.page_id * @as(u64, self.header.page_size));
         }
         redo.shared.removePages(std.heap.page_allocator, io, staged_pages);
         // §9.7c (ReadView): `self.header.checkpoints[active].page_count`
@@ -15325,17 +15328,22 @@ pub const NativeFile = struct {
                 const start = offset / buffer.len * buffer.len;
                 const count: usize = @intCast(@min(buffer.len, self.limit - start));
                 if (out.len > count - @as(usize, @intCast(offset - start))) return false;
-                try self.file.readBackingPagesUncached(buffer[0..count], start);
+                self.length = 0;
+                // Prefetch raw bytes. The window can include a hole or control
+                // pages. Authenticate only the pages the proof actually uses.
+                try self.file.readRawBackingBytes(buffer[0..count], start);
                 self.offset = start;
                 self.length = count;
             }
             const begin: usize = @intCast(offset - self.offset);
             @memcpy(out, buffer[begin..][0..out.len]);
+            if (self.file.page_cipher) |cipher| try cipher.openPages(self.file.header.page_size, offset, out);
             return true;
         }
     };
 
     fn readBackingPages(self: *NativeFile, out: []u8, offset: u64) !void {
+        errdefer if (self.page_cipher != null) std.crypto.secureZero(u8, out);
         // §9.3a: a page the overlay holds has no correct physical copy on
         // disk yet (it was diverted into the redo log instead of pwritten
         // -- see `PageWriteBatch.flushCount`), so it must be served from
@@ -15430,16 +15438,37 @@ pub const NativeFile = struct {
         try self.readBackingPagesUncached(out, offset);
     }
 
+    /// Adjacent pages are a speculative read. A hole outside the requested
+    /// page must neither fail that read nor enter the cache as decrypted data.
+    fn readAheadBackingPages(self: *NativeFile, out: []u8, offset: u64) !usize {
+        self.readBackingPages(out, offset) catch |err| {
+            if (self.page_cipher == null or err != error.AuthenticationFailed or out.len <= self.header.page_size) return err;
+            try self.readBackingPages(out[0..self.header.page_size], offset);
+            return 1;
+        };
+        return out.len / self.header.page_size;
+    }
+
     fn currentThreadId() u64 {
         return @intCast(std.Thread.getCurrentId());
     }
 
     fn readBackingPagesUncached(self: *NativeFile, out: []u8, offset: u64) !void {
+        try self.readRawBackingBytes(out, offset);
+        if (self.page_cipher) |cipher| try cipher.openPages(self.header.page_size, offset, out);
+    }
+
+    fn readRawBackingBytes(self: *NativeFile, out: []u8, offset: u64) !void {
         if (builtin.is_test) {
             _ = self.test_backing_read_calls.fetchAdd(1, .monotonic);
             _ = self.test_backing_read_bytes.fetchAdd(out.len, .monotonic);
         }
         try readExactAt(self.file, self.runtimeIo(), out, offset);
+    }
+
+    fn writeBackingPages(self: *NativeFile, io: std.Io, pages: []const u8, offset: u64) !void {
+        if (self.page_cipher) |cipher| return cipher.writePages(self.allocator, io, self.file, self.header.page_size, offset, pages);
+        return self.file.writePositionalAll(io, pages, offset);
     }
 
     /// Bounded scratch reads for point lookups avoid allocating decoded keys
@@ -18910,9 +18939,8 @@ pub const NativeFile = struct {
                 _ = file.test_value_read_calls.fetchAdd(1, .monotonic);
                 _ = file.test_value_read_bytes.fetchAdd(count * size, .monotonic);
             }
-            try file.readBackingPages(self.bytes[0 .. count * size], page * size);
+            self.count = try file.readAheadBackingPages(self.bytes[0 .. count * size], page * size);
             self.first = page;
-            self.count = count;
             return self.requested(file, 0);
         }
 
@@ -20233,7 +20261,8 @@ pub const NativeFile = struct {
     }
 
     pub fn maxPagePayloadBytes(self: *const NativeFile) usize {
-        return @as(usize, @intCast(self.header.page_size)) - page_header_size;
+        const reserved: usize = if (self.page_cipher != null) redo_log.FileCipher.overhead else 0;
+        return @as(usize, @intCast(self.header.page_size)) - page_header_size - reserved;
     }
 
     pub fn maxValuePagePayloadBytes(self: *const NativeFile) usize {
@@ -23412,7 +23441,7 @@ pub const NativeFile = struct {
                         defer std.heap.page_allocator.free(pages);
                         for (pages) |p| {
                             defer std.heap.page_allocator.free(p.bytes);
-                            try self.file.writePositionalAll(self.runtimeIo(), p.bytes, p.page_id * @as(u64, self.header.page_size));
+                            try self.writeBackingPages(self.runtimeIo(), p.bytes, p.page_id * @as(u64, self.header.page_size));
                         }
                         redo.shared.removePages(std.heap.page_allocator, self.runtimeIo(), pages);
                         redo.pending.clearRetainingCapacity();
@@ -23729,7 +23758,7 @@ pub const NativeFile = struct {
             var filler_buf: [max_page_size]u8 = undefined;
             const filler = filler_buf[0..self.header.page_size];
             encodePage(filler, .commit_manifest, &[4]u8{ 0, 0, 0, 0 });
-            self.file.writePositionalAll(self.runtimeIo(), filler, manifest_page_id * @as(u64, self.header.page_size)) catch {};
+            self.writeBackingPages(self.runtimeIo(), filler, manifest_page_id * @as(u64, self.header.page_size)) catch {};
         };
         if (builder.overflowed) {
             if (debugManifestFallbackTraceEnabled()) std.debug.print("manifest fallback: overflowed\n", .{});
@@ -23761,7 +23790,7 @@ pub const NativeFile = struct {
         var page_buf: [max_page_size]u8 = undefined;
         const page = page_buf[0..self.header.page_size];
         encodePage(page, .commit_manifest, payload);
-        try self.file.writePositionalAll(self.runtimeIo(), page, manifest_page_id * @as(u64, self.header.page_size));
+        try self.writeBackingPages(self.runtimeIo(), page, manifest_page_id * @as(u64, self.header.page_size));
         if (builtin.is_test) PageWriteMetrics.record(.commit_manifest, page.len);
         next.manifest_page = manifest_page_id;
         next.manifest_crc = std.mem.readInt(u32, page[page_crc_offset..][0..4], .little);
@@ -23845,7 +23874,7 @@ pub const NativeFile = struct {
         defer std.heap.page_allocator.free(pages);
         for (pages) |p| {
             defer std.heap.page_allocator.free(p.bytes);
-            try self.file.writePositionalAll(self.runtimeIo(), p.bytes, p.page_id * @as(u64, self.header.page_size));
+            try self.writeBackingPages(self.runtimeIo(), p.bytes, p.page_id * @as(u64, self.header.page_size));
         }
         redo.shared.removePages(std.heap.page_allocator, self.runtimeIo(), pages);
         // §9 (redo + indexed reclamation): this call always runs
@@ -24185,7 +24214,7 @@ pub const NativeFile = struct {
                 defer std.heap.page_allocator.free(pages);
                 for (pages) |p| {
                     defer std.heap.page_allocator.free(p.bytes);
-                    try self.file.writePositionalAll(self.runtimeIo(), p.bytes, p.page_id * @as(u64, self.header.page_size));
+                    try self.writeBackingPages(self.runtimeIo(), p.bytes, p.page_id * @as(u64, self.header.page_size));
                 }
                 redo.shared.removePages(std.heap.page_allocator, self.runtimeIo(), pages);
                 redo.pending.clearRetainingCapacity();
@@ -26174,6 +26203,73 @@ pub fn encodeHeader(out: *[header_size]u8, header: Header) void {
     std.mem.writeInt(u32, out[header_checksum_offset..][0..4], headerChecksum(out), .little);
 }
 
+/// Page zero keeps the file ID and wrapped key available for cold open.
+/// All geometry and format requirements are authenticated before recovery
+/// uses an offset or decides which checkpoint records to scan.
+const ProtectedHeader = struct {
+    const signature = "AFLEHDR1";
+    const domain = "antfly/lite/header/v1";
+    const length_at = signature.len + 16;
+    const envelope_at = length_at + 2;
+    // The current static header uses bytes 0..76 plus its final checksum.
+    // Fail on a future nonzero field outside this prefix until it is supported.
+    const geometry_len = text_fence_synced_offset + 1;
+    const private_len = geometry_len + 4;
+    const max_envelope = header_size - envelope_at - redo_log.FileCipher.overhead - private_len;
+    const KeyProvider = @import("../../common/secret_record.zig").KeyProvider;
+    const Opened = struct { header: Header, cipher: redo_log.FileCipher };
+
+    fn payloadStart(raw: *const [header_size]u8) !usize {
+        if (!std.mem.eql(u8, raw[0..signature.len], signature)) return error.UnsupportedNativeFormatVersion;
+        const len = std.mem.readInt(u16, raw[length_at..][0..2], .little);
+        if (len == 0 or len > max_envelope) return error.InvalidNativeKeyEnvelope;
+        return envelope_at + @as(usize, len);
+    }
+
+    fn binding(routing: []const u8) [32]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(routing, &digest, .{});
+        return digest;
+    }
+
+    fn encode(out: *[header_size]u8, io: std.Io, header: Header, cipher: *const redo_log.FileCipher, envelope: []const u8) !void {
+        if (envelope.len == 0 or envelope.len > max_envelope) return error.InvalidNativeKeyEnvelope;
+        var clear: [header_size]u8 = undefined;
+        encodeHeader(&clear, header);
+        if (!std.mem.allEqual(u8, clear[geometry_len..header_checksum_offset], 0)) return error.UnsupportedNativeFormatVersion;
+        @memcpy(out[0..signature.len], signature);
+        out[signature.len..][0..16].* = cipher.file_id;
+        std.mem.writeInt(u16, out[length_at..][0..2], @intCast(envelope.len), .little);
+        @memcpy(out[envelope_at..][0..envelope.len], envelope);
+        const start = envelope_at + envelope.len;
+        const plain = out[start .. header_size - redo_log.FileCipher.overhead];
+        @memset(plain, 0);
+        @memcpy(plain[0..geometry_len], clear[0..geometry_len]);
+        plain[geometry_len..][0..4].* = clear[header_checksum_offset..].*;
+        try cipher.sealAt(io, domain, 0, &binding(out[0..start]), plain, out[start..]);
+    }
+
+    fn decodeWithKey(raw: *const [header_size]u8, cipher: *const redo_log.FileCipher) !Header {
+        const start = try payloadStart(raw);
+        if (!std.mem.eql(u8, raw[signature.len..][0..16], &cipher.file_id)) return error.InvalidNativeKeyEnvelope;
+        var scratch: [header_size]u8 = undefined;
+        const plain = scratch[0 .. header_size - start - redo_log.FileCipher.overhead];
+        try cipher.openAt(domain, 0, &binding(raw[0..start]), raw[start..], plain);
+        if (!std.mem.allEqual(u8, plain[private_len..], 0)) return error.UnsupportedNativeFormatVersion;
+        var clear: [header_size]u8 = @splat(0);
+        @memcpy(clear[0..geometry_len], plain[0..geometry_len]);
+        clear[header_checksum_offset..].* = plain[geometry_len..][0..4].*;
+        return decodeHeader(&clear);
+    }
+
+    fn unlock(allocator: Allocator, provider: KeyProvider, raw: *const [header_size]u8) !Opened {
+        const start = try payloadStart(raw);
+        var cipher = try redo_log.FileCipher.unlock(allocator, provider, raw[signature.len..][0..16].*, raw[envelope_at..start]);
+        errdefer cipher.deinit();
+        return .{ .header = try decodeWithKey(raw, &cipher), .cipher = cipher };
+    }
+};
+
 /// Decodes only the static page-0 fields. `checkpoints` and
 /// `active_checkpoint` come back as unverified placeholders (`page_count =
 /// 0`, i.e. structurally invalid): the real recovery slots live on their
@@ -26184,6 +26280,11 @@ pub fn encodeHeader(out: *[header_size]u8, header: Header) void {
 pub fn decodeHeader(raw: []const u8) !Header {
     if (raw.len < header_size) return error.TruncatedNativeHeader;
     const header_raw = raw[0..header_size];
+    if (std.mem.eql(u8, header_raw[0..ProtectedHeader.signature.len], ProtectedHeader.signature)) {
+        const start = try ProtectedHeader.payloadStart(header_raw);
+        try redo_log.FileCipher.checkEnvelope(header_raw[ProtectedHeader.signature.len..][0..16].*, header_raw[ProtectedHeader.envelope_at..start]);
+        return error.LiteFileKeyRequired;
+    }
     if (!std.mem.eql(u8, header_raw[magic_offset..][0..magic.len], magic)) return error.InvalidNativeMagic;
 
     const version_word = std.mem.readInt(u32, header_raw[version_offset..][0..4], .little);
@@ -27413,6 +27514,8 @@ fn issueForDecodeError(err: anyerror) []const u8 {
     return switch (err) {
         error.TruncatedNativeHeader => "truncated_header",
         error.InvalidNativeMagic => "invalid_magic",
+        error.LiteFileKeyRequired => "encrypted Lite file requires a file key",
+        error.InvalidNativeKeyEnvelope => "invalid encrypted Lite file header",
         error.UnsupportedNativeFormatVersion => "unsupported_format_version",
         error.InvalidNativeHeaderSize => "invalid_header_size",
         error.NativeHeaderChecksumMismatch => "header_checksum_mismatch",
@@ -44900,4 +45003,165 @@ test "lite header format fence reopens after uncertain migration publication" {
     const value = (try writer.getDocumentAlloc(alloc, "doc")).?;
     defer alloc.free(value);
     try std.testing.expectEqualStrings("retained", value);
+}
+
+test "lite encrypted backing pages preserve page alignment and authenticate coalesced reads" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "backing-pages.aflite");
+    defer a.free(path);
+    var cipher = try redo_log.FileCipher.create(io);
+    defer cipher.deinit();
+    var file = try NativeFile.createWithIo(a, io, path, .{});
+    defer file.close();
+    file.page_cipher = &cipher;
+    const size: usize = file.header.page_size;
+    try std.testing.expectEqual(size - page_header_size - redo_log.FileCipher.overhead, file.maxPagePayloadBytes());
+
+    const start: u64 = 32;
+    const offset = start * size;
+    const marker = "identifiable contents of a private index";
+    var batch = PageWriteBatch{ .file = &file };
+    try batch.appendPage(start, .data, marker);
+    try batch.appendPage(start + 1, .data, marker);
+    try batch.flush();
+    const bytes = try a.alloc(u8, 2 * size);
+    defer a.free(bytes);
+    try readExactAt(file.file, io, bytes, offset);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+    try std.testing.expect(!std.mem.eql(u8, bytes[0..size], bytes[size..]));
+    // Pages can be verified independently even after the OS file is reopened.
+    const reopened = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer reopened.close(io);
+    try readExactAt(reopened, io, bytes, offset);
+    try cipher.openPages(size, offset, bytes);
+    for (0..2) |i| try std.testing.expectEqualStrings(marker, try decodePagePayload(bytes[i * size ..][0..size], .data));
+
+    const tail = size - redo_log.FileCipher.overhead;
+    bytes[tail] = 1;
+    try std.testing.expectError(error.LitePageExceedsEncryptedCapacity, file.writeBackingPages(io, bytes, offset));
+    try file.readBackingPagesUncached(bytes, offset);
+    try std.testing.expectEqual(@as(u8, 0), bytes[tail]);
+    // Put a valid ciphertext at the wrong address, with an authentic first
+    // page. A strict read erases the entire result on verification failure.
+    try readExactAt(file.file, io, bytes[0..size], offset);
+    try file.file.writePositionalAll(io, bytes[0..size], offset + size);
+    try std.testing.expectError(error.AuthenticationFailed, file.readBackingPagesUncached(bytes, offset));
+    try std.testing.expect(std.mem.allEqual(u8, bytes, 0));
+    // Speculative lookahead can still use the first page after verifying it.
+    try std.testing.expectEqual(@as(usize, 1), try file.readAheadBackingPages(bytes, offset));
+    try std.testing.expectEqualStrings(marker, try decodePagePayload(bytes[0..size], .data));
+    try std.testing.expectError(error.AuthenticationFailed, file.readAheadBackingPages(bytes[0..size], offset + size));
+}
+
+test "lite encrypted backing pages batch entropy and disk writes across supported page sizes" {
+    const a = std.testing.allocator;
+    const real = std.testing.io;
+    const Counts = struct {
+        random_calls: usize = 0,
+        write_calls: usize = 0,
+
+        fn random(raw: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.random_calls += 1;
+            try std.testing.io.randomSecure(bytes);
+        }
+
+        fn write(raw: ?*anyopaque, file: std.Io.File, header: []const u8, buffers: []const []const u8, splat: usize, offset: u64) std.Io.File.WritePositionalError!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.write_calls += 1;
+            return std.testing.io.vtable.fileWritePositional(std.testing.io.userdata, file, header, buffers, splat, offset);
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(real, "pages", .{ .read = true });
+    defer file.close(real);
+    var key = try redo_log.FileCipher.create(real);
+    defer key.deinit();
+    var vtable = real.vtable.*;
+    vtable.randomSecure = Counts.random;
+    vtable.fileWritePositional = Counts.write;
+    for ([_]usize{ 4096, 8192, 16 * 1024, 32 * 1024, 64 * 1024 }) |size| {
+        var counts = Counts{};
+        const measured: std.Io = .{ .vtable = &vtable, .userdata = &counts };
+        const pages = try a.alloc(u8, 2 * 64 * 1024 + size);
+        defer a.free(pages);
+        try real.randomSecure(pages);
+        const end = size - redo_log.FileCipher.overhead;
+        for (0..pages.len / size) |i| @memset(pages[i * size + end ..][0..redo_log.FileCipher.overhead], 0);
+        try key.writePages(a, measured, file, size, size, pages);
+        try std.testing.expectEqual(@as(usize, 3), counts.write_calls);
+        try std.testing.expectEqual(@as(usize, 3), counts.random_calls);
+        const read = try a.alloc(u8, pages.len);
+        defer a.free(read);
+        try readExactAt(file, real, read, size);
+        try key.openPages(size, size, read);
+        try std.testing.expectEqualSlices(u8, pages, read);
+        // Validate the complete input before publishing even the first batch.
+        pages[pages.len - 1] = 1;
+        try std.testing.expectError(error.LitePageExceedsEncryptedCapacity, key.writePages(a, measured, file, size, size, pages));
+        try std.testing.expectEqual(@as(usize, 3), counts.write_calls);
+        try std.testing.expectEqual(@as(usize, 3), counts.random_calls);
+    }
+}
+
+test "lite encrypted header authenticates native geometry before checkpoint recovery" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys", .data = "{\"active\":\"offline\",\"keys\":[{\"id\":\"offline\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}" });
+    const path = try tmp.dir.realPathFileAlloc(io, "keys", a);
+    defer a.free(path);
+    var provider = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    var live = try redo_log.FileCipher.create(io);
+    defer live.deinit();
+    const envelope = try live.wrap(a, io, provider.provider());
+    defer a.free(envelope);
+    const header: Header = .{
+        .indexed_reclamation = true,
+        .reader_epoch_namespace = @splat(0x41),
+        .page_size = 8192,
+        .protected_redo = true,
+        .sealed_redo_required = true,
+        .sealed_tail_required = true,
+        .redo_log_offset = 16 * 8192,
+        .redo_log_capacity = 128 * 1024,
+    };
+    var raw: [header_size]u8 = undefined;
+    try ProtectedHeader.encode(&raw, io, header, &live, envelope);
+    try std.testing.expect(std.mem.indexOf(u8, &raw, &header.reader_epoch_namespace) == null);
+    try std.testing.expectError(error.LiteFileKeyRequired, decodeHeader(&raw));
+    try tmp.dir.writeFile(io, .{ .sub_path = "encrypted.aflite", .data = &raw });
+    const file_path = try tmp.dir.realPathFileAlloc(io, "encrypted.aflite", a);
+    defer a.free(file_path);
+    const report = try inspect(a, io, file_path);
+    try std.testing.expectEqualStrings("encrypted Lite file requires a file key", report.issue.?);
+    var cold = try ProtectedHeader.unlock(a, provider.provider(), &raw);
+    defer cold.cipher.deinit();
+    try std.testing.expectEqual(header.page_size, cold.header.page_size);
+    try std.testing.expectEqual(header.diskFormatVersion(), cold.header.diskFormatVersion());
+    try std.testing.expectEqual(header.redo_log_capacity, cold.header.redo_log_capacity);
+    try std.testing.expectEqual(header.reader_epoch_namespace, cold.header.reader_epoch_namespace);
+    try std.testing.expectEqual(live.key, cold.cipher.key);
+    var damaged = raw;
+    damaged[header_size - 1] ^= 1;
+    try std.testing.expectError(error.AuthenticationFailed, ProtectedHeader.unlock(a, provider.provider(), &damaged));
+    // Swapping the envelope with another valid envelope for the same key
+    // requires resealing the private header, including for an unlocked reader.
+    const replacement = try live.wrap(a, io, provider.provider());
+    defer a.free(replacement);
+    try std.testing.expectEqual(envelope.len, replacement.len);
+    damaged = raw;
+    @memcpy(damaged[ProtectedHeader.envelope_at..][0..replacement.len], replacement);
+    try std.testing.expectError(error.AuthenticationFailed, ProtectedHeader.decodeWithKey(&damaged, &live));
+    damaged = raw;
+    std.mem.writeInt(u16, damaged[ProtectedHeader.length_at..][0..2], 0xffff, .little);
+    try std.testing.expectError(error.InvalidNativeKeyEnvelope, decodeHeader(&damaged));
+    var clear: [header_size]u8 = undefined;
+    encodeHeader(&clear, header);
+    try std.testing.expectError(error.UnsupportedNativeFormatVersion, ProtectedHeader.unlock(a, provider.provider(), &clear));
 }
