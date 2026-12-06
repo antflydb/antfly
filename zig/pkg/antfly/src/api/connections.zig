@@ -550,6 +550,7 @@ fn readInvocationBody(raw: *anyopaque, dest: []u8) !usize {
         .timeout => return error.Timeout,
         .body_too_large => return error.BodyTooLarge,
         .body_capacity_exceeded => return error.BodyCapacityExceeded,
+        .body_buffer_allocation_failed => return error.BodyBufferAllocationFailed,
         .end_of_stream => return 0,
         .failed => return error.BodyReadFailed,
     }
