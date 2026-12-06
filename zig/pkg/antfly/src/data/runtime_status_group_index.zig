@@ -65,25 +65,3 @@ pub fn forTable(self: @This(), table_id: u64) []const Group {
     while (end < self.groups.len and self.groups[end].table_id == table_id) end += 1;
     return self.groups[low..end];
 }
-
-test "status group index preserves local membership, order and first range" {
-    const ranges = [_]Group{ .{ .table_id = 2, .group_id = 7 }, .{ .table_id = 6, .group_id = 7 }, .{ .table_id = 2, .group_id = 4 }, .{ .table_id = 3, .group_id = 9 } };
-    const Intent = struct { record: struct { local_node_id: u64, group_id: u64 } };
-    const intents = [_]Intent{
-        .{ .record = .{ .local_node_id = 1, .group_id = 4 } },
-        .{ .record = .{ .local_node_id = 1, .group_id = 7 } },
-        .{ .record = .{ .local_node_id = 1, .group_id = 7 } },
-        .{ .record = .{ .local_node_id = 1, .group_id = 8 } },
-        .{ .record = .{ .local_node_id = 2, .group_id = 9 } },
-    };
-    var index = try init(std.testing.allocator, &intents, 1, true, &ranges);
-    defer index.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(Group, &.{ ranges[2], ranges[0] }, index.forTable(2));
-    for ([_]u64{ 1, 3, 6 }) |id| try std.testing.expectEqual(@as(usize, 0), index.forTable(id).len);
-    var fallback = try init(std.testing.allocator, &intents, 3, true, &ranges);
-    defer fallback.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(Group, &.{ranges[3]}, fallback.forTable(3));
-    var absent = try init(std.testing.allocator, &intents, 3, false, &ranges);
-    defer absent.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), absent.groups.len);
-}

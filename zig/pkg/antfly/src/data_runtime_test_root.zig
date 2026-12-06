@@ -29,7 +29,7 @@ pub const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 
 test {
     _ = runtime;
-    _ = @import("data/runtime_status_group_index.zig");
+    _ = @import("data/runtime_status_group_index_test.zig");
     _ = raft_batch;
     _ = runtime_status;
     _ = indexes;
