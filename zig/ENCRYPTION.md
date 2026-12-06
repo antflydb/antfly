@@ -46,6 +46,21 @@ before advancing the shared durability watermark. The native crash tests run
 the writer in a child process, change a record while preserving its checksum,
 and verify the recovered documents and the next write. Embedded connections authenticate their own opens before sharing a writer. [Native recovery and tests](pkg/antfly-embedded/src/storage/lite/native.zig)
 
+### Indexed writer qualification
+
+A reader can finish replaying an old journal after another process has folded
+those pages into the database. Lite remembers the highest physical checkpoint
+it has observed for the open file and discards page images from records at or
+below that checkpoint. This prevents a late replay from restoring a retired
+page to the writer's pending pages.
+
+On macOS arm64, a regression with two independent writers, the default text
+index and synchronous encrypted commits reopened the database read-only,
+validated its allocator and read all 768 inserted documents. Three eight-second
+encrypted benchmark runs with two writers and three 15-second plaintext runs
+with four writers also passed cold verification. Longer runs on other
+platforms remain open. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
+
 ### Cost of rotating a native Lite file
 
 On macOS arm64, the debug CLI copied two encrypted databases. Each command ran

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import secrets
 import subprocess
@@ -121,6 +122,41 @@ with af.open(sys.argv[1], file_keyring=sys.argv[2], busy_timeout=10) as peer:
     with af.open_readonly(path, file_keyring=ring) as reader:
         assert reader.lookup("parent") == {"version": 3}
         assert reader.lookup("peer") == {"version": 2}
+
+
+def _append_indexed_documents(path, ring, worker, ready):
+    with af.open(path, file_keyring=ring, busy_timeout=10) as db:
+        ready.wait(timeout=30)
+        for sequence in range(384):
+            db.batch_json({"inserts": {f"{worker}-{sequence}": {"text": "v" * 1024, "sequence": sequence}}})
+
+
+def test_concurrent_indexed_encrypted_writers(require_native, tmp_path):
+    path = tmp_path / "indexed.aflite"
+    ring = write_ring(tmp_path / "keys.json")
+    with af.create(path, file_keyring=ring) as db:
+        db.batch_json({"inserts": {f"seed-{i}": {"text": "s" * 4096} for i in range(16)}})
+        db.batch_json({"deletes": [f"seed-{i}" for i in range(1, 16, 2)]})
+        db.compact()
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Barrier(2)
+    writers = [ctx.Process(target=_append_indexed_documents, args=(path, ring, worker, ready)) for worker in range(2)]
+    try:
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(timeout=60)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    with af.open_readonly(path, file_keyring=ring) as reader:
+        assert reader.check()["valid"]
+        for worker in range(2):
+            for sequence in range(384):
+                assert reader.lookup(f"{worker}-{sequence}") == {"text": "v" * 1024, "sequence": sequence}
 
 
 def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):

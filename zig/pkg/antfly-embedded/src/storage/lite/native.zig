@@ -9759,6 +9759,9 @@ pub const NativeFile = struct {
         // value). `PopulateCtx.outcome`/`.compact` carry this scan's own
         // (more complete) result back out, below, for exactly this reason.
         const shared = try inode_lock.ensureRedoOverlay(entry, io, &pctx, Populate.populate);
+        // A new handle may join an existing process overlay after a peer
+        // folded its pages. This open already started at the newer slot.
+        shared.dropPagesFoldedThrough(io, folded_through);
 
         // Prefer the overlay populate's own scan whenever it actually ran
         // (strictly as complete as, or more complete than, the meta scan
@@ -10606,6 +10609,7 @@ pub const NativeFile = struct {
         // `commit_sequence` is freshly assigned after all of them), so it
         // is the correct reclaim floor.
         redo.shared.reclaim(std.heap.page_allocator, io, new_checkpoint_sequence);
+        redo.shared.dropPagesFoldedThrough(io, new_checkpoint_sequence);
         redo.shared.maybeClearPages(std.heap.page_allocator, io);
         // The real on-disk checkpoint is durable now regardless of
         // whether the log's stale prefix below gets physically reclaimed
@@ -22994,6 +22998,7 @@ pub const NativeFile = struct {
                 redo.tail_source = .own;
                 redo.tail_fold_boundary = redo.checkpoint_sequence;
                 redo.shared.reclaim(std.heap.page_allocator, io, redo.checkpoint_sequence);
+                redo.shared.dropPagesFoldedThrough(io, redo.checkpoint_sequence);
                 self.noteRedoLogReset(redo);
                 self.publishRedoLogState();
             };
