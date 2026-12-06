@@ -11901,15 +11901,43 @@ fn admittedMemberRequest(req: db_mod.types.SearchRequest, parents: []const []con
     return member;
 }
 
+// A shard may apply its source projection before transporting a group. Fetch
+// the parent input for coordinator-owned reranking alongside the output fields.
+// The caller's original projection still defines the public response.
+fn groupedRerankerReadRequest(arena: std.mem.Allocator, public: db_mod.types.SearchRequest) !db_mod.types.SearchRequest {
+    const cfg = public.reranker orelse return public;
+    if (!public.hierarchy_grouped_matches or public.include_all_fields) return public;
+    var req = public;
+    // A template can use any field. An exclusion mask also starts from the
+    // complete source, so adding a positive selector would change its meaning.
+    const has_exclusions = for (public.fields) |field| {
+        if (std.mem.startsWith(u8, field, "-")) break true;
+    } else false;
+    if (cfg.template.len != 0 or has_exclusions) {
+        req.include_all_fields = true;
+        req.fields = &.{};
+    } else {
+        for (public.fields) |field| if (std.mem.eql(u8, field, cfg.field)) return public;
+        const fields = try arena.alloc([]const u8, public.fields.len + 1);
+        @memcpy(fields[0..public.fields.len], public.fields);
+        fields[public.fields.len] = cfg.field;
+        req.fields = fields;
+    }
+    return req;
+}
+
 fn queryProvisionedAcrossGroupsAtGenerations(
     self: *ProvisionedTableReadSource,
     alloc: std.mem.Allocator,
     group_ids: []const u64,
-    req: db_mod.types.SearchRequest,
+    public_req: db_mod.types.SearchRequest,
     table_name: []const u8,
     consistency: raft_mod.ReadConsistency,
     required_identity_generations: ?[]const ?u64,
 ) !db_mod.types.SearchResult {
+    var read_arena = std.heap.ArenaAllocator.init(alloc);
+    defer read_arena.deinit();
+    const req = try groupedRerankerReadRequest(read_arena.allocator(), public_req);
     if (!db_mod.types.canonicalHierarchyExecutionWithinBudget(req)) return error.InvalidQueryRequest;
     try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
     try validateResolvedDocFilterForGroups(alloc, self.catalog, table_name, group_ids, req);
@@ -12066,11 +12094,14 @@ fn queryHostedAcrossGroupsAtGenerations(
     self: *HostedProvisionedTableReadSource,
     alloc: std.mem.Allocator,
     group_ids: []const u64,
-    req: db_mod.types.SearchRequest,
+    public_req: db_mod.types.SearchRequest,
     table_name: []const u8,
     consistency: raft_mod.ReadConsistency,
     required_identity_generations: ?[]const ?u64,
 ) !db_mod.types.SearchResult {
+    var read_arena = std.heap.ArenaAllocator.init(alloc);
+    defer read_arena.deinit();
+    const req = try groupedRerankerReadRequest(read_arena.allocator(), public_req);
     var route_snapshot = try table_catalog.routedGroupsSnapshotUntil(alloc, self.catalog, table_name, group_ids, queryRoutingDeadline(self.catalog, req));
     defer route_snapshot.deinit(alloc);
     var pinned = RoutePinnedCatalog{
