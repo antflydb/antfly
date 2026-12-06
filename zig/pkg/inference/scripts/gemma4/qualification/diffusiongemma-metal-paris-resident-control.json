@@ -1,0 +1,78 @@
+{
+  "host": "Local M4 Max, Wolfspider-built development CLI",
+  "workload": "Paris, 22 prompt tokens, output cap 16, seeded canvas",
+  "combined": "Compact expert reads and resident softmax",
+  "timing_conditions": "Single fresh run per arm with first-pass FP32 logit export enabled",
+  "runs": [
+    {
+      "arm": "staged",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10216075504,
+        "peak_process_rss_bytes": 8479604736,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 6435717000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 13128937000,
+        "refinement_ns": 39468428000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 52599266000,
+        "total_ns": 59034983000,
+        "first_commit_ns": 59033098000,
+        "first_visible_ns": 59034833000
+      },
+      "observed_fresh_s": 59.215940415999285,
+      "proof": {
+        "count": 67108864,
+        "different_words": 52722048,
+        "relative_l2": 1.393351091033663e-07,
+        "max_abs": 3.814697265625e-06,
+        "argmax_matches": 256,
+        "passed": true,
+        "threshold": 0.03
+      },
+      "logits_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+      "ids": "{ 100, 45518, 107, 101, 50429 }"
+    },
+    {
+      "arm": "combined",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10216075504,
+        "peak_process_rss_bytes": 8479457280,
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 22,
+        "output_tokens": 5,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 6467289000,
+        "media_projection_ns": 0,
+        "prompt_prefill_ns": 10986327000,
+        "refinement_ns": 38021887000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 49009350000,
+        "total_ns": 55476639000,
+        "first_commit_ns": 55475509000,
+        "first_visible_ns": 55475627000
+      },
+      "observed_fresh_s": 55.89532800000052,
+      "proof": {
+        "count": 67108864,
+        "different_words": 52722048,
+        "relative_l2": 1.393351091033663e-07,
+        "max_abs": 3.814697265625e-06,
+        "argmax_matches": 256,
+        "passed": true,
+        "threshold": 0.03
+      },
+      "logits_sha256": "9480a2349bba10e96b4f527484752d86fa4b24ac06b3c3af45a0ceb2662ea971",
+      "ids": "{ 100, 45518, 107, 101, 50429 }"
+    }
+  ]
+}
