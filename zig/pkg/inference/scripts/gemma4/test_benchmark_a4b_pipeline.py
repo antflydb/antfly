@@ -76,6 +76,8 @@ if '--image' in args or '--video' in args:
     from pathlib import Path
     media = '--image' if '--image' in args else '--video'
     assert Path(args[args.index(media) + 1]).read_bytes() == b'fixture'
+if '--a4b-stage-forwarded-prompt' in args:
+    assert lo > 0 and r.read(40) == b'PFX1' + struct.pack('<I',1) + bytes(32)
 w.write(struct.pack('<4s7I32s', b'AFS1', lo, hi, 30, 2816, 1, 1, limit, bytes(32)))
 w.flush()
 mode = r.read(4)
@@ -163,6 +165,14 @@ w.flush()
                 ),
                 ("image", 9, ["--image", str(model)], [0, 1, 2], "stop", "猫"),
                 ("video", 9, ["--video", str(model)], [0, 1, 2], "stop", "猫"),
+                (
+                    "shared-video",
+                    9,
+                    ["--video", str(model), "--share-media-prompt"],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
                 ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
                 ("eos-at-limit", 4, [], [0, 1, 2], "stop", "猫"),
                 ("one-token", 1, [], [0], "length", "\ufffd"),
@@ -187,6 +197,9 @@ w.flush()
                     self.assertEqual(proc.stdout, response + "\n")
                     result = json.loads(receipt.read_text())
                     self.assertEqual(result["token_ids"], ids)
+                    self.assertEqual(
+                        result["share_media_prompt"], "--share-media-prompt" in extra
+                    )
                     traffic = result["shard_boundary_traffic"]
                     self.assertEqual(len(traffic), 3)
                     for stage in result["shard_worker_timings"]:

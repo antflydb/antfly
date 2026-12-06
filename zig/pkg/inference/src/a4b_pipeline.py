@@ -592,6 +592,19 @@ def delegate(args):
                 return result
 
 
+def add_media_stage_options(parser):
+    parser.add_argument(
+        "--suffix-device-kv",
+        action="store_true",
+        help="Keep the 29-layer image or video suffix KV on Metal",
+    )
+    parser.add_argument(
+        "--share-media-prompt",
+        action="store_true",
+        help="Prepare the expanded prompt and vision embeddings only on the first worker",
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -661,17 +674,8 @@ def main():
         metavar="INDEX",
         help="Use device KV on a resident noninitial Metal text stage (repeatable)",
     )
-    parser.add_argument(
-        "--suffix-device-kv",
-        action="store_true",
-        help="Keep the 29-layer image or video suffix KV on Metal",
-    )
+    add_media_stage_options(parser)
     parser.add_argument("--timeout", type=float)
-    parser.add_argument(
-        "--share-media-prompt",
-        action="store_true",
-        help="Prepare the expanded prompt and vision embeddings only on the first worker",
-    )
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument(
         "--image",
@@ -793,6 +797,7 @@ def public_generate(argv):
         "--streamed-stage", nargs=2, type=int, action="append", default=[]
     )
     parser.add_argument("--prefill-chunk-size", type=int)
+    add_media_stage_options(parser)
     add_memory_limits(parser)
     parser.add_argument(
         "--trace-shard-boundaries",
@@ -858,6 +863,8 @@ def public_generate(argv):
         "ignore_eos",
         "disable_thinking",
         "trace_shard_boundaries",
+        "share_media_prompt",
+        "suffix_device_kv",
     ):
         if getattr(opts, key):
             run.append("--" + key.replace("_", "-"))
