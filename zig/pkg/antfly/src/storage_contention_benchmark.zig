@@ -300,8 +300,8 @@ test "storage contention benchmark protected sorted runs" {
             const digest = hash.final();
             if (baseline_hash) |expected| try std.testing.expectEqual(expected, digest) else baseline_hash = digest;
         }
-        std.debug.print("sorted_run trial={d} protected={} rows={d} logical={d} physical={d} write_us={d} warm_512x4k_us={d}\n", .{
-            trial, protected, count, logical, result.size_bytes, @divTrunc(write_ns, 1000), @divTrunc(read_ns, 1000),
+        std.debug.print("sorted_run trial={d} protected={} rows={d} logical={d} physical={d} write_us={d} warm_512x4k_us={d} writer_suite={s}\n", .{
+            trial, protected, count, logical, result.size_bytes, @divTrunc(write_ns, 1000), @divTrunc(read_ns, 1000), if (protected) @tagName(scope.write_suite) else "none",
         });
     };
 }

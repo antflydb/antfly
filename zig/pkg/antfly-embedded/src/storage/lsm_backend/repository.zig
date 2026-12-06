@@ -1674,7 +1674,10 @@ pub const ProtectedRunFile = struct {
     pub fn open(storage: storage_io.Storage, allocator: Allocator, root: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
         const path = try runPath(allocator, root, id);
         defer allocator.free(path);
-        var artifact = try storage.mapDirectImmutableArtifact(allocator, path);
+        if (!storage.vtable.direct_immutable_mapping) return error.MappedArtifactUnsupported;
+        // Resolve the current name even when a different process published it.
+        // Existing readers retain their own inode and publication key.
+        var artifact = try storage.mapFreshImmutableArtifact(allocator, path, .preserve_cached);
         errdefer artifact.deinit();
         if (artifact.bytes.len > max_run_file_read_bytes) return error.FileTooBig;
         const reader = try run_cipher.Reader.open(.{ .contiguous = artifact.bytes }, protection, id);
@@ -2580,6 +2583,8 @@ test "protected sorted run streams real table keys and values and pins its gener
     var native = try storage_io.NativeStorage.init(a, .threaded);
     defer native.deinit();
     const storage = native.storage();
+    var publisher = try storage_io.NativeStorage.init(a, .threaded);
+    defer publisher.deinit();
     var path_buf: [256]u8 = undefined;
     const path_z = tmpPath(&path_buf, "protected-run");
     defer cleanupTmp(path_z);
@@ -2596,7 +2601,7 @@ test "protected sorted run streams real table keys and values and pins its gener
         @memset(&value, @intCast('a' + generation));
         @memcpy(value[0..secret.len], secret);
         var writer: StreamingRunFileWriter = undefined;
-        try writer.initWithProtection(storage, a, root, 42, 48, max_run_file_read_bytes, .{}, .none, .none, null, .cold_sequential, &protection);
+        try writer.initWithProtection(publisher.storage(), a, root, 42, 48, max_run_file_read_bytes, .{}, .none, .none, null, .cold_sequential, &protection);
         defer writer.deinit();
         for (0..48) |i| {
             var key_buf: [40]u8 = undefined;
@@ -2803,23 +2808,33 @@ test "protected sorted run rejects an uncertain append and preserves the publish
     try std.testing.expectEqualStrings("published generation", original);
 }
 
-test "protected sorted run opens the independent AES GCM fixture" {
-    // Generated with Node's OpenSSL-backed aes-256-gcm, HMAC-SHA256, and the
-    // public AFSR layout. The salt is bytes 0..31 and the store/run are 2/42.
-    const hex =
-        "35437c8f2dbd678ad01ba7757fec7ab2cd0e74121f195635f1571994f73e4409ac2e2dbdae895e6564634cb88fddca1f" ++
+test "protected sorted run opens independent AEAD fixtures across writer selections" {
+    // Node/OpenSSL produced both publications from the same data, a salt of
+    // bytes 0..31, and run ID 42. The store ID consists of 16 bytes of 0x02.
+    const fixtures = [_][]const u8{ "35437c8f2dbd678ad01ba7757fec7ab2cd0e74121f195635f1571994f73e4409ac2e2dbdae895e6564634cb88fddca1f" ++
         "174f79654146535201000010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
-        "000000005afbc7e9fe9e4a300ba93aaf0af5fddf058d3d9995b618eb2f734311f93e42b0870bf3cc";
-    var wire: [hex.len / 2]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&wire, hex);
+        "000000005afbc7e9fe9e4a300ba93aaf0af5fddf058d3d9995b618eb2f734311f93e42b0870bf3cc", "f71281489ef9789cbb14b91e553ffed763656938f470be4f7edd3954989ebcd458f059e1907e873cd93e8b3edd87b633" ++
+        "2e30d5a24146535201010010000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f38000000" ++
+        "000000006062c87c4a7bf0bba5d480be9c81c3a517352f765a879cb2bd4fa43c3c0313acde2aac85" };
     var scope = RunProtection.initForStore(std.testing.io, &@splat(1), @splat(2));
     defer scope.deinit();
-    var reader = try run_cipher.Reader.open(.{ .contiguous = &wire }, &scope, 42);
-    defer reader.deinit();
-    const expected = "block-header-prefix!Independent AES-GCM sorted-run test.";
-    var actual: [expected.len]u8 = undefined;
-    try reader.readInto(0, &actual);
-    try std.testing.expectEqualStrings(expected, &actual);
+    for (fixtures, 0..) |hex, profile| {
+        var wire: [fixtures[0].len / 2]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&wire, hex);
+        scope.write_suite = if (profile == 0) .chacha20_poly1305 else .aes_256_gcm;
+        const src = segments.Source{ .contiguous = &wire };
+        var reader = try run_cipher.Reader.open(src, &scope, 42);
+        defer reader.deinit();
+        const expected = "block-header-prefix!Independent AES-GCM sorted-run test.";
+        var actual: [expected.len]u8 = undefined;
+        try reader.readInto(0, &actual);
+        try std.testing.expectEqualStrings(expected, &actual);
+        const footer_start = wire.len - @as(usize, @intCast(try run_cipher.physicalSize(0)));
+        wire[footer_start + 5] ^= 1;
+        try std.testing.expectError(error.AuthenticationFailed, run_cipher.Reader.open(src, &scope, 42));
+        wire[footer_start + 5] = 17;
+        try std.testing.expectError(error.UnsupportedVersion, run_cipher.Reader.open(src, &scope, 42));
+    }
 }
 
 test "protected sorted run decodes native compressed blocks and keeps prior file on size rejection" {

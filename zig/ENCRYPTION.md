@@ -14,7 +14,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. The directory LSM has an internal opt-in encrypted WAL for primary records and changefeed frames. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
+| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. The directory LSM has an internal opt-in encrypted WAL for primary records and changefeed frames. The native repository can also publish and read encrypted sorted runs through explicit calls. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
 | Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and fleet-wide reconciliation of retained copies before key retirement. |
 
@@ -410,8 +410,10 @@ The file length is visible.
 
 Each publication draws a fresh 256-bit salt. HMAC-SHA-256 derives a store key
 from the caller's table key and store ID, then derives a publication key from
-the store key, run ID and salt. Each 4 KiB page uses AES-256-GCM with its page
-number as the nonce under that publication key. A reserved nonce authenticates
+the store key, run ID, salt and cipher suite. The writer selects AES-256-GCM
+when the build target enables hardware AES and ChaCha20-Poly1305 otherwise.
+Readers support both suites and authenticate the selection in the footer.
+Each 4 KiB page uses its page number as the nonce under the publication key. A reserved nonce authenticates
 the footer and encrypts the 20-byte table prefix. The encoder can fill in its
 final entry count and size in that prefix while streaming the rest of the run
 once. The writer batches 64 pages per filesystem write and publishes through
@@ -426,14 +428,23 @@ can still authenticate. Detecting whole-file rollback requires an independent
 trusted generation record. [Sorted-run format](pkg/antfly-embedded/src/storage/lsm_backend/run_cipher.zig)
 · [Repository writer and reader](pkg/antfly-embedded/src/storage/lsm_backend/repository.zig)
 
-In six paired ReleaseFast trials on macOS arm64, each run held 8,192 rows with
-2 KiB values and compression disabled. The protected file occupied 17,185,760
-bytes versus 17,118,816 bytes for the ordinary run, an increase of 0.39%.
-Median time to build and publish was 19.5 ms with encryption and 11.7 ms for
-the ordinary run. Reading and hashing 512 warm 4 KiB ranges took 1.82 ms and
-0.225 ms respectively. Both readers returned identical bytes. These timings
-measure the file layer on one machine. They exclude table queries and KMS
-calls. From `zig/` run the paired benchmark with the following command.
+Five repository tests passed on macOS and Linux arm64. They include
+independent OpenSSL fixtures for both suites and a reader that holds its old
+generation while a separate storage instance replaces the file.
+
+Each ReleaseFast benchmark ran six paired trials with 8,192 rows, 2 KiB
+values and compression disabled. The protected file occupied 17,185,760 bytes
+versus 17,118,816 bytes for the ordinary run, an increase of 0.39%. Both
+readers returned identical bytes. The table gives median elapsed times.
+
+| ARM64 environment | Build and publish, ordinary | Build and publish, protected | Read and hash 512 warm 4 KiB ranges, ordinary | Same reads, protected |
+| --- | ---: | ---: | ---: | ---: |
+| macOS, AES-256-GCM | 8.10 ms | 13.78 ms | 0.218 ms | 1.777 ms |
+| Linux container, generic target, ChaCha20-Poly1305 | 13.00 ms | 38.98 ms | 0.247 ms | 6.648 ms |
+
+Both environments ran on one host. These timings cover the native file layer
+and exclude table queries and KMS calls. From `zig/` run the paired benchmark
+with the following command.
 [Benchmark](pkg/antfly/src/storage_contention_benchmark.zig)
 
 ```sh

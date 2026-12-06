@@ -20,21 +20,49 @@ const std = @import("std");
 const Source = @import("../../segment_source.zig").Source;
 const storage_io = @import("storage_io.zig");
 const table = @import("../lsm/table_file.zig");
-const Aead = std.crypto.aead.aes_gcm.Aes256Gcm;
+const Aes = std.crypto.aead.aes_gcm.Aes256Gcm;
+const ChaCha = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+const tag_len = 16;
+const Nonce = [12]u8;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
-const Key = [Aead.key_length]u8;
+const Key = [32]u8;
 const Salt = [32]u8;
 const prefix_len = 20;
 pub const block_len = 4096;
 pub const batch_blocks = (256 * 1024) / block_len;
-const stride = block_len + Aead.tag_length;
-const footer_len = 48 + prefix_len + Aead.tag_length;
+const stride = block_len + tag_len;
+const footer_len = 48 + prefix_len + tag_len;
 const magic = "AFSR";
 const footer_slot = std.math.maxInt(u64);
+
+pub const Suite = enum(u8) {
+    aes_256_gcm = 0,
+    chacha20_poly1305 = 1,
+
+    fn algorithm(comptime self: Suite) type {
+        return switch (self) {
+            .aes_256_gcm => Aes,
+            .chacha20_poly1305 => ChaCha,
+        };
+    }
+
+    fn encrypt(self: Suite, out: []u8, tag: *[tag_len]u8, plain: []const u8, ad: []const u8, iv: Nonce, key: Key) void {
+        switch (self) {
+            inline else => |suite| suite.algorithm().encrypt(out, tag, plain, ad, iv, key),
+        }
+    }
+
+    fn decrypt(self: Suite, out: []u8, cipher: []const u8, tag: [tag_len]u8, ad: []const u8, iv: Nonce, key: Key) !void {
+        switch (self) {
+            inline else => |suite| try suite.algorithm().decrypt(out, cipher, tag, ad, iv, key),
+        }
+    }
+};
 
 pub const Protection = struct {
     key: Key,
     io: std.Io,
+    write_suite: Suite = if (std.crypto.core.aes.has_hardware_support) .aes_256_gcm else .chacha20_poly1305,
 
     pub fn initForStore(io: std.Io, table_key: *const Key, store_id: [16]u8) Protection {
         var mac = Hmac.init(table_key);
@@ -45,9 +73,12 @@ pub const Protection = struct {
         return result;
     }
 
-    fn fileKey(self: *const Protection, run_id: u64, salt: *const Salt) Key {
+    fn fileKey(self: *const Protection, run_id: u64, salt: *const Salt, suite: Suite) Key {
         var mac = Hmac.init(&self.key);
-        mac.update("antfly/directory-runs/publication/v1");
+        mac.update(switch (suite) {
+            .aes_256_gcm => "antfly/directory-runs/publication/v1",
+            .chacha20_poly1305 => "antfly/directory-runs/chacha20-poly1305/publication/v1",
+        });
         var id: [8]u8 = undefined;
         std.mem.writeInt(u64, &id, run_id, .little);
         mac.update(&id);
@@ -62,8 +93,8 @@ pub const Protection = struct {
     }
 };
 
-fn nonce(slot: u64) [Aead.nonce_length]u8 {
-    var result: [Aead.nonce_length]u8 = @splat(0);
+fn nonce(slot: u64) Nonce {
+    var result: Nonce = @splat(0);
     std.mem.writeInt(u64, result[4..], slot, .little);
     return result;
 }
@@ -71,12 +102,13 @@ fn nonce(slot: u64) [Aead.nonce_length]u8 {
 pub fn physicalSize(logical: u64) !u64 {
     const body = logical -| prefix_len;
     const blocks = try std.math.divCeil(u64, body, block_len);
-    const tags = try std.math.mul(u64, blocks, Aead.tag_length);
+    const tags = try std.math.mul(u64, blocks, tag_len);
     return std.math.add(u64, try std.math.add(u64, body, tags), footer_len);
 }
 
 pub const Writer = struct {
     destination: *storage_io.AtomicWriteSink,
+    suite: Suite,
     key: Key,
     salt: Salt,
     prefix: [prefix_len]u8 = @splat(0),
@@ -92,7 +124,7 @@ pub const Writer = struct {
     pub fn init(self: *Writer, destination: *storage_io.AtomicWriteSink, protection: *const Protection, id: u64) !void {
         var salt: Salt = undefined;
         try protection.io.randomSecure(&salt);
-        self.* = .{ .key = protection.fileKey(id, &salt), .salt = salt, .destination = destination };
+        self.* = .{ .key = protection.fileKey(id, &salt, protection.write_suite), .suite = protection.write_suite, .salt = salt, .destination = destination };
     }
 
     pub fn deinit(self: *Writer) void {
@@ -120,8 +152,8 @@ pub const Writer = struct {
         if (self.used == 0) return;
         const page = self.buffer[self.ready..];
         const data = page[0..self.used];
-        Aead.encrypt(data, page[self.used..][0..Aead.tag_length], data, "", nonce(self.slot), self.key);
-        self.ready += self.used + Aead.tag_length;
+        self.suite.encrypt(data, page[self.used..][0..tag_len], data, "", nonce(self.slot), self.key);
+        self.ready += self.used + tag_len;
         self.slot += 1;
         self.used = 0;
         if (self.ready == self.buffer.len) try self.writeBatch();
@@ -165,11 +197,12 @@ pub const Writer = struct {
         try self.writeBatch();
         var footer: [footer_len]u8 = undefined;
         footer[0..4].* = magic.*;
-        std.mem.writeInt(u16, footer[4..6], 1, .little);
+        footer[4] = 1;
+        footer[5] = @backingInt(self.suite);
         std.mem.writeInt(u16, footer[6..8], block_len, .little);
         footer[8..40].* = self.salt;
         std.mem.writeInt(u64, footer[40..48], self.length, .little);
-        Aead.encrypt(footer[48..][0..prefix_len], footer[48 + prefix_len ..], &self.prefix, footer[0..48], nonce(footer_slot), self.key);
+        self.suite.encrypt(footer[48..][0..prefix_len], footer[48 + prefix_len ..], &self.prefix, footer[0..48], nonce(footer_slot), self.key);
         try self.destination.appendSlice(&footer);
     }
 };
@@ -179,6 +212,7 @@ pub const Writer = struct {
 pub const Reader = struct {
     // Borrow the same pinned ciphertext generation for the entire reader lifetime.
     source: Source,
+    suite: Suite,
     key: Key,
     prefix: [prefix_len]u8,
     length: u64,
@@ -188,11 +222,12 @@ pub const Reader = struct {
         var footer: [footer_len]u8 = undefined;
         try source.readInto(source.len() - footer_len, &footer);
         if (!std.mem.eql(u8, footer[0..4], magic)) return error.InvalidTableFile;
-        if (std.mem.readInt(u16, footer[4..6], .little) != 1 or
+        if (footer[4] != 1 or
             std.mem.readInt(u16, footer[6..8], .little) != block_len) return error.UnsupportedVersion;
-        var self: Reader = .{ .source = source, .key = protection.fileKey(id, footer[8..40]), .length = std.mem.readInt(u64, footer[40..48], .little), .prefix = undefined };
+        const suite = std.enums.fromInt(Suite, footer[5]) orelse return error.UnsupportedVersion;
+        var self: Reader = .{ .source = source, .suite = suite, .key = protection.fileKey(id, footer[8..40], suite), .length = std.mem.readInt(u64, footer[40..48], .little), .prefix = undefined };
         errdefer self.deinit();
-        try Aead.decrypt(&self.prefix, footer[48..][0..prefix_len], footer[48 + prefix_len ..].*, footer[0..48], nonce(footer_slot), self.key);
+        try self.suite.decrypt(&self.prefix, footer[48..][0..prefix_len], footer[48 + prefix_len ..].*, footer[0..48], nonce(footer_slot), self.key);
         if (try physicalSize(self.length) != source.len()) return error.InvalidTableFile;
         return self;
     }
@@ -219,7 +254,7 @@ pub const Reader = struct {
             const within: usize = @intCast(body_offset % block_len);
             const size: usize = @intCast(@min(block_len, self.length - prefix_len - slot * block_len));
             const start = slot * stride;
-            const wire_len = size + Aead.tag_length;
+            const wire_len = size + tag_len;
             const wire = switch (self.source) {
                 .contiguous => |mapped| mapped[@intCast(start)..][0..wire_len],
                 .ranges => blk: {
@@ -231,10 +266,10 @@ pub const Reader = struct {
             const target = out[done..][0..take];
             if (take == size) {
                 // Full pages decrypt straight into the caller's result.
-                try Aead.decrypt(target, wire[0..size], wire[size..][0..Aead.tag_length].*, "", nonce(slot), self.key);
+                try self.suite.decrypt(target, wire[0..size], wire[size..][0..tag_len].*, "", nonce(slot), self.key);
             } else {
                 plaintext_used = @max(plaintext_used, size);
-                try Aead.decrypt(scratch[0..size], wire[0..size], wire[size..][0..Aead.tag_length].*, "", nonce(slot), self.key);
+                try self.suite.decrypt(scratch[0..size], wire[0..size], wire[size..][0..tag_len].*, "", nonce(slot), self.key);
                 @memcpy(target, scratch[within..][0..take]);
             }
             done += take;
