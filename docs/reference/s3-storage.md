@@ -152,6 +152,38 @@ At minimum, a storage connection needs object read/write/list/delete access
 within its configured bucket and prefix. Narrow separate lane credentials when
 organizational or retention boundaries warrant it.
 
+### Verify an AWS deployment
+
+Run the following checks from the repository root with AWS CLI v2. On a fresh
+deployment and after node replacement, run the EBS check for each metadata
+and data instance. It enumerates every attached EBS volume, checks the KMS key
+and verifies the attachment to that instance. Repeat `--key-arn` if the node
+uses different approved keys for data, logs or scratch. Check the host mount
+configuration separately for instance store, network filesystems and volumes
+outside EBS. [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs --instance-id "$INSTANCE" --key-arn "$VOLUME_KEY_ARN"
+```
+
+Use the S3 check on a newly written object in each artifact, manifest, WAL,
+progress and catalog destination, and on a retained backup version. Supply the
+full KMS key ARNs recorded in the bucket configuration and object metadata.
+These can differ after rotation. The audit profile reads the bucket default.
+The recovery profile reads one byte of the same object version and reports its
+caller ARN. Repeat for each replica destination and compare the reported ARN
+with the recovery role in your deployment. Coverage is limited to the named
+objects. A full Antfly restore also tests archive integrity and application
+recovery keys. [S3 bucket encryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html) · [S3 object retrieval](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3 --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
+  --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-profile recovery
+```
+
 ## Running
 
 ```console
