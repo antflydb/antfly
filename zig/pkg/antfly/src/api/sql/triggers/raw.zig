@@ -67,8 +67,9 @@ pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.Req
         const reverse = try readBindings(source, arena, request, .{ .storage_names = names });
         if (reverse.logical_names.len != names.len) return error.InvalidSqlBackendResponse;
         const targets = try arena.alloc(domain.Target, names.len);
-        for (reverse.logical_names, targets) |logical, *target|
-            target.* = try domain.Target.parse(logical orelse return error.TableNotFound);
+        // Unbound default.public tables retain their literal storage name.
+        for (reverse.logical_names, names, targets) |logical, physical, *target|
+            target.* = if (logical) |key| try domain.Target.parse(key) else try domain.Target.literal(physical);
         var forward = try readBindings(source, arena, request, .{ .targets = targets, .expected_revision = reverse.revision, .include_query_definitions = true });
         if (forward.revision != reverse.revision) return error.CatalogGenerationChanged;
         forward.storage_tables = forward.tables;
