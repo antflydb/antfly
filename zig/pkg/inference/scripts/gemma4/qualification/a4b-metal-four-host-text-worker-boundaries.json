@@ -150,5 +150,167 @@
         }
       }
     ]
+  },
+  "asymmetric": {
+    "placement": [
+      27,
+      1,
+      1,
+      1
+    ],
+    "hosts": [
+      "Wolfspider",
+      "local",
+      "Spiderbeetle",
+      "Stinkbug"
+    ],
+    "prompt_positions": 3750,
+    "output_tokens": 512,
+    "frozen_ids_match": true,
+    "native_i32le_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+    "seconds": {
+      "time_to_first_token_seconds": 125.79138179100005,
+      "time_to_last_token_seconds": 461.2167449159999,
+      "end_to_end_seconds": 461.5018044159999,
+      "verify_through_worker_exit_seconds": 469.4512448329999,
+      "ready_to_last_token_seconds": 458.5819805829999,
+      "last_token_to_worker_exit_seconds": 0.2850594999999885,
+      "verify_seconds": 7.949440417000005,
+      "startup_seconds": 2.634764333000021,
+      "prefill_seconds": 123.15661745800003,
+      "decode_seconds": 335.4253631249999,
+      "decode_stage_and_transport_seconds": [
+        72.55192220300387,
+        7.7180269249986395,
+        149.48095353399867,
+        105.6744604629987
+      ]
+    },
+    "worker_phase_nanoseconds": [
+      {
+        "prefill": {
+          "wait_ns": 0,
+          "compute_readback_ns": 13197172000,
+          "write_ns": 20056716000
+        },
+        "decode": {
+          "wait_ns": 382724941000,
+          "compute_readback_ns": 41703581000,
+          "write_ns": 13811000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 12081776000,
+          "compute_readback_ns": 674504000,
+          "write_ns": 63779851000
+        },
+        "decode": {
+          "wait_ns": 373593802000,
+          "compute_readback_ns": 7611256000,
+          "write_ns": 3392000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 44702333000,
+          "compute_readback_ns": 2174578000,
+          "write_ns": 68663781000
+        },
+        "decode": {
+          "wait_ns": 334914926000,
+          "compute_readback_ns": 7035966000,
+          "write_ns": 10216000
+        }
+      },
+      {
+        "prefill": {
+          "wait_ns": 119568224000,
+          "compute_readback_ns": 3445723000,
+          "write_ns": 12000
+        },
+        "decode": {
+          "wait_ns": 308535309000,
+          "compute_readback_ns": 26820236000,
+          "write_ns": 7478000
+        }
+      }
+    ],
+    "stage_boundary_counts": [
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 42240016,
+          "coordinator_to_next_bytes": 42240016,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 5759992,
+          "coordinator_to_next_bytes": 5759992,
+          "token_feedback_messages": 0,
+          "stop_messages": 0
+        }
+      },
+      {
+        "prefill": {
+          "frames": 2,
+          "worker_to_coordinator_bytes": 20,
+          "coordinator_to_next_bytes": 4,
+          "token_feedback_messages": 1,
+          "stop_messages": 0
+        },
+        "decode": {
+          "frames": 511,
+          "worker_to_coordinator_bytes": 6132,
+          "coordinator_to_next_bytes": 2040,
+          "token_feedback_messages": 510,
+          "stop_messages": 0
+        }
+      }
+    ]
+  },
+  "single_mac_control": {
+    "host": "Wolfspider",
+    "workload": "original 3750/512 long prompt",
+    "schedule": "two activation rows, 8x8 threads and half unpack",
+    "alternating_pairs": 3,
+    "median_fresh_s": 12.104003416141495,
+    "receipt": "a4b-metal-q4-prefill-schedule-trials.json",
+    "section": "wolfspider_combined_q4",
+    "matched_frozen_ids": 512
   }
 }
