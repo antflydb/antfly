@@ -170,8 +170,7 @@ const ResumeRaftQuarantineRequest = struct {
 };
 
 fn parseGlobalQueryTable(alloc: std.mem.Allocator, body: []const u8) !ParsedGlobalQueryTable {
-    try query_contract.validatePublicQuerySortTupleContract(alloc, body);
-    var parsed = metadata_server_openapi.server.parseGlobalQueryBody(alloc, body) catch return error.InvalidQueryRequest;
+    var parsed = try http_server_mod.parsePublicGlobalQueryBody(alloc, body);
     errdefer parsed.deinit();
     const table_name = parsed.value.table orelse return error.InvalidQueryRequest;
     if (table_name.len == 0) return error.InvalidQueryRequest;
@@ -7497,9 +7496,13 @@ pub const AntflyApiHandler = struct {
             );
             return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
         }
-        var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch {
-            var resp = try query_request_diagnostics.invalidGlobalQueryResponse(ctx.allocator, body_data);
-            return respondOwnedContextualResponse(ctx, &resp, ctx.allocator);
+        var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch |err| {
+            if (try query_request_diagnostics.globalEnvelopeErrorBody(ctx.allocator, body_data, err)) |detail| {
+                var resp = contextual_operations.jsonWithStatus(400, detail, false);
+                return respondOwnedContextualResponse(ctx, &resp, ctx.allocator);
+            }
+            _ = ctx.status(400);
+            return ctx.text("invalid query request");
         };
         defer parsed_table.deinit();
         var delivery: QueryDelivery = .{ .ctx = ctx };
