@@ -1142,5 +1142,168 @@
         "examples": []
       }
     ]
+  },
+  "compact-pool-oracle": {
+    "method": "Upstream MPS vision encoder with contiguous compact FP32 pooling matrices, retaining the logical patch grid.",
+    "by_input": [
+      {
+        "case": "invoice",
+        "pool": [
+          {
+            "rows": 2430,
+            "physical": 2520,
+            "tokens": 270,
+            "batches": 1,
+            "words": 311040,
+            "different": 0
+          }
+        ],
+        "embeddings": 760320,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "forward",
+        "pool": [
+          {
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 0
+          }
+        ],
+        "embeddings": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "pool": [
+          {
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 0
+          }
+        ],
+        "embeddings": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      }
+    ]
+  },
+  "sparse-pool-oracle": {
+    "method": "Upstream MPS encoder outputs with FP32 sparse row-major pooling emulated on CPU. Each fused mean term was computed in FP64 then rounded to FP32. The FMA outputs were published in BF16 and fed through the upstream projector.",
+    "by_input": [
+      {
+        "case": "invoice",
+        "pool": [
+          {
+            "mode": "fma",
+            "rows": 2430,
+            "physical": 2520,
+            "tokens": 270,
+            "batches": 1,
+            "words": 311040,
+            "different": 0
+          },
+          {
+            "mode": "ordered",
+            "rows": 2430,
+            "physical": 2520,
+            "tokens": 270,
+            "batches": 1,
+            "words": 311040,
+            "different": 1029
+          },
+          {
+            "mode": "postscale",
+            "rows": 2430,
+            "physical": 2520,
+            "tokens": 270,
+            "batches": 1,
+            "words": 311040,
+            "different": 1164
+          }
+        ],
+        "embeddings": 760320,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "forward",
+        "pool": [
+          {
+            "mode": "fma",
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 0
+          },
+          {
+            "mode": "ordered",
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 943
+          },
+          {
+            "mode": "postscale",
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 1009
+          }
+        ],
+        "embeddings": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "pool": [
+          {
+            "mode": "fma",
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 0
+          },
+          {
+            "mode": "ordered",
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 943
+          },
+          {
+            "mode": "postscale",
+            "rows": 576,
+            "physical": 630,
+            "tokens": 64,
+            "batches": 4,
+            "words": 294912,
+            "different": 1009
+          }
+        ],
+        "embeddings": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      }
+    ]
   }
 }
