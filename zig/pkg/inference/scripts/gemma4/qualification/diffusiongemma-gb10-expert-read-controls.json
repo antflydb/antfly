@@ -696,5 +696,272 @@
         "pre_run_memavailable_kb": 124077832
       }
     ]
+  },
+  "direct_loader_diagnostic": {
+    "pass_tracing": true,
+    "outer_weights_s": 24.391685782,
+    "expert_banks": 60,
+    "expert_loads_within_weights_s": 6.466435269999999,
+    "tied_embedding_within_weights_s": 0.101647685,
+    "at_each_gate_up_begin": [
+      {
+        "layer": 0,
+        "elapsed_s": 1.0063,
+        "read_bytes": 19021824,
+        "rchar": 1476548666,
+        "peak_rss_bytes": 2102603776
+      },
+      {
+        "layer": 1,
+        "elapsed_s": 1.3035,
+        "read_bytes": 19021824,
+        "rchar": 2999081018,
+        "peak_rss_bytes": 3726655488
+      },
+      {
+        "layer": 2,
+        "elapsed_s": 1.597,
+        "read_bytes": 19021824,
+        "rchar": 4521613370,
+        "peak_rss_bytes": 5359620096
+      },
+      {
+        "layer": 3,
+        "elapsed_s": 1.8857,
+        "read_bytes": 19021824,
+        "rchar": 6044145722,
+        "peak_rss_bytes": 7037460480
+      },
+      {
+        "layer": 4,
+        "elapsed_s": 2.1909,
+        "read_bytes": 19021824,
+        "rchar": 7566678074,
+        "peak_rss_bytes": 9128370176
+      },
+      {
+        "layer": 5,
+        "elapsed_s": 2.3833,
+        "read_bytes": 19021824,
+        "rchar": 9089210426,
+        "peak_rss_bytes": 10278043648
+      },
+      {
+        "layer": 6,
+        "elapsed_s": 2.6411,
+        "read_bytes": 19021824,
+        "rchar": 10611742778,
+        "peak_rss_bytes": 11906945024
+      },
+      {
+        "layer": 7,
+        "elapsed_s": 2.9089,
+        "read_bytes": 19021824,
+        "rchar": 12134275130,
+        "peak_rss_bytes": 13882986496
+      },
+      {
+        "layer": 8,
+        "elapsed_s": 3.1812,
+        "read_bytes": 19021824,
+        "rchar": 13656807482,
+        "peak_rss_bytes": 15198195712
+      },
+      {
+        "layer": 9,
+        "elapsed_s": 3.4729,
+        "read_bytes": 19021824,
+        "rchar": 15179339834,
+        "peak_rss_bytes": 16798687232
+      },
+      {
+        "layer": 10,
+        "elapsed_s": 3.7693,
+        "read_bytes": 19021824,
+        "rchar": 16701872186,
+        "peak_rss_bytes": 18469593088
+      },
+      {
+        "layer": 11,
+        "elapsed_s": 4.1559,
+        "read_bytes": 19021824,
+        "rchar": 18224404538,
+        "peak_rss_bytes": 20446945280
+      },
+      {
+        "layer": 12,
+        "elapsed_s": 4.4951,
+        "read_bytes": 19021824,
+        "rchar": 19746936890,
+        "peak_rss_bytes": 21715087360
+      },
+      {
+        "layer": 13,
+        "elapsed_s": 4.7943,
+        "read_bytes": 19021824,
+        "rchar": 21269469242,
+        "peak_rss_bytes": 23344181248
+      },
+      {
+        "layer": 14,
+        "elapsed_s": 5.1028,
+        "read_bytes": 19021824,
+        "rchar": 22792001594,
+        "peak_rss_bytes": 24973017088
+      },
+      {
+        "layer": 15,
+        "elapsed_s": 5.4037,
+        "read_bytes": 19021824,
+        "rchar": 24314533946,
+        "peak_rss_bytes": 26601914368
+      },
+      {
+        "layer": 16,
+        "elapsed_s": 5.7021,
+        "read_bytes": 19021824,
+        "rchar": 25837066298,
+        "peak_rss_bytes": 28232212480
+      },
+      {
+        "layer": 17,
+        "elapsed_s": 6.0386,
+        "read_bytes": 19021824,
+        "rchar": 27359598650,
+        "peak_rss_bytes": 30063562752
+      },
+      {
+        "layer": 18,
+        "elapsed_s": 6.2337,
+        "read_bytes": 19021824,
+        "rchar": 28882131002,
+        "peak_rss_bytes": 31828144128
+      },
+      {
+        "layer": 19,
+        "elapsed_s": 6.4202,
+        "read_bytes": 19021824,
+        "rchar": 30404663354,
+        "peak_rss_bytes": 33692106752
+      },
+      {
+        "layer": 20,
+        "elapsed_s": 6.7347,
+        "read_bytes": 19021824,
+        "rchar": 31927195706,
+        "peak_rss_bytes": 35065716736
+      },
+      {
+        "layer": 21,
+        "elapsed_s": 7.0051,
+        "read_bytes": 19152896,
+        "rchar": 33449728058,
+        "peak_rss_bytes": 36469166080
+      },
+      {
+        "layer": 22,
+        "elapsed_s": 7.4386,
+        "read_bytes": 276692992,
+        "rchar": 34972260410,
+        "peak_rss_bytes": 38012911616
+      },
+      {
+        "layer": 23,
+        "elapsed_s": 8.2428,
+        "read_bytes": 956755968,
+        "rchar": 36494792762,
+        "peak_rss_bytes": 39681019904
+      },
+      {
+        "layer": 24,
+        "elapsed_s": 8.9094,
+        "read_bytes": 1374629888,
+        "rchar": 38017325114,
+        "peak_rss_bytes": 41175207936
+      },
+      {
+        "layer": 25,
+        "elapsed_s": 10.9892,
+        "read_bytes": 2451726336,
+        "rchar": 39539857466,
+        "peak_rss_bytes": 42790989824
+      },
+      {
+        "layer": 26,
+        "elapsed_s": 13.397,
+        "read_bytes": 3718856704,
+        "rchar": 41062389818,
+        "peak_rss_bytes": 44015370240
+      },
+      {
+        "layer": 27,
+        "elapsed_s": 16.5847,
+        "read_bytes": 4554481664,
+        "rchar": 42584922170,
+        "peak_rss_bytes": 45741658112
+      },
+      {
+        "layer": 28,
+        "elapsed_s": 20.2583,
+        "read_bytes": 5304430592,
+        "rchar": 44107454522,
+        "peak_rss_bytes": 47417630720
+      },
+      {
+        "layer": 29,
+        "elapsed_s": 24.1082,
+        "read_bytes": 5928894464,
+        "rchar": 45629986874,
+        "peak_rss_bytes": 48932052992
+      }
+    ],
+    "pre_run_memory_pressure": "some avg10=29.90 avg60=11.36 avg300=4.86 total=3787915819\nfull avg10=29.90 avg60=11.36 avg300=4.86 total=3782319349"
+  },
+  "fork_gdb_startup_diagnostic": {
+    "method": "Pinned BF16 fork on a warmed Glowworm. GDB entry/return breakpoints and Linux process counters. Diagnostic durations exclude launch through the first breakpoint.",
+    "phases": [
+      {
+        "function": "llama_backend_init",
+        "seconds": 0.32666894,
+        "read_char_delta": 96090,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 333758464
+      },
+      {
+        "function": "llama_model_load_from_file",
+        "seconds": 5.917796301,
+        "read_char_delta": 52019241360,
+        "storage_read_delta": 688697344,
+        "peak_rss_at_return": 1944535040
+      },
+      {
+        "function": "llama_init_from_model",
+        "seconds": 1.663988507,
+        "read_char_delta": 1543,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      },
+      {
+        "function": "llama_free",
+        "seconds": 0.070117808,
+        "read_char_delta": 0,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      },
+      {
+        "function": "llama_model_free",
+        "seconds": 0.730861025,
+        "read_char_delta": 0,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      },
+      {
+        "function": "llama_backend_free",
+        "seconds": 0.002025872,
+        "read_char_delta": 0,
+        "storage_read_delta": 0,
+        "peak_rss_at_return": 4875239424
+      }
+    ]
   }
 }

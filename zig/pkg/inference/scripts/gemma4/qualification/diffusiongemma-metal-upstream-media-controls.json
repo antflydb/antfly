@@ -2277,5 +2277,45 @@
     },
     "positions_checked": 1354,
     "reference": "Transformers rotary embedding on MPS, BF16 coefficients, active full and sliding lanes. Registered frequencies match at all lanes. Host cosine differs at position 593 in both layer types."
+  },
+  "registered_rotary_development_cli": {
+    "host": "Local M4 Max, binary built on Wolfspider",
+    "input": "Original PNG and MP4 bytes, opt-in MPS source arithmetic, padded vision attention and source RMS",
+    "controls": "Matched all prompt and canvas IDs before comparing first-pass logits. Wall time includes writing the 256 MiB logits dump.",
+    "cases": {
+      "invoice": {
+        "exact_words": 10127173,
+        "relative_l2": 1.8139437964993292e-07,
+        "argmax_matches": 256,
+        "words": 67108864,
+        "answer": "The invoice number is 12345.",
+        "wall_s": 127.00290212499931,
+        "asset_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "exe_sha256": "3f129de8943ec366c7a0f8f3d305667bf84be0011e0a87b85d088bc163e5b571",
+        "passed": true
+      },
+      "forward": {
+        "exact_words": 187625,
+        "relative_l2": 0.18057149269893935,
+        "argmax_matches": 252,
+        "words": 67108864,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+        "wall_s": 185.9730312920001,
+        "asset_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "exe_sha256": "3f129de8943ec366c7a0f8f3d305667bf84be0011e0a87b85d088bc163e5b571",
+        "passed": false
+      },
+      "reverse": {
+        "exact_words": 155846,
+        "relative_l2": 0.231259663800741,
+        "argmax_matches": 253,
+        "words": 67108864,
+        "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+        "wall_s": 292.00280541699976,
+        "asset_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+        "exe_sha256": "3f129de8943ec366c7a0f8f3d305667bf84be0011e0a87b85d088bc163e5b571",
+        "passed": false
+      }
+    }
   }
 }

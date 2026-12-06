@@ -3018,5 +3018,205 @@
         "matches_frozen": true
       }
     ]
+  },
+  "stinkbug_combined_q4": {
+    "candidate_sha256_prefix": "f92fa4c94898",
+    "runs": [
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "combined",
+        "rep": 0,
+        "wall_s": 16.529428167035803,
+        "prefill_ms": 5414.0,
+        "decode_ms": 6755.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.468055750010535,
+        "prefill_ms": 2932.34,
+        "decode_ms": 5410.7,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "two",
+        "rep": 0,
+        "wall_s": 20.059495833993424,
+        "prefill_ms": 5832.0,
+        "decode_ms": 6753.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "combined",
+        "rep": 1,
+        "wall_s": 12.574326958041638,
+        "prefill_ms": 5400.0,
+        "decode_ms": 6761.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.433781875006389,
+        "prefill_ms": 2954.33,
+        "decode_ms": 5490.26,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "two",
+        "rep": 1,
+        "wall_s": 12.81098429101985,
+        "prefill_ms": 5756.0,
+        "decode_ms": 6741.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "combined",
+        "rep": 2,
+        "wall_s": 12.573638958972879,
+        "prefill_ms": 5407.0,
+        "decode_ms": 6761.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.489056874997914,
+        "prefill_ms": 2949.73,
+        "decode_ms": 5417.17,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "two",
+        "rep": 2,
+        "wall_s": 12.999843708996195,
+        "prefill_ms": 5813.0,
+        "decode_ms": 6747.0,
+        "matches_frozen": true
+      }
+    ]
+  },
+  "wolfspider_named_profile": {
+    "binary_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+    "method": "Wolfspider M4 Max, named long-prefill profile, warmed model, reused public CLI objects with the new Metal runtime. Q4 two-row, threadgroup, and half-unpack environment overrides unset. Pinned stdout and both native 512-ID sequences checked against their respective baselines.",
+    "runs": [
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 0,
+        "wall_s": 18.462574833072722,
+        "prefill_ms": 5265.0,
+        "decode_ms": 6594.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.82404883299023,
+        "prefill_ms": 3078.18,
+        "decode_ms": 5477.79,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 1,
+        "wall_s": 12.322550291894004,
+        "prefill_ms": 5279.0,
+        "decode_ms": 6613.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.522221416933462,
+        "prefill_ms": 3073.07,
+        "decode_ms": 5305.03,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 2,
+        "wall_s": 12.252766333054751,
+        "prefill_ms": 5220.0,
+        "decode_ms": 6589.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.718829083023593,
+        "prefill_ms": 3080.82,
+        "decode_ms": 5462.56,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-second-prompt",
+        "arm": "default",
+        "rep": 0,
+        "wall_s": 12.325645500095561,
+        "prefill_ms": 5222.0,
+        "decode_ms": 6595.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-second-prompt",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.780717707937583,
+        "prefill_ms": 3072.13,
+        "decode_ms": 5468.92,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-second-prompt",
+        "arm": "default",
+        "rep": 1,
+        "wall_s": 12.235411499859765,
+        "prefill_ms": 5283.0,
+        "decode_ms": 6620.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-second-prompt",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.55105729214847,
+        "prefill_ms": 3074.01,
+        "decode_ms": 5323.37,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-second-prompt",
+        "arm": "default",
+        "rep": 2,
+        "wall_s": 12.181956249987707,
+        "prefill_ms": 5235.0,
+        "decode_ms": 6617.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-second-prompt",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.846970417071134,
+        "prefill_ms": 3069.13,
+        "decode_ms": 5488.63,
+        "matches_frozen": true
+      }
+    ]
   }
 }
