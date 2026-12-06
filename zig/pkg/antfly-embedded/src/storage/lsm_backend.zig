@@ -11621,6 +11621,41 @@ fn implementationTests() type {
             }
         }
 
+        test "lsm wal writer reopen preserves an unsupported directory generation" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const root = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+            const options = Options{ .flush_threshold = 1 << 20 };
+            {
+                var backend = try Backend.open(a, root, options);
+                defer backend.close();
+                var txn = try backend.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "doc", "committed");
+                try txn.commit();
+                // Leave the committed segment in place, as on a cold restart.
+                backend.options.backend.read_only = true;
+            }
+            const segment = "wal/00000000000000000001.log";
+            const original = try tmp.dir.readFileAlloc(io, segment, a, .limited(65536));
+            defer a.free(original);
+            const prefix = "AWL1" ++ "\x02\x00";
+            {
+                const f = try tmp.dir.openFile(io, segment, .{ .mode = .read_write });
+                defer f.close(io);
+                try f.writePositionalAll(io, prefix, original.len);
+                try f.sync(io);
+            }
+            try std.testing.expectError(error.UnsupportedLsmWalVersion, Backend.open(a, root, options));
+            const stored = try tmp.dir.readFileAlloc(io, segment, a, .limited(65536));
+            defer a.free(stored);
+            try std.testing.expectEqualSlices(u8, original, stored[0..original.len]);
+            try std.testing.expectEqualSlices(u8, prefix, stored[original.len..]);
+        }
+
         test "issue1431 lsm torn wal tail never hides later acknowledged writes" {
             // `.crash`: the process dies right after a partial append, so the
             // torn bytes reach recovery. `.in_place`: the failed append

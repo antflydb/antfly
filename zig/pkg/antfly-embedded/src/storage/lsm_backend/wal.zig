@@ -1023,6 +1023,16 @@ fn repairTruncatedReplayFile(
     try storage.writeFileAbsolute(wal_path, retained);
 }
 
+// Preserve an incompatible generation even if a crash left only its format
+// prefix. Writers may truncate tails classified as incomplete during recovery.
+fn knownHeader(bytes: []const u8, comptime version: u16, comptime size: usize) !?*const [size]u8 {
+    if (bytes.len < 6) return null;
+    if (std.mem.readInt(u16, bytes[4..6], .little) != version) return error.UnsupportedLsmWalVersion;
+    if (bytes.len < 8) return null;
+    if (std.mem.readInt(u16, bytes[6..8], .little) != size) return error.UnsupportedLsmWalHeader;
+    return if (bytes.len >= size) bytes[0..size] else null;
+}
+
 fn consumeCompleteReplayRecords(
     allocator: Allocator,
     pending: *std.ArrayListUnmanaged(u8),
@@ -1033,10 +1043,11 @@ fn consumeCompleteReplayRecords(
     stats: *ReplayStreamStats,
 ) !void {
     var pos: usize = 0;
-    while (pending.items.len - pos >= replay_record_header_len) {
-        const header = pending.items[pos..][0..replay_record_header_len];
-        const magic = std.mem.readInt(u32, header[0..4], .little);
+    while (pending.items.len - pos >= 4) {
+        const bytes = pending.items[pos..];
+        const magic = std.mem.readInt(u32, bytes[0..4], .little);
         if (magic != replay_record_magic) {
+            if (bytes.len < replay_record_header_len) break;
             if (magic == 0) {
                 if (pos == 0) {
                     logCorruptWalDetail("replay_zero_hole", 0, pos, pending.items.len, "zero-filled replay file has no valid prefix");
@@ -1056,10 +1067,7 @@ fn consumeCompleteReplayRecords(
             logCorruptWalDetail("replay_magic", 0, pos, pending.items.len, "unknown replay record magic");
             return error.CorruptLsmWal;
         }
-        const version = std.mem.readInt(u16, header[4..6], .little);
-        if (version != replay_record_version) return error.UnsupportedLsmWalVersion;
-        const header_len = std.mem.readInt(u16, header[6..8], .little);
-        if (header_len != replay_record_header_len) return error.UnsupportedLsmWalHeader;
+        const header = (try knownHeader(bytes, replay_record_version, replay_record_header_len)) orelse break;
         const sequence = std.mem.readInt(u64, header[8..16], .little);
         const payload_len: usize = @intCast(std.mem.readInt(u32, header[16..20], .little));
         const expected_crc = std.mem.readInt(u32, header[20..24], .little);
@@ -1104,12 +1112,7 @@ fn consumeReplayRecordsFromMixedWal(
     while (pending.items.len - pos >= 4) {
         const magic = std.mem.readInt(u32, pending.items[pos..][0..4], .little);
         if (magic == record_magic) {
-            if (pending.items.len - pos < record_header_len) break;
-            const header = pending.items[pos..][0..record_header_len];
-            const version = std.mem.readInt(u16, header[4..6], .little);
-            if (version != record_version) return error.UnsupportedLsmWalVersion;
-            const header_len = std.mem.readInt(u16, header[6..8], .little);
-            if (header_len != record_header_len) return error.UnsupportedLsmWalHeader;
+            const header = (try knownHeader(pending.items[pos..], record_version, record_header_len)) orelse break;
             const payload_len: usize = @intCast(std.mem.readInt(u32, header[8..12], .little));
             const total_len = record_header_len + payload_len;
             if (pending.items.len - pos < total_len) break;
@@ -1117,12 +1120,7 @@ fn consumeReplayRecordsFromMixedWal(
             continue;
         }
         if (magic == replay_record_magic) {
-            if (pending.items.len - pos < replay_record_header_len) break;
-            const header = pending.items[pos..][0..replay_record_header_len];
-            const version = std.mem.readInt(u16, header[4..6], .little);
-            if (version != replay_record_version) return error.UnsupportedLsmWalVersion;
-            const header_len = std.mem.readInt(u16, header[6..8], .little);
-            if (header_len != replay_record_header_len) return error.UnsupportedLsmWalHeader;
+            const header = (try knownHeader(pending.items[pos..], replay_record_version, replay_record_header_len)) orelse break;
             const sequence = std.mem.readInt(u64, header[8..16], .little);
             const payload_len: usize = @intCast(std.mem.readInt(u32, header[16..20], .little));
             const expected_crc = std.mem.readInt(u32, header[20..24], .little);
@@ -1291,12 +1289,7 @@ fn consumeCompleteRecords(
     while (pending.items.len - pos >= 4) {
         const magic = std.mem.readInt(u32, pending.items[pos..][0..4], .little);
         if (magic == record_magic) {
-            if (pending.items.len - pos < record_header_len) break;
-            const header = pending.items[pos..][0..record_header_len];
-            const version = std.mem.readInt(u16, header[4..6], .little);
-            if (version != record_version) return error.UnsupportedLsmWalVersion;
-            const header_len = std.mem.readInt(u16, header[6..8], .little);
-            if (header_len != record_header_len) return error.UnsupportedLsmWalHeader;
+            const header = (try knownHeader(pending.items[pos..], record_version, record_header_len)) orelse break;
             const payload_len: usize = @intCast(std.mem.readInt(u32, header[8..12], .little));
             const expected_crc = std.mem.readInt(u32, header[12..16], .little);
             const total_len = record_header_len + payload_len;
@@ -1330,12 +1323,7 @@ fn consumeCompleteRecords(
             continue;
         }
         if (magic == replay_record_magic) {
-            if (pending.items.len - pos < replay_record_header_len) break;
-            const header = pending.items[pos..][0..replay_record_header_len];
-            const version = std.mem.readInt(u16, header[4..6], .little);
-            if (version != replay_record_version) return error.UnsupportedLsmWalVersion;
-            const header_len = std.mem.readInt(u16, header[6..8], .little);
-            if (header_len != replay_record_header_len) return error.UnsupportedLsmWalHeader;
+            const header = (try knownHeader(pending.items[pos..], replay_record_version, replay_record_header_len)) orelse break;
             const payload_len: usize = @intCast(std.mem.readInt(u32, header[16..20], .little));
             const expected_crc = std.mem.readInt(u32, header[20..24], .little);
             const total_len = replay_record_header_len + payload_len;
@@ -2338,6 +2326,53 @@ test "lsm wal replay tolerates corrupt tail on current segment" {
     try std.testing.expectEqual(@as(u64, 1), stats.entries);
     try std.testing.expect(stats.truncated_tail_bytes >= 4);
     try std.testing.expectEqualStrings("A", try replayed.get(.{ .name = "docs" }, "a"));
+}
+
+test "lsm wal recovery preserves short unsupported record prefixes" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/lsm-upgrade-tail";
+    var state = State{};
+    defer state.deinit(a);
+    try state.upsert(a, .{}, "acknowledged", "value", false);
+    _ = try appendState(storage, a, root, &state, false);
+    _ = try appendReplay(storage, a, root, 1, "change", false, .{});
+    const main = try segmentPathAlloc(a, root, 1);
+    defer a.free(main);
+    const replay = try replaySegmentPathAlloc(a, root, 1);
+    defer a.free(replay);
+    const Callback = struct {
+        fn visit(_: void, _: u64, _: []const u8) !void {}
+    };
+    for ([_][]const u8{ main, main, replay }, [_]u32{ record_magic, replay_record_magic, replay_record_magic }) |path, magic| {
+        const original = try storage.readFileAlloc(a, path, 65536);
+        defer a.free(original);
+        var prefix: [8]u8 = undefined;
+        std.mem.writeInt(u32, prefix[0..4], magic, .little);
+        for ([_]usize{ 6, 8 }) |n| {
+            std.mem.writeInt(u16, prefix[4..6], if (n == 6) 2 else 1, .little);
+            std.mem.writeInt(u16, prefix[6..8], 64, .little);
+            const expected: anyerror = if (n == 6) error.UnsupportedLsmWalVersion else error.UnsupportedLsmWalHeader;
+            try storage.appendFileAbsolute(a, path, prefix[0..n], false);
+            if (std.mem.eql(u8, path, main)) {
+                var recovered = State{};
+                defer recovered.deinit(a);
+                try std.testing.expectError(expected, replayIntoMutable(storage, a, root, &recovered));
+                var pending = std.ArrayListUnmanaged(u8).empty;
+                defer pending.deinit(scratchAllocator(a));
+                var stats = ReplayStreamStats{};
+                try std.testing.expectError(expected, replayRecordsFromMainWal(storage, a, &pending, path, 1, 0, {}, Callback.visit, &stats));
+            } else {
+                try std.testing.expectError(expected, forEachReplayFrom(storage, a, root, 1, {}, Callback.visit));
+            }
+            const tail = try storage.readFileRangeAlloc(a, path, original.len, n);
+            defer a.free(tail);
+            try std.testing.expectEqualSlices(u8, prefix[0..n], tail);
+            try storage.writeFileAbsolute(path, original);
+        }
+    }
 }
 
 test "lsm wal replay rejects complete corrupt final record" {

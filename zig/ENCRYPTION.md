@@ -302,6 +302,15 @@ Authenticate the identity and position of encrypted records or archive chunks so
 
 For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
 
+Directory WAL recovery checks the format as soon as a record's six-byte
+version prefix or eight-byte header declaration is available. State replay,
+mixed changefeed replay and dedicated changefeed streams reject incompatible
+prefixes before classifying a tail for repair. A native writer-reopen test
+checks that an older reader leaves the acknowledged records and incompatible
+tail byte-for-byte intact. This reader behavior is a prerequisite for a new
+directory WAL format. Directory WAL payloads still depend on volume
+encryption. [WAL reader](pkg/antfly-embedded/src/storage/lsm_backend/wal.zig)
+
 ## Delivery and acceptance
 
 1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
