@@ -3218,5 +3218,119 @@
         "matches_frozen": true
       }
     ]
+  },
+  "stinkbug_named_profile_two_prompts": {
+    "artifact_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+    "method": "Wolfspider-built executable, three alternating pairs per 3750/512 prompt, Q4 schedule overrides unset. Each native continuation checked against its 512-ID control. Each pinned stdout checked against its frozen output. Four-Mac coordinator paused between requests for these measurements.",
+    "trials": [
+      {
+        "case": "second-prompt-frozen",
+        "arm": "default",
+        "rep": 0,
+        "wall_s": 12.311543375020847,
+        "prefill_ms": 5384.0,
+        "decode_ms": 6648.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.355642625014298,
+        "prefill_ms": 2937.53,
+        "decode_ms": 5460.1,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "default",
+        "rep": 1,
+        "wall_s": 12.324474249966443,
+        "prefill_ms": 5374.0,
+        "decode_ms": 6650.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.351918208005372,
+        "prefill_ms": 2937.86,
+        "decode_ms": 5415.7,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "default",
+        "rep": 2,
+        "wall_s": 12.387935832957737,
+        "prefill_ms": 5378.0,
+        "decode_ms": 6652.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.37569254200207,
+        "prefill_ms": 2934.43,
+        "decode_ms": 5412.63,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 0,
+        "wall_s": 14.62126433296362,
+        "prefill_ms": 5389.0,
+        "decode_ms": 6632.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.34620074997656,
+        "prefill_ms": 2951.07,
+        "decode_ms": 5397.8,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 1,
+        "wall_s": 12.466632666997612,
+        "prefill_ms": 5382.0,
+        "decode_ms": 6638.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.417076083016582,
+        "prefill_ms": 2945.96,
+        "decode_ms": 5459.39,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 2,
+        "wall_s": 12.371314374962822,
+        "prefill_ms": 5383.0,
+        "decode_ms": 6642.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.407611540984362,
+        "prefill_ms": 2947.13,
+        "decode_ms": 5410.78,
+        "matches_frozen": true
+      }
+    ]
   }
 }
