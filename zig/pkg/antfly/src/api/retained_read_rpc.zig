@@ -531,6 +531,19 @@ fn consumerTests() type {
             }
         }
 
+        test "retained read RPC reads and reproduces the released v0.3.8 worker page" {
+            const a = std.testing.allocator;
+            const released = @embedFile("testdata/v038_retained_page.bin");
+            var page = try decodePage(a, released, 0, 0, 1);
+            defer page.deinit();
+            try std.testing.expectEqual(@as(usize, 1), page.rows.len);
+            try std.testing.expectEqualStrings("a", page.rows[0].id);
+            try std.testing.expectEqualStrings("sensor", (try page.rows[0].cell("device_id")).value.string);
+            const encoded = try native_page.encode(a, 0, page.rows, page.after);
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, released, encoded);
+        }
+
         test "retained read RPC rejects superseded JSON and ARP1 pages" {
             const a = std.testing.allocator;
             try std.testing.expectError(error.InvalidRetainedReadPage, decodePage(a, "{\"sequence\":4,\"rows\":[],\"after\":null}", 4, 3, 1));

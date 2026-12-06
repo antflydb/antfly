@@ -27347,6 +27347,19 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidQueryRequest, parseTextStatsRequest(alloc, "docs", mismatched_envelope_generation));
         }
 
+        test "algebraic partial response base64 matches the released v0.3.8 sum" {
+            const a = std.testing.allocator;
+            const released = @embedFile("testdata/v038_algebraic_partials.json");
+            const partials = try parseAlgebraicPartialsResponse(a, released);
+            defer db_mod.algebraic.distributed.freePartials(a, partials);
+            try std.testing.expectEqual(@as(usize, 1), partials.len);
+            try std.testing.expectEqualStrings("all_sum", partials[0].metric);
+            try std.testing.expectEqualStrings("10", partials[0].value);
+            const encoded = try encodeAlgebraicPartialsResponse(a, partials);
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, released, encoded);
+        }
+
         test "algebraic partial response base64 round trips binary values" {
             const alloc = std.testing.allocator;
             const raw = [_]u8{ 0, 1, 2, 127, 128, 255 };

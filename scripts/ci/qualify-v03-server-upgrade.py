@@ -567,7 +567,7 @@ def seed_standby(binary, release, evidence):
     )
 
 
-def qualify_rpc(coordinator, worker, evidence):
+def qualify_rpc(released, coordinator, worker, evidence):
     """Exercise a real remote owner and observe the actual coordinator headers."""
     page_type = "application/vnd.antfly.sql-page.v2"
     encoding = "X-Antfly-Algebraic-Partials-Encoding"
@@ -586,9 +586,13 @@ def qualify_rpc(coordinator, worker, evidence):
                 if k.lower() not in ("host", "connection", "content-length")
             }
             with closing(HTTPConnection("127.0.0.1", ports[2], timeout=30)) as conn:
-                conn.request(self.command, self.path, body or None, headers)
-                reply = conn.getresponse()
-                raw = reply.read()
+                try:
+                    conn.request(self.command, self.path, body or None, headers)
+                    reply = conn.getresponse()
+                    raw = reply.read()
+                except ConnectionError:
+                    self.send_error(503, "RPC fixture worker unavailable")
+                    return
                 if (
                     self.path.endswith("/retained-read")
                     and json.loads(body)["operation"] == "next"
@@ -636,12 +640,9 @@ def qualify_rpc(coordinator, worker, evidence):
         thread = threading.Thread(target=proxy.serve_forever, daemon=True)
         thread.start()
         try:
+            advertise_url = f"http://127.0.0.1:{proxy.server_port}"
             with Swarm(
-                coordinator,
-                evidence,
-                "mixed-rpc",
-                worker_binary=worker,
-                advertise_url=f"http://127.0.0.1:{proxy.server_port}",
+                released, evidence, "released-seed", advertise_url=advertise_url
             ) as swarm:
                 wait(
                     lambda: (
@@ -660,8 +661,29 @@ def qualify_rpc(coordinator, worker, evidence):
                         }
                     }
                 )
-                sql = swarm.metadata.request(
-                    "POST", "/sql", {"statement": "SELECT device_id FROM upgrade"}
+            groups.clear()
+            saw_typed_page.clear()
+            with Swarm(
+                coordinator,
+                evidence,
+                "mixed-rpc",
+                worker_binary=worker,
+                advertise_url=advertise_url,
+            ) as swarm:
+
+                def read_sensor():
+                    if swarm.data.process.poll() is not None:
+                        raise RuntimeError(
+                            f"data worker exited; see {evidence / 'data-mixed-rpc.log'}"
+                        )
+                    return swarm.metadata.request(
+                        "POST", "/sql", {"statement": "SELECT device_id FROM upgrade"}
+                    )
+
+                sql = wait(
+                    read_sensor,
+                    "retained SQL after metadata election and replica recovery",
+                    timeout=30,
                 )
                 assert sql["rows"] == [["sensor"]] and saw_typed_page.is_set(), sql
                 aggregate = swarm.metadata.query(
@@ -1570,8 +1592,18 @@ def main():
         if args.rpc_only:
             root = Path(tempfile.mkdtemp(prefix="mixed-rpc-", dir=evidence))
             print(f"{release}: mixed-version RPC evidence in {root}", flush=True)
-            qualify_rpc(args.new_bin.resolve(), binary, root / "released-worker")
-            qualify_rpc(binary, args.new_bin.resolve(), root / "released-coordinator")
+            candidate = args.new_bin.resolve()
+            failures = []
+            for label, coordinator, worker in (
+                ("released-worker", candidate, binary),
+                ("released-coordinator", binary, candidate),
+            ):
+                try:
+                    qualify_rpc(binary, coordinator, worker, root / label)
+                except (AssertionError, OSError, RuntimeError, ValueError) as exc:
+                    failures.append(f"{label}: {exc}")
+            if failures:
+                raise AssertionError("\n".join(failures))
             print(f"{release}: both mixed-version RPC directions passed")
             continue
         if args.lite_only:
