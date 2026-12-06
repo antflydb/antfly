@@ -1,0 +1,202 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// SPDX-License-Identifier: Apache-2.0
+
+//! Fixed-membership QuePaxa authority for Antfly's replicated job store.
+//! One instance owns application of a group's metadata projection on this node.
+//! Inbound recorder RPCs can make progress throughout a local job operation.
+const std = @import("std");
+const jobs = @import("job_state.zig");
+const storage = @import("storage/mod.zig");
+const sm = @import("../raft/state_machine/mod.zig");
+const A = std.mem.Allocator;
+
+/// Version one requires document/agent CAS, due indexes and conditional
+/// deletion on every voting member of this dedicated metadata group.
+pub const application_id = std.mem.readInt(u64, "AFMJOBS1", .big);
+const owner_key = "quepaxa/job-owner-v1";
+
+pub const Owner = struct {
+    node: u64,
+    generation: u64,
+    previous: u64,
+
+    fn encode(self: Owner) [24]u8 {
+        var bytes: [24]u8 = undefined;
+        std.mem.writeInt(u64, bytes[0..8], self.node, .big);
+        std.mem.writeInt(u64, bytes[8..16], self.generation, .big);
+        std.mem.writeInt(u64, bytes[16..24], self.previous, .big);
+        return bytes;
+    }
+};
+
+// The metadata checkpoint and each row mutation share the existing state
+// machine transaction. An ownership transfer uses the same log as job CAS.
+pub fn Group(comptime Peer: type) type {
+    return struct {
+        const Self = @This();
+        peer: *Peer,
+        store: *storage.RaftApplyStore,
+        mutex: std.Io.Mutex = .init,
+        machine: sm.MetadataStateMachine,
+        max_rounds: usize = 128,
+        max_entries: usize = 128,
+        max_attempts: usize = 16,
+
+        pub fn init(peer: *Peer, store: *storage.RaftApplyStore) !Self {
+            if (peer.log.config.application != application_id) return error.WrongJobApplication;
+            return .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
+        }
+
+        fn cursor(raw: *anyopaque, id: u64) !u64 {
+            const store: *storage.RaftApplyStore = @ptrCast(@alignCast(raw));
+            return if (try store.latestCheckpoint(id)) |cp| cp.commit_index else 0;
+        }
+
+        fn projection(self: *Self) sm.QuePaxaApply {
+            return .{ .machine = self.machine.stateMachine(), .cursor_ctx = self.store, .read_cursor = cursor };
+        }
+
+        fn readPrefix(self: *Self) !u64 {
+            var sink = self.projection();
+            const source: std.Random.IoSource = .{ .io = self.peer.io };
+            return self.peer.readBarrier(&sink, source.interface(), self.max_entries, self.max_rounds);
+        }
+
+        fn readOwner(self: *Self, prefix: u64) !?Owner {
+            const cfg = self.peer.log.config;
+            const bytes = try self.store.getJobState(self.peer.alloc, cfg.group, owner_key) orelse return null;
+            defer self.peer.alloc.free(bytes);
+            if (bytes.len != 24) return error.InvalidJobOwner;
+            const holder: Owner = .{
+                .node = std.mem.readInt(u64, bytes[0..8], .big),
+                .generation = std.mem.readInt(u64, bytes[8..16], .big),
+                .previous = std.mem.readInt(u64, bytes[16..24], .big),
+            };
+            if (holder.generation <= holder.previous or holder.generation > prefix or std.mem.indexOfScalar(u64, &cfg.members, holder.node) == null) return error.InvalidJobOwner;
+            return holder;
+        }
+
+        pub fn owner(self: *Self) !?Owner {
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            return self.readOwner(try self.readPrefix());
+        }
+
+        fn append(self: *Self, prefix: u64, command: storage.TransitionCommand) !bool {
+            const bytes = try storage.encodeTransitionCommand(self.peer.alloc, command);
+            defer self.peer.alloc.free(bytes);
+            const source: std.Random.IoSource = .{ .io = self.peer.io };
+            const random = source.interface();
+            const index = self.peer.submitAfter(prefix, random.int(u128), bytes, random, self.max_rounds) catch |err| switch (err) {
+                error.PrefixChanged => return false,
+                else => return err,
+            };
+            var sink = self.projection();
+            try self.peer.applyThrough(index, &sink, self.max_entries);
+            return true;
+        }
+
+        /// Capture a new generation for this member. Retry a lost response
+        /// with the same expected generation. A handoff policy decides when
+        /// to call this operation; clocks never authorize a mutation.
+        pub fn claim(self: *Self, expected: u64) !Owner {
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            const local = self.peer.log.config.node;
+            for (0..self.max_attempts) |_| {
+                const prefix = try self.readPrefix();
+                const prior = try self.readOwner(prefix);
+                if (prior) |p| if (p.node == local and p.previous == expected) return p;
+                if (expected != (if (prior) |p| p.generation else 0)) return error.JobOwnerChanged;
+                const next: Owner = .{ .node = local, .generation = try std.math.add(u64, prefix, 1), .previous = expected };
+                const hash = if (prior) |p| jobs.digest(&p.encode()) else undefined;
+                if (try self.append(prefix, .{ .compare_and_set_job_state = .{ .key = owner_key, .expected_hash = if (prior != null) &hash else "", .value = &next.encode() } })) {
+                    if (!std.meta.eql(try self.readOwner(next.generation), @as(?Owner, next))) return error.InvalidJobOwner;
+                    return next;
+                }
+            }
+            return error.ProposalBudgetExhausted;
+        }
+
+        pub fn persistence(self: *Self) jobs.Persistence {
+            return jobs.Persistence.fromLocal(self, .{ .get = get, .scan = scan, .cas = cas });
+        }
+
+        fn requireLocal(self: *Self, prefix: u64) !Owner {
+            const holder = try self.readOwner(prefix) orelse return error.NotLeader;
+            if (holder.node != self.peer.log.config.node) return error.NotLeader;
+            return holder;
+        }
+
+        fn get(raw: *anyopaque, a: A, key: []const u8) !?[]u8 {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (!std.mem.startsWith(u8, key, "documents/")) return error.InvalidDocumentCheckpoint;
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            _ = try self.requireLocal(try self.readPrefix());
+            return self.store.getJobState(a, self.peer.log.config.group, key);
+        }
+
+        fn scan(raw: *anyopaque, a: A, after: ?[]const u8) ![]u8 {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (after) |key| if (std.mem.startsWith(u8, key, "privacy/")) return error.InvalidDocumentCheckpoint;
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            _ = try self.requireLocal(try self.readPrefix());
+            return self.store.scanJobState(a, self.peer.log.config.group, after);
+        }
+
+        fn cas(raw: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (!std.mem.startsWith(u8, key, "documents/")) return error.InvalidDocumentCheckpoint;
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            const a = self.peer.alloc;
+            const group = self.peer.log.config.group;
+            const deletion = jobs.isDeletion(key, value);
+            for (0..self.max_attempts) |_| {
+                const prefix = try self.readPrefix();
+                if ((try self.requireLocal(prefix)).generation != generation) return error.NotLeader;
+                const current = try self.store.getJobState(a, group, key);
+                defer if (current) |v| a.free(v);
+                if (current) |v| {
+                    if (!deletion and std.mem.eql(u8, v, value)) return true;
+                    const hash = expected orelse return false;
+                    if (!std.mem.eql(u8, hash, &jobs.digest(v))) return false;
+                } else {
+                    if (deletion) return expected != null;
+                    if (expected != null) return false;
+                }
+                if (current == null) {
+                    var scratch = std.heap.ArenaAllocator.init(a);
+                    defer scratch.deinit();
+                    const state = try jobs.ownerState(scratch.allocator(), value);
+                    if (jobs.active(state) and try self.store.getJobOwnerCount(a, group, state.owner) >= jobs.max_active_per_owner) return error.TooManyActiveJobs;
+                }
+                const command: storage.TransitionCommand = if (deletion)
+                    .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
+                else
+                    .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
+                if (!try self.append(prefix, command)) continue;
+                const result = try self.store.getJobState(a, group, key) orelse return deletion;
+                defer a.free(result);
+                return !deletion and std.mem.eql(u8, result, value);
+            }
+            return error.ProposalBudgetExhausted;
+        }
+    };
+}

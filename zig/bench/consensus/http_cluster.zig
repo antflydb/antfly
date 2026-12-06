@@ -17,6 +17,7 @@ fn rejectRaft(_: *anyopaque, _: raft.runtime.transport_iface.PeerBatch) !void {
 pub const Cluster = struct {
     dir: std.testing.TmpDir,
     group_id: u64,
+    application: u64,
     wal: [3]Wal = undefined,
     logs: [3]Log = undefined,
     peers: [3]Group = undefined,
@@ -29,7 +30,11 @@ pub const Cluster = struct {
     http: transport.StdHttpExecutor = undefined,
 
     pub fn init(self: *Cluster, id: u64) !void {
-        self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id };
+        return self.initWithApplication(id, 0);
+    }
+
+    pub fn initWithApplication(self: *Cluster, id: u64, application: u64) !void {
+        self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id, .application = application };
         self.http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 }) catch |err| {
             self.dir.cleanup();
             return err;
@@ -66,7 +71,7 @@ pub const Cluster = struct {
     fn open(self: *Cluster, i: usize, recover_log: bool) !void {
         const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal-{d}", .{ self.dir.sub_path, i }, 0);
         defer a.free(path);
-        const cfg: Log.Config = .{ .node = members[i], .group = self.group_id, .epoch = 1, .members = members };
+        const cfg: Log.Config = .{ .node = members[i], .group = self.group_id, .epoch = 1, .members = members, .application = self.application };
         self.wal[i] = try Wal.open(path.ptr, .{ .backend = .lsm });
         errdefer self.wal[i].abandonAfterCrash();
         self.logs[i] = if (recover_log) try Log.recover(a, &self.wal[i], cfg) else try Log.create(a, &self.wal[i], cfg);

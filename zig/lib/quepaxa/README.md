@@ -12,7 +12,7 @@ The slot key contains the group, configuration epoch and log index. The host mus
 
 ## Ordered log
 
-`ReplicaLog(voters, Wal)` stores the command bytes, recorder transitions and learned decisions in one dedicated replica WAL. Provision a fresh replica with `create` and use `recover` on restart. Its first record binds the group, configuration epoch, local node and ordered voter list. A different voter ordering fails recovery.
+`ReplicaLog(voters, Wal)` stores the command bytes, recorder transitions and learned decisions in one dedicated replica WAL. Provision a fresh replica with `create` and use `recover` on restart. Its first record binds the group, configuration epoch, local node and ordered voter list. A different voter ordering fails recovery. Groups with application ID zero retain the original QPL1 manifest and peer authentication. An explicitly provisioned application writes a QPL2 manifest containing its protocol ID. Its peer key is derived from the shared key, group, epoch, ordered voter set and application ID. A mismatched replica fails WAL recovery or HTTP authentication before taking part in the group.
 
 Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 value covers that ID and the exact command bytes. `retain` verifies and persists content before a vote. A replica missing a payload returns `MissingPayload` so the host can fetch it from a peer. `receive` persists the local quorum decision before returning it. `catchUp` validates the sending member, slot identity and content before installing a remote decision.
 
@@ -37,6 +37,14 @@ The [bounded TLA+ model](../../specs/tla/QuePaxaRead.tla) separates durable vote
 ## Work ownership
 
 The data runtime's context maintenance asks whether the local node leads a group before planning work. Its proposal path treats an absent Raft runtime as local operation. A distributed QuePaxa host needs an explicit group-owner source at both points. The metadata service also admits some commands against an expected Raft term. An equivalent QuePaxa fence must be checked in log order at the mutation destination so a delayed proposal loses authority after handoff. External effect destinations need the same protection or an idempotent operation identity. [Data runtime](../../pkg/antfly/src/data/runtime.zig) and [metadata service](../../pkg/antfly/src/metadata/service.zig).
+
+Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. A fixed group provisioned for `AFMJOBS1` stores its current worker node and generation in the metadata projection. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
+
+A job mutation takes a quorum read, checks the worker generation and job preconditions, then proposes only at the next slot with `submitAfter`. If a concurrent handoff or another command takes that slot, the adapter must read again and recheck the original generation before retrying. The assignment, row mutations, quota and due indexes use the existing metadata state machine. Within an uninterrupted group history, returning to the same node still produces a different generation. Recovery from a backup that rolls back the group needs its own incarnation fence before workers resume.
+
+The research-job integration exercises admission, discovery of queued work, reclaiming a running attempt by ID, publication and conditional deletion through this adapter. As in the Raft-backed store, a running job stays out of the due index until its lease deadline. A request for the known job can reclaim it immediately under a new generation. It pauses an authorized mutation while another member takes ownership, then hands the group back without touching the job row. The old attempt still matches the row and fails on the group generation. The surviving members recover the eventual terminal result after a cold reopen of the first owner's WAL and metadata projection. Cluster startup, worker routing and ownership of external effect destinations still require integration.
+
+The bounded owner model checks authorization between a worker's observation and the chosen slot. It assumes single-slot agreement and a durable log. With two workers and five slots TLC checked 3,669 distinct states. Allowing a delayed publication to move to another slot yields a counterexample in which the same node publishes under a superseded generation. [Job ownership model](../../specs/tla/QuePaxaJobOwner.tla).
 
 ## Replacement qualification
 
@@ -64,7 +72,7 @@ From `zig/`, run:
 
 ```sh
 zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe
-make tla-check-quepaxa-read
+make tla-check-quepaxa-read tla-check-quepaxa-owner
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

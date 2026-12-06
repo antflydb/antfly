@@ -32,6 +32,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             group: u64,
             epoch: u64,
             members: [voters]u64,
+            /// Zero selects the original opaque application format. A nonzero
+            /// identifier binds the fixed group to its application protocol.
+            application: u64 = 0,
 
             fn local(self: Config) !u8 {
                 if (self.group == 0 or self.epoch == 0) return error.InvalidConfiguration;
@@ -44,14 +47,30 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return result orelse error.UnknownVoter;
             }
 
-            fn manifest(self: Config) [28 + 8 * voters]u8 {
-                var frame: [28 + 8 * voters]u8 = undefined;
-                @memcpy(frame[0..4], "QPL1");
+            const Manifest = [36 + 8 * voters]u8;
+
+            fn manifest(self: Config, frame: *Manifest) []const u8 {
+                @memcpy(frame[0..4], if (self.application == 0) "QPL1" else "QPL2");
                 std.mem.writeInt(u64, frame[4..12], self.node, .little);
                 std.mem.writeInt(u64, frame[12..20], self.group, .little);
                 std.mem.writeInt(u64, frame[20..28], self.epoch, .little);
                 for (self.members, 0..) |member, i| std.mem.writeInt(u64, frame[28 + i * 8 ..][0..8], member, .little);
+                const end = 28 + 8 * voters;
+                if (self.application == 0) return frame[0..end];
+                std.mem.writeInt(u64, frame[end..][0..8], self.application, .little);
                 return frame;
+            }
+
+            pub fn peerKey(self: Config, shared: [32]u8) [32]u8 {
+                if (self.application == 0) return shared;
+                var buffer: Manifest = undefined;
+                const manifest_bytes = self.manifest(&buffer);
+                var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&shared);
+                mac.update("QuePaxa application peer key v1");
+                // All members share the group, epoch, voter order and format.
+                // The local node field in the on-disk manifest is different.
+                mac.update(manifest_bytes[12..]);
+                return mac.finalResult();
             }
         };
 
@@ -98,7 +117,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (wal.lastLsn() != 0) return error.ExistingReplicaLog;
             // appendAt atomically requires an empty Antfly WAL, including
             // when another bootstrap raced the preliminary lastLsn check.
-            if (try wal.appendAt(1, &config.manifest()) != 1) return error.WrongLogSequence;
+            var manifest: Config.Manifest = undefined;
+            if (try wal.appendAt(1, config.manifest(&manifest)) != 1) return error.WrongLogSequence;
             try wal.sync(true);
             self.store.last_lsn = 1;
             return self;
@@ -345,7 +365,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn replay(self: *Self, lsn: u64, frame: []const u8) !void {
             if (lsn == 1) {
-                if (!std.mem.eql(u8, frame, &self.config.manifest())) return error.ReplicaManifestMismatch;
+                var manifest: Config.Manifest = undefined;
+                if (!std.mem.eql(u8, frame, self.config.manifest(&manifest))) return error.ReplicaManifestMismatch;
                 return;
             }
             if (std.mem.startsWith(u8, frame, "QPB1")) {

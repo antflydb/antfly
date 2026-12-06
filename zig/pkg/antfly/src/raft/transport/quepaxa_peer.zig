@@ -65,7 +65,8 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn handle(self: *Self, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
-            const req = try Wire.decode(&self.config.key, self.config.max_frame_bytes, bytes);
+            const key = self.log.config.peerKey(self.config.key);
+            const req = try Wire.decode(&key, self.config.max_frame_bytes, bytes);
             if (!req.message.isRequest()) return error.UnexpectedPeerMessage;
             if (req.to != self.log.config.node) return error.WrongRecipient;
             if (std.mem.indexOfScalar(u64, &self.log.config.members, req.from) == null) return error.UnknownVoter;
@@ -107,7 +108,7 @@ pub fn Peer(comptime Log: type) type {
                     else => return error.UnexpectedPeerMessage,
                 }
             };
-            return Wire.encode(a, &self.config.key, self.config.max_frame_bytes, .{
+            return Wire.encode(a, &key, self.config.max_frame_bytes, .{
                 .from = req.to,
                 .to = req.from,
                 .slot = req.slot,
@@ -126,7 +127,8 @@ pub fn Peer(comptime Log: type) type {
         fn call(self: *Self, voter: usize, slot: Log.SlotId, message: Wire.Message) !Received {
             if (voter >= n) return error.UnknownVoter;
             const frame: Wire.Frame = .{ .from = self.log.config.node, .to = self.log.config.members[voter], .slot = slot, .message = message };
-            const bytes = try Wire.encode(self.alloc, &self.config.key, self.config.max_frame_bytes, frame);
+            const key = self.log.config.peerKey(self.config.key);
+            const bytes = try Wire.encode(self.alloc, &key, self.config.max_frame_bytes, frame);
             defer self.alloc.free(bytes);
             var response: http.HttpResponse = if (voter == self.log.local)
                 .{ .status = 200, .body = try self.handle(self.alloc, bytes) }
@@ -141,7 +143,7 @@ pub fn Peer(comptime Log: type) type {
                 });
             errdefer response.deinit(self.alloc);
             if (response.status != 200) return error.PeerRequestFailed;
-            const reply = try Wire.decode(&self.config.key, self.config.max_frame_bytes, response.body);
+            const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
             try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
             return .{ .response = response, .message = reply.message };
         }
@@ -175,12 +177,20 @@ pub fn Peer(comptime Log: type) type {
         pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
 
         pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
+            return self.startAfter(null, request_id, bytes);
+        }
+
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8) !Start {
             if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
                 return error.FrameTooLarge;
             const value = Log.digest(request_id, bytes);
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
-            if (try self.log.receipt(request_id, value)) |index| return .{ .committed = index };
+            if (try self.log.receipt(request_id, value)) |index| {
+                if (prefix) |expected| if (index - 1 != expected) return error.PrefixChanged;
+                return .{ .committed = index };
+            }
+            if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
             try self.log.retain(value, request_id, bytes);
             const index = try std.math.add(u64, self.log.committed, 1);
             return .{ .proposal = try self.log.propose(index, value) };
@@ -279,14 +289,36 @@ pub fn Peer(comptime Log: type) type {
             }
         }
 
+        /// Propose only at prefix + 1. A caller that authorized a command
+        /// against that prefix must repeat its check if another command wins.
+        pub fn submitAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            var proposal = switch (try self.startAfter(prefix, request_id, bytes)) {
+                .committed => |index| return index,
+                .proposal => |p| p,
+            };
+            for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
+                .decide => |value| {
+                    if (value != Log.digest(request_id, bytes)) return error.PrefixChanged;
+                    return proposal.slot.index;
+                },
+                else => {},
+            };
+            return error.ProposalBudgetExhausted;
+        }
+
         /// Acknowledge the exact request after its effects are durable in the
         /// local sink. Retrying after a lost commit or apply response uses the
         /// original receipt and resumes at the sink's own durable cursor.
         pub fn submitApplied(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
             const index = try self.submit(request_id, bytes, random, max_rounds);
+            try self.applyThrough(index, sink, max_entries);
+            return index;
+        }
+
+        pub fn applyThrough(self: *Self, index: u64, sink: anytype, max_entries: usize) !void {
             var remaining = max_entries;
             while (true) switch (try self.advanceApplication(sink, index, &remaining)) {
-                .ready => return index,
+                .ready => return,
                 .advanced => continue,
                 .missing => return error.MissingCommittedPrefix,
                 .limit => return error.ApplyBudgetExhausted,

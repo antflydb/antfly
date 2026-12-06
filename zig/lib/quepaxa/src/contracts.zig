@@ -297,3 +297,39 @@ test "read upper bound recovers votes across holes independently of local decisi
     try std.testing.expectEqual(@as(?u256, value), try recovered.recordedValue(try recovered.slot(7)));
     try std.testing.expectEqual(null, try recovered.recordedValue(try recovered.slot(18)));
 }
+
+test "fixed application manifest rejects legacy recovery and isolates peer protocols" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const cfg: Log.Config = .{ .node = 99, .group = 12, .epoch = 3, .members = .{ 99, 71, 88 }, .application = 17 };
+    var raw = cfg;
+    raw.application = 0;
+    var other = cfg;
+    other.application += 1;
+    var peer = cfg;
+    peer.node = cfg.members[2];
+    var reordered = cfg;
+    std.mem.swap(u64, &reordered.members[0], &reordered.members[1]);
+    const secret: [32]u8 = @splat(91);
+    const key = cfg.peerKey(secret);
+    try std.testing.expectEqual(key, peer.peerKey(secret));
+    try std.testing.expectEqual(secret, raw.peerKey(secret));
+    for ([_]Log.Config{ raw, other, reordered }) |alternative| {
+        try std.testing.expect(!std.mem.eql(u8, &key, &alternative.peerKey(secret)));
+    }
+
+    var wal = TestWal{ .allocator = a };
+    defer wal.deinit();
+    var log = try Log.create(a, &wal, cfg);
+    log.deinit();
+    for ([_]Log.Config{ raw, other, peer, reordered }) |alternative| {
+        try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, alternative));
+    }
+    log = try Log.recover(a, &wal, cfg);
+    log.deinit();
+    var legacy = TestWal{ .allocator = a };
+    defer legacy.deinit();
+    log = try Log.create(a, &legacy, raw);
+    log.deinit();
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &legacy, cfg));
+}

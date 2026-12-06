@@ -143,3 +143,27 @@ test "QuePaxa HTTP overlapping register reads and writes admit a linearization w
     cluster.stop(0);
     try @import("read_history.zig").run(Group, &cluster.peers, group_id, cluster.dir);
 }
+
+test "QuePaxa HTTP conditional append binds both the application profile and predecessor" {
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 47);
+    defer cluster.deinit();
+    const sender = &cluster.peers[0];
+    const shared = sender.config.key;
+    const config = sender.log.config;
+    var wrong = config;
+    wrong.application = 48;
+    try expectRejected(&cluster.http, cluster.endpoints[1], shared, members[0], members[1], 403);
+    try expectRejected(&cluster.http, cluster.endpoints[1], wrong.peerKey(shared), members[0], members[1], 403);
+    try expectRejected(&cluster.http, cluster.endpoints[1], config.peerKey(shared), members[0], members[1], 200);
+    var rng = std.Random.DefaultPrng.init(889);
+    try std.testing.expectError(error.PrefixChanged, sender.submitAfter(1, 51, "first", rng.random(), 16));
+    try std.testing.expectEqual(@as(u64, 1), try sender.submitAfter(0, 51, "first", rng.random(), 16));
+    try std.testing.expectEqual(@as(u64, 2), try sender.submitAfter(1, 52, "second", rng.random(), 16));
+    // A lost acknowledgment has exactly one authorized predecessor.
+    try std.testing.expectEqual(@as(u64, 1), try sender.submitAfter(0, 51, "first", rng.random(), 0));
+    try std.testing.expectError(error.PrefixChanged, sender.submitAfter(2, 51, "first", rng.random(), 16));
+    try std.testing.expectError(error.RequestConflict, sender.submitAfter(0, 51, "changed", rng.random(), 16));
+    try std.testing.expectError(error.PrefixChanged, sender.submitAfter(0, 53, "delayed", rng.random(), 16));
+    try std.testing.expectEqual(@as(u64, 2), sender.log.committed);
+}
