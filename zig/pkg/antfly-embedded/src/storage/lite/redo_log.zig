@@ -85,42 +85,8 @@ pub const format_version: u16 = 2;
 const encrypted_version: u16 = 3;
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 
-/// Borrowed from the open file's data-key owner. Each rewrite draws a fresh
-/// nonce, including a retry at the same offset after rollback or restore.
-pub const FileCipher = struct {
-    file_id: [16]u8,
-    key: [Aead.key_length]u8,
-
-    const overhead = Aead.nonce_length + Aead.tag_length;
-    const domain = "antfly/lite/redo/v3";
-    const Associated = [domain.len + 16 + 8 + header_len]u8;
-
-    fn associated(self: *const FileCipher, offset: u64, header: RecordHeader) Associated {
-        var aad: Associated = undefined;
-        @memcpy(aad[0..domain.len], domain);
-        @memcpy(aad[domain.len..][0..16], &self.file_id);
-        std.mem.writeInt(u64, aad[domain.len + 16 ..][0..8], offset, .little);
-        var authenticated_header = header;
-        authenticated_header.crc32 = 0;
-        authenticated_header.encode(aad[domain.len + 24 ..]);
-        return aad;
-    }
-
-    fn seal(self: *const FileCipher, io: Io, offset: u64, header: RecordHeader, payload: []const u8, out: []u8) !void {
-        const nonce = out[payload.len..][0..Aead.nonce_length];
-        try io.randomSecure(nonce);
-        Aead.encrypt(out[0..payload.len], out[payload.len + Aead.nonce_length ..][0..Aead.tag_length], payload, &self.associated(offset, header), nonce.*, self.key);
-    }
-
-    fn open(self: *const FileCipher, offset: u64, header: RecordHeader, bytes: []u8) ![]u8 {
-        if (bytes.len < overhead) return error.InvalidEncryptedRedo;
-        const n = bytes.len - overhead;
-        const plaintext = bytes[0..n];
-        errdefer std.crypto.secureZero(u8, plaintext);
-        try Aead.decrypt(plaintext, plaintext, bytes[n + Aead.nonce_length ..][0..Aead.tag_length].*, &self.associated(offset, header), bytes[n..][0..Aead.nonce_length].*, self.key);
-        return plaintext;
-    }
-};
+pub const FileCipher = @import("file_cipher.zig").FileCipher;
+const redo_domain = "antfly/lite/redo/v3";
 
 pub const header_len: usize = 32;
 
@@ -218,21 +184,11 @@ pub const FrontierSlots = struct {
         return if (self.cipher != null) protected_len else Frontier.encoded_len;
     }
 
-    fn associated(cipher: *const FileCipher, offset: u64) [domain.len + 16 + 8]u8 {
-        var aad: [domain.len + 16 + 8]u8 = undefined;
-        @memcpy(aad[0..domain.len], domain);
-        @memcpy(aad[domain.len..][0..16], &cipher.file_id);
-        std.mem.writeInt(u64, aad[domain.len + 16 ..], offset, .little);
-        return aad;
-    }
-
     fn writeAt(self: FrontierSlots, file: File, io: Io, offset: u64, frontier: Frontier) !void {
         const raw = frontier.encode();
         const cipher = self.cipher orelse return file.writePositionalAll(io, &raw, offset);
         var stored: [protected_len]u8 = undefined;
-        const nonce = stored[Frontier.encoded_len..][0..Aead.nonce_length];
-        try io.randomSecure(nonce);
-        Aead.encrypt(stored[0..Frontier.encoded_len], stored[Frontier.encoded_len + Aead.nonce_length ..], &raw, &associated(cipher, offset), nonce.*, cipher.key);
+        try cipher.sealAt(io, domain, offset, &[0]u8{}, &raw, &stored);
         try file.writePositionalAll(io, &stored, offset);
     }
 
@@ -240,7 +196,7 @@ pub const FrontierSlots = struct {
         const cipher = self.cipher orelse return Frontier.decode(stored[0..Frontier.encoded_len]);
         if (isAllZero(stored)) return null;
         var raw: [Frontier.encoded_len]u8 = undefined;
-        Aead.decrypt(&raw, stored[0..Frontier.encoded_len], stored[Frontier.encoded_len + Aead.nonce_length ..][0..Aead.tag_length].*, &associated(cipher, offset), stored[Frontier.encoded_len..][0..Aead.nonce_length].*, cipher.key) catch return error.InvalidEncryptedRedoFrontier;
+        cipher.openAt(domain, offset, &[0]u8{}, stored, &raw) catch return error.InvalidEncryptedRedoFrontier;
         return Frontier.decode(&raw) orelse error.InvalidEncryptedRedoFrontier;
     }
 
@@ -426,6 +382,14 @@ pub const RecordHeader = struct {
         std.mem.writeInt(u64, out[12..20], self.commit_sequence, .little);
         std.mem.writeInt(u32, out[20..24], self.crc32, .little);
         std.mem.writeInt(u64, out[24..32], self.salt, .little);
+    }
+
+    fn encryptionBinding(self: RecordHeader) [header_len]u8 {
+        var raw: [header_len]u8 = undefined;
+        var header = self;
+        header.crc32 = 0;
+        header.encode(&raw);
+        return raw;
     }
 
     /// Decodes a header from exactly `header_len` bytes. Does not validate
@@ -680,7 +644,7 @@ pub const Writer = struct {
         const offset = self.base_offset + self.tail;
         const stored = if (self.encryption) |enc| sealed: {
             try enc.scratch.resize(enc.allocator, stored_len);
-            enc.cipher.seal(self.io, offset, header, payload, enc.scratch.items) catch return error.SecureRandomUnavailable;
+            enc.cipher.sealAt(self.io, redo_domain, offset, &header.encryptionBinding(), payload, enc.scratch.items) catch return error.SecureRandomUnavailable;
             break :sealed enc.scratch.items;
         } else payload;
         header = header.sealed(stored);
@@ -1205,7 +1169,12 @@ fn replayBoundedWithWindow(
             return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .corrupt_record };
         }
 
-        const logical = if (window.encrypted) |enc| try enc.cipher.open(base_offset + pos, header, payload_buf.items) else payload_buf.items;
+        const logical = if (window.encrypted) |enc| opened: {
+            if (payload_buf.items.len < FileCipher.overhead) return error.InvalidEncryptedRedo;
+            const plain = payload_buf.items[0 .. payload_buf.items.len - FileCipher.overhead];
+            try enc.cipher.openAt(redo_domain, base_offset + pos, &header.encryptionBinding(), payload_buf.items, plain);
+            break :opened plain;
+        } else payload_buf.items;
         defer if (window.encrypted != null) std.crypto.secureZero(u8, logical);
 
         // Superseded, not corrupt: a structurally valid, correctly
@@ -2401,4 +2370,58 @@ test "encrypted redo frontier mirrors authenticate their physical positions and 
     try testing.expectEqual(published, (try slots.readLatest(region.file, io)).?);
     try region.file.writePositionalAll(io, &second, slots.offsets[0]);
     try testing.expectError(error.InvalidEncryptedRedoFrontier, slots.readLatest(region.file, io));
+}
+
+test "encrypted redo file key rewrap preserves committed data under independent recovery credentials" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const Keyring = @import("../../common/secret_keyring.zig").Keyring;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "writer.json", .data = "{\"active\":\"writer\",\"keys\":[{\"id\":\"writer\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "recovery.json", .data = "{\"active\":\"recovery\",\"keys\":[{\"id\":\"recovery\",\"key\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}" });
+    const writer_path = try tmp.dir.realPathFileAlloc(io, "writer.json", a);
+    defer a.free(writer_path);
+    const recovery_path = try tmp.dir.realPathFileAlloc(io, "recovery.json", a);
+    defer a.free(recovery_path);
+    var writer_keys: Keyring = .{ .alloc = a, .io = io, .path = writer_path };
+    var recovery_keys: Keyring = .{ .alloc = a, .io = io, .path = recovery_path };
+    var created = try FileCipher.create(io);
+    defer created.deinit();
+    var other = try FileCipher.create(io);
+    defer other.deinit();
+    try testing.expect(!std.mem.eql(u8, &created.file_id, &other.file_id));
+    try testing.expect(!std.mem.eql(u8, &created.key, &other.key));
+    const writer_envelope = try created.wrap(a, io, writer_keys.provider());
+    defer a.free(writer_envelope);
+    try testing.expect(std.mem.indexOf(u8, writer_envelope, &created.key) == null);
+    try testing.expectError(error.CorruptInput, FileCipher.unlock(a, writer_keys.provider(), other.file_id, writer_envelope));
+    var first = try FileCipher.unlock(a, writer_keys.provider(), created.file_id, writer_envelope);
+    defer first.deinit();
+    const rotated = try first.wrap(a, io, recovery_keys.provider());
+    defer a.free(rotated);
+
+    var region = try makeTempRegion(io, 2048);
+    defer cleanupTempRegion(io, &region.file, region.path[0..region.path_len]);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(a);
+    var writer = Writer.initEncryptedAt(region.file, io, 0, 2048, 0, null, a, &first, &scratch);
+    try writer.append(1, "persisted");
+    try writer.sync();
+    try testing.expectError(error.Unavailable, FileCipher.unlock(a, writer_keys.provider(), created.file_id, rotated));
+    try tmp.dir.writeFile(io, .{ .sub_path = "retained-envelope", .data = rotated });
+    const id = created.file_id;
+    created.deinit();
+    first.deinit();
+    try tmp.dir.deleteFile(io, "writer.json");
+    const retained = try tmp.dir.readFileAlloc(io, "retained-envelope", a, .limited(4096));
+    defer a.free(retained);
+    var reopened = try FileCipher.unlock(a, recovery_keys.provider(), id, retained);
+    defer reopened.deinit();
+    const cold = try std.Io.Dir.cwd().openFile(io, region.path[0..region.path_len], .{});
+    defer cold.close(io);
+    const result = try replayEncryptedPrefix(a, cold, io, 0, 2048, .{ .generation = writer.salt.?, .sequence = 1, .end_offset = writer.tail }, null, null, &reopened, null, null);
+    try testing.expectEqual(@as(u64, 1), result.valid_count);
+    rotated[rotated.len - 1] ^= 1;
+    try testing.expectError(error.CorruptInput, FileCipher.unlock(a, recovery_keys.provider(), created.file_id, rotated));
 }
