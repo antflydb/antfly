@@ -7820,10 +7820,10 @@ pub const NativeFile = struct {
         const file_stat = try file.stat(io);
         if (!opts.read_only and file_stat.nlink > 1) return error.HardLinkedDatabase;
         const file_size = file_stat.size;
-        header.checkpoints = loadCheckpointSlots(file, io, header.page_size, file_size);
+        header.checkpoints = loadCheckpointSlots(null, file, io, header.page_size, file_size);
         // Only a writer (not a read-only probe) may truncate a rejected
         // fallback candidate's tail away.
-        const recovered = try recoverActiveCheckpoint(file, io, header, file_size, !opts.read_only and !header.protected_redo);
+        const recovered = try recoverActiveCheckpoint(null, file, io, header, file_size, !opts.read_only and !header.protected_redo);
         header.active_checkpoint = recovered.index;
 
         var result = NativeFile{
@@ -8186,9 +8186,10 @@ pub const NativeFile = struct {
         // redo log checkpoint with indexed reclamation retires pages").
         var slot_buf: [max_page_size]u8 = undefined;
         const slot_page = slot_buf[0..page_size];
-        encodeCheckpointSlotPage(slot_page, checkpoint);
-        try self.file.writePositionalAll(io, slot_page, slotPhysicalPage(0) * page_size);
-        try self.file.writePositionalAll(io, slot_page, slotPhysicalPage(1) * page_size);
+        for (0..checkpoint_slot_count) |index| {
+            try encodeDiskSlot(self.page_cipher, io, slot_page, @intCast(index), checkpoint);
+            try self.file.writePositionalAll(io, slot_page, slotPhysicalPage(@intCast(index)) * page_size);
+        }
         var header_buf: [header_size]u8 = undefined;
         encodeHeader(&header_buf, self.header);
         try self.file.writePositionalAll(io, &header_buf, 0);
@@ -8315,8 +8316,8 @@ pub const NativeFile = struct {
         try readHeaderExactAt(self.file, io, &header_bytes);
         var fresh_header = try decodeHeader(&header_bytes);
         const file_size = (try self.file.stat(io)).size;
-        fresh_header.checkpoints = loadCheckpointSlots(self.file, io, fresh_header.page_size, file_size);
-        const recovered = try recoverActiveCheckpoint(self.file, io, fresh_header, file_size, false);
+        fresh_header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, fresh_header.page_size, file_size);
+        const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, fresh_header, file_size, false);
         fresh_header.active_checkpoint = recovered.index;
         try self.adoptIndexPublicationHeader(fresh_header);
     }
@@ -10940,7 +10941,7 @@ pub const NativeFile = struct {
         disk.active_checkpoint = self.header.active_checkpoint;
         if (!std.meta.eql(disk, self.header)) return null;
 
-        const checkpoints = loadCheckpointSlots(self.file, io, disk.page_size, stat.size);
+        const checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, disk.page_size, stat.size);
         const slot = if (checkpoints[0].commit_sequence >= checkpoints[1].commit_sequence) checkpoints[0] else checkpoints[1];
         const current = self.activeCheckpoint();
         const sequence = redo.syncedSequence();
@@ -10977,7 +10978,7 @@ pub const NativeFile = struct {
         // replay, which still requires a writer fence or a visibility proof.
         if (redoFrontierSlots(self.header).readLatest(self.file, io) catch null) |published| {
             if (published.frontier.sequence <= redo.durable_sequence) {
-                const checkpoints = loadCheckpointSlots(self.file, io, self.header.page_size, try self.file.length(io));
+                const checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, self.header.page_size, try self.file.length(io));
                 if (@max(checkpoints[0].commit_sequence, checkpoints[1].commit_sequence) <= redo.durable_sequence) return false;
             }
         }
@@ -10994,7 +10995,7 @@ pub const NativeFile = struct {
         } else {
             const persisted = (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
             // Checkpoint-only groups can advance without writing a WAL frontier.
-            const checkpoints = loadCheckpointSlots(self.file, io, self.header.page_size, try self.file.length(io));
+            const checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, self.header.page_size, try self.file.length(io));
             if (@max(persisted.frontier.sequence, checkpoints[0].commit_sequence, checkpoints[1].commit_sequence) <= redo.durable_sequence) return false;
         }
         const header = self.header;
@@ -11065,8 +11066,8 @@ pub const NativeFile = struct {
                 try readHeaderExactAt(self.file, io, &header_bytes);
                 var header = try decodeHeader(&header_bytes);
                 const file_size = (try self.file.stat(io)).size;
-                header.checkpoints = loadCheckpointSlots(self.file, io, header.page_size, file_size);
-                const recovered = try recoverActiveCheckpoint(self.file, io, header, file_size, false);
+                header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, header.page_size, file_size);
+                const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, header, file_size, false);
                 header.active_checkpoint = recovered.index;
                 try self.adoptIndexPublicationHeader(header);
                 // perf/lwa-fold-boundary: `commit_sequence` is the writer's
@@ -11771,8 +11772,8 @@ pub const NativeFile = struct {
             if (seal.frontier.sequence > fold_sequence) return true;
         }
         const file_size = (try self.file.stat(io)).size;
-        disk_header.checkpoints = loadCheckpointSlots(self.file, io, disk_header.page_size, file_size);
-        const recovered = try recoverActiveCheckpoint(self.file, io, disk_header, file_size, false);
+        disk_header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, disk_header.page_size, file_size);
+        const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, disk_header, file_size, false);
         return disk_header.checkpoints[recovered.index].commit_sequence > fold_sequence;
     }
 
@@ -11820,8 +11821,8 @@ pub const NativeFile = struct {
         var disk = self.header;
         const io = self.runtimeIo();
         const size = try self.file.length(io);
-        disk.checkpoints = loadCheckpointSlots(self.file, io, disk.page_size, size);
-        const winner = try recoverActiveCheckpoint(self.file, io, disk, size, false);
+        disk.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, disk.page_size, size);
+        const winner = try recoverActiveCheckpoint(self.page_cipher, self.file, io, disk, size, false);
         const durable = disk.checkpoints[winner.index];
         if (durable.commit_sequence != next.commit_sequence or
             !std.meta.eql(durable.redo_rotation, next.redo_rotation)) return;
@@ -11982,10 +11983,10 @@ pub const NativeFile = struct {
             try readHeaderExactAt(self.file, io, &header_bytes);
             const disk_header = try decodeHeader(&header_bytes);
             const file_size = (try self.file.stat(io)).size;
-            const slots = loadCheckpointSlots(self.file, io, disk_header.page_size, file_size);
+            const slots = loadCheckpointSlots(self.page_cipher, self.file, io, disk_header.page_size, file_size);
             var probe_header = disk_header;
             probe_header.checkpoints = slots;
-            const recovered = try recoverActiveCheckpoint(self.file, io, probe_header, file_size, false);
+            const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, probe_header, file_size, false);
             probe_header.active_checkpoint = recovered.index;
             const slot = slots[recovered.index];
             if (slot.redo_folded_through > redo.checkpoint_sequence or
@@ -12432,8 +12433,8 @@ pub const NativeFile = struct {
         try readHeaderExactAt(self.file, io, &header_bytes);
         var header = try decodeHeader(&header_bytes);
         const file_size = (try self.file.stat(io)).size;
-        header.checkpoints = loadCheckpointSlots(self.file, io, header.page_size, file_size);
-        const recovered = try recoverActiveCheckpoint(self.file, io, header, file_size, false);
+        header.checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, header.page_size, file_size);
+        const recovered = try recoverActiveCheckpoint(self.page_cipher, self.file, io, header, file_size, false);
         header.active_checkpoint = recovered.index;
         if (self.redo) |*redo| {
             const disk_folded_through = header.checkpoints[header.active_checkpoint].redo_folded_through;
@@ -14401,7 +14402,7 @@ pub const NativeFile = struct {
     /// page cache/allocator path (as the header page always has): slot
     /// pages are never read back except at open/recovery time.
     fn writeSlotPage(self: *NativeFile, index: u8, slot: CheckpointSlot) !void {
-        try writeSlotPageTo(self.file, self.runtimeIo(), self.header.page_size, index, slot);
+        try writeSlotPageTo(self.page_cipher, self.file, self.runtimeIo(), self.header.page_size, index, slot);
     }
 
     fn initializeIndexedAllocator(self: *NativeFile) !void {
@@ -19992,7 +19993,7 @@ pub const NativeFile = struct {
             slot.manifest_page = 0;
             slot.manifest_crc = 0;
             slot.manifest_page_count = 0;
-            try writeSlotPageTo(compact_file, io, compact_header.page_size, index, slot);
+            try writeSlotPageTo(self.page_cipher, compact_file, io, compact_header.page_size, index, slot);
         }
         const after_size = next_page_id * @as(u64, self.header.page_size);
         // Unindexed images reserve redo by extending the file directly.
@@ -20126,7 +20127,7 @@ pub const NativeFile = struct {
                 const sequence = redo.syncedSequence();
                 const folded = redo.checkpoint_sequence;
                 slot_sequence = folded;
-                const slots = loadCheckpointSlots(self.file, io, self.header.page_size, source_size);
+                const slots = loadCheckpointSlots(self.page_cipher, self.file, io, self.header.page_size, source_size);
                 for (slots) |slot| {
                     if (slot.redo_folded_through == folded and slot.commit_sequence <= sequence and
                         std.meta.eql(slot.redo_rotation, checkpoint.redo_rotation))
@@ -22695,7 +22696,7 @@ pub const NativeFile = struct {
             null;
         defer if (repair_lease) |lease| lease.close(io);
         const file_size = self.file.length(io) catch return error.OutcomeReconciliationRequired;
-        const slots = loadCheckpointSlots(self.file, io, self.header.page_size, file_size);
+        const slots = loadCheckpointSlots(self.page_cipher, self.file, io, self.header.page_size, file_size);
         const on_disk = slots[slot_index];
         if (self.header.protected_redo) {
             // A different writer may have advanced during a lease handoff.
@@ -22712,7 +22713,7 @@ pub const NativeFile = struct {
         }
         if (on_disk.commit_sequence == proposed.commit_sequence and
             validCheckpointSlot(on_disk) and
-            verifyManifest(self.file, io, on_disk, self.header.page_size))
+            verifyManifest(self.page_cipher, self.file, io, on_disk, self.header.page_size))
         {
             // The write landed. Adopt it exactly as the successful tail of
             // `publishCheckpoint` would have.
@@ -24483,9 +24484,9 @@ pub const NativeFile = struct {
         // damage either of them.
         var slot_buf: [max_page_size]u8 = undefined;
         const slot_page = slot_buf[0..self.header.page_size];
-        encodeCheckpointSlotPage(slot_page, checkpoint);
 
         const io = self.runtimeIo();
+        try encodeDiskSlot(self.page_cipher, io, slot_page, next_slot, checkpoint);
         // Ground truth for `reconcilePublicationUncertainty` if the write
         // below fails: which slot and which proposed checkpoint were in
         // flight. Captured before the write unconditionally, but capturing
@@ -24529,7 +24530,7 @@ pub const NativeFile = struct {
         // Slot pages sit in the reserved prefix, so no size check (or stat).
         const left_slot = self.header.active_checkpoint;
         if (left_slot != next_slot) {
-            const on_disk = loadCheckpointSlot(self.file, io, self.header.page_size, std.math.maxInt(u64), left_slot);
+            const on_disk = loadCheckpointSlot(self.page_cipher, self.file, io, self.header.page_size, std.math.maxInt(u64), left_slot);
             if (validCheckpointSlot(on_disk)) self.header.checkpoints[left_slot] = on_disk;
         }
         self.header.checkpoints[next_slot] = checkpoint;
@@ -25381,8 +25382,8 @@ fn recoverWriterFile(allocator: Allocator, io: std.Io, file: std.Io.File, region
     try readHeaderExactAt(file, io, &header_bytes);
     var header = try decodeHeader(&header_bytes);
     const file_size = (try file.stat(io)).size;
-    header.checkpoints = loadCheckpointSlots(file, io, header.page_size, file_size);
-    const recovered = try recoverActiveCheckpoint(file, io, header, file_size, !header.protected_redo);
+    header.checkpoints = loadCheckpointSlots(null, file, io, header.page_size, file_size);
+    const recovered = try recoverActiveCheckpoint(null, file, io, header, file_size, !header.protected_redo);
     header.active_checkpoint = recovered.index;
     // The successor keeps this flock and validates the WAL while
     // rebuilding its own view. Admission only repairs the checkpoint.
@@ -26098,7 +26099,14 @@ fn deleteFilePath(io: std.Io, path: []const u8) !void {
 /// byte-buffer-only `inspectBytes`. Read-only: never truncates, even if a
 /// fallback slot's page_count would call for it (that is `NativeFile.open`
 /// -- the writer's job).
-pub fn inspect(_: Allocator, io: std.Io, path: []const u8) !InspectReport {
+pub fn inspect(allocator: Allocator, io: std.Io, path: []const u8) !InspectReport {
+    return inspectWithProvider(allocator, io, path, null);
+}
+
+/// Verify a closed encrypted file's geometry and checkpoint without opening
+/// a writer or replaying its WAL. An explicitly supplied key requires an
+/// encrypted header, even if the input contains a valid plaintext checkpoint.
+pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, provider: ?ProtectedHeader.KeyProvider) !InspectReport {
     const invalid = struct {
         fn of(err: anyerror) InspectReport {
             return .{ .valid = false, .format_version = 0, .page_size = 0, .active_checkpoint = 0, .commit_sequence = 0, .page_count = 0, .issue = issueForDecodeError(err) };
@@ -26110,10 +26118,19 @@ pub fn inspect(_: Allocator, io: std.Io, path: []const u8) !InspectReport {
 
     var header_bytes: [header_size]u8 = undefined;
     try readHeaderExactAt(file, io, &header_bytes);
-    var header = decodeHeader(&header_bytes) catch |err| return invalid(err);
+    var opened: ?ProtectedHeader.Opened = null;
+    defer if (opened) |*value| value.cipher.deinit();
+    var header = if (provider) |p| protected: {
+        opened = ProtectedHeader.unlock(allocator, p, &header_bytes) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => return invalid(err),
+        };
+        break :protected opened.?.header;
+    } else decodeHeader(&header_bytes) catch |err| return invalid(err);
+    const cipher = if (opened) |*value| &value.cipher else null;
     const file_size = (try file.stat(io)).size;
-    header.checkpoints = loadCheckpointSlots(file, io, header.page_size, file_size);
-    const recovered = recoverActiveCheckpoint(file, io, header, file_size, false) catch |err| return invalid(err);
+    header.checkpoints = loadCheckpointSlots(cipher, file, io, header.page_size, file_size);
+    const recovered = recoverActiveCheckpoint(cipher, file, io, header, file_size, false) catch |err| return invalid(err);
     const active = header.checkpoints[recovered.index];
     return .{
         .valid = true,
@@ -26234,6 +26251,7 @@ const ProtectedHeader = struct {
 
     fn encode(out: *[header_size]u8, io: std.Io, header: Header, cipher: *const redo_log.FileCipher, envelope: []const u8) !void {
         if (envelope.len == 0 or envelope.len > max_envelope) return error.InvalidNativeKeyEnvelope;
+        try redo_log.FileCipher.checkEnvelope(cipher.file_id, envelope);
         var clear: [header_size]u8 = undefined;
         encodeHeader(&clear, header);
         if (!std.mem.allEqual(u8, clear[geometry_len..header_checksum_offset], 0)) return error.UnsupportedNativeFormatVersion;
@@ -26685,13 +26703,24 @@ test "lite checkpoint round-trips redo segment rotation" {
     try std.testing.expectEqualDeep(legacy, try decodeCheckpointSlotPage(&page));
 }
 
+const slot_domain = "antfly/lite/checkpoint-slot/v1";
+
+fn encodeDiskSlot(cipher: ?*const redo_log.FileCipher, io: std.Io, out: []u8, index: u8, slot: CheckpointSlot) !void {
+    encodeCheckpointSlotPage(out, slot);
+    if (cipher) |key| {
+        const data = out[0 .. out.len - redo_log.FileCipher.overhead];
+        if (!std.mem.allEqual(u8, out[data.len..], 0)) return error.LitePageExceedsEncryptedCapacity;
+        try key.sealAt(io, slot_domain, slotPhysicalPage(index) * @as(u64, out.len), &[0]u8{}, data, out);
+    }
+}
+
 /// Shared by `NativeFile.writeSlotPage` and anything that builds a whole new
 /// generation directly on a `std.Io.File` it does not yet own as `self.file`
 /// (vacuum's compacted image, the create-time bootstrap).
-fn writeSlotPageTo(file: std.Io.File, io: std.Io, page_size: u32, index: u8, slot: CheckpointSlot) !void {
+fn writeSlotPageTo(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, page_size: u32, index: u8, slot: CheckpointSlot) !void {
     var buf: [max_page_size]u8 = undefined;
     const page = buf[0..page_size];
-    encodeCheckpointSlotPage(page, slot);
+    try encodeDiskSlot(cipher, io, page, index, slot);
     try file.writePositionalAll(io, page, slotPhysicalPage(index) * @as(u64, page_size));
 }
 
@@ -26701,18 +26730,23 @@ fn writeSlotPageTo(file: std.Io.File, io: std.Io, page_size: u32, index: u8, slo
 /// carry no separate checksum of their own the way the old embedded slots
 /// did, because `decodePagePayload`'s own CRC already covers the whole
 /// page, including every field the old per-slot checksum covered.
-fn loadCheckpointSlot(file: std.Io.File, io: std.Io, page_size: u32, file_size: u64, index: u8) CheckpointSlot {
+fn loadCheckpointSlot(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, page_size: u32, file_size: u64, index: u8) CheckpointSlot {
     const offset = slotPhysicalPage(index) * @as(u64, page_size);
     if (offset + page_size > file_size) return .{ .page_count = 0 };
     var buf: [max_page_size]u8 = undefined;
     const read = file.readPositionalAll(io, buf[0..page_size], offset) catch return .{ .page_count = 0 };
     if (read != page_size) return .{ .page_count = 0 };
+    if (cipher) |key| {
+        const payload = page_size - redo_log.FileCipher.overhead;
+        key.openAt(slot_domain, offset, &[0]u8{}, buf[0..page_size], buf[0..payload]) catch return .{ .page_count = 0 };
+        @memset(buf[payload..page_size], 0);
+    }
     return decodeCheckpointSlotPage(buf[0..page_size]) catch .{ .page_count = 0 };
 }
 
-fn loadCheckpointSlots(file: std.Io.File, io: std.Io, page_size: u32, file_size: u64) [checkpoint_slot_count]CheckpointSlot {
+fn loadCheckpointSlots(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, page_size: u32, file_size: u64) [checkpoint_slot_count]CheckpointSlot {
     var slots: [checkpoint_slot_count]CheckpointSlot = undefined;
-    for (&slots, 0..) |*slot, index| slot.* = loadCheckpointSlot(file, io, page_size, file_size, @intCast(index));
+    for (&slots, 0..) |*slot, index| slot.* = loadCheckpointSlot(cipher, file, io, page_size, file_size, @intCast(index));
     return slots;
 }
 
@@ -26748,12 +26782,13 @@ fn validCheckpointRoot(root_page: u64, page_count: u64) bool {
 /// whose current on-disk CRC does not match) reports false, never an
 /// error: a manifest failure is an ordinary recovery outcome (fall back to
 /// the other slot), not a caller-visible fault.
-fn verifyManifest(file: std.Io.File, io: std.Io, slot: CheckpointSlot, page_size: u32) bool {
+fn verifyManifest(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, slot: CheckpointSlot, page_size: u32) bool {
     if (slot.presynced) return true;
     if (slot.manifest_page == 0 or slot.manifest_page_count == 0) return false;
     var buf: [max_page_size]u8 = undefined;
     const read = file.readPositionalAll(io, buf[0..page_size], slot.manifest_page * @as(u64, page_size)) catch return false;
     if (read != page_size) return false;
+    if (cipher) |key| key.openPages(page_size, slot.manifest_page * @as(u64, page_size), buf[0..page_size]) catch return false;
     const payload = decodePagePayload(buf[0..page_size], .commit_manifest) catch return false;
     if (computePageCrc(.commit_manifest, payload) != slot.manifest_crc) return false;
     if (payload.len < manifest_header_size) return false;
@@ -26782,10 +26817,7 @@ fn verifyManifest(file: std.Io.File, io: std.Io, slot: CheckpointSlot, page_size
             const expected_crc = std.mem.readInt(u32, payload[offset..][0..4], .little);
             offset += 4;
             if (page_id < reserved_header_pages or page_id >= slot.page_count) return false;
-            var crc_buf: [4]u8 = undefined;
-            const got = file.readPositionalAll(io, &crc_buf, page_id * @as(u64, page_size) + page_crc_offset) catch return false;
-            if (got != 4) return false;
-            if (std.mem.readInt(u32, &crc_buf, .little) != expected_crc) return false;
+            if (!manifestPageCrcMatches(cipher, file, io, page_size, page_id, expected_crc)) return false;
             page_id += 1;
         }
         total_appended += count;
@@ -26796,15 +26828,29 @@ fn verifyManifest(file: std.Io.File, io: std.Io, slot: CheckpointSlot, page_size
         const expected_crc = std.mem.readInt(u32, payload[offset + 8 ..][0..4], .little);
         offset += manifest_entry_size;
         if (reused_page_id < reserved_header_pages or reused_page_id >= slot.page_count) return false;
-        var crc_buf: [4]u8 = undefined;
-        const got = file.readPositionalAll(io, &crc_buf, reused_page_id * @as(u64, page_size) + page_crc_offset) catch return false;
-        if (got != 4) return false;
-        if (std.mem.readInt(u32, &crc_buf, .little) != expected_crc) return false;
+        if (!manifestPageCrcMatches(cipher, file, io, page_size, reused_page_id, expected_crc)) return false;
     }
     if (offset != payload.len) return false;
     const total = total_appended + reused_count;
     if (total != slot.manifest_page_count) return false;
     return true;
+}
+
+fn manifestPageCrcMatches(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, page_size: u32, id: u64, expected_crc: u32) bool {
+    const offset = std.math.mul(u64, id, page_size) catch return false;
+    if (cipher) |key| return encryptedManifestPageCrcMatches(key, file, io, page_size, offset, expected_crc);
+    var crc: [4]u8 = undefined;
+    readExactAt(file, io, &crc, offset + page_crc_offset) catch return false;
+    return std.mem.readInt(u32, &crc, .little) == expected_crc;
+}
+
+// Keep the full-page verification buffer off the legacy four-byte read path.
+fn encryptedManifestPageCrcMatches(key: *const redo_log.FileCipher, file: std.Io.File, io: std.Io, page_size: u32, offset: u64, expected_crc: u32) bool {
+    var buf: [max_page_size]u8 = undefined;
+    const page = buf[0..page_size];
+    readExactAt(file, io, page, offset) catch return false;
+    key.openPages(page_size, offset, page) catch return false;
+    return std.mem.readInt(u32, page[page_crc_offset..][0..4], .little) == expected_crc;
 }
 
 pub const RecoveredCheckpoint = struct {
@@ -26826,6 +26872,7 @@ pub const RecoveredCheckpoint = struct {
 /// for a crash mid-growth. Read-only callers get the fallback slot without
 /// truncating the physical file (only the writer may do that).
 fn recoverActiveCheckpoint(
+    cipher: ?*const redo_log.FileCipher,
     file: std.Io.File,
     io: std.Io,
     header: Header,
@@ -26857,7 +26904,7 @@ fn recoverActiveCheckpoint(
     };
     for (order[0..candidates], 0..) |index, rank| {
         const slot = header.checkpoints[index];
-        const verified = verifyManifest(file, io, slot, header.page_size);
+        const verified = verifyManifest(cipher, file, io, slot, header.page_size);
         recoveryDebugLog("verify slot_index={d} commit_sequence={d} verified={}", .{ index, slot.commit_sequence, verified });
         if (!verified) continue;
         if (rank == 0) {
@@ -27514,8 +27561,10 @@ fn issueForDecodeError(err: anyerror) []const u8 {
     return switch (err) {
         error.TruncatedNativeHeader => "truncated_header",
         error.InvalidNativeMagic => "invalid_magic",
-        error.LiteFileKeyRequired => "encrypted Lite file requires a file key",
-        error.InvalidNativeKeyEnvelope => "invalid encrypted Lite file header",
+        error.LiteFileKeyRequired => "file_key_required",
+        error.Unavailable => "file_key_unavailable",
+        error.AuthenticationFailed, error.CorruptInput => "invalid_key_or_ciphertext",
+        error.InvalidNativeKeyEnvelope, error.InvalidLiteFileKey => "invalid_key_envelope",
         error.UnsupportedNativeFormatVersion => "unsupported_format_version",
         error.InvalidNativeHeaderSize => "invalid_header_size",
         error.NativeHeaderChecksumMismatch => "header_checksum_mismatch",
@@ -28059,7 +28108,7 @@ test "lite native manifest run table rejects out-of-bounds run entries instead o
         };
         var reader = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
         defer reader.close(std.testing.io);
-        try std.testing.expect(!verifyManifest(reader, std.testing.io, slot, default_page_size));
+        try std.testing.expect(!verifyManifest(null, reader, std.testing.io, slot, default_page_size));
     }
 
     // Case 2: the run table itself claims more runs than fit -- the second
@@ -28095,7 +28144,7 @@ test "lite native manifest run table rejects out-of-bounds run entries instead o
         };
         var reader = try std.Io.Dir.cwd().openFile(std.testing.io, path, .{});
         defer reader.close(std.testing.io);
-        try std.testing.expect(!verifyManifest(reader, std.testing.io, slot, default_page_size));
+        try std.testing.expect(!verifyManifest(null, reader, std.testing.io, slot, default_page_size));
     }
 }
 
@@ -39558,11 +39607,11 @@ fn writeLegacyRedoHeaderForTest(writer: *NativeFile, io: std.Io) !void {
     legacy.sealed_tail_required = false;
     legacy.segmented_redo = false;
     const file_size = (try writer.file.stat(io)).size;
-    for (loadCheckpointSlots(writer.file, io, legacy.page_size, file_size), 0..) |slot, i| {
+    for (loadCheckpointSlots(writer.page_cipher, writer.file, io, legacy.page_size, file_size), 0..) |slot, i| {
         if (slot.page_count == 0) continue;
         var old_slot = slot;
         old_slot.redo_rotation = null;
-        try writeSlotPageTo(writer.file, io, legacy.page_size, @intCast(i), old_slot);
+        try writeSlotPageTo(writer.page_cipher, writer.file, io, legacy.page_size, @intCast(i), old_slot);
     }
     var encoded: [header_size]u8 = undefined;
     encodeHeader(&encoded, legacy);
@@ -43825,7 +43874,7 @@ test "lite commit sealing: dead-writer recovery rejects damage before sealing a 
     try writer.file.writePositionalAll(io, &byte, offset);
     const region = (try writer.regionForInode()).?;
     // Recovery works from the physical checkpoint, just as a successor does.
-    const slots = loadCheckpointSlots(writer.file, io, writer.header.page_size, try writer.file.length(io));
+    const slots = loadCheckpointSlots(writer.page_cipher, writer.file, io, writer.header.page_size, try writer.file.length(io));
     const cp = if (slots[0].commit_sequence >= slots[1].commit_sequence) slots[0] else slots[1];
     try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterRedoState(a, io, writer.file, writer.header, cp, region, null));
     try std.testing.expectEqual(frontier.sequence, (try sealedFrontierForTest(&writer)).sequence);
@@ -45139,7 +45188,21 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
     const file_path = try tmp.dir.realPathFileAlloc(io, "encrypted.aflite", a);
     defer a.free(file_path);
     const report = try inspect(a, io, file_path);
-    try std.testing.expectEqualStrings("encrypted Lite file requires a file key", report.issue.?);
+    try std.testing.expectEqualStrings("file_key_required", report.issue.?);
+    // Publish a minimal physical checkpoint, then inspect the encrypted file
+    // using only the recovery provider and its bytes on disk.
+    {
+        const file = try tmp.dir.openFile(io, "encrypted.aflite", .{ .mode = .read_write });
+        defer file.close(io);
+        const length = header.redo_log_offset + header.redoReservation();
+        try file.setLength(io, length);
+        try writeSlotPageTo(&live, file, io, header.page_size, 0, .{ .commit_sequence = 21, .page_count = length / header.page_size });
+        try file.sync(io);
+    }
+    const inspected = try inspectWithProvider(a, io, file_path, provider.provider());
+    try std.testing.expect(inspected.valid);
+    try std.testing.expectEqual(@as(u64, 21), inspected.commit_sequence);
+    try std.testing.expectEqual(header.page_size, inspected.page_size);
     var cold = try ProtectedHeader.unlock(a, provider.provider(), &raw);
     defer cold.cipher.deinit();
     try std.testing.expectEqual(header.page_size, cold.header.page_size);
@@ -45164,4 +45227,55 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
     var clear: [header_size]u8 = undefined;
     encodeHeader(&clear, header);
     try std.testing.expectError(error.UnsupportedNativeFormatVersion, ProtectedHeader.unlock(a, provider.provider(), &clear));
+}
+
+test "lite encrypted checkpoint recovery authenticates slot ownership and manifest pages" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const size = default_page_size;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "checkpoints.aflite", .{ .read = true });
+    defer file.close(io);
+    var key = try redo_log.FileCipher.create(io);
+    defer key.deinit();
+    const first: u64 = reserved_header_pages;
+    var pages: [2 * size]u8 = undefined;
+    encodePage(pages[0..size], .data, "private row");
+    var payload: [manifest_header_size + manifest_run_header_size + 4]u8 = @splat(0);
+    std.mem.writeInt(u32, payload[0..4], 1, .little);
+    std.mem.writeInt(u64, payload[8..16], first, .little);
+    std.mem.writeInt(u32, payload[16..20], 1, .little);
+    payload[20..24].* = pages[page_crc_offset..][0..4].*;
+    encodePage(pages[size..], .commit_manifest, &payload);
+    try key.writePages(a, io, file, size, first * size, &pages);
+    const newer: CheckpointSlot = .{
+        .page_count = first + 2,
+        .commit_sequence = 1,
+        .manifest_page = first + 1,
+        .manifest_page_count = 1,
+        .manifest_crc = computePageCrc(.commit_manifest, &payload),
+        .presynced = false,
+    };
+    try writeSlotPageTo(&key, file, io, size, 0, .{});
+    try writeSlotPageTo(&key, file, io, size, 1, newer);
+    try file.sync(io);
+    const length = try file.length(io);
+    var geometry: Header = .{ .checkpoints = loadCheckpointSlots(&key, file, io, size, length) };
+    try std.testing.expectEqual(@as(u8, 1), (try recoverActiveCheckpoint(&key, file, io, geometry, length, false)).index);
+    // Damage a data-page tag while retaining both genuine slots and the
+    // intact authenticated manifest. Only the preceding checkpoint is usable.
+    var damaged: [1]u8 = undefined;
+    const tag_end = (first + 1) * size - 1;
+    try readExactAt(file, io, &damaged, tag_end);
+    damaged[0] ^= 1;
+    try file.writePositionalAll(io, &damaged, tag_end);
+    try std.testing.expectEqual(@as(u8, 0), (try recoverActiveCheckpoint(&key, file, io, geometry, length, false)).index);
+    try std.testing.expectEqual(length, try file.length(io));
+    // Swap both slot pages. Neither can authenticate at its new offset.
+    try readExactAt(file, io, &pages, slotPhysicalPage(0) * size);
+    try file.writePositionalAll(io, pages[size..], slotPhysicalPage(0) * size);
+    try file.writePositionalAll(io, pages[0..size], slotPhysicalPage(1) * size);
+    geometry.checkpoints = loadCheckpointSlots(&key, file, io, size, length);
+    try std.testing.expectError(error.InvalidNativeCheckpoint, recoverActiveCheckpoint(&key, file, io, geometry, length, false));
 }
