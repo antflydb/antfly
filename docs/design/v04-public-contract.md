@@ -14,6 +14,9 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Serverless manifests use wire version 25. Remove `--manifest-write-version` and `ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION` from deployments before upgrading.
 - Serverless enrichment resumes from the per-stage `AFESCAN3` record written by v0.3.x. Its checkpoint includes the source head, cursor, and document offset in one compare-and-swap. Retire the independent enrichment offset and head accessors.
 - Distributed SQL resumes the counting and shared tiling phases written by v0.3.x. Retire per-partition tiling. Require the recorded tenant when authorizing a query and its admission object when retrying a task. Cloudflare recovery can authenticate the plan while submission is still creating the query record.
+- Native lake index catalogs require reader protocol 103 for serving publications, pending attempts, and construction checkpoints. A v0.3.x build can resume while its previous publication continues to serve.
+- Distributed SQL requires an explicit expression version of 2 and an explicit key width of 32 bytes in paged WAL cuts. Page bounds remain hexadecimal SHA-256 digests.
+- Indexed serverless WAL HEADs accept formats 2 through 8, including the smaller representation used when the inline tail would exceed the object size limit.
 
 ## Standby
 

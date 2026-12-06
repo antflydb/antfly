@@ -256,12 +256,11 @@ overlay. It skips verified source preparation when a source receipt is available
 and skips clustering when the completed projection is available. Readers require
 the final complete native generation and catalog publication. Construction work
 has a distinct catalog field; it cannot satisfy a serving declaration and must be
-absent from a completed publication. Old protocol 97–102 publications remain readable;
-new receipts require protocol 103. Ordinary and resumable GC traverse the receipt's
-complete dependency closure.
+absent from a completed publication. Protocol 103 is required for both serving
+and construction. Ordinary and resumable GC traverse the receipt's complete
+dependency closure.
 
-An unfinished older-protocol attempt is fenced from producing new artifacts; lease
-renewal establishes a protocol 103 attempt. Missing immutable data, chunk-reference
+Missing immutable data, chunk-reference
 pages or generation-directory pages invalidate the construction checkpoint and
 trigger a fresh build. A missing logical file remains distinct from a missing
 artifact that the authenticated checkpoint declared.

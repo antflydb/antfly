@@ -112,7 +112,7 @@ bound value count before admission. Scalar V2 carries referenced canonical typed
 parameters with explicit SQL NULL tags, preserving JSON null, exact NUMERIC scale
 and SQL array dimensions. Workers decode one bounded statement frame per fragment;
 scalar, vector and Grace evaluation borrow it without repeated input conversion.
-V1 fragments remain readable. Fragment decoding preserves numeric lexemes before
+Fragment decoding requires an explicit version of 2 and preserves numeric lexemes before
 JSON can round them through floating point, keeping literals and plan digests
 stable across native HTTP, durable storage and hosted WASM. A scope plus
 plan content identifies a query. Version-2 query references carry that full digest
@@ -271,8 +271,8 @@ pass sorts candidate digests and checks each relevant key page once. Only keys
 and a suppression bitmap share task memory. A second pinned pass streams
 surviving payloads; fully suppressed splits skip that pass entirely. Both passes
 use unfiltered ordinals to keep the bitmap aligned. Image pages are invocation
-private. New writers use binary SHA-256 pages; readers also accept legacy ASCII
-pages. All child references bind the parent's table/store domain and expiry.
+private. Retained cuts store 32-byte binary SHA-256 digests in each key page
+and hexadecimal bounds in the page directory. All child references bind the parent's table/store domain and expiry.
 Small cuts remain inline, and local cut readers can materialize paged cuts.
 
 Paged cuts include WAL bytes/rows in planning and advertise minimum parallelism
