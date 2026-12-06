@@ -17,7 +17,12 @@ import os
 import unittest
 from unittest.mock import Mock
 
-from verify_aws_storage_encryption import VerificationError, verify_node, verify_object
+from verify_aws_storage_encryption import (
+    VerificationError,
+    verify_node,
+    verify_object,
+    verify_restored_volume,
+)
 
 
 class AwsEncryptionTest(unittest.TestCase):
@@ -71,6 +76,82 @@ class AwsEncryptionTest(unittest.TestCase):
             verify_node(
                 Mock(side_effect=[attachments, volumes]), "i-node", {"approved"}
             )
+
+    def test_restored_volume_from_retained_copy_after_key_rotation(self):
+        snapshot = {
+            "SnapshotId": "snap-copy",
+            "OwnerId": "backup-account",
+            "Encrypted": True,
+            "KmsKeyId": "retained",
+            "State": "completed",
+            "VolumeId": "unrelated-source",
+        }
+        volume = {
+            "VolumeId": "vol-new",
+            "SnapshotId": "snap-copy",
+            "Encrypted": True,
+            "KmsKeyId": "replacement",
+            "State": "in-use",
+            "Attachments": [{"InstanceId": "i-recovery", "State": "attached"}],
+        }
+
+        def check(snapshots, volumes):
+            request = Mock(side_effect=[{"Snapshots": snapshots}, {"Volumes": volumes}])
+            result = verify_restored_volume(
+                request,
+                "i-recovery",
+                "vol-new",
+                "replacement",
+                "snap-copy",
+                "backup-account",
+                "retained",
+            )
+            self.assertEqual(
+                request.call_args_list[0].args,
+                (
+                    "ec2",
+                    "describe-snapshots",
+                    "--snapshot-ids",
+                    "snap-copy",
+                    "--owner-ids",
+                    "backup-account",
+                ),
+            )
+            request.assert_called_with(
+                "ec2", "describe-volumes", "--volume-ids", "vol-new"
+            )
+            return result
+
+        result = check([snapshot], [volume])
+        self.assertEqual(result["snapshot_key_arn"], "retained")
+        self.assertEqual(result["volume_key_arn"], "replacement")
+        for field, value in (
+            ("SnapshotId", "snap-other"),
+            ("OwnerId", "other"),
+            ("Encrypted", False),
+            ("KmsKeyId", "other"),
+            ("State", "pending"),
+        ):
+            with (
+                self.subTest(snapshot_field=field),
+                self.assertRaises(VerificationError),
+            ):
+                check([{**snapshot, field: value}], [volume])
+        for field, value in (
+            ("VolumeId", "vol-other"),
+            ("SnapshotId", "snap-other"),
+            ("Encrypted", False),
+            ("KmsKeyId", "retained"),
+            ("State", "available"),
+            ("Attachments", []),
+            ("Attachments", [{"InstanceId": "i-other", "State": "attached"}]),
+            ("Attachments", [{"InstanceId": "i-recovery", "State": "detaching"}]),
+        ):
+            with self.subTest(volume_field=field), self.assertRaises(VerificationError):
+                check([snapshot], [{**volume, field: value}])
+        for snapshots, volumes in (([], [volume]), ([snapshot], [])):
+            with self.assertRaises(VerificationError):
+                check(snapshots, volumes)
 
     def test_s3_checks_existing_version_and_recovery_authorization(self):
         default = {

@@ -175,6 +175,22 @@ python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile au
   ebs --instance-id "$INSTANCE" --key-arn "$VOLUME_KEY_ARN"
 ```
 
+After restoring an EBS snapshot, check that EC2 records the retained snapshot
+as the source of the volume attached to the recovery instance. Supply the
+snapshot owner's AWS account ID and the expected primary KMS key ARN for each
+resource. A replacement volume can have a different key. Run the command in
+the region of the snapshot used to create the volume. For a cross-region copy,
+use the copy's ID and owner. Save the JSON with the restore drill and open the
+database on the replacement instance to verify application recovery.
+[EC2 snapshot metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Snapshot.html) · [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs-restore --snapshot-id "$SNAPSHOT" --snapshot-owner "$BACKUP_ACCOUNT" \
+  --snapshot-key-arn "$BACKUP_KEY_ARN" --volume-id "$RESTORED_VOLUME" \
+  --volume-key-arn "$VOLUME_KEY_ARN" --instance-id "$RECOVERY_INSTANCE"
+```
+
 Use the S3 check on a newly written object in each artifact, manifest, WAL,
 progress and catalog destination, and on a retained backup version. Supply the
 full KMS key ARNs recorded in the bucket configuration and object metadata.

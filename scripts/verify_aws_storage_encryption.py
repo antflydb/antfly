@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verify the EBS volumes of a named node or an S3 object under a recovery identity."""
+"""Verify AWS storage encryption on nodes, restored EBS volumes and retained S3 objects."""
 
 import argparse
 import json
@@ -96,6 +96,54 @@ def verify_node(request, instance_id, allowed_keys):
     return {"instance_id": instance_id, "verified_ebs_volumes": sorted(expected)}
 
 
+def verify_restored_volume(
+    request, instance_id, volume_id, volume_key, snapshot_id, owner, snapshot_key
+):
+    snapshots = request(
+        "ec2", "describe-snapshots", "--snapshot-ids", snapshot_id, "--owner-ids", owner
+    )["Snapshots"]
+    if len(snapshots) != 1:
+        raise VerificationError("expected one visible retained snapshot")
+    snapshot = snapshots[0]
+    if (
+        snapshot["SnapshotId"] != snapshot_id
+        or snapshot["OwnerId"] != owner
+        or snapshot["State"] != "completed"
+        or snapshot["Encrypted"] is not True
+        or snapshot.get("KmsKeyId") != snapshot_key
+    ):
+        raise VerificationError(
+            "unexpected retained snapshot owner, state or encryption"
+        )
+
+    volumes = request("ec2", "describe-volumes", "--volume-ids", volume_id)["Volumes"]
+    if len(volumes) != 1:
+        raise VerificationError("expected one replacement volume")
+    volume = volumes[0]
+    if (
+        volume["VolumeId"] != volume_id
+        or volume.get("SnapshotId") != snapshot_id
+        or volume["State"] != "in-use"
+        or volume["Encrypted"] is not True
+        or volume.get("KmsKeyId") != volume_key
+        or not any(
+            item.get("InstanceId") == instance_id and item["State"] == "attached"
+            for item in volume["Attachments"]
+        )
+    ):
+        raise VerificationError(
+            "replacement volume source, attachment or encryption differs"
+        )
+    return {
+        "instance_id": instance_id,
+        "volume_id": volume_id,
+        "volume_key_arn": volume_key,
+        "snapshot_id": snapshot_id,
+        "snapshot_owner": owner,
+        "snapshot_key_arn": snapshot_key,
+    }
+
+
 def verify_object(audit, recover, bucket, owner, key, version, bucket_key, object_key):
     scope = ["--bucket", bucket, "--expected-bucket-owner", owner]
     defaults = audit("s3api", "get-bucket-encryption", *scope)
@@ -166,6 +214,19 @@ def main():
         required=True,
         help="permitted EBS KMS key ARN (repeatable)",
     )
+    restore = modes.add_parser(
+        "ebs-restore",
+        help="check the snapshot that supplied an attached replacement volume",
+    )
+    for flag in (
+        "instance-id",
+        "volume-id",
+        "volume-key-arn",
+        "snapshot-id",
+        "snapshot-owner",
+        "snapshot-key-arn",
+    ):
+        restore.add_argument("--" + flag, required=True)
     obj = modes.add_parser(
         "s3",
         help="inspect the bucket default and read a pinned object as the recovery operator",
@@ -191,6 +252,16 @@ def main():
     try:
         if args.mode == "ebs":
             report = verify_node(audit, args.instance_id, set(args.key_arn))
+        elif args.mode == "ebs-restore":
+            report = verify_restored_volume(
+                audit,
+                args.instance_id,
+                args.volume_id,
+                args.volume_key_arn,
+                args.snapshot_id,
+                args.snapshot_owner,
+                args.snapshot_key_arn,
+            )
         else:
 
             def recover(*operation):
