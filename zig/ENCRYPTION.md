@@ -11,7 +11,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Exercise distributed nodes, failover volumes and retained cloud backups. |
 | S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
 | Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Restore uses private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
-| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Enable pipelined group commits for encrypted files and qualify shared background maintenance. Qualify multiprocess workloads on Linux and with sustained writer contention. |
+| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the macOS indexed-writer trials to sustained macOS and Linux workloads, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Directory and distributed storage rely on deployment encryption. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
@@ -46,6 +46,33 @@ before advancing the shared durability watermark. The native crash tests run
 the writer in a child process, change a record while preserving its checksum,
 and verify the recovered documents and the next write. Embedded connections authenticate their own opens before sharing a writer. [Native recovery and tests](pkg/antfly-embedded/src/storage/lite/native.zig)
 
+### Sharing a durability barrier across encrypted writers
+
+An embedded writer using pipelined commits releases its lease after publishing a pending group.
+The next writer authenticates the sealed prefix and each pending record it
+adopts. The sealer syncs the appended data, writes the authenticated frontier,
+then syncs the frontier before acknowledging the covered groups. A checkpoint
+fold must finish an outstanding seal before reusing the journal. A failed
+barrier leaves later callers with an unknown outcome while preserving the
+acknowledged prefix. This path requires synchronous redo, a usable shared
+lock region and writer-lease admission. Encrypted writers use synchronous
+commits by default. Once every process sharing the file supports encrypted
+pending groups, set `ANTFLY_LITE_PIPELINED_SEAL=1` before opening the
+database to share durability barriers. Keep the default through a rolling
+upgrade.
+
+On macOS arm64, a child process appended a 96 KiB document and exited. Its
+successor adopted the pending write and acknowledged both processes' writes
+with one seal. A fresh reader recovered both documents. The tests also
+interrupt eight write and seal boundaries and three recovery boundaries,
+including a pending record with a valid checksum and a damaged authentication
+tag. Eight recovery tests passed ten consecutive runs. They cover an index
+flush from an older writer and a writer regaining admission before or after
+a peer seals a newer group. In each case the reader recovers the acknowledged
+documents. The full native suite passed 1,209 tests with six skips on macOS
+arm64.
+[Native commit and recovery tests](pkg/antfly-embedded/src/storage/lite/native.zig)
+
 ### Indexed writer qualification
 
 A reader can finish replaying an old journal after another process has folded
@@ -58,8 +85,21 @@ On macOS arm64, a regression with two independent writers, the default text
 index and synchronous encrypted commits reopened the database read-only,
 validated its allocator and read all 768 inserted documents. Three eight-second
 encrypted benchmark runs with two writers and three 15-second plaintext runs
-with four writers also passed cold verification. Longer runs on other
-platforms remain open. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
+with four writers also passed cold verification. With encrypted pipelining
+enabled, five ten-second trials at each of two and four writers passed the
+read-only integrity check and recovered each worker's final write. These
+trials used the default full-text index. Sustained contention on Linux and
+mixed-version writer admission remain open. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
+
+Four additional pairs on the same macOS arm64 debug library used four
+writers with encryption and the default full-text index. Each ten-second
+trial used a fresh file and the order of the two modes alternated. All eight
+files passed cold verification. Other builds were active on the host.
+
+| Durability mode | Completed writes over four trials | Median successful calls/s | Range across trials |
+| --- | ---: | ---: | ---: |
+| Synchronous | 4,019 | 85.5 | 79.2–112.8 |
+| Pipelined | 4,044 | 91.5 | 77.2–102.6 |
 
 ### Cost of rotating a native Lite file
 

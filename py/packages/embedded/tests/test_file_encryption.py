@@ -131,7 +131,9 @@ def _append_indexed_documents(path, ring, worker, ready):
             db.batch_json({"inserts": {f"{worker}-{sequence}": {"text": "v" * 1024, "sequence": sequence}}})
 
 
-def test_concurrent_indexed_encrypted_writers(require_native, tmp_path):
+@pytest.mark.parametrize("pipeline", ["0", "1"])
+def test_concurrent_indexed_encrypted_writers(require_native, tmp_path, monkeypatch, pipeline):
+    monkeypatch.setenv("ANTFLY_LITE_PIPELINED_SEAL", pipeline)
     path = tmp_path / "indexed.aflite"
     ring = write_ring(tmp_path / "keys.json")
     with af.create(path, file_keyring=ring) as db:

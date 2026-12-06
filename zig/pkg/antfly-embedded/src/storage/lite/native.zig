@@ -8648,7 +8648,6 @@ pub const NativeFile = struct {
     /// Turns on cross-process commit sealing. Only an externally locked
     /// protected-redo file that syncs, with a shared region, pipelines.
     pub fn enablePipelinedSeal(self: *NativeFile) !void {
-        if (self.page_cipher != null) return error.EncryptedLitePipelinedSealUnsupported;
         if (self.redo == null or !self.header.protected_redo or !self.header.sealed_tail_required or self.syncsSkipped() or !self.externally_locked) return error.UnsupportedOperation;
         _ = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         self.pipelined_seal = true;
@@ -8847,6 +8846,14 @@ pub const NativeFile = struct {
         // A seal of the whole tail landed first: it verified for that
         // sealer, so a racing reread here is wrong, not the tail.
         if (region.sealState().sealed_sequence >= tail.sequence) return error.NativeRedoLogCorrupt;
+        if (self.page_cipher) |key| {
+            // A sealer can finish an earlier group while the writer verifies
+            // the suffix. Recheck the authenticated frontier under the barrier
+            // before invalidating waiters or erasing any bytes.
+            const latest = (try readDurableFrontier(key, self.allocator, self.file, io, self.header)) orelse return error.InvalidEncryptedRedoFrontier;
+            const sealed_end = try encryptedTailStart(self.header, self.activeCheckpoint(), latest.frontier, tail);
+            if (valid_sequence < latest.frontier.sequence or valid_end < sealed_end) return error.InvalidEncryptedRedoFrontier;
+        }
         // The shortened boundary and the waiters' invalidation first: a
         // sealer that runs after a crash anywhere below seals only to the
         // cut, never to bytes about to be destroyed.
@@ -8916,6 +8923,16 @@ pub const NativeFile = struct {
         const redo = if (self.redo) |*r| r else return null;
         if (redo.unsynced_from == null) return null;
         return .{ .sequence = redo.writer.last_sequence orelse return null, .cut_generation = redo.tail_cut_generation orelse return error.InvalidTransactionState };
+    }
+
+    /// A private header whose publication is covered by a pipelined WAL ticket.
+    /// Physical checkpoint roots still need their own slot publication.
+    fn pendingWalSeal(self: *NativeFile) !?PendingSeal {
+        if (self.durable_header == null or self.checkpoint_publication_uncertain) return null;
+        const pending = (try self.pendingSeal()) orelse return null;
+        const checkpoint = self.activeCheckpoint();
+        if (pending.sequence != checkpoint.commit_sequence or self.pendingPhysicalRedoCheckpoint(checkpoint)) return null;
+        return pending;
     }
 
     /// After `sealThrough`: adopts a seal covering this handle's appended
@@ -12186,6 +12203,15 @@ pub const NativeFile = struct {
         else
             null;
 
+        if (probe and self.page_cipher != null) {
+            const sealed = (persisted orelse return error.InvalidEncryptedRedoFrontier).frontier;
+            // A cached append cursor can include an unacknowledged group.
+            // Rebuild from the physical checkpoint before adopting peer writes.
+            if (start_offset > sealed.end_offset or floor > @max(sealed.sequence, redo.checkpoint_sequence)) {
+                redo.tail_source = .unknown;
+                return self.resyncRedoTailUnderAuthority();
+            }
+        }
         if (!probe and !torn) {
             if (persisted) |seal| if (region) |mapped| {
                 const frontier = seal.frontier;
@@ -12238,10 +12264,6 @@ pub const NativeFile = struct {
             if (tail.reset_generation != @max(redo.log_reset_generation, promised_state.reset_generation) or tail.segment != self.activeRedoSegment()) break :tail null;
             break :tail tail;
         } else null else null;
-        // The encrypted writer acknowledges synchronous groups through a
-        // sealed frontier. Recovery resumes exactly there. Anything beyond
-        // that frontier was never acknowledged.
-        if (self.page_cipher != null and appended != null) return error.EncryptedLitePipelinedSealUnsupported;
         const scan_end = if (appended) |tail| tail.end_offset else if (persisted) |seal| end: {
             if (self.page_cipher != null) {
                 if (seal.frontier.sequence <= redo.checkpoint_sequence) {
@@ -12265,6 +12287,7 @@ pub const NativeFile = struct {
             compact: ?CompactCheckpoint = null,
             sealed_compact: ?CompactCheckpoint = null,
             sealed_sequence: u64,
+            replay_offset: u64 = 0,
             sealed_end: ?u64 = null,
             last_record_offset: ?u64 = null,
             first_missing: ?struct { offset: u64, sequence: u64 } = null,
@@ -12278,12 +12301,12 @@ pub const NativeFile = struct {
                 ctx.compact = CompactCheckpoint.decode(record.payload[0..CompactCheckpoint.encoded_size]);
                 if (record.commit_sequence == ctx.sealed_sequence) {
                     ctx.sealed_compact = ctx.compact;
-                    ctx.sealed_end = record.end_offset;
+                    ctx.sealed_end = ctx.replay_offset + record.end_offset;
                 }
-                ctx.last_record_offset = record.offset;
+                ctx.last_record_offset = ctx.replay_offset + record.offset;
                 if (record.commit_sequence <= ctx.have_through or ctx.first_missing != null) return;
                 if (record.payload.len > staging_limit - ctx.staged.items.len) {
-                    ctx.first_missing = .{ .offset = record.offset, .sequence = record.commit_sequence };
+                    ctx.first_missing = .{ .offset = ctx.replay_offset + record.offset, .sequence = record.commit_sequence };
                     return;
                 }
                 try ctx.staged.appendSlice(ctx.allocator, record.payload);
@@ -12301,8 +12324,24 @@ pub const NativeFile = struct {
         const ceiling: ?u64 = if (appended) |tail| tail.sequence else if (persisted) |seal| @max(seal.frontier.sequence, floor) else null;
         var scan: redo_log.ReplayOutcome = if (self.page_cipher != null) protected: {
             const cut = (persisted orelse return error.InvalidEncryptedRedoFrontier).frontier;
-            if (cut.sequence <= redo.checkpoint_sequence) break :protected .{ .valid_count = 0, .valid_bytes = 0, .generation = null, .last_sequence = redo.checkpoint_sequence, .stop_reason = .end_of_region };
-            break :protected try self.replaySealedSuffix(self.allocator, io, cut, start_offset, scan_end, floor, covered, Scan.onRecord, &scan_ctx);
+            // A sealed record must verify in full. A bad record after that
+            // authenticated boundary can only discard unacknowledged writes.
+            var verified: redo_log.ReplayOutcome = if (cut.sequence <= redo.checkpoint_sequence)
+                .{ .valid_count = 0, .valid_bytes = 0, .generation = null, .last_sequence = redo.checkpoint_sequence, .stop_reason = .end_of_region }
+            else
+                try self.replaySealedSuffix(self.allocator, io, cut, start_offset, cut.end_offset, floor, covered, Scan.onRecord, &scan_ctx);
+            if (appended) |tail| {
+                const next = try encryptedTailStart(self.header, self.activeCheckpoint(), cut, tail);
+                if (next != start_offset + verified.valid_bytes) return error.InvalidEncryptedRedoFrontier;
+                scan_ctx.replay_offset = verified.valid_bytes;
+                const suffix = try redo_log.visitEncryptedAppendedTail(self.allocator, self.file, io, try std.math.add(u64, base, next), scan_end - next, tail.salt, tail.sequence, @max(cut.sequence, redo.checkpoint_sequence), covered, self.page_cipher.?, Scan.onRecord, &scan_ctx);
+                verified.valid_bytes += suffix.valid_bytes;
+                verified.valid_count += suffix.valid_count;
+                verified.last_sequence = suffix.last_sequence;
+                verified.generation = suffix.generation orelse verified.generation;
+                verified.stop_reason = suffix.stop_reason;
+            }
+            break :protected verified;
         } else try replay_prefix(self.allocator, self.file, io, base + start_offset, scan_end - start_offset, floor, ceiling, covered, Scan.onRecord, &scan_ctx);
         scan.valid_bytes += start_offset;
         const published = if (region) |r| r.readLogStateChecked() else null;
@@ -12400,10 +12439,12 @@ pub const NativeFile = struct {
         }
         if (scan_ctx.first_missing) |missing| {
             const offset = start_offset + missing.offset;
-            const suffix = if (self.page_cipher != null)
-                try self.replaySealedSuffix(self.allocator, io, persisted.?.frontier, offset, scan.valid_bytes, missing.sequence - 1, covered, Apply.onRecord, &apply)
-            else
-                try redo_log.replayBufferedPrefix(self.allocator, self.file, io, base + offset, scan.valid_bytes - offset, missing.sequence - 1, scan.last_sequence, covered, Apply.onRecord, &apply);
+            const suffix = if (self.page_cipher != null) encrypted: {
+                // The first pass authenticated this complete range, including
+                // any adopted tail. Recheck its exact end before installing it.
+                const cut: redo_log.Frontier = if (appended) |tail| .{ .generation = tail.salt, .sequence = tail.sequence, .end_offset = tail.end_offset, .segment = @intCast(tail.segment) } else persisted.?.frontier;
+                break :encrypted try self.replaySealedSuffix(self.allocator, io, cut, offset, scan.valid_bytes, missing.sequence - 1, covered, Apply.onRecord, &apply);
+            } else try redo_log.replayBufferedPrefix(self.allocator, self.file, io, base + offset, scan.valid_bytes - offset, missing.sequence - 1, scan.last_sequence, covered, Apply.onRecord, &apply);
             if (suffix.last_sequence != scan.last_sequence or suffix.valid_bytes != scan.valid_bytes - offset) return error.NativeRedoLogCorrupt;
         }
 
@@ -12420,6 +12461,12 @@ pub const NativeFile = struct {
                 recovered_header.checkpoints[active] = compact.toCheckpointSlot();
                 recovered_header.checkpoints[active].redo_folded_through = self.header.checkpoints[active].redo_folded_through;
                 recovered_header.checkpoints[active].redo_rotation = self.header.checkpoints[active].redo_rotation;
+                // This writer can regain the lease before its first group is
+                // sealed. The verified newer group includes that private tip.
+                // Preserve the old durable roots until the seal covers both.
+                const pending_header = self.durable_header;
+                defer self.durable_header = pending_header;
+                if (adopted_unsealed and try self.pendingWalSeal() != null) self.durable_header = null;
                 try self.adoptIndexPublicationHeader(recovered_header);
             }
         };
@@ -12547,6 +12594,7 @@ pub const NativeFile = struct {
         // and adopt their tail first, or it appends over durable records.
         if (writer_authority) {
             if (self.redo) |*redo| self.refreshExternalRedoAuthority(redo);
+            if (try self.pendingWalSeal() != null) self.settleSealed();
         }
         if (self.redo) |*redo| if (self.regionForInode() catch null) |region| {
             // A torn publication hides how far the writer got; only writer
@@ -24947,6 +24995,15 @@ pub const NativeFile = struct {
     pub fn sync(self: *NativeFile) !void {
         if (self.redo_frontier_uncertain) return error.OutcomeUnknown;
         if (self.transaction_header != null) return;
+        // An index flush or closing handle may still hold its own pending
+        // roots after a peer appended and sealed a newer group. Complete the
+        // shared seal. Republishing this handle's older writer cursor here
+        // could move the on-disk frontier behind an acknowledged commit.
+        if (try self.pendingWalSeal()) |pending| {
+            try self.sealThrough(pending.sequence, pending.cut_generation);
+            self.settleSealed();
+            return;
+        }
         if (!self.checkpoint_publication_uncertain and self.durable_header == null)
             if (self.last_synced_header) |synced| if (std.meta.eql(synced, self.header)) return;
         // Never the group-commit path: a caller reaching here (Store's
@@ -43904,7 +43961,11 @@ fn appendPipelinedForTest(file: *NativeFile, path: []const u8, key: []const u8, 
 }
 
 fn openPipelinedForTest(path: []const u8) !NativeFile {
-    var file = try NativeFile.openWithIo(std.testing.allocator, std.testing.io, path, .{});
+    return openPipelinedWithProviderForTest(path, null);
+}
+
+fn openPipelinedWithProviderForTest(path: []const u8, provider: ?FileKeyProvider) !NativeFile {
+    var file = try NativeFile.openWithIo(std.testing.allocator, std.testing.io, path, .{ .file_key_provider = provider });
     errdefer file.close();
     try file.releaseWriterOwnership();
     try file.enablePipelinedSeal();
@@ -44059,6 +44120,14 @@ test "lite commit sealing: a regionless holder cannot overwrite an outstanding p
 // barrier; one seal then covers both processes' commits. The peer died
 // after releasing its lease, before sealing.
 test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and one seal covers both" {
+    try exercisePipelinedHandoff(false);
+}
+
+test "lite encrypted pipelined commits share a seal across processes" {
+    try exercisePipelinedHandoff(true);
+}
+
+fn exercisePipelinedHandoff(encrypted: bool) !void {
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -44066,26 +44135,34 @@ test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "seal-adopt.aflite");
     defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, encrypted);
+    const provider = if (encrypted) ring.provider() else null;
+    const value = try a.alloc(u8, if (encrypted) 96 * 1024 else 3);
+    defer a.free(value);
+    @memset(value, 'v');
     {
-        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 512 * 1024);
         defer setup.close();
         try setup.putDocument("before", "zero");
     }
-    var file = try openPipelinedForTest(path);
+    var file = try openPipelinedWithProviderForTest(path, provider);
     defer file.close();
 
     const child = std.c.fork();
     if (child == 0) {
-        var peer = openPipelinedForTest(path) catch std.c._exit(1);
+        var peer = openPipelinedWithProviderForTest(path, provider) catch std.c._exit(1);
         const region = (peer.regionForInode() catch std.c._exit(2)) orelse std.c._exit(2);
         region.reclaimLivenessAfterFork() catch std.c._exit(3);
-        _ = appendPipelinedForTest(&peer, path, "foreign", "one") catch std.c._exit(4);
+        _ = appendPipelinedForTest(&peer, path, "foreign", value) catch std.c._exit(4);
         std.c._exit(0);
     }
     try std.testing.expect(child > 0);
     try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
     const region = (try file.regionForInode()).?;
     const foreign = (try region.readAppendedTail()).?;
+    if (encrypted) try std.testing.expect(foreign.end_offset - (try sealedFrontierForTest(&file)).end_offset > 64 * 1024);
     try std.testing.expect(region.sealState().sealed_sequence < foreign.sequence);
 
     const seals = test_seal_count.load(.monotonic);
@@ -44094,7 +44171,7 @@ test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and
         defer lease.close();
         try file.beginTransaction();
         errdefer file.abortTransaction();
-        try expectRedoDocument(&file, "foreign", "one");
+        try expectRedoDocument(&file, "foreign", value);
         try std.testing.expectEqual((try sealedFrontierForTest(&file)).end_offset, region.readLogStateChecked().?.durable_offset);
         try std.testing.expect(file.servingCheckpoint().commit_sequence < foreign.sequence);
         try file.putDocument("own", "two");
@@ -44108,9 +44185,9 @@ test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and
     try std.testing.expectEqual(seals + 1, test_seal_count.load(.monotonic));
     try std.testing.expectEqual(pending.sequence, (try sealedFrontierForTest(&file)).sequence);
 
-    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
     defer reopened.close();
-    try expectRedoDocument(&reopened, "foreign", "one");
+    try expectRedoDocument(&reopened, "foreign", value);
     try expectRedoDocument(&reopened, "own", "two");
 }
 
@@ -44122,6 +44199,14 @@ test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and
 // so whichever point it dies at, the next sealer seals only to the cut and
 // cold recovery verifies the frontier.
 test "lite commit sealing: a takeover killed mid-cut never seals the discarded bytes" {
+    try exerciseInterruptedPipelineCut(false);
+}
+
+test "lite encrypted pipelined recovery after a writer dies while cutting the pending tail" {
+    try exerciseInterruptedPipelineCut(true);
+}
+
+fn exerciseInterruptedPipelineCut(encrypted: bool) !void {
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -44130,23 +44215,31 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
         defer tmp.cleanup();
         const path = try testPath(a, tmp, "seal-cut-crash.aflite");
         defer a.free(path);
+        const key_path = try testPath(a, tmp, "keyring");
+        defer a.free(key_path);
+        var ring = try handoffTestKeyring(key_path, encrypted);
+        const provider = if (encrypted) ring.provider() else null;
         {
-            var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+            var setup = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 64 * 1024);
             defer setup.close();
             try setup.putDocument("before", "zero");
         }
-        var writer = try openPipelinedForTest(path);
+        var writer = try openPipelinedWithProviderForTest(path, provider);
         defer writer.close();
         _ = try appendPipelinedForTest(&writer, path, "kept", "one");
         const torn_at = writer.header.redoOffset() + writer.redo.?.writer.tail;
         const lost = try appendPipelinedForTest(&writer, path, "lost", "two");
-        // Damage the record's body, not its header: only the cut erases it.
-        const garbage: [8]u8 = @splat(0xa5);
-        try writer.file.writePositionalAll(io, &garbage, torn_at + redo_log.header_len + 4);
+        if (encrypted) {
+            try damageEncryptedRecordForTest(a, io, writer.file, torn_at);
+            try std.testing.expectError(error.InvalidEncryptedRedo, writer.sealAppendedTail());
+        } else {
+            const garbage: [8]u8 = @splat(0xa5);
+            try writer.file.writePositionalAll(io, &garbage, torn_at + redo_log.header_len + 4);
+        }
 
         const child = std.c.fork();
         if (child == 0) {
-            var successor = openPipelinedForTest(path) catch std.c._exit(1);
+            var successor = openPipelinedWithProviderForTest(path, provider) catch std.c._exit(1);
             const region = (successor.regionForInode() catch std.c._exit(2)) orelse std.c._exit(2);
             region.reclaimLivenessAfterFork() catch std.c._exit(3);
             var lease = lockWriterPathWithIo(std.testing.allocator, io, path) catch std.c._exit(4);
@@ -44173,12 +44266,12 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
             try std.testing.expectEqual(lost.sequence - 1, (try region.readAppendedTail()).?.sequence);
         }
         try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
-        var next = try openPipelinedForTest(path);
+        var next = try openPipelinedWithProviderForTest(path, provider);
         defer next.close();
         const after = try appendPipelinedForTest(&next, path, "after", "three");
         try next.sealThrough(after.sequence, after.cut_generation);
 
-        var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+        var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
         defer reopened.close();
         try expectRedoDocument(&reopened, "kept", "one");
         try expectRedoDocument(&reopened, "lost", null);
@@ -44324,6 +44417,14 @@ test "lite commit sealing: dead-writer recovery rejects damage before sealing a 
 }
 
 test "lite commit sealing: a failed seal barrier poisons every handle and keeps the acknowledged prefix" {
+    try exerciseFailedPipelineBarrier(false);
+}
+
+test "lite encrypted pipelined failed barriers preserve earlier acknowledgments" {
+    try exerciseFailedPipelineBarrier(true);
+}
+
+fn exerciseFailedPipelineBarrier(encrypted: bool) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -44331,15 +44432,19 @@ test "lite commit sealing: a failed seal barrier poisons every handle and keeps 
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "seal-poison.aflite");
     defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, encrypted);
+    const provider = if (encrypted) ring.provider() else null;
     {
-        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 64 * 1024);
         defer setup.close();
         try setup.putDocument("before", "zero");
     }
     {
-        var file = try openPipelinedForTest(path);
+        var file = try openPipelinedWithProviderForTest(path, provider);
         defer file.close();
-        var other = try openPipelinedForTest(path);
+        var other = try openPipelinedWithProviderForTest(path, provider);
         defer other.close();
         const acked = try appendPipelinedForTest(&file, path, "acked", "one");
         try file.sealThrough(acked.sequence, acked.cut_generation);
@@ -44355,7 +44460,7 @@ test "lite commit sealing: a failed seal barrier poisons every handle and keeps 
         defer lease.close();
         try std.testing.expectError(error.OutcomeUnknown, other.beginTransaction());
     }
-    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
     defer reopened.close();
     try expectRedoDocument(&reopened, "acked", "one");
 }
@@ -44405,8 +44510,80 @@ test "lite commit sealing: a failed seal never credits a dead sealer's unsynced 
     try file.sealThrough(acked.sequence, acked.cut_generation);
 }
 
+test "lite encrypted pipelined index sync preserves a newer sealed peer group" {
+    try exerciseEncryptedPeerSeal(.sync);
+}
+
+test "lite encrypted pipelined writer appends again after a peer seals its group" {
+    try exerciseEncryptedPeerSeal(.append);
+}
+
+test "lite encrypted pipelined writer appends again before a peer seals its group" {
+    try exerciseEncryptedPeerSeal(.append_unsealed);
+}
+
+fn exerciseEncryptedPeerSeal(action: enum { sync, append, append_unsealed }) !void {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "late-sync.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, true);
+    const provider = ring.provider();
+    {
+        var created = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 64 * 1024);
+        created.close();
+    }
+    var old = try openPipelinedWithProviderForTest(path, provider);
+    defer old.close();
+    const first = try appendPipelinedForTest(&old, path, "first", "one");
+    const child = std.c.fork();
+    if (child == 0) {
+        var peer = openPipelinedWithProviderForTest(path, provider) catch std.c._exit(1);
+        const region = (peer.regionForInode() catch std.c._exit(2)) orelse std.c._exit(2);
+        region.reclaimLivenessAfterFork() catch std.c._exit(3);
+        const next = appendPipelinedForTest(&peer, path, "next", "two") catch std.c._exit(4);
+        if (action != .append_unsealed) peer.sealThrough(next.sequence, next.cut_generation) catch std.c._exit(5);
+        std.c._exit(0);
+    }
+    try std.testing.expect(child > 0);
+    try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
+    const latest = try sealedFrontierForTest(&old);
+    if (action != .append_unsealed) try std.testing.expectEqual(first.sequence + 1, latest.sequence);
+    switch (action) {
+        .sync => {
+            var lease = try lockWriterPathWithIo(a, io, path);
+            defer lease.close();
+            try old.sync();
+            try std.testing.expectEqual(latest, try sealedFrontierForTest(&old));
+        },
+        .append, .append_unsealed => {
+            const last = try appendPipelinedForTest(&old, path, "last", "three");
+            try old.sealThrough(last.sequence, last.cut_generation);
+            try std.testing.expectEqual(first.sequence + 2, last.sequence);
+        },
+    }
+    var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
+    defer reader.close();
+    try expectRedoDocument(&reader, "first", "one");
+    try expectRedoDocument(&reader, "next", "two");
+    if (action != .sync) try expectRedoDocument(&reader, "last", "three");
+}
+
 // §5.7: a fold seals every pipelined append before it replaces the log.
 test "lite commit sealing: a fold seals an adopted tail before replacing the log" {
+    try exercisePipelinedFold(false);
+}
+
+test "lite encrypted pipelined checkpoint folds an adopted tail" {
+    try exercisePipelinedFold(true);
+}
+
+fn exercisePipelinedFold(encrypted: bool) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -44414,15 +44591,19 @@ test "lite commit sealing: a fold seals an adopted tail before replacing the log
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "seal-fold.aflite");
     defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, encrypted);
+    const provider = if (encrypted) ring.provider() else null;
     {
-        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 64 * 1024);
         defer setup.close();
         try setup.putDocument("before", "zero");
     }
-    var writer = try openPipelinedForTest(path);
+    var writer = try openPipelinedWithProviderForTest(path, provider);
     defer writer.close();
     const pending = try appendPipelinedForTest(&writer, path, "folded", "one");
-    var folder = try openPipelinedForTest(path);
+    var folder = try openPipelinedWithProviderForTest(path, provider);
     defer folder.close();
     {
         var lease = try lockWriterPathWithIo(a, io, path);
@@ -44433,7 +44614,7 @@ test "lite commit sealing: a fold seals an adopted tail before replacing the log
     try std.testing.expect(region.sealState().sealed_sequence >= pending.sequence);
     try writer.sealThrough(pending.sequence, pending.cut_generation);
 
-    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
     defer reopened.close();
     try expectRedoDocument(&reopened, "folded", "one");
 }
@@ -44484,8 +44665,8 @@ const SealBoundary = enum {
 };
 
 /// The child process's part: it dies at `boundary`.
-fn crashAtSealBoundary(path: []const u8, boundary: SealBoundary) noreturn {
-    var peer = openPipelinedForTest(path) catch std.c._exit(1);
+fn crashAtSealBoundary(path: []const u8, boundary: SealBoundary, provider: ?FileKeyProvider) noreturn {
+    var peer = openPipelinedWithProviderForTest(path, provider) catch std.c._exit(1);
     const region = (peer.regionForInode() catch std.c._exit(2)) orelse std.c._exit(2);
     region.reclaimLivenessAfterFork() catch std.c._exit(3);
     switch (boundary) {
@@ -44533,6 +44714,14 @@ fn crashAtSealBoundary(path: []const u8, boundary: SealBoundary) noreturn {
 // survives, the file stays writable, and a later writer's commit and any
 // waiter whose records survived resolve.
 test "lite commit sealing: a writer killed at each boundary keeps every acknowledged commit" {
+    try exercisePipelineCrashBoundaries(false);
+}
+
+test "lite encrypted pipelined writer crashes preserve acknowledged commits" {
+    try exercisePipelineCrashBoundaries(true);
+}
+
+fn exercisePipelineCrashBoundaries(encrypted: bool) !void {
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -44541,12 +44730,16 @@ test "lite commit sealing: a writer killed at each boundary keeps every acknowle
         defer tmp.cleanup();
         const path = try testPath(a, tmp, "seal-boundary.aflite");
         defer a.free(path);
+        const key_path = try testPath(a, tmp, "keyring");
+        defer a.free(key_path);
+        var ring = try handoffTestKeyring(key_path, encrypted);
+        const provider = if (encrypted) ring.provider() else null;
         {
-            var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+            var setup = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 64 * 1024);
             defer setup.close();
             try setup.putDocument("before", "zero");
         }
-        var file = try openPipelinedForTest(path);
+        var file = try openPipelinedWithProviderForTest(path, provider);
         defer file.close();
         const acked = try appendPipelinedForTest(&file, path, "acked", "one");
         try file.sealThrough(acked.sequence, acked.cut_generation);
@@ -44559,7 +44752,7 @@ test "lite commit sealing: a writer killed at each boundary keeps every acknowle
             null;
 
         const child = std.c.fork();
-        if (child == 0) crashAtSealBoundary(path, boundary);
+        if (child == 0) crashAtSealBoundary(path, boundary, provider);
         try std.testing.expect(child > 0);
         try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
 
@@ -44580,13 +44773,13 @@ test "lite commit sealing: a writer killed at each boundary keeps every acknowle
             try std.testing.expectEqual(tail.sequence, region.readLogStateChecked().?.durable_sequence);
             try std.testing.expect(region.sealState().sealed_sequence >= tail.sequence);
         }
-        var next = try openPipelinedForTest(path);
+        var next = try openPipelinedWithProviderForTest(path, provider);
         defer next.close();
         const after = try appendPipelinedForTest(&next, path, "after", "three");
         try next.sealThrough(after.sequence, after.cut_generation);
         next.settleSealed();
 
-        var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+        var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = provider });
         defer reopened.close();
         expectRedoDocument(&reopened, "before", "zero") catch |err| {
             std.debug.print("boundary {s}\n", .{@tagName(boundary)});
@@ -45688,6 +45881,20 @@ test "lite encrypted native redo commits logical groups and verifies the cold du
 
 const CrashFixtureDamage = enum { none, sealed, appended };
 
+fn damageEncryptedRecordForTest(a: Allocator, io: std.Io, file: std.Io.File, offset: u64) !void {
+    var raw: [redo_log.header_len]u8 = undefined;
+    try std.testing.expectEqual(raw.len, try file.readPositionalAll(io, &raw, offset));
+    const header = redo_log.RecordHeader.decode(&raw);
+    const bytes = try a.alloc(u8, header.payload_len);
+    defer a.free(bytes);
+    try std.testing.expectEqual(bytes.len, try file.readPositionalAll(io, bytes, offset + raw.len));
+    // A structurally valid record with a matching CRC must still authenticate.
+    bytes[bytes.len - 1] ^= 1;
+    header.sealed(bytes).encode(&raw);
+    try file.writePositionalAll(io, bytes, offset + raw.len);
+    try file.writePositionalAll(io, &raw, offset);
+}
+
 fn stageEncryptedTailForTest(path: []const u8, provider: FileKeyProvider, damage: CrashFixtureDamage, acknowledged: u64) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -45711,17 +45918,7 @@ fn stageEncryptedTailForTest(path: []const u8, provider: FileKeyProvider, damage
         return;
     }
     const offset = writer.header.redoOffset() + if (damage == .sealed) @as(u64, 0) else redo.writer.last_record_start.?;
-    var raw: [redo_log.header_len]u8 = undefined;
-    try std.testing.expectEqual(raw.len, try writer.file.readPositionalAll(io, &raw, offset));
-    const header = redo_log.RecordHeader.decode(&raw);
-    const bytes = try a.alloc(u8, header.payload_len);
-    defer a.free(bytes);
-    try std.testing.expectEqual(bytes.len, try writer.file.readPositionalAll(io, bytes, offset + raw.len));
-    // A structurally valid record with a matching CRC must still authenticate.
-    bytes[bytes.len - 1] ^= 1;
-    header.sealed(bytes).encode(&raw);
-    try writer.file.writePositionalAll(io, bytes, offset + raw.len);
-    try writer.file.writePositionalAll(io, &raw, offset);
+    try damageEncryptedRecordForTest(a, io, writer.file, offset);
     if (damage == .appended) {
         try std.testing.expectError(error.InvalidEncryptedRedo, writer.sealAppendedTail());
         try std.testing.expect(!region.sealState().poisoned());

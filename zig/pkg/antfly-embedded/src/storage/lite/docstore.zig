@@ -7570,10 +7570,13 @@ pub const Store = struct {
         if (self.background_write_admission == null and !self.has_writer_admission.load(.acquire)) return false;
         if (self.file.pipelined_seal) return true;
         if (self.pipelined_seal_allowed == null) {
-            self.pipelined_seal_allowed = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |value|
-                !std.mem.eql(u8, std.mem.span(value), "0")
+            const setting: ?[]const u8 = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |v| std.mem.span(v) else null;
+            // Older encrypted writers cannot adopt a published, unsealed
+            // group. Enable sharing only after all writers have upgraded.
+            self.pipelined_seal_allowed = if (self.file.page_cipher != null)
+                std.mem.eql(u8, setting orelse "", "1")
             else
-                true;
+                !std.mem.eql(u8, setting orelse "", "0");
         }
         if (!self.pipelined_seal_allowed.?) return false;
         self.file.enablePipelinedSeal() catch return false;

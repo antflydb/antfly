@@ -1056,6 +1056,12 @@ fn readEncryptedPrefix(allocator: Allocator, file: File, io: Io, base_offset: u6
 /// and allocation failures propagate, so recovery cannot mistake them for
 /// evidence that the log should be cut.
 pub fn replayEncryptedAppendedTail(allocator: Allocator, file: File, io: Io, offset: u64, length: u64, generation: u64, ceiling: u64, floor: u64, covered: u64, cipher: *const FileCipher) !ReplayOutcome {
+    return visitEncryptedAppendedTail(allocator, file, io, offset, length, generation, ceiling, floor, covered, cipher, null, null);
+}
+
+/// Delivers each authenticated record to the caller while locating the end
+/// of the valid pending suffix. Offsets are relative to this scan.
+pub fn visitEncryptedAppendedTail(allocator: Allocator, file: File, io: Io, offset: u64, length: u64, generation: u64, ceiling: u64, floor: u64, covered: u64, cipher: *const FileCipher, on_record: ?Callback, ctx: ?*anyopaque) !ReplayOutcome {
     _ = try std.math.add(u64, offset, length);
     const scratch = try allocator.alloc(u8, @intCast(@min(length, 64 * 1024)));
     defer allocator.free(scratch);
@@ -1063,7 +1069,7 @@ pub fn replayEncryptedAppendedTail(allocator: Allocator, file: File, io: Io, off
         .scratch = scratch,
         .encrypted = .{ .cipher = cipher, .frontier = .{ .generation = generation, .sequence = ceiling, .end_offset = length }, .unsealed = true },
     };
-    return replayBoundedWithWindow(allocator, file, io, offset, length, floor, ceiling, covered, null, null, &window);
+    return replayBoundedWithWindow(allocator, file, io, offset, length, floor, ceiling, covered, on_record, ctx, &window);
 }
 
 const ReplayReadWindow = struct {
