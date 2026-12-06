@@ -25901,7 +25901,7 @@ pub const DataServer = struct {
         const root_ready = activated_version != 0;
         // Store identity must be able to bootstrap before a newly introduced
         // runtime-status envelope is activated. Advertise the dense-native
-        // capability only after metadata has durably selected the framed V16
+        // capability only after metadata has durably selected the framed V17
         // profile; the ordinary status heartbeat then upgrades this record and
         // participates in the separate dense-authority capability floor.
         // Key enrollment is immutable for a physical root. Read the prior
@@ -38585,6 +38585,7 @@ fn storeRegistrationVisible(
             store.reporter_incarnation != record.reporter_incarnation) continue;
         if (store.replica_root_incarnation != record.replica_root_incarnation) continue;
         if (!std.mem.eql(u8, &store.replica_root_public_key, &record.replica_root_public_key)) continue;
+        if (store.artifact_sources_protocol_version != record.artifact_sources_protocol_version) continue;
         if (store.native_generation_restore_version != record.native_generation_restore_version) continue;
         if (store.dense_native_storage_protocol_version != record.dense_native_storage_protocol_version) continue;
         if (store.relational_topology_protocol_version != record.relational_topology_protocol_version) continue;
@@ -47551,9 +47552,18 @@ fn consumerTests() type {
         }
 
         test "store capabilities fit each released metadata decoder" {
+            const manager = antfly.metadata.table_manager;
+            const current = @import("../metadata/topology_protocol.zig").current_version;
             for ([_][4]u16{
-                .{ 89, 2, 1, 2 },                                                                                                                                                                                                                                                                 .{ 91, 2, 1, 4 }, .{ 100, 2, 2, 4 },
-                .{ @import("../metadata/topology_protocol.zig").current_version, antfly.metadata.table_manager.relational_topology_protocol_version, antfly.metadata.table_manager.native_generation_restore_protocol_version, antfly.metadata.table_manager.artifact_sources_protocol_version },
+                .{ 89, 2, 1, 2 },
+                .{ 91, 2, 1, 4 },
+                .{ 100, 2, 2, 4 },
+                .{
+                    current,
+                    manager.relational_topology_protocol_version,
+                    manager.native_generation_restore_protocol_version,
+                    manager.artifact_sources_protocol_version,
+                },
             }) |case| {
                 const advertised = storeCapabilitiesForMetadata(case[0]);
                 try std.testing.expectEqual(case[1], advertised.relational);
@@ -47569,6 +47579,7 @@ fn consumerTests() type {
                 .role = "data",
                 .reporter_incarnation = 0x1234,
                 .replica_root_incarnation = 0x5678,
+                .artifact_sources_protocol_version = antfly.metadata.table_manager.artifact_sources_protocol_version,
                 .native_generation_restore_version = antfly.metadata.table_manager.native_generation_restore_protocol_version,
                 .dense_native_storage_protocol_version = antfly.metadata.table_manager.dense_native_storage_protocol_version,
             };
@@ -47581,6 +47592,9 @@ fn consumerTests() type {
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.dense_native_storage_protocol_version = antfly.metadata.table_manager.dense_native_storage_protocol_version;
             try std.testing.expect(storeRegistrationVisible(&.{committed}, expected));
+            committed.artifact_sources_protocol_version = 0;
+            try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
+            committed.artifact_sources_protocol_version = expected.artifact_sources_protocol_version;
             committed.replica_root_incarnation = 0x5679;
             try std.testing.expect(!storeRegistrationVisible(&.{committed}, expected));
             committed.replica_root_incarnation = expected.replica_root_incarnation;
@@ -47594,9 +47608,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(0));
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(12));
             try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(15));
+            try std.testing.expectEqual(@as(u16, 0), denseNativeCapabilityForRuntimeStatusVersion(16));
             try std.testing.expectEqual(
                 antfly.metadata.table_manager.dense_native_storage_protocol_version,
-                denseNativeCapabilityForRuntimeStatusVersion(16),
+                denseNativeCapabilityForRuntimeStatusVersion(17),
             );
         }
 
