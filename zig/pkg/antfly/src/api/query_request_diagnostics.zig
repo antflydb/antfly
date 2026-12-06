@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const contextual_operations = @import("contextual_operations.zig");
 const graph = @import("graph_request_diagnostics.zig");
 const query_contract = @import("antfly_local_sources").api_query_contract;
 const reranking = @import("antfly_reranking");
@@ -57,8 +58,9 @@ pub fn reset() void {
 
 /// A single response body for standalone, multi-query and serverless routes.
 /// Only literal field paths and messages leave request-owned storage.
-pub fn takeValidationErrorBody(alloc: std.mem.Allocator) !?[]u8 {
+fn takeValidationErrorBody(alloc: std.mem.Allocator, table_name: []const u8) !?[]u8 {
     const diagnostic = query_contract.takeValidationDiagnostic() orelse return null;
+    std.log.warn("public query validation failed table={s} pointer={s} reason={s}", .{ table_name, diagnostic.pointer, diagnostic.message });
     return try std.json.Stringify.valueAlloc(alloc, .{
         .@"error" = "invalid_query_request",
         .message = diagnostic.message,
@@ -71,13 +73,25 @@ pub fn takeValidationErrorBody(alloc: std.mem.Allocator) !?[]u8 {
 /// parsing runs. Recover its canonical field diagnostic only on that error path;
 /// successful queries incur no extra parse or allocation.
 pub fn validationErrorBodyForRequest(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8) !?[]u8 {
-    if (try takeValidationErrorBody(alloc)) |error_body| return error_body;
+    if (try takeValidationErrorBody(alloc, table_name)) |error_body| return error_body;
+    return recoverValidationErrorBody(alloc, table_name, body);
+}
+
+/// The global envelope can fail before the target table is known or a query
+/// diagnostic scope exists. Diagnose only this body (one line for NDJSON).
+pub fn invalidGlobalQueryResponse(alloc: std.mem.Allocator, body: []const u8) !contextual_operations.OwnedResponse {
+    if (try recoverValidationErrorBody(alloc, "", body)) |error_body|
+        return contextual_operations.jsonWithStatus(400, error_body, false);
+    return contextual_operations.textAlloc(alloc, 400, "invalid query request");
+}
+
+fn recoverValidationErrorBody(alloc: std.mem.Allocator, table_name: []const u8, body: []const u8) !?[]u8 {
     var context: Context = .{};
     const scope = Scope.init(&context);
     defer scope.deinit();
     var parsed = query_contract.parseQueryRequest(alloc, null, table_name, body) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return takeValidationErrorBody(alloc);
+        return takeValidationErrorBody(alloc, table_name);
     };
     defer parsed.deinit(alloc);
     return null;
