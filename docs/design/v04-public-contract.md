@@ -8,7 +8,7 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Lite upgrades from v0.3.x use a portable backup from the released writer. Restore into a new v0.4 file. Within the v0.4 file, redo records use the salted v2 header and checksum. [Lite upgrade procedure](../guides/lite.mdx#upgrading-lite)
 - Serverless exact-search continuations require state format 2. The signed cursor envelope remains `antfly-exact-v1`. A caller with expired or retired state can start a fresh search.
 - Retain Raft checkpoint and delta readers. A v0.3 host can skip catalog records during descriptor admission. It rewrites a replica's WAL only after opening that replica and validating its durable snapshot payload.
-- Retain document-facts root versions 3 through 9. Retention traverses roots referenced by immutable manifests to mark child pages before collection. A fresh root for the latest generation does not supersede an older retained manifest.
+- Serverless upgrade support starts at v0.3.x. Those releases wrote document-facts root versions 10 through 14. Read all five formats and reject roots 3 through 9. Retention follows each retained manifest to protect shared pages across generations.
 
 ## Standby
 
