@@ -208,6 +208,14 @@ authenticated frame ends the archive and must coincide with physical EOF.
 File size, frame lengths and the key ID are observable. Archive contents and
 the companion manifest require the archive key.
 
+For a portable server table that spans several ranges, the CLI streams one
+AFB2 file bundle into the encrypted frames. Its representation is
+`portable_shards` and its minimum AFB reader version is 9. The bundle holds
+the table manifest and one independently verifiable portable file per range.
+The manifest preserves range boundaries, shard IDs and artifact digests. A
+single-range portable export keeps its existing AFB payload and companion.
+Use `antfly restore --input` to restore the file bundle to a server table.
+
 Readers authenticate into private scratch before handing the AFB and companion
 to the existing validator. `backup rewrap` verifies and copies the original
 frames and wraps their archive key under the new recovery key. `backup rekey`

@@ -108,6 +108,8 @@ pub const VerifiedNativeManifest = struct {
     sha256: [Sha256.digest_length]u8,
 };
 
+pub const PortableShardFile = struct { path: []const u8, size: u64, digest: []const u8 };
+
 pub const PackOptions = struct {
     header_backup_id: [16]u8 = @as([16]u8, @splat(0)),
     backup_id: []const u8 = "",
@@ -117,6 +119,8 @@ pub const PackOptions = struct {
     capture: bundle.CaptureMode = .full,
     verified_trees: []const VerifiedNativeTree = &.{},
     verified_manifest: ?VerifiedNativeManifest = null,
+    /// Server portable shard files whose identities the table manifest declares.
+    portable_shards: []const PortableShardFile = &.{},
 };
 
 pub fn readManifestFromFile(
@@ -137,7 +141,15 @@ pub fn readManifestFromFileLimited(alloc: std.mem.Allocator, io: std.Io, source:
     const manifest_block = try reader.readBlock(alloc);
     defer alloc.free(manifest_block.payload);
     if (manifest_block.block_type != .bundle_manifest) return error.InvalidBackupManifest;
-    return try bundle.parseManifest(alloc, manifest_block.payload);
+    return parseFileManifest(alloc, header, manifest_block.payload);
+}
+
+fn parseFileManifest(alloc: std.mem.Allocator, header: backup_codec.FileHeader, bytes: []const u8) !bundle.ParsedManifest {
+    var parsed = try bundle.parseManifest(alloc, bytes);
+    errdefer parsed.deinit();
+    if (parsed.value.representation == .portable_shards and (header.table_count != 1 or
+        header.shard_count != parsed.value.objects.len - 1)) return error.InvalidBackupManifest;
+    return parsed;
 }
 
 /// Read and verify one included native object without extracting the archive.
@@ -150,7 +162,7 @@ pub fn readNativeObjectAlloc(
     path: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    if (manifest.representation != .native or manifest.mode != .full) return error.BackupArtifactFormatMismatch;
+    if (manifest.representation == .portable or manifest.mode != .full) return error.BackupArtifactFormatMismatch;
     const object = for (manifest.objects) |object| {
         if (std.mem.eql(u8, object.logical_path, path)) break object;
     } else return error.BackupArtifactMissing;
@@ -239,7 +251,9 @@ pub fn packNativeDirectoryToWriter(
 /// backup repository directory. An empty selection means the whole directory;
 /// otherwise only exact files and descendants of selected directories enter
 /// the manifest, preventing unrelated backups from leaking into one bundle.
-pub fn packNativePathsToWriter(
+pub const packNativePathsToWriter = packFilePathsToWriter;
+
+pub fn packFilePathsToWriter(
     alloc: std.mem.Allocator,
     io: std.Io,
     source_root: []const u8,
@@ -262,15 +276,19 @@ pub fn packNativePathsToWriter(
         .full => null,
         .delta => |base| base.manifest_sha256,
     };
-    for (selected_roots, 0..) |path, index| {
-        try bundle.validateRelativePath(path);
-        for (selected_roots[0..index]) |previous| {
-            if (std.mem.eql(u8, path, previous)) return error.InvalidBackupManifest;
+    const portable = options.portable_shards.len != 0;
+    if (portable and (selected_roots.len != 0 or options.verified_trees.len != 0)) return error.InvalidBackupManifest;
+    var files = if (portable) try collectPortableShardFiles(alloc, io, source_root, options) else native: {
+        for (selected_roots, 0..) |path, index| {
+            try bundle.validateRelativePath(path);
+            for (selected_roots[0..index]) |previous| {
+                if (std.mem.eql(u8, path, previous)) return error.InvalidBackupManifest;
+            }
         }
-    }
-    var native_inventory = try loadNativeDigestInventory(alloc, io, source_root, selected_roots);
-    defer native_inventory.deinit(alloc);
-    var files = try collectSourceFiles(alloc, io, source_root, selected_roots, &native_inventory);
+        var native_inventory = try loadNativeDigestInventory(alloc, io, source_root, selected_roots);
+        defer native_inventory.deinit(alloc);
+        break :native try collectSourceFiles(alloc, io, source_root, selected_roots, &native_inventory);
+    };
     defer {
         for (files.items) |*file| file.deinit(alloc);
         files.deinit(alloc);
@@ -290,7 +308,7 @@ pub fn packNativePathsToWriter(
     for (files.items, 0..) |*file, index| {
         objects[index] = .{
             .logical_path = file.logical_path,
-            .role = "native_file",
+            .role = if (!portable) "native_file" else if (std.mem.eql(u8, file.logical_path, options.verified_manifest.?.path)) "table_manifest" else "portable_shard",
             .size_bytes = file.size_bytes,
             .sha256 = &file.sha256_hex,
         };
@@ -320,6 +338,16 @@ pub fn packNativePathsToWriter(
             if (source_blobs.items[unique_len - 1].size_bytes != candidate.size_bytes or
                 source_blobs.items[unique_len - 1].included != candidate.included)
                 return error.InvalidBackupManifest;
+            // Only one copy is emitted. Check the remaining source paths too
+            // so a damaged repository shard cannot hide behind deduplication.
+            if (portable) {
+                const duplicate = files.items[candidate.source_index];
+                const file = try openBundleSource(io, source_root, duplicate.logical_path);
+                defer file.close(io);
+                var hash = Sha256.init(.{});
+                try @import("../api/backups.zig").hashFileContents(io, file, duplicate.stat, &hash);
+                if (!std.mem.eql(u8, &hash.finalResult(), &candidate.sha256)) return error.BackupArtifactIntegrityMismatch;
+            }
             continue;
         }
         source_blobs.items[unique_len] = candidate;
@@ -340,11 +368,11 @@ pub fn packNativePathsToWriter(
     const manifest_bytes = try bundle.encodeManifestAlloc(alloc, .{
         .backup_id = options.backup_id,
         .table_name = options.table_name,
-        .representation = .native,
+        .representation = if (portable) .portable_shards else .native,
         .mode = snapshot_mode,
         .parent_manifest_sha256 = parent_manifest_sha256,
         .created_at_unix_ns = options.created_at_unix_ns,
-        .compatibility = .{ .storage_engine = options.storage_engine },
+        .compatibility = .{ .storage_engine = if (portable) "" else options.storage_engine, .min_afb_reader = if (portable) bundle.portable_shards_reader_version else bundle.base_afb_reader_version },
         .objects = objects,
         .blobs = blobs,
     });
@@ -357,7 +385,7 @@ pub fn packNativePathsToWriter(
         .created_at_ns = options.created_at_unix_ns,
         .backup_id = options.header_backup_id,
         .table_count = 1,
-        .shard_count = 1,
+        .shard_count = if (portable) @intCast(options.portable_shards.len) else 1,
     });
     try out.block(.bundle_manifest, manifest_bytes);
 
@@ -392,12 +420,7 @@ pub fn packNativePathsToWriter(
         defer alloc.free(header_payload);
         try out.block(.blob_header, header_payload);
 
-        const absolute_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ source_root, source.logical_path });
-        defer alloc.free(absolute_path);
-        var file = if (std.fs.path.isAbsolute(absolute_path))
-            try std.Io.Dir.openFileAbsolute(io, absolute_path, .{})
-        else
-            try std.Io.Dir.cwd().openFile(io, absolute_path, .{});
+        const file = try openBundleSource(io, source_root, source.logical_path);
         defer file.close(io);
         var offset: u64 = 0;
         var emitted_hasher = Sha256.init(.{});
@@ -425,6 +448,59 @@ pub fn packNativePathsToWriter(
         .footer_payload_size = footer.len,
     });
     try sink.writeAll(&trailer);
+}
+
+fn openBundleSource(io: std.Io, root: []const u8, relative: []const u8) !std.Io.File {
+    try bundle.validateRelativePath(relative);
+    var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var parts = std.mem.splitScalar(u8, relative, '/');
+    var part = parts.next().?;
+    while (parts.next()) |next| {
+        const child = try dir.openDir(io, part, .{ .follow_symlinks = false });
+        dir.close(io);
+        dir = child;
+        part = next;
+    }
+    return dir.openFile(io, part, .{ .follow_symlinks = false, .allow_directory = false });
+}
+
+// A portable server manifest already holds the SHA-256 of each shard. Open
+// only its named files and verify the digest as the archive sink consumes them.
+fn collectPortableShardFiles(alloc: std.mem.Allocator, io: std.Io, root: []const u8, options: PackOptions) !std.ArrayListUnmanaged(SourceFile) {
+    const metadata = options.verified_manifest orelse return error.InvalidBackupManifest;
+    if (options.capture != .full or options.portable_shards.len < 2 or options.portable_shards.len >= bundle.max_objects)
+        return error.InvalidBackupManifest;
+    var files = std.ArrayListUnmanaged(SourceFile).empty;
+    errdefer {
+        for (files.items) |*file| file.deinit(alloc);
+        files.deinit(alloc);
+    }
+    try files.ensureTotalCapacity(alloc, options.portable_shards.len + 1);
+    for (0..options.portable_shards.len + 1) |i| {
+        const shard = if (i == 0) null else options.portable_shards[i - 1];
+        const path = if (shard) |entry| entry.path else metadata.path;
+        var digest = metadata.sha256;
+        if (shard) |entry| {
+            try bundle.validateSha256(entry.digest);
+            _ = try std.fmt.hexToBytes(&digest, entry.digest);
+        }
+        const file = try openBundleSource(io, root, path);
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.UnsupportedFileType;
+        if (shard) |entry| if (stat.size != entry.size) return error.BackupArtifactIntegrityMismatch;
+        files.appendAssumeCapacity(.{ .logical_path = try alloc.dupe(u8, path), .size_bytes = stat.size, .sha256 = digest, .sha256_hex = std.fmt.bytesToHex(digest, .lower), .stat = stat });
+    }
+    std.mem.sort(SourceFile, files.items, {}, struct {
+        fn less(_: void, a: SourceFile, b: SourceFile) bool {
+            return std.mem.lessThan(u8, a.logical_path, b.logical_path);
+        }
+    }.less);
+    for (files.items[1..], files.items[0 .. files.items.len - 1]) |file, previous| {
+        if (std.mem.eql(u8, file.logical_path, previous.logical_path)) return error.InvalidBackupManifest;
+    }
+    return files;
 }
 
 fn sourceFileLowerBound(files: []const SourceFile, key: []const u8) usize {
@@ -722,10 +798,10 @@ fn extractNativeFileToStagingDirectoryOptions(alloc: std.mem.Allocator, io: std.
     const manifest_block = try reader.readBlock(alloc);
     defer alloc.free(manifest_block.payload);
     if (manifest_block.block_type != .bundle_manifest) return error.InvalidBackupManifest;
-    var parsed_manifest = try bundle.parseManifest(alloc, manifest_block.payload);
+    var parsed_manifest = try parseFileManifest(alloc, header, manifest_block.payload);
     defer parsed_manifest.deinit();
     try bundle.validateReadablePayloadFeatures(parsed_manifest.value);
-    if (parsed_manifest.value.representation != .native)
+    if (parsed_manifest.value.representation == .portable)
         return error.BackupArtifactFormatMismatch;
     switch (parsed_manifest.value.mode) {
         .full => if (base != null) return error.UnexpectedBackupBase,
@@ -974,6 +1050,54 @@ fn pathExists(io: std.Io, path: []const u8) bool {
         std.Io.Dir.cwd().openDir(io, path, .{}) catch return false;
     dir.close(io);
     return true;
+}
+
+test "AFB2 portable shard export verifies every deduplicated source and seals the reader floor" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const contents = "identical empty shard";
+    const meta = "table metadata";
+    try tmp.dir.writeFile(io, .{ .sub_path = "test-metadata.json", .data = meta });
+    var meta_hash: [32]u8 = undefined;
+    var shard_hash: [32]u8 = undefined;
+    Sha256.hash(meta, &meta_hash, .{});
+    Sha256.hash(contents, &shard_hash, .{});
+    const digest = std.fmt.bytesToHex(shard_hash, .lower);
+    var shards: [2]PortableShardFile = undefined;
+    for ([_][]const u8{ "first.afb", "second.afb" }, &shards) |name, *entry| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = contents });
+        entry.* = .{ .path = name, .size = contents.len, .digest = &digest };
+    }
+    const opts: PackOptions = .{ .backup_id = "test", .table_name = "docs", .portable_shards = &shards, .verified_manifest = .{ .path = "test-metadata.json", .sha256 = meta_hash } };
+    const file = try tmp.dir.createFile(io, "packed", .{ .read = true });
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    try packFilePathsToWriter(a, io, root, &.{}, &writer.interface, opts);
+    try writer.end();
+    var manifest = try readManifestFromFile(a, io, file, (try file.stat(io)).size);
+    defer manifest.deinit();
+    try std.testing.expectEqual(bundle.Representation.portable_shards, manifest.value.representation);
+    try std.testing.expectEqual(bundle.portable_shards_reader_version, manifest.value.compatibility.min_afb_reader);
+    try std.testing.expectEqual(@as(usize, 2), manifest.value.blobs.len);
+    try std.testing.expectEqual(@as(usize, 3), manifest.value.objects.len);
+    var underdeclared = manifest.value;
+    underdeclared.compatibility.min_afb_reader -= 1;
+    try std.testing.expectError(error.InvalidBackupManifest, bundle.validateManifest(underdeclared));
+    for (shards) |entry| {
+        try tmp.dir.writeFile(io, .{ .sub_path = entry.path, .data = "X" ++ contents[1..] });
+        var sink: std.Io.Writer.Allocating = .init(a);
+        defer sink.deinit();
+        if (packFilePathsToWriter(a, io, root, &.{}, &sink.writer, opts)) return error.TestUnexpectedResult else |err| switch (err) {
+            error.BackupArtifactIntegrityMismatch, error.SourceFileChanged => {},
+            else => return err,
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = entry.path, .data = contents });
+    }
 }
 
 test "AFB2 native directory round trips through staged extraction" {

@@ -4,8 +4,9 @@
 creating a table, connecting to a server, fetching media, rendering helpers, or
 running producers. Input detection uses bytes, so the filename suffix is not
 significant. Supported sources are closed/stable Lite databases, full portable
-AFB1/AFB2 archives, and supported full native AFB2 table archives, including
-multiple shards. Deltas require a base and are not admitted by this interface.
+AFB1/AFB2 archives, and full AFB2 server table bundles containing native or
+portable shards. For a portable shard bundle, inspection checks each file against the table
+manifest and scans all ranges under one logical-byte budget. Deltas require a base and are not admitted by this interface.
 
 ```sh
 antfly backup inspect --input snapshot.aflite \

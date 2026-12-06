@@ -393,8 +393,7 @@ fn writeBundleFromLocalBackup(
     // physical identity. Preserve that identity in the bundle; a logical name
     // can change after capture and is not an artifact format check.
 
-    if (manifest.format == .portable) {
-        if (manifest.shards.len != 1) return error.UnsupportedMultiRangeTable;
+    if (manifest.format == .portable and manifest.shards.len == 1) {
         const source_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ backup_root, manifest.shards[0].snapshot_path });
         defer allocator.free(source_path);
         if (keyring_path) |keyring| {
@@ -411,11 +410,18 @@ fn writeBundleFromLocalBackup(
     defer selected.deinit(allocator);
     const metadata_path = try std.fmt.allocPrint(allocator, "{s}-metadata.json", .{backup_id});
     defer allocator.free(metadata_path);
-    try selected.append(allocator, metadata_path);
-    const verified_trees = try allocator.alloc(backup_bundle_io.VerifiedNativeTree, manifest.shards.len);
+    if (manifest.format == .native) try selected.append(allocator, metadata_path);
+    const verified_trees = try allocator.alloc(backup_bundle_io.VerifiedNativeTree, if (manifest.format == .native) manifest.shards.len else 0);
     defer allocator.free(verified_trees);
-    for (manifest.shards, verified_trees) |shard, *verified| {
+    const portable_files = try allocator.alloc(backup_bundle_io.PortableShardFile, if (manifest.format == .portable) manifest.shards.len else 0);
+    defer allocator.free(portable_files);
+    for (manifest.shards, 0..) |shard, index| {
+        if (manifest.format == .portable) {
+            portable_files[index] = .{ .path = shard.snapshot_path, .size = shard.artifact_size_bytes, .digest = shard.artifact_sha256 };
+            continue;
+        }
         try selected.append(allocator, shard.snapshot_path);
+        const verified = &verified_trees[index];
         const path = try std.fs.path.join(allocator, &.{ backup_root, shard.snapshot_path });
         defer allocator.free(path);
         var identity = std.crypto.hash.sha2.Sha256.init(.{});
@@ -439,13 +445,13 @@ fn writeBundleFromLocalBackup(
     else
         null;
     defer if (sealer) |*cipher| cipher.deinit(allocator);
-    try backup_bundle_io.packNativePathsToWriter(
+    try backup_bundle_io.packFilePathsToWriter(
         allocator,
         io,
         backup_root,
         selected.items,
         if (sealer) |*cipher| &cipher.interface else &writer.interface,
-        .{ .backup_id = backup_id, .table_name = manifest.table_name, .verified_trees = verified_trees, .verified_manifest = .{ .path = metadata_path, .sha256 = manifest_digest } },
+        .{ .backup_id = backup_id, .table_name = manifest.table_name, .verified_trees = verified_trees, .portable_shards = portable_files, .verified_manifest = .{ .path = metadata_path, .sha256 = manifest_digest } },
     );
     if (sealer) |*cipher| try cipher.finish();
     try writer.end();

@@ -202,19 +202,18 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         const header = try framing.readHeader();
         if (header.table_count != 1) return error.InvalidBackupRequest;
         report.format_version = header.format_version;
-        var native = false;
+        var file_bundle = false;
         if (header.format_version == backup_codec.format_version) {
             const max_block_bytes = std.math.cast(usize, options.max_expanded_bytes) orelse std.math.maxInt(usize);
             var root = try backup_bundle_io.readManifestFromFileLimited(allocator, io, source, initial.size, max_block_bytes);
             defer root.deinit();
             if (root.value.mode != .full) return error.BackupBaseRequired;
             try backup_bundle.validateReadablePayloadFeatures(root.value);
-            // Native extraction can retain both blob and materialized copies;
-            // reserve half the budget for that overlap and portable scanning.
-            native = root.value.representation == .native;
-            try backup_bundle.validatePreparationSizeLimit(root.value, if (native) options.max_expanded_bytes / 2 else options.max_expanded_bytes);
-            if (native) {
-                report.format = "native";
+            // File bundles materialize logical objects alongside included blobs.
+            file_bundle = root.value.representation != .portable;
+            try backup_bundle.validatePreparationSizeLimit(root.value, options.max_expanded_bytes);
+            if (file_bundle) {
+                report.format = if (root.value.representation == .native) "native" else "portable";
                 // Extraction keeps included blobs and materialized objects.
                 // Charge both before allowing exports of any shard.
                 for (root.value.objects) |object| try stores.reserveExpansion(object.size_bytes);
@@ -225,7 +224,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
                 try backup_bundle_io.extractNativeFileToStagingDirectoryCancellableLimited(allocator, io, source, initial.size, scratch, options.cancellation, max_block_bytes);
                 var manifest = try backups_api.readManifest(allocator, scratch, root.value.backup_id);
                 defer manifest.deinit(allocator);
-                if (manifest.format != .native or !std.mem.eql(u8, manifest.table_name, root.value.table_name)) return error.BackupArtifactFormatMismatch;
+                try validateBundledTable(allocator, root.value, &manifest);
                 if (hasActiveMigration(&manifest)) report.restore_blocker = "unsupported_schema_migration";
                 // The table manifest is executable metadata as well as the
                 // per-shard catalogs. Inspect it independently before all shards.
@@ -239,13 +238,19 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
                     try backups_api.validateArtifactRelativePath(shard.snapshot_path);
                     const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ scratch, shard.snapshot_path }, 0);
                     defer allocator.free(path);
+                    if (manifest.format == .portable) {
+                        const file = try openInputFile(io, path);
+                        defer file.close(io);
+                        try stores.inspectFile(file, shard.artifact_size_bytes, .{ .indexes_json = manifest.indexes_json });
+                        continue;
+                    }
                     var store = try @import("../docstore.zig").DocStore.open(allocator, path, .{ .read_only = true });
                     defer store.close();
                     try stores.inspect(&store, .{ .indexes_json = manifest.indexes_json });
                 }
             }
         }
-        if (!native) {
+        if (!file_bundle) {
             report.format = "portable";
             var catalog_digest: ?preflight.Digest = null;
             var companion = try readPortableCompanion(allocator, input_path, &catalog_digest);
@@ -341,6 +346,10 @@ pub const StoreInspection = struct {
         try writer.end();
         const size = (try file.stat(self.io)).size;
         try self.reserveExpansion(size * 2);
+        try self.inspectFile(file, size, catalogs);
+    }
+
+    fn inspectFile(self: *StoreInspection, file: std.Io.File, size: u64, catalogs: InspectionCatalogs) !void {
         var normalized = self.options;
         normalized.max_input_bytes = size;
         normalized.max_expanded_bytes = self.remaining_logical_bytes;
@@ -622,8 +631,18 @@ fn stageAfbRestoreBackupWithOptions(
     if (root_manifest.value.mode != .full) return error.BackupBaseRequired;
     try backup_bundle.validateReadablePayloadFeatures(root_manifest.value);
     try backup_bundle.validatePreparationSizeLimit(root_manifest.value, options.max_prepared_bytes);
-    if (root_manifest.value.representation == .native) {
-        return try stageNativeAfbRestoreBackup(
+    if (root_manifest.value.representation == .portable_shards) {
+        var remaining = options.max_prepared_bytes;
+        // Charge the actual overlap: deduplicated blobs are extracted once
+        // but each referenced path gets its own materialized file.
+        for (root_manifest.value.objects) |object| remaining -= object.size_bytes;
+        for (root_manifest.value.blobs) |blob| if (blob.included) {
+            if (blob.logical_size_bytes > remaining) return error.BackupExpansionLimitExceeded;
+            remaining -= blob.logical_size_bytes;
+        };
+    }
+    if (root_manifest.value.representation != .portable) {
+        return try stageFileBundleRestore(
             allocator,
             io,
             source,
@@ -633,6 +652,7 @@ fn stageAfbRestoreBackupWithOptions(
             location_uri,
             root_manifest.value,
             options.staging_dir,
+            options.max_prepared_bytes,
         );
     }
 
@@ -720,14 +740,7 @@ fn stagePortableFile(
     defer freeManifest(allocator, manifest);
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
-    switch (location) {
-        .file => |root| {
-            const destination = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, snapshot_path });
-            defer allocator.free(destination);
-            try backups_api.copyFileAbsoluteWithIoOptions(io, scratch, destination, .durable);
-        },
-        .remote => |*store| try store.writeFile(allocator, io, snapshot_path, scratch, "application/vnd.antfly.backup", .none),
-    }
+    try publishPortableShard(allocator, io, &location, snapshot_path, scratch, &manifest.shards[0]);
     try backups_api.writeManifestToLocation(allocator, &location, &manifest);
     return .{
         .backup_id = try allocator.dupe(u8, portable_backup_id),
@@ -735,6 +748,30 @@ fn stagePortableFile(
         .snapshot_path = snapshot_path,
         .table_name = try allocator.dupe(u8, table_name),
     };
+}
+
+fn publishPortableShard(allocator: std.mem.Allocator, io: std.Io, location: *backups_api.BackupLocation, snapshot_path: []const u8, scratch: []const u8, shard: *const backups_api.ShardSnapshot) !void {
+    switch (location.*) {
+        .file => |root| {
+            const destination = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, snapshot_path });
+            defer allocator.free(destination);
+            var staged = try @import("../../common/backup_files.zig").StagedOutput.create(allocator, io, destination);
+            defer staged.deinit(allocator, io);
+            const input = try openInputFile(io, scratch);
+            defer input.close(io);
+            var source = input.reader(io, &.{});
+            var buffer: [64 * 1024]u8 = undefined;
+            var writer = staged.file.writer(io, &buffer);
+            const copied = try writer.interface.sendFileAll(&source, .unlimited);
+            if (copied != shard.artifact_size_bytes) return error.SourceFileChanged;
+            try writer.end();
+            staged.publish(io) catch |err| switch (err) {
+                error.PathAlreadyExists => try backups_api.verifyShardArtifactIntegrity(allocator, io, .portable, destination, shard),
+                else => return err,
+            };
+        },
+        .remote => |*store| try store.writeFile(allocator, io, snapshot_path, scratch, "application/vnd.antfly.backup", .none),
+    }
 }
 
 /// Read a companion once. The caller must verify its declared artifact
@@ -805,7 +842,37 @@ fn rebasePortableCompanion(
     shard.snapshot_path = owned_path;
 }
 
-fn stageNativeAfbRestoreBackup(
+// The outer inventory is immutable and sorted by path. Bind every declared
+// shard to its object before inspection or destination writes.
+fn validateBundledTable(alloc: std.mem.Allocator, root: backup_bundle.Manifest, table: *const backups_api.TableBackupManifest) !void {
+    if (!std.mem.eql(u8, table.table_name, root.table_name)) return error.BackupArtifactFormatMismatch;
+    if (root.representation == .native) {
+        if (table.format != .native) return error.BackupArtifactFormatMismatch;
+        return;
+    }
+    if (root.representation != .portable_shards or table.format != .portable or
+        table.shards.len < 2 or root.objects.len != table.shards.len + 1)
+        return error.BackupArtifactFormatMismatch;
+    const metadata_path = try std.fmt.allocPrint(alloc, "{s}-metadata.json", .{root.backup_id});
+    defer alloc.free(metadata_path);
+    for (table.shards) |shard| {
+        var low: usize = 0;
+        var high = root.objects.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (std.mem.lessThan(u8, root.objects[mid].logical_path, shard.snapshot_path)) low = mid + 1 else high = mid;
+        }
+        if (low == root.objects.len) return error.BackupArtifactMissing;
+        const obj = root.objects[low];
+        if (!std.mem.eql(u8, obj.logical_path, shard.snapshot_path) or !std.mem.eql(u8, obj.role, "portable_shard") or
+            obj.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, obj.sha256, shard.artifact_sha256))
+            return error.BackupArtifactIntegrityMismatch;
+    }
+    for (root.objects) |obj| if (std.mem.eql(u8, obj.logical_path, metadata_path) and std.mem.eql(u8, obj.role, "table_manifest")) return;
+    return error.BackupArtifactMissing;
+}
+
+fn stageFileBundleRestore(
     allocator: Allocator,
     io: std.Io,
     source: std.Io.File,
@@ -815,6 +882,7 @@ fn stageNativeAfbRestoreBackup(
     location_uri: []const u8,
     root_manifest: backup_bundle.Manifest,
     scratch_dir: ?[]const u8,
+    max_prepared_bytes: u64,
 ) !StagedRestore {
     if (root_manifest.mode != .full or root_manifest.backup_id.len == 0 or root_manifest.table_name.len == 0)
         return error.BackupArtifactFormatMismatch;
@@ -831,34 +899,36 @@ fn stageNativeAfbRestoreBackup(
         defer allocator.free(bytes);
         var embedded = try backups_api.parseTableBackupManifest(allocator, bytes, root_manifest.backup_id);
         defer embedded.deinit(allocator);
-        if (embedded.format != .native or !std.mem.eql(u8, embedded.table_name, root_manifest.table_name))
-            return error.BackupArtifactFormatMismatch;
+        try validateBundledTable(allocator, root_manifest, &embedded);
         if (!backups_api.localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
         if (hasActiveMigration(&embedded)) return error.UnsupportedBackupMigrationState;
     }
     const staging_root = try temporaryPreparationPathIn(allocator, io, "antfly-afb2-", "", scratch_dir);
     defer allocator.free(staging_root);
     defer std.Io.Dir.cwd().deleteTree(io, staging_root) catch {};
-    try backup_bundle_io.extractNativeFileToStagingDirectory(allocator, io, source, initial_stat.size, staging_root);
+    try backup_bundle_io.extractNativeFileToStagingDirectoryCancellableLimited(allocator, io, source, initial_stat.size, staging_root, .none, std.math.cast(usize, max_prepared_bytes) orelse std.math.maxInt(usize));
 
     var source_manifest = try backups_api.readManifest(allocator, staging_root, root_manifest.backup_id);
     defer source_manifest.deinit(allocator);
-    if (source_manifest.format != .native or !std.mem.eql(u8, source_manifest.table_name, root_manifest.table_name))
-        return error.BackupArtifactFormatMismatch;
+    try validateBundledTable(allocator, root_manifest, &source_manifest);
 
     if (!backups_api.localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
     if (hasActiveMigration(&source_manifest)) return error.UnsupportedBackupMigrationState;
+    if (source_manifest.format == .portable) {
+        var remaining = max_prepared_bytes;
+        for (source_manifest.shards) |shard| {
+            const path = try std.fs.path.join(allocator, &.{ staging_root, shard.snapshot_path });
+            defer allocator.free(path);
+            const file = try openInputFile(io, path);
+            defer file.close(io);
+            remaining -= try portable_backup.validatedPortableLogicalBytes(allocator, io, file, .{ .max_input_bytes = shard.artifact_size_bytes, .max_logical_bytes = remaining });
+        }
+    }
     var location = try backups_api.openBackupLocation(allocator, location_uri);
     defer location.deinit(allocator);
     // Server manifests name immutable artifact generations independently of
     // their public backup ID. Extraction validates every archive path; validate
     // manifest references too, then rebase copies into this staging repository.
-    for (source_manifest.shards) |shard| {
-        try backups_api.validateArtifactRelativePath(shard.snapshot_path);
-        const extracted_shard = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ staging_root, shard.snapshot_path });
-        defer allocator.free(extracted_shard);
-        try backups_api.copyDirectoryToLocation(allocator, &location, source_manifest.backup_id, shard.group_id, extracted_shard);
-    }
     var target_manifest = try backups_api.deriveRestoreManifestForTargetTable(
         allocator,
         source_manifest,
@@ -866,7 +936,17 @@ fn stageNativeAfbRestoreBackup(
     );
     defer target_manifest.deinit(allocator);
     for (@constCast(target_manifest.shards)) |*shard| {
-        const staged_path = try backups_api.shardSnapshotRelPath(allocator, target_manifest.backup_id, shard.group_id);
+        const extracted_shard = try std.fs.path.join(allocator, &.{ staging_root, shard.snapshot_path });
+        defer allocator.free(extracted_shard);
+        const staged_path = if (source_manifest.format == .portable) path: {
+            const relative = try std.fmt.allocPrint(allocator, "{s}/groups/{d}-{s}.afb", .{ target_manifest.backup_id, shard.group_id, shard.artifact_sha256 });
+            errdefer allocator.free(relative);
+            try publishPortableShard(allocator, io, &location, relative, extracted_shard, shard);
+            break :path relative;
+        } else path: {
+            try backups_api.copyDirectoryToLocation(allocator, &location, source_manifest.backup_id, shard.group_id, extracted_shard);
+            break :path try backups_api.shardSnapshotRelPath(allocator, target_manifest.backup_id, shard.group_id);
+        };
         allocator.free(@constCast(shard.snapshot_path));
         shard.snapshot_path = staged_path;
     }
@@ -2481,7 +2561,7 @@ test "lite restore staging rejects same-size native source changes since admissi
     const location = try std.fmt.allocPrint(alloc, "file://{s}/never-created", .{root});
     defer alloc.free(location);
     // Stale admission must be rejected before any payload decoding or output.
-    try std.testing.expectError(error.SourceFileChanged, stageNativeAfbRestoreBackup(
+    try std.testing.expectError(error.SourceFileChanged, stageFileBundleRestore(
         alloc,
         io,
         source,
@@ -2491,6 +2571,7 @@ test "lite restore staging rejects same-size native source changes since admissi
         location,
         .{ .representation = .native, .backup_id = "test", .table_name = "docs" },
         null,
+        std.math.maxInt(u64),
     ));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-created", .{}));
 }

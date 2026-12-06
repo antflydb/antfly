@@ -3063,7 +3063,11 @@ pub fn checkArtifactDocumentLimit(alloc: Allocator, payload: []const u8, max_byt
 /// This validates the portable format, not destination/model/media eligibility.
 /// Validate a pinned file without replaying its blocks through a visitor.
 pub fn validatePortableFileWithLimits(alloc: Allocator, io: std.Io, file: std.Io.File, options: FileInspectionOptions) !void {
-    _ = try inspectPortableFile(alloc, io, file, options, {}, null);
+    _ = try validatedPortableLogicalBytes(alloc, io, file, options);
+}
+
+pub fn validatedPortableLogicalBytes(alloc: Allocator, io: std.Io, file: std.Io.File, options: FileInspectionOptions) !u64 {
+    return (try inspectPortableFile(alloc, io, file, options, {}, null)).logical_bytes;
 }
 
 pub fn inspectPortableFileBlocks(
