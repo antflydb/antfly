@@ -15,6 +15,7 @@
 
 """Cold recovery with independent keys and opt-in encrypted macOS volumes."""
 
+import hashlib
 import json
 import os
 import plistlib
@@ -168,6 +169,54 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     cli(*source, "batch", db, "--file", batch)
     cli(*source, "snapshot", db, "--out", snapshot)
     cli(*source, "backup", db, "--out", archive, "--keyring", archive_key)
+
+    def verify_archive(path, keys):
+        report = json.loads(
+            cli(
+                "--no-agent", "backup", "verify", "--input", path, "--keyring", keys
+            ).stdout
+        )
+        assert report["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert report["size_bytes"] == path.stat().st_size
+        assert report["payload_bytes"] > 0
+        return report
+
+    before = verify_archive(archive, archive_key)
+    assert before["wrapping_key_id"] == "archive"
+    for action in ("rewrap", "rekey"):
+        output = tmp_path / f"{action}.afe"
+        cli(
+            "--no-agent",
+            "backup",
+            action,
+            "--input",
+            archive,
+            "--out",
+            output,
+            "--keyring",
+            archive_key,
+            "--new-keyring",
+            recovery,
+        )
+        after = verify_archive(output, recovery)
+        assert after["wrapping_key_id"] == "recovery"
+        assert (after["stream_id"] == before["stream_id"]) == (action == "rewrap")
+        assert after["sha256"] != before["sha256"]
+    damaged = tmp_path / "trailing.afe"
+    damaged.write_bytes(archive.read_bytes() + b"X")
+    for invalid, keys in ((damaged, archive_key), (archive, recovery)):
+        failed = cli(
+            "--no-agent",
+            "backup",
+            "verify",
+            "--input",
+            invalid,
+            "--keyring",
+            keys,
+            check=False,
+        )
+        assert failed.returncode != 0
+        assert b"wrapping_key_id" not in failed.stdout
     for artifact in (db, snapshot, archive):
         assert marker.encode() not in artifact.read_bytes()
     inspect = (

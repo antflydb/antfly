@@ -77,6 +77,28 @@ inner source and companion identities. A missing keyring argument produces
 an incomplete report with `backup_key_required`. Damaged authenticated data
 or a wrong key produces `encrypted_input_invalid`.
 
+### Verify a retained encrypted archive
+
+Run this check under the recovery identity for each retained copy.
+
+```sh
+antfly backup verify --input snapshot.afe --keyring /run/keys/recovery.json
+```
+
+The command reads the ciphertext once, authenticates the key envelope,
+companion manifest, every data frame, the terminal frame and physical EOF.
+It writes no decrypted files. On success its JSON records the ciphertext
+SHA-256 and size, authenticated stream ID and wrapping key ID, and the
+manifest and payload byte counts. Rewrapping changes the ciphertext digest
+and preserves the stream ID. Rekeying generates a new stream ID. Record the
+result with the storage object's version or immutable location when assessing
+which retained copies still require an old key. Use a restore drill to
+verify engine and destination compatibility.
+
+The default input limit is 64 GiB and the default combined manifest and
+payload limit is 128 GiB. Use `--max-input-bytes` and `--max-expanded-bytes`
+to select limits for the archive being checked.
+
 ## Report version 1
 
 - `report_version` and `inspector_version` identify the contract and analysis.

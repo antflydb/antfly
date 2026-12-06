@@ -163,6 +163,30 @@ pub fn runInspect(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     try cli.output.writeJsonArtifact(allocator, io, json);
 }
 
+pub fn runVerify(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    const opts = parseInspectArgs(args) catch cli.argumentError("invalid backup verify arguments; use antfly backup verify --help", .{});
+    if (opts.help) {
+        cli.output.notice("usage: antfly backup verify --input FILE.afe --keyring FILE [--max-input-bytes N] [--max-expanded-bytes N]\n", .{});
+        return;
+    }
+    if (opts.input_path == null or opts.keyring == null or opts.max_input_bytes == 0 or opts.max_expanded_bytes == 0 or
+        opts.staging_dir != null or opts.destination_capabilities != null or opts.file_keyring != null)
+        cli.argumentError("backup verify requires an encrypted archive, its keyring and positive size limits; use antfly backup verify --help", .{});
+    const result = try encrypted.verify(allocator, io, opts.input_path.?, opts.keyring.?, opts.max_input_bytes, opts.max_expanded_bytes);
+    defer result.archive.deinit(allocator);
+    const json = try std.json.Stringify.valueAlloc(allocator, .{
+        .format = "afe",
+        .size_bytes = result.size_bytes,
+        .sha256 = result.sha256[0..],
+        .stream_id = result.archive.stream_id[0..],
+        .wrapping_key_id = result.archive.wrapping_key_id,
+        .manifest_bytes = result.archive.manifest_bytes,
+        .payload_bytes = result.archive.payload_bytes,
+    }, .{});
+    defer allocator.free(json);
+    try cli.output.writeJsonArtifact(allocator, io, json);
+}
+
 fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
     var out: InspectArgs = .{};
     while (args.next()) |arg| {
@@ -780,6 +804,7 @@ pub const usage =
     \\  antfly backup --list --connection <id> --location <uri> [--limit <1-1000>] [--cursor <cursor>] [--output json] [--url <url>]
     \\
     \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE
+    \\  antfly backup verify --input FILE.afe --keyring FILE [--max-input-bytes N] [--max-expanded-bytes N]
     \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
     \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
     \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]

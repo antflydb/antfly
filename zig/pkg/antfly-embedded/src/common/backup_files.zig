@@ -23,6 +23,33 @@ const Dir = std.Io.Dir;
 
 pub const default_input_limit = 64 * 1024 * 1024 * 1024;
 
+pub const Verification = struct {
+    archive: codec.Verification,
+    size_bytes: u64,
+    sha256: [64]u8,
+};
+
+pub fn verify(alloc: Allocator, io: std.Io, path: []const u8, keyring: []const u8, max_input: u64, max_expanded: u64) !Verification {
+    var source = try Dir.cwd().openFile(io, path, .{});
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return error.InvalidBackupRequest;
+    if (stat.size > max_input) return error.BackupInputLimitExceeded;
+    var rb: [8192]u8 = undefined;
+    var reader = source.reader(io, &rb);
+    var lb: [8192]u8 = undefined;
+    var limited = reader.interface.limited(.limited64(stat.size), &lb);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var hb: [8192]u8 = undefined;
+    var hashed = limited.interface.hashed(&hash, &hb);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring };
+    const archive = try codec.verify(alloc, ring.provider(), &hashed.reader, max_expanded);
+    errdefer archive.deinit(alloc);
+    var extra: [1]u8 = undefined;
+    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    return .{ .archive = archive, .size_bytes = stat.size, .sha256 = std.fmt.bytesToHex(hash.finalResult(), .lower) };
+}
+
 fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8) ![]u8 {
     var random: [16]u8 = undefined;
     try io.randomSecure(&random);

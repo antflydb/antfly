@@ -52,7 +52,7 @@ const Header = struct {
     prefix: Prefix,
     key: record.SecretBytes,
 
-    fn read(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader) !Header {
+    fn read(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, wrapping_key_id: ?*[]u8) !Header {
         var prefix: Prefix = undefined;
         try input.readSliceAll(&prefix);
         if (!std.mem.eql(u8, prefix[0..magic.len], magic)) return error.InvalidEncryptedBackup;
@@ -67,6 +67,7 @@ const Header = struct {
         var key = try record.open(alloc, provider, keyIdentity(&id), envelope);
         errdefer key.deinit(alloc);
         if (key.bytes.len != Aead.key_length) return error.InvalidEncryptedBackup;
+        if (wrapping_key_id) |id_out| id_out.* = try alloc.dupe(u8, (try record.decode(envelope)).key_id);
         return .{ .prefix = prefix, .key = key };
     }
 };
@@ -160,18 +161,18 @@ pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest
 }
 
 pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, staging: *std.Io.Writer, max_plaintext_bytes: u64) !record.SecretBytes {
-    var header = try Header.read(alloc, provider, input);
+    var header = try Header.read(alloc, provider, input, null);
     defer header.key.deinit(alloc);
     var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
     errdefer manifest.deinit(alloc);
-    try transferFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes - manifest.bytes.len);
+    _ = try transferFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes - manifest.bytes.len);
     return manifest;
 }
 
 /// Rewrap the stream key and retain the source frame bytes verbatim. The
 /// caller publishes the new file only after the entire source authenticates.
 pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
-    var header = try Header.read(alloc, old, input);
+    var header = try Header.read(alloc, old, input, null);
     defer header.key.deinit(alloc);
     const id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower);
     const wrapped = try record.seal(alloc, io, new, keyIdentity(&id), header.key.bytes);
@@ -180,22 +181,53 @@ pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record
     try writeKeyEnvelope(staged, wrapped);
     var manifest = try readManifest(alloc, &header, input, staged, max_plaintext_bytes);
     defer manifest.deinit(alloc);
-    try transferFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes - manifest.bytes.len);
+    _ = try transferFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes - manifest.bytes.len);
 }
 
 /// Replace a data key using the retained ciphertext as the sole source.
 pub fn rekey(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
-    var header = try Header.read(alloc, old, input);
+    var header = try Header.read(alloc, old, input, null);
     defer header.key.deinit(alloc);
     var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
     defer manifest.deinit(alloc);
     var destination = try Sealer.init(alloc, io, new, manifest.bytes, staged);
     defer destination.deinit(alloc);
-    try transferFrames(alloc, &header, input, .{ .open = &destination.interface }, max_plaintext_bytes - manifest.bytes.len);
+    _ = try transferFrames(alloc, &header, input, .{ .open = &destination.interface }, max_plaintext_bytes - manifest.bytes.len);
     try destination.finish();
 }
 
+pub const Verification = struct {
+    stream_id: [32]u8,
+    wrapping_key_id: []u8,
+    manifest_bytes: u64,
+    payload_bytes: u64,
+
+    pub fn deinit(self: Verification, alloc: Allocator) void {
+        alloc.free(self.wrapping_key_id);
+    }
+};
+
+/// Return the recovery key reference only after the last frame and EOF verify.
+pub fn verify(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, max_plaintext_bytes: u64) !Verification {
+    var key_id: []u8 = undefined;
+    var header = try Header.read(alloc, provider, input, &key_id);
+    defer header.key.deinit(alloc);
+    errdefer alloc.free(key_id);
+    const manifest_len = blk: {
+        var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
+        defer manifest.deinit(alloc);
+        break :blk manifest.bytes.len;
+    };
+    return .{
+        .stream_id = std.fmt.bytesToHex(header.prefix[magic.len + 2 ..].*, .lower),
+        .wrapping_key_id = key_id,
+        .manifest_bytes = manifest_len,
+        .payload_bytes = try transferFrames(alloc, &header, input, .verify, max_plaintext_bytes - manifest_len),
+    };
+}
+
 const Output = union(enum) {
+    verify,
     open: *std.Io.Writer,
     rewrap: *std.Io.Writer,
 
@@ -225,7 +257,7 @@ fn readManifest(alloc: Allocator, header: *const Header, input: *std.Io.Reader, 
     return manifest;
 }
 
-fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_payload_bytes: u64) !void {
+fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_payload_bytes: u64) !u64 {
     const buffer = try alloc.alloc(u8, chunk_bytes);
     defer {
         std.crypto.secureZero(u8, buffer);
@@ -246,7 +278,7 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
             return error.InvalidEncryptedBackup;
         if (n == 0) {
             if (try input.readSliceShort(buffer[0..1]) != 0) return error.InvalidEncryptedBackup;
-            return;
+            return max_payload_bytes - remaining;
         }
         if (output == .open) try output.open.writeAll(bytes);
         remaining -= n;

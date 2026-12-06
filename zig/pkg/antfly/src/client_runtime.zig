@@ -159,6 +159,10 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
                 _ = args.next();
                 return cli.backup.runInspect(init.gpa, io, args);
             }
+            if (std.mem.eql(u8, subcommand, "verify")) {
+                _ = args.next();
+                return cli.backup.runVerify(init.gpa, io, args);
+            }
         }
     }
     // Whole-file sync is offline and never reads server credentials or scope.

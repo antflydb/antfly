@@ -48,6 +48,12 @@ test "encrypted backup stream authenticates every chunk and its end before publi
         try codec.seal(alloc, io, keyring.provider(), "", &input, &encrypted.writer);
         const bytes = encrypted.written();
         var source: std.Io.Reader = .fixed(bytes);
+        const checked = try codec.verify(alloc, keyring.provider(), &source, plain.len);
+        defer checked.deinit(alloc);
+        try std.testing.expectEqualStrings("offline", checked.wrapping_key_id);
+        try std.testing.expectEqual(plain.len, checked.payload_bytes);
+        try std.testing.expectEqual(0, checked.manifest_bytes);
+        source = .fixed(bytes);
         var output: std.Io.Writer.Allocating = .init(alloc);
         defer output.deinit();
         var manifest = try codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len);
@@ -59,6 +65,8 @@ test "encrypted backup stream authenticates every chunk and its end before publi
         // The tag of the mandatory, zero-length final frame must verify even
         // after the reader has consumed every requested plaintext byte.
         encrypted.writer.buffer[bytes.len - 1] ^= 1;
+        source = .fixed(bytes);
+        try std.testing.expectError(error.InvalidEncryptedBackup, codec.verify(alloc, keyring.provider(), &source, plain.len));
         source = .fixed(bytes);
         try std.testing.expectError(error.InvalidEncryptedBackup, codec.open(alloc, keyring.provider(), &source, &output.writer, plain.len));
         encrypted.writer.buffer[bytes.len - 1] ^= 1;
@@ -135,6 +143,15 @@ test "encrypted backup stream stages bundled companion only after complete authe
     }
     const sealed = try tmp.dir.readFileAlloc(io, "test.afe", alloc, .limited(4096));
     defer alloc.free(sealed);
+    const checked = try files.verify(alloc, io, dst, key, sealed.len, body.len + manifest.len);
+    defer checked.archive.deinit(alloc);
+    try std.testing.expectEqual(sealed.len, checked.size_bytes);
+    try std.testing.expectEqual(body.len, checked.archive.payload_bytes);
+    try std.testing.expectEqual(manifest.len, checked.archive.manifest_bytes);
+    std.crypto.hash.sha2.Sha256.hash(sealed, &digest, .{});
+    try std.testing.expectEqual(std.fmt.bytesToHex(digest, .lower), checked.sha256);
+    try std.testing.expectError(error.BackupInputLimitExceeded, files.verify(alloc, io, dst, key, sealed.len - 1, 4096));
+    try std.testing.expectError(error.BackupExpansionLimitExceeded, files.verify(alloc, io, dst, key, sealed.len, body.len + manifest.len - 1));
     try std.testing.expect(std.mem.indexOf(u8, sealed, "patient-") == null);
     const new_key = try std.fs.path.join(alloc, &.{ root, "new-key" });
     defer alloc.free(new_key);
