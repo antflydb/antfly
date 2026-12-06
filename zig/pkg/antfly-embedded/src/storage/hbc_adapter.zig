@@ -280,6 +280,7 @@ const HbcCacheKind = enum {
 
 const hbc_cache_kind_count: usize = 4;
 const vector_cache_fill_stripe_count: usize = 4096;
+const VectorCacheFillEpochs = [vector_cache_fill_stripe_count]@import("antfly_platform").atomic.Value(u64);
 const vector_cache_fill_dirty_word_count: usize = vector_cache_fill_stripe_count / 64;
 const shared_vector_fill_stripe_count: usize = 256;
 
@@ -5691,7 +5692,7 @@ pub const HBCIndex = struct {
     // without retaining one version record per vector. A dirty stripe is odd;
     // commit/abort publication returns it to even. Existing keys in the same
     // stripe remain usable because only miss admission consults this fence.
-    vector_cache_fill_epochs: [vector_cache_fill_stripe_count]@import("antfly_platform").atomic.Value(u64) = @splat(@import("antfly_platform").atomic.Value(u64).init(0)),
+    vector_cache_fill_epochs: *VectorCacheFillEpochs,
     vector_cache_fill_dirty: [vector_cache_fill_dirty_word_count]@import("antfly_platform").atomic.Value(u64) = @splat(@import("antfly_platform").atomic.Value(u64).init(0)),
     hbc_cache_bytes_accounted: u64 = 0,
     detached_hbc_accounting: HbcPhysicalAccounting = .{},
@@ -6961,7 +6962,13 @@ pub const HBCIndex = struct {
         errdefer alloc.destroy(published_spare_flight);
         published_spare_flight.* = .{};
 
+        // Opening a Lite connection nests DB and index constructors. Keep
+        // the 4096 epochs off those by-value index frames.
+        const fill_epochs = try alloc.create(VectorCacheFillEpochs);
+        errdefer alloc.destroy(fill_epochs);
+        @memset(fill_epochs, .init(0));
         var idx = HBCIndex{
+            .vector_cache_fill_epochs = fill_epochs,
             .alloc = alloc,
             .env_owner = opened,
             .store = store,
@@ -8914,6 +8921,7 @@ pub const HBCIndex = struct {
         self.rot.deinit();
         self.quantizer.deinit();
         self.alloc.free(self.cache_path);
+        self.alloc.destroy(self.vector_cache_fill_epochs);
         self.store.deinit();
         if (abandon_after_crash) {
             self.env_owner.abandonAfterCrash(self.alloc);
@@ -14846,7 +14854,7 @@ pub const HBCIndex = struct {
         // rather than vector_cache_epoch. Advance every stripe by an even
         // generation so existing fills fail their guarded publication check
         // while newly-started fills still observe an admissible even epoch.
-        for (&self.vector_cache_fill_epochs) |*epoch| _ = epoch.fetchAdd(2, .acq_rel);
+        for (self.vector_cache_fill_epochs) |*epoch| _ = epoch.fetchAdd(2, .acq_rel);
         if (self.shared_cache) |cache| {
             cache.clearVectorNamespace(self.cache_namespace);
             return;
