@@ -14719,6 +14719,43 @@ test "Qwen3-VL DeepStack adds features only to visual rows" {
     try std.testing.expectError(error.InvalidDeepstackContext, applyQwen3VlDeepstack(&cb, allocator, config, hidden, 3, 0, &bad));
 }
 
+test "host grouped MoE result is accumulated once with and without request routing state" {
+    const allocator = std.testing.allocator;
+    var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitDenseTestWeightStore(allocator, &store);
+    var compute = native_compute_mod.NativeCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var table = native_compute_mod.vtable_impl;
+    table.runMoeBlock = null;
+    table.moeScatterAdd = null;
+    table.moeLinearNoBiasPair = null;
+    table.moeLinearNoBias = struct {
+        fn project(ctx: *anyopaque, req: *const ops.MoeLinearNoBiasRequest) anyerror!?CT {
+            return try native_compute_mod.vtable_impl.linearNoBias(ctx, req.input, req.weight, req.rows, req.in_dim, req.out_dim);
+        }
+    }.project;
+    var cb = ComputeBackend{ .ptr = &compute, .vtable = &table };
+    for ([_][]const u8{ "gate", "experts.0.w1", "experts.0.w2", "experts.0.w3" }) |name| {
+        var buf: [128]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "model.layers.0.block_sparse_moe.{s}.weight", .{name});
+        try putDenseTestWeight(allocator, &store, key, &.{ 1, 1 }, &.{1});
+    }
+    const config = Config{ .family = .gemma, .hidden_size = 1, .intermediate_size = 1, .num_local_experts = 1, .num_experts_per_tok = 1, .activation = .relu };
+    const input = try cb.fromFloat32Shape(&.{ 2, 3 }, &.{ 2, 1 });
+    defer cb.free(input);
+    var routing = runtime.moe.runtime.MoeRuntime.init(allocator, null);
+    defer routing.deinit();
+    const dc = DecodeContext{ .moe_runtime = &routing, .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2 };
+    for ([_]?*const DecodeContext{ null, &dc }) |context| {
+        var name_buf: [256]u8 = undefined;
+        const out = try moeFeedForwardRoutedOnly(&cb, allocator, config, input, input, input, 2, 0, &name_buf, context);
+        defer cb.free(out);
+        const values = try cb.toFloat32(out, allocator);
+        defer allocator.free(values);
+        try std.testing.expectEqualSlices(f32, &.{ 4, 9 }, values);
+    }
+}
+
 test "selectTopExperts picks correct top-k from 8 experts" {
     const allocator = std.testing.allocator;
     const logits = [_]f32{ 1.0, 3.0, 0.5, 2.0, 4.0, 0.1, 0.2, 1.5 };
