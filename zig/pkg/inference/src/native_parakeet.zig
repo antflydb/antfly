@@ -349,6 +349,10 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
             .attention = ms(t.sections.attention_ns),
             .convolution = ms(t.sections.convolution_ns),
             .norm = ms(t.sections.norm_ns),
+            .linear = ms(t.sections.linear_ns),
+            .position_bias = ms(t.sections.position_bias_ns),
+            .attention_core = ms(t.sections.attention_core_ns),
+            .depthwise = ms(t.sections.depthwise_ns),
         },
         .rtf = total_ms / 1000.0 / result.audio_seconds,
     }, .{}, &buf.writer);

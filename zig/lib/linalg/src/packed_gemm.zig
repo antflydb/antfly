@@ -156,6 +156,7 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
     const row_bytes = encoding.rowBytes(k).?;
     var block: [T.depth * T.block_columns]f32 align(64) = undefined;
     var tile: [T.depth * T.mr]f32 align(64) = undefined;
+    const tiles = (m + T.mr - 1) / T.mr;
     var kb: usize = 0;
     while (kb < k) : (kb += T.depth) {
         const kc = @min(T.depth, k - kb);
@@ -164,6 +165,9 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
             const nc = @min(T.block_columns, n_end - jb);
             const panels = (nc + NR - 1) / NR;
             packColumns(encoding, T, b[jb * row_bytes ..], row_bytes, kb, kc, nc, panels * NR, &block);
+            // Pull the next block's weight rows toward L2 while this block
+            // computes, so packing does not stall on memory.
+            var ahead = Prefetch.next(encoding, T, b, row_bytes, n_start, n_end, k, kb, jb, tiles * panels);
             var i: usize = 0;
             while (i < m) : (i += T.mr) {
                 const live = @min(T.mr, m - i);
@@ -176,6 +180,7 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
                     }
                 }
                 for (0..panels) |p| {
+                    ahead.step();
                     const panel = block[p * T.depth * NR ..];
                     var acc: [T.mr][T.panel_vectors]V = undefined;
                     inline for (0..T.mr) |r| inline for (0..T.panel_vectors) |v| {
@@ -209,6 +214,53 @@ pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start
         }
     }
 }
+
+/// Software prefetch of one packed block's source bytes, spread evenly over
+/// the micro-tiles that compute the previous block.
+const Prefetch = struct {
+    const line = 64;
+    base: [*]const u8 = undefined,
+    row_bytes: usize = 0,
+    segment: usize = 0,
+    rows: usize = 0,
+    row: usize = 0,
+    offset: usize = 0,
+    per_step: usize = 0,
+
+    fn next(comptime encoding: Encoding, comptime T: type, b: []const u8, row_bytes: usize, n_start: usize, n_end: usize, k: usize, kb: usize, jb: usize, steps: usize) Prefetch {
+        var next_kb = kb;
+        var next_jb = jb + T.block_columns;
+        if (next_jb >= n_end) {
+            next_kb += T.depth;
+            next_jb = n_start;
+        }
+        if (next_kb >= k or steps == 0) return .{};
+        const start = encoding.rowBytes(next_kb) orelse return .{};
+        const end = encoding.rowBytes(@min(k, next_kb + T.depth)) orelse row_bytes;
+        const count = @min(T.block_columns, n_end - next_jb);
+        const segment = end - start;
+        const lines = count * ((segment + line - 1) / line);
+        return .{
+            .base = b.ptr + next_jb * row_bytes + start,
+            .row_bytes = row_bytes,
+            .segment = segment,
+            .rows = count,
+            .per_step = (lines + steps - 1) / steps,
+        };
+    }
+
+    inline fn step(self: *Prefetch) void {
+        var left = self.per_step;
+        while (left > 0 and self.row < self.rows) : (left -= 1) {
+            @prefetch(self.base + self.row * self.row_bytes + self.offset, .{ .locality = 2 });
+            self.offset += line;
+            if (self.offset >= self.segment) {
+                self.offset = 0;
+                self.row += 1;
+            }
+        }
+    }
+};
 
 /// Decodes rows [0, nc) of `rows` (B rows starting at the block's first
 /// column), values [kb, kb + kc), into panels `[panel][l][nr]`; columns

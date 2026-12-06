@@ -46,6 +46,8 @@ const batch_norm_eps: f32 = 1e-5;
 
 const Weights = struct {
     cb: *const ComputeBackend,
+    /// When set, time spent in `linear` is also charged to `linear_ns`.
+    clock: ?*Clock = null,
     buf: [256]u8 = undefined,
 
     fn name(self: *Weights, comptime fmt: []const u8, args: anytype) ![]const u8 {
@@ -64,6 +66,13 @@ const Weights = struct {
 
     /// `prefix.weight` (+ `prefix.bias` when `bias`) applied to `rows`.
     fn linear(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, comptime fmt: []const u8, args: anytype) !CT {
+        var span = if (self.clock) |clock| try clock.start() else null;
+        const out = try self.linearUntimed(input, rows, in_dim, out_dim, bias, fmt, args);
+        if (span) |*value| try value.charge("linear_ns");
+        return out;
+    }
+
+    fn linearUntimed(self: *Weights, input: CT, rows: usize, in_dim: usize, out_dim: usize, bias: bool, comptime fmt: []const u8, args: anytype) !CT {
         const w = try self.get(fmt ++ ".weight", args);
         defer self.cb.free(w);
         if (!bias) return self.cb.linearNoBias(input, w, rows, in_dim, out_dim);
@@ -139,8 +148,8 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const d: usize = config.hidden_size;
-    var w = Weights{ .cb = cb };
     var clock = Clock.init(cb, sections);
+    var w = Weights{ .cb = cb, .clock = &clock };
 
     // 1. Subsampling: treat features as a one-channel [frames, mels] image.
     const channels: usize = config.subsampling_conv_channels;
@@ -305,10 +314,13 @@ fn selfAttention(cb: *const ComputeBackend, allocator: std.mem.Allocator, config
 
     // softmax(((q + u) k^T + shift((q + v) r^T)) / sqrt(dh)) v: the content
     // term runs inside dense attention, the position term is its additive bias.
+    var span = if (w.clock) |clock| try clock.start() else null;
     const position = try positionBias(cb, allocator, q_v, r, t, heads, head_dim);
     defer cb.free(position);
+    if (span) |*value| try value.charge("position_bias_ns");
     const context = try cb.scaledDotProductAttention(q_u, k, v, &.{}, position, 1, t, heads, head_dim);
     defer cb.free(context);
+    if (span) |*value| try value.charge("attention_core_ns");
     return w.linear(context, t, d, d, bias, "encoder.layers.{d}.self_attn.o_proj", .{layer});
 }
 
@@ -354,7 +366,6 @@ fn positionBias(cb: *const ComputeBackend, allocator: std.mem.Allocator, q_v: CT
 
 fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, t: usize) !CT {
     const d: usize = config.hidden_size;
-    const kernel: usize = config.conv_kernel_size;
     const bias = config.convolution_bias;
 
     // Pointwise conv to 2D channels, then GLU over the channel halves.
@@ -363,25 +374,71 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
     defer cb.free(glu);
 
-    // Depthwise conv over time with batch norm folded into its weights.
-    const folded = try foldedDepthwise(cb, allocator, config, w, layer);
-    defer {
-        cb.free(folded.weight);
-        cb.free(folded.bias);
-    }
+    // Depthwise conv over time with batch norm folded into its weights, then
+    // SiLU.
+    var span = if (w.clock) |clock| try clock.start() else null;
+    var folded = try foldedDepthwise(allocator, config, w, layer);
+    defer folded.deinit(allocator);
+    const activated = (try depthwiseTimeMajor(cb, allocator, folded, glu, t, d)) orelse try depthwiseChannelMajor(cb, folded, glu, t, d);
+    defer cb.free(activated);
+    if (span) |*value| try value.charge("depthwise_ns");
+    return w.linear(activated, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+}
+
+/// The symmetric depthwise conv on time-major `[t, d]` rows through the
+/// backend's causal depthwise conv: with `pad = (kernel - 1) / 2` trailing
+/// zero rows appended, causal output row `i + pad` is the centered output
+/// for row `i`.
+fn depthwiseTimeMajor(cb: *const ComputeBackend, allocator: std.mem.Allocator, folded: Folded, glu: CT, t: usize, d: usize) !?CT {
+    if (cb.vtable.depthwiseCausalConv1d == null) return null;
+    const kernel = folded.kernel;
+    const pad = (kernel - 1) / 2;
+    const taps = try allocator.alloc(f32, kernel * d);
+    defer allocator.free(taps);
+    for (0..d) |c| for (0..kernel) |j| {
+        taps[j * d + c] = folded.weight[c * kernel + j];
+    };
+    const weight = try cb.fromFloat32Shape(taps, &shapeI32(.{ kernel, d }));
+    defer cb.free(weight);
+    const padded = if (pad == 0) null else blk: {
+        const zeros = try allocator.alloc(f32, pad * d);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        const tail = try cb.fromFloat32Shape(zeros, &shapeI32(.{ pad, d }));
+        defer cb.free(tail);
+        break :blk try cb.concatRows2D(allocator, glu, tail, t, pad, d);
+    };
+    defer if (padded) |value| cb.free(value);
+    const conv = (try cb.depthwiseCausalConv1d(padded orelse glu, weight, t + pad, d, kernel)) orelse return null;
+    defer cb.free(conv);
+    const centered = if (pad == 0) null else try cb.primSlice(conv, &shapeI64(.{ pad, 0 }), &shapeI64(.{ t + pad, d }), &.{ 1, 1 }, &shapeI64(.{ t + pad, d }));
+    defer if (centered) |value| cb.free(value);
+    const bias = try cb.fromFloat32Shape(folded.bias, &shapeI32(.{d}));
+    defer cb.free(bias);
+    const biased = try addRowVector(cb, centered orelse conv, bias, t, d);
+    defer cb.free(biased);
+    return try cb.silu(biased);
+}
+
+/// The same conv as a grouped conv2d over the channel-major `[1, d, t, 1]`
+/// image, for backends without a causal depthwise conv.
+fn depthwiseChannelMajor(cb: *const ComputeBackend, folded: Folded, glu: CT, t: usize, d: usize) !CT {
+    const kernel = folded.kernel;
+    const weight = try cb.fromFloat32Shape(folded.weight, &shapeI32(.{ d, 1, kernel, 1 }));
+    defer cb.free(weight);
+    const bias = try cb.fromFloat32Shape(folded.bias, &shapeI32(.{d}));
+    defer cb.free(bias);
     const channel_major = try cb.primTranspose(glu, &.{ 1, 0 }, &shapeI64(.{ t, d }));
     defer cb.free(channel_major);
     const channel_image = try cb.primReshape(channel_major, &shapeI64(.{ 1, d, t, 1 }));
     defer cb.free(channel_image);
-    const depthwise = try cb.conv2d(channel_image, folded.weight, folded.bias, 1, d, d, t, 1, kernel, 1, 1, 1, (kernel - 1) / 2, 0, d);
+    const depthwise = try cb.conv2d(channel_image, weight, bias, 1, d, d, t, 1, kernel, 1, 1, 1, (kernel - 1) / 2, 0, d);
     defer cb.free(depthwise);
     const activated = try cb.silu(depthwise);
     defer cb.free(activated);
     const channel_rows = try cb.primReshape(activated, &shapeI64(.{ d, t }));
     defer cb.free(channel_rows);
-    const time_major = try cb.primTranspose(channel_rows, &.{ 1, 0 }, &shapeI64(.{ d, t }));
-    defer cb.free(time_major);
-    return w.linear(time_major, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+    return cb.primTranspose(channel_rows, &.{ 1, 0 }, &shapeI64(.{ d, t }));
 }
 
 /// `value * sigmoid(gate)` over the halves of `[t, 2d]` rows, for backends
@@ -397,15 +454,25 @@ fn gluSlices(cb: *const ComputeBackend, expanded: CT, t: usize, d: usize) !CT {
     return cb.multiply(value, gate);
 }
 
-const Folded = struct { weight: CT, bias: CT };
+/// Host depthwise kernel `[d, kernel]` and bias `[d]`.
+const Folded = struct {
+    weight: []f32,
+    bias: []f32,
+    kernel: usize,
+
+    fn deinit(self: *Folded, allocator: std.mem.Allocator) void {
+        allocator.free(self.weight);
+        allocator.free(self.bias);
+    }
+};
 
 /// `BN(conv(x, w) + b)` as one depthwise conv: `w' = w * s` and
 /// `b' = (b - mean) * s + beta` with `s = gamma / sqrt(var + eps)`.
-fn foldedDepthwise(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize) !Folded {
+fn foldedDepthwise(allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize) !Folded {
     const d: usize = config.hidden_size;
     const kernel: usize = config.conv_kernel_size;
     const weight = try w.host(allocator, "encoder.layers.{d}.conv.depthwise_conv.weight", .{layer});
-    defer allocator.free(weight);
+    errdefer allocator.free(weight);
     if (weight.len != d * kernel) return error.InvalidWeightShape;
     const gamma = try w.host(allocator, "encoder.layers.{d}.conv.norm.weight", .{layer});
     defer allocator.free(gamma);
@@ -420,17 +487,14 @@ fn foldedDepthwise(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
     for ([_][]const f32{ gamma, beta, mean, variance }) |vector| if (vector.len != d) return error.InvalidWeightShape;
 
     const bias = try allocator.alloc(f32, d);
-    defer allocator.free(bias);
+    errdefer allocator.free(bias);
     for (0..d) |c| {
         const s = gamma[c] / @sqrt(variance[c] + batch_norm_eps);
         for (weight[c * kernel ..][0..kernel]) |*value| value.* *= s;
         const b = if (conv_bias) |cbias| cbias[c] else 0;
         bias[c] = (b - mean[c]) * s + beta[c];
     }
-    const weight_ct = try cb.fromFloat32Shape(weight, &shapeI32(.{ d, 1, kernel, 1 }));
-    errdefer cb.free(weight_ct);
-    const bias_ct = try cb.fromFloat32Shape(bias, &shapeI32(.{d}));
-    return .{ .weight = weight_ct, .bias = bias_ct };
+    return .{ .weight = weight, .bias = bias, .kernel = kernel };
 }
 
 // ---------------------------------------------------------------------------
@@ -461,13 +525,16 @@ pub const Sections = struct {
     attention_ns: u64 = 0,
     convolution_ns: u64 = 0,
     norm_ns: u64 = 0,
+    /// Parts of the sections above: every encoder linear, the relative
+    /// position scores, the attention core, and the depthwise conv with its
+    /// activation.
+    linear_ns: u64 = 0,
+    position_bias_ns: u64 = 0,
+    attention_core_ns: u64 = 0,
+    depthwise_ns: u64 = 0,
 
     pub fn add(self: *Sections, other: Sections) void {
-        self.subsampling_ns += other.subsampling_ns;
-        self.feed_forward_ns += other.feed_forward_ns;
-        self.attention_ns += other.attention_ns;
-        self.convolution_ns += other.convolution_ns;
-        self.norm_ns += other.norm_ns;
+        inline for (@typeInfo(Sections).@"struct".field_names) |name| @field(self, name) += @field(other, name);
     }
 };
 
@@ -492,6 +559,27 @@ const Clock = struct {
         @field(sections, field) += t -| self.last;
         self.last = t;
     }
+
+    /// A span inside the current lap, charged separately; null when timing
+    /// is off.
+    fn start(self: *Clock) !?Span {
+        const sections = self.sections orelse return null;
+        try self.cb.synchronize();
+        return .{ .cb = self.cb, .sections = sections, .begin = now() };
+    }
+
+    const Span = struct {
+        cb: *const ComputeBackend,
+        sections: *Sections,
+        begin: u64,
+
+        fn charge(self: *Span, comptime field: []const u8) !void {
+            try self.cb.synchronize();
+            const t = now();
+            @field(self.sections, field) += t -| self.begin;
+            self.begin = t;
+        }
+    };
 };
 
 /// Seconds per encoder frame.

@@ -8012,6 +8012,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .quickGelu = &quickGeluOp,
     .sigmoid = &sigmoidOp,
     .gluRows = &gluRowsOp,
+    .depthwiseCausalConv1d = &depthwiseCausalConv1dOp,
     .tanh_act = &tanhOp,
     .unaryConsume = &unaryConsumeOp,
     .concat = &concatOp,
@@ -36027,6 +36028,69 @@ const DepthwiseConv = struct {
     }
 };
 
+/// Depthwise causal conv1d over token-major `[rows, dim]` with a
+/// `[kernel_size, dim]` weight and `kernel_size - 1` implicit left padding:
+/// `out[r, c] = sum_j w[j, c] * x[r + j - (kernel_size - 1), c]`, taps
+/// accumulated in order. Rows split across workers; channels are the
+/// contiguous, vectorized axis.
+const DepthwiseCausalRows = struct {
+    input: []const f32,
+    weight: []const f32,
+    output: []f32,
+    dim: usize,
+    kernel_size: usize,
+    row_start: usize = 0,
+    row_end: usize = 0,
+
+    fn dispatch(self: DepthwiseCausalRows, io: ?std.Io, rows: usize) !void {
+        const work = rows * self.dim * self.kernel_size;
+        const workers = if (work < 1 << 18) 1 else @max(1, @min(@min(linalg.pool.max_workers, linalg.pool.cachedCpuCount()), rows));
+        var contexts: [linalg.pool.max_workers]DepthwiseCausalRows = undefined;
+        var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+        for (0..workers) |w| {
+            contexts[w] = self;
+            contexts[w].row_start = rows * w / workers;
+            contexts[w].row_end = rows * (w + 1) / workers;
+            jobs[w] = .{ .fn_ptr = run, .ctx = @ptrCast(&contexts[w]) };
+        }
+        if (workers == 1) {
+            run(@ptrCast(&contexts[0]));
+        } else if (io) |runtime_io| {
+            try linalg.pool.dispatchJobsIo(runtime_io, jobs[0..workers]);
+        } else linalg.pool.dispatchJobs(jobs[0..workers]);
+    }
+
+    fn run(raw: *anyopaque) void {
+        const self: *const DepthwiseCausalRows = @ptrCast(@alignCast(raw));
+        const dim = self.dim;
+        const left = self.kernel_size - 1;
+        for (self.row_start..self.row_end) |r| {
+            const out = self.output[r * dim ..][0..dim];
+            @memset(out, 0);
+            for (0..self.kernel_size) |j| {
+                if (r + j < left) continue;
+                const source = self.input[(r + j - left) * dim ..][0..dim];
+                const tap = self.weight[j * dim ..][0..dim];
+                for (out, source, tap) |*value, x, w| value.* += x * w;
+            }
+        }
+    }
+};
+
+fn depthwiseCausalConv1dOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (kernel_size == 0 or dim == 0) return error.InvalidInputShape;
+    const count = std.math.mul(usize, rows, dim) catch return error.InvalidInputShape;
+    const data = try getDataChecked(input);
+    const taps = try getDataChecked(weight);
+    if (data.len != count or taps.len != kernel_size * dim) return error.InvalidInputShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, count);
+    defer owned_output.deinit();
+    const job: DepthwiseCausalRows = .{ .input = data, .weight = taps, .output = owned_output.storage.?, .dim = dim, .kernel_size = kernel_size };
+    try job.dispatch(self.io, rows);
+    return try owned_output.intoShape(&.{ @intCast(rows), @intCast(dim) });
+}
+
 fn conv2dOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     defer maybeDiscardMappedWeightAfterUse(self, weight);
@@ -51979,6 +52043,45 @@ test "native conv1d preserves channel order bias padding and stride" {
     try std.testing.expect(admission.rejected);
     try std.testing.expectEqualSlices(i64, &.{ 2, 2, 2 }, tensorStoredShape(bounded).?);
     try std.testing.expectEqualSlices(f32, getData(strided), getData(bounded));
+}
+
+test "native depthwise causal conv1d matches an ordered tap reference on one and several workers" {
+    const allocator = std.testing.allocator;
+    var weight_store = WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+
+    for ([_][3]usize{ .{ 1, 3, 1 }, .{ 37, 19, 9 }, .{ 300, 128, 9 } }) |shape| {
+        const rows, const dim, const kernel = shape;
+        const input = try allocator.alloc(f32, rows * dim);
+        defer allocator.free(input);
+        const weight = try allocator.alloc(f32, kernel * dim);
+        defer allocator.free(weight);
+        for (input, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * 7) % 23)) / 23 - 0.5;
+        for (weight, 0..) |*value, i| value.* = @as(f32, @floatFromInt((i * 5) % 17)) / 17 - 0.25;
+        const input_ct = try cb.fromFloat32Shape(input, &.{ @intCast(rows), @intCast(dim) });
+        defer cb.free(input_ct);
+        const weight_ct = try cb.fromFloat32Shape(weight, &.{ @intCast(kernel), @intCast(dim) });
+        defer cb.free(weight_ct);
+        const out_ct = (try cb.depthwiseCausalConv1d(input_ct, weight_ct, rows, dim, kernel)).?;
+        defer cb.free(out_ct);
+        const out = try cb.toFloat32(out_ct, allocator);
+        defer allocator.free(out);
+        try std.testing.expectEqual(rows * dim, out.len);
+        for (0..rows) |r| for (0..dim) |c| {
+            var sum: f32 = 0;
+            for (0..kernel) |j| {
+                if (r + j < kernel - 1) continue;
+                sum += input[(r + j - (kernel - 1)) * dim + c] * weight[j * dim + c];
+            }
+            try std.testing.expectApproxEqAbs(sum, out[r * dim + c], 1e-6);
+        };
+    }
+
+    const short = try cb.fromFloat32Shape(&.{ 1, 2, 3 }, &.{3});
+    defer cb.free(short);
+    try std.testing.expectError(error.InvalidInputShape, cb.depthwiseCausalConv1d(short, short, 2, 2, 1));
 }
 
 test "native rejects mismatched shaped buffers before conv2d" {
