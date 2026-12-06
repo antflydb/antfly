@@ -72,6 +72,22 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     }));
     b.step("sql-role-default-bench", "Benchmark maximum-sized role settings validation and no-op comparison").dependOn(&b.addRunArtifact(role_default_bench).step);
+    const shard_comparison = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/shard_comparison.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    shard_comparison.addImport("raft_engine", raft_engine_mod);
+    shard_comparison.addImport("vopr", options.vopr);
+    const shard_comparison_tests = b.addTest(.{
+        .root_module = shard_comparison,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_shard_comparison = b.addRunArtifact(shard_comparison_tests);
+    run_shard_comparison.stdio = .inherit;
+    b.step("shard-consensus-bench", "Compare Raft and QuePaxa under deterministic shard faults")
+        .dependOn(&run_shard_comparison.step);
+
     // Native lake probes use the product source graph so generated options,
     // SDK inputs and platform dependencies are rebuilt after cache collection.
     const lake_imports = @import("../../../build_support/antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
