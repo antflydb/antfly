@@ -279,6 +279,20 @@ pub fn Peer(comptime Log: type) type {
             }
         }
 
+        /// Acknowledge the exact request after its effects are durable in the
+        /// local sink. Retrying after a lost commit or apply response uses the
+        /// original receipt and resumes at the sink's own durable cursor.
+        pub fn submitApplied(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submit(request_id, bytes, random, max_rounds);
+            var remaining = max_entries;
+            while (true) switch (try self.advanceApplication(sink, index, &remaining)) {
+                .ready => return index,
+                .advanced => continue,
+                .missing => return error.MissingCommittedPrefix,
+                .limit => return error.ApplyBudgetExhausted,
+            };
+        }
+
         /// Disseminate a durable decision. Peers that miss this notification
         /// can recover the same entry with catchUp.
         pub fn announce(self: *Self, voter: usize, index: u64) !void {
@@ -377,26 +391,33 @@ pub fn Peer(comptime Log: type) type {
             const upper = try self.readQuorum();
             var entries = max_entries;
             var rounds = max_rounds;
-            while (true) {
-                const next = blk: {
-                    try self.mutex.lock(self.io);
-                    defer self.mutex.unlock(self.io);
-                    _ = try self.log.readUpperBound();
-                    const cursor = try sink.appliedIndex(self.log.config.group);
-                    if (cursor > self.log.committed) return error.AppliedIndexAheadOfLog;
-                    if (cursor >= upper) return cursor;
-                    if (entries == 0) return error.ReadApplyBudgetExhausted;
-                    const slot = try self.log.slot(cursor + 1);
-                    if (cursor < self.log.committed) {
-                        if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
-                        if (try sink.appliedIndex(slot.group) != slot.index) return error.InvalidAppliedIndex;
-                        entries -= 1;
-                        continue;
-                    }
-                    break :blk slot;
-                };
-                try self.recoverReadSlot(next, random, &rounds);
-            }
+            while (true) switch (try self.advanceApplication(sink, upper, &entries)) {
+                .ready => |cursor| return cursor,
+                .advanced => continue,
+                .missing => |slot| try self.recoverReadSlot(slot, random, &rounds),
+                .limit => return error.ReadApplyBudgetExhausted,
+            };
+        }
+
+        const ApplyProgress = union(enum) { ready: u64, advanced, missing: Log.SlotId, limit };
+
+        // Yield the replica lock between entries. Both write acknowledgments
+        // and read barriers require a sink which durably advances its cursor.
+        fn advanceApplication(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            _ = try self.log.readUpperBound();
+            const group = self.log.config.group;
+            const cursor = try sink.appliedIndex(group);
+            if (cursor > self.log.committed) return error.AppliedIndexAheadOfLog;
+            if (cursor >= target) return .{ .ready = cursor };
+            if (remaining.* == 0) return .limit;
+            const next = try self.log.slot(cursor + 1);
+            if (cursor == self.log.committed) return .{ .missing = next };
+            if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
+            if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
+            remaining.* -= 1;
+            return .advanced;
         }
 
         pub fn applyOne(self: *Self, sink: anytype) !bool {

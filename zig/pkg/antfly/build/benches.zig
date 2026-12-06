@@ -332,6 +332,21 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         quepaxa_http.dependOn(&run.step);
     }
 
+    const replica_process = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/replica_process.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    replica_process.addImport("antfly", antfly_mod);
+    replica_process.addImport("quepaxa", quepaxa_mod);
+    const replica_exe = b.addExecutable(.{ .name = "quepaxa-test-replica", .root_module = replica_process });
+    const crash_test = b.addSystemCommand(&.{"python3"});
+    crash_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
+    crash_test.addArtifactArg(replica_exe);
+    crash_test.setCwd(b.path("."));
+    crash_test.has_side_effects = true;
+    b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes").dependOn(&crash_test.step);
+
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,
