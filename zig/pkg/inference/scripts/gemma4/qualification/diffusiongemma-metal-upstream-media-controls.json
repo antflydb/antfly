@@ -30,6 +30,18 @@
         "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
         "wall_seconds": 463.7494147090001,
         "answer": "The invoice number is 12345."
+      },
+      "crossed_decoder": {
+        "native_rows_sha256": "825251b5d241e77ba2879ddfe1e9e9c627b2c6d714e72fffef76c575c5634c48",
+        "words": 67108864,
+        "vision_change_under_upstream_decoder": {
+          "relative_l2": 0.29590501283181736,
+          "argmax_matches": 256
+        },
+        "native_decoder_given_native_rows": {
+          "relative_l2": 0.16555770083364754,
+          "argmax_matches": 256
+        }
       }
     },
     "forward": {
@@ -58,6 +70,18 @@
         "media_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
         "wall_seconds": 391.939502875,
         "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue"
+      },
+      "crossed_decoder": {
+        "native_rows_sha256": "15a5e85dcde06b58b8fd5b1bc7ce9e8cf23761f6b9bc8afb752b5e7b0b0d691b",
+        "words": 67108864,
+        "vision_change_under_upstream_decoder": {
+          "relative_l2": 0.31494663391814476,
+          "argmax_matches": 251
+        },
+        "native_decoder_given_native_rows": {
+          "relative_l2": 0.2673085246539555,
+          "argmax_matches": 253
+        }
       }
     },
     "reverse": {
@@ -86,7 +110,20 @@
         "media_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
         "wall_seconds": 327.31197754100003,
         "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red"
+      },
+      "crossed_decoder": {
+        "native_rows_sha256": "e076b70dd4c7b179e259909d14f84b44562960cc8e3798ad454f12678adaa8ae",
+        "words": 67108864,
+        "vision_change_under_upstream_decoder": {
+          "relative_l2": 0.29707158651104787,
+          "argmax_matches": 249
+        },
+        "native_decoder_given_native_rows": {
+          "relative_l2": 0.28393616006012207,
+          "argmax_matches": 251
+        }
       }
     }
-  }
+  },
+  "crossed_decoder_method": "The Wolfspider-built focused projector wrote every final embedding component. Its every-127th coefficient matched the earlier stage capture. The upstream MPS decoder consumed these rows in the original prompt and canvas. vision_change_under_upstream_decoder compares those logits with upstream projection and decoding. native_decoder_given_native_rows compares the public native first pass with upstream decoding of the native rows. Each relative L2 uses its own reference denominator."
 }
