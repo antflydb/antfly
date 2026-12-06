@@ -118,6 +118,9 @@ fn dispatchSubcommand(file_key: ?FileKeyProvider, init: std.process.Init, argv0:
     if (std.mem.eql(u8, subcommand, "schema")) return try schemaCommand(file_key, allocator, io, args);
     if (std.mem.eql(u8, subcommand, "run-until-idle")) return try runUntilIdle(file_key, allocator, io, args);
     if (std.mem.eql(u8, subcommand, "backup") or std.mem.eql(u8, subcommand, "export")) return try backupWithFileKey(file_key, allocator, io, args);
+    inline for (std.meta.tags(antfly.lite.native.FileKeyRotation)) |mode| {
+        if (std.mem.eql(u8, subcommand, @tagName(mode))) return rotateFileKey(file_key, allocator, io, args, mode);
+    }
     if (std.mem.eql(u8, subcommand, "snapshot")) return try snapshot(file_key, allocator, io, args);
     if (std.mem.eql(u8, subcommand, "restore")) return try restoreWithFileKey(file_key, allocator, io, args);
     if (std.mem.eql(u8, subcommand, "import")) return try importBackup(file_key, allocator, io, args);
@@ -544,7 +547,36 @@ fn snapshotStableAflite(file_key: ?FileKeyProvider, allocator: Allocator, io: st
     writeJsonLine(io, json);
 }
 
+fn rotateFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator, mode: antfly.lite.native.FileKeyRotation) !void {
+    const provider = file_key orelse return error.LiteFileKeyRequired;
+    const path = try nextRequiredArg(args);
+    var out_path: ?[]const u8 = null;
+    var keyring_path: ?[]const u8 = null;
+    while (args.next()) |arg| {
+        const field = if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o"))
+            &out_path
+        else if (std.mem.eql(u8, arg, "--new-keyring"))
+            &keyring_path
+        else
+            return error.UnknownArgument;
+        if (field.* != null) return error.DuplicateArgument;
+        field.* = try nextRequiredArg(args);
+    }
+    var ring = Keyring{ .alloc = allocator, .io = io, .path = keyring_path orelse return error.MissingArgument };
+    const report = try copyStableAfliteWithKeys(allocator, io, path, out_path orelse return error.MissingArgument, false, .{
+        .existing_file_provider = provider,
+        .rotation = .{ .mode = mode, .provider = ring.provider() },
+    });
+    const json = try std.json.Stringify.valueAlloc(allocator, report, .{});
+    defer allocator.free(json);
+    writeJsonLine(io, json);
+}
+
 fn copyStableAfliteToPath(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool) !antfly.lite.backend.StableSnapshotReport {
+    return copyStableAfliteWithKeys(allocator, io, path, out_path, replace, .{ .existing_file_provider = file_key });
+}
+
+fn copyStableAfliteWithKeys(allocator: Allocator, io: std.Io, path: []const u8, out_path: []const u8, replace: bool, keys: antfly.lite.native.SnapshotKeyOptions) !antfly.lite.backend.StableSnapshotReport {
     try requireAflitePath(path);
     try requireAflitePath(out_path);
     if (std.mem.eql(u8, path, out_path) or try pathsReferToSameExistingFile(allocator, io, path, out_path)) {
@@ -552,12 +584,13 @@ fn copyStableAfliteToPath(file_key: ?FileKeyProvider, allocator: Allocator, io: 
         return error.InvalidArguments;
     }
     if (pathExists(io, out_path) and !replace) {
+        if (keys.rotation != null) return error.PathAlreadyExists;
         cli.fatal("output snapshot already exists; pass --replace to overwrite: {s}", .{out_path});
     }
 
-    var backend = try antfly.lite.backend.Handle.open(allocator, path, .{ .read_only = true, .file_key_provider = file_key });
+    var backend = try antfly.lite.backend.Handle.open(allocator, path, .{ .read_only = true, .file_key_provider = keys.existing_file_provider });
     defer backend.deinit();
-    return backend.copyStableSnapshotWithProvider(out_path, replace, file_key);
+    return backend.copyStableSnapshotWithKeys(out_path, replace, keys);
 }
 
 pub fn restore(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
@@ -1445,6 +1478,7 @@ fn printUsage(argv0: []const u8) void {
         \\  backup <db.aflite> --out <backup.afb|backup.afe> [--keyring FILE]
         \\  export <db.aflite> --out backup.afb
         \\  snapshot <db.aflite> --out copy.aflite [--replace]
+        \\  rewrap|rekey <db.aflite> --out <new.aflite> --new-keyring FILE (requires --file-keyring FILE)
         \\  restore <backup.afb|backup.afe> --out <db.aflite> [--keyring FILE] [--staging-dir DIR] [--replace]
         \\  restore <source.aflite> --out <db.aflite> [--replace] (stable snapshot copy)
         \\  import <db.aflite> --from <backup.afb|backup.afe|source.aflite> [--keyring FILE] [--staging-dir DIR] [--replace]

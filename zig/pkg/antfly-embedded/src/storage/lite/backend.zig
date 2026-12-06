@@ -819,10 +819,14 @@ pub const Handle = struct {
     }
 
     pub fn copyStableSnapshotWithProvider(self: *Handle, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !StableSnapshotReport {
+        return self.copyStableSnapshotWithKeys(dest_path, replace, .{ .existing_file_provider = provider });
+    }
+
+    pub fn copyStableSnapshotWithKeys(self: *Handle, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !StableSnapshotReport {
         if (!isAflitePath(dest_path)) return error.InvalidArgument;
         return switch (self.engine) {
             .bridge_lsm_container => error.UnsupportedLiteSnapshot,
-            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithProvider(dest_path, replace, provider),
+            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithKeys(dest_path, replace, keys),
         };
     }
 };

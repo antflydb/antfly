@@ -5323,9 +5323,13 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshotWithProvider(self: *Store, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !native.StableSnapshotReport {
+        return self.copyStableSnapshotWithKeys(dest_path, replace, .{ .existing_file_provider = provider });
+    }
+
+    pub fn copyStableSnapshotWithKeys(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !native.StableSnapshotReport {
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        return self.file.copyStableSnapshotWithProvider(dest_path, replace, std.math.maxInt(u64), null, provider);
+        return self.file.copyStableSnapshotWithKeys(dest_path, replace, std.math.maxInt(u64), null, keys);
     }
 
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {

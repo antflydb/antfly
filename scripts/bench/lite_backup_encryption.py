@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare plaintext and encrypted Lite exports and restores on one synthetic database."""
+"""Measure Lite archive export/restore or native snapshot key rotation on one synthetic database."""
 
 import argparse
 import base64
@@ -48,15 +48,22 @@ def benchmark(args, root):
     lite = [str(args.binary.resolve()), "lite"]
     source = root / "source.aflite"
     key = root / "key.json"
-    key.write_text(
-        json.dumps(
-            {"active": "bench", "keys": [{"id": "bench", "key": secrets.token_hex(32)}]}
-        )
-    )
+
+    def keyring(path, name):
+        with path.open("x") as stream:
+            json.dump(
+                {"active": name, "keys": [{"id": name, "key": secrets.token_hex(32)}]},
+                stream,
+            )
+
+    keyring(key, "bench")
+    credentials = ["--file-keyring", str(key)] if args.rotation else []
     rng = random.Random(1977)
     probes = {0, args.rows // 2, args.rows - 1}
     expected = {}
-    subprocess.run([*lite, "init", source], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(
+        [*lite, *credentials, "init", source], check=True, stdout=subprocess.DEVNULL
+    )
     batch = root / "batch.json"
     for start in range(0, args.rows, 64):
         rows = {}
@@ -67,24 +74,34 @@ def benchmark(args, root):
                 expected[index] = value
         batch.write_text(json.dumps({"inserts": rows}))
         subprocess.run(
-            [*lite, "batch", source, "--file", batch],
+            [*lite, *credentials, "batch", source, "--file", batch],
             check=True,
             stdout=subprocess.DEVNULL,
         )
     subprocess.run(
-        [*lite, "run-until-idle", source], check=True, stdout=subprocess.DEVNULL
+        [*lite, *credentials, "run-until-idle", source],
+        check=True,
+        stdout=subprocess.DEVNULL,
     )
 
-    def lookup(database, index):
+    def lookup(database, index, file_credentials):
         return json.loads(
             subprocess.check_output(
-                [*lite, "lookup", database, "--key", str(index), "--readonly"]
+                [
+                    *lite,
+                    *file_credentials,
+                    "lookup",
+                    database,
+                    "--key",
+                    str(index),
+                    "--readonly",
+                ]
             )
         )
 
-    def verify(database):
+    def verify(database, file_credentials=()):
         for index, payload in expected.items():
-            doc = lookup(database, index)
+            doc = lookup(database, index, file_credentials)
             if (
                 doc.get("found") is not True
                 or doc.get("_id") != str(index)
@@ -92,8 +109,42 @@ def benchmark(args, root):
             ):
                 raise ValueError(f"document {index} differs from the generated fixture")
 
-    verify(source)
+    verify(source, credentials)
     samples = []
+    if args.rotation:
+        target_key = root / "next.json"
+        keyring(target_key, "next")
+        modes = ("snapshot", "rewrap", "rekey")
+        for trial in range(args.repeats):
+            start = trial % len(modes)
+            for mode in modes[start:] + modes[:start]:
+                with tempfile.TemporaryDirectory(dir=root) as folder:
+                    output = Path(folder) / "copy.aflite"
+                    rotation = (
+                        ["--new-keyring", target_key] if mode != "snapshot" else []
+                    )
+                    cost = measure(
+                        [*lite, *credentials, mode, source, "--out", output, *rotation]
+                    )
+                    verify(
+                        output,
+                        ["--file-keyring", target_key] if rotation else credentials,
+                    )
+                    samples.append(
+                        {
+                            "trial": trial + 1,
+                            "mode": mode,
+                            "output_bytes": output.stat().st_size,
+                            **cost,
+                        }
+                    )
+        return {
+            "rows": args.rows,
+            "raw_value_bytes_per_row": args.value_bytes,
+            "source_bytes": source.stat().st_size,
+            "samples": samples,
+        }
+
     for trial in range(args.repeats):
         # Alternate order so that the same mode does not always warm the source.
         modes = ("afb", "afe") if trial % 2 == 0 else ("afe", "afb")
@@ -158,6 +209,11 @@ def main():
         required=True,
         type=Path,
         help="Parent for a private temporary fixture on the target volume",
+    )
+    parser.add_argument(
+        "--rotation",
+        action="store_true",
+        help="Compare encrypted snapshot, wrapping-key rotation and data-key rotation",
     )
     parser.add_argument("--rows", type=int, default=512)
     parser.add_argument("--value-bytes", type=int, default=1024)

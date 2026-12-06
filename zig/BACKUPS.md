@@ -227,6 +227,8 @@ python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly 
   --work-dir /mnt/encrypted/bench --rows 512 --value-bytes 32768 --repeats 4
 ```
 
+For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
+
 To exercise cold recovery on macOS, build the Antfly binary and run this from
 the `zig/` directory. The test mounts disposable AES-256 encrypted APFS
 images for the standalone source, retained export, recovery key and replacement

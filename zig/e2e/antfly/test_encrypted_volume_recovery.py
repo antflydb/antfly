@@ -183,6 +183,21 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     assert report["completeness"]["scan_complete"]
     assert report["inventory"]["documents"] == 1
 
+    rotated_files = [tmp_path / "rewrapped.aflite", tmp_path / "rekeyed.aflite"]
+    for mode, output in zip(("rewrap", "rekey"), rotated_files, strict=True):
+        failed = cli(
+            *source,
+            mode,
+            db,
+            "--out",
+            output,
+            "--new-keyring",
+            tmp_path / "unavailable-keyring",
+            check=False,
+        )
+        assert failed.returncode and not output.exists()
+        cli(*source, mode, db, "--out", output, "--new-keyring", recovery)
+        assert cli(*source, "status", output, check=False).returncode
     writer.unlink()
     db.unlink()
     batch.unlink()
@@ -209,8 +224,9 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     assert list(scratch.iterdir()) == []
     assert marker.encode() not in restored.read_bytes()
     assert cli("lite", "status", restored, check=False).returncode
-    row = json.loads(cli(*target, "lookup", restored, "--key", "record").stdout)
-    assert row["_source"]["value"] == marker
+    for recovered in (restored, *rotated_files):
+        row = json.loads(cli(*target, "lookup", recovered, "--key", "record").stdout)
+        assert row["_source"]["value"] == marker
 
 
 @pytest.mark.e2e_resource("antfly_process")
