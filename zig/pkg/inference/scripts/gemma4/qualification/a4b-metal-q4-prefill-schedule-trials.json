@@ -3446,5 +3446,118 @@
         "matches_frozen": true
       }
     ]
+  },
+  "stinkbug_four_rows": {
+    "binary_sha256": "3dd7b44b0ee3bc444feb43ba0542de21707e33b2769433bb04ea2cbeb56ae165",
+    "runs": [
+      {
+        "case": "second-prompt-frozen",
+        "arm": "default",
+        "rep": 0,
+        "wall_s": 12.394869707990438,
+        "prefill_ms": 5268.0,
+        "decode_ms": 6739.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 9.321987708040979,
+        "prefill_ms": 2938.1,
+        "decode_ms": 5468.49,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "default",
+        "rep": 1,
+        "wall_s": 12.360795542015694,
+        "prefill_ms": 5268.0,
+        "decode_ms": 6755.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.415514833002817,
+        "prefill_ms": 2942.21,
+        "decode_ms": 5466.94,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "default",
+        "rep": 2,
+        "wall_s": 12.395223375002388,
+        "prefill_ms": 5278.0,
+        "decode_ms": 6760.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "second-prompt-frozen",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.363458707986865,
+        "prefill_ms": 2938.93,
+        "decode_ms": 5469.85,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 0,
+        "wall_s": 18.320889082970098,
+        "prefill_ms": 5282.0,
+        "decode_ms": 6725.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 0,
+        "wall_s": 13.112747917009983,
+        "prefill_ms": 2994.74,
+        "decode_ms": 5484.9,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 1,
+        "wall_s": 12.332642416993622,
+        "prefill_ms": 5275.0,
+        "decode_ms": 6751.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 1,
+        "wall_s": 9.370814875001088,
+        "prefill_ms": 2947.59,
+        "decode_ms": 5459.16,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "default",
+        "rep": 2,
+        "wall_s": 12.488989625009708,
+        "prefill_ms": 5283.0,
+        "decode_ms": 6747.0,
+        "matches_frozen": true
+      },
+      {
+        "case": "separate-prefill-pairs",
+        "arm": "pinned",
+        "rep": 2,
+        "wall_s": 9.374331791012082,
+        "prefill_ms": 2949.03,
+        "decode_ms": 5459.3,
+        "matches_frozen": true
+      }
+    ]
   }
 }
