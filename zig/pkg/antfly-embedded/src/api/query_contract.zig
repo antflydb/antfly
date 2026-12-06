@@ -12603,7 +12603,7 @@ fn applyPublicHierarchyControls(
                             return error.InvalidQueryRequest;
                         }
                     }
-                    if (!fields_set) return invalidQueryField("/hierarchy/group_by/matches/fields", "fields is required when hierarchy.group_by.matches is configured; use an explicit field array (which may be empty)");
+                    if (!fields_set) return invalidQueryField("/hierarchy/group_by/matches/fields", "Specify hierarchy.group_by.matches.fields. Use [] for match identity without stored fields.");
                 } else {
                     return error.InvalidQueryRequest;
                 }
@@ -12750,7 +12750,8 @@ fn applyPublicHierarchyControls(
         // stored child materializations. Require an explicit projection
         // so canonical grouping cannot accidentally recreate the
         // unbounded `_chunks.*` response shape it is intended to avoid.
-        if (!objectHasNonNullField(parsed.value.object, "fields")) return error.InvalidQueryRequest;
+        if (!objectHasNonNullField(parsed.value.object, "fields"))
+            return invalidQueryField("/fields", "Specify top-level fields when using hierarchy.group_by. Use [] for group identity without stored fields.");
         // A source group already carries its projected source document in
         // the top-level hit. Repeating it on the group and every nested
         // match defeats the bounded hierarchy response contract.

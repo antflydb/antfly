@@ -9972,8 +9972,8 @@ pub const AntflyApiHandler = struct {
             return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
         }
         var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch {
-            _ = ctx.status(400);
-            return ctx.text("invalid query request");
+            var resp = try query_request_diagnostics.invalidGlobalQueryResponse(ctx.allocator, body_data);
+            return respondOwnedContextualResponse(ctx, &resp, ctx.allocator);
         };
         defer parsed_table.deinit();
         var delivery: QueryDelivery = .{ .ctx = ctx };
