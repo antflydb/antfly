@@ -2317,5 +2317,38 @@
         "passed": false
       }
     }
+  },
+  "forward_layer_3_common_embeddings": {
+    "reference": "Transformers MPS, registered-common-forward, identical to the prior first-pass reference in all 67,108,864 words.",
+    "geometry": [
+      307,
+      2816
+    ],
+    "first_difference": {
+      "side": "encoder",
+      "layer": 3,
+      "token_row": 172,
+      "channel": 1387,
+      "different_words": 1,
+      "native_value": 0.001800537109375,
+      "reference_value": 0.0018157958984375
+    },
+    "matched_stages": [
+      "input",
+      "attention",
+      "residual",
+      "router_logits",
+      "shared_output",
+      "routed_output"
+    ],
+    "reduction": {
+      "parts": 27,
+      "scalar_order_mean_mismatches": 20,
+      "four_accumulator_mean_mismatches": 0,
+      "four_accumulator_layer_output_word_mismatches": 0,
+      "total_output_words": 864512
+    },
+    "source": "https://github.com/pytorch/pytorch/blob/5c4886908584029761b579af026dcfb627c84070/aten/src/ATen/native/mps/kernels/ReduceOps.metal",
+    "scope": "Layer-only replay from frozen residual and branch outputs. End-to-end MP4 qualification uses separate receipts."
   }
 }

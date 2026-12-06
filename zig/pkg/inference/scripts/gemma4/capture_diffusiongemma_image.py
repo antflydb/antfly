@@ -22,11 +22,10 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import save_file
 import torch
-from transformers import AutoConfig, AutoModel, AutoProcessor
+from transformers import AutoConfig, AutoModel
 from transformers.models.diffusion_gemma.modeling_diffusion_gemma import (
     DiffusionGemmaMultimodalEmbedder,
 )
@@ -166,6 +165,9 @@ def capture_stages(vision, positions, output, full=(), projector=None, detail_la
 def capture(
     checkpoint, image_path, output, device="cpu", stages=None, full=(), detail_layer=0
 ):
+    from PIL import Image
+    from transformers import AutoProcessor
+
     config, vision, projector = load_vision(checkpoint, device)
     processor = AutoProcessor.from_pretrained(
         checkpoint, local_files_only=True

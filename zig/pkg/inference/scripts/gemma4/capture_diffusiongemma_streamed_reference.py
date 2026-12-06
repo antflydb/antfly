@@ -19,7 +19,6 @@
 import argparse
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 from capture_diffusiongemma_refinement import capture_layer_modules
 
@@ -50,17 +49,6 @@ TENSOR_NAMES = {
     **{f"self_attn.{p}_proj.weight": f"attn_{p}.weight" for p in ("q", "k", "v")},
     **{f"self_attn.{p}_norm.weight": f"attn_{p}_norm.weight" for p in ("q", "k")},
 }
-
-
-class PrefixCache:
-    is_compileable = False
-
-    def __init__(self, layer_count):
-        self.layers = [None] * layer_count
-
-    def update(self, keys, values, layer_idx, **kwargs):
-        self.layers[layer_idx] = SimpleNamespace(keys=keys, values=values)
-        return keys, values
 
 
 def as_bf16(tensor):
@@ -105,8 +93,6 @@ def capture(
     config._experts_implementation = "grouped_mm"
     if any(t.ndim != 2 or t.shape[0] != 1 or t.dtype != torch.int64 for t in ids):
         raise ValueError("expected one unpadded int64 prompt and one canvas")
-    if sum(t.numel() for t in ids) > config.sliding_window:
-        raise ValueError("fixture exceeds the sliding window")
     embedding = weight("token_embd.weight", "model.decoder.embed_tokens.weight")
     scale = torch.tensor(config.hidden_size**0.5, device=device, dtype=torch.bfloat16)
     hidden = [embedding[t].to(device) * scale for t in ids]
@@ -123,15 +109,7 @@ def capture(
         {kind: rotary(h, pos, kind) for kind in set(config.layer_types)}
         for h, pos in zip(hidden, positions, strict=True)
     ]
-    mask = torch.triu(
-        torch.full(
-            (1, 1, prompt_length, prompt_length),
-            torch.finfo(torch.bfloat16).min,
-            device=device,
-            dtype=torch.bfloat16,
-        ),
-        diagonal=1,
-    )
+    media_types = None
     if media is not None:
         placeholder, rows = media
         slots = (ids[0] == placeholder).to(device)
@@ -141,15 +119,12 @@ def capture(
                 "projected rows must match every media placeholder in order"
             )
         hidden[0][slots] = rows.to(device=device, dtype=hidden[0].dtype)
-        if config.use_bidirectional_attention == "vision":
-            groups = model.get_block_sequence_ids_for_mask(slots.long(), device)
-            same_span = (groups[:, :, None] == groups[:, None, :]) & (
-                groups[:, :, None] >= 0
-            )
-            mask.masked_fill_(same_span[:, None], 0)
+        media_types = slots.long()
+    masks = model.DiffusionGemmaEncoderModel.create_masks_for_generate(
+        config, hidden[0], None, None, positions[0], media_types
+    )
     if hidden_output_dir is not None:
         hidden_output_dir.mkdir(parents=True, exist_ok=True)
-    cache = PrefixCache(config.num_hidden_layers)
     for i, kind in enumerate(config.layer_types):
         with torch.device("meta"):
             encoder = model.DiffusionGemmaEncoderTextLayer(config, i)
@@ -169,13 +144,14 @@ def capture(
         encoder.load_state_dict(state, assign=True)
         # Decoder layer i consumes only its own prefix KV. Interleaving the two
         # sides keeps the shared expert banks resident for one layer at a time.
+        cache = model.DynamicCache(config=config)
         directory = layer_output_dir if i == layer_index else None
         with capture_layer_modules((encoder, decoder), config, directory, i):
             for side, net in enumerate((encoder, decoder)):
                 hidden[side] = net.eval()(
                     hidden[side],
                     position_embeddings=embeddings[side][kind],
-                    attention_mask=None if side else mask,
+                    attention_mask=None if side else masks[kind],
                     position_ids=positions[side],
                     cache=cache,
                 )
@@ -184,8 +160,7 @@ def capture(
                     hidden[side].float().cpu().numpy().astype("<f4", copy=False).tofile(
                         hidden_output_dir / f"{name}-{i:02d}.f32"
                     )
-        cache.layers[i] = None
-        del encoder, decoder, net, state
+        del cache, encoder, decoder, net, state
         if device.type == "mps":
             torch.mps.synchronize()
             torch.mps.empty_cache()

@@ -17,7 +17,9 @@
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
+#include <cerrno>
 #include <cstdint>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 // Round FP32 to the nearest BF16 value, with ties to even.
@@ -97,6 +99,25 @@ extern "C" int antfly_reference_bf16_matrix(const float *x, const float *w,
   }
 }
 
+struct BatchedProducts {
+  MPSGraph *graph;
+  MPSGraphTensor *lhs, *rhs, *scores, *mixed;
+};
+
+static const BatchedProducts &batchedProducts() {
+  static const BatchedProducts plan = [] {
+    MPSGraph *g = [[MPSGraph alloc] init];
+    NSArray *shape = @[ @(-1), @(-1), @(-1) ];
+    MPSGraphTensor *l = [g placeholderWithShape:shape dataType:MPSDataTypeBFloat16 name:@"lhs"];
+    MPSGraphTensor *r = [g placeholderWithShape:shape dataType:MPSDataTypeBFloat16 name:@"rhs"];
+    MPSGraphTensor *t = [g transposeTensor:r dimension:1 withDimension:2 name:nil];
+    return BatchedProducts{g, l, r,
+        [g matrixMultiplicationWithPrimaryTensor:l secondaryTensor:t name:@"scores"],
+        [g matrixMultiplicationWithPrimaryTensor:l secondaryTensor:r name:@"mixed"]};
+  }();
+  return plan;
+}
+
 extern "C" int antfly_reference_bf16_bmm(const float *x, const float *weights,
                                          float *y, size_t heads,
                                          size_t grouped_heads, size_t rows,
@@ -124,28 +145,9 @@ extern "C" int antfly_reference_bf16_bmm(const float *x, const float *weights,
         convert((uint16_t *)b.contents + h * keys * width,
                 weights + (h / (heads / grouped_heads)) * keys * width,
                 keys * width);
-      static MPSGraph *graph = [[MPSGraph alloc] init];
-      static MPSGraphTensor *l =
-          [graph placeholderWithShape:@[ @(-1), @(-1), @(-1) ]
-                             dataType:MPSDataTypeBFloat16
-                                 name:@"lhs"];
-      static MPSGraphTensor *r =
-          [graph placeholderWithShape:@[ @(-1), @(-1), @(-1) ]
-                             dataType:MPSDataTypeBFloat16
-                                 name:@"rhs"];
-      static MPSGraphTensor *t = [graph transposeTensor:r
-                                              dimension:1
-                                          withDimension:2
-                                                   name:nil];
-      static MPSGraphTensor *scores =
-          [graph matrixMultiplicationWithPrimaryTensor:l
-                                       secondaryTensor:t
-                                                  name:@"scores"];
-      static MPSGraphTensor *mixed =
-          [graph matrixMultiplicationWithPrimaryTensor:l
-                                       secondaryTensor:r
-                                                  name:@"mixed"];
-      MPSGraphTensor *out = value ? mixed : scores;
+      const auto &plan = batchedProducts();
+      MPSGraph *graph = plan.graph;
+      MPSGraphTensor *l = plan.lhs, *r = plan.rhs, *out = value ? plan.mixed : plan.scores;
       MPSGraphTensorData *ld = [[MPSGraphTensorData alloc]
           initWithMTLBuffer:a
                       shape:@[ @(heads), @(rows), @(input_width) ]
@@ -175,6 +177,23 @@ extern "C" int antfly_reference_bf16_bmm(const float *x, const float *weights,
   }
 }
 
+struct SoftmaxGraph {
+  MPSGraph *graph;
+  MPSGraphTensor *input;
+  MPSGraphTensor *attention;
+  MPSGraphTensor *routing;
+};
+
+static const SoftmaxGraph &softmaxGraphPlan() {
+  static const SoftmaxGraph plan = [] {
+    MPSGraph *g = [[MPSGraph alloc] init];
+    MPSGraphTensor *x = [g placeholderWithShape:nil dataType:MPSDataTypeFloat32 name:nil];
+    return SoftmaxGraph{g, x, [g softMaxWithTensor:x axis:3 name:nil],
+                        [g softMaxWithTensor:x axis:1 name:nil]};
+  }();
+  return plan;
+}
+
 extern "C" int antfly_reference_softmax(const float *input, float *output,
                                         size_t heads, size_t rows,
                                         size_t width) {
@@ -182,15 +201,9 @@ extern "C" int antfly_reference_softmax(const float *input, float *output,
     @try {
       static id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
       static id<MTLCommandQueue> queue = [dev newCommandQueue];
-      static MPSGraph *g = [[MPSGraph alloc] init];
-      static MPSGraphTensor *x = [g placeholderWithShape:nil
-                                                dataType:MPSDataTypeFloat32
-                                                    name:nil];
-      static MPSGraphTensor *attention = [g softMaxWithTensor:x
-                                                         axis:3
-                                                         name:nil];
-      static MPSGraphTensor *routing = [g softMaxWithTensor:x axis:1 name:nil];
-      MPSGraphTensor *y = heads ? attention : routing;
+      const auto &plan = softmaxGraphPlan();
+      MPSGraph *g = plan.graph;
+      MPSGraphTensor *x = plan.input, *y = heads ? plan.attention : plan.routing;
       NSArray *shape =
           heads ? @[ @1, @(heads), @(rows), @(width) ] : @[ @(rows), @(width) ];
       const size_t n = (heads ? heads : 1) * rows * width;
@@ -212,6 +225,41 @@ extern "C" int antfly_reference_softmax(const float *input, float *output,
     } @catch (NSException *e) {
       fprintf(stderr, "%s\n", e.reason.UTF8String);
       return 2;
+    }
+  }
+}
+
+// The caller retains both spans and synchronizes the producing queue before
+// entry. The graph writes FP32 directly to the consumer's Metal allocation.
+extern "C" int antfly_reference_device_softmax(void *input, void *output,
+                                               size_t heads, size_t rows,
+                                               size_t width) {
+  @autoreleasepool {
+    @try {
+      id<MTLBuffer> src = (__bridge id<MTLBuffer>)input;
+      id<MTLBuffer> dst = (__bridge id<MTLBuffer>)output;
+      const size_t batches = heads ? heads : 1;
+      if (!src || !dst || !rows || !width || batches > SIZE_MAX / rows ||
+          batches * rows > SIZE_MAX / width / sizeof(float)) return 1;
+      const size_t bytes = batches * rows * width * sizeof(float);
+      if (src.length < bytes || dst.length < bytes || src.device != dst.device) return 1;
+      static id<MTLCommandQueue> queue = [MTLCreateSystemDefaultDevice() newCommandQueue];
+      if (!queue || queue.device != src.device) return 1;
+      NSArray *shape = heads ? @[ @1, @(heads), @(rows), @(width) ] : @[ @(rows), @(width) ];
+      MPSGraphTensorData *x = [[MPSGraphTensorData alloc] initWithMTLBuffer:src shape:shape dataType:MPSDataTypeFloat32];
+      MPSGraphTensorData *y = [[MPSGraphTensorData alloc] initWithMTLBuffer:dst shape:shape dataType:MPSDataTypeFloat32];
+      MPSCommandBuffer *cmd = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+      if (!x || !y || !cmd) return 2;
+      const auto &plan = softmaxGraphPlan();
+      MPSGraphTensor *node = heads ? plan.attention : plan.routing;
+      [plan.graph encodeToCommandBuffer:cmd feeds:@{plan.input : x} targetOperations:nil
+                      resultsDictionary:@{node : y} executionDescriptor:nil];
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      return cmd.error ? 3 : 0;
+    } @catch (NSException *e) {
+      fprintf(stderr, "%s\n", e.reason.UTF8String);
+      return 4;
     }
   }
 }
@@ -369,20 +417,77 @@ static void encodeConversion(id<MTLCommandBuffer> cmd, id<MTLBuffer> a,
       threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   [encoder endEncoding];
 }
-extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
-                                                   void *output, size_t m,
-                                                   size_t k, size_t n) {
+extern "C" int antfly_reference_device_bf16_bmm(void *input, void *weights,
+    void *output, size_t heads, size_t groups, size_t rows, size_t keys,
+    size_t width, bool value) {
+  @autoreleasepool {
+    @try {
+      id<MTLBuffer> x = (__bridge id<MTLBuffer>)input;
+      id<MTLBuffer> w = (__bridge id<MTLBuffer>)weights;
+      id<MTLBuffer> y = (__bridge id<MTLBuffer>)output;
+      if (!x || !w || !y || !groups || !heads || heads % groups || !rows ||
+          !keys || !width || x.device != w.device || x.device != y.device) return 1;
+      const size_t in = value ? keys : width, out = value ? width : keys;
+      // The conversion kernels index with uint. Bound each complete span
+      // before multiplication, including repeated K/V heads.
+      if (heads > UINT32_MAX / rows / in || heads > UINT32_MAX / keys / width ||
+          heads > UINT32_MAX / rows / out) return 1;
+      const size_t nx = heads * rows * in, bank = keys * width, ny = heads * rows * out;
+      if (nx > x.length / 4 || groups * bank > w.length / 4 || ny > y.length / 4) return 1;
+      id<MTLDevice> device = x.device;
+      static id<MTLCommandQueue> queue = [device newCommandQueue];
+      static auto pack = conversion(device, @"pack_bf16"), widen = conversion(device, @"widen_bf16");
+      if (queue.device != device || !pack || !widen) return 2;
+      auto a = [device newBufferWithLength:nx * 2 options:MTLResourceStorageModePrivate];
+      auto b = [device newBufferWithLength:heads * bank * 2 options:MTLResourceStorageModePrivate];
+      auto c = [device newBufferWithLength:ny * 2 options:MTLResourceStorageModePrivate];
+      auto compact = groups == heads ? b :
+          [device newBufferWithLength:groups * bank * 2 options:MTLResourceStorageModePrivate];
+      MPSCommandBuffer *cmd = [MPSCommandBuffer commandBufferFromCommandQueue:queue];
+      if (!a || !b || !c || !compact || !cmd) return 2;
+      encodeConversion(cmd, x, a, nx, pack);
+      encodeConversion(cmd, w, compact, groups * bank, pack);
+      if (groups != heads) {
+        auto blit = [cmd blitCommandEncoder];
+        for (size_t h = 0; h < heads; ++h)
+          [blit copyFromBuffer:compact sourceOffset:h / (heads / groups) * bank * 2
+                      toBuffer:b destinationOffset:h * bank * 2 size:bank * 2];
+        [blit endEncoding];
+      }
+      auto data = [](id<MTLBuffer> buf, NSArray *shape) {
+        return [[MPSGraphTensorData alloc] initWithMTLBuffer:buf shape:shape dataType:MPSDataTypeBFloat16];
+      };
+      auto lhs = data(a, @[ @(heads), @(rows), @(in) ]);
+      auto rhs = data(b, @[ @(heads), @(keys), @(width) ]);
+      auto dst = data(c, @[ @(heads), @(rows), @(out) ]);
+      const auto &plan = batchedProducts();
+      MPSGraphTensor *node = value ? plan.mixed : plan.scores;
+      [plan.graph encodeToCommandBuffer:cmd feeds:@{plan.lhs : lhs, plan.rhs : rhs}
+                       targetOperations:nil resultsDictionary:@{node : dst} executionDescriptor:nil];
+      encodeConversion(cmd, c, y, ny, widen);
+      [cmd commit];
+      [cmd waitUntilCompleted];
+      return cmd.error ? 3 : 0;
+    } @catch (NSException *e) {
+      fprintf(stderr, "%s\n", e.reason.UTF8String);
+      return 4;
+    }
+  }
+}
+
+static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
+                            size_t k, size_t n, int fd, uint64_t offset) {
   @autoreleasepool {
     @try {
       id<MTLBuffer> x = (__bridge id<MTLBuffer>)input,
                     w = (__bridge id<MTLBuffer>)weight,
                     y = (__bridge id<MTLBuffer>)output;
-      if (!x || !w || !y || x.device != w.device || x.device != y.device)
+      if (!x || !y || (fd < 0 && (!w || x.device != w.device)) || x.device != y.device)
         return 1;
-      if (x.length / 4 < m * k || w.length / 4 < n * k || y.length / 4 < m * n)
+      if (x.length / 4 < m * k || (fd < 0 && w.length / 4 < n * k) || y.length / 4 < m * n)
         return 2;
       if (m == 1)
-        return reference_vector(x, w, y, k, n);
+        return fd < 0 ? reference_vector(x, w, y, k, n) : 2;
       id<MTLDevice> device = x.device;
       static id<MTLCommandQueue> queue = [device newCommandQueue];
       static auto pack = conversion(device, @"pack_bf16");
@@ -395,6 +500,21 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
                                    options:MTLResourceStorageModeShared];
       if (!a || !b || !c || !pack || !widen)
         return 3;
+      if (fd >= 0) {
+        const size_t bytes = n * k * sizeof(uint16_t);
+        if (offset > INT64_MAX || bytes > INT64_MAX - offset)
+          return 2;
+        size_t done = 0;
+        while (done < bytes) {
+          const ssize_t count = pread(fd, (uint8_t *)b.contents + done,
+                                      bytes - done, (off_t)(offset + done));
+          if (count < 0 && errno == EINTR)
+            continue;
+          if (count <= 0)
+            return 8;
+          done += (size_t)count;
+        }
+      }
       static const bool bound_result = [] {
         const char *value = std::getenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
         return value && std::strcmp(value, "1") == 0;
@@ -405,7 +525,8 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
       if (!prep)
         return 4;
       encodeConversion(prep, x, a, m * k, pack);
-      encodeConversion(prep, w, b, n * k, pack);
+      if (fd < 0)
+        encodeConversion(prep, w, b, n * k, pack);
       if (!bound_result) {
         [prep commit];
         [prep waitUntilCompleted];
@@ -480,6 +601,20 @@ extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
   }
 }
 
+extern "C" int antfly_reference_device_bf16_matrix(void *input, void *weight,
+                                                   void *output, size_t m,
+                                                   size_t k, size_t n) {
+  return deviceBf16Matrix(input, weight, output, m, k, n, -1, 0);
+}
+
+extern "C" int antfly_reference_bf16_matrix_file_weight(void *input,
+    void *output, int fd, uint64_t offset, size_t m, size_t k, size_t n) {
+  if (fd < 0 || !k || !n || !m || k > SIZE_MAX / n / 2 ||
+      k > SIZE_MAX / m / 4 || n > SIZE_MAX / m / 4)
+    return 2;
+  return deviceBf16Matrix(input, nullptr, output, m, k, n, fd, offset);
+}
+
 extern "C" int antfly_reference_device_rms(void *input, void *weights,
                                            void *output, size_t rows,
                                            size_t width, float eps) {
@@ -489,7 +624,7 @@ extern "C" int antfly_reference_device_rms(void *input, void *weights,
            w = (__bridge id<MTLBuffer>)weights,
            y = (__bridge id<MTLBuffer>)output;
       if (!x || !y || x.device != y.device || (w && w.device != x.device) ||
-          (width != 256 && width != 512 && width != 2816))
+          (width != 72 && width != 256 && width != 512 && width != 1152 && width != 2816))
         return 1;
       if (x.length / 4 < rows * width || y.length / 4 < rows * width ||
           (w && w.length / 4 < width))
@@ -524,12 +659,19 @@ kernel void rms_partial_simd32(device const float *x [[buffer(0)]],
     uint count = (width + chunk - 1) / chunk;
     threadgroup float partial[44];
     for (uint j = 0; j < count; j++) {
-      float s = 0;
       uint lo = j * chunk, hi = min(width, lo + chunk);
-      for (uint k = lo + lane; k < hi; k += 32) {
-        float v = x[base + k];
-        s = s + v * v;
+      uint k = lo + lane;
+      float4 acc = 0.0f;
+      for (; k + 96 < hi; k += 128) {
+        float4 v(x[base + k], x[base + k + 32], x[base + k + 64],
+                 x[base + k + 96]);
+        acc += v * v;
       }
+      for (; k < hi; k += 32) {
+        float v = x[base + k];
+        acc.x += v * v;
+      }
+      float s = (acc.x + acc.y) + (acc.z + acc.w);
       for (uint step = 16; step; step /= 2) {
         float b = simd_shuffle_down(s, step);
         if (lane < step)
@@ -546,14 +688,15 @@ kernel void rms_partial_simd32(device const float *x [[buffer(0)]],
       if ((lane % (2 * step)) == 0)
         val += b;
     }
-  } else if (width == 256 && p.rows * width >= 65536) {
-    if (lane < 16)
-      for (uint block = 0; block < 4; block++)
+  } else if ((width == 72 || width == 256) && p.rows * width >= 65536) {
+    const uint lanes = width == 72 ? 8 : 16;
+    if (lane < lanes)
+      for (uint quad = lane; quad < width / 4; quad += lanes)
         for (uint c = 0; c < 4; c++) {
-          float v = x[base + (lane + block * 16) * 4 + c];
+          float v = x[base + quad * 4 + c];
           val += v * v;
         }
-    for (uint step = 8; step; step /= 2) {
+    for (uint step = lanes / 2; step; step /= 2) {
       float b = simd_shuffle_down(val, step);
       if (lane < step)
         val += b;
@@ -565,6 +708,10 @@ kernel void rms_partial_simd32(device const float *x [[buffer(0)]],
         float v = x[base + block * 256 + lane * 8 + c];
         accum[c] += v * v;
       }
+    for (uint tail = width / 256 * 256 + lane; tail < width; tail += 32) {
+      float v = x[base + tail];
+      accum[0] += v * v;
+    }
     for (uint c = 0; c < 8; c++)
       val += accum[c];
     for (uint step = 1; step < 32; step *= 2) {
