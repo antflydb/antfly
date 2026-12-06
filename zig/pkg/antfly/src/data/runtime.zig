@@ -26749,6 +26749,9 @@ pub const DataServer = struct {
         if (runtimeStatusReadyForStoreRegistration(snapshot.status.runtime_status_protocol_ready_version) and registration_stale) {
             self.store_registration_confirmed = false;
             try self.registerNodeIfConfigured();
+            // The captured store record predates the registration and could
+            // overwrite capabilities just committed for this reporter.
+            return error.StoreReportBaselinePending;
         }
         try self.syncDataRaftFromObservedSnapshot(&snapshot);
         const report_generation = self.local_group_status_generation.load(.acquire);
