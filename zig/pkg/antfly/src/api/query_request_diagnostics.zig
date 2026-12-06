@@ -107,6 +107,22 @@ test "hierarchy validation body survives rejection before canonical dispatch" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("/hierarchy/group_by/matches/fields", parsed.value.object.get("pointer").?.string);
     try std.testing.expect((try validationErrorBodyForRequest(alloc, "docs", "{\"bad\":true}")) == null);
+
+    // A rejected global envelope owns its diagnostic even with another query bound.
+    var outer: Context = .{};
+    const scope = Scope.init(&outer);
+    defer scope.deinit();
+    outer.validation.diagnostic = .{ .pointer = "/order_by", .message = "outer query" };
+    var global = try invalidGlobalQueryResponse(alloc,
+        \\{"table":"docs","hierarchy":{"group_by":{"level":"source","matches":{"fields":[]}}}}
+    );
+    defer global.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 400), global.status);
+    try std.testing.expectEqualStrings("application/json", global.content_type);
+    var detail = try std.json.parseFromSlice(std.json.Value, alloc, global.body, .{});
+    defer detail.deinit();
+    try std.testing.expectEqualStrings("/fields", detail.value.object.get("pointer").?.string);
+    try std.testing.expectEqualStrings("/order_by", query_contract.takeValidationDiagnostic().?.pointer);
 }
 
 test "nested query scopes restore their caller reranker diagnostic" {
