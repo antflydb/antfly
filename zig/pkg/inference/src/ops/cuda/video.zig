@@ -356,6 +356,8 @@ pub const Consumer = struct {
     /// Consumers opting in stage mapped pixels into owned storage and fence
     /// that staging here. Later model work need not delay surface unmapping.
     surface_ready: ?*const fn (*anyopaque) anyerror!void = null,
+    /// Gemma 4 display-order sample count, available before decoder admission.
+    sample_plan_ready: ?*const fn (*anyopaque, usize) anyerror!void = null,
     coalesce_repetitions: bool = false,
 };
 pub const Stats = struct {
@@ -1016,6 +1018,7 @@ fn decodeReader(allocator: std.mem.Allocator, state: *DecodeState, reader: *medi
             break :av1 try gemma4Av1DisplayPlan(allocator, reader, counts);
         } else .{ .pictures = try packet_sampling.gemma4Pictures(reader, reader.packets, reader.input.control) };
         state.selected_packets = .{ .plan = plan };
+        if (state.consumer.sample_plan_ready) |ready| try ready(state.consumer.context, plan.pictures.len);
         if (track.codec == .avc) state.avc_packet_count = reader.packets.len;
     }
     if (sampling == .embedding_gemma2) {
@@ -1155,15 +1158,23 @@ test "gemma4 video NVDEC samples a short HEVC fragment at a nonzero decode time"
     defer compute.deinit();
     const Capture = struct {
         count: usize = 0,
+        planned: ?usize = null,
+        fn prepare(raw: *anyopaque, count: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(self.planned == null);
+            self.planned = count;
+        }
         fn accept(raw: *anyopaque, frame: Frame) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?usize, frame.planned_frames), self.planned);
             try std.testing.expectEqual(@as(i64, @intCast(self.count)) * std.time.us_per_s, frame.timestamp_us);
             self.count += 1;
         }
     };
     var capture = Capture{};
-    const stats = try decodeMp4Sampled(a, &compute.ctx, @embedFile("../../testdata/video/hevc-fragmented.mp4"), .{ .context = &capture, .consume = Capture.accept }, .gemma4);
+    const stats = try decodeMp4Sampled(a, &compute.ctx, @embedFile("../../testdata/video/hevc-fragmented.mp4"), .{ .context = &capture, .consume = Capture.accept, .sample_plan_ready = Capture.prepare }, .gemma4);
     try std.testing.expectEqual(@as(usize, 4), stats.selected_frames);
+    try std.testing.expectEqual(@as(?usize, stats.selected_frames), capture.planned);
     try std.testing.expectEqual(@as(usize, 16), stats.decoded_frames);
 }
 

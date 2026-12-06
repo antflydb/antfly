@@ -413,58 +413,7 @@ pub fn encodeProjectedVideoWithBudget(
     var cfg = try parseConfig(&projector.gguf.parsed);
     cfg.max_image_tokens = video_tokens_per_frame;
     const max_frames = @import("antfly_video").packet_sampling.gemma4_max_frames;
-    var batch_charge: ?memory.Estimate = null;
-    defer if (batch_charge) |estimate| run_budget.?.releaseEstimate(estimate);
-    var batch_permit: ?@import("../backends/session.zig").RunPermit = null;
-    defer if (batch_permit) |*permit| {
-        compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        permit.deinit();
-    };
     const max_video_batch = 8;
-    var batch_capacity: usize = 1;
-    if (session) |source| {
-        const four_frames = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR");
-        const batch_override = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_SIZE");
-        const requested = std.math.clamp(batch_override orelse @as(usize, if (four_frames) 4 else 2), 1, max_video_batch);
-        const explicit_batch = four_frames or batch_override != null;
-        if (!cfg.direct_unified and (cudaNativePlanSelected(cb) or (explicit_batch and compute.a4b_runtime != null))) {
-            const patch_width = try std.math.mul(usize, cfg.patch_size, cfg.patch_size * 3);
-            const bytes_per_patch = try std.math.mul(usize, patch_width, 2 * @sizeOf(f32));
-            var capacity: usize = requested;
-            while (capacity >= 2) : (capacity /= 2) {
-                const patches = try std.math.mul(usize, cfg.maxPatchCount(), capacity);
-                const ingress_bytes = try std.math.mul(usize, patches, bytes_per_patch);
-                const scratch = try std.math.add(usize, ingress_bytes, try imageScratchBytes(cfg, patches));
-                if (explicit_batch) if (run_budget) |budget| {
-                    const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = scratch, .scratch_tier = .backend };
-                    budget.reserveEstimate(estimate) catch continue;
-                    batch_charge = estimate;
-                };
-                batch_permit = source.withAdmissionControl(cb.execution_control).admitRetainedMedia(0, scratch) catch {
-                    if (batch_charge) |estimate| run_budget.?.releaseEstimate(estimate);
-                    batch_charge = null;
-                    try cb.checkExecutionControl();
-                    continue;
-                };
-                batch_capacity = capacity;
-                break;
-            }
-        }
-    }
-    // Keep the previous joined input and the next comparison input at most.
-    // If the caller cannot admit both, ordinary resident projection still fits.
-    var reuse_charge: ?memory.Estimate = null;
-    defer if (reuse_charge) |estimate| run_budget.?.releaseEstimate(estimate);
-    if (run_budget) |budget| {
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH")) {
-            const lanes = try std.math.mul(usize, cfg.maxPatchCount(), batch_capacity);
-            const pixels = try std.math.mul(usize, lanes, cfg.patch_size * cfg.patch_size * 3);
-            const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = try std.math.mul(usize, pixels, 2 * @sizeOf(f32)), .scratch_tier = .host };
-            if (budget.reserveEstimate(estimate)) |_| {
-                reuse_charge = estimate;
-            } else |_| {}
-        }
-    }
     const State = struct {
         cb: *const ComputeBackend,
         allocator: std.mem.Allocator,
@@ -495,6 +444,61 @@ pub fn encodeProjectedVideoWithBudget(
         prepare_ns: u64 = 0,
         project_ns: u64 = 0,
         staging_event: @import("../ops/cuda/driver.zig").CUevent,
+
+        session: ?@import("../backends/session.zig").Session,
+        run_budget: ?*memory.RunBudget,
+        batch_charge: ?memory.Estimate = null,
+        batch_permit: ?@import("../backends/session.zig").RunPermit = null,
+        reuse_charge: ?memory.Estimate = null,
+
+        fn prepareBatch(raw: *anyopaque, frames: usize) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const gpu: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
+            if (self.session) |source| {
+                const qualified = frames == 24 and self.run_budget != null and gpu.ctx.info.compute_major == 12 and gpu.ctx.info.compute_minor == 1 and
+                    gpu.a4b_runtime != null and gpu.a4b_runtime.?.config.residency_mode == .resident;
+                const four_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR", qualified);
+                const batch_override = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_SIZE");
+                const requested = std.math.clamp(batch_override orelse @as(usize, if (four_frames) 4 else 2), 1, max_video_batch);
+                const explicit_batch = four_frames or batch_override != null;
+                if (!self.cfg.direct_unified and (cudaNativePlanSelected(self.cb) or (explicit_batch and gpu.a4b_runtime != null))) {
+                    const patch_width = try std.math.mul(usize, self.cfg.patch_size, self.cfg.patch_size * 3);
+                    const bytes_per_patch = try std.math.mul(usize, patch_width, 2 * @sizeOf(f32));
+                    var capacity: usize = requested;
+                    while (capacity >= 2) : (capacity /= 2) {
+                        const patches = try std.math.mul(usize, self.cfg.maxPatchCount(), capacity);
+                        const ingress_bytes = try std.math.mul(usize, patches, bytes_per_patch);
+                        const scratch = try std.math.add(usize, ingress_bytes, try imageScratchBytes(self.cfg, patches));
+                        if (explicit_batch) if (self.run_budget) |budget| {
+                            const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = scratch, .scratch_tier = .backend };
+                            budget.reserveEstimate(estimate) catch continue;
+                            self.batch_charge = estimate;
+                        };
+                        self.batch_permit = source.withAdmissionControl(self.cb.execution_control).admitRetainedMedia(0, scratch) catch {
+                            if (self.batch_charge) |estimate| self.run_budget.?.releaseEstimate(estimate);
+                            self.batch_charge = null;
+                            try self.cb.checkExecutionControl();
+                            continue;
+                        };
+                        self.capacity = capacity;
+                        break;
+                    }
+                }
+            }
+            // Keep the previous joined input and the next comparison input at most.
+            // If the caller cannot admit both, ordinary resident projection still fits.
+            if (self.run_budget) |budget| {
+                if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_REUSE_BATCH")) {
+                    const lanes = try std.math.mul(usize, self.cfg.maxPatchCount(), self.capacity);
+                    const pixels = try std.math.mul(usize, lanes, self.cfg.patch_size * self.cfg.patch_size * 3);
+                    const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = try std.math.mul(usize, pixels, 2 * @sizeOf(f32)), .scratch_tier = .host };
+                    if (budget.reserveEstimate(estimate)) |_| {
+                        self.reuse_charge = estimate;
+                    } else |_| {}
+                }
+            }
+            self.reuse_enabled = self.reuse_charge != null;
+        }
 
         fn ready(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -618,7 +622,13 @@ pub fn encodeProjectedVideoWithBudget(
     };
     const staging_event = try compute.ctx.createStreamEvent();
     defer _ = compute.ctx.driver.fns.cuEventDestroy(staging_event);
-    var state = State{ .trace_phases = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_TRACE_PHASES"), .reuse_enabled = reuse_charge != null, .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = batch_capacity };
+    var state = State{ .trace_phases = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_TRACE_PHASES"), .session = session, .run_budget = run_budget, .reuse_enabled = false, .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = 1 };
+    defer if (state.batch_charge) |estimate| run_budget.?.releaseEstimate(estimate);
+    defer if (state.batch_permit) |*permit| {
+        compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        permit.deinit();
+    };
+    defer if (state.reuse_charge) |estimate| run_budget.?.releaseEstimate(estimate);
     defer if (state.previous_pixels) |values| allocator.free(values);
     defer if (state.preprocess) |*preprocess| preprocess.deinit();
     defer {
@@ -627,7 +637,7 @@ pub fn encodeProjectedVideoWithBudget(
     }
     errdefer compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     const begin = if (state.trace_phases) platform.time.monotonicNs() else 0;
-    const stats = try video.decodeMp4Sampled(allocator, &compute.ctx, bytes, .{ .context = &state, .consume = State.consume, .check = State.check, .surface_ready = State.ready, .coalesce_repetitions = true }, .gemma4);
+    const stats = try video.decodeMp4Sampled(allocator, &compute.ctx, bytes, .{ .context = &state, .consume = State.consume, .check = State.check, .surface_ready = State.ready, .sample_plan_ready = State.prepareBatch, .coalesce_repetitions = true }, .gemma4);
     try state.flush();
     if (state.trace_phases) {
         const total = platform.time.monotonicNs() - begin;
