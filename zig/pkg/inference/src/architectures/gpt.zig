@@ -12021,8 +12021,6 @@ fn moeFeedForwardInner(
         break :blk downloaded;
     } else null;
     defer if (router_logits) |downloaded| allocator.free(downloaded);
-    var input_data: ?[]f32 = null;
-    defer if (input_data) |downloaded| allocator.free(downloaded);
 
     // Gemma 4: per-expert output scale (ffn_down_exps.scale).
     // Folded into route weights: effective_weight = route_weight * expert_scale[expert_id].
@@ -12048,69 +12046,38 @@ fn moeFeedForwardInner(
     };
     defer if (expert_output_scale) |s| allocator.free(s);
 
-    const output = try allocator.alloc(f32, total * hidden_size);
-    errdefer allocator.free(output);
-    @memset(output, 0.0);
-
-    if (decode_context) |dc| {
-        if (dc.moe_runtime) |moe_runtime| {
-            const prepare_started_at = monotonicNowNs();
-            try moe_runtime.prepareLayer(layer, num_experts);
-            debug_timing_stats.moe_prepare_layer_nanos += @intCast(monotonicNowNs() - prepare_started_at);
-            for (0..total) |row| {
-                const selection = if (backend_routes) |routes|
-                    selectionFromFlatRoutes(routes, row)
-                else blk: {
-                    const downloaded = router_logits.?;
-                    const routing_logits = downloaded[row * num_experts ..][0..num_experts];
-                    break :blk try selectTopExperts(allocator, routing_logits, top_k, router_logit_scale);
-                };
-                for (0..selection.count) |i| {
-                    const append_started_at = monotonicNowNs();
-                    var weight = selection.weights[i];
-                    if (expert_output_scale) |eos| {
-                        const eid = selection.indices[i];
-                        if (eid < eos.len) weight *= eos[eid];
-                    }
-                    try moe_runtime.appendRoute(layer, selection.indices[i], @intCast(row), weight);
-                    debug_timing_stats.moe_append_route_nanos += @intCast(monotonicNowNs() - append_started_at);
+    const request_moe = if (decode_context) |dc| dc.moe_runtime else null;
+    const routed_output = if (request_moe) |moe_runtime| routed: {
+        const prepare_started_at = monotonicNowNs();
+        try moe_runtime.prepareLayer(layer, num_experts);
+        debug_timing_stats.moe_prepare_layer_nanos += @intCast(monotonicNowNs() - prepare_started_at);
+        for (0..total) |row| {
+            const selection = if (backend_routes) |routes|
+                selectionFromFlatRoutes(routes, row)
+            else blk: {
+                const downloaded = router_logits.?;
+                const routing_logits = downloaded[row * num_experts ..][0..num_experts];
+                break :blk try selectTopExperts(allocator, routing_logits, top_k, router_logit_scale);
+            };
+            const append_started_at = monotonicNowNs();
+            for (0..selection.count) |i| {
+                var weight = selection.weights[i];
+                if (expert_output_scale) |eos| {
+                    const eid = selection.indices[i];
+                    if (eid < eos.len) weight *= eos[eid];
                 }
+                try moe_runtime.appendRoute(layer, selection.indices[i], @intCast(row), weight);
             }
-            const finalize_started_at = monotonicNowNs();
-            try moe_runtime.finalizeLayer(layer, top_k);
-            debug_timing_stats.moe_finalize_layer_nanos += @intCast(monotonicNowNs() - finalize_started_at);
-            const prefetch_started_at = monotonicNowNs();
-            prefetchMoeExperts(cb, layer, moe_runtime.predictedExperts(layer), moe_runtime.predictedExpertScores(layer), name_buf);
-            debug_timing_stats.moe_prefetch_hint_nanos += @intCast(monotonicNowNs() - prefetch_started_at);
-            if (try runMoeWithRuntimeBatches(cb, allocator, config, moe_runtime, input, output, layer, hidden_size, inter_size, name_buf)) |grouped_output| {
-                allocator.free(output);
-                if (skip_shared_expert) return grouped_output;
-                return maybeAddSharedExpert(cb, allocator, config, input, grouped_output, total, layer, name_buf);
-            } else {
-                if (input_data == null) input_data = try downloadMoeInput(cb, allocator, input);
-                for (moe_runtime.activeExperts(layer)) |expert_index| {
-                    const batch = moe_runtime.batchView(layer, expert_index);
-                    try runExpertBatch(cb, allocator, config, input_data.?, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
-                }
-            }
-        } else {
-            if (try runMoeWithLocalBatches(cb, allocator, config, router_logits, backend_routes, input, output, layer, num_experts, top_k, hidden_size, inter_size, name_buf, expert_output_scale, router_logit_scale)) |grouped_output| {
-                allocator.free(output);
-                if (skip_shared_expert) return grouped_output;
-                return maybeAddSharedExpert(cb, allocator, config, input, grouped_output, total, layer, name_buf);
-            }
+            debug_timing_stats.moe_append_route_nanos += @intCast(monotonicNowNs() - append_started_at);
         }
-    } else {
-        if (try runMoeWithLocalBatches(cb, allocator, config, router_logits, backend_routes, input, output, layer, num_experts, top_k, hidden_size, inter_size, name_buf, expert_output_scale, router_logit_scale)) |grouped_output| {
-            allocator.free(output);
-            if (skip_shared_expert) return grouped_output;
-            return maybeAddSharedExpert(cb, allocator, config, input, grouped_output, total, layer, name_buf);
-        }
-    }
-
-    const shape = [_]i32{ @intCast(total), @intCast(hidden_size) };
-    const routed_output = try cb.fromFloat32Shape(output, &shape);
-    allocator.free(output);
+        const finalize_started_at = monotonicNowNs();
+        try moe_runtime.finalizeLayer(layer, top_k);
+        debug_timing_stats.moe_finalize_layer_nanos += @intCast(monotonicNowNs() - finalize_started_at);
+        const prefetch_started_at = monotonicNowNs();
+        prefetchMoeExperts(cb, layer, moe_runtime.predictedExperts(layer), moe_runtime.predictedExpertScores(layer), name_buf);
+        debug_timing_stats.moe_prefetch_hint_nanos += @intCast(monotonicNowNs() - prefetch_started_at);
+        break :routed try runMoeWithRuntimeBatches(cb, allocator, config, moe_runtime, input, total, layer, hidden_size, inter_size, name_buf);
+    } else try runMoeWithLocalBatches(cb, allocator, config, router_logits, backend_routes, input, total, layer, num_experts, top_k, hidden_size, inter_size, name_buf, expert_output_scale, router_logit_scale);
     if (skip_shared_expert) return routed_output;
     return maybeAddSharedExpert(cb, allocator, config, input, routed_output, total, layer, name_buf);
 }
@@ -12128,6 +12095,7 @@ fn maybeAddSharedExpert(
     name_buf: *[256]u8,
 ) !CT {
     if (!config.hasSharedExpert()) return routed_output;
+    errdefer cb.free(routed_output);
     const hidden_size = config.hidden_size;
     const shared_inter = if (config.shared_expert_intermediate_size > 0)
         config.shared_expert_intermediate_size
@@ -12182,7 +12150,7 @@ fn runMoeWithLocalBatches(
     router_logits: ?[]const f32,
     backend_routes: ?ops.MoeRouteSelection,
     input: CT,
-    output: []f32,
+    total: usize,
     layer: usize,
     num_experts: usize,
     top_k: usize,
@@ -12191,8 +12159,7 @@ fn runMoeWithLocalBatches(
     name_buf: *[256]u8,
     expert_output_scale: ?[]const f32,
     router_logit_scale: f32,
-) !?CT {
-    const total = output.len / hidden_size;
+) !CT {
     const selections = try allocator.alloc(MoeSelection, total);
     defer allocator.free(selections);
 
@@ -12280,7 +12247,7 @@ fn runMoeWithLocalBatches(
             allocator,
             config,
             input,
-            output.len / hidden_size,
+            total,
             layer,
             representative_expert,
             .{
@@ -12297,6 +12264,9 @@ fn runMoeWithLocalBatches(
         )) |result| {
             return result;
         }
+        const output = try allocator.alloc(f32, total * hidden_size);
+        defer allocator.free(output);
+        @memset(output, 0.0);
         const input_data = try downloadMoeInput(cb, allocator, input);
         defer allocator.free(input_data);
         if (try runGroupedExpertBatch(
@@ -12305,7 +12275,7 @@ fn runMoeWithLocalBatches(
             config,
             input_data,
             output,
-            output.len / hidden_size,
+            total,
             layer,
             representative_expert,
             .{
@@ -12320,17 +12290,22 @@ fn runMoeWithLocalBatches(
             inter_size,
             name_buf,
         )) {
-            return null;
+            return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
         }
+        for (expert_batches, 0..) |batch, expert_index| {
+            if (batch.rows.len != 0) try runExpertBatch(cb, allocator, config, input_data, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
+        }
+        return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
     }
 
-    const input_data = try downloadMoeInput(cb, allocator, input);
-    defer allocator.free(input_data);
-    for (expert_batches, 0..) |batch, expert_index| {
-        if (batch.rows.len == 0) continue;
-        try runExpertBatch(cb, allocator, config, input_data, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
-    }
-    return null;
+    return emptyMoeOutput(cb, allocator, total, hidden_size);
+}
+
+fn emptyMoeOutput(cb: *const ComputeBackend, allocator: std.mem.Allocator, total: usize, hidden_size: usize) !CT {
+    const output = try allocator.alloc(f32, total * hidden_size);
+    defer allocator.free(output);
+    @memset(output, 0.0);
+    return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
 }
 
 fn runMoeWithRuntimeBatches(
@@ -12339,21 +12314,20 @@ fn runMoeWithRuntimeBatches(
     config: Config,
     moe_runtime: *runtime.moe.runtime.MoeRuntime,
     input: CT,
-    output: []f32,
+    total: usize,
     layer: usize,
     hidden_size: usize,
     inter_size: usize,
     name_buf: *[256]u8,
-) !?CT {
+) !CT {
     debug_timing_stats.moe_grouped_attempts += 1;
     const active_experts = moe_runtime.activeExperts(layer);
-    if (active_experts.len == 0) return null;
     var grouped_count: usize = 0;
     for (active_experts) |expert_index| {
         const batch = moe_runtime.batchView(layer, expert_index);
         grouped_count += batch.rows.len;
     }
-    if (grouped_count == 0) return null;
+    if (grouped_count == 0) return emptyMoeOutput(cb, allocator, total, hidden_size);
 
     const grouped = try allocator.alloc(u32, grouped_count);
     defer allocator.free(grouped);
@@ -12380,7 +12354,7 @@ fn runMoeWithRuntimeBatches(
         allocator,
         config,
         input,
-        output.len / hidden_size,
+        total,
         layer,
         @intCast(active_experts[0]),
         .{
@@ -12400,13 +12374,16 @@ fn runMoeWithRuntimeBatches(
     }
     const input_data = try downloadMoeInput(cb, allocator, input);
     defer allocator.free(input_data);
+    const output = try allocator.alloc(f32, total * hidden_size);
+    defer allocator.free(output);
+    @memset(output, 0.0);
     const ok = try runGroupedExpertBatch(
         cb,
         allocator,
         config,
         input_data,
         output,
-        output.len / hidden_size,
+        total,
         layer,
         @intCast(active_experts[0]),
         .{
@@ -12423,8 +12400,13 @@ fn runMoeWithRuntimeBatches(
     );
     if (ok) {
         debug_timing_stats.moe_grouped_successes += 1;
+    } else {
+        for (active_experts) |expert_index| {
+            const batch = moe_runtime.batchView(layer, expert_index);
+            try runExpertBatch(cb, allocator, config, input_data, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
+        }
     }
-    return null;
+    return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
 }
 
 pub fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, top_k: usize, logit_scale: f32) !MoeSelection {
