@@ -1,0 +1,141 @@
+{
+  "host": "Stinkbug",
+  "backend": "Metal",
+  "engine": "llama.cpp b1b770d90 with qualification token replay",
+  "binary_sha256": "c35655514bd49747314ea5e1f7d368162093c8605cb3d50818b81219a0dbea1f",
+  "measurement": "Warm model files, fresh process. Runs alternate natural greedy generation and forcing the frozen native IDs. Every run validates all prompt IDs. First difference is a zero-based output index.",
+  "runs": [
+    {
+      "tokens": 29,
+      "cap": 512,
+      "rep": 0,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 71.07,
+      "decode_ms": 5051.46,
+      "fresh_s": 6.029866666998714,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "tokens": 29,
+      "cap": 512,
+      "rep": 0,
+      "arm": "natural",
+      "first_difference": 3,
+      "prefill_ms": 109.74,
+      "decode_ms": 5074.66,
+      "fresh_s": 9.478582541050855,
+      "output_sha256": "1fc042ada0788be1a2ac4de6c8a714c6129f5b31b0462bb1c5e8130b6c8b68e7"
+    },
+    {
+      "tokens": 29,
+      "cap": 512,
+      "rep": 1,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 71.35,
+      "decode_ms": 5054.45,
+      "fresh_s": 6.0345636660349555,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "tokens": 29,
+      "cap": 512,
+      "rep": 1,
+      "arm": "natural",
+      "first_difference": 3,
+      "prefill_ms": 72.1,
+      "decode_ms": 5054.95,
+      "fresh_s": 6.033205499988981,
+      "output_sha256": "1fc042ada0788be1a2ac4de6c8a714c6129f5b31b0462bb1c5e8130b6c8b68e7"
+    },
+    {
+      "tokens": 29,
+      "cap": 512,
+      "rep": 2,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 72.06,
+      "decode_ms": 5058.93,
+      "fresh_s": 6.046608209027909,
+      "output_sha256": "a37e23913e0179daa9b33bf3194aa794099f870c20d85edf91b039e272d06641"
+    },
+    {
+      "tokens": 29,
+      "cap": 512,
+      "rep": 2,
+      "arm": "natural",
+      "first_difference": 3,
+      "prefill_ms": 72.32,
+      "decode_ms": 5052.52,
+      "fresh_s": 6.0385639580199495,
+      "output_sha256": "1fc042ada0788be1a2ac4de6c8a714c6129f5b31b0462bb1c5e8130b6c8b68e7"
+    },
+    {
+      "tokens": 870,
+      "cap": 128,
+      "rep": 0,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 672.69,
+      "decode_ms": 1298.68,
+      "fresh_s": 2.820212958031334,
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+    },
+    {
+      "tokens": 870,
+      "cap": 128,
+      "rep": 0,
+      "arm": "natural",
+      "first_difference": 16,
+      "prefill_ms": 713.04,
+      "decode_ms": 1315.85,
+      "fresh_s": 2.877022542001214,
+      "output_sha256": "333b8ac42abfcffa02a3a272f585c895c213748a75440c73dc151fd106cc375e"
+    },
+    {
+      "tokens": 870,
+      "cap": 128,
+      "rep": 1,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 675.5,
+      "decode_ms": 1299.05,
+      "fresh_s": 2.8192262079683132,
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+    },
+    {
+      "tokens": 870,
+      "cap": 128,
+      "rep": 1,
+      "arm": "natural",
+      "first_difference": 16,
+      "prefill_ms": 675.21,
+      "decode_ms": 1310.42,
+      "fresh_s": 2.8311150000081398,
+      "output_sha256": "333b8ac42abfcffa02a3a272f585c895c213748a75440c73dc151fd106cc375e"
+    },
+    {
+      "tokens": 870,
+      "cap": 128,
+      "rep": 2,
+      "arm": "fixed",
+      "first_difference": null,
+      "prefill_ms": 674.98,
+      "decode_ms": 1297.69,
+      "fresh_s": 2.826084083004389,
+      "output_sha256": "315165ec9dd5ab6c7c413fbb0566dbd6a7476200d26c4713d64a017b24aa1f66"
+    },
+    {
+      "tokens": 870,
+      "cap": 128,
+      "rep": 2,
+      "arm": "natural",
+      "first_difference": 16,
+      "prefill_ms": 673.77,
+      "decode_ms": 1299.68,
+      "fresh_s": 2.834735584037844,
+      "output_sha256": "333b8ac42abfcffa02a3a272f585c895c213748a75440c73dc151fd106cc375e"
+    }
+  ]
+}
