@@ -15090,6 +15090,7 @@ fn deriveNativeDenseConstraintsAlloc(
     executor: DenseSearchExecutor,
     index_name: []const u8,
     apply_live_all_docs: bool,
+    member_backed: bool,
 ) !NativeDenseConstraints {
     const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
@@ -15141,7 +15142,9 @@ fn deriveNativeDenseConstraintsAlloc(
         }
         if (doc_constraints.filter_doc_ids.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-            const mapped_doc_ids = if (doc_constraints.filter_query_json_resolved)
+            // Source keys can own several vectors in a member-backed index.
+            // Expand those keys even when supplied directly by grouped search.
+            const mapped_doc_ids = if (member_backed or doc_constraints.filter_query_json_resolved)
                 try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name, control)
             else
                 try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name);
@@ -15199,7 +15202,7 @@ fn deriveNativeDenseConstraintsAlloc(
     }
     if (doc_constraints.exclude_doc_ids.len > 0) {
         const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const mapped_excludes = if (doc_constraints.exclusion_query_json_resolved)
+        const mapped_excludes = if (member_backed or doc_constraints.exclusion_query_json_resolved)
             try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name, control)
         else
             try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name);
@@ -18707,7 +18710,7 @@ fn searchDenseInternal(
         constraint_req.filter_query_json = "";
         constraint_req.exclusion_query_json = "";
     }
-    var native_constraints = try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true);
+    var native_constraints = try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
     defer native_constraints.deinit(alloc);
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
@@ -28034,7 +28037,7 @@ test "native dense constraints derive safe doc-id filter and exclusion ids" {
         .filter_query_json =
         \\{"bool":{"must":[{"doc_id":["doc:a","doc:b"]},{"term":{"category":"keep"}}],"must_not":[{"doc_id":["doc:c"]}]}}
         ,
-    }, testDenseConstraintExecutor(), "dv_v1", false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false);
     defer constraints.deinit(alloc);
 
     try std.testing.expect(constraints.positive_filter);
@@ -28050,7 +28053,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
     var constraints = try deriveNativeDenseConstraintsAlloc(alloc, .{
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
-    }, testDenseConstraintExecutor(), "dv_v1", false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false);
     defer constraints.deinit(alloc);
 
     try std.testing.expect(constraints.positive_filter);
@@ -28060,7 +28063,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
         .filter_ids = &.{ 11, 22 },
-    }, testDenseConstraintExecutor(), "dv_v1", false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false);
     defer intersected.deinit(alloc);
 
     try std.testing.expect(intersected.positive_filter);
@@ -28076,7 +28079,7 @@ test "native dense constraints fail closed without ordinal vector mapping" {
 
     try std.testing.expectError(error.UnsupportedQueryRequest, deriveNativeDenseConstraintsAlloc(alloc, .{
         .resolved_doc_filter = &filter,
-    }, testDenseConstraintExecutor(), "dv_v1", false));
+    }, testDenseConstraintExecutor(), "dv_v1", false, false));
 }
 
 test "native sparse constraints accept algebraic doc id candidate sets" {

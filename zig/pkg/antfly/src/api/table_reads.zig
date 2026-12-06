@@ -15933,6 +15933,9 @@ fn encodeQueryTextStatsRequest(alloc: std.mem.Allocator, req: db_mod.types.Searc
     // response controls from this internal subrequest so it remains valid even
     // when a test or trusted caller constructed the SearchRequest directly.
     var stats_req = req;
+    // The coordinator pages after reranking. An offset on the unranked
+    // semantic subrequest is invalid and has no bearing on term statistics.
+    stats_req.offset = 0;
     stats_req.hierarchy_children = null;
     stats_req.hierarchy_grouped_matches = false;
     stats_req.hierarchy_group_level = .source;
