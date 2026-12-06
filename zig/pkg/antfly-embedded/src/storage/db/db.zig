@@ -55864,19 +55864,32 @@ pub const DB = struct {
             defer if (unit_filter_json) |value| alloc.free(value);
             if (unit_filter_json) |value| scoped_match_req.filter_query_json = value;
 
+            // A hybrid query can match both the group source and one of its
+            // descendants. Reserve one slot for the source so its lexical hit
+            // cannot displace a real passage from the bounded expansion.
+            if (req.hierarchy_group_level == .source) scoped_match_req.limit += 1;
             var matches = try self.searchLockedWithExecutionContextImpl(alloc, scoped_match_req, exec_ctx, false, null);
             defer matches.deinit();
 
-            const nested_matches: []types.ChunkHit = if (matches.hits.len == 0)
-                &.{}
-            else
-                try alloc.alloc(types.ChunkHit, matches.hits.len);
+            // Keep a source-only match when the group has no descendant hit.
+            var ranked = matches.hits;
+            if (req.hierarchy_group_level == .source and ranked.len > 1) {
+                for (ranked, 0..) |match, i| {
+                    if (std.mem.eql(u8, match.id, parent_id)) {
+                        std.mem.rotate(types.SearchHit, ranked[i..], 1);
+                        ranked = ranked[0 .. ranked.len - 1];
+                        break;
+                    }
+                }
+            }
+            ranked = ranked[0..@min(ranked.len, req.max_chunks_per_parent)];
+            const nested_matches = try alloc.alloc(types.ChunkHit, ranked.len);
             var initialized: usize = 0;
             errdefer {
                 for (nested_matches[0..initialized]) |*match| match.deinit(alloc);
                 if (nested_matches.len > 0) alloc.free(nested_matches);
             }
-            for (matches.hits, 0..) |match, i| {
+            for (ranked, 0..) |match, i| {
                 nested_matches[i] = try chunkHitFromSearchHitAlloc(alloc, match);
                 initialized += 1;
             }

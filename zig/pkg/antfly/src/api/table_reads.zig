@@ -12252,7 +12252,7 @@ fn queryProvisionedAcrossGroupsPhase(
     var merge_req = req;
     if (graph_accumulator != null) merge_req.clearGraphQueries();
     const coordinator_paging = distributedCoordinatorPaging(req);
-    var merged = if (req.native_query_cut != null and initialized == 1)
+    var merged = if (initialized == 1 and (req.native_query_cut != null or (req.hierarchy_grouped_matches and req.reranker != null)))
         try takeSingleCarrierQueryWindow(&shard_results[0], coordinator_paging)
     else
         try mergeSearchResultsWithTableRuntimeSchema(alloc, self.catalog, table_name, merge_req, shard_results[0..initialized], coordinator_paging.offset, coordinator_paging.limit);
@@ -12334,7 +12334,7 @@ fn queryHostedAcrossGroupsPhase(
     var merge_req = req;
     if (graph_accumulator != null) merge_req.clearGraphQueries();
     const coordinator_paging = distributedCoordinatorPaging(req);
-    var merged = if (req.native_query_cut != null and initialized == 1)
+    var merged = if (initialized == 1 and (req.native_query_cut != null or (req.hierarchy_grouped_matches and req.reranker != null)))
         try takeSingleCarrierQueryWindow(&shard_results[0], coordinator_paging)
     else
         try mergeSearchResultsWithTableRuntimeSchema(alloc, self.catalog, table_name, merge_req, shard_results[0..initialized], coordinator_paging.offset, coordinator_paging.limit);
