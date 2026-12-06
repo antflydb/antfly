@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -38,7 +38,7 @@ from conftest import (
 
 
 @contextmanager
-def encrypted_image(name):
+def encrypted_disk(name):
     # Keep mountpoints out of pytest's recursive tmp_path cleanup. A failed
     # detach leaves the image and mount available for operator inspection.
     root = Path(tempfile.mkdtemp(prefix="antfly-af-", dir="/private/tmp"))
@@ -75,27 +75,51 @@ def encrypted_image(name):
             password=secret,
         )
         assert plistlib.loads(disk("isencrypted", "-plist", image))["encrypted"]
-        disk(
-            "attach",
-            "-plist",
-            "-nobrowse",
-            "-noautoopen",
-            "-mountpoint",
-            mount,
-            "-stdinpass",
-            image,
-            password=secret,
-        )
-        try:
+
+        def attach():
+            disk(
+                "attach",
+                "-plist",
+                "-nobrowse",
+                "-noautoopen",
+                "-mountpoint",
+                mount,
+                "-stdinpass",
+                image,
+                password=secret,
+            )
             assert mount.is_mount()
-            yield mount
-        finally:
+
+        @contextmanager
+        def offline():
             disk("detach", mount)
+            try:
+                assert not mount.is_mount()
+                assert not any(mount.iterdir())
+                yield
+                assert not any(mount.iterdir()), (
+                    "writes reached the unmounted directory"
+                )
+            finally:
+                attach()
+
+        attach()
+        try:
+            yield mount, offline
+        finally:
+            if mount.is_mount():
+                disk("detach", mount)
     finally:
         if not mount.is_mount():
             mount.rmdir()
             image.unlink(missing_ok=True)
             root.rmdir()
+
+
+@contextmanager
+def encrypted_image(name):
+    with encrypted_disk(name) as (mount, _):
+        yield mount
 
 
 @contextmanager
@@ -438,6 +462,32 @@ def check_lite_cli_cold_recovery(
         assert row["_source"]["value"] == marker
 
 
+def recovery_cli(binary):
+    env = {
+        **os.environ,
+        "ANTFLY_USERNAME": "admin",
+        "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+    }
+    env.pop("ANTFLY_TOKEN", None)
+
+    def cli(workdir, *args, check=True, timeout=90):
+        result = subprocess.run(
+            [binary, "--no-agent", *map(str, args)],
+            env={**env, "TMPDIR": str(workdir)},
+            cwd=workdir,
+            capture_output=True,
+            timeout=timeout,
+        )
+        if check and result.returncode:
+            pytest.fail(
+                f"antfly {args[0]} exited {result.returncode}\n"
+                + result.stderr.decode(errors="replace")[-3000:]
+            )
+        return result
+
+    return cli
+
+
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.skipif(
     sys.platform != "darwin"
@@ -448,28 +498,7 @@ def check_lite_cli_cold_recovery(
 @pytest.mark.parametrize("rotation", ["rewrap", "rekey"])
 def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotation):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    env = {
-        **os.environ,
-        "ANTFLY_USERNAME": "admin",
-        "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
-    }
-    env.pop("ANTFLY_TOKEN", None)
-
-    def cli(workdir, *args, check=True):
-        result = subprocess.run(
-            [binary, "--no-agent", *map(str, args)],
-            env={**env, "TMPDIR": str(workdir)},
-            cwd=workdir,
-            capture_output=True,
-            timeout=90,
-        )
-        if check and result.returncode:
-            pytest.fail(
-                f"antfly {args[0]} exited {result.returncode}\n"
-                + result.stderr.decode(errors="replace")[-3000:]
-            )
-        return result
-
+    cli = recovery_cli(binary)
     marker = secrets.token_hex(24)
     with encrypted_image("backup") as backup, encrypted_image("identity") as identity:
         recovery_key = keyring(identity / "key.json", "recovery")
@@ -579,3 +608,276 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
             row = requests.get(url + "/documents/row1", timeout=10)
             row.raise_for_status()
             assert marker in row.text
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    sys.platform != "darwin"
+    or os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
+    reason="requires opt-in to mounting disposable encrypted APFS images",
+)
+def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
+    import test_backup_restore as backups
+    from helpers import wait_until
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    cli = recovery_cli(binary)
+    table = "patients"
+    keys = ("0:first", "8:middle", "z:last")
+    rows = {k: {"title": secrets.token_hex(24)} for k in keys}
+    committed = {"title": secrets.token_hex(24)}
+
+    @contextmanager
+    def running_cluster(control, data_volumes=None):
+        with monkeypatch.context() as env:
+            env.setenv("TMPDIR", str(control))
+            cluster = backups.ThreeByThreeBackupCluster(
+                binary, root_parent=control, data_volumes=data_volumes
+            )
+            try:
+                yield cluster
+            except BaseException as exc:
+                exc.add_note(cluster.debug_logs())
+                raise
+            finally:
+                cluster.stop()
+
+    def read_rows(cluster, session, name, expected, *, every_data_node=False):
+        def ready():
+            urls = (
+                cluster.data_api_urls
+                if every_data_node
+                else [cluster.metadata_leader_public_url()]
+            )
+            return all(
+                (backups._lookup_doc_from_url(session, url, name, k) or {}).get("title")
+                == v["title"]
+                for url in urls
+                for k, v in expected.items()
+            )
+
+        assert wait_until(ready, timeout_s=90), (
+            f"{name} did not serve the committed rows"
+        )
+
+    def endpoint(cluster):
+        leader = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert leader is not None
+        return cluster.metadata_admin_urls[leader - 1]
+
+    with (
+        encrypted_image("retention") as retained_volume,
+        encrypted_image("keys") as credentials,
+        requests.Session() as session,
+    ):
+        recovery = keyring(credentials / "recovery.json", "recovery")
+        retained = retained_volume / "retained.afe"
+        with ExitStack() as source_disks:
+            control = source_disks.enter_context(encrypted_image("control"))
+            drives = [
+                source_disks.enter_context(encrypted_disk(f"store-{i}"))
+                for i in range(4, 7)
+            ]
+            volumes = tuple(mount for mount, _ in drives)
+            cluster = source_disks.enter_context(running_cluster(control, volumes))
+            backups._create_cluster_table_when_admitted(
+                cluster, session, table, {"num_shards": 3}
+            )
+            topology = wait_until(
+                lambda: cluster.fully_replicated_topology(table), timeout_s=90
+            )
+            assert topology is not None
+            table_id, shard_groups = topology
+            backups._seed_cluster_docs_when_writable(cluster, session, table, rows)
+            read_rows(cluster, session, table, rows)
+            metadata_index = cluster.metadata_stable_leader_id(timeout_s=30) - 1
+            ranges = cluster.metadata_snapshot(metadata_index)["ranges"]
+            owners = {}
+            for key in keys:
+                (owners[key],) = [
+                    int(r["group_id"])
+                    for r in ranges
+                    if int(r["table_id"]) == table_id
+                    and r["start_key"] <= key
+                    and (r["end_key"] is None or key < r["end_key"])
+                ]
+            assert set(owners.values()) == shard_groups
+            group = owners[keys[0]]
+            failed = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+            index = failed - 4
+            assert 0 <= index < len(drives)
+            process = cluster.data_procs[index]
+            process.kill()
+            process.wait(timeout=30)
+            with drives[index][1]():
+
+                def successor():
+                    return next(
+                        (
+                            int(s["leader_store_id"])
+                            for s in cluster.metadata_snapshot(metadata_index)[
+                                "merged_group_statuses"
+                            ]
+                            if int(s["group_id"]) == group
+                            and s["leader_known"]
+                            and int(s["leader_store_id"]) not in (0, failed)
+                        ),
+                        None,
+                    )
+
+                new = wait_until(successor, timeout_s=90)
+                assert new in {4, 5, 6} - {failed}
+                # Address the new data owner directly while its predecessor's disk is detached.
+                url = f"{cluster.data_api_urls[new - 4]}/tables/{table}"
+                response = session.post(
+                    url + "/batch", json={"inserts": {keys[0]: committed}}, timeout=30
+                )
+                response.raise_for_status()
+                rows[keys[0]] = committed
+                read_rows(cluster, session, table, rows)
+            cluster.restart_crashed_node(index=index, metadata=False)
+            assert wait_until(
+                lambda: cluster.fully_replicated_topology(table), timeout_s=90
+            )
+            assert all(
+                any((v / f"data-{i}-replicas").iterdir())
+                for i, v in enumerate(volumes, start=4)
+            )
+            writer = keyring(control / "writer.json", "writer")
+            repository = control / "repository"
+            repository.mkdir()
+            export = control / "source.afe"
+            cli(
+                control,
+                "backup",
+                "--table",
+                table,
+                "--format",
+                "portable",
+                "--backup-id",
+                "cold",
+                "--connection",
+                backups.BACKUP_CONNECTION,
+                "--location",
+                repository.as_uri(),
+                "--url",
+                endpoint(cluster),
+                "--out",
+                export,
+                "--keyring",
+                writer,
+            )
+            # The export must reject a repository shard that diverges from the
+            # published manifest, even when the other two shards are intact.
+            manifest = json.loads((repository / "cold-metadata.json").read_bytes())
+            assert len(manifest["shards"]) == len(shard_groups)
+            shard_path = repository / manifest["shards"][1]["snapshot_path"]
+            with shard_path.open("r+b") as shard:
+                byte = shard.read(1)
+                assert byte
+                shard.seek(0)
+                shard.write(bytes([byte[0] ^ 1]))
+            rejected = control / "rejected.afe"
+            failure = cli(
+                control,
+                "backup",
+                "--export-existing",
+                "--backup-id",
+                "cold",
+                "--location",
+                repository.as_uri(),
+                "--out",
+                rejected,
+                "--keyring",
+                writer,
+                check=False,
+            )
+            assert failure.returncode != 0
+            assert (
+                b"BackupArtifactIntegrityMismatch" in failure.stderr
+                or b"SourceFileChanged" in failure.stderr
+            )
+            assert not rejected.exists()
+            cli(
+                control,
+                "backup",
+                "rewrap",
+                "--input",
+                export,
+                "--out",
+                retained,
+                "--keyring",
+                writer,
+                "--new-keyring",
+                recovery,
+            )
+
+        # All source nodes, volumes, the backup repository and writer key are gone.
+        with (
+            encrypted_image("replacement") as target,
+            running_cluster(target) as replacement,
+        ):
+            catalog = target / "restore"
+            catalog.mkdir()
+            url = endpoint(replacement)
+            verified = json.loads(
+                cli(
+                    target,
+                    "backup",
+                    "verify",
+                    "--input",
+                    retained,
+                    "--keyring",
+                    recovery,
+                ).stdout
+            )
+            assert verified["wrapping_key_id"] == "recovery"
+            with retained.open("rb") as ciphertext:
+                assert (
+                    verified["sha256"]
+                    == hashlib.file_digest(ciphertext, "sha256").hexdigest()
+                )
+            inspection = json.loads(
+                cli(
+                    target,
+                    "backup",
+                    "inspect",
+                    "--input",
+                    retained,
+                    "--keyring",
+                    recovery,
+                    "--staging-dir",
+                    target,
+                ).stdout
+            )
+            assert inspection["completeness"]["scan_complete"]
+            assert inspection["inventory"]["documents"] == len(rows)
+            cli(
+                target,
+                "restore",
+                "--input",
+                retained,
+                "--keyring",
+                recovery,
+                "--staging-dir",
+                target,
+                "--connection",
+                backups.BACKUP_CONNECTION,
+                "--location",
+                (catalog / "cold").as_uri(),
+                "--table",
+                "recovered",
+                "--url",
+                url,
+                "--wait",
+                "--wait-timeout",
+                "180",
+                timeout=210,
+            )
+            assert wait_until(
+                lambda: replacement.refresh_table_identity("recovered"), timeout_s=90
+            )
+            assert wait_until(
+                lambda: replacement.fully_replicated_topology("recovered"), timeout_s=90
+            )
+            read_rows(replacement, session, "recovered", rows, every_data_node=True)

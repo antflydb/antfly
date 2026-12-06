@@ -1203,17 +1203,25 @@ class ThreeByThreeBackupCluster:
 
     # Use the executable's production Raft/control cadence. A 5 ms Raft tick
     # makes real disk sync latency exceed the election budget on CI storage.
-    def __init__(self, binary: str, *, online_merge_enabled: bool | None = None):
+    def __init__(
+        self,
+        binary: str,
+        *,
+        online_merge_enabled: bool | None = None,
+        root_parent: Path | None = None,
+        data_volumes: tuple[Path, Path, Path] | None = None,
+    ):
         self.binary = binary
         self.online_merge_enabled = online_merge_enabled
         self.host = "127.0.0.1"
         self.table_ids: dict[str, int] = {}
         with ExitStack() as setup:
             self.tempdir = tempfile.TemporaryDirectory(
-                prefix="antfly-zig-metadata-backup-e2e-"
+                prefix="antfly-zig-metadata-backup-e2e-", dir=root_parent
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            self.data_volumes = data_volumes or (self.root, self.root, self.root)
             self.port_reservations = LoopbackPortReservations(self.host)
             setup.callback(self.port_reservations.close)
 
@@ -1366,13 +1374,13 @@ class ThreeByThreeBackupCluster:
             "--health",
             "false",
             "--data-dir",
-            str(self.root / f"data-{node_id}"),
+            str(self.data_volumes[node_id - 4] / f"data-{node_id}"),
             "--replica-root-dir",
-            str(self.root / f"data-{node_id}-replicas"),
+            str(self.data_volumes[node_id - 4] / f"data-{node_id}-replicas"),
             "--replica-catalog-path",
-            str(self.root / f"data-{node_id}-catalog.txt"),
+            str(self.data_volumes[node_id - 4] / f"data-{node_id}-catalog.txt"),
             "--snapshot-root-dir",
-            str(self.root / f"data-{node_id}-snapshots"),
+            str(self.data_volumes[node_id - 4] / f"data-{node_id}-snapshots"),
         ]
         for url in self.metadata_admin_urls:
             command.extend(["--metadata-api", url])
@@ -1501,7 +1509,7 @@ class ThreeByThreeBackupCluster:
                     "store-root",
                     "proof",
                     "--replica-root-dir",
-                    str(self.root / f"data-{node_id}-replicas"),
+                    str(self.data_volumes[node_id - 4] / f"data-{node_id}-replicas"),
                     "--metadata-incarnation",
                     incarnation,
                     "--node-id",
