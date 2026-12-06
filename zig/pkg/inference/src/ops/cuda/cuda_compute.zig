@@ -12390,7 +12390,9 @@ pub const CudaCompute = struct {
         const storage = try self.allocator.create(readonly_bank.Bank);
         defer if (!published) self.allocator.destroy(storage);
         storage.* = (try readonly_bank.Bank.open(fd, offset, bytes.len, funding, &self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations)) orelse return null;
-        if (platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_TOUCH_MAPPED_EXPERT_PAGES")) {
+        // Fault the admitted read-only VMA on the CPU before a GPU load can
+        // observe it. The switch retains the untreated diagnostic control.
+        if (platform.env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_TOUCH_MAPPED_EXPERT_PAGES", true)) {
             touchBytesForPageCache(storage.mapping);
         }
         root.* = .{
