@@ -21,7 +21,16 @@
       ],
       "input_sha256": "392699283c4e9746c3c75a4fbcb7108dc91a7d3a120f7a5789cda07571292e2b",
       "vision_fixture_sha256": "beb4c59f6afa5ae63caa8d095846bf431f00949efb7f00f5a87bdd9f17ed99f1",
-      "first_pass_fixture_sha256": "a615fb6bdac8cb5f2aa39e41c306ae95730e0981f3aca5a259c9de330110d363"
+      "first_pass_fixture_sha256": "a615fb6bdac8cb5f2aa39e41c306ae95730e0981f3aca5a259c9de330110d363",
+      "source_vision": {
+        "relative_l2": 0.27031778703880316,
+        "argmax_matches": 256,
+        "exact_words": 113098,
+        "executable_sha256": "26e532d91fea0eb380a32d5136faf95582ab9acb53f11ee53a28e791bd55aa3b",
+        "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+        "wall_seconds": 463.7494147090001,
+        "answer": "The invoice number is 12345."
+      }
     },
     "forward": {
       "upstream_cuda": {
@@ -40,7 +49,16 @@
       ],
       "input_sha256": "12ca9c7942d2db81f97eb91373ffebb0276bcbf9a015c140d9a079c5ab1fa2c7",
       "vision_fixture_sha256": "ef5cab3ba4ad83cb4e4895b28a047b0567015ee028b57bdd72707c2773c8699d",
-      "first_pass_fixture_sha256": "47c23c0d3ebe96a7a76ffef4fd2e72e152c1d4420a263ffd0f34062932cf4c40"
+      "first_pass_fixture_sha256": "47c23c0d3ebe96a7a76ffef4fd2e72e152c1d4420a263ffd0f34062932cf4c40",
+      "source_vision": {
+        "relative_l2": 0.30774913273945326,
+        "argmax_matches": 251,
+        "exact_words": 97968,
+        "executable_sha256": "26e532d91fea0eb380a32d5136faf95582ab9acb53f11ee53a28e791bd55aa3b",
+        "media_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+        "wall_seconds": 391.939502875,
+        "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue"
+      }
     },
     "reverse": {
       "upstream_cuda": {
@@ -59,7 +77,16 @@
       ],
       "input_sha256": "cca88f028fce6fd76979ff794d12373a356cd9ca23033dd5f89c7e54a778690b",
       "vision_fixture_sha256": "e41967a300f4a6fbcb9d5e8c9df919053036c3cb029e0dd45b50b2307786a256",
-      "first_pass_fixture_sha256": "a1e475a54049d3de72f5d6a8a990c9c2efc628f222832bbfabd9546ac6e1ee86"
+      "first_pass_fixture_sha256": "a1e475a54049d3de72f5d6a8a990c9c2efc628f222832bbfabd9546ac6e1ee86",
+      "source_vision": {
+        "relative_l2": 0.29327739283707366,
+        "argmax_matches": 253,
+        "exact_words": 118165,
+        "executable_sha256": "26e532d91fea0eb380a32d5136faf95582ab9acb53f11ee53a28e791bd55aa3b",
+        "media_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+        "wall_seconds": 327.31197754100003,
+        "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red"
+      }
     }
   }
 }
