@@ -547,7 +547,9 @@ pub const BatchRequest = struct {
         if (self.source_producer != .unlabelled and self.source_producer != .ordinary) return error.InvalidBatchRequest;
         inline for (@typeInfo(@This()).@"struct".field_names) |name| {
             if (comptime @hasField(TransactionIntentRequest, name) or std.mem.eql(u8, name, "sync_level") or std.mem.eql(u8, name, "reject_graph_transform_projections")) continue;
-            if (comptime std.mem.eql(u8, name, "source_producer")) continue;
+            // The caller owns the synchronous reply sink. It carries no intent
+            // fields and is omitted from both the owner wire and transaction state.
+            if (comptime std.mem.eql(u8, name, "source_producer") or std.mem.eql(u8, name, "seed_report")) continue;
             const value = @field(self, name);
             switch (@typeInfo(@TypeOf(value))) {
                 .optional => if (value != null) return error.InvalidBatchRequest,
