@@ -20,10 +20,11 @@ def expect(actual, expected):
 
 
 class Replica:
-    def __init__(self, binary, root, node):
+    def __init__(self, binary, root, node, group=162):
         self.binary = binary
         self.root = root / str(node)
         self.root.mkdir()
+        self.group = group
         self.node = node
         self.process = None
         self.url = None
@@ -33,7 +34,15 @@ class Replica:
         port = urlsplit(self.url).port if self.url else 0
         mode = mode or ("recover" if self.url else "create")
         self.process = subprocess.Popen(
-            [self.binary, str(self.node), mode, str(port), str(self.root), *extra],
+            [
+                self.binary,
+                str(self.node),
+                mode,
+                str(port),
+                str(self.root),
+                str(self.group),
+                *extra,
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
@@ -474,6 +483,171 @@ def exercise_documents(binary, directory):
             peer.kill(verify=False)
 
 
+def exercise_cross_shard(binary, directory):
+    # Two physical tables, each with an independent WAL and three HTTP voters.
+    groups = {}
+    for table, group in (("docs", 162), ("ledger", 163)):
+        root = directory / f"transaction-{group}"
+        root.mkdir()
+        groups[table] = [Replica(binary, root, i, group) for i in range(3)]
+    routes = {
+        "table2:00000004:docs:162": "docs",
+        "table2:00000006:ledger:163": "ledger",
+    }
+    members = list(routes)
+    a, b, c = groups["docs"]
+    x, y, z = groups["ledger"]
+
+    def start(table, *peers):
+        for peer in peers:
+            peer.start("document-recover" if peer.url else "document-create")
+        endpoints = " ".join(node.url for node in groups[table])
+        for peer in peers:
+            peer.check(endpoints, "configured")
+
+    def command(table, request, number, phase, mutation=None, **fields):
+        batch = {
+            "_transaction": {"txn_id": f"{number:032x}", "phase": phase, **fields},
+            "sync_level": "write",
+            **(mutation or {}),
+        }
+        envelope = json.dumps({"table": table, "batch": batch}, separators=(",", ":"))
+        return f"write {request} 16 {envelope}"
+
+    def record(peer, number):
+        return json.loads(peer.request(f"txn {number:032x}", retry_writer=True))
+
+    def row(peer):
+        snapshot = json.loads(peer.request("read", retry_writer=True))
+        expect(snapshot["cursor"], snapshot["raw"])
+        return (
+            json.loads(snapshot["document"])["count"] if snapshot["document"] else None
+        )
+
+    def recovery_commands(owner, number):
+        # Recovery consumes a fresh observation from the durable coordinator.
+        # Unknown, pending and noncoordinator records cannot authorize a send.
+        state = record(owner, number)
+        if not state["coordinator"] or state["status"] not in ("committed", "aborted"):
+            return []
+        actions = []
+        for participant in state["unresolved"]:
+            table = routes[participant]
+            resolve = command(
+                table,
+                10 * number + 4,
+                number,
+                "resolve",
+                status=state["status"],
+                commit_version=str(state["commit_version"]),
+            )
+            ack = command(
+                "docs",
+                10 * number + 5,
+                number,
+                "acknowledge",
+                participant=participant,
+            )
+            actions.append((table, resolve, ack))
+        return actions
+
+    try:
+        for table, nodes in groups.items():
+            start(table, *nodes)
+        b.check(f"txn {1:032x}", "error TxnNotFound")
+        for number, decision in ((1, "committed"), (2, "aborted")):
+            docs_base, ledger_base = (number - 1) * 4, (number - 1) * 3
+            for table, peer, base, count in (
+                ("docs", a, docs_base, 10 * number),
+                ("ledger", x, ledger_base, 100 * number),
+            ):
+                begin = command(
+                    table,
+                    10 * number,
+                    number,
+                    "begin",
+                    participants=members,
+                    begin_timestamp=str(100 + number),
+                    created_at_ns=str(100 + number),
+                    topology_epoch="1",
+                )
+                peer.check(begin, f"ok {base + 1}")
+                prepare = command(
+                    table,
+                    10 * number + 1,
+                    number,
+                    "prepare",
+                    mutation={"inserts": {"counter": {"count": count}}},
+                    topology_epoch="1",
+                )
+                peer.check(prepare, f"ok {base + 2}")
+            expect(recovery_commands(b, number), [])
+            expect(record(y, number)["coordinator"], False)
+            expect(row(y), None if number == 1 else 100)
+            terminal = command(
+                "docs",
+                10 * number + 2,
+                number,
+                "resolve",
+                status=decision,
+                commit_version="201" if decision == "committed" else "0",
+            )
+            a.check("arm document", "armed")
+            a.check(terminal, "cut document")
+            a.kill()
+            c.kill()
+            b.check(f"txn {number:032x}", "error QuorumUnavailable")
+            start("docs", c)
+            decision_record = record(b, number)
+            expect(decision_record["status"], decision)
+            expect(decision_record["unresolved"], [members[1]])
+            version = decision_record["commit_version"]
+            if decision == "committed":
+                expect(version, 201)
+            expect(record(y, number)["status"], "pending")
+            table, resolve, ack = recovery_commands(b, number)[0]
+            expect(table, "ledger")
+
+            # The participant has applied the decision, but the coordinator
+            # has received neither a reply nor an acknowledgement.
+            y.kill()
+            z.kill()
+            x.check(resolve, "error QuorumUnavailable")
+            expect(record(b, number)["unresolved"], [members[1]])
+            start("ledger", y, z)
+            x.check("arm document", "armed")
+            x.check(resolve, "cut document")
+            x.kill()
+            for peer in (b, c, y, z):
+                peer.kill()
+            start("docs", a, c)
+            start("ledger", y, z)
+            expect(recovery_commands(c, number), [(table, resolve, ack)])
+            y.check(resolve, f"ok {ledger_base + 3}")
+            expect(record(y, number)["status"], decision)
+            expect(recovery_commands(y, number), [])
+            c.check(ack, f"ok {docs_base + 4}")
+            c.check(ack, f"ok {docs_base + 4}")
+            start("docs", b)
+            start("ledger", x)
+            for peer in (a, b, c):
+                durable = record(peer, number)
+                expect(durable["coordinator"], True)
+                expect(durable["status"], decision)
+                expect(durable["commit_version"], version)
+                expect(durable["unresolved"], [])
+                expect(row(peer), 10)
+            for peer in (x, y, z):
+                participant = record(peer, number)
+                expect(participant["status"], decision)
+                expect(participant["commit_version"], version)
+                expect(row(peer), 100)
+    finally:
+        for nodes in groups.values():
+            for peer in nodes:
+                peer.kill(verify=False)
+
+
 if __name__ == "__main__":
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
@@ -483,6 +657,7 @@ if __name__ == "__main__":
         exercise(binary, directory)
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
+        exercise_cross_shard(binary, directory)
     print(
-        "Process recovery passed at vote, decision, application, document projection, native mutation, history import and epoch activation boundaries."
+        "Process recovery passed at vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )

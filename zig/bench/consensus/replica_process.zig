@@ -8,7 +8,6 @@ const qp = @import("quepaxa");
 const transport = antfly.raft.transport;
 const doc = @import("document_process.zig");
 const sm = antfly.raft.state_machine;
-const group = 162;
 const members = [3]u64{ 11, 12, 13 };
 const successor = [3]u64{ 21, 22, 23 };
 const a = std.heap.c_allocator;
@@ -140,7 +139,7 @@ const Control = struct {
 
         pub fn open(self: *@This(), index: u64) !void {
             self.index = index;
-            self.raw = try cursor(self.control.store, group);
+            self.raw = try cursor(self.control.store, self.control.peer.log.config.group);
             self.value = try self.documents.row();
         }
     };
@@ -148,6 +147,23 @@ const Control = struct {
     fn command(self: *Control, line: []const u8, out: *std.Io.Writer) !void {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
         const op = args.next() orelse return error.MissingCommand;
+        const group = self.peer.log.config.group;
+        if (std.mem.eql(u8, op, "txn")) {
+            const Capture = struct {
+                documents: *doc.Documents,
+                id: [16]u8,
+                json: ?[]u8 = null,
+                pub fn open(ctx: *@This(), _: u64) !void {
+                    ctx.json = try ctx.documents.transaction(ctx.id);
+                }
+            };
+            var capture = Capture{ .documents = self.documents orelse return error.MissingDocuments, .id = undefined };
+            if (args.rest().len != 32) return error.InvalidTransactionId;
+            _ = try std.fmt.hexToBytes(&capture.id, args.rest());
+            defer if (capture.json) |bytes| a.free(bytes);
+            _ = try self.peer.readSnapshot(self.sink, self.rng.random(), 128, 128, &capture);
+            return out.print("{s}\n", .{capture.json.?});
+        }
         if (std.mem.eql(u8, op, "arm")) {
             const point = std.meta.stringToEnum(Cut, args.rest()) orelse return error.UnknownCut;
             self.sink.fault.armed.store(point, .release);
@@ -204,6 +220,7 @@ pub fn main(init: std.process.Init) !void {
     const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.MissingMode) orelse return error.InvalidMode;
     const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
     const root = args.next() orelse return error.MissingRoot;
+    const group = try std.fmt.parseInt(u64, args.next() orelse return error.MissingGroup, 10);
     const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
     defer a.free(wal_path);
     const apply_path = try std.fmt.allocPrint(a, "{s}/shard", .{root});
@@ -242,7 +259,7 @@ pub fn main(init: std.process.Init) !void {
     if (documents_enabled) {
         app_dir = try std.Io.Dir.cwd().openDir(init.io, root, .{});
         errdefer app_dir.close(init.io);
-        try documents.init(root, &store, &fault, Fault.documentBoundary);
+        try documents.init(root, group, &store, &fault, Fault.documentBoundary);
         errdefer documents.deinit();
         machine.delegate = documents.machine();
         checkpoint = try sm.QuePaxaCheckpointedApply.openWithResults(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover, documents.outcomes.observer());

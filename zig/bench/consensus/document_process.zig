@@ -6,20 +6,26 @@ const std = @import("std");
 const antfly = @import("antfly");
 const raft = @import("raft_engine");
 const sm = antfly.raft.state_machine;
-const table = "docs";
-const group = 162;
 const a = std.heap.c_allocator;
 var catalog_context: u8 = 0;
 
 pub const Cut = enum { projection, document };
 pub const Documents = struct {
+    group: u64,
+    table: []const u8,
     storage: antfly.public_api.ProvisionedGroupStorage,
     delegate: antfly.data.runtime.RaftTableApplyStateMachine,
     outcomes: antfly.data.runtime.RaftTableApplyStateMachine.QuePaxaResults,
     fault: *anyopaque,
     visit: *const fn (*anyopaque, Cut) anyerror!void,
 
-    pub fn init(self: *Documents, root: []const u8, raw: *antfly.data.RaftApplyStore, fault: *anyopaque, visit: *const fn (*anyopaque, Cut) anyerror!void) !void {
+    pub fn init(self: *Documents, root: []const u8, group: u64, raw: *antfly.data.RaftApplyStore, fault: *anyopaque, visit: *const fn (*anyopaque, Cut) anyerror!void) !void {
+        self.group = group;
+        self.table = switch (group) {
+            162 => "docs",
+            163 => "ledger",
+            else => return error.UnknownGroup,
+        };
         self.storage = antfly.public_api.ProvisionedGroupStorage.init(a);
         errdefer self.storage.deinit();
         self.delegate = try antfly.data.runtime.RaftTableApplyStateMachine.init(a, root, catalog(), null);
@@ -29,7 +35,7 @@ pub const Documents = struct {
         self.visit = visit;
         self.delegate.attachProvisionedStorage(&self.storage);
         self.delegate.topology_apply_store = raw;
-        try self.delegate.write_source.warmTableGroup(a, group, table);
+        try self.delegate.write_source.warmTableGroup(a, group, self.table);
     }
 
     pub fn deinit(self: *Documents) void {
@@ -50,9 +56,34 @@ pub const Documents = struct {
     }
 
     pub fn row(self: *Documents) !?[]u8 {
-        var writer = (try self.delegate.write_source.leaseCachedGroupWriter(a, group, table)) orelse return error.WriterUnavailable;
+        var writer = (try self.delegate.write_source.leaseCachedGroupWriter(a, self.group, self.table)) orelse return error.WriterUnavailable;
         defer writer.deinit(a);
         return writer.db.get(a, "counter");
+    }
+
+    /// Copy a single ordinary transaction's durable recovery inputs while the
+    /// caller holds the peer's quorum-validated application snapshot.
+    pub fn transaction(self: *Documents, id: [16]u8) ![]u8 {
+        var writer = (try self.delegate.write_source.leaseCachedGroupWriter(a, self.group, self.table)) orelse return error.WriterUnavailable;
+        defer writer.deinit(a);
+        const records = try writer.db.core.listTransactions(a);
+        defer a.free(records);
+        for (records) |record| {
+            if (!std.mem.eql(u8, &record.txn_id, &id)) continue;
+            if (record.external_decision_owner != null or !record.coordinator_known) return error.UnknownDecisionOwner;
+            const pending = try writer.db.getUnresolvedTransactionParticipants(a, id);
+            defer {
+                for (pending) |participant| a.free(participant);
+                a.free(pending);
+            }
+            return std.json.Stringify.valueAlloc(a, .{
+                .coordinator = record.coordinator,
+                .status = record.status,
+                .commit_version = record.commit_version,
+                .unresolved = pending,
+            }, .{});
+        }
+        return error.TxnNotFound;
     }
 
     fn catalog() antfly.public_api.table_catalog.CatalogSource {
@@ -65,8 +96,8 @@ pub const Documents = struct {
         } };
     }
 
-    const tables = [_]antfly.metadata.table_manager.TableRecord{.{ .table_id = 8, .name = table, .placement_role = "data" }};
-    const ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .group_id = group, .table_id = 8, .start_key = "", .end_key = null }};
+    const tables = [_]antfly.metadata.table_manager.TableRecord{ .{ .table_id = 8, .name = "docs", .placement_role = "data" }, .{ .table_id = 9, .name = "ledger", .placement_role = "data" } };
+    const ranges = [_]antfly.metadata.table_manager.RangeRecord{ .{ .group_id = 162, .table_id = 8, .start_key = "", .end_key = null }, .{ .group_id = 163, .table_id = 9, .start_key = "", .end_key = null } };
 
     fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
         return .{
