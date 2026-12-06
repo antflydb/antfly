@@ -31,7 +31,7 @@
 //! ```
 //! offset  bytes  field
 //! 0       4      magic ("ARDO")
-//! 4       2      format_version (2; version 1 records stop at offset 24)
+//! 4       2      format_version (1, 2, or encrypted record version 3)
 //! 6       2      header_len (32 for version 2, 24 for version 1; present
 //!                for forward compatibility the same way
 //!                lsm_backend/wal.zig's own record header carries one)
@@ -44,7 +44,7 @@
 //!                restarts at its first byte, and repeated in every record
 //!                until the next restart, like SQLite's WAL salts. A
 //!                version 1 record's salt is 0.
-//! 32      -      payload
+//! 32      -      payload (v3 stores ciphertext, 24-byte nonce, 16-byte tag)
 //! ```
 //!
 //! A log restart zeroes only the first header, so the retired log's bytes
@@ -82,6 +82,45 @@ pub const magic: u32 = 0x4f445241;
 /// (§9.5) -- this is the redo-record wire format version, not the page
 /// format version.
 pub const format_version: u16 = 2;
+const encrypted_version: u16 = 3;
+const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+
+/// Borrowed from the open file's data-key owner. Each rewrite draws a fresh
+/// nonce, including a retry at the same offset after rollback or restore.
+pub const FileCipher = struct {
+    file_id: [16]u8,
+    key: [Aead.key_length]u8,
+
+    const overhead = Aead.nonce_length + Aead.tag_length;
+    const domain = "antfly/lite/redo/v3";
+    const Associated = [domain.len + 16 + 8 + header_len]u8;
+
+    fn associated(self: *const FileCipher, offset: u64, header: RecordHeader) Associated {
+        var aad: Associated = undefined;
+        @memcpy(aad[0..domain.len], domain);
+        @memcpy(aad[domain.len..][0..16], &self.file_id);
+        std.mem.writeInt(u64, aad[domain.len + 16 ..][0..8], offset, .little);
+        var authenticated_header = header;
+        authenticated_header.crc32 = 0;
+        authenticated_header.encode(aad[domain.len + 24 ..]);
+        return aad;
+    }
+
+    fn seal(self: *const FileCipher, io: Io, offset: u64, header: RecordHeader, payload: []const u8, out: []u8) !void {
+        const nonce = out[payload.len..][0..Aead.nonce_length];
+        try io.randomSecure(nonce);
+        Aead.encrypt(out[0..payload.len], out[payload.len + Aead.nonce_length ..][0..Aead.tag_length], payload, &self.associated(offset, header), nonce.*, self.key);
+    }
+
+    fn open(self: *const FileCipher, offset: u64, header: RecordHeader, bytes: []u8) ![]u8 {
+        if (bytes.len < overhead) return error.InvalidEncryptedRedo;
+        const n = bytes.len - overhead;
+        const plaintext = bytes[0..n];
+        errdefer std.crypto.secureZero(u8, plaintext);
+        try Aead.decrypt(plaintext, plaintext, bytes[n + Aead.nonce_length ..][0..Aead.tag_length].*, &self.associated(offset, header), bytes[n..][0..Aead.nonce_length].*, self.key);
+        return plaintext;
+    }
+};
 
 pub const header_len: usize = 32;
 
@@ -170,6 +209,40 @@ pub const Frontier = struct {
 /// The two offsets must lie in separate failure units outside the log.
 pub const FrontierSlots = struct {
     offsets: [2]u64,
+    cipher: ?*const FileCipher = null,
+
+    const protected_len = Frontier.encoded_len + FileCipher.overhead;
+    const domain = "antfly/lite/redo-frontier/v1";
+
+    fn recordSize(self: FrontierSlots) usize {
+        return if (self.cipher != null) protected_len else Frontier.encoded_len;
+    }
+
+    fn associated(cipher: *const FileCipher, offset: u64) [domain.len + 16 + 8]u8 {
+        var aad: [domain.len + 16 + 8]u8 = undefined;
+        @memcpy(aad[0..domain.len], domain);
+        @memcpy(aad[domain.len..][0..16], &cipher.file_id);
+        std.mem.writeInt(u64, aad[domain.len + 16 ..], offset, .little);
+        return aad;
+    }
+
+    fn writeAt(self: FrontierSlots, file: File, io: Io, offset: u64, frontier: Frontier) !void {
+        const raw = frontier.encode();
+        const cipher = self.cipher orelse return file.writePositionalAll(io, &raw, offset);
+        var stored: [protected_len]u8 = undefined;
+        const nonce = stored[Frontier.encoded_len..][0..Aead.nonce_length];
+        try io.randomSecure(nonce);
+        Aead.encrypt(stored[0..Frontier.encoded_len], stored[Frontier.encoded_len + Aead.nonce_length ..], &raw, &associated(cipher, offset), nonce.*, cipher.key);
+        try file.writePositionalAll(io, &stored, offset);
+    }
+
+    fn decodeAt(self: FrontierSlots, offset: u64, stored: []const u8) !?Frontier {
+        const cipher = self.cipher orelse return Frontier.decode(stored[0..Frontier.encoded_len]);
+        if (isAllZero(stored)) return null;
+        var raw: [Frontier.encoded_len]u8 = undefined;
+        Aead.decrypt(&raw, stored[0..Frontier.encoded_len], stored[Frontier.encoded_len + Aead.nonce_length ..][0..Aead.tag_length].*, &associated(cipher, offset), stored[Frontier.encoded_len..][0..Aead.nonce_length].*, cipher.key) catch return error.InvalidEncryptedRedoFrontier;
+        return Frontier.decode(&raw) orelse error.InvalidEncryptedRedoFrontier;
+    }
 
     pub const Published = struct {
         slot: u1,
@@ -195,19 +268,23 @@ pub const FrontierSlots = struct {
 
     fn read(self: FrontierSlots, file: File, io: Io, sequence: ?u64) !ReadSlots {
         var slots: [2]?Published = .{ null, null };
-        var read_error: ?error{InputOutput} = null;
+        var read_error: ?error{ InputOutput, InvalidEncryptedRedoFrontier } = null;
+        const size = self.recordSize();
         for (self.offsets, 0..) |offset, page| {
-            var raw: [2 * Frontier.encoded_len]u8 = undefined;
-            const len = file.readPositionalAll(io, &raw, offset) catch |err| switch (err) {
+            var raw: [2 * protected_len]u8 = undefined;
+            const len = file.readPositionalAll(io, raw[0 .. 2 * size], offset) catch |err| switch (err) {
                 error.InputOutput => {
                     read_error = error.InputOutput;
                     continue;
                 },
                 else => return err,
             };
-            for (0..len / Frontier.encoded_len) |copy| {
-                const record = raw[copy * Frontier.encoded_len ..][0..Frontier.encoded_len];
-                const frontier = Frontier.decode(record) orelse continue;
+            for (0..len / size) |copy| {
+                const start = copy * size;
+                const frontier = (self.decodeAt(offset + start, raw[start..][0..size]) catch |err| {
+                    read_error = err;
+                    continue;
+                }) orelse continue;
                 if (sequence) |want| if (frontier.sequence != want) continue;
                 const slot: u1 = @intCast(page ^ copy);
                 if (slots[slot]) |prior| {
@@ -241,20 +318,20 @@ pub const FrontierSlots = struct {
     // lock region. It is written after the frontier barrier and can be
     // lost on crash. Recovery still uses the mirrored frontier itself.
     pub fn noteSyncedWithoutRegion(self: FrontierSlots, file: File, io: Io, frontier: Frontier) !void {
-        const raw = frontier.encode();
-        try file.writePositionalAll(io, &raw, self.offsets[0] + 2 * Frontier.encoded_len);
+        try self.writeAt(file, io, self.offsets[0] + 2 * self.recordSize(), frontier);
     }
 
     pub fn readSyncedWithoutRegion(self: FrontierSlots, file: File, io: Io) !?Frontier {
-        var raw: [Frontier.encoded_len]u8 = undefined;
-        if (try file.readPositionalAll(io, &raw, self.offsets[0] + 2 * Frontier.encoded_len) != raw.len) return null;
-        return Frontier.decode(&raw);
+        var raw: [protected_len]u8 = undefined;
+        const size = self.recordSize();
+        const offset = self.offsets[0] + 2 * size;
+        if (try file.readPositionalAll(io, raw[0..size], offset) != size) return null;
+        return self.decodeAt(offset, raw[0..size]);
     }
 
     pub fn writeSlot(self: FrontierSlots, file: File, io: Io, publication: Published) !void {
-        const raw = publication.frontier.encode();
-        try file.writePositionalAll(io, &raw, self.offsets[publication.slot]);
-        try file.writePositionalAll(io, &raw, self.offsets[publication.slot ^ 1] + Frontier.encoded_len);
+        try self.writeAt(file, io, self.offsets[publication.slot], publication.frontier);
+        try self.writeAt(file, io, self.offsets[publication.slot ^ 1] + self.recordSize(), publication.frontier);
     }
 
     /// The caller must sync the redo bytes before calling this under writer
@@ -399,7 +476,7 @@ pub const RecordHeader = struct {
     /// version, else null.
     fn knownLength(self: RecordHeader) ?usize {
         if (self.magic != magic) return null;
-        if (self.format_version == format_version and self.header_len == header_len) return header_len;
+        if ((self.format_version == format_version or self.format_version == encrypted_version) and self.header_len == header_len) return header_len;
         if (self.format_version == legacy_format_version and self.header_len == legacy_header_len) return legacy_header_len;
         return null;
     }
@@ -496,6 +573,9 @@ pub const AppendError = error{
     SequenceOutOfOrder,
     /// `payload.len` does not fit in the header's `u32` field.
     PayloadTooLarge,
+    RedoEncryptionModeMismatch,
+    SecureRandomUnavailable,
+    OutOfMemory,
 } || File.WritePositionalError || File.SyncError;
 
 /// Appends redo records to `[base_offset, base_offset + capacity)` in one
@@ -507,6 +587,7 @@ pub const Writer = struct {
     io: Io,
     base_offset: u64,
     capacity: u64,
+    encryption: ?struct { cipher: *const FileCipher, allocator: Allocator, scratch: *std.ArrayList(u8) } = null,
     /// Offset of the next write, relative to `base_offset`.
     tail: u64 = 0,
     last_sequence: ?u64 = null,
@@ -535,6 +616,14 @@ pub const Writer = struct {
         };
     }
 
+    /// The caller owns scratch and may reuse its capacity for subsequent
+    /// appends. It must be separate from the input payload.
+    pub fn initEncryptedAt(file: File, io: Io, base_offset: u64, capacity: u64, tail: u64, last_sequence: ?u64, allocator: Allocator, cipher: *const FileCipher, scratch: *std.ArrayList(u8)) Writer {
+        var writer = initAt(file, io, base_offset, capacity, tail, last_sequence);
+        writer.encryption = .{ .cipher = cipher, .allocator = allocator, .scratch = scratch };
+        return writer;
+    }
+
     /// Bytes remaining before the region is full.
     pub fn remaining(self: *const Writer) u64 {
         return self.capacity - self.tail;
@@ -543,13 +632,16 @@ pub const Writer = struct {
     /// The salt every record of this run of the log carries: a fresh random
     /// one when the log restarts at its first byte, else the salt of the
     /// record there (0 for a version 1 log), whose run this writer resumes.
-    fn currentSalt(self: *Writer) error{ReadFailed}!u64 {
+    fn currentSalt(self: *Writer) error{ ReadFailed, RedoEncryptionModeMismatch }!u64 {
         if (self.salt) |salt| return salt;
         const salt: u64 = if (self.tail == 0) self.freshSalt() else switch (readHeaderAt(self.file, self.io, self.base_offset, self.capacity) catch return error.ReadFailed) {
-            .record => |first| first.header.salt,
+            .record => |first| blk: {
+                if ((first.header.format_version == encrypted_version) != (self.encryption != null)) return error.RedoEncryptionModeMismatch;
+                break :blk first.header.salt;
+            },
             // A resumed log always starts with a record; without one,
             // nothing can share this run.
-            .short, .zero, .trailer, .garbage => self.freshSalt(),
+            .short, .zero, .trailer, .garbage => if (self.encryption != null) return error.ReadFailed else self.freshSalt(),
         };
         self.salt = salt;
         return salt;
@@ -568,23 +660,32 @@ pub const Writer = struct {
     /// behind one `sync()` call, matching §9.3's "one append, one fsync"
     /// per group.
     pub fn append(self: *Writer, commit_sequence: u64, payload: []const u8) AppendError!void {
-        if (payload.len > std.math.maxInt(u32)) return error.PayloadTooLarge;
+        const overhead: usize = if (self.encryption != null) FileCipher.overhead else 0;
+        if (payload.len > std.math.maxInt(u32) - overhead) return error.PayloadTooLarge;
+        const stored_len = payload.len + overhead;
         if (self.last_sequence) |last| {
-            if (commit_sequence != last + 1) return error.SequenceOutOfOrder;
+            if (last == std.math.maxInt(u64) or commit_sequence != last + 1) return error.SequenceOutOfOrder;
         }
-        const record_len: u64 = header_len + payload.len;
+        const record_len: u64 = header_len + @as(u64, stored_len);
         if (record_len + header_len > self.remaining()) return error.LogFull;
 
         var header_buf: [header_len]u8 = undefined;
-        const header = (RecordHeader{
-            .payload_len = @intCast(payload.len),
+        var header = RecordHeader{
+            .format_version = if (self.encryption != null) encrypted_version else format_version,
+            .payload_len = @intCast(stored_len),
             .commit_sequence = commit_sequence,
             .crc32 = 0,
             .salt = try self.currentSalt(),
-        }).sealed(payload);
+        };
+        const offset = self.base_offset + self.tail;
+        const stored = if (self.encryption) |enc| sealed: {
+            try enc.scratch.resize(enc.allocator, stored_len);
+            enc.cipher.seal(self.io, offset, header, payload, enc.scratch.items) catch return error.SecureRandomUnavailable;
+            break :sealed enc.scratch.items;
+        } else payload;
+        header = header.sealed(stored);
         header.encode(&header_buf);
 
-        const offset = self.base_offset + self.tail;
         // Writer-race investigation (docs/design/lite-performance/
         // lite-single-commit-write-path.md §8/§9): the payload is written
         // *before* the header, not after. These are two separate
@@ -618,7 +719,7 @@ pub const Writer = struct {
         // them as the next header whenever this record is shorter.
         var end_marker: [header_len]u8 = undefined;
         (Trailer{ .sequence = commit_sequence, .salt = header.salt }).encode(&end_marker);
-        try writePositionalPairAll(self.file, self.io, payload, &end_marker, offset + header_len);
+        try writePositionalPairAll(self.file, self.io, stored, &end_marker, offset + header_len);
         try self.file.writePositionalAll(self.io, &header_buf, offset);
 
         self.last_record_start = self.tail;
@@ -940,7 +1041,23 @@ pub fn copyVerifiedPrefix(
     return replayBoundedWithWindow(allocator, file, io, base_offset, capacity, folded, sequence, slot_sequence, null, null, &window);
 }
 
+/// The native checkpoint must authenticate this frontier before calling. An
+/// erased header, forged trailer, or omitted final record cannot shorten it.
+/// A caller applying records incrementally must stage their effects until
+/// this function confirms the entire prefix.
+pub fn replayEncryptedPrefix(allocator: Allocator, file: File, io: Io, base_offset: u64, capacity: u64, frontier: Frontier, folded: ?u64, unlogged_through: ?u64, cipher: *const FileCipher, on_record: ?Callback, ctx: ?*anyopaque) !ReplayOutcome {
+    if (frontier.end_offset == 0 or frontier.end_offset > capacity or frontier.generation == 0) return error.InvalidEncryptedRedo;
+    _ = try std.math.add(u64, base_offset, frontier.end_offset);
+    const scratch = try allocator.alloc(u8, @intCast(@min(frontier.end_offset, 64 * 1024)));
+    defer allocator.free(scratch);
+    var window: ReplayReadWindow = .{ .scratch = scratch, .encrypted = .{ .cipher = cipher, .frontier = frontier } };
+    const result = try replayBoundedWithWindow(allocator, file, io, base_offset, frontier.end_offset, folded, null, unlogged_through, on_record, ctx, &window);
+    if (result.valid_bytes != frontier.end_offset or result.last_sequence != frontier.sequence or result.generation != frontier.generation or result.stop_reason != .end_of_region) return error.InvalidEncryptedRedo;
+    return result;
+}
+
 const ReplayReadWindow = struct {
+    encrypted: ?struct { cipher: *const FileCipher, frontier: Frontier } = null,
     scratch: []u8 = &.{},
     start: u64 = 0,
     len: usize = 0,
@@ -1029,6 +1146,9 @@ fn replayBoundedWithWindow(
             .garbage => return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = try unclearStop(file, io, base_offset, capacity, pos, restartable, run_salt, last_sequence) },
             .record => |record| .{ record.header, record.len },
         };
+        if (window.encrypted) |enc| {
+            if (header.format_version != encrypted_version or header.salt != enc.frontier.generation or header.commit_sequence > enc.frontier.sequence) return error.InvalidEncryptedRedo;
+        } else if (header.format_version == encrypted_version) return error.RedoEncryptionModeMismatch;
         // A retired record, or retired payload bytes that happen to read as
         // a header, never carries this run's salt (chosen after they were
         // written): the log ends here. And a retired sequence is at or
@@ -1085,6 +1205,9 @@ fn replayBoundedWithWindow(
             return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .corrupt_record };
         }
 
+        const logical = if (window.encrypted) |enc| try enc.cipher.open(base_offset + pos, header, payload_buf.items) else payload_buf.items;
+        defer if (window.encrypted != null) std.crypto.secureZero(u8, logical);
+
         // Superseded, not corrupt: a structurally valid, correctly
         // checksummed record whose sequence the checkpoint baseline
         // (`start_after_sequence`, never mutated by this loop) already
@@ -1138,6 +1261,7 @@ fn replayBoundedWithWindow(
             }
             in_superseded_run = false;
         } else if (last_sequence) |last| {
+            if (last == std.math.maxInt(u64)) return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .corrupt_record };
             const covered_jump = header.commit_sequence > last + 1 and unlogged_through != null and header.commit_sequence - 1 <= unlogged_through.?;
             if (header.commit_sequence != last + 1 and !covered_jump) {
                 return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .corrupt_record };
@@ -1151,7 +1275,7 @@ fn replayBoundedWithWindow(
 
         if (!superseded) {
             if (on_record) |cb| {
-                try cb(ctx, .{ .commit_sequence = header.commit_sequence, .payload = payload_buf.items, .offset = pos, .end_offset = pos + record_header_len + payload_len });
+                try cb(ctx, .{ .commit_sequence = header.commit_sequence, .payload = logical, .offset = pos, .end_offset = pos + record_header_len + payload_len });
             }
             count += 1;
         }
@@ -1175,6 +1299,7 @@ pub fn firstRecordNewerThan(allocator: Allocator, file: File, io: Io, base_offse
         .record => |record| .{ record.header, record.len },
         .short, .zero, .trailer, .garbage => return null,
     };
+    if (header.format_version == encrypted_version) return error.RedoEncryptionModeMismatch;
     if (header.commit_sequence <= floor) return null;
     if (len + @as(u64, header.payload_len) > capacity) return null;
     const payload = try allocator.alloc(u8, header.payload_len);
@@ -2163,7 +2288,7 @@ test "replay rejects an unsupported format version as corrupt, not benign" {
 
     var header_buf: [header_len]u8 = undefined;
     var bad = (RecordHeader{ .payload_len = 2, .commit_sequence = 2, .crc32 = 0, .salt = writer.salt.? }).sealed("hi");
-    bad.format_version = format_version + 1;
+    bad.format_version = encrypted_version + 1;
     bad.encode(&header_buf);
     try region.file.writePositionalAll(io, &header_buf, writer.tail);
     try region.file.writePositionalAll(io, "hi", writer.tail + header_len);
@@ -2171,4 +2296,109 @@ test "replay rejects an unsupported format version as corrupt, not benign" {
     const outcome = try replay(testing.allocator, region.file, io, 0, capacity, null, null, null);
     try testing.expectEqual(@as(u64, 1), outcome.valid_count);
     try testing.expectEqual(StopReason.corrupt_record, outcome.stop_reason);
+}
+
+test "encrypted redo retries, reopens, authenticates the durable frontier and binds file and position" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const capacity = 4096;
+    const offset = 256;
+    var region = try makeTempRegion(io, capacity * 3);
+    defer cleanupTempRegion(io, &region.file, region.path[0..region.path_len]);
+
+    const cipher: FileCipher = .{ .file_id = @splat(3), .key = @splat(9) };
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(a);
+    var writer = Writer.initEncryptedAt(region.file, io, offset, capacity, 0, null, a, &cipher, &scratch);
+    const first_value = "confidential marker written twice after rollback";
+    const mark = writer.mark();
+    try writer.append(10, first_value);
+    const saved_nonce = scratch.items[first_value.len..][0..Aead.nonce_length].*;
+    writer.rollbackTo(mark);
+    try writer.append(10, first_value);
+    try testing.expect(!std.mem.eql(u8, &saved_nonce, scratch.items[first_value.len..][0..Aead.nonce_length]));
+    var resumed = Writer.initEncryptedAt(region.file, io, offset, capacity, writer.tail, 10, a, &cipher, &scratch);
+    try resumed.append(11, "second record");
+    try resumed.sync();
+    const slots: FrontierSlots = .{ .offsets = .{ 0, 2 * capacity + offset }, .cipher = &cipher };
+    _ = try slots.writeNext(region.file, io, null, .{ .generation = resumed.salt.?, .sequence = 11, .end_offset = resumed.tail });
+    try region.file.sync(io);
+    const frontier = (try slots.readLatest(region.file, io)).?.frontier;
+    var raw: [capacity]u8 = undefined;
+    try testing.expectEqual(raw.len, try region.file.readPositionalAll(io, &raw, offset));
+    try testing.expect(std.mem.indexOf(u8, &raw, first_value) == null);
+    const Count = struct {
+        fn read(ctx: ?*anyopaque, view: RecordView) !void {
+            const count: *usize = @ptrCast(@alignCast(ctx.?));
+            try testing.expectEqualStrings(if (count.* == 0) first_value else "second record", view.payload);
+            count.* += 1;
+        }
+    };
+    var count: usize = 0;
+    _ = try replayEncryptedPrefix(a, region.file, io, offset, capacity, frontier, null, null, &cipher, Count.read, &count);
+    try testing.expectEqual(@as(usize, 2), count);
+
+    var other = cipher;
+    other.file_id[0] ^= 1;
+    count = 0;
+    try testing.expectError(error.AuthenticationFailed, replayEncryptedPrefix(a, region.file, io, offset, capacity, frontier, null, null, &other, Count.read, &count));
+    try testing.expectEqual(@as(usize, 0), count);
+    other = cipher;
+    other.key[0] ^= 1;
+    try testing.expectError(error.AuthenticationFailed, replayEncryptedPrefix(a, region.file, io, offset, capacity, frontier, null, null, &other, null, null));
+    try region.file.writePositionalAll(io, &raw, offset + capacity);
+    try testing.expectError(error.AuthenticationFailed, replayEncryptedPrefix(a, region.file, io, offset + capacity, capacity, frontier, null, null, &cipher, null, null));
+    try testing.expectError(error.RedoEncryptionModeMismatch, replay(a, region.file, io, offset, capacity, null, null, null));
+    var plaintext_writer = Writer.initAt(region.file, io, offset, capacity, resumed.tail, 11);
+    try testing.expectError(error.RedoEncryptionModeMismatch, plaintext_writer.append(12, "late downgrade"));
+
+    // A valid checksum over modified ciphertext cannot forge the AEAD, even
+    // when the caller would skip this record because a checkpoint covers it.
+    var header = RecordHeader.decode(raw[0..header_len]);
+    raw[header_len] ^= 1;
+    header = header.sealed(raw[header_len..][0..header.payload_len]);
+    header.encode(raw[0..header_len]);
+    try region.file.writePositionalAll(io, &raw, offset);
+    try testing.expectError(error.AuthenticationFailed, replayEncryptedPrefix(a, region.file, io, offset, capacity, frontier, 10, null, &cipher, null, null));
+
+    header.format_version = format_version;
+    header.encode(raw[0..header_len]);
+    try region.file.writePositionalAll(io, &raw, offset);
+    try testing.expectError(error.InvalidEncryptedRedo, replayEncryptedPrefix(a, region.file, io, offset, capacity, frontier, null, null, &cipher, null, null));
+    // Restore the bytes then erase the last header, leaving a valid first record.
+    _ = try region.file.readPositionalAll(io, &raw, offset + capacity);
+    @memset(raw[writer.tail..][0..header_len], 0);
+    try region.file.writePositionalAll(io, &raw, offset);
+    try testing.expectError(error.InvalidEncryptedRedo, replayEncryptedPrefix(a, region.file, io, offset, capacity, frontier, null, null, &cipher, null, null));
+}
+
+test "encrypted redo frontier mirrors authenticate their physical positions and synced hint" {
+    const io = testing.io;
+    var region = try makeTempRegion(io, 8192);
+    defer cleanupTempRegion(io, &region.file, region.path[0..region.path_len]);
+    const key: FileCipher = .{ .file_id = @splat(7), .key = @splat(4) };
+    const slots: FrontierSlots = .{ .offsets = .{ 0, 4096 }, .cipher = &key };
+    const frontier: Frontier = .{ .generation = 17, .sequence = 9, .end_offset = 250, .segment = 1, .combined = true };
+    try testing.expect(try slots.readLatest(region.file, io) == null);
+    const published = try slots.writeNext(region.file, io, null, frontier);
+    try slots.noteSyncedWithoutRegion(region.file, io, frontier);
+    try testing.expectEqual(frontier, (try slots.readSyncedWithoutRegion(region.file, io)).?);
+    try testing.expectEqual(published, (try slots.readLatest(region.file, io)).?);
+
+    const other_key: FileCipher = .{ .file_id = key.file_id, .key = @splat(5) };
+    const wrong: FrontierSlots = .{ .offsets = slots.offsets, .cipher = &other_key };
+    try testing.expectError(error.InvalidEncryptedRedoFrontier, wrong.readLatest(region.file, io));
+
+    var first: [FrontierSlots.protected_len]u8 = undefined;
+    var second: [FrontierSlots.protected_len]u8 = undefined;
+    const mirror = slots.offsets[1] + slots.recordSize();
+    _ = try region.file.readPositionalAll(io, &first, slots.offsets[0]);
+    _ = try region.file.readPositionalAll(io, &second, mirror);
+    try testing.expect(!std.mem.eql(u8, &first, &second));
+    try region.file.writePositionalAll(io, &first, 2 * slots.recordSize());
+    try testing.expectError(error.InvalidEncryptedRedoFrontier, slots.readSyncedWithoutRegion(region.file, io));
+    try region.file.writePositionalAll(io, &first, mirror);
+    try testing.expectEqual(published, (try slots.readLatest(region.file, io)).?);
+    try region.file.writePositionalAll(io, &second, slots.offsets[0]);
+    try testing.expectError(error.InvalidEncryptedRedoFrontier, slots.readLatest(region.file, io));
 }
