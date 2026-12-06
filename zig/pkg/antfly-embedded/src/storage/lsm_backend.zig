@@ -2192,7 +2192,7 @@ pub const Backend = struct {
         if (force and !self.options.backend.read_only and self.options.wal_enabled) {
             var wal_lock = try self.acquireWalOperationLock(.exclusive);
             defer wal_lock.release();
-            _ = try wal_mod.syncCurrentState(self.storage.?, self.allocator, self.root_dir.?);
+            _ = try wal_mod.syncCurrentStateWithProtection(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection);
         }
         try self.finalizeDeferredStorageWorkLocked();
     }
@@ -2269,7 +2269,7 @@ pub const Backend = struct {
         if (!self.options.backend.read_only and self.options.wal_enabled) {
             var wal_lock = try self.acquireWalOperationLock(.exclusive);
             defer wal_lock.release();
-            return try wal_mod.syncCurrentState(self.storage.?, self.allocator, self.root_dir.?);
+            return try wal_mod.syncCurrentStateWithProtection(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection);
         }
         try self.finalizeDeferredStorageWorkLocked();
         return .{};
@@ -7928,7 +7928,7 @@ pub const Backend = struct {
         if (self.wal_retention.primary) |cached| {
             if (now_ns -| self.wal_retention.primary_ns < wal_retention_cache_ttl_ns) return cached;
         }
-        const fresh = try wal_mod.snapshotRetention(self.storage.?, self.allocator, self.root_dir.?);
+        const fresh = try wal_mod.snapshotRetentionWithProtection(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection);
         self.wal_retention.primary = fresh;
         self.wal_retention.primary_ns = now_ns;
         return fresh;
@@ -7939,7 +7939,7 @@ pub const Backend = struct {
         if (self.wal_retention.replay) |cached| {
             if (now_ns -| self.wal_retention.replay_ns < wal_retention_cache_ttl_ns) return cached;
         }
-        const fresh = try wal_mod.snapshotReplayRetention(self.storage.?, self.allocator, self.root_dir.?);
+        const fresh = try wal_mod.snapshotReplayRetentionWithProtection(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection);
         self.wal_retention.replay = fresh;
         self.wal_retention.replay_ns = now_ns;
         return fresh;
@@ -9890,11 +9890,11 @@ fn waitSignalForTest(fd: std.posix.fd_t) !void {
 
 fn expectWalRetentionCacheMatchesStorage(backend: *Backend) !void {
     const cached_primary = try backend.cachedWalRetentionLocked();
-    const fresh_primary = try wal_mod.snapshotRetention(backend.storage.?, backend.allocator, backend.root_dir.?);
+    const fresh_primary = try wal_mod.snapshotRetentionWithProtection(backend.storage.?, backend.allocator, backend.root_dir.?, backend.options.wal_protection);
     try std.testing.expectEqualDeep(fresh_primary, cached_primary);
 
     const cached_replay = try backend.cachedWalReplayRetentionLocked();
-    const fresh_replay = try wal_mod.snapshotReplayRetention(backend.storage.?, backend.allocator, backend.root_dir.?);
+    const fresh_replay = try wal_mod.snapshotReplayRetentionWithProtection(backend.storage.?, backend.allocator, backend.root_dir.?, backend.options.wal_protection);
     try std.testing.expectEqualDeep(fresh_replay, cached_replay);
 }
 

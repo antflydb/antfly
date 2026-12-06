@@ -63,6 +63,7 @@ const ControlKind = enum(u8) {
     replay_segment = 5,
     protected_current_segment = 6,
     protected_replay_index = 7,
+    protected_checkpoint = 8,
 };
 pub const default_replay_scratch_retained_cap_bytes: usize = replay_chunk_bytes + @max(record_header_len, replay_record_header_len);
 
@@ -335,10 +336,10 @@ pub fn appendStateWithOptionsResult(
             try writeCurrentSegment(storage, allocator, root_dir, segment, current_size);
         }
         index_syncs += 1;
-        try writeCheckpointIndex(storage, allocator, root_dir, .{
+        try writeBoundCheckpointIndex(storage, allocator, root_dir, .{
             .oldest_retained_segment = 1,
             .covered_through_segment = 0,
-        });
+        }, options.protection);
         index_syncs += 1;
     }
     var segment_path = try segmentPathAlloc(allocator, root_dir, segment);
@@ -437,7 +438,11 @@ pub fn currentSegment(storage: storage_io.Storage, allocator: Allocator, root_di
 }
 
 pub fn syncCurrentState(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8) !SyncResult {
-    const current = readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
+    return syncCurrentStateWithProtection(storage, allocator, root_dir, null);
+}
+
+pub fn syncCurrentStateWithProtection(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection) !SyncResult {
+    const current = readVerifiedCurrentIfPresent(storage, allocator, root_dir, protection) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
@@ -488,11 +493,12 @@ pub fn replayIntoMutableWithHooksAndOptions(
     defer allocator.free(legacy_path);
     try replayFileStreaming(storage, allocator, legacy_path, 0, mutable, &stats, hooks, .{ .protection = options.protection }, &working_set, retained_cap_bytes);
 
-    const current_segment = (readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
+    const current_segment = (readVerifiedCurrentIfPresent(storage, allocator, root_dir, options.protection) catch |err| switch (err) {
         error.FileNotFound => return stats,
         else => return err,
     }).segment;
-    const checkpoint = try readCheckpointIndex(storage, allocator, root_dir);
+    const checkpoint = try readBoundCheckpointIndex(storage, allocator, root_dir, options.protection);
+    if (options.protection != null and checkpoint.oldest_retained_segment > current_segment) return error.CorruptLsmWalIndex;
     var segment: u64 = checkpoint.oldest_retained_segment;
     while (segment <= current_segment) : (segment += 1) {
         const segment_path = try segmentPathAlloc(allocator, root_dir, segment);
@@ -523,15 +529,15 @@ pub fn resetWithProtection(storage: storage_io.Storage, allocator: Allocator, ro
     try storage.createDirPath(wal_dir);
     try storage.syncParentAbsolute(wal_dir);
 
-    const current_segment = (readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
+    const current_segment = (readVerifiedCurrentIfPresent(storage, allocator, root_dir, protection) catch |err| switch (err) {
         error.FileNotFound => CurrentSegment{ .segment = 1, .size = 0, .index_exists = false },
         else => return err,
     }).segment;
     try writeBoundCurrentSegment(storage, allocator, root_dir, 1, 0, protection);
-    try writeCheckpointIndex(storage, allocator, root_dir, .{
+    try writeBoundCheckpointIndex(storage, allocator, root_dir, .{
         .oldest_retained_segment = 1,
         .covered_through_segment = 0,
-    });
+    }, protection);
     const first_segment = try segmentPathAlloc(allocator, root_dir, 1);
     defer allocator.free(first_segment);
     try storage.writeFileAbsolute(first_segment, "");
@@ -568,6 +574,10 @@ pub fn snapshotRetention(
     allocator: Allocator,
     root_dir: []const u8,
 ) !RetentionStats {
+    return snapshotRetentionWithProtection(storage, allocator, root_dir, null);
+}
+
+pub fn snapshotRetentionWithProtection(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection) !RetentionStats {
     var stats = RetentionStats{};
 
     const legacy_path = try legacyPathAlloc(allocator, root_dir);
@@ -581,11 +591,12 @@ pub fn snapshotRetention(
         stats.bytes += legacy_size;
     }
 
-    const current_segment = (readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
+    const current_segment = (readVerifiedCurrentIfPresent(storage, allocator, root_dir, protection) catch |err| switch (err) {
         error.FileNotFound => return stats,
         else => return err,
     }).segment;
-    const checkpoint = try readCheckpointIndex(storage, allocator, root_dir);
+    const checkpoint = try readBoundCheckpointIndex(storage, allocator, root_dir, protection);
+    if (protection != null and checkpoint.oldest_retained_segment > current_segment) return error.CorruptLsmWalIndex;
     stats.oldest_retained_segment = checkpoint.oldest_retained_segment;
     stats.checkpoint_covered_through_segment = checkpoint.covered_through_segment;
     stats.current_segment = current_segment;
@@ -615,8 +626,13 @@ pub fn snapshotReplayRetention(
     allocator: Allocator,
     root_dir: []const u8,
 ) !RetentionStats {
+    return snapshotReplayRetentionWithProtection(storage, allocator, root_dir, null);
+}
+
+pub fn snapshotReplayRetentionWithProtection(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection) !RetentionStats {
     var stats = RetentionStats{};
     const index = try readReplayIndex(storage, allocator, root_dir);
+    try verifyReplayIndex(storage, allocator, root_dir, index, protection);
     if (!index.exists) return stats;
 
     stats.current_segment = index.current_segment;
@@ -652,14 +668,13 @@ pub fn retireCoveredSegments(
 
 pub fn retireCoveredSegmentsWithProtection(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, covered_through_segment: u64, protection: ?*const Protection) !void {
     if (covered_through_segment == 0) return;
-    const current = readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
+    const current = readVerifiedCurrentIfPresent(storage, allocator, root_dir, protection) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
-    try current.verify(protection);
     const current_segment = current.segment;
     if (current_segment <= 1) return;
-    const checkpoint = try readCheckpointIndex(storage, allocator, root_dir);
+    const checkpoint = try readBoundCheckpointIndex(storage, allocator, root_dir, protection);
     const max_covered = @min(covered_through_segment, current_segment - 1);
     if (max_covered < checkpoint.oldest_retained_segment) return;
 
@@ -674,10 +689,10 @@ pub fn retireCoveredSegmentsWithProtection(storage: storage_io.Storage, allocato
         allocator.free(segment_path);
     }
 
-    try writeCheckpointIndex(storage, allocator, root_dir, .{
+    try writeBoundCheckpointIndex(storage, allocator, root_dir, .{
         .oldest_retained_segment = max_covered + 1,
         .covered_through_segment = max_covered,
-    });
+    }, protection);
 }
 
 const ReplayIndex = struct {
@@ -792,6 +807,7 @@ pub fn nextReplaySequence(
     fallback_next: u64,
 ) u64 {
     const index = readReplayIndex(storage, allocator, root_dir) catch return fallback_next;
+    verifyReplayIndex(storage, allocator, root_dir, index, null) catch return fallback_next;
     return if (index.exists) index.next_sequence else fallback_next;
 }
 
@@ -951,7 +967,7 @@ fn iterateReplayStreaming(
 
     if (!(try replayScratchDedicatedLayoutOnly(scratch, storage, allocator, root_dir))) {
         const main_wal_start_segment = try replayMainWalStartSegment(storage, allocator, root_dir, effective_from);
-        const current_segment = (readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
+        const current_segment = (readVerifiedCurrentIfPresent(storage, allocator, root_dir, protection) catch |err| switch (err) {
             error.FileNotFound => CurrentSegment{ .segment = 0, .size = 0, .index_exists = false },
             else => return err,
         }).segment;
@@ -1904,6 +1920,15 @@ fn readBoundCurrentSegment(storage: storage_io.Storage, allocator: Allocator, ro
     return segment;
 }
 
+fn readVerifiedCurrentIfPresent(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection) !CurrentSegment {
+    const current = readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| {
+        if (err == error.FileNotFound and protection != null) return error.LsmWalProtectionMissing;
+        return err;
+    };
+    try current.verify(protection);
+    return current;
+}
+
 fn readCurrentSegmentIfPresent(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8) !CurrentSegment {
     const temp_allocator = allocator;
     const index_path = try indexPathAlloc(temp_allocator, root_dir);
@@ -1943,6 +1968,10 @@ fn writeBoundCurrentSegment(storage: storage_io.Storage, allocator: Allocator, r
 }
 
 fn readCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8) !ReadCheckpoint {
+    return readBoundCheckpointIndex(storage, allocator, root_dir, null);
+}
+
+fn readBoundCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection) !ReadCheckpoint {
     const temp_allocator = allocator;
     const checkpoint_path = try checkpointPathAlloc(temp_allocator, root_dir);
     defer temp_allocator.free(checkpoint_path);
@@ -1950,14 +1979,24 @@ fn readCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, root_d
         error.FileNotFound => return .{},
         else => return err,
     };
-    if (index_size != control_pair_len) return error.CorruptLsmWalIndex;
-    var raw: [control_pair_len]u8 = undefined;
-    try storage.readFileRangeInto(temp_allocator, checkpoint_path, 0, &raw);
-    const payload = try decodeControl(&raw, .checkpoint, 16);
+    const protected = index_size == control_pair_len + 32;
+    if (!protected and index_size != control_pair_len) return error.CorruptLsmWalIndex;
+    var buffer: [control_pair_len + 32]u8 = undefined;
+    const raw = buffer[0..@intCast(index_size)];
+    try storage.readFileRangeInto(temp_allocator, checkpoint_path, 0, raw);
+    const payload = try decodeControl(raw, if (protected) .protected_checkpoint else .checkpoint, if (protected) 48 else 16);
+    if (protected) {
+        const key = protection orelse return error.LsmWalKeyRequired;
+        if (!std.crypto.timing_safe.eql([32]u8, payload[16..48].*, key.controlTag(checkpoint_domain, payload[0..16]))) return error.AuthenticationFailed;
+    }
     const oldest_retained_segment = std.mem.readInt(u64, payload[0..8], .little);
     const covered_through_segment = std.mem.readInt(u64, payload[8..16], .little);
     if (oldest_retained_segment == 0) return error.CorruptLsmWalIndex;
-    if (covered_through_segment + 1 < oldest_retained_segment) return error.CorruptLsmWalIndex;
+    // A legacy initial checkpoint authorizes no omission. Earlier draft
+    // checkpoints claiming retired history need an independently verified cut.
+    if (!protected and protection != null and (oldest_retained_segment != 1 or covered_through_segment != 0))
+        return error.LsmWalMigrationRequired;
+    if (covered_through_segment < oldest_retained_segment - 1) return error.CorruptLsmWalIndex;
     return .{
         .oldest_retained_segment = oldest_retained_segment,
         .covered_through_segment = covered_through_segment,
@@ -1965,18 +2004,26 @@ fn readCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, root_d
     };
 }
 
+const checkpoint_domain = "antfly/directory-wal/retirement-checkpoint/v2";
+
 fn writeCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, index: CheckpointIndex) !void {
+    return writeBoundCheckpointIndex(storage, allocator, root_dir, index, null);
+}
+
+fn writeBoundCheckpointIndex(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, index: CheckpointIndex, protection: ?*const Protection) !void {
     if (index.oldest_retained_segment == 0) return error.CorruptLsmWalIndex;
-    if (index.covered_through_segment + 1 < index.oldest_retained_segment) return error.CorruptLsmWalIndex;
-    var payload: [16]u8 = undefined;
+    if (index.covered_through_segment < index.oldest_retained_segment - 1) return error.CorruptLsmWalIndex;
+    var payload: [48]u8 = undefined;
     std.mem.writeInt(u64, payload[0..8], index.oldest_retained_segment, .little);
     std.mem.writeInt(u64, payload[8..16], index.covered_through_segment, .little);
-    var raw: [control_pair_len]u8 = undefined;
-    encodeControl(&raw, .checkpoint, &payload);
+    if (protection) |key| payload[16..48].* = key.controlTag(checkpoint_domain, payload[0..16]);
+    var buffer: [control_pair_len + 32]u8 = undefined;
+    const raw = if (protection != null) buffer[0..] else buffer[0..control_pair_len];
+    encodeControl(raw, if (protection != null) .protected_checkpoint else .checkpoint, payload[0 .. raw.len - control_overhead]);
     const temp_allocator = allocator;
     const checkpoint_path = try checkpointPathAlloc(temp_allocator, root_dir);
     defer temp_allocator.free(checkpoint_path);
-    try replaceFileAtomically(storage, allocator, checkpoint_path, &raw);
+    try replaceFileAtomically(storage, allocator, checkpoint_path, raw);
 }
 
 const ReadReplayIndex = struct {
@@ -3203,4 +3250,47 @@ test "lsm wal protected changefeed publishes exactly the authenticated byte exte
     try std.testing.expectError(error.CorruptLsmWal, appendReplay(storage, a, root, 4, "x", true, options));
     try storage.deleteFileAbsolute(root ++ "/wal/replay.index");
     try std.testing.expectError(error.LsmWalProtectionMissing, forEachReplayWithProtection(storage, a, root, 1, 0, &key, &seen, Visitor.visit));
+}
+
+test "lsm wal protected retirement checkpoint gates recovery retention and sync" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/wal-protected-retirement";
+    try storage.createDirPath(root);
+    var key = Protection.initForStore(std.testing.io, &@splat(1), @splat(2));
+    defer key.deinit();
+    var other = Protection.initForStore(std.testing.io, &@splat(1), @splat(3));
+    defer other.deinit();
+    const options: AppendOptions = .{ .protection = &key, .segment_bytes = 1 };
+    var state: State = .{};
+    defer state.deinit(a);
+    try state.upsert(a, .{}, "one", "data", false);
+    _ = try appendStateWithOptions(storage, a, root, &state, true, options);
+    try state.upsert(a, .{}, "two", "more", false);
+    _ = try appendStateWithOptions(storage, a, root, &state, true, options);
+    try retireCoveredSegmentsWithProtection(storage, a, root, 1, &key);
+    const valid = try snapshotRetentionWithProtection(storage, a, root, &key);
+    try std.testing.expectEqual(@as(u64, 2), valid.oldest_retained_segment);
+    try std.testing.expectEqual(@as(u64, 1), valid.segments);
+    _ = try syncCurrentStateWithProtection(storage, a, root, &key);
+    try std.testing.expectError(error.LsmWalKeyRequired, syncCurrentState(storage, a, root));
+    try std.testing.expectError(error.AuthenticationFailed, syncCurrentStateWithProtection(storage, a, root, &other));
+    try std.testing.expectError(error.LsmWalKeyRequired, readCheckpointIndex(storage, a, root));
+
+    const retired: CheckpointIndex = .{ .oldest_retained_segment = 2, .covered_through_segment = 1 };
+    try writeBoundCheckpointIndex(storage, a, root, retired, &other);
+    var restored: State = .{};
+    defer restored.deinit(a);
+    try std.testing.expectError(error.AuthenticationFailed, replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, .{ .protection = &key }));
+    try std.testing.expectEqual(@as(usize, 0), restored.entryCount());
+    try std.testing.expectError(error.AuthenticationFailed, snapshotRetentionWithProtection(storage, a, root, &key));
+    try std.testing.expectError(error.AuthenticationFailed, retireCoveredSegmentsWithProtection(storage, a, root, 1, &key));
+
+    try writeCheckpointIndex(storage, a, root, retired);
+    try std.testing.expectError(error.LsmWalMigrationRequired, readBoundCheckpointIndex(storage, a, root, &key));
+    try writeCheckpointIndex(storage, a, root, .{ .oldest_retained_segment = 1, .covered_through_segment = 0 });
+    _ = try replayIntoMutableWithHooksAndOptions(storage, a, root, &restored, null, .{ .protection = &key });
+    try std.testing.expectEqual(@as(usize, 2), restored.entryCount());
 }

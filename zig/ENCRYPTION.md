@@ -361,6 +361,12 @@ test also abandons a writer immediately after commit and verifies its next
 open recovers that commit. [Database regression](pkg/antfly-embedded/src/storage/db/db.zig)
 · [Backend regression](pkg/antfly-embedded/src/storage/lsm_backend.zig)
 
+Recovery and retention authenticate the checkpoint that authorizes skipping
+retired primary WAL segments. A protected reader accepts an older unsigned
+initial checkpoint covering zero segments. An unsigned checkpoint claiming
+retired segments from an earlier draft requires a verified migration. A reader
+without support for the signed checkpoint cannot open that checkpoint format.
+
 The protected changefeed publishes its segment number, next sequence and
 committed byte offset together in an authenticated replay index. Readers
 consume only the published extent. On retry the writer discards any bytes
