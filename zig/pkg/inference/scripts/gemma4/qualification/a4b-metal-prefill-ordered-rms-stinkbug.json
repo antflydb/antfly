@@ -1,0 +1,127 @@
+{
+  "build_host": "Wolfspider",
+  "execution_host": "Stinkbug",
+  "native_sha256": "c0ca3eb63bc1624b370bd2830bae25d5b51c9b2699af25cbf9c43cef47302b04",
+  "model": "gemma-4-26B_q4_0-it.gguf",
+  "prompt_tokens": 3750,
+  "output_tokens": 512,
+  "kv_dtype": "f16",
+  "workload": "Greedy raw prompt, ignore EOS, resident weights. Read the model into the file cache before each fresh process. Pinned used -b 512 -ub 512 and flash attention.",
+  "arms": {
+    "named": "Named long prefill without ordered cooperative row writes",
+    "ordered": "Same executable and arguments with ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED=1",
+    "pinned": "llama-completion"
+  },
+  "median_seconds": {
+    "named": {
+      "prefill": 7.58,
+      "decode": 6.744,
+      "wall": 14.773158084019087
+    },
+    "ordered": {
+      "prefill": 6.287,
+      "decode": 6.743,
+      "wall": 13.39291533298092
+    },
+    "pinned": {
+      "prefill": 2.95099,
+      "decode": 5.47142,
+      "wall": 9.443082250014413
+    }
+  },
+  "runs": [
+    {
+      "arm": "named0",
+      "flags": {},
+      "chunk": null,
+      "wall": 20.99736783298431,
+      "prefill": 7.587,
+      "decode": 6.744,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "ordered0",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+      },
+      "chunk": null,
+      "wall": 13.435882709047291,
+      "prefill": 6.287,
+      "decode": 6.728,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "pinned0",
+      "wall": 11.179783708008472,
+      "prefill": 2.9799499999999997,
+      "decode": 5.47478,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    },
+    {
+      "arm": "pinned1",
+      "wall": 9.443082250014413,
+      "prefill": 2.95099,
+      "decode": 5.46488,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    },
+    {
+      "arm": "ordered1",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+      },
+      "chunk": null,
+      "wall": 13.39291533298092,
+      "prefill": 6.298,
+      "decode": 6.743,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "named1",
+      "flags": {},
+      "chunk": null,
+      "wall": 14.670017583004665,
+      "prefill": 7.576,
+      "decode": 6.753,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "ordered2",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+      },
+      "chunk": null,
+      "wall": 13.30616437504068,
+      "prefill": 6.281,
+      "decode": 6.743,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "named2",
+      "flags": {},
+      "chunk": null,
+      "wall": 14.773158084019087,
+      "prefill": 7.58,
+      "decode": 6.736,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "pinned2",
+      "wall": 9.35356454201974,
+      "prefill": 2.94794,
+      "decode": 5.47142,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    }
+  ]
+}
