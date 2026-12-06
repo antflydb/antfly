@@ -2235,6 +2235,12 @@ pub const TextModel = struct {
                     const end = try std.math.add(u64, table.data_offset, byte_count);
                     if (end > primary.bytes.len) return error.InvalidCheckpoint;
                     const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+                    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD")) {
+                        // Retain the same compact BF16 storage for prompt lookup and the output projection.
+                        const bank = try compute.uploadBf16Bank(primary.bytes[@intCast(table.data_offset)..@intCast(end)], primary.bytes, primary.fd, .projection);
+                        defer cb.free(bank);
+                        break :embedding try compute.bf16BankSlice(bank, 0, &embedding_shape, .bf16);
+                    }
                     if (try compute.tryReadManagedBf16Weight(primary.fd, table.data_offset, &embedding_shape)) |resident| break :embedding resident;
                 }
             }
