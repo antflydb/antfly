@@ -1689,10 +1689,10 @@ class InferenceRerankerServer:
                 content_length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(content_length)
                 payload = json.loads(raw.decode("utf-8") or "{}")
-                prompts = payload.get("prompts", [])
+                documents = payload.get("documents", payload.get("prompts", []))
                 scores: list[float] = []
-                for prompt in prompts:
-                    text = str(prompt).lower()
+                for document in documents:
+                    text = str(document).lower()
                     if "beta" in text:
                         scores.append(0.95)
                     elif "alpha" in text or "search engine architecture" in text:
