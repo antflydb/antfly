@@ -92,6 +92,386 @@
             "published_word_differences": 2
           }
         ]
+      },
+      "same_ids_causal_control": {
+        "method": "The same 287 prompt and 256 canvas IDs, with ordinary token lookup and a causal text mask in both engines. The earlier native focused text executable uses the bound MPS provider. This diagnostic measures sequence length without projected rows or bidirectional media attention.",
+        "binary_sha256": "3048cf4ddb8cc26e4ab511c5031f4e6561ef563f828d6dd492f0ab628ee63617",
+        "compared_words": 67108864,
+        "different_words": 64286772,
+        "max_abs": 3.231569826602936,
+        "relative_l2": 0.026196749969571317,
+        "argmax_matches": 254,
+        "native_logits_sha256": "52e9879bfbc6e35d2ef6eaa3eb9a3107edc3dc781095182421c0f86ff8266e4c",
+        "upstream_logits_sha256": "8d745ddfbfebb7cb245ded15c8767daf8ed26d02e11cfa906ab74b071dae54b6",
+        "first_encoder_difference": {
+          "zero_based_layer": 20,
+          "row": 149,
+          "column": 61,
+          "native": 0.123046875,
+          "upstream": 0.12353515625
+        },
+        "layer_outputs": [
+          {
+            "layer": "decoder-00.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-01.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-02.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-03.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-04.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-05.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-06.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-07.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-08.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-09.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-10.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-11.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-12.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-13.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-14.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-15.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-16.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-17.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-18.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-19.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-20.f32",
+            "words": 720896,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "decoder-21.f32",
+            "words": 720896,
+            "different": 15331,
+            "relative_l2": 0.0006679990715145149
+          },
+          {
+            "layer": "decoder-22.f32",
+            "words": 720896,
+            "different": 356806,
+            "relative_l2": 0.01177377030038408
+          },
+          {
+            "layer": "decoder-23.f32",
+            "words": 720896,
+            "different": 558059,
+            "relative_l2": 0.026311520440220174
+          },
+          {
+            "layer": "decoder-24.f32",
+            "words": 720896,
+            "different": 611637,
+            "relative_l2": 0.03531631942846033
+          },
+          {
+            "layer": "decoder-25.f32",
+            "words": 720896,
+            "different": 636349,
+            "relative_l2": 0.03965306497743938
+          },
+          {
+            "layer": "decoder-26.f32",
+            "words": 720896,
+            "different": 650725,
+            "relative_l2": 0.06224328793403693
+          },
+          {
+            "layer": "decoder-27.f32",
+            "words": 720896,
+            "different": 659459,
+            "relative_l2": 0.05054078271346307
+          },
+          {
+            "layer": "decoder-28.f32",
+            "words": 720896,
+            "different": 653070,
+            "relative_l2": 0.03532963281853616
+          },
+          {
+            "layer": "decoder-29.f32",
+            "words": 720896,
+            "different": 640633,
+            "relative_l2": 0.019825160777034154
+          },
+          {
+            "layer": "encoder-00.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-01.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-02.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-03.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-04.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-05.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-06.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-07.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-08.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-09.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-10.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-11.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-12.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-13.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-14.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-15.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-16.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-17.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-18.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-19.f32",
+            "words": 808192,
+            "different": 0,
+            "relative_l2": 0.0
+          },
+          {
+            "layer": "encoder-20.f32",
+            "words": 808192,
+            "different": 1,
+            "relative_l2": 4.396836294452925e-07
+          },
+          {
+            "layer": "encoder-21.f32",
+            "words": 808192,
+            "different": 31129,
+            "relative_l2": 0.00354376457354851
+          },
+          {
+            "layer": "encoder-22.f32",
+            "words": 808192,
+            "different": 199655,
+            "relative_l2": 0.004959676116971124
+          },
+          {
+            "layer": "encoder-23.f32",
+            "words": 808192,
+            "different": 304976,
+            "relative_l2": 0.014737004456460133
+          },
+          {
+            "layer": "encoder-24.f32",
+            "words": 808192,
+            "different": 326166,
+            "relative_l2": 0.019968248813842876
+          },
+          {
+            "layer": "encoder-25.f32",
+            "words": 808192,
+            "different": 346531,
+            "relative_l2": 0.02378175314133254
+          },
+          {
+            "layer": "encoder-26.f32",
+            "words": 808192,
+            "different": 386146,
+            "relative_l2": 0.036555107676079154
+          },
+          {
+            "layer": "encoder-27.f32",
+            "words": 808192,
+            "different": 417433,
+            "relative_l2": 0.04533113144751772
+          },
+          {
+            "layer": "encoder-28.f32",
+            "words": 808192,
+            "different": 431162,
+            "relative_l2": 0.046071412207098233
+          },
+          {
+            "layer": "encoder-29.f32",
+            "words": 808192,
+            "different": 519807,
+            "relative_l2": 0.028767144795586924
+          }
+        ]
       }
     },
     "forward": {
