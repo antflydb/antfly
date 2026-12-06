@@ -171,7 +171,10 @@ pub fn main(init: std.process.Init) !void {
         .transport = http.executor(),
         .config = .{ .key = @splat(71), .endpoints = @splat(""), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
     };
-    var listener = transport.StdHttpListener.init(a, .{ .bind_port = port }, peer.executor());
+    var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = init.io };
+    defer router.deinit();
+    try router.mount(&peer);
+    var listener = transport.StdHttpListener.init(a, .{ .bind_port = port }, router.executor());
     defer listener.deinit();
     try listener.start();
     const base = try listener.baseUri(a);
