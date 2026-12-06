@@ -20,6 +20,7 @@ import hashlib
 import os
 from pathlib import Path
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,41 @@ from unittest.mock import AsyncMock, patch
 from benchmark_a4b_pipeline import activation_blocks, benchmark, file_digests
 
 
+from a4b_pipeline import relay_stage
+
+
 class PipelineTest(unittest.TestCase):
+    def test_decode_header_and_activation_share_one_write(self):
+        writes = []
+        sink = SimpleNamespace(
+            stdin=SimpleNamespace(write=writes.append, drain=AsyncMock())
+        )
+        prefill = struct.pack("<II", 1, 1)
+        decode = struct.pack("<II", 2, 1)
+        width = 2816
+        first_row = bytes(width * 4)
+        next_row = bytes([42]) * len(first_row)
+
+        async def run():
+            reader = asyncio.StreamReader()
+            reader.feed_data(prefill + first_row + decode + next_row)
+            reader.feed_eof()
+            await relay_stage(
+                [SimpleNamespace(stdout=reader), sink],
+                0,
+                width,
+                1,
+                1,
+                2,
+                [0, 0],
+                [0, 0],
+                0,
+            )
+
+        asyncio.run(run())
+        self.assertEqual(writes[-1], decode + next_row)
+        self.assertEqual(b"".join(writes), prefill + first_row + decode + next_row)
+
     def test_worker_returns_ordered_binary_digests_for_all_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / "model file", Path(tmp) / "image\nfile"]

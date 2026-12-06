@@ -149,29 +149,34 @@ async def relay_stage(
             prefill = position <= prompt_len
             compressed = compress_prefill and prefill and rows > 1
             read_ahead = prefill and prefill_read_ahead
-            blocks = activation_blocks(
-                proc.stdout, rows * width * 4, compressed, read_ahead
-            )
-            wire_bytes = 0
-            if read_ahead and compressed:
-                buffered = [block async for block in blocks]
-                following.stdin.write(header)
-                for block in buffered:
-                    wire_bytes += len(block)
-                    await send(following, block)
-                del buffered
+            if not prefill:
+                # Each token depends on this entire activation. Queue its position
+                # and data in one pipe write to the next SSH worker.
+                row = await proc.stdout.readexactly(width * 4)
+                arrived = time.monotonic()
+                stage_seconds[idx] += arrived - boundaries[idx - 1]
+                boundaries[idx] = arrived
+                wire_bytes = len(row)
+                await send(following, header + row)
             else:
-                async for block in blocks:
-                    wire_bytes += len(block)
-                    if not prefill:
-                        # A single decoded activation row fits one block.
-                        arrived = time.monotonic()
-                        stage_seconds[idx] += arrived - boundaries[idx - 1]
-                        boundaries[idx] = arrived
-                    if header:
-                        following.stdin.write(header)
-                        header = b""
-                    await send(following, block)
+                blocks = activation_blocks(
+                    proc.stdout, rows * width * 4, compressed, read_ahead
+                )
+                wire_bytes = 0
+                if read_ahead and compressed:
+                    buffered = [block async for block in blocks]
+                    following.stdin.write(header)
+                    for block in buffered:
+                        wire_bytes += len(block)
+                        await send(following, block)
+                    del buffered
+                else:
+                    async for block in blocks:
+                        wire_bytes += len(block)
+                        if header:
+                            following.stdin.write(header)
+                            header = b""
+                        await send(following, block)
             if traffic is not None:
                 counts["worker_to_coordinator_bytes"] += wire_bytes
                 counts["coordinator_to_next_bytes"] += 8 + wire_bytes
