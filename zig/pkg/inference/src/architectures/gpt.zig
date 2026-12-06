@@ -7802,6 +7802,17 @@ fn decoderBlockImpl(
                 try maybeDumpGatedLayerStageStats(cb, allocator, layer, "a4b-routed", moe_out, hidden_size);
                 debug_timing_stats.ffn_nanos += @intCast(monotonicNowNs() - moe_started_at);
 
+                if (layer == 0 and cb.kind() == .metal and decode_context != null and
+                    decode_context.?.attention_mode == .paged_prefill and prefillTraceEnabled())
+                {
+                    debugPrint("prefill-trace: gpt layer0 host_us attention_to_ffn={d} shared_ffn={d} routed_ffn={d} rows={d}\n", .{
+                        (shared_ffn_started_at - attn_norm_started_at) / std.time.ns_per_us,
+                        shared_ffn_elapsed / std.time.ns_per_us,
+                        (monotonicNowNs() - moe_started_at) / std.time.ns_per_us,
+                        total,
+                    });
+                }
+
                 var layer_result_output_scaled = false;
                 const use_branch_output_scale = config.family == .gemma and branchGemma4LayerOutputScaleDebug();
                 norm_started_at = monotonicNowNs();
