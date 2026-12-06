@@ -555,5 +555,405 @@
       }
     }
   },
-  "crossed_decoder_method": "The Wolfspider-built focused projector wrote every final embedding component. Its every-127th coefficient matched the earlier stage capture. The upstream MPS decoder consumed these rows in the original prompt and canvas. vision_change_under_upstream_decoder compares those logits with upstream projection and decoding. native_decoder_given_native_rows compares the public native first pass with upstream decoding of the native rows. Each relative L2 uses its own reference denominator."
+  "crossed_decoder_method": "The Wolfspider-built focused projector wrote every final embedding component. Its every-127th coefficient matched the earlier stage capture. The upstream MPS decoder consumed these rows in the original prompt and canvas. vision_change_under_upstream_decoder compares those logits with upstream projection and decoding. native_decoder_given_native_rows compares the public native first pass with upstream decoding of the native rows. Each relative L2 uses its own reference denominator.",
+  "vision_extent_control": {
+    "method": "Local MPS, original BF16 checkpoint and masking. Replayed layers 0, 12 and 26 with identical Q/K/V cropped to valid patches. Separately changed attention, linear or RMS input extent through all 27 layers, retaining original padding outputs and substituting the recomputed valid rows. Compared every projected embedding word with the independently saved upstream tower.",
+    "sampled_attention_layers": [
+      {
+        "case": "invoice",
+        "layer": 0,
+        "physical": 2520,
+        "valid": 2430,
+        "heads": 16,
+        "probability": {
+          "words": 94478400,
+          "different": 722,
+          "relative_l2": 1.8380359279035474e-06
+        },
+        "mixed": {
+          "words": 2799360,
+          "different": 3,
+          "relative_l2": 1.3454240388455219e-06
+        }
+      },
+      {
+        "case": "invoice",
+        "layer": 12,
+        "physical": 2520,
+        "valid": 2430,
+        "heads": 16,
+        "probability": {
+          "words": 94478400,
+          "different": 799,
+          "relative_l2": 4.54320479548187e-06
+        },
+        "mixed": {
+          "words": 2799360,
+          "different": 41,
+          "relative_l2": 1.409772812621668e-05
+        }
+      },
+      {
+        "case": "invoice",
+        "layer": 26,
+        "physical": 2520,
+        "valid": 2430,
+        "heads": 16,
+        "probability": {
+          "words": 94478400,
+          "different": 569,
+          "relative_l2": 2.6954228360409616e-06
+        },
+        "mixed": {
+          "words": 2799360,
+          "different": 49,
+          "relative_l2": 7.975448170327581e-06
+        }
+      },
+      {
+        "case": "forward",
+        "layer": 0,
+        "physical": 630,
+        "valid": 576,
+        "heads": 16,
+        "probability": {
+          "words": 21233664,
+          "different": 0,
+          "relative_l2": 0.0
+        },
+        "mixed": {
+          "words": 2654208,
+          "different": 0,
+          "relative_l2": 0.0
+        }
+      },
+      {
+        "case": "forward",
+        "layer": 12,
+        "physical": 630,
+        "valid": 576,
+        "heads": 16,
+        "probability": {
+          "words": 21233664,
+          "different": 0,
+          "relative_l2": 0.0
+        },
+        "mixed": {
+          "words": 2654208,
+          "different": 0,
+          "relative_l2": 0.0
+        }
+      },
+      {
+        "case": "forward",
+        "layer": 26,
+        "physical": 630,
+        "valid": 576,
+        "heads": 16,
+        "probability": {
+          "words": 21233664,
+          "different": 0,
+          "relative_l2": 0.0
+        },
+        "mixed": {
+          "words": 2654208,
+          "different": 0,
+          "relative_l2": 0.0
+        }
+      },
+      {
+        "case": "reverse",
+        "layer": 0,
+        "physical": 630,
+        "valid": 576,
+        "heads": 16,
+        "probability": {
+          "words": 21233664,
+          "different": 0,
+          "relative_l2": 0.0
+        },
+        "mixed": {
+          "words": 2654208,
+          "different": 0,
+          "relative_l2": 0.0
+        }
+      },
+      {
+        "case": "reverse",
+        "layer": 12,
+        "physical": 630,
+        "valid": 576,
+        "heads": 16,
+        "probability": {
+          "words": 21233664,
+          "different": 0,
+          "relative_l2": 0.0
+        },
+        "mixed": {
+          "words": 2654208,
+          "different": 0,
+          "relative_l2": 0.0
+        }
+      },
+      {
+        "case": "reverse",
+        "layer": 26,
+        "physical": 630,
+        "valid": 576,
+        "heads": 16,
+        "probability": {
+          "words": 21233664,
+          "different": 0,
+          "relative_l2": 0.0
+        },
+        "mixed": {
+          "words": 2654208,
+          "different": 0,
+          "relative_l2": 0.0
+        }
+      }
+    ],
+    "full_tower": [
+      {
+        "case": "invoice",
+        "mode": "attention",
+        "attention_layers": 27,
+        "hooks": {},
+        "words": 760320,
+        "different": 689339,
+        "relative_l2": 0.04471442475914955
+      },
+      {
+        "case": "invoice",
+        "mode": "linear",
+        "attention_layers": 0,
+        "hooks": {
+          "linear": 189
+        },
+        "words": 760320,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "invoice",
+        "mode": "norm",
+        "attention_layers": 0,
+        "hooks": {
+          "norm": 189
+        },
+        "words": 760320,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "invoice",
+        "mode": "all",
+        "attention_layers": 27,
+        "hooks": {
+          "linear": 189,
+          "norm": 189
+        },
+        "words": 760320,
+        "different": 689339,
+        "relative_l2": 0.04471442475914955
+      },
+      {
+        "case": "forward",
+        "mode": "attention",
+        "attention_layers": 27,
+        "hooks": {},
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "forward",
+        "mode": "linear",
+        "attention_layers": 0,
+        "hooks": {
+          "linear": 189
+        },
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "forward",
+        "mode": "norm",
+        "attention_layers": 0,
+        "hooks": {
+          "norm": 189
+        },
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "forward",
+        "mode": "all",
+        "attention_layers": 27,
+        "hooks": {
+          "linear": 189,
+          "norm": 189
+        },
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "mode": "attention",
+        "attention_layers": 27,
+        "hooks": {},
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "mode": "linear",
+        "attention_layers": 0,
+        "hooks": {
+          "linear": 189
+        },
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "mode": "norm",
+        "attention_layers": 0,
+        "hooks": {
+          "norm": 189
+        },
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "mode": "all",
+        "attention_layers": 27,
+        "hooks": {
+          "linear": 189,
+          "norm": 189
+        },
+        "words": 720896,
+        "different": 0,
+        "relative_l2": 0.0
+      }
+    ],
+    "invoice_logit_control": {
+      "words": 67108864,
+      "different": 66572916,
+      "argmax_matches": 256,
+      "relative_l2": 0.25810019282931224
+    },
+    "invoice_operation_extent_sweep": [
+      {
+        "mode": "softmax",
+        "layer_mixed_differences_on_same_input": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "embedding_differences": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "mode": "value",
+        "layer_mixed_differences_on_same_input": [
+          3,
+          15,
+          20,
+          22,
+          24,
+          35,
+          16,
+          37,
+          22,
+          58,
+          17,
+          77,
+          67,
+          53,
+          30,
+          37,
+          63,
+          48,
+          90,
+          153,
+          27,
+          72,
+          42,
+          69,
+          56,
+          57,
+          68
+        ],
+        "embedding_differences": 689339,
+        "relative_l2": 0.04471442475914955
+      },
+      {
+        "mode": "score",
+        "layer_mixed_differences_on_same_input": [
+          3,
+          15,
+          20,
+          22,
+          24,
+          35,
+          16,
+          37,
+          22,
+          58,
+          17,
+          77,
+          67,
+          53,
+          30,
+          37,
+          63,
+          48,
+          90,
+          153,
+          27,
+          72,
+          42,
+          69,
+          56,
+          57,
+          68
+        ],
+        "embedding_differences": 689339,
+        "relative_l2": 0.04471442475914955
+      }
+    ],
+    "operation_sweep_method": "With compact query and key axes, restored the physical shape for exactly one of QK, softmax or probability times V across all 27 layers. Restoring only softmax width reproduced all mixed products on their respective inputs and the original projected rows. The logit control fed fully cropped tower embeddings into the unchanged upstream MPS decoder."
+  }
 }

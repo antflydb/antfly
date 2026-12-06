@@ -507,5 +507,106 @@
         }
       ]
     }
+  },
+  "rotary_coefficients": {
+    "method": "Glowworm glibc cosf/sinf versus PyTorch CUDA cos/sin. Both consume the same FP32 angles at positions 0 through 4095 and use the checkpoint registered frequency words, then round to BF16. Counts cover active lanes only.",
+    "rows": [
+      {
+        "attention": "sliding_attention",
+        "op": "cos",
+        "shape": [
+          4096,
+          128
+        ],
+        "different": 6,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            593,
+            33
+          ],
+          [
+            1725,
+            18
+          ],
+          [
+            2545,
+            113
+          ],
+          [
+            2659,
+            106
+          ],
+          [
+            2921,
+            73
+          ]
+        ]
+      },
+      {
+        "attention": "full_attention",
+        "op": "cos",
+        "shape": [
+          4096,
+          64
+        ],
+        "different": 2,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            593,
+            44
+          ],
+          [
+            1725,
+            24
+          ]
+        ]
+      },
+      {
+        "attention": "sliding_attention",
+        "op": "sin",
+        "shape": [
+          4096,
+          128
+        ],
+        "different": 2,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            746,
+            80
+          ],
+          [
+            2402,
+            45
+          ]
+        ]
+      },
+      {
+        "attention": "full_attention",
+        "op": "sin",
+        "shape": [
+          4096,
+          64
+        ],
+        "different": 3,
+        "inside_first_557": 0,
+        "examples": [
+          [
+            2019,
+            46
+          ],
+          [
+            2402,
+            60
+          ],
+          [
+            3334,
+            5
+          ]
+        ]
+      }
+    ]
   }
 }
