@@ -5070,6 +5070,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db chunked dense enrichment replays cached artifacts after dense reset without re-embedding",
             "db restore dense rebuild publishes mixed progress before worker wait",
             "index repair state root-generation reset atomically rebinds replacement debt",
+            "index repair state reads inherited v7 and v12 checkpoints",
+            "index repair state rejects retired checkpoints with valid checksums",
             "index repair state persists through backend storage",
             "index repair state persists intent and provisional replay pin atomically",
             "index generation manifest is durable and fenced by identity",

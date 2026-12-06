@@ -175869,6 +175869,8 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
         var resolution: types.ExternalTransactionResolution = .{ .txn_id = transaction, .owner = owner, .status = .committed, .commit_version = 300, .ordered_receipt = .{ .term = 2, .index = index + 6 } };
         if (attempt == 0) {
             try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 });
+            authority.close();
+            authority = try DB.open(alloc, authority_dir.path(), authority_options);
             for ([_]*DB{ &source, &authority }) |participant|
                 try participant.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .external_activation = true, .external_decision_owner = owner, .timestamp_ns = 200 }, .{ .term = 2, .index = index + 5 });
             var owner_resolution = resolution;

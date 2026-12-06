@@ -21,6 +21,9 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Native range snapshots require a v3 descriptor with a routing cover and a generation ID for every range. An expired or retired snapshot requires a fresh query. Lake snapshot leases require an explicit envelope version of 2.
 - Derived index replay uses the change journal (`CJ2`). Iceberg changefeed continuations use v3 for single-table and multi-table feeds. Retired continuations require resynchronization.
 - Crash recovery reads `AFDROP2` table-drop intents and `AFRTRM3` replica-retirement intents. Older headers go to quarantine. Graph ownership restore resumes with `GRC4` within an artifact and a raw scan key between artifacts.
+- External-source inventories use the v20 `AFXS` layout emitted by stable v0.3.x. Both row-identity versions (1 and 2) are valid in that layout.
+- Prepared DAG participant votes use packet v2. The recovering owner applies the adjacency and membership delta saved at prepare time.
+- Index-repair checkpoints accept formats 7 through 13. A v0.3.x server writes format 13 and can carry an older checkpoint through an upgrade without rewriting it.
 
 ## Standby
 
