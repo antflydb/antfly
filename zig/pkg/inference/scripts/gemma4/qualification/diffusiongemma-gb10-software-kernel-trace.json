@@ -320,6 +320,192 @@
         "expanded_ms": 0.05604959726333618,
         "collapsed_ms": 0.04134880006313324
       }
-    ]
+    ],
+    "cublas_extent_sweep": {
+      "method": "GB10 cublasGemmStridedBatchedEx algorithm 99 with captured checkpoint Q/K/V sliced or repeated to each extent. Compared compact and explicitly repeated K/V for BF16 scores and value products.",
+      "total_words": 37678272,
+      "cases": [
+        {
+          "attention": "sliding",
+          "rows": 1,
+          "keys": 1,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 16,
+          "value_words": 4096
+        },
+        {
+          "attention": "sliding",
+          "rows": 5,
+          "keys": 5,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 400,
+          "value_words": 20480
+        },
+        {
+          "attention": "sliding",
+          "rows": 11,
+          "keys": 11,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1936,
+          "value_words": 45056
+        },
+        {
+          "attention": "sliding",
+          "rows": 45,
+          "keys": 45,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 32400,
+          "value_words": 184320
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 256,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1048576,
+          "value_words": 1048576
+        },
+        {
+          "attention": "sliding",
+          "rows": 287,
+          "keys": 287,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1317904,
+          "value_words": 1175552
+        },
+        {
+          "attention": "sliding",
+          "rows": 307,
+          "keys": 307,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1507984,
+          "value_words": 1257472
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 301,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1232896,
+          "value_words": 1048576
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 557,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 2281472,
+          "value_words": 1048576
+        },
+        {
+          "attention": "sliding",
+          "rows": 256,
+          "keys": 267,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1093632,
+          "value_words": 1048576
+        },
+        {
+          "attention": "full",
+          "rows": 1,
+          "keys": 1,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 16,
+          "value_words": 8192
+        },
+        {
+          "attention": "full",
+          "rows": 5,
+          "keys": 5,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 400,
+          "value_words": 40960
+        },
+        {
+          "attention": "full",
+          "rows": 11,
+          "keys": 11,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1936,
+          "value_words": 90112
+        },
+        {
+          "attention": "full",
+          "rows": 45,
+          "keys": 45,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 32400,
+          "value_words": 368640
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 256,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1048576,
+          "value_words": 2097152
+        },
+        {
+          "attention": "full",
+          "rows": 287,
+          "keys": 287,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1317904,
+          "value_words": 2351104
+        },
+        {
+          "attention": "full",
+          "rows": 307,
+          "keys": 307,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1507984,
+          "value_words": 2514944
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 301,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1232896,
+          "value_words": 2097152
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 557,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 2281472,
+          "value_words": 2097152
+        },
+        {
+          "attention": "full",
+          "rows": 256,
+          "keys": 267,
+          "score_differences": 0,
+          "value_differences": 0,
+          "score_words": 1093632,
+          "value_words": 2097152
+        }
+      ]
+    }
   }
 }
