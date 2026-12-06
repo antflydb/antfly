@@ -57643,8 +57643,9 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
          layer_index >= runtime->moe_checkpoint_layer_count)) return -3;
     // Each SIMD group selects the eight routes of one independent prompt
     // row. It keeps the scalar denominator and tie-breaking order.
+    const char *grouped_route_override = getenv("ANTFLY_INFERENCE_METAL_GROUPED_PREFILL_ROUTE_SELECT");
     const bool grouped_prefill_routes = runtime->grouped_flash_prefill && rows >= 128u && rows <= 896u &&
-        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GROUPED_PREFILL_ROUTE_SELECT"));
+        (grouped_route_override == NULL || termite_metal_env_flag_enabled(grouped_route_override));
     const bool use_a4b_route_select_tg =
         (rows == 1u || grouped_prefill_routes) && num_experts == 128u && top_k == 8u &&
         termite_metal_a4b_high_memory_feature_enabled(
