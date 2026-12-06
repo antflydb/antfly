@@ -12181,124 +12181,95 @@ fn runMoeWithLocalBatches(
         }
     }
 
-    var expert_batches = try allocator.alloc(ExpertBatch, num_experts);
-    defer {
-        for (expert_batches) |batch| {
-            allocator.free(batch.rows);
-            allocator.free(batch.route_weights);
-        }
-        allocator.free(expert_batches);
-    }
-    for (expert_counts, 0..) |count, expert_index| {
-        expert_batches[expert_index] = .{
-            .rows = try allocator.alloc(u32, count),
-            .route_weights = try allocator.alloc(f32, count),
-        };
-    }
-
-    var cursors = try allocator.alloc(usize, num_experts);
+    const cursors = try allocator.alloc(usize, num_experts);
     defer allocator.free(cursors);
-    @memset(cursors, 0);
+    var grouped_count: usize = 0;
+    for (expert_counts, cursors) |count, *cursor| {
+        cursor.* = grouped_count;
+        grouped_count += count;
+    }
+    if (grouped_count == 0) return emptyMoeOutput(cb, allocator, total, hidden_size);
 
+    const grouped_rows = try allocator.alloc(u32, grouped_count);
+    defer allocator.free(grouped_rows);
+    const grouped_expert_ids = try allocator.alloc(u32, grouped_count);
+    defer allocator.free(grouped_expert_ids);
+    const grouped_route_weights = try allocator.alloc(f32, grouped_count);
+    defer allocator.free(grouped_route_weights);
     for (selections, 0..) |selection, row| {
         for (0..selection.count) |i| {
-            const expert_index: usize = selection.indices[i];
-            const cursor = cursors[expert_index];
-            expert_batches[expert_index].rows[cursor] = @intCast(row);
+            const expert = selection.indices[i];
+            const index = cursors[expert];
             var weight = selection.weights[i];
-            if (expert_output_scale) |eos| {
-                if (expert_index < eos.len) weight *= eos[expert_index];
+            if (expert_output_scale) |scales| {
+                if (expert < scales.len) weight *= scales[expert];
             }
-            expert_batches[expert_index].route_weights[cursor] = weight;
-            cursors[expert_index] = cursor + 1;
+            grouped_rows[index] = @intCast(row);
+            grouped_expert_ids[index] = expert;
+            grouped_route_weights[index] = weight;
+            cursors[expert] += 1;
         }
     }
+    const representative_expert = grouped_expert_ids[0];
+    const grouped_tiles = try buildGroupedExpertTiles(allocator, grouped_expert_ids, 4);
+    defer grouped_tiles.deinit(allocator);
 
-    var first_active_expert: ?usize = null;
-    var grouped_count: usize = 0;
-    for (expert_batches, 0..) |batch, expert_index| {
-        if (batch.rows.len == 0) continue;
-        if (first_active_expert == null) first_active_expert = expert_index;
-        grouped_count += batch.rows.len;
+    if (try runGroupedExpertBatchTensor(
+        cb,
+        allocator,
+        config,
+        input,
+        total,
+        layer,
+        representative_expert,
+        .{
+            .rows = grouped_rows,
+            .expert_ids = grouped_expert_ids,
+            .route_weights = grouped_route_weights,
+            .expert_tile_ids = grouped_tiles.expert_tile_ids,
+            .tile_row_starts = grouped_tiles.tile_row_starts,
+            .tile_row_counts = grouped_tiles.tile_row_counts,
+        },
+        hidden_size,
+        inter_size,
+        name_buf,
+    )) |result| {
+        return result;
     }
-    if (first_active_expert) |representative_expert| {
-        const grouped_rows = try allocator.alloc(u32, grouped_count);
-        defer allocator.free(grouped_rows);
-        const grouped_expert_ids = try allocator.alloc(u32, grouped_count);
-        defer allocator.free(grouped_expert_ids);
-        const grouped_route_weights = try allocator.alloc(f32, grouped_count);
-        defer allocator.free(grouped_route_weights);
-
-        var cursor: usize = 0;
-        for (expert_batches, 0..) |batch, expert_index| {
-            if (batch.rows.len == 0) continue;
-            for (batch.rows, batch.route_weights, 0..) |row_index, route_weight, batch_row| {
-                grouped_rows[cursor + batch_row] = row_index;
-                grouped_expert_ids[cursor + batch_row] = @intCast(expert_index);
-                grouped_route_weights[cursor + batch_row] = route_weight;
-            }
-            cursor += batch.rows.len;
-        }
-        const grouped_tiles = try buildGroupedExpertTiles(allocator, grouped_expert_ids, 4);
-        defer grouped_tiles.deinit(allocator);
-
-        if (try runGroupedExpertBatchTensor(
-            cb,
-            allocator,
-            config,
-            input,
-            total,
-            layer,
-            representative_expert,
-            .{
-                .rows = grouped_rows,
-                .expert_ids = grouped_expert_ids,
-                .route_weights = grouped_route_weights,
-                .expert_tile_ids = grouped_tiles.expert_tile_ids,
-                .tile_row_starts = grouped_tiles.tile_row_starts,
-                .tile_row_counts = grouped_tiles.tile_row_counts,
-            },
-            hidden_size,
-            inter_size,
-            name_buf,
-        )) |result| {
-            return result;
-        }
-        const output = try allocator.alloc(f32, total * hidden_size);
-        defer allocator.free(output);
-        @memset(output, 0.0);
-        const input_data = try downloadMoeInput(cb, allocator, input);
-        defer allocator.free(input_data);
-        if (try runGroupedExpertBatch(
-            cb,
-            allocator,
-            config,
-            input_data,
-            output,
-            total,
-            layer,
-            representative_expert,
-            .{
-                .rows = grouped_rows,
-                .expert_ids = grouped_expert_ids,
-                .route_weights = grouped_route_weights,
-                .expert_tile_ids = grouped_tiles.expert_tile_ids,
-                .tile_row_starts = grouped_tiles.tile_row_starts,
-                .tile_row_counts = grouped_tiles.tile_row_counts,
-            },
-            hidden_size,
-            inter_size,
-            name_buf,
-        )) {
-            return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
-        }
-        for (expert_batches, 0..) |batch, expert_index| {
-            if (batch.rows.len != 0) try runExpertBatch(cb, allocator, config, input_data, output, layer, expert_index, batch, hidden_size, inter_size, name_buf);
-        }
+    const output = try allocator.alloc(f32, total * hidden_size);
+    defer allocator.free(output);
+    @memset(output, 0.0);
+    const input_data = try downloadMoeInput(cb, allocator, input);
+    defer allocator.free(input_data);
+    if (try runGroupedExpertBatch(
+        cb,
+        allocator,
+        config,
+        input_data,
+        output,
+        total,
+        layer,
+        representative_expert,
+        .{
+            .rows = grouped_rows,
+            .expert_ids = grouped_expert_ids,
+            .route_weights = grouped_route_weights,
+            .expert_tile_ids = grouped_tiles.expert_tile_ids,
+            .tile_row_starts = grouped_tiles.tile_row_starts,
+            .tile_row_counts = grouped_tiles.tile_row_counts,
+        },
+        hidden_size,
+        inter_size,
+        name_buf,
+    )) {
         return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
     }
-
-    return emptyMoeOutput(cb, allocator, total, hidden_size);
+    for (expert_counts, cursors, 0..) |count, end, expert| {
+        if (count == 0) continue;
+        const batch = ExpertBatch{ .rows = grouped_rows[end - count .. end], .route_weights = grouped_route_weights[end - count .. end] };
+        try runExpertBatch(cb, allocator, config, input_data, output, layer, expert, batch, hidden_size, inter_size, name_buf);
+    }
+    return cb.fromFloat32Shape(output, &.{ @intCast(total), @intCast(hidden_size) });
 }
 
 fn emptyMoeOutput(cb: *const ComputeBackend, allocator: std.mem.Allocator, total: usize, hidden_size: usize) !CT {
@@ -14751,6 +14722,24 @@ test "host grouped MoE result is accumulated once with and without request routi
         defer allocator.free(values);
         try std.testing.expectEqualSlices(f32, &.{ 4, 9 }, values);
     }
+
+    // Force per-expert fallback with a hole in the directory and a different
+    // expert order on the second row. Expert 2 triples its down projection.
+    table.moeLinearNoBias = null;
+    for ([_][]const u8{ "w1", "w2", "w3" }, [_]f32{ 1, 3, 1 }) |proj, value| {
+        var buf: [128]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "model.layers.0.block_sparse_moe.experts.2.{s}.weight", .{proj});
+        try putDenseTestWeight(allocator, &store, key, &.{ 1, 1 }, &.{value});
+    }
+    var ids = [_]u32{ 2, 0, 0, 2 };
+    var weights = [_]f32{ 0.25, 0.75, 0.5, 0.5 };
+    const routes = ops.MoeRouteSelection{ .expert_ids = &ids, .route_weights = &weights, .rows = 2, .top_k = 2 };
+    var name_buf: [256]u8 = undefined;
+    const out = try runMoeWithLocalBatches(&cb, allocator, config, null, routes, input, 2, 0, 3, 2, 1, 1, &name_buf, &.{ 1, 0, 2 }, 1);
+    defer cb.free(out);
+    const values = try cb.toFloat32(out, allocator);
+    defer allocator.free(values);
+    try std.testing.expectEqualSlices(f32, &.{ 9, 31.5 }, values);
 }
 
 test "selectTopExperts picks correct top-k from 8 experts" {
