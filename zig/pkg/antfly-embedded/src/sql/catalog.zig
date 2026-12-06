@@ -113,6 +113,7 @@ pub const Column = struct {
                 .boolean => .boolean,
                 .datetime => .datetime,
                 .json => .json,
+                .blob => .bytea,
                 .sql_array => .array,
                 .enumeration => .enumeration,
                 else => return error.UnsupportedSqlExecution,
@@ -748,7 +749,8 @@ pub const Table = struct {
             .path = column_.path,
             .column_type = switch (column_.type) {
                 .void => return error.SqlInvalidTableDefinition,
-                .enumeration, .bytea => return error.UnsupportedSqlShape,
+                .enumeration => return error.UnsupportedSqlShape,
+                .bytea => .blob,
                 .string, .uuid => .string,
                 .integer => .integer,
                 .number => if (column_.element_type == .numeric) .numeric else .number,

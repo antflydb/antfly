@@ -11803,7 +11803,7 @@ pub const ApiHttpServer = struct {
                     .read_index,
                 ) catch |err| {
                     if (err == error.DocIdentityNamespaceMismatch) return err;
-                    std.log.err("retrieval query failed table={s} query={s} err={}", .{ table_name, query_json, err });
+                    std.log.err("retrieval query failed table={s} query_bytes={d} err={}", .{ table_name, query_json.len, err });
                     return err;
                 }) orelse error.TableNotFound;
             }

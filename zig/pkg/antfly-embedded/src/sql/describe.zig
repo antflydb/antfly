@@ -1352,6 +1352,13 @@ pub fn assignDatum(alloc: std.mem.Allocator, raw: @import("scalar.zig").Datum, s
     return coerceDatum(alloc, assigned, kind, element_type);
 }
 
+/// Convert physical table values while the source page is pinned. Other
+/// SQL inputs (including bound parameters) have distinct wire semantics.
+pub fn coerceStorageDatumTyped(alloc: std.mem.Allocator, raw: @import("scalar.zig").Datum, descriptor: @import("scalar.zig").Type) !@import("scalar.zig").Datum {
+    if (descriptor.kind == .bytea) return @import("document_row.zig").storageBytes(alloc, raw);
+    return coerceDatumTyped(alloc, raw, descriptor);
+}
+
 /// Logical row/derived relation boundary retains the complete SQL domain.
 /// Physical assignment keeps the older coarse wrapper and cannot acquire an
 /// interval domain merely because its JSON representation is a string.

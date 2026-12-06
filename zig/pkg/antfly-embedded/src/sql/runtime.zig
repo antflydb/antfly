@@ -2750,7 +2750,12 @@ pub fn encodeStorageDatumTyped(arena: std.mem.Allocator, datum: Datum, column: c
         var context: @import("numeric/value.zig").Context = .{ .alloc = arena, .max_output_bytes = retained_bytes };
         return .{ .string = try @import("numeric/value.zig").format(&context, value.*) };
     }
-    // Unsupported physical domains (currently BYTEA/VOID) and any future
+    if (checked.bytes()) |bytes| {
+        const encoder = std.base64.standard.Encoder;
+        if (bytes.len > retained_bytes or encoder.calcSize(bytes.len) > retained_bytes) return error.SqlProgramLimitExceeded;
+        return .{ .string = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes) };
+    }
+    // Unsupported physical domains (including VOID) and any future
     // extension must never fall through to their JSON carrier. Existing DDL
     // admission remains unchanged; this boundary cannot manufacture support.
     if (checked.extension_kind != .none) return error.UnsupportedRelationalValueType;
@@ -2758,6 +2763,21 @@ pub fn encodeStorageDatumTyped(arena: std.mem.Allocator, datum: Datum, column: c
     // serialization turn a valid SQL special value into a persisted SQL NULL.
     if (checked.value == .float and !std.math.isFinite(checked.value.float)) return error.SqlNonFiniteScalarStorage;
     return clone(arena, checked.value);
+}
+
+test "pgcrypto ciphertext round trips through a relational blob without text coercion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const field: catalog.Column = .{ .name = "secret", .path = "secret", .type = .bytea };
+    const binary: @import("bytea_value.zig").Value = .{ .bytes = &.{ 0, 255, 128 } };
+    const stored = try encodeStorageDatum(a, .typedBytes(&binary), field, 4);
+    try std.testing.expectEqualStrings("AP+A", stored.string);
+    const raw = try @import("document_row.zig").declaredCell(a, field, .fromJson(stored));
+    try std.testing.expectEqualSlices(u8, binary.bytes, raw.bytes().?);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encodeStorageDatum(a, raw, field, 3));
+    try std.testing.expectError(error.SqlInvalidTextRepresentation, @import("document_row.zig").storageBytes(a, .fromJson(.{ .string = "::::" })));
+    try std.testing.expectEqual(Json.null, try encodeStorageDatum(a, .{}, field, 0));
 }
 
 test "SQL scalar floating storage rejects specials without serializing nullable NULLs" {

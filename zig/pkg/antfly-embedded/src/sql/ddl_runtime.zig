@@ -684,7 +684,8 @@ pub fn columnProperty(alloc: std.mem.Allocator, column: ast.Column, nullable: bo
         try std.json.Stringify.valueAlloc(alloc, .{
             .type = switch (column.type) {
                 .void => return error.SqlInvalidTableDefinition,
-                .enumeration, .bytea => return error.UnsupportedSqlShape,
+                .enumeration => unreachable,
+                .bytea => "blob",
                 .array => "sql_array",
                 .numrange => "numrange",
                 .daterange => "daterange",

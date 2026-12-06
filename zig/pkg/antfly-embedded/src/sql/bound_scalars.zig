@@ -65,7 +65,7 @@ pub const Bound = struct {
         @memset(out, .{});
         for (self.required) |ordinal| {
             const cell = try row.cell(self.columns[ordinal].name);
-            out[ordinal] = try @import("describe.zig").coerceDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
+            out[ordinal] = try @import("describe.zig").coerceStorageDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
         }
         return out;
     }
@@ -78,7 +78,7 @@ pub const Bound = struct {
         @memset(out, .{});
         for (self.required) |ordinal| {
             const cell = try page.cell(alloc, index, self.columns[ordinal].name);
-            out[ordinal] = try @import("describe.zig").coerceDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
+            out[ordinal] = try @import("describe.zig").coerceStorageDatumTyped(alloc, cell, scalar.columnType(self.columns[ordinal]));
         }
         return out;
     }
