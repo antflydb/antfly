@@ -514,7 +514,7 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         defer allocator.free(location);
         const prepared = try encrypted.prepare(allocator, io, input, opts.keyring, opts.staging_dir orelse ".", encrypted.default_input_limit, encrypted.default_input_limit);
         defer prepared.deinit(allocator, io);
-        var plan = try prepareInputRestorePlan(allocator, prepared.path, tbl, opts.backup_id, location, connection);
+        var plan = try prepareInputRestorePlan(allocator, prepared.path, tbl, opts.backup_id, location, connection, opts.staging_dir orelse prepared.directory);
         defer plan.deinit(allocator);
         var resp = try client.restoreTableWithOptions(plan.tableName(), plan.request, .{ .idempotency_key = opts.idempotency_key });
         defer resp.deinit();
@@ -585,8 +585,9 @@ pub fn prepareInputRestorePlan(
     backup_id: ?[]const u8,
     location: []const u8,
     connection: []const u8,
+    staging_dir: ?[]const u8,
 ) !InputRestorePlan {
-    const staged = lite_restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id orelse "", location) catch |err| {
+    const staged = lite_restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id orelse "", location, staging_dir) catch |err| {
         if (err == error.UnsupportedBackupMigrationState) {
             std.log.err("the backup contains an active schema migration; finish the migration on the source server and take a new backup", .{});
         } else if (err == error.UnsupportedEmbeddedLiteIndex) {

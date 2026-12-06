@@ -35,7 +35,9 @@ pub fn create(context: *const bridge.CreateContext) callconv(.c) c_int {
     const location = context.location_ptr[0..context.location_len];
     state.* = .{
         .allocator = allocator,
-        .staged = restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id, location) catch |err| switch (err) {
+        .staged = restore_staging.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{
+            .staging_dir = if (context.staging_dir_ptr) |ptr| ptr[0..context.staging_dir_len] else null,
+        }) catch |err| switch (err) {
             error.OutOfMemory => return bridge.Status.out_of_memory,
             error.InvalidArguments => return bridge.Status.invalid_arguments,
             error.UnsupportedEmbeddedLiteIndex => return bridge.Status.unsupported_index,
