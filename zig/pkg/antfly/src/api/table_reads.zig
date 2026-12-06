@@ -27424,28 +27424,28 @@ fn consumerTests() type {
             parsed.tensor_access_paths[0].law_ids[0] = .count;
             try std.testing.expectError(error.InvalidQueryRequest, validateAlgebraicProgramPartialsProof(alloc, parsed.tensor_access_paths, &parsed.tensor_program.?));
             parsed.tensor_access_paths[0].law_ids[0] = .sum;
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(alloc, "{\"index_name\":\"alg\",\"materializations\":[\"sum_by_customer\"]}"));
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(alloc, "{\"index_name\":\"alg\",\"materializations\":[\"sum_by_customer\"]}"));
         }
 
         test "algebraic partial request rejects legacy cardinality bodies" {
             const alloc = std.testing.allocator;
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"cardinality\":{\"aggregation_name\":\"x\",\"field\":\"y\"}}",
             ));
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"terms_cardinality\":{\"aggregation_name\":\"x\",\"bucket_field\":\"y\",\"children\":[]}}",
             ));
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"range_cardinality\":{\"aggregation_name\":\"x\",\"field\":\"amount\",\"kind\":\"numeric\",\"ranges\":[],\"children\":[]}}",
             ));
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"histogram_cardinality\":{\"aggregation_name\":\"x\",\"field\":\"amount\",\"kind\":\"numeric\",\"interval\":10,\"children\":[]}}",
             ));
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"tensor_access_paths\":[],\"tensor_exprs\":[],\"cardinality\":null}",
             ));

@@ -370,7 +370,10 @@ pub fn parseAlgebraicPartialsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !ParsedAlgebraicPartialsRequest {
-    var parsed = try std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{});
+    var parsed = std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{}) catch |err| switch (err) {
+        error.UnknownField => return error.InvalidQueryRequest,
+        else => return err,
+    };
     defer parsed.deinit();
     const exprs_value = parsed.value.tensor_exprs orelse &.{};
     const has_program = parsed.value.tensor_program != null;
