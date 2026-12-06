@@ -8232,6 +8232,24 @@ fn apply2dRope(
     }
 }
 
+// The CUDA paired BF16 path packs the shared input once for both GEMMs.
+fn tryVisionGateUpPair(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, total: usize, layer: usize) !?ops.LinearNoBiasPairResult {
+    if (cb.kind() != .cuda or store.gguf == null or store.diffusionSource() or cfg.embedding_gemma2_f32_attention or
+        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_PAIR_GATE_UP") or audioHostOps().clamp) return null;
+    const owner = store.owner orelse return null;
+    var names: [2][128]u8 = undefined;
+    var weights: [2]CT = undefined;
+    for ([_][]const u8{ "ffn_gate", "ffn_up" }, 0..) |projection, index| {
+        var prefix_buf: [128]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.{s}", .{ layer, projection });
+        const bounds = (try owner.clampSpec(prefix)) orelse return null;
+        if (bounds.clipsInput() or bounds.clipsOutput()) return null;
+        const name = try std.fmt.bufPrint(&names[index], "{s}.weight", .{prefix});
+        weights[index] = try projectorLinearWeightCt(cb, allocator, store, name, cfg.vision_hidden, cfg.intermediate_size);
+    }
+    return try cb.linearNoBiasPair(input, weights[0], weights[1], total, cfg.vision_hidden, cfg.intermediate_size);
+}
+
 fn feedForward(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -8263,12 +8281,17 @@ fn feedForward(
             return linearNoBiasMaybeClipped(cb, allocator, store, product, try fmt(buf, "v.blk.{d}.ffn_down", .{layer}), total, cfg.intermediate_size, cfg.vision_hidden);
         }
     }
-    const gate = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_gate", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
+    const projections = (try tryVisionGateUpPair(cb, allocator, store, cfg, input, total, layer)) orelse separate: {
+        const gate = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_gate", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
+        errdefer cb.free(gate);
+        const up = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_up", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
+        break :separate ops.LinearNoBiasPairResult{ .first = gate, .second = up };
+    };
+    const gate = projections.first;
     defer cb.free(gate);
-    try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_gate", gate);
-
-    const up = try linearNoBiasMaybeClipped(cb, allocator, store, input, try fmt(buf, "v.blk.{d}.ffn_up", .{layer}), total, cfg.vision_hidden, cfg.intermediate_size);
+    const up = projections.second;
     defer cb.free(up);
+    try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_gate", gate);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_up", up);
 
     const gated = if (store.diffusionSource() or store.metalDiffusionSource()) source: {
