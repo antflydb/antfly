@@ -36,6 +36,7 @@ pub const IoHttpExecutor = io_http_executor.IoHttpExecutor;
 pub const IoHttpExecutorConfig = io_http_executor.IoHttpExecutorConfig;
 pub const RequestExecutor = http_common.RequestExecutor;
 pub const HttpFrameDriver = http_driver.HttpFrameDriver;
+pub const QuePaxaPeer = @import("quepaxa_peer.zig").Peer;
 pub const HttpServer = http_server.HttpServer;
 pub const HttpSnapshotTransport = http_snapshot.HttpSnapshotTransport;
 pub const HttpxRuntime = httpx_runtime.Runtime;

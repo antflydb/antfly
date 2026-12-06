@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const std = @import("std");
+const antfly = @import("antfly");
+const sm = antfly.raft.state_machine;
+const Cluster = @import("http_cluster.zig").Cluster;
+const a = std.testing.allocator;
+const MetadataStore = antfly.metadata.storage.raft_apply_store.RaftApplyStore;
+
+fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
+    const store: *MetadataStore = @ptrCast(@alignCast(ctx));
+    return if (try store.latestCheckpoint(id)) |checkpoint| checkpoint.commit_index else 0;
+}
+
+// Match the document worker's persisted outer job and inner run record.
+// The billing principal stays fixed while successive attempts hold the lease.
+fn jobRow(alloc: std.mem.Allocator, attempt: u8, revision: u64, result_id: ?[]const u8) ![]u8 {
+    const runs = antfly.readers.document_runs;
+    const terminal = result_id != null;
+    const run: runs.Record = .{
+        .run_id = "quepaxa-owner",
+        .owner = "alice",
+        .identity = .{ .request = @splat(1), .sources = @splat(2), .definition = @splat(3), .models = @splat(4), .runtime = @splat(5) },
+        .inputs = &.{},
+        .limits = .{},
+        .attempt = attempt,
+        .revision = revision,
+        .nonce = @splat(attempt),
+        .state = if (terminal) .succeeded else .running,
+        .lease_until_ms = if (terminal) 0 else @as(u64, attempt) * 100,
+        .result = if (result_id) |value| .{ .id = value, .bytes = value.len, .sha256 = antfly.metadata.job_state.digest(value) } else null,
+    };
+    const request = try std.json.Stringify.valueAlloc(alloc, run, .{ .emit_null_optional_fields = false });
+    defer alloc.free(request);
+    const outer: antfly.public_api.research_jobs.Record = .{
+        .job_id = run.run_id,
+        .owner = run.owner,
+        .request = request,
+        .state = if (terminal) .succeeded else .running,
+        .phase = "document",
+        .attempt = run.attempt,
+        .advances = run.revision,
+        .lease_until_ms = run.lease_until_ms,
+        .created_at_ms = 1,
+        .updated_at_ms = revision,
+        .expires_at_ms = 0,
+    };
+    return std.json.Stringify.valueAlloc(alloc, outer, .{});
+}
+
+test "QuePaxa HTTP metadata job handoff fences delayed publications through reopen" {
+    const id = 41;
+    var cluster: Cluster = undefined;
+    try cluster.init(id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(331);
+    const key = "documents/quepaxa-owner";
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const first = try jobRow(arena.allocator(), 1, 2, null);
+    const second = try jobRow(arena.allocator(), 2, 3, null);
+    const third = try jobRow(arena.allocator(), 3, 4, null);
+    const stale = try jobRow(arena.allocator(), 1, 3, "stale-result");
+    const done = try jobRow(arena.allocator(), 3, 5, "current-result");
+    const digest = antfly.metadata.job_state.digest;
+    const Case = struct { expected: []const u8, write: []const u8, observed: []const u8 };
+    const cases = [_]Case{
+        .{ .expected = "", .write = first, .observed = first },
+        .{ .expected = &digest(first), .write = second, .observed = second },
+        .{ .expected = &digest(first), .write = stale, .observed = second },
+        .{ .expected = &digest(second), .write = third, .observed = third },
+        .{ .expected = &digest(first), .write = stale, .observed = third },
+        .{ .expected = &digest(third), .write = done, .observed = done },
+        .{ .expected = &digest(first), .write = stale, .observed = done },
+    };
+    for (cases, 0..) |case, i| {
+        const command = try antfly.metadata.encodeTransitionCommand(a, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = case.expected, .value = case.write } });
+        defer a.free(command);
+        const index: u64 = i + 1;
+        const proposer = if (i == 0) &cluster.peers[0] else &cluster.peers[1];
+        try std.testing.expectEqual(index, try proposer.submit(index, command, rng.random(), 64));
+        if (i == 0) cluster.stop(0);
+    }
+    // The backup recovered the unannounced first slot. Let the other survivor
+    // learn the whole prefix backwards before applying either metadata store.
+    for (0..cases.len) |i| try cluster.peers[1].announce(2, cases.len - i);
+    for (1..3) |i| {
+        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/metadata-{d}", .{ cluster.dir.sub_path, i });
+        defer a.free(root);
+        cluster.stop(i);
+        for (0..3) |pass| {
+            if (pass == 1) try cluster.recover(i);
+            var store = try MetadataStore.init(a, .{ .root_dir = root });
+            defer store.deinit();
+            const JobGroup = antfly.metadata.quepaxa_jobs.Group(@import("http_cluster.zig").Group);
+            try std.testing.expectError(error.WrongJobApplication, JobGroup.init(&cluster.peers[i], &store));
+            var machine = sm.MetadataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+            var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = metadataApplied };
+            const start: usize = switch (pass) {
+                0 => 0,
+                1 => 2,
+                else => cases.len,
+            };
+            const end: usize = if (pass == 0) 2 else cases.len;
+            try std.testing.expectEqual(@as(u64, start), try sink.appliedIndex(id));
+            for (cases[start..end], start + 1..) |case, cursor| {
+                try std.testing.expect(try cluster.peers[i].applyOne(&sink));
+                try std.testing.expectEqual(@as(u64, cursor), try sink.appliedIndex(id));
+                const current = try store.getJobState(a, id, key) orelse return error.MissingJobState;
+                defer a.free(current);
+                try std.testing.expectEqualStrings(case.observed, current);
+            }
+            if (pass != 0) {
+                try std.testing.expect(!try cluster.peers[i].applyOne(&sink));
+                const final = try store.getJobState(a, id, key) orelse return error.MissingJobState;
+                defer a.free(final);
+                try std.testing.expectEqualStrings(done, final);
+            }
+        }
+    }
+}
+
+test "QuePaxa HTTP research worker publication uses the persisted group owner generation" {
+    const group = 41;
+    const fixture = @import("http_cluster.zig");
+    const Authority = antfly.metadata.quepaxa_jobs.Group(fixture.Group);
+    const research = antfly.public_api.research_jobs;
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group, antfly.metadata.quepaxa_jobs.application_id);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const path_a = try std.fmt.allocPrint(work, ".zig-cache/tmp/{s}/jobs-a", .{cluster.dir.sub_path});
+    const path_b = try std.fmt.allocPrint(work, ".zig-cache/tmp/{s}/jobs-b", .{cluster.dir.sub_path});
+    var store_b = try MetadataStore.init(a, .{ .root_dir = path_b });
+    defer store_b.deinit();
+    var b = try Authority.init(&cluster.peers[1], &store_b);
+    const id = "rsj_quepaxa";
+    var generation: u64 = undefined;
+
+    {
+        var store = try MetadataStore.init(a, .{ .root_dir = path_a });
+        defer store.deinit();
+        var first = try Authority.init(&cluster.peers[0], &store);
+        try std.testing.expectEqual(null, try first.owner());
+        const grant = try first.claim(0);
+        try std.testing.expectEqual(grant, try first.claim(0));
+        var worker = research.Store.init(a, .{});
+        defer worker.deinit();
+        try worker.attachReplicated(first.persistence());
+        try worker.prepareReplicatedLeadership(grant.generation);
+        a.free(try worker.createDelegated(a, id, "alice", "question", "{}", null, .{ .principal = "api-key:1", .username = "alice", .instance = "00", .tables = &.{"docs"} }));
+        const scheduled = try worker.nextDue(work) orelse return error.ExpectedQueuedJob;
+        try std.testing.expectEqualStrings(id, scheduled.job_id);
+        const attempt = try worker.begin(work, id, "alice", std.time.ms_per_day) orelse return error.ExpectedQueuedJob;
+        try std.testing.expect(attempt == .started);
+        const claimed = attempt.started;
+        try std.testing.expectEqual(grant.generation, claimed.lease_term);
+        const prefix = (try store.latestCheckpoint(group) orelse return error.MissingCheckpoint).commit_index;
+
+        // Pause an authorized mutation immediately after checking its prefix.
+        // The handoff commits on a different proposer before the old send.
+        const deferred_write = try antfly.metadata.encodeTransitionCommand(work, .{ .compare_and_set_job_state = .{ .key = "documents/delayed", .expected_hash = "", .value = "{\"owner\":\"alice\",\"state\":\"queued\"}" } });
+        const successor = try b.claim(grant.generation);
+        try std.testing.expectEqual(prefix + 1, successor.generation);
+        var rng = std.Random.DefaultPrng.init(491);
+        try std.testing.expectError(error.PrefixChanged, cluster.peers[0].submitAfter(prefix, 81, deferred_write, rng.random(), 128));
+        const terminal: research.Outcome = .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = "\"stale\"" };
+        try std.testing.expectError(error.NotLeader, worker.finish(work, claimed, terminal));
+        try std.testing.expectError(error.JobOwnerChanged, first.claim(0));
+
+        // B deliberately leaves the job row untouched. Its revision and the
+        // original attempt still match when A regains the same principal.
+        const returned = try first.claim(successor.generation);
+        generation = returned.generation;
+        try std.testing.expectEqual(grant.node, returned.node);
+        try std.testing.expect(returned.generation > successor.generation);
+        try std.testing.expectError(error.NotLeader, worker.finish(work, claimed, terminal));
+        try std.testing.expectEqual(null, try store.getJobState(work, group, "documents/delayed"));
+        const row = try worker.load(work, id, "alice") orelse return error.MissingRunningJob;
+        try std.testing.expect(row.state == .running and row.result == null);
+        try std.testing.expectEqual(grant.generation, row.lease_term);
+    }
+    cluster.stop(0);
+    try cluster.recover(0);
+    {
+        var store = try MetadataStore.init(a, .{ .root_dir = path_a });
+        defer store.deinit();
+        var restored = try Authority.init(&cluster.peers[0], &store);
+        try std.testing.expectEqual(generation, (try restored.owner() orelse return error.MissingRestoredOwner).generation);
+        var worker = research.Store.init(a, .{});
+        defer worker.deinit();
+        try worker.attachReplicated(restored.persistence());
+        try worker.prepareReplicatedLeadership(generation);
+        // The native due index retains the old lease deadline across handoff.
+        // A request for the known job can reclaim it immediately by generation.
+        try std.testing.expectEqual(null, try worker.nextDue(work));
+        const attempt = try worker.begin(work, id, "alice", 120_000) orelse return error.MissingRestoredJob;
+        try std.testing.expect(attempt == .started);
+        const reclaimed = attempt.started;
+        try std.testing.expectEqual(@as(u64, 2), reclaimed.attempt);
+        try std.testing.expectEqual(generation, reclaimed.lease_term);
+        _ = try worker.finish(work, reclaimed, .{ .state = .succeeded, .phase = "done", .request = reclaimed.request, .result = "\"current\"" });
+        const published = try worker.load(work, id, "alice") orelse return error.MissingPublishedJob;
+        try std.testing.expectEqualStrings("\"current\"", published.result orelse return error.MissingPublishedResult);
+        try std.testing.expectEqual(null, try worker.load(work, id, "mallory"));
+        try std.testing.expectError(error.InvalidDocumentCheckpoint, restored.persistence().compareExchange("quepaxa/job-owner-v1", null, "override", generation));
+
+        // B recovers A's final result from the quorum, promotes its own worker
+        // and observes the same terminal row, even with A's listener down.
+        const last = try b.claim(generation);
+        var observer = research.Store.init(a, .{});
+        defer observer.deinit();
+        try observer.attachReplicated(b.persistence());
+        try observer.prepareReplicatedLeadership(last.generation);
+        const loaded = try observer.load(work, id, "alice") orelse return error.MissingRecoveredJob;
+        try std.testing.expect(loaded.state == .succeeded);
+        try std.testing.expectEqualStrings("\"current\"", loaded.result orelse return error.MissingRecoveredResult);
+        const key = "documents/disposable";
+        const inactive = "{\"owner\":\"alice\",\"state\":\"cancelled\"}";
+        const active = "{\"owner\":\"alice\",\"state\":\"running\"}";
+        const cap = b.persistence();
+        try std.testing.expect(try cap.compareExchange(key, null, active, last.generation));
+        try std.testing.expect(!try cap.remove(key, &antfly.metadata.job_state.digest(active), last.generation));
+        try std.testing.expect(try cap.compareExchange(key, &antfly.metadata.job_state.digest(active), inactive, last.generation));
+        try std.testing.expect(try cap.remove(key, &antfly.metadata.job_state.digest(inactive), last.generation));
+        try std.testing.expect(try cap.remove(key, &antfly.metadata.job_state.digest(inactive), last.generation));
+        cluster.stop(2);
+        try std.testing.expectError(error.QuorumUnavailable, b.claim(last.generation));
+    }
+}
+
+test "QuePaxa membership cut revokes inherited worker grants on a retained node" {
+    const fixture = @import("http_cluster.zig");
+    const jobs = antfly.metadata.quepaxa_jobs;
+    const Authority = jobs.Group(fixture.Group);
+    const group = 42;
+    var old: Cluster = undefined;
+    try old.initGroups(group, jobs.application_id, true, fixture.members, null);
+    defer old.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const path = try std.fmt.allocPrint(work, ".zig-cache/tmp/{s}/metadata", .{old.dir.sub_path});
+    // Reuse the actual durable projection on the member retained across epochs.
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try Authority.init(&old.peers[0], &store);
+    const grant = try first.claim(0);
+    const key = "documents/handoff";
+    const active = "{\"owner\":\"alice\",\"state\":\"running\"}";
+    const done = "{\"owner\":\"alice\",\"state\":\"succeeded\"}";
+    try std.testing.expect(try first.persistence().compareExchange(key, null, active, grant.generation));
+    const members = [3]u64{ fixture.members[0], 25, 26 };
+    var rng = std.Random.DefaultPrng.init(89);
+    const cut = try old.peers[0].reconfigure(&members, rng.random(), 32);
+    old.stop(0);
+    try old.recover(0);
+    var fresh: Cluster = undefined;
+    try fresh.initGroups(group, jobs.application_id, true, members, &old.logs[0]);
+    defer fresh.deinit();
+    var second = try Authority.init(&fresh.peers[0], &store);
+    try std.testing.expectEqual(null, try second.owner());
+    const hash = antfly.metadata.job_state.digest(active);
+    try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
+    const current = try second.claim(0);
+    try std.testing.expectEqual(cut + 1, current.generation);
+    try std.testing.expectEqual(grant.node, current.node);
+    try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
+    try std.testing.expect(try second.persistence().compareExchange(key, &hash, done, current.generation));
+    try std.testing.expectEqualStrings(done, (try second.persistence().get(work, key)) orelse return error.MissingJob);
+}

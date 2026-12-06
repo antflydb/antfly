@@ -1,0 +1,335 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// SPDX-License-Identifier: Apache-2.0
+
+const std = @import("std");
+const qp = @import("root.zig");
+const id: qp.SlotId = .{ .group = 1, .configuration = 7, .index = 11 };
+const Q = qp.Slot(u64, 5);
+
+const TestWal = qp.testing.MemoryWal;
+const Store = qp.WalStore(u64, 5, TestWal);
+
+test "quorum counts distinct members of the current slot and step" {
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    var s = try Store.open(std.testing.allocator, &wal, 1);
+    defer s.deinit();
+    var p = try Q.Proposer.init(id, 0, 42, &s);
+    var rng = std.Random.DefaultPrng.init(5);
+    const req = try p.request(0, rng.random());
+    const reply = try Q.Recorder.record(id, req, &s);
+    for (1..5) |peer| _ = try p.request(peer, rng.random());
+    var other = reply;
+    other.slot.configuration += 1;
+    try std.testing.expectError(error.WrongSlot, p.receive(1, other));
+    try std.testing.expectError(error.UnknownVoter, p.receive(5, reply));
+    try std.testing.expect((try p.receive(0, reply)) == .wait);
+    try std.testing.expect((try p.receive(0, reply)) == .wait);
+    try std.testing.expect((try p.receive(1, reply)) == .wait);
+    try std.testing.expectEqual(@as(u64, 42), (try p.receive(2, reply)).decide);
+    try std.testing.expect((try p.receive(3, reply)) == .wait);
+    try std.testing.expectError(error.AlreadyDecided, p.request(1, rng.random()));
+}
+
+test "retransmission is stable and does not create a second durable transition" {
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    var s = try Store.open(std.testing.allocator, &wal, 1);
+    defer s.deinit();
+    var p = try Q.Proposer.init(id, 1, 12, &s);
+    var rng = std.Random.DefaultPrng.init(13);
+    const first = try p.request(2, rng.random());
+    const retry = try p.request(2, rng.random());
+    try std.testing.expectEqualDeep(first, retry);
+    const reply = try Q.Recorder.record(id, first, &s);
+    try std.testing.expectEqualDeep(reply, try Q.Recorder.record(id, retry, &s));
+    try std.testing.expectEqual(@as(u64, 1), wal.lastLsn());
+    var skipped = first;
+    skipped.step += 3;
+    const advanced = try Q.Recorder.record(id, skipped, &s);
+    try std.testing.expectEqualDeep(Q.Proposal{}, advanced.previous);
+    const caught_up = try Q.Recorder.record(id, first, &s);
+    try std.testing.expectEqual(skipped.step, caught_up.step);
+    try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
+}
+
+test "ambiguous persistence prevents later replies until durable state is recovered" {
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    const a = std.testing.allocator;
+    {
+        var s = try Store.open(a, &wal, 1);
+        defer s.deinit();
+        wal.fail_sync = true;
+        try std.testing.expectError(error.SyncFailure, Q.Proposer.init(id, 0, 42, &s));
+        try std.testing.expectError(error.RecoveryRequired, s.load(id));
+        try std.testing.expectError(error.RecoveryRequired, s.bind(id, 23));
+    }
+    wal.fail_sync = false;
+    var rng = std.Random.DefaultPrng.init(3);
+    {
+        var s = try Store.open(a, &wal, 1);
+        defer s.deinit();
+        var p = try Q.Proposer.init(id, 0, 23, &s);
+        const req = try p.request(0, rng.random());
+        try std.testing.expectEqual(@as(u64, 42), req.proposal.value);
+        wal.fail_sync = true;
+        try std.testing.expectError(error.SyncFailure, Q.Recorder.record(id, req, &s));
+        try std.testing.expectError(error.RecoveryRequired, Q.Recorder.record(id, req, &s));
+    }
+    wal.fail_sync = false;
+    var s = try Store.open(a, &wal, 1);
+    defer s.deinit();
+    try std.testing.expectEqual(@as(u64, 42), (try s.load(id)).first.value);
+    wal.hole = 1;
+    try std.testing.expectError(error.MissingConsensusRecord, Store.open(a, &wal, 1));
+    wal.hole = null;
+    wal.rows.items[0][0] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Store.open(a, &wal, 1));
+}
+
+test "every supported Antfly replication factor requires a strict majority" {
+    inline for (.{ 1, 2, 3, 4, 5 }) |n| {
+        const Core = qp.Slot(u64, n);
+        var wal = TestWal{ .allocator = std.testing.allocator };
+        defer wal.deinit();
+        var s = try qp.WalStore(u64, n, TestWal).open(std.testing.allocator, &wal, 10);
+        defer s.deinit();
+        var p = try Core.Proposer.init(id, 0, 0, &s);
+        var rng = std.Random.DefaultPrng.init(31);
+        for (0..n / 2 + 1) |peer| {
+            const req = try p.request(peer, rng.random());
+            const reply = try Core.Recorder.record(id, req, &s);
+            const action = try p.receive(peer, reply);
+            if (peer == n / 2) {
+                try std.testing.expectEqual(@as(u64, 0), action.decide);
+            } else {
+                try std.testing.expect(action == .wait);
+                try std.testing.expect((try p.receive(peer, reply)) == .wait);
+            }
+        }
+    }
+}
+
+test "pre-crash acknowledgments cannot advance a different proposal at the same step" {
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    var s = try Store.open(std.testing.allocator, &wal, 1);
+    defer s.deinit();
+    var rng = std.Random.DefaultPrng.init(13);
+    var original = try Q.Proposer.init(id, 1, 100, &s);
+    var restarted = try Q.Proposer.init(id, 1, 101, &s);
+    for (0..5) |peer| {
+        const stale = try Q.Recorder.record(id, try original.request(peer, rng.random()), &s);
+        _ = try restarted.request(peer, rng.random());
+        try std.testing.expect((try restarted.receive(peer, stale)) == .wait);
+    }
+    try std.testing.expectEqual(@as(usize, 0), restarted.replies);
+    try std.testing.expectEqual(@as(u64, 4), restarted.step);
+}
+
+test "ordered prefix, retry outcomes and content survive recovery with out-of-order learning" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const cfg: Log.Config = .{ .node = 99, .group = 12, .epoch = 3, .members = .{ 99, 71, 88 } };
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    const value = Log.digest(6, "mutation");
+    const conflict = Log.digest(6, "other");
+    try std.testing.expectError(error.MissingReplicaLog, Log.recover(a, &wal, cfg));
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        try std.testing.expectError(error.ExistingReplicaLog, Log.create(a, &wal, cfg));
+        try std.testing.expectError(error.MissingPayload, log.propose(1, value));
+        try std.testing.expectError(error.MissingPayload, log.learnFrom(71, try log.slot(1), value));
+        try std.testing.expectError(error.PayloadDigestMismatch, log.retain(value, 6, "different"));
+        try log.retain(conflict, 6, "other");
+        try log.learnFrom(71, try log.slot(3), conflict);
+        try std.testing.expectEqual(@as(?u64, null), try log.receipt(6, value));
+        try std.testing.expectEqual(@as(?Log.Entry, null), try log.next(a, 0));
+    }
+    var wrong = cfg;
+    std.mem.swap(u64, &wrong.members[1], &wrong.members[2]);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, wrong));
+    {
+        var log = try Log.recover(a, &wal, cfg);
+        defer log.deinit();
+        try log.retain(value, 6, "mutation");
+        try log.learnFrom(71, try log.slot(2), value);
+        try std.testing.expectEqual(@as(u64, 0), log.committed);
+        try log.learnFrom(71, try log.slot(1), value);
+        try std.testing.expectEqual(@as(u64, 3), log.committed);
+        try std.testing.expectError(error.ConflictingDecision, log.learnFrom(71, try log.slot(3), value));
+        const last = wal.lastLsn();
+        try log.retain(value, 6, "mutation");
+        try log.learnFrom(71, try log.slot(2), value);
+        try std.testing.expectEqual(last, wal.lastLsn());
+    }
+    var log = try Log.recover(a, &wal, cfg);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try log.receipt(6, value));
+    try std.testing.expectError(error.RequestConflict, log.receipt(6, conflict));
+    for (0..3) |cursor| {
+        const e = (try log.next(a, cursor)).?;
+        defer e.content.deinit(a);
+        try std.testing.expectEqual(cursor + 1, e.slot.index);
+        try std.testing.expectEqual(@as(u64, 1), e.first_index);
+        if (cursor == 0) try std.testing.expect(e.disposition == .execute);
+        if (cursor == 1) try std.testing.expect(e.disposition == .duplicate);
+        if (cursor == 2) try std.testing.expect(e.disposition == .request_conflict);
+        try std.testing.expectEqualStrings(if (cursor == 2) "other" else "mutation", e.content.bytes());
+    }
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, log.next(a, 4));
+}
+
+test "ordered log poisons ambiguous decisions and verifies payloads on read and replay" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const cfg: Log.Config = .{ .node = 5, .group = 7, .epoch = 1, .members = .{5} };
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        const value = Log.digest(128, "example");
+        try log.retain(value, 128, "example");
+        var rng = std.Random.DefaultPrng.init(9);
+        var p = try log.propose(1, value);
+        const r = try log.record(try p.request(0, rng.random()));
+        wal.fail_sync = true;
+        try std.testing.expectError(error.SyncFailure, log.receive(&p, 5, r));
+        try std.testing.expectError(error.RecoveryRequired, log.receipt(128, Log.digest(128, "example")));
+        try std.testing.expectError(error.RecoveryRequired, log.fetch(a, value));
+        try std.testing.expectError(error.RecoveryRequired, log.readUpperBound());
+    }
+    wal.fail_sync = false;
+    var log = try Log.recover(a, &wal, cfg);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), try log.receipt(128, Log.digest(128, "example")));
+    const frame = wal.rows.items[1];
+    frame[frame.len - 1] ^= 1;
+    try std.testing.expectError(error.PayloadDigestMismatch, log.next(a, 0));
+    try std.testing.expectError(error.RecoveryRequired, log.receipt(128, Log.digest(128, "example")));
+    try std.testing.expectError(error.PayloadDigestMismatch, Log.recover(a, &wal, cfg));
+}
+
+test "catch-up retains source identity and a lost apply ack does not repeat a mutation" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const cfg: Log.Config = .{ .node = 5, .group = 7, .epoch = 1, .members = .{ 5, 8, 9 } };
+    var wal = TestWal{ .allocator = std.testing.allocator };
+    defer wal.deinit();
+    var log = try Log.create(a, &wal, cfg);
+    defer log.deinit();
+
+    const command = "increment";
+    const value = Log.digest(9, command);
+    const first = try log.slot(1);
+    var wrong = first;
+    wrong.group += 1;
+    try std.testing.expectError(error.WrongSlot, log.catchUp(8, wrong, value, 9, command));
+    try std.testing.expectError(error.UnknownVoter, log.catchUp(1, first, value, 9, command));
+    try std.testing.expectError(error.PayloadDigestMismatch, log.catchUp(8, first, value, 9, "changed"));
+    try std.testing.expectEqual(@as(u64, 1), wal.lastLsn());
+    try log.catchUp(8, first, value, 9, command);
+    try log.catchUp(8, try log.slot(2), value, 9, command);
+    const Sink = struct {
+        cursor: u64 = 0,
+        mutations: usize = 0,
+
+        pub fn appliedIndex(self: *@This(), group: u64) !u64 {
+            if (group != 7) return error.WrongGroup;
+            return self.cursor;
+        }
+
+        pub fn applyEntry(self: *@This(), entry: Log.Entry) !void {
+            if (entry.slot.index != self.cursor + 1) return error.OutOfOrderApplication;
+            if (entry.disposition == .execute) self.mutations += 1;
+            self.cursor = entry.slot.index;
+            if (self.cursor == 1) return error.LostApplyAcknowledgment;
+        }
+    };
+    var sink = Sink{};
+    try std.testing.expectError(error.LostApplyAcknowledgment, log.applyOne(a, &sink));
+    try std.testing.expect(try log.applyOne(a, &sink));
+    try std.testing.expect(!try log.applyOne(a, &sink));
+    try std.testing.expectEqual(@as(usize, 1), sink.mutations);
+    try std.testing.expectEqual(@as(u64, 2), sink.cursor);
+}
+
+test "read upper bound recovers votes across holes independently of local decision and binding" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const cfg: Log.Config = .{ .node = 5, .group = 7, .epoch = 1, .members = .{ 5, 8, 9 } };
+    var wal = TestWal{ .allocator = a };
+    defer wal.deinit();
+    const value = Log.digest(8, "value");
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        try log.retain(value, 8, "value");
+        _ = try log.propose(18, value);
+        var proposal = try log.propose(7, value);
+        try std.testing.expectEqual(@as(u64, 0), try log.readUpperBound());
+        var rng = std.Random.DefaultPrng.init(4);
+        _ = try log.record(try proposal.request(0, rng.random()));
+        try std.testing.expectEqual(@as(u64, 7), try log.readUpperBound());
+    }
+    var recovered = try Log.recover(a, &wal, cfg);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u64, 0), recovered.committed);
+    try std.testing.expectEqual(@as(u64, 7), try recovered.readUpperBound());
+    try std.testing.expectEqual(@as(?u256, value), try recovered.recordedValue(try recovered.slot(7)));
+    try std.testing.expectEqual(null, try recovered.recordedValue(try recovered.slot(18)));
+}
+
+test "fixed application manifest rejects legacy recovery and isolates peer protocols" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const cfg: Log.Config = .{ .node = 99, .group = 12, .epoch = 3, .members = .{ 99, 71, 88 }, .application = 17 };
+    var raw = cfg;
+    raw.application = 0;
+    var other = cfg;
+    other.application += 1;
+    var peer = cfg;
+    peer.node = cfg.members[2];
+    var reordered = cfg;
+    std.mem.swap(u64, &reordered.members[0], &reordered.members[1]);
+    const secret: [32]u8 = @splat(91);
+    const key = cfg.peerKey(secret);
+    try std.testing.expectEqual(key, peer.peerKey(secret));
+    try std.testing.expectEqual(secret, raw.peerKey(secret));
+    for ([_]Log.Config{ raw, other, reordered }) |alternative| {
+        try std.testing.expect(!std.mem.eql(u8, &key, &alternative.peerKey(secret)));
+    }
+
+    var wal = TestWal{ .allocator = a };
+    defer wal.deinit();
+    var log = try Log.create(a, &wal, cfg);
+    log.deinit();
+    for ([_]Log.Config{ raw, other, peer, reordered }) |alternative| {
+        try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, alternative));
+    }
+    log = try Log.recover(a, &wal, cfg);
+    log.deinit();
+    var legacy = TestWal{ .allocator = a };
+    defer legacy.deinit();
+    log = try Log.create(a, &legacy, raw);
+    log.deinit();
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &legacy, cfg));
+}

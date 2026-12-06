@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const std = @import("std");
+const antfly = @import("antfly");
+const raft = @import("raft_engine");
+const qp = @import("quepaxa");
+const Wal = antfly.wal.WAL;
+const transport = antfly.raft.transport;
+pub const Log = qp.ReplicaLog(3, Wal);
+pub const Group = transport.QuePaxaPeer(Log);
+pub const members = [3]u64{ 11, 12, 13 };
+const a = std.testing.allocator;
+
+fn rejectRaft(_: *anyopaque, _: raft.runtime.transport_iface.PeerBatch) !void {
+    return error.UnexpectedRaftMessage;
+}
+pub const Cluster = struct {
+    dir: std.testing.TmpDir,
+    group_id: u64,
+    configs: [3]Log.Config = undefined,
+    wal: [3]Wal = undefined,
+    logs: [3]Log = undefined,
+    peers: [3]Group = undefined,
+    servers: [3]transport.HttpServer = undefined,
+    listeners: [3]transport.StdHttpListener = undefined,
+    endpoints: [3][]u8 = undefined,
+    listening: [3]bool = @splat(false),
+    ready: [3]bool = @splat(false),
+    started: usize = 0,
+    http: transport.StdHttpExecutor = undefined,
+
+    pub fn init(self: *Cluster, id: u64) !void {
+        return self.initWithApplication(id, 0);
+    }
+
+    pub fn initWithApplication(self: *Cluster, id: u64, application: u64) !void {
+        return self.initGroups(id, application, false, members, null);
+    }
+
+    pub fn initGroups(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Log) !void {
+        self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id };
+        for (&self.configs, voters) |*cfg, node| cfg.* = .{ .node = node, .group = id, .epoch = 1, .members = voters, .application = application, .ordered_membership = ordered };
+        self.http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 }) catch |err| {
+            self.dir.cleanup();
+            return err;
+        };
+        errdefer self.deinit();
+        for (0..3) |i| {
+            try self.open(i, false, parent);
+            self.peers[i] = .{
+                .io = std.testing.io,
+                .alloc = a,
+                .log = &self.logs[i],
+                .transport = self.http.executor(),
+                .config = .{ .key = @splat(71), .endpoints = @splat(""), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
+            };
+            self.servers[i] = transport.HttpServer.init(a, .{}, raft.runtime.BinaryCodec.codec(), .{ .ptr = &self.peers[i], .vtable = &.{ .handle_peer_batch = rejectRaft } }, null, null);
+            self.servers[i].quepaxa_peer = self.peers[i].executor();
+            self.listeners[i] = transport.StdHttpListener.init(a, .{}, self.servers[i].executor());
+            errdefer self.listeners[i].deinit();
+            self.listeners[i].start() catch |err| switch (err) {
+                error.SkipZigTest => return error.LoopbackUnavailable,
+                else => return err,
+            };
+            const base = try self.listeners[i].baseUri(a);
+            defer a.free(base);
+            self.endpoints[i] = try std.mem.concat(a, u8, &.{ base, transport.Routes.quepaxa_peer });
+            self.listening[i] = true;
+            self.started += 1;
+        }
+        for (&self.peers) |*peer| for (self.endpoints, 0..) |uri, i| {
+            peer.config.endpoints[i] = uri;
+        };
+    }
+
+    fn open(self: *Cluster, i: usize, recover_log: bool, parent: ?*Log) !void {
+        const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/wal-{d}", .{ self.dir.sub_path, i }, 0);
+        defer a.free(path);
+        const cfg = self.configs[i];
+        self.wal[i] = try Wal.open(path.ptr, .{ .backend = .lsm });
+        errdefer self.wal[i].abandonAfterCrash();
+        self.logs[i] = if (recover_log) try Log.recover(a, &self.wal[i], cfg) else if (parent) |old| try Log.installSuccessor(a, &self.wal[i], old, cfg.node, cfg.members) else try Log.create(a, &self.wal[i], cfg);
+        self.configs[i] = self.logs[i].config;
+        self.ready[i] = true;
+    }
+
+    fn close(self: *Cluster, i: usize) void {
+        self.logs[i].deinit();
+        self.wal[i].abandonAfterCrash();
+        self.ready[i] = false;
+    }
+
+    pub fn stop(self: *Cluster, i: usize) void {
+        self.listeners[i].deinit();
+        self.listening[i] = false;
+    }
+
+    pub fn recover(self: *Cluster, i: usize) !void {
+        std.debug.assert(!self.listening[i]);
+        self.close(i);
+        try self.open(i, true, null);
+    }
+
+    pub fn deinit(self: *Cluster) void {
+        for (0..self.started) |i| if (self.listening[i]) self.stop(i);
+        for (0..self.started) |i| a.free(self.endpoints[i]);
+        for (self.ready, 0..) |ready, i| if (ready) self.close(i);
+        self.http.deinit();
+        self.dir.cleanup();
+    }
+};

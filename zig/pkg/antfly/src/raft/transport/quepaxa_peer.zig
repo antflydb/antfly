@@ -1,0 +1,493 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! One mounted fixed-configuration replica. Local application and inbound
+//! recorder mutations share a serialization boundary. Outbound socket work
+//! runs after releasing it, including when a peer calls back concurrently.
+const std = @import("std");
+const http = @import("http_common.zig");
+const route = @import("routes.zig").Routes.quepaxa_peer;
+
+pub fn Peer(comptime Log: type) type {
+    const Wire = Log.PeerProtocol;
+    const n = Log.voter_count;
+    return struct {
+        const Self = @This();
+        const Received = struct {
+            response: http.HttpResponse,
+            message: Wire.Message,
+        };
+        pub const Config = struct {
+            // Dedicated cluster peer key, supplied through the host's secret
+            // configuration. All members are trusted under the crash model.
+            key: [32]u8,
+            // Full RPC URI per voter, in the persisted membership order.
+            endpoints: [n][]const u8,
+            max_frame_bytes: usize,
+            request_timeout_ms: u32,
+            max_prefix_entries_per_vote: usize = 32,
+        };
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        log: *Log,
+        config: Config,
+        transport: http.RequestExecutor,
+        mutex: std.Io.Mutex = .init,
+        transport_mutex: std.Io.Mutex = .init,
+
+        pub fn executor(self: *Self) http.RequestExecutor {
+            return .{ .ptr = self, .vtable = &.{ .execute = execute } };
+        }
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (!std.mem.eql(u8, req.uri, route)) return .{ .status = 404 };
+            if (req.method != .POST) return .{ .status = 405 };
+            const body = self.handle(a, req.body) catch |err| switch (err) {
+                error.UnauthenticatedPeer, error.UnknownVoter => return .{ .status = 403 },
+                error.FrameTooLarge => return .{ .status = 413 },
+                error.InvalidFrame, error.InvalidRequest, error.PayloadDigestMismatch, error.UnsupportedPeerProtocol, error.UnexpectedPeerMessage => return .{ .status = 400 },
+                error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
+                error.RecoveryRequired => return .{ .status = 503 },
+                else => return err,
+            };
+            return .{ .status = 200, .body = body, .owner_allocator = a };
+        }
+
+        fn handle(self: *Self, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
+            const key = self.log.config.peerKey(self.config.key);
+            const req = try Wire.decode(&key, self.config.max_frame_bytes, bytes);
+            if (!req.message.isRequest()) return error.UnexpectedPeerMessage;
+            if (req.to != self.log.config.node) return error.WrongRecipient;
+            if (std.mem.indexOfScalar(u64, &self.log.config.members, req.from) == null) return error.UnknownVoter;
+            if (!std.meta.eql(req.slot, try self.log.slot(req.slot.index))) return error.WrongSlot;
+            var owned: ?Log.Content = null;
+            defer if (owned) |c| c.deinit(a);
+            const message: Wire.Message = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                switch (req.message) {
+                    .record => |r| {
+                        if (r.content) |c| try self.log.retain(c.value, c.request, c.bytes);
+                        const reply = self.log.record(r.req) catch |err| switch (err) {
+                            error.MissingPayload => break :blk .missing,
+                            error.MissingCommittedPrefix => break :blk .{ .prefix_needed = self.log.committed + 1 },
+                            else => return err,
+                        };
+                        break :blk .{ .vote = reply };
+                    },
+                    .learn => |c| {
+                        try self.log.catchUp(req.from, req.slot, c.value, c.request, c.bytes);
+                        break :blk .ack;
+                    },
+                    .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
+                    .fetch, .lookup, .candidate => {
+                        const decided = if (req.message == .fetch) null else try self.log.decision(req.slot);
+                        const value = switch (req.message) {
+                            .fetch => |value| value,
+                            .lookup => decided orelse break :blk .undecided,
+                            .candidate => decided orelse (try self.log.recordedValue(req.slot)) orelse break :blk .undecided,
+                            else => unreachable,
+                        };
+                        owned = self.log.fetch(a, value) catch |err| switch (err) {
+                            error.MissingPayload => if (req.message == .fetch) break :blk .missing else return err,
+                            else => return err,
+                        };
+                        const c: Wire.Content = .{ .value = value, .request = owned.?.request, .bytes = owned.?.bytes() };
+                        break :blk if (decided != null) .{ .learned = c } else .{ .content = c };
+                    },
+                    else => return error.UnexpectedPeerMessage,
+                }
+            };
+            return Wire.encode(a, &key, self.config.max_frame_bytes, .{
+                .from = req.to,
+                .to = req.from,
+                .slot = req.slot,
+                .correlation = try Wire.tag(bytes),
+                .message = message,
+            });
+        }
+
+        fn send(self: *Self, request: http.HttpRequest) !http.HttpResponse {
+            if (self.transport.supportsConcurrentRequests()) return self.transport.execute(self.alloc, request);
+            try self.transport_mutex.lock(self.io);
+            defer self.transport_mutex.unlock(self.io);
+            return self.transport.execute(self.alloc, request);
+        }
+
+        fn call(self: *Self, voter: usize, slot: Log.SlotId, message: Wire.Message) !Received {
+            if (voter >= n) return error.UnknownVoter;
+            const frame: Wire.Frame = .{ .from = self.log.config.node, .to = self.log.config.members[voter], .slot = slot, .message = message };
+            const key = self.log.config.peerKey(self.config.key);
+            const bytes = try Wire.encode(self.alloc, &key, self.config.max_frame_bytes, frame);
+            defer self.alloc.free(bytes);
+            var response: http.HttpResponse = if (voter == self.log.local)
+                .{ .status = 200, .body = try self.handle(self.alloc, bytes) }
+            else
+                try self.send(.{
+                    .method = .POST,
+                    .uri = self.config.endpoints[voter],
+                    .body = bytes,
+                    .content_type = "application/octet-stream",
+                    .max_response_bytes = self.config.max_frame_bytes,
+                    .timeout_ms = self.config.request_timeout_ms,
+                });
+            errdefer response.deinit(self.alloc);
+            if (response.status != 200) return error.PeerRequestFailed;
+            const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
+            try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
+            return .{ .response = response, .message = reply.message };
+        }
+
+        fn localContent(self: *Self, value: u256) !Log.Content {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.log.fetch(self.alloc, value);
+        }
+
+        // An adopted value's bytes may reside on another recorder. Fetch
+        // through authenticated membership and check the digest on admission.
+        fn ensureContent(self: *Self, slot: Log.SlotId, value: u256) !void {
+            for (0..n) |peer| {
+                if (peer == self.log.local) continue;
+                var got = self.call(peer, slot, .{ .fetch = value }) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => continue,
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message == .missing) continue;
+                const c = got.message.content;
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                try self.log.retain(value, c.request, c.bytes);
+                return;
+            }
+            return error.PayloadUnavailable;
+        }
+
+        pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
+
+        pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
+            return self.startAfter(null, request_id, bytes, false);
+        }
+
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
+            if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
+                return error.FrameTooLarge;
+            const value = Log.digest(request_id, bytes);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.log.config.ordered_membership and request_id == 0 and !control) return error.ReservedRequestId;
+            if (control) if (self.log.sealed) |cut| {
+                if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
+                return .{ .committed = cut };
+            };
+            if (try self.log.receipt(request_id, value)) |index| {
+                if (prefix) |expected| if (index - 1 != expected) return error.PrefixChanged;
+                return .{ .committed = index };
+            }
+            if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
+            if (self.log.sealed != null) return error.ConfigurationSealed;
+            try self.log.retain(value, request_id, bytes);
+            const index = try std.math.add(u64, self.log.committed, 1);
+            return .{ .proposal = try self.log.propose(index, value) };
+        }
+
+        /// Each request belongs to one recorder and may be dispatched
+        /// concurrently by the host. Slow-path messages carry only the vote
+        /// unless the recorder explicitly asks for missing content.
+        pub fn vote(self: *Self, voter: usize, req: Log.Request) !Log.Reply {
+            var owned: ?Log.Content = null;
+            defer if (owned) |c| c.deinit(self.alloc);
+            if (req.step == 4) owned = self.localContent(req.proposal.value) catch |err| switch (err) {
+                error.MissingPayload => null,
+                else => return err,
+            };
+            var remaining = self.config.max_prefix_entries_per_vote;
+            while (true) {
+                const value = req.proposal.value;
+                var got = try self.call(voter, req.slot, .{ .record = .{ .req = req, .content = if (owned) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null } });
+                defer got.response.deinit(self.alloc);
+                if (got.message == .vote) return got.message.vote;
+                if (got.message == .prefix_needed) {
+                    if (remaining == 0) return error.MissingCommittedPrefix;
+                    remaining -= 1;
+                    try self.announce(voter, got.message.prefix_needed);
+                    continue;
+                }
+                if (owned != null) return error.UnexpectedPeerMessage;
+                owned = self.localContent(value) catch |err| switch (err) {
+                    error.MissingPayload => blk: {
+                        try self.ensureContent(req.slot, value);
+                        break :blk try self.localContent(value);
+                    },
+                    else => return err,
+                };
+            }
+        }
+
+        pub fn accept(self: *Self, p: *Log.Proposal, voter: usize, reply: Log.Reply) !Log.Action {
+            if (voter >= n) return error.UnknownVoter;
+            {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                if (self.log.receive(p, self.log.config.members[voter], reply)) |result| return result else |err| {
+                    if (err != error.MissingPayload) return err;
+                }
+            }
+            try self.ensureContent(p.slot, p.decided.?);
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.log.receive(p, self.log.config.members[voter], reply);
+        }
+
+        const VoteResult = struct { voter: usize, reply: anyerror!Log.Reply };
+        fn remoteVote(self: *Self, voter: usize, req: Log.Request) VoteResult {
+            return .{ .voter = voter, .reply = self.vote(voter, req) };
+        }
+
+        /// Dispatch remote votes concurrently. All replies are correlated
+        /// with their original requests; pending RPCs are cancelled and joined
+        /// when a quorum advances the step. Keep local WAL I/O on the caller.
+        pub fn round(self: *Self, p: *Log.Proposal, random: std.Random) !Log.Action {
+            const Event = union(enum) { vote: VoteResult };
+            var buffer: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &buffer);
+            defer sel.cancelDiscard();
+            for (0..n) |peer| {
+                if (peer == self.log.local) continue;
+                const req = try p.request(peer, random);
+                try sel.concurrent(.vote, remoteVote, .{ self, peer, req });
+            }
+            const local = self.log.local;
+            const local_reply = try self.vote(local, try p.request(local, random));
+            const action = try self.accept(p, local, local_reply);
+            if (action != .wait) return action;
+            for (1..n) |_| {
+                const result = (try sel.await()).vote;
+                const reply = result.reply catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => continue,
+                };
+                const next = try self.accept(p, result.voter, reply);
+                if (next != .wait) return next;
+            }
+            return error.QuorumUnavailable;
+        }
+
+        /// Progress the contiguous frontier, helping any already-bound slot
+        /// to completion before trying this request again. A bounded attempt
+        /// may be retried using the same request ID and bytes.
+        pub fn submit(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize) !u64 {
+            return self.submitValue(request_id, bytes, random, step_budget, false);
+        }
+
+        /// Decide the old epoch's final slot. A retry with the winning ordered
+        /// membership returns the original cut, including after a restart.
+        pub fn reconfigure(self: *Self, members: []const u64, random: std.Random, step_budget: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try Log.encodeSuccessor(self.alloc, try std.math.add(u64, self.log.config.epoch, 1), members);
+            defer self.alloc.free(bytes);
+            return self.submitValue(0, bytes, random, step_budget, true);
+        }
+
+        fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
+            var steps: usize = 0;
+            while (true) {
+                var p = switch (try self.startAfter(null, request_id, bytes, control)) {
+                    .committed => |index| return index,
+                    .proposal => |p| p,
+                };
+                while (steps < step_budget) {
+                    steps += 1;
+                    if (try self.round(&p, random) == .decide) break;
+                } else return error.ProposalBudgetExhausted;
+            }
+        }
+
+        /// Propose only at prefix + 1. A caller that authorized a command
+        /// against that prefix must repeat its check if another command wins.
+        pub fn submitAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
+            var proposal = switch (try self.startAfter(prefix, request_id, bytes, false)) {
+                .committed => |index| return index,
+                .proposal => |p| p,
+            };
+            for (0..max_rounds) |_| switch (try self.round(&proposal, random)) {
+                .decide => |value| {
+                    if (value != Log.digest(request_id, bytes)) return error.PrefixChanged;
+                    return proposal.slot.index;
+                },
+                else => {},
+            };
+            return error.ProposalBudgetExhausted;
+        }
+
+        /// Acknowledge the exact request after its effects are durable in the
+        /// local sink. Retrying after a lost commit or apply response uses the
+        /// original receipt and resumes at the sink's own durable cursor.
+        pub fn submitApplied(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, sink: anytype, max_entries: usize) !u64 {
+            const index = try self.submit(request_id, bytes, random, max_rounds);
+            try self.applyThrough(index, sink, max_entries);
+            return index;
+        }
+
+        pub fn applyThrough(self: *Self, index: u64, sink: anytype, max_entries: usize) !void {
+            var remaining = max_entries;
+            while (true) switch (try self.advanceApplication(sink, index, &remaining)) {
+                .ready => return,
+                .advanced => continue,
+                .missing => return error.MissingCommittedPrefix,
+                .limit => return error.ApplyBudgetExhausted,
+            };
+        }
+
+        /// Disseminate a durable decision. Peers that miss this notification
+        /// can recover the same entry with catchUp.
+        pub fn announce(self: *Self, voter: usize, index: u64) !void {
+            const slot = try self.log.slot(index);
+            const value = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                break :blk (try self.log.decision(slot)) orelse return error.UndecidedSlot;
+            };
+            const c = try self.localContent(value);
+            defer c.deinit(self.alloc);
+            var got = try self.call(voter, slot, .{ .learn = .{ .value = value, .request = c.request, .bytes = c.bytes() } });
+            defer got.response.deinit(self.alloc);
+        }
+
+        /// Repair one missing slot from a peer. Serving the next client
+        /// receipt may require repeating this for an earlier undecided gap.
+        pub fn catchUp(self: *Self, from: usize, index: u64) !bool {
+            const slot = try self.log.slot(index);
+            var got = try self.call(from, slot, .lookup);
+            defer got.response.deinit(self.alloc);
+            if (got.message == .undecided) return false;
+            const c = got.message.learned;
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.log.catchUp(self.log.config.members[from], slot, c.value, c.request, c.bytes);
+            return true;
+        }
+
+        fn probe(self: *Self, voter: usize, nonce: [32]u8) anyerror!u64 {
+            var got = try self.call(voter, try self.log.slot(1), .{ .read_probe = nonce });
+            defer got.response.deinit(self.alloc);
+            return got.message.read_bound;
+        }
+
+        fn readQuorum(self: *Self) !u64 {
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            const Event = union(enum) { bound: anyerror!u64 };
+            var events: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &events);
+            defer sel.cancelDiscard();
+            for (0..n) |voter| {
+                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce });
+            }
+            var upper = try self.probe(self.log.local, nonce);
+            var replies: usize = 1;
+            for (1..n) |_| {
+                if (replies > n / 2) break;
+                const bound = (try sel.await()).bound catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => continue,
+                };
+                upper = @max(upper, bound);
+                replies += 1;
+            }
+            if (replies <= n / 2) return error.QuorumUnavailable;
+            return upper;
+        }
+
+        fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, rounds: *usize) !void {
+            for (0..n) |offset| {
+                const voter = (@as(usize, self.log.local) + offset) % n;
+                var got = self.call(voter, slot, .candidate) catch |err| {
+                    if (voter == self.log.local or err == error.OutOfMemory or err == error.Canceled) return err;
+                    continue;
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message == .undecided) continue;
+                var proposal = blk: {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (got.message == .learned) {
+                        const c = got.message.learned;
+                        return self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
+                    }
+                    const c = got.message.content;
+                    try self.log.retain(c.value, c.request, c.bytes);
+                    break :blk try self.log.propose(slot.index, c.value);
+                };
+                while (rounds.* > 0) {
+                    rounds.* -= 1;
+                    if (try self.round(&proposal, random) == .decide) return;
+                }
+                return error.ProposalBudgetExhausted;
+            }
+            return error.ReadSlotUnavailable;
+        }
+
+        /// For this fixed group, a majority intersects the recorder quorum of
+        /// every decision preceding the read. Each fresh probe reports the
+        /// highest durable vote, even if its decision was never announced.
+        /// Open the application's consistent snapshot after this call. A
+        /// returned index is a lower bound for that read, never a lease.
+        pub fn readBarrier(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize) !u64 {
+            const upper = try self.readQuorum();
+            var entries = max_entries;
+            var rounds = max_rounds;
+            while (true) switch (try self.advanceApplication(sink, upper, &entries)) {
+                .ready => |cursor| {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (self.log.sealed != null) return error.ConfigurationSealed;
+                    return cursor;
+                },
+                .advanced => continue,
+                .missing => |slot| try self.recoverReadSlot(slot, random, &rounds),
+                .limit => return error.ReadApplyBudgetExhausted,
+            };
+        }
+
+        const ApplyProgress = union(enum) { ready: u64, advanced, missing: Log.SlotId, limit };
+
+        // Yield the replica lock between entries. Both write acknowledgments
+        // and read barriers require a sink which durably advances its cursor.
+        fn advanceApplication(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            _ = try self.log.readUpperBound();
+            const group = self.log.config.group;
+            const cursor = try sink.appliedIndex(group);
+            if (cursor > self.log.committed) return error.AppliedIndexAheadOfLog;
+            if (cursor >= target) return .{ .ready = cursor };
+            if (remaining.* == 0) return .limit;
+            const next = try self.log.slot(cursor + 1);
+            if (cursor == self.log.committed) return .{ .missing = next };
+            if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
+            if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
+            remaining.* -= 1;
+            return .advanced;
+        }
+
+        pub fn applyOne(self: *Self, sink: anytype) !bool {
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            return self.log.applyOne(self.alloc, sink);
+        }
+    };
+}
