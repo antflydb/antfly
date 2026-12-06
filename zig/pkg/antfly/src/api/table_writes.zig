@@ -11104,6 +11104,15 @@ pub const ProvisionedTableWriteSource = struct {
         self.beginTableRequestLocked(table_name);
     }
 
+    fn beginTableRequestWithCancellation(self: *ProvisionedTableWriteSource, table_name: []const u8, cancellation: db_mod.types.CancellationToken) !void {
+        if (cancellation.ptr == null) return self.beginTableRequest(table_name);
+        try cancellation.check();
+        const io = self.tableActivityIo();
+        try self.table_activity_mutex.lock(io);
+        defer self.table_activity_mutex.unlock(io);
+        while (!self.tryBeginTableRequestLocked(table_name)) try self.waitForGroupOperation(io, cancellation);
+    }
+
     fn tryBeginTableRequest(self: *ProvisionedTableWriteSource, table_name: []const u8) bool {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
@@ -22197,8 +22206,19 @@ pub const ProvisionedTableWriteSource = struct {
             if (self.local_write_owner) |owner| return try owner.batchWithVisibilityCancellation(alloc, table_name, req, cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        self.beginTableRequest(table_name);
+        try self.beginTableRequestWithCancellation(table_name, cancellation);
         defer self.endTableRequest(table_name);
+        return self.batchUnderTableAdmission(alloc, table_name, req, cancellation, null);
+    }
+
+    fn batchUnderTableAdmission(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+        expected_group: ?u64,
+    ) !?void {
         lockAtomic(&self.local_db_mutex);
         self.invalidateReadCache(table_name);
         self.local_db_mutex.unlock();
@@ -22214,32 +22234,41 @@ pub const ProvisionedTableWriteSource = struct {
             grouped.deinit(alloc);
         }
 
-        try cancellation.check();
-        var routing = (try table_catalog.tableRoutingSnapshotForWrite(
+        var budget = self.catalog.budget(null);
+        budget.cancellation = cancellation;
+        budget.deadline_ns = budget.nowNs() +| write_routing_snapshot_timeout_ns;
+        var routing = (try table_catalog.tableRoutingSnapshotForWriteWithBudget(
             alloc,
             self.catalog,
             table_name,
-            self.catalog.budget(null).nowNs() +| write_routing_snapshot_timeout_ns,
+            budget,
         )) orelse return null;
         defer routing.deinit(alloc);
         try cancellation.check();
 
-        for (req.writes) |write| {
+        for (req.writes, 0..) |write, i| {
+            try budget.checkpointIndex(i);
             const route = routing.resolveRouteForKey(write.key) orelse return null;
             const group = try ensureRoutedGroupBatch(alloc, &grouped, routing.fenceForRoute(route));
             try group.writes.append(alloc, write);
         }
-        for (req.deletes) |key| {
+        for (req.deletes, 0..) |key, i| {
+            try budget.checkpointIndex(i);
             const route = routing.resolveRouteForKey(key) orelse return null;
             const group = try ensureRoutedGroupBatch(alloc, &grouped, routing.fenceForRoute(route));
             try group.deletes.append(alloc, key);
         }
-        for (req.transforms) |transform| {
+        for (req.transforms, 0..) |transform, i| {
+            try budget.checkpointIndex(i);
             const route = routing.resolveRouteForKey(transform.key) orelse return null;
             const group = try ensureRoutedGroupBatch(alloc, &grouped, routing.fenceForRoute(route));
             try group.transforms.append(alloc, transform);
         }
 
+        try budget.checkpoint();
+        if (expected_group) |id| {
+            if (grouped.items.len != 1 or grouped.items[0].group_id != id) return error.TopologyChanged;
+        }
         if (self.raft_batcher) |batcher| {
             var accepted_groups: usize = 0;
             for (grouped.items) |group| {
@@ -22281,7 +22310,7 @@ pub const ProvisionedTableWriteSource = struct {
                     try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
                 }
             } else {
-                self.beginGroupOperation(table_name, group.group_id);
+                try self.beginDecisionOperation(table_name, group.group_id, cancellation);
                 defer self.endGroupOperation(table_name, group.group_id);
                 try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
             }
@@ -22991,7 +23020,7 @@ pub const ProvisionedTableWriteSource = struct {
             // it would report success without evaluating the predicate.
             return null;
         }
-        self.beginTableRequest(table_req.table_name);
+        try self.beginTableRequestWithCancellation(table_req.table_name, cancellation);
         defer self.endTableRequest(table_req.table_name);
 
         var budget = self.catalog.budget(null);
@@ -23040,7 +23069,8 @@ pub const ProvisionedTableWriteSource = struct {
         // one-participant proof above and the ordinary atomic batch admission.
         // `batch` retains the established schema, cache, coalescing, HA, and
         // sync-level behavior used by all non-transactional shard writes.
-        const applied = self.batchWithVisibilityCancellation(alloc, table_req.table_name, .{
+        try enforceReplicationWriteGateOptional(self.replication_write_gate);
+        const applied = self.batchUnderTableAdmission(alloc, table_req.table_name, .{
             .source_producer = table_req.source_producer,
             .commit_requires = table_req.commit_requires,
             .writes = transactionWritesAsBatchWrites(table_req.writes),
@@ -23050,7 +23080,7 @@ pub const ProvisionedTableWriteSource = struct {
             .timestamp_ns = nextTxnTimestamp(if (self.backend_runtime) |runtime| runtime.io() else null),
             .sync_level = sync_level,
             .reject_graph_transform_projections = true,
-        }, cancellation) catch |err| switch (err) {
+        }, cancellation, group_id_opt) catch |err| switch (err) {
             error.IntentConflict, error.VersionConflict => return .{ .conflict = boundConflict(table_req, err) },
             error.InvalidArgument,
             error.InvalidGraphEdges,
@@ -35073,6 +35103,8 @@ fn consumerTests() type {
                 stopped: std.atomic.Value(bool) = .init(false),
                 captures: usize = 0,
                 effects: usize = 0,
+                allow_admin: bool = false,
+                source: *ProvisionedTableWriteSource = undefined,
                 fn cancel(self: *@This(), budget: table_catalog.RoutingBudget) !void {
                     self.captures += 1;
                     self.stopped.store(true, .release);
@@ -35081,11 +35113,16 @@ fn consumerTests() type {
                 }
                 fn admin(raw: *anyopaque, budget: table_catalog.RoutingBudget) !metadata_api.AdminSnapshot {
                     const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.allow_admin) return ProvisionedWriteCoalesceTestCatalog.adminSnapshot(raw);
                     try self.cancel(budget);
                     unreachable;
                 }
-                fn point(raw: *anyopaque, _: []const u8, budget: table_catalog.RoutingBudget, _: bool) !metadata_api.CatalogRoutingSnapshot {
+                fn point(raw: *anyopaque, table: []const u8, budget: table_catalog.RoutingBudget, _: bool) !metadata_api.CatalogRoutingSnapshot {
                     const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.allow_admin) {
+                        const index = self.source.findTableActivityLocked(table, null).?;
+                        try std.testing.expectEqual(1, self.source.active_table_activities.items[index].table_request_active);
+                    }
                     try self.cancel(budget);
                     unreachable;
                 }
@@ -35103,9 +35140,16 @@ fn consumerTests() type {
             vtable.table_routing_snapshot_with_budget = Fixture.point;
             var source = ProvisionedTableWriteSource.init("unused", .{ .ptr = &fixture, .vtable = &vtable });
             defer source.deinit();
+            fixture.source = &source;
             const token = db_mod.types.CancellationToken.fromAtomic(&fixture.stopped);
             const req: distributed_txn.TableCommitRequest = .{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} };
             try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            fixture.stopped.store(false, .release);
+            try std.testing.expectError(error.Canceled, source.batchWithVisibilityCancellation(std.testing.allocator, "docs", .{ .writes = &.{.{ .key = "doc:a", .value = "{}" }} }, token));
+            fixture.stopped.store(false, .release);
+            fixture.allow_admin = true;
+            try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
+            fixture.allow_admin = false;
             fixture.stopped.store(false, .release);
             _ = source.withRaftBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
             try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
@@ -35113,7 +35157,7 @@ fn consumerTests() type {
             var native_req = req;
             native_req.sql_persistence = .{ .kind = .unlogged, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = @splat(1), .data_generation = 1, .owner = null };
             try std.testing.expectError(error.Canceled, distributed_txn.executeNativeAtomicBatch(std.testing.allocator, source.catalog, .{ .ptr = &fixture, .apply = Fixture.native }, &.{native_req}, 1, .write, token));
-            try std.testing.expectEqual(3, fixture.captures);
+            try std.testing.expectEqual(5, fixture.captures);
             try std.testing.expectEqual(0, fixture.effects);
         }
 

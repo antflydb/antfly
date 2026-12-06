@@ -5489,7 +5489,6 @@ pub const AntflyApiHandler = struct {
         const body = (try ctx.body()) orelse "";
         var result = self.internalGroupOperations().algebraicPartials(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, body) catch |err|
             return switch (err) {
-                error.InvalidArgument => textResponse(ctx, 400, "invalid algebraic partials request"),
                 error.OutOfMemory => textResponse(ctx, 500, "OutOfMemory"),
                 else => internalGroupErrorResponse(ctx, err),
             };

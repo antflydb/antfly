@@ -360,7 +360,8 @@ pub const CatalogProjectionReader = struct {
         budget: @import("../api/table_catalog.zig").RoutingBudget,
         flight: *BuildFlight,
     ) !SnapshotLease {
-        const deadline_ns = budget.deadline_ns;
+        // The projection source and the publication check use native monotonic time.
+        const deadline_ns = (@import("../api/table_catalog.zig").RoutingBudget{}).deadlineFrom(budget);
         const before = source.catalogEpoch();
         var fresh = capture(alloc, metadata_group_id, source, deadline_ns) catch |err| {
             if (err == error.CatalogRoutingSnapshotTimeout) _ = self.deadline_timeouts.fetchAdd(1, .monotonic);
@@ -967,7 +968,18 @@ test "catalog projection point reads retain restore admission identity" {
     var reader: CatalogProjectionReader = .{};
     defer reader.deinit(alloc);
     const source: CatalogProjectionReader.Source = .{ .ptr = undefined, .vtable = &.{ .ensure_listener_registered = Source.ensureListener, .catalog_epoch = Source.epoch, .capture_projection = Source.capture } };
-    var point = try reader.tableRoutingSnapshot(alloc, 1, source, "docs", null);
+    const FakeClock = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .{ .nanoseconds = 1 };
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = FakeClock.now;
+    const clock: std.Io = .{ .userdata = null, .vtable = &vtable };
+    var point = try reader.tableRoutingSnapshotWithBudget(alloc, 1, source, "docs", .{
+        .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&clock),
+        .deadline_ns = std.time.ns_per_s,
+    });
     defer reader.freeRoutingSnapshot(alloc, &point);
     try std.testing.expectEqualStrings("backup", point.ranges[0].restore_backup_id);
     try std.testing.expectEqualStrings("file:///backup", point.ranges[0].restore_location);

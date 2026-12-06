@@ -2446,7 +2446,8 @@ const LocalStandaloneMetadata = struct {
             }
             for (refs, 0..) |range, i| {
                 try locked_budget.checkpointIndex(i);
-                ranges[i] = try antfly.metadata.table_manager.cloneRoutingRange(self.alloc, range.*);
+                const current = self.manager.ranges.get(range.group_id) orelse return error.InvalidCatalogRecord;
+                ranges[i] = try antfly.metadata.table_manager.cloneRange(self.alloc, current);
                 copied_ranges += 1;
             }
             try locked_budget.checkpoint();
@@ -19579,7 +19580,7 @@ test "system catalog standalone replacement invalidates same-revision routing an
     const replacement = try std.json.Stringify.valueAlloc(alloc, LocalStandaloneMetadata.PersistedCatalog{
         .epoch = epoch,
         .tables = &.{.{ .table_id = 77, .name = "replicated" }},
-        .ranges = &.{.{ .table_id = 77, .group_id = 7001, .start_key = "" }},
+        .ranges = &.{.{ .table_id = 77, .group_id = 7001, .start_key = "", .restore_backup_id = "retained-backup" }},
     }, .{});
     defer alloc.free(replacement);
     try metadata.loadCatalogBytes(replacement);
@@ -19596,6 +19597,7 @@ test "system catalog standalone replacement invalidates same-revision routing an
     var table_cut = try LocalStandaloneMetadata.catalogTableRoutingSnapshot(&metadata, "replicated", null);
     defer LocalStandaloneMetadata.catalogFreeRoutingSnapshot(&metadata, &table_cut);
     try std.testing.expectEqual(@as(usize, 1), table_cut.ranges.len);
+    try std.testing.expectEqualStrings("retained-backup", table_cut.ranges[0].restore_backup_id);
 }
 
 test "system catalog standalone imports main checkpoints and current logical seeds atomically" {

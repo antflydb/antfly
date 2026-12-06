@@ -3497,7 +3497,7 @@ fn metadataServiceValidateGroupRetirement(
 
 fn metadataHttpServiceAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
     const owner: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    return metadata_api.captureSnapshotWithBudget(owner.alloc, owner, budget);
+    return owner.adminSnapshotWithBudget(budget);
 }
 
 fn metadataHttpServiceAdminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
@@ -3617,7 +3617,7 @@ fn metadataHttpServiceValidateGroupRetirement(
 
 fn metadataServerAdminSnapshotWithBudget(ptr: *anyopaque, budget: RoutingBudget) !metadata_api.AdminSnapshot {
     const owner: *metadata_server.MetadataServer = @ptrCast(@alignCast(ptr));
-    return metadata_api.captureSnapshotWithBudget(owner.svc.alloc, owner.svc, budget);
+    return owner.svc.adminSnapshotWithBudget(budget);
 }
 
 fn metadataServerAdminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {

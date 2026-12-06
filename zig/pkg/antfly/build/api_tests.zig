@@ -1660,6 +1660,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed fanout stops after cancellation",
         "distributed fanout scratch honors",
         "distributed partial fallback preserves",
+        "distributed preflight releases",
+        "time series temporal owner fanout bounds waves",
         "external lake native reader pool amortizes",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
