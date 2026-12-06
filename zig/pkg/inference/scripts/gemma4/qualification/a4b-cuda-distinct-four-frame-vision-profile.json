@@ -1,0 +1,59 @@
+{
+  "host": "Glowworm",
+  "instrumentation": "Layer phase endpoints synchronized on CUDA. One execution at 16 output tokens.",
+  "synchronized_seconds": {
+    "attention_pre_norm": 0.01223405,
+    "q_projection_norm_rope": 0.093882532,
+    "k_projection_norm_rope": 0.096898686,
+    "v_projection_norm": 0.12633034,
+    "attention": 0.382413855,
+    "attention_post_norm_residual": 0.146048058,
+    "ffn": 1.145165636,
+    "ffn_post_norm_residual": 0.028120945
+  },
+  "samples": {
+    "attention_pre_norm": 162,
+    "q_projection_norm_rope": 162,
+    "k_projection_norm_rope": 162,
+    "v_projection_norm": 162,
+    "attention": 162,
+    "attention_post_norm_residual": 162,
+    "ffn": 162,
+    "ffn_post_norm_residual": 162
+  },
+  "native": {
+    "phases": {
+      "frames": 24,
+      "decoded": 96,
+      "batches": 6,
+      "demux_decode_delivery_ns": 49176662,
+      "prepare_pixels_ns": 9797605,
+      "vision_and_row_copy_ns": 2224383987,
+      "total_ns": 2283358254
+    },
+    "timing_ms": {
+      "load_model": 3070,
+      "prompt_prep": 0,
+      "scheduler": 0,
+      "backend_setup": 0,
+      "decode_setup": 0,
+      "generate": 3193,
+      "total": 6264,
+      "prompt_format_inner": 0,
+      "tokenize_inner": 0,
+      "multimodal_prepare_inner": 2354,
+      "runtime_prepare_inner": 0,
+      "prefill_inner": 626,
+      "decode_inner": 213,
+      "text_decode_inner": 0,
+      "total_inner": 3193
+    },
+    "batch_capacity_requested": 4,
+    "matches_frozen": true,
+    "exact_ids": 16,
+    "engine": "native",
+    "cap": 16,
+    "rep": 0,
+    "fresh": 6.791158509906381
+  }
+}
