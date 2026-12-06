@@ -2729,6 +2729,14 @@ fn runtimePrefill(
     if (request.prepared_rows != null) return error.PreparedRowsExecutionUnavailable;
     try request.check();
     const fallback_started_at = monotonicNowNs();
+    defer timing_stats.prefill_fallback_logits_nanos += @intCast(monotonicNowNs() - fallback_started_at);
+    if (request.kv_only and !request.force_host_logits and request.query_seq_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(decoder_config)) {
+        // Intermediate prompt chunks populate the paged KV cache. Their hidden
+        // rows never contribute a vocabulary projection to the caller.
+        if (decoderRuntimePrefillTraceRequested()) std.debug.print("prefill-trace: A4B KV-only rows={d} position={d}\n", .{ request.query_seq_len, request.seq_len });
+        try gpt_arch.forwardHiddenOnlyWithCudaReplay(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context, "metal.a4b.last_logits");
+        return .{};
+    }
     const logits = try forwardLastLogits(
         runtime_ctx,
         allocator,
@@ -2737,7 +2745,6 @@ fn runtimePrefill(
         request.query_seq_len,
         &decode_context,
     );
-    timing_stats.prefill_fallback_logits_nanos += @intCast(monotonicNowNs() - fallback_started_at);
     return .{
         .logits = logits,
     };
