@@ -4865,6 +4865,7 @@ const RedoCommitState = struct {
     /// `redo_overlay.SharedRedoOverlay.decodeRedoGroupPayload`'s
     /// `[page_id:u64][len:u32][bytes]` shape. Cleared after every append.
     pending: std.ArrayListUnmanaged(u8) = .empty,
+    record_buffer: std.ArrayList(u8) = .empty,
     /// Highest `commit_sequence` this process has made durable (appended
     /// *and* synced). May run ahead of the on-disk checkpoint slot's own
     /// `commit_sequence`, which only a real checkpoint advances.
@@ -5013,6 +5014,7 @@ const RedoCommitState = struct {
         self.clearPhysicalSupersedes(allocator);
         for (&self.physical_supersedes) |*map| map.deinit(allocator);
         self.logical_pending.deinit(allocator);
+        self.record_buffer.deinit(allocator);
         self.pending.deinit(allocator);
         for (self.overlay_undo.items) |entry| switch (entry) {
             .logical => |e| allocator.free(e.key),
@@ -5182,18 +5184,29 @@ const RedoCommitState = struct {
         return @min(self.durable_sequence, from -| 1);
     }
 
-    fn appendRecord(self: *RedoCommitState, allocator: Allocator, commit_sequence: u64, compact: CompactCheckpoint) !void {
-        var compact_buf: [CompactCheckpoint.encoded_size]u8 = undefined;
-        compact.encode(&compact_buf);
-        var logical_len_buf: [4]u8 = undefined;
-        std.mem.writeInt(u32, &logical_len_buf, @intCast(self.logical_pending.items.len), .little);
-        var record = try std.ArrayListUnmanaged(u8).initCapacity(allocator, compact_buf.len + logical_len_buf.len + self.logical_pending.items.len + self.pending.items.len);
-        defer record.deinit(allocator);
-        record.appendSliceAssumeCapacity(&compact_buf);
-        record.appendSliceAssumeCapacity(&logical_len_buf);
+    fn appendRecord(self: *RedoCommitState, file: *NativeFile, commit_sequence: u64, compact: CompactCheckpoint) !void {
+        const allocator = file.allocator;
+        const record = &self.record_buffer;
+        defer {
+            // Keep ordinary group writes allocation-free after warmup. A
+            // single large transaction must not pin its peak buffer forever.
+            if (record.capacity > 64 * 1024) {
+                record.deinit(allocator);
+                record.* = .empty;
+            } else record.clearRetainingCapacity();
+        }
+        const overhead: usize = if (file.page_cipher == null) 0 else redo_log.FileCipher.overhead;
+        const logical_size = CompactCheckpoint.encoded_size + 4 + self.logical_pending.items.len + self.pending.items.len;
+        try record.ensureTotalCapacity(allocator, logical_size + overhead);
+        const prefix = record.addManyAsArrayAssumeCapacity(CompactCheckpoint.encoded_size + 4);
+        compact.encode(prefix[0..CompactCheckpoint.encoded_size]);
+        std.mem.writeInt(u32, prefix[CompactCheckpoint.encoded_size..][0..4], @intCast(self.logical_pending.items.len), .little);
         record.appendSliceAssumeCapacity(self.logical_pending.items);
         record.appendSliceAssumeCapacity(self.pending.items);
-        try self.writer.append(commit_sequence, record.items);
+        if (file.page_cipher) |cipher| {
+            errdefer std.crypto.secureZero(u8, record.items);
+            try self.writer.appendEncryptedInPlace(commit_sequence, record, allocator, cipher);
+        } else try self.writer.append(commit_sequence, record.items);
         self.shared.stampPendingPages(self.writer.io, commit_sequence);
     }
 
@@ -5205,8 +5218,9 @@ const RedoCommitState = struct {
     /// before anything is written, never surfacing as a failed, partial
     /// append (`error.LogFull`, which `publishCheckpoint` would otherwise
     /// report as the much less specific `error.OutcomeUnknown`).
-    fn pendingRecordLen(self: *const RedoCommitState) u64 {
-        return 2 * redo_log.header_len + CompactCheckpoint.encoded_size + 4 + self.logical_pending.items.len + self.pending.items.len;
+    fn pendingRecordLen(self: *const RedoCommitState, cipher: ?*const redo_log.FileCipher) u64 {
+        const overhead: u64 = if (cipher == null) 0 else redo_log.FileCipher.overhead;
+        return overhead + 2 * redo_log.header_len + CompactCheckpoint.encoded_size + 4 + self.logical_pending.items.len + self.pending.items.len;
     }
 };
 
@@ -5561,6 +5575,8 @@ pub const InspectReport = struct {
     active_checkpoint: u8,
     commit_sequence: u64,
     page_count: u64,
+    /// Highest verified durable sequence when a protected journal was inspected.
+    durable_sequence: ?u64 = null,
     issue: ?[]const u8 = null,
 };
 
@@ -7856,7 +7872,8 @@ pub const NativeFile = struct {
             break :protected opened.header;
         } else try decodeHeader(&header_bytes);
         errdefer if (cipher) |key| key.deinit();
-        if (cipher != null and header.redo_log_capacity != 0) return error.EncryptedLiteRedoOpenUnsupported;
+        if (cipher != null and header.redo_log_capacity != 0 and
+            ((!opts.read_only and (opts.externally_locked or opts.no_sync)) or !header.protected_redo or !header.sealed_redo_required)) return error.EncryptedLiteRedoOpenUnsupported;
         const file_stat = try file.stat(io);
         if (!opts.read_only and file_stat.nlink > 1) return error.HardLinkedDatabase;
         const file_size = file_stat.size;
@@ -8021,7 +8038,7 @@ pub const NativeFile = struct {
     /// allocated, rather than assuming a fixed `reserved_header_pages`
     /// start.
     pub fn createWithRedoLog(allocator: Allocator, io: std.Io, path: []const u8, opts: CreateOptions, redo_log_capacity_bytes: u64) !NativeFile {
-        if (opts.file_key_provider != null) return error.EncryptedLiteRedoOpenUnsupported;
+        if (opts.file_key_provider != null and opts.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
         var file = try createWithIo(allocator, io, path, opts);
         errdefer file.close();
         try file.enableRedoLog(redo_log_capacity_bytes, !opts.no_sync);
@@ -8034,7 +8051,7 @@ pub const NativeFile = struct {
     /// default-for-new-files policy (docstore.zig's `Store.createWithOptions`)
     /// needs this: it is reached whenever a caller passes no `opts.io`.
     pub fn createWithRedoLogOwnedIo(allocator: Allocator, path: []const u8, opts: CreateOptions, redo_log_capacity_bytes: u64) !NativeFile {
-        if (opts.file_key_provider != null) return error.EncryptedLiteRedoOpenUnsupported;
+        if (opts.file_key_provider != null and opts.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
         var file = try createWithOptions(allocator, path, opts);
         errdefer file.close();
         try file.enableRedoLog(redo_log_capacity_bytes, !opts.no_sync);
@@ -8144,7 +8161,7 @@ pub const NativeFile = struct {
     /// ahead of the free-map page's own last-written content), so it
     /// keeps the simpler direct bump.
     fn enableRedoLog(self: *NativeFile, capacity_bytes: u64, segmented: bool) !void {
-        if (self.page_cipher != null) return error.EncryptedLiteRedoOpenUnsupported;
+        if (self.page_cipher != null and self.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
         std.debug.assert(self.redo == null);
         const page_size: u64 = self.header.page_size;
         const frontier_pages: u64 = if (self.no_sync) 0 else redo_frontier_page_count;
@@ -8230,11 +8247,9 @@ pub const NativeFile = struct {
             try encodeDiskSlot(self.page_cipher, io, slot_page, @intCast(index), checkpoint);
             try self.file.writePositionalAll(io, slot_page, slotPhysicalPage(@intCast(index)) * page_size);
         }
-        var header_buf: [header_size]u8 = undefined;
-        encodeHeader(&header_buf, self.header);
-        try self.file.writePositionalAll(io, &header_buf, 0);
+        try self.writeDiskHeaderTo(self.file, self.header);
         if (!self.no_sync) {
-            try writeRedoBaseline(self.file, io, self.header, checkpoint.commit_sequence);
+            try writeRedoBaseline(self.page_cipher, self.file, io, self.header, checkpoint.commit_sequence);
             try self.file.sync(io);
         }
 
@@ -8333,7 +8348,14 @@ pub const NativeFile = struct {
         };
         var apply = Apply{ .overlay = overlay, .io = io, .guard = guard };
         if (start_offset > end_offset or end_offset > file.header.redo_log_capacity) return error.NativeRedoLogCorrupt;
-        var outcome = redo_log.replayBufferedPrefix(file.allocator, file.file, io, file.header.redoOffset() + start_offset, end_offset - start_offset, floor, ceiling, unlogged_through, Apply.onRecord, &apply) catch |err| {
+        var outcome = (if (file.page_cipher) |cipher| protected: {
+            const sequence = ceiling orelse return error.InvalidEncryptedRedoFrontier;
+            const published = try redoFrontierSlots(cipher, file.header).readSequence(file.file, io, sequence) orelse return error.FileBusy;
+            // Shared overlays can already serve readers. Verify the complete
+            // promised suffix under the existing reader pin before installing it.
+            _ = try file.replaySealedSuffix(file.allocator, io, published.frontier, start_offset, end_offset, floor, unlogged_through, null, null);
+            break :protected file.replaySealedSuffix(file.allocator, io, published.frontier, start_offset, end_offset, floor, unlogged_through, Apply.onRecord, &apply);
+        } else redo_log.replayBufferedPrefix(file.allocator, file.file, io, file.header.redoOffset() + start_offset, end_offset - start_offset, floor, ceiling, unlogged_through, Apply.onRecord, &apply)) catch |err| {
             try RedoWriterGuard.check(guard);
             return err;
         };
@@ -8396,6 +8418,18 @@ pub const NativeFile = struct {
         observed_checkpoint: u64,
         persisted_frontier: ?redo_log.Frontier,
 
+        fn replay(scan: ColdScanCheck, allocator: Allocator, start: u64, end: u64, floor: u64, ceiling: ?u64, callback: redo_log.Callback, context: *anyopaque) !redo_log.ReplayOutcome {
+            const file = scan.native;
+            if (start > end or end > file.header.redo_log_capacity) return error.NativeRedoLogCorrupt;
+            const offset = try std.math.add(u64, file.header.redoOffset(), start);
+            if (file.page_cipher != null) {
+                const frontier = scan.persisted_frontier orelse return error.InvalidEncryptedRedoFrontier;
+                return file.replaySealedSuffix(allocator, scan.io, frontier, start, end, floor, scan.covered, callback, context);
+            }
+            const read = if (scan.persisted_frontier != null or scan.holds_authority) &redo_log.replayBufferedPrefix else &redo_log.replayBounded;
+            return read(allocator, file.file, scan.io, offset, end - start, floor, ceiling, scan.covered, callback, context);
+        }
+
         fn verify(scan: ColdScanCheck, outcome: redo_log.ReplayOutcome) !void {
             if (scan.persisted_frontier) |frontier| {
                 if ((outcome.last_sequence orelse 0) < frontier.sequence or outcome.valid_bytes != frontier.end_offset or
@@ -8445,6 +8479,19 @@ pub const NativeFile = struct {
             }
         }
     };
+
+    fn replaySealedSuffix(self: *const NativeFile, allocator: Allocator, io: std.Io, cut: redo_log.Frontier, start: u64, end: u64, floor: u64, covered: u64, callback: ?redo_log.Callback, ctx: ?*anyopaque) !redo_log.ReplayOutcome {
+        if (start > end or end > self.header.redo_log_capacity or end != cut.end_offset or
+            cut.segment != self.activeRedoSegment() or cut.combined) return error.InvalidEncryptedRedoFrontier;
+        if (start == end) {
+            if (floor < cut.sequence) return error.InvalidEncryptedRedo;
+            return .{ .valid_count = 0, .valid_bytes = 0, .last_sequence = floor, .generation = cut.generation, .stop_reason = .end_of_region };
+        }
+        var suffix = cut;
+        suffix.end_offset -= start;
+        const offset = try std.math.add(u64, self.header.redoOffset(), start);
+        return redo_log.replayEncryptedPrefix(allocator, self.file, io, offset, end - start, suffix, floor, covered, self.page_cipher.?, callback, ctx);
+    }
 
     /// The most record payload bytes a later opener copies while scanning to
     /// catch the shared overlay up without rereading the log.
@@ -8496,20 +8543,20 @@ pub const NativeFile = struct {
         if (region) |r| r.noteSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, self.durability_policy == .full_fsync);
     }
 
-    fn redoFrontierSlots(header: Header) redo_log.FrontierSlots {
+    fn redoFrontierSlots(cipher: ?*const redo_log.FileCipher, header: Header) redo_log.FrontierSlots {
         std.debug.assert(header.protected_redo);
         const page_size: u64 = header.page_size;
-        return .{ .offsets = .{ header.redo_log_offset - 2 * page_size, header.redo_log_offset - page_size } };
+        return .{ .cipher = cipher, .offsets = .{ header.redo_log_offset - 2 * page_size, header.redo_log_offset - page_size } };
     }
 
     /// Read sealed frontiers and recover stores written by the short-lived
     /// combined protocol. A legacy combined slot can have reached disk
     /// before its WAL range. New commits seal only after syncing that range.
-    fn readDurableFrontier(allocator: Allocator, file: std.Io.File, io: std.Io, header: Header) !?redo_log.FrontierSlots.Published {
-        const read = try redoFrontierSlots(header).readSlots(file, io);
+    fn readDurableFrontier(cipher: ?*const redo_log.FileCipher, allocator: Allocator, file: std.Io.File, io: std.Io, header: Header) !?redo_log.FrontierSlots.Published {
+        const read = try redoFrontierSlots(cipher, header).readSlots(file, io);
         const newest = read.newest orelse return null;
         if (!newest.frontier.combined) return newest;
-        if (header.sealed_redo_required) return error.NativeRedoLogCorrupt;
+        if (cipher != null or header.sealed_redo_required) return error.NativeRedoLogCorrupt;
         const checkpoint = header.checkpoints[header.active_checkpoint];
         if (newest.frontier.sequence <= checkpoint.redo_folded_through) return newest;
         const older = read.other orelse return newest;
@@ -8532,8 +8579,8 @@ pub const NativeFile = struct {
         return rotation.active;
     }
 
-    fn writeRedoBaseline(file: std.Io.File, io: std.Io, header: Header, sequence: u64) !void {
-        _ = try redoFrontierSlots(header).writeNext(file, io, null, .{
+    fn writeRedoBaseline(cipher: ?*const redo_log.FileCipher, file: std.Io.File, io: std.Io, header: Header, sequence: u64) !void {
+        _ = try redoFrontierSlots(cipher, header).writeNext(file, io, null, .{
             .generation = 0,
             .sequence = sequence,
             .end_offset = 0,
@@ -8543,6 +8590,7 @@ pub const NativeFile = struct {
     /// Turns on cross-process commit sealing. Only an externally locked
     /// protected-redo file that syncs, with a shared region, pipelines.
     pub fn enablePipelinedSeal(self: *NativeFile) !void {
+        if (self.page_cipher != null) return error.EncryptedLitePipelinedSealUnsupported;
         if (self.redo == null or !self.header.protected_redo or !self.header.sealed_tail_required or self.syncsSkipped() or !self.externally_locked) return error.UnsupportedOperation;
         _ = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         self.pipelined_seal = true;
@@ -8588,7 +8636,7 @@ pub const NativeFile = struct {
         try readHeaderExactAt(self.file, io, &header_bytes);
         var header = try self.decodeDiskHeader(&header_bytes);
         header.checkpoints[header.active_checkpoint] = known;
-        const previous = (try readDurableFrontier(self.allocator, self.file, io, header)) orelse return error.NativeRedoLogCorrupt;
+        const previous = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, header)) orelse return error.NativeRedoLogCorrupt;
         const own_claim = ownSidecarWriterClaim(io, sidecar_identity);
         // A takeover, a fold or a sealer that died sealed it first. A dead
         // sealer may have left the slot written but not synced: complete the
@@ -8620,7 +8668,7 @@ pub const NativeFile = struct {
         try self.syncRedoDataWithPolicy(policy);
         prefix = @max(prefix, previous.frontier.sequence);
         self.sealCrashPoint(.after_data_sync);
-        const publication = try redoFrontierSlots(header).writeNext(self.file, io, previous, .{
+        const publication = try redoFrontierSlots(self.page_cipher, header).writeNext(self.file, io, previous, .{
             .generation = tail.salt,
             .sequence = tail.sequence,
             .end_offset = tail.end_offset,
@@ -8653,6 +8701,7 @@ pub const NativeFile = struct {
     /// the recovery writer, validating the prefix under the seal lock. The
     /// ordinary seal path never acquires this lease or replays the WAL.
     fn finishInterruptedCut(self: *NativeFile, region: *shared_lock_region.Region) !SealProgress {
+        if (self.page_cipher != null) return error.EncryptedLitePipelinedSealUnsupported;
         const io = self.runtimeIo();
         const lease = acquireWriterLock(self.allocator, io, self.path) catch |err| switch (err) {
             error.WouldBlock, error.FileBusy => return .busy,
@@ -8846,7 +8895,7 @@ pub const NativeFile = struct {
 
     fn writeAndSyncRedoFrontier(self: *NativeFile, writer: *redo_log.Writer, retry: bool) !void {
         const io = self.runtimeIo();
-        const slots = redoFrontierSlots(self.header);
+        const slots = redoFrontierSlots(self.page_cipher, self.header);
         const redo = &self.redo.?;
         // Pipelined sealers write frontiers without the lease: serialize
         // with them, and read the slot they may have advanced.
@@ -8886,7 +8935,7 @@ pub const NativeFile = struct {
         redo.frontier_cache = null;
         // The verified frontier, so a slot a crash left without its records
         // is the one overwritten next.
-        const previous = cached orelse (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
+        const previous = cached orelse (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
         const sequence = writer.last_sequence orelse 0;
         const publication = if (previous.frontier.sequence != sequence)
             try slots.writeNext(self.file, io, previous, .{
@@ -9142,8 +9191,7 @@ pub const NativeFile = struct {
                 };
                 if (ctx.skip) return;
                 var rctx: RecordCtx = .{ .guard = ctx.guard, .overlay = overlay, .pop_allocator = pop_allocator };
-                const replay = if (ctx.check.persisted_frontier != null or ctx.check.holds_authority) &redo_log.replayBufferedPrefix else &redo_log.replayBounded;
-                var full_outcome = try replay(pop_allocator, ctx.file.file, ctx.io, ctx.file.header.redoOffset() + ctx.start_offset, ctx.end_offset - ctx.start_offset, ctx.start_after_sequence, ctx.max_sequence, ctx.check.covered, RecordCtx.onRecord, &rctx);
+                var full_outcome = try ctx.check.replay(pop_allocator, ctx.start_offset, ctx.end_offset, ctx.start_after_sequence, ctx.max_sequence, RecordCtx.onRecord, &rctx);
                 full_outcome.valid_bytes += ctx.start_offset;
                 // A failure here discards the overlay this call built.
                 try ctx.check.verify(full_outcome);
@@ -9337,7 +9385,7 @@ pub const NativeFile = struct {
             // session proof. For that fallback, compare with the disk
             // frontier without treating a newer tuple as already durable.
             if (protected and self.read_only and !use_persisted_frontier and replay_ceiling != null and !live_watermark) {
-                const seal = (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
+                const seal = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
                 if (seal.frontier.sequence > @max(folded_through, replay_ceiling.?)) {
                     publish_waits += 1;
                     if (publish_waits >= cold_publish_wait_polls) return error.FileBusy;
@@ -9353,7 +9401,7 @@ pub const NativeFile = struct {
                 observed_checkpoint = folded_through;
                 published_fold_start = 0;
                 const frontier = synced_without_region orelse frontier: {
-                    const durable = (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
+                    const durable = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
                     break :frontier durable.frontier;
                 };
                 if (synced_without_region != null and checkpoint.commit_sequence > frontier.sequence) return error.FileBusy;
@@ -9386,10 +9434,10 @@ pub const NativeFile = struct {
             };
             // A live publication bounds recovery. Use the matching disk
             // tuple to bind a borrowed cursor to that WAL generation.
-            if (persisted_frontier == null and recovery_base != null and live_watermark and
+            if (persisted_frontier == null and (recovery_base != null or self.page_cipher != null) and live_watermark and
                 !segment_mismatch and replay_ceiling != null and replay_ceiling == promised_durable)
             {
-                const matching = redoFrontierSlots(self.header).readSequence(self.file, io, replay_ceiling.?) catch |err| switch (err) {
+                const matching = redoFrontierSlots(self.page_cipher, self.header).readSequence(self.file, io, replay_ceiling.?) catch |err| switch (err) {
                     error.InputOutput => null,
                     else => return err,
                 };
@@ -9401,6 +9449,7 @@ pub const NativeFile = struct {
                 }
             }
             skip_scan = if (replay_ceiling) |ceiling| ceiling <= folded_through else false;
+            if (self.page_cipher != null and !skip_scan and persisted_frontier == null) return error.FileBusy;
             // The first opener in this process lets its overlay population
             // be the only scan: one read and checksum of each payload, with
             // the checks below run inside it so a failed check discards the
@@ -9558,29 +9607,28 @@ pub const NativeFile = struct {
                         visit.staged.deinit(visit.allocator);
                     }
                 };
-                var visit: Visit = .{ .meta = &meta_ctx, .have_through = have_through, .allocator = allocator, .entry = entry, .io = io, .verify_only = frontier_to_seal != null };
+                var visit: Visit = .{ .meta = &meta_ctx, .have_through = have_through, .allocator = allocator, .entry = entry, .io = io, .verify_only = frontier_to_seal != null or self.page_cipher != null };
                 defer visit.deinit();
-                const replay = if (persisted_frontier != null or owns_recovery_fence) &redo_log.replayBufferedPrefix else &redo_log.replayBounded;
-                const base = self.header.redoOffset() + fold_start;
-                meta_outcome = try replay(allocator, self.file, io, base, scan_end - fold_start, scan_floor, ceiling, scan_check.covered, Visit.onRecord, &visit);
+                meta_outcome = try scan_check.replay(allocator, fold_start, scan_end, scan_floor, ceiling, Visit.onRecord, &visit);
                 meta_outcome.valid_bytes += fold_start;
-                if (frontier_to_seal) |frontier| {
+                if (visit.verify_only) {
                     try scan_check.verify(meta_outcome);
-                    try self.sealRecoveredFrontier(io, scan_region, frontier);
-                    pctx.synced = true;
+                    if (frontier_to_seal) |frontier| {
+                        try self.sealRecoveredFrontier(io, scan_region, frontier);
+                        pctx.synced = true;
+                    }
                     if (visit.first_missing) |missing| {
                         visit.verify_only = false;
-                        const length = meta_outcome.valid_bytes - fold_start - missing.offset;
-                        const installed = try redo_log.replayBufferedPrefix(allocator, self.file, io, base + missing.offset, length, missing.sequence - 1, ceiling, scan_check.covered, Visit.onRecord, &visit);
-                        if (installed.valid_bytes != length or installed.last_sequence != meta_outcome.last_sequence) return error.NativeRedoLogCorrupt;
+                        const start = fold_start + missing.offset;
+                        const installed = try scan_check.replay(allocator, start, meta_outcome.valid_bytes, missing.sequence - 1, ceiling, Visit.onRecord, &visit);
+                        if (installed.valid_bytes != meta_outcome.valid_bytes - start or installed.last_sequence != meta_outcome.last_sequence) return error.NativeRedoLogCorrupt;
                     }
                 }
                 try visit.flush(null);
                 if (visit.decoded != 0) _ = self.adoption_epoch.fetchAdd(1, .acq_rel);
                 overlay_caught_up = true;
             } else {
-                const replay = if (persisted_frontier != null or owns_recovery_fence) &redo_log.replayBufferedPrefix else &redo_log.replayBounded;
-                meta_outcome = try replay(allocator, self.file, io, self.header.redoOffset() + fold_start, scan_end - fold_start, scan_floor, replay_ceiling, scan_check.covered, MetaCtx.onRecord, &meta_ctx);
+                meta_outcome = try scan_check.replay(allocator, fold_start, scan_end, scan_floor, replay_ceiling, MetaCtx.onRecord, &meta_ctx);
                 meta_outcome.valid_bytes += fold_start;
             }
             scan_check.verify(meta_outcome) catch |err| switch (err) {
@@ -10702,9 +10750,7 @@ pub const NativeFile = struct {
         }
         var next_header = self.header;
         next_header.redo_log_capacity = target_capacity;
-        var encoded: [header_size]u8 = undefined;
-        encodeHeader(&encoded, next_header);
-        try self.file.writePositionalAll(io, &encoded, 0);
+        try self.writeDiskHeaderTo(self.file, next_header);
         if (!self.skip_barriers) try self.file.sync(io);
         self.header.redo_log_capacity = target_capacity;
         self.last_synced_header = self.header;
@@ -10886,7 +10932,7 @@ pub const NativeFile = struct {
     /// reads (`redoOverlayEntry`'s own `checkpoint.commit_sequence` bound)
     /// actually see the records this call just applied.
     fn readRegionlessRedoVisibility(self: *NativeFile, io: std.Io) !?redo_log.Frontier {
-        return redoFrontierSlots(self.header).readSyncedWithoutRegion(self.file, io) catch |err| switch (err) {
+        return redoFrontierSlots(self.page_cipher, self.header).readSyncedWithoutRegion(self.file, io) catch |err| switch (err) {
             error.InputOutput => null,
             else => return err,
         };
@@ -10989,7 +11035,7 @@ pub const NativeFile = struct {
             slot.redo_folded_through != redo.checkpoint_sequence or
             !std.meta.eql(slot.redo_rotation, current.redo_rotation)) return null;
 
-        const slots = redoFrontierSlots(disk);
+        const slots = redoFrontierSlots(self.page_cipher, disk);
         // This path only proves equality with an already verified local
         // cut. A freshly observed frontier can never authorize adoption.
         var frontier = ((try slots.readLatest(self.file, io)) orelse return null).frontier;
@@ -11016,7 +11062,7 @@ pub const NativeFile = struct {
         const redo = self.redo orelse return false;
         // Sampling can prove that there is no work. It cannot authorize
         // replay, which still requires a writer fence or a visibility proof.
-        if (redoFrontierSlots(self.header).readLatest(self.file, io) catch null) |published| {
+        if (redoFrontierSlots(self.page_cipher, self.header).readLatest(self.file, io) catch null) |published| {
             if (published.frontier.sequence <= redo.durable_sequence) {
                 const checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, self.header.page_size, try self.file.length(io));
                 if (@max(checkpoints[0].commit_sequence, checkpoints[1].commit_sequence) <= redo.durable_sequence) return false;
@@ -11033,7 +11079,7 @@ pub const NativeFile = struct {
             const synced = (try self.readRegionlessRedoVisibility(io)) orelse return false;
             if (synced.sequence <= redo.durable_sequence) return false;
         } else {
-            const persisted = (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
+            const persisted = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt;
             // Checkpoint-only groups can advance without writing a WAL frontier.
             const checkpoints = loadCheckpointSlots(self.page_cipher, self.file, io, self.header.page_size, try self.file.length(io));
             if (@max(persisted.frontier.sequence, checkpoints[0].commit_sequence, checkpoints[1].commit_sequence) <= redo.durable_sequence) return false;
@@ -11794,7 +11840,7 @@ pub const NativeFile = struct {
         try readHeaderExactAt(self.file, io, &header_bytes);
         var disk_header = try self.decodeDiskHeader(&header_bytes);
         if (disk_header.protected_redo and !self.no_sync) {
-            const seal = (try readDurableFrontier(self.allocator, self.file, io, disk_header)) orelse return error.NativeRedoLogCorrupt;
+            const seal = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, disk_header)) orelse return error.NativeRedoLogCorrupt;
             if (seal.frontier.sequence > fold_sequence) return true;
         }
         const file_size = (try self.file.stat(io)).size;
@@ -11946,6 +11992,7 @@ pub const NativeFile = struct {
         if (region == null and self.header.sealed_tail_required)
             try shared_lock_region.Region.checkRegionlessWriter(self.allocator, self.runtimeIo(), self.path, self.dataIdentity() orelse return error.InvalidTransactionState);
         if (region) |r| if (r.cutPending()) {
+            if (self.page_cipher != null) return error.EncryptedLitePipelinedSealUnsupported;
             // This writer already holds authority. Finish a predecessor's cut
             // before any cached cursor or fold reset can reuse its sequence.
             try recoverWriterFile(self.allocator, self.runtimeIo(), self.file, r, self.durability_policy, false);
@@ -11963,7 +12010,7 @@ pub const NativeFile = struct {
             // region; a redo append advances neither slot): check the log
             // itself too. A complete record newer than the fold at its start
             // means another writer reset the log and appended there.
-            const reused = try redo_log.firstRecordNewerThan(self.allocator, self.file, io, self.header.redoOffset(), self.header.redo_log_capacity, pending.fold_sequence);
+            const reused = try redo_log.firstRecordNewerThanWithKey(self.page_cipher, self.allocator, self.file, io, self.header.redoOffset(), self.header.redo_log_capacity, pending.fold_sequence);
             if (reused != null or try self.redoLogAdvancedPast(io, pending.fold_sequence)) {
                 redo.pending_log_reset = null;
                 redo.tail_source = .unknown;
@@ -12031,7 +12078,7 @@ pub const NativeFile = struct {
         const capacity = self.header.redo_log_capacity;
         if (start_offset > capacity) return error.NativeRedoLogCorrupt;
         const persisted = if (self.header.protected_redo and !self.no_sync)
-            (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt
+            (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse return error.NativeRedoLogCorrupt
         else
             null;
 
@@ -12087,7 +12134,19 @@ pub const NativeFile = struct {
             if (tail.reset_generation != @max(redo.log_reset_generation, promised_state.reset_generation) or tail.segment != self.activeRedoSegment()) break :tail null;
             break :tail tail;
         } else null else null;
+        // The encrypted writer acknowledges synchronous groups through a
+        // sealed frontier. Recovery resumes exactly there. Anything beyond
+        // that frontier was never acknowledged.
+        if (self.page_cipher != null and appended != null) return error.EncryptedLitePipelinedSealUnsupported;
         const scan_end = if (appended) |tail| tail.end_offset else if (persisted) |seal| end: {
+            if (self.page_cipher != null) {
+                if (seal.frontier.sequence <= redo.checkpoint_sequence) {
+                    start_offset = 0;
+                    break :end 0;
+                }
+                if (start_offset > seal.frontier.end_offset) return error.InvalidEncryptedRedoFrontier;
+                break :end seal.frontier.end_offset;
+            }
             if (seal.frontier.sequence <= covered) break :end capacity;
             if (seal.frontier.end_offset < start_offset or seal.frontier.end_offset > capacity) return error.NativeRedoLogCorrupt;
             break :end seal.frontier.end_offset;
@@ -12136,7 +12195,11 @@ pub const NativeFile = struct {
         else
             redo_log.replayBounded;
         const ceiling: ?u64 = if (appended) |tail| tail.sequence else if (persisted) |seal| @max(seal.frontier.sequence, floor) else null;
-        var scan = try replay_prefix(self.allocator, self.file, io, base + start_offset, scan_end - start_offset, floor, ceiling, covered, Scan.onRecord, &scan_ctx);
+        var scan: redo_log.ReplayOutcome = if (self.page_cipher != null) protected: {
+            const cut = (persisted orelse return error.InvalidEncryptedRedoFrontier).frontier;
+            if (cut.sequence <= redo.checkpoint_sequence) break :protected .{ .valid_count = 0, .valid_bytes = 0, .generation = null, .last_sequence = redo.checkpoint_sequence, .stop_reason = .end_of_region };
+            break :protected try self.replaySealedSuffix(self.allocator, io, cut, start_offset, scan_end, floor, covered, Scan.onRecord, &scan_ctx);
+        } else try replay_prefix(self.allocator, self.file, io, base + start_offset, scan_end - start_offset, floor, ceiling, covered, Scan.onRecord, &scan_ctx);
         scan.valid_bytes += start_offset;
         const published = if (region) |r| r.readLogStateChecked() else null;
         // The sealed prefix verifies exactly; an adopted tail may stop short.
@@ -12233,7 +12296,10 @@ pub const NativeFile = struct {
         }
         if (scan_ctx.first_missing) |missing| {
             const offset = start_offset + missing.offset;
-            const suffix = try redo_log.replayBufferedPrefix(self.allocator, self.file, io, base + offset, scan.valid_bytes - offset, missing.sequence - 1, scan.last_sequence, covered, Apply.onRecord, &apply);
+            const suffix = if (self.page_cipher != null)
+                try self.replaySealedSuffix(self.allocator, io, persisted.?.frontier, offset, scan.valid_bytes, missing.sequence - 1, covered, Apply.onRecord, &apply)
+            else
+                try redo_log.replayBufferedPrefix(self.allocator, self.file, io, base + offset, scan.valid_bytes - offset, missing.sequence - 1, scan.last_sequence, covered, Apply.onRecord, &apply);
             if (suffix.last_sequence != scan.last_sequence or suffix.valid_bytes != scan.valid_bytes - offset) return error.NativeRedoLogCorrupt;
         }
 
@@ -12482,7 +12548,11 @@ pub const NativeFile = struct {
                 const resume_at = try self.redoResumeCursor(io, entry, floor, header);
                 if (builtin.is_test and resume_at == null) test_stale_writer_full_scans += 1;
                 const start_offset: u64 = if (resume_at) |cursor| cursor.tail else 0;
-                var outcome = try redo_log.replayBounded(self.allocator, self.file, io, header.redoOffset() + start_offset, header.redo_log_capacity - start_offset, if (resume_at) |cursor| @max(floor, cursor.last_sequence) else floor, null, header.checkpoints[header.active_checkpoint].commit_sequence, Noop.onRecord, null);
+                const resume_floor = if (resume_at) |cursor| @max(floor, cursor.last_sequence) else floor;
+                var outcome = if (self.page_cipher) |cipher| protected: {
+                    const cut = (try redoFrontierSlots(cipher, header).readSequence(self.file, io, latest) orelse return error.FileBusy).frontier;
+                    break :protected try self.replaySealedSuffix(self.allocator, io, cut, start_offset, cut.end_offset, resume_floor, header.checkpoints[header.active_checkpoint].commit_sequence, Noop.onRecord, null);
+                } else try redo_log.replayBounded(self.allocator, self.file, io, header.redoOffset() + start_offset, header.redo_log_capacity - start_offset, resume_floor, null, header.checkpoints[header.active_checkpoint].commit_sequence, Noop.onRecord, null);
                 outcome.valid_bytes += start_offset;
                 if (resume_at) |cursor| if (outcome.last_sequence == null) {
                     outcome.last_sequence = cursor.last_sequence;
@@ -13358,7 +13428,7 @@ pub const NativeFile = struct {
             return err;
         };
         self.releaseLifetimeWriterRegion();
-        try redoFrontierSlots(self.header).noteSyncedWithoutRegion(self.file, self.runtimeIo(), .{
+        try redoFrontierSlots(self.page_cipher, self.header).noteSyncedWithoutRegion(self.file, self.runtimeIo(), .{
             .sequence = checkpoint.commit_sequence,
             .generation = 0,
             .end_offset = 0,
@@ -17701,7 +17771,7 @@ pub const NativeFile = struct {
         // never through flushTransactionWrites's redo diversion -- so it
         // never stages anything into redo.logical_pending/pending/shared.
         // publishCheckpoint's own preemptive "would this record overflow
-        // the log" check (redo.pendingRecordLen() > redo.writer.remaining())
+        // the log" check (redo.pendingRecordLen(self.page_cipher) > redo.writer.remaining())
         // is therefore always comparing against this commit's own (empty)
         // staged bytes, never against how full the log already is from
         // *prior* commits -- and its "page-shaped only" fallback branch,
@@ -20026,7 +20096,7 @@ pub const NativeFile = struct {
             if (after_size > limit) return error.LiteStorageBudgetExceeded;
         }
         try compact_file.setLength(io, after_size);
-        if (compact_header.protected_redo) try writeRedoBaseline(compact_file, io, compact_header, compact_header.checkpoints[compact_header.active_checkpoint].commit_sequence);
+        if (compact_header.protected_redo) try writeRedoBaseline(self.page_cipher, compact_file, io, compact_header, compact_header.checkpoints[compact_header.active_checkpoint].commit_sequence);
         if (!self.syncsSkipped()) try compact_file.sync(io);
         if (cancel) |token| try token.check();
         // `prepared` gets published into `self.path`'s place
@@ -20092,7 +20162,7 @@ pub const NativeFile = struct {
             try self.file.writePositionalAll(io, &trailer, self.header.redoOffset() + frontier.end_offset);
         }
         if (self.header.protected_redo) {
-            _ = try redoFrontierSlots(self.header).writeNext(self.file, io, null, frontier);
+            _ = try redoFrontierSlots(self.page_cipher, self.header).writeNext(self.file, io, null, frontier);
         }
     }
 
@@ -20169,18 +20239,25 @@ pub const NativeFile = struct {
                     }
                 }
                 const log_start = self.header.redo_log_offset;
-                const reservation_start = if (self.header.protected_redo) redoFrontierSlots(self.header).offsets[0] else log_start;
+                const reservation_start = if (self.header.protected_redo) redoFrontierSlots(self.page_cipher, self.header).offsets[0] else log_start;
                 try self.copySnapshotRange(out_file, buffer, 0, reservation_start, cancel);
                 if (sequence <= folded) {
-                    exported_frontier = .{ .generation = 0, .sequence = folded, .end_offset = 0 };
+                    exported_frontier = .{ .generation = 0, .segment = self.activeRedoSegment(), .sequence = folded, .end_offset = 0 };
                 } else {
                     const active = self.header.redoOffset();
                     var output = out_file.writer(io, buffer);
                     try output.seekTo(active);
-                    const scan = redo_log.copyVerifiedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, folded, sequence, slot_sequence, &output, if (cancel) |token| token.parent else .none) catch |err| return output.err orelse err;
+                    const cancellation: @import("antfly_cancellation").CancellationToken = if (cancel) |token| token.parent else .none;
+                    const scan = if (self.page_cipher) |cipher| verified: {
+                        const frontiers = redoFrontierSlots(cipher, self.header);
+                        const published = try frontiers.readSequence(self.file, io, sequence) orelse break :raw_copy false;
+                        if (published.frontier.segment != self.activeRedoSegment()) break :raw_copy false;
+                        if (published.frontier.combined) return error.InvalidEncryptedRedoFrontier;
+                        break :verified redo_log.copyEncryptedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, published.frontier, folded, slot_sequence, cipher, &output, cancellation) catch |err| return output.err orelse err;
+                    } else redo_log.copyVerifiedPrefix(self.allocator, self.file, io, active, self.header.redo_log_capacity, folded, sequence, slot_sequence, &output, cancellation) catch |err| return output.err orelse err;
                     if (scan.last_sequence != sequence or scan.generation == null) break :raw_copy false;
                     output.interface.flush() catch |err| return output.err orelse err;
-                    exported_frontier = .{ .generation = scan.generation.?, .sequence = sequence, .end_offset = scan.valid_bytes };
+                    exported_frontier = .{ .generation = scan.generation.?, .segment = self.activeRedoSegment(), .sequence = sequence, .end_offset = scan.valid_bytes };
                 }
                 try self.copySnapshotRange(out_file, buffer, log_start + self.header.redoReservation(), snapshot_size, cancel);
             } else {
@@ -22736,7 +22813,7 @@ pub const NativeFile = struct {
             // Reopen in that case so both roots and the append cursor are
             // recovered together before accepting another write.
             const latest_checkpoint = @max(slots[0].commit_sequence, slots[1].commit_sequence);
-            const frontier = (try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse
+            const frontier = (try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse
                 return error.OutcomeReconciliationRequired;
             const visibility = try self.readRegionlessRedoVisibility(io);
             if ((slots[0].page_count == 0 and slots[1].page_count == 0) or latest_checkpoint > proposed.commit_sequence or
@@ -23424,7 +23501,7 @@ pub const NativeFile = struct {
                     // below entirely, rather than layering a now-stale
                     // `next` on top of what the checkpoint already
                     // published.
-                    if (redo.pendingRecordLen() > redo.writer.remaining() or redo.physicalSupersedesPending()) {
+                    if (redo.pendingRecordLen(self.page_cipher) > redo.writer.remaining() or redo.physicalSupersedesPending()) {
                         if (redo.logical_pending.items.len != 0 or redo.physicalSupersedesPending()) {
                             // This commit diverted logical mutations, so
                             // `checkpointRedoLog`'s own fold (over
@@ -23493,7 +23570,7 @@ pub const NativeFile = struct {
                         // `error.LogFull` directly, uncaught, on a commit
                         // that is not actually uncertain, merely out of
                         // room to log its own non-durable tracking entry.
-                        try_ride_along_append = redo.pendingRecordLen() <= redo.writer.remaining();
+                        try_ride_along_append = redo.pendingRecordLen(self.page_cipher) <= redo.writer.remaining();
                     }
                 }
                 if (try_ride_along_append) {
@@ -23531,7 +23608,7 @@ pub const NativeFile = struct {
                     // commits), independent of any crash or injected fault --
                     // the uncrashed discovery pass alone could hit it.
                     if (self.redo) |*redo| {
-                        redo.appendRecord(self.allocator, next.commit_sequence, CompactCheckpoint.fromCheckpointSlot(next)) catch |err| {
+                        redo.appendRecord(self, next.commit_sequence, CompactCheckpoint.fromCheckpointSlot(next)) catch |err| {
                             // perf/lwa-maint-serialize: `appendRecord` no
                             // longer clears `logical_pending`/`pending` or
                             // drops `overlay_undo` on its own (see that
@@ -24153,7 +24230,7 @@ pub const NativeFile = struct {
             var try_redo_log = true;
             // A tree write that supersedes unfolded overlay versions commits
             // through a fold, which skips them (`physical_supersedes`).
-            if (redo.pendingRecordLen() > redo.writer.remaining() or redo.physicalSupersedesPending()) {
+            if (redo.pendingRecordLen(self.page_cipher) > redo.writer.remaining() or redo.physicalSupersedesPending()) {
                 // perf/lwa-reuse-loss: the original condition here was
                 // `redo.logical_pending.items.len != 0` -- *this* commit's
                 // own diverted logical mutations. But `checkpoint` (the
@@ -24274,7 +24351,7 @@ pub const NativeFile = struct {
                 // and wrong, `error.OutcomeUnknown` -- wrong because
                 // nothing about this commit is actually uncertain, it
                 // simply has nowhere to log its own tracking entry.
-                try_redo_log = redo.pendingRecordLen() <= redo.writer.remaining();
+                try_redo_log = redo.pendingRecordLen(self.page_cipher) <= redo.writer.remaining();
             }
             if (try_redo_log) {
                 // §9.1/§9.3: the on-disk checkpoint slot is untouched here --
@@ -24319,7 +24396,7 @@ pub const NativeFile = struct {
                         self.test_fail_checkpoint_publication = null;
                         break :blk err;
                     };
-                    redo.appendRecord(self.allocator, checkpoint.commit_sequence, CompactCheckpoint.fromCheckpointSlot(checkpoint)) catch |err| break :blk err;
+                    redo.appendRecord(self, checkpoint.commit_sequence, CompactCheckpoint.fromCheckpointSlot(checkpoint)) catch |err| break :blk err;
                     if (comptime builtin.is_test) if (self.test_fail_redo_sync) |err| {
                         self.test_fail_redo_sync = null;
                         break :blk err;
@@ -24781,7 +24858,7 @@ pub const NativeFile = struct {
                 self.checkpoint_publication_uncertain or self.redo_frontier_uncertain) return error.InvalidTransactionState;
             const io = self.runtimeIo();
             const checkpoint = self.activeCheckpoint();
-            var frontier = ((try readDurableFrontier(self.allocator, self.file, io, self.header)) orelse
+            var frontier = ((try readDurableFrontier(self.page_cipher, self.allocator, self.file, io, self.header)) orelse
                 return error.NativeRedoLogCorrupt).frontier;
             if (self.redo) |*redo| {
                 if (redo.unsynced_from != null or redo.syncedSequence() > @max(frontier.sequence, checkpoint.redo_folded_through))
@@ -24790,7 +24867,7 @@ pub const NativeFile = struct {
             }
             try self.syncIfRequired(null);
             frontier.combined = false;
-            const slots = redoFrontierSlots(self.header);
+            const slots = redoFrontierSlots(self.page_cipher, self.header);
             try slots.writeSlot(self.file, io, .{ .slot = 0, .frontier = frontier });
             try slots.writeSlot(self.file, io, .{ .slot = 1, .frontier = frontier });
             try slots.noteSyncedWithoutRegion(self.file, io, frontier);
@@ -25477,7 +25554,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     if (state.poisoned()) return error.OutcomeUnknown;
     const tail = (try region.readAppendedTail()) orelse return;
     const policy = if (tail.require_full_sync) .full_fsync else caller_policy;
-    const previous = (try NativeFile.readDurableFrontier(allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt;
+    const previous = (try NativeFile.readDurableFrontier(null, allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt;
     const sealed_through = @max(previous.frontier.sequence, checkpoint.redo_folded_through);
     if (tail.sequence <= @max(sealed_through, state.sealed_sequence)) {
         if (region.cutPending()) {
@@ -25520,7 +25597,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     errdefer region.poisonSeal(prefix);
     if (policy) |durability| try antfly_platform.filesystem.syncData(file.handle, durability) else try file.sync(io);
     prefix = @max(prefix, previous.frontier.sequence);
-    const publication = try NativeFile.redoFrontierSlots(header).writeNext(file, io, previous, .{
+    const publication = try NativeFile.redoFrontierSlots(null, header).writeNext(file, io, previous, .{
         .generation = outcome.generation orelse tail.salt,
         .sequence = valid_sequence,
         .end_offset = valid_end,
@@ -25553,7 +25630,7 @@ fn recoverCrashedWriterRedoState(allocator: Allocator, io: std.Io, file: std.Io.
 fn recoverCrashedWriterRedoPrefix(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     const folded_through = checkpoint.redo_folded_through;
     const persisted = if (header.protected_redo)
-        (try NativeFile.readDurableFrontier(allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt
+        (try NativeFile.readDurableFrontier(null, allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt
     else
         null;
     const ceiling = if (persisted) |seal| @max(seal.frontier.sequence, checkpoint.commit_sequence) else null;
@@ -26141,9 +26218,8 @@ pub fn inspect(allocator: Allocator, io: std.Io, path: []const u8) !InspectRepor
     return inspectWithProvider(allocator, io, path, null);
 }
 
-/// Verify a closed encrypted file's geometry and checkpoint without opening
-/// a writer or replaying its WAL. An explicitly supplied key requires an
-/// encrypted header, even if the input contains a valid plaintext checkpoint.
+/// Verify a closed file. For encrypted redo, authenticate the durable frontier
+/// and every needed journal record without applying changes to the database.
 pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, provider: ?ProtectedHeader.KeyProvider) !InspectReport {
     const invalid = struct {
         fn of(err: anyerror) InspectReport {
@@ -26169,6 +26245,14 @@ pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, p
     const file_size = (try file.stat(io)).size;
     header.checkpoints = loadCheckpointSlots(cipher, file, io, header.page_size, file_size);
     const recovered = recoverActiveCheckpoint(cipher, file, io, header, file_size, false) catch |err| return invalid(err);
+    header.active_checkpoint = recovered.index;
+    const durable_sequence = if (cipher != null and header.redo_log_capacity != 0)
+        inspectEncryptedRedo(allocator, file, io, header, cipher.?) catch |err| switch (err) {
+            error.InvalidEncryptedRedo, error.InvalidEncryptedRedoFrontier, error.ConflictingRedoFrontiers, error.NativeRedoLogCorrupt, error.AuthenticationFailed => return invalid(err),
+            else => return err,
+        }
+    else
+        null;
     const active = header.checkpoints[recovered.index];
     return .{
         .valid = true,
@@ -26177,7 +26261,21 @@ pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, p
         .active_checkpoint = recovered.index,
         .commit_sequence = active.commit_sequence,
         .page_count = active.page_count,
+        .durable_sequence = durable_sequence,
     };
+}
+
+fn inspectEncryptedRedo(allocator: Allocator, file: std.Io.File, io: std.Io, header: Header, cipher: *const redo_log.FileCipher) !u64 {
+    if (!header.protected_redo or !header.sealed_redo_required) return error.InvalidEncryptedRedoFrontier;
+    const publication = try NativeFile.readDurableFrontier(cipher, allocator, file, io, header) orelse return error.InvalidEncryptedRedoFrontier;
+    const frontier = publication.frontier;
+    const slot = header.checkpoints[header.active_checkpoint];
+    if (frontier.end_offset > header.redo_log_capacity) return error.InvalidEncryptedRedoFrontier;
+    if (frontier.sequence <= slot.redo_folded_through) return slot.commit_sequence;
+    const segment = if (slot.redo_rotation) |rotation| rotation.active else 0;
+    if (segment != frontier.segment) return error.InvalidEncryptedRedoFrontier;
+    _ = try redo_log.replayEncryptedPrefix(allocator, file, io, header.redoOffset(), header.redo_log_capacity, frontier, slot.redo_folded_through, slot.commit_sequence, cipher, null, null);
+    return @max(frontier.sequence, slot.commit_sequence);
 }
 
 pub fn checkFile(allocator: Allocator, path: []const u8) !CheckReport {
@@ -27603,6 +27701,8 @@ fn issueForDecodeError(err: anyerror) []const u8 {
     return switch (err) {
         error.TruncatedNativeHeader => "truncated_header",
         error.InvalidNativeMagic => "invalid_magic",
+        error.InvalidEncryptedRedoFrontier, error.ConflictingRedoFrontiers => "invalid_redo_frontier",
+        error.InvalidEncryptedRedo, error.NativeRedoLogCorrupt => "invalid_redo_log",
         error.LiteFileKeyRequired => "file_key_required",
         error.Unavailable => "file_key_unavailable",
         error.AuthenticationFailed, error.CorruptInput => "invalid_key_or_ciphertext",
@@ -42415,7 +42515,7 @@ test "lite redo durable frontier recovers acknowledged redo after losing one fro
         try writer.putDocument("beta", "two");
         try writer.commitTransaction();
 
-        const slots = NativeFile.redoFrontierSlots(writer.header);
+        const slots = NativeFile.redoFrontierSlots(writer.page_cipher, writer.header);
         const latest = (try slots.readLatest(writer.file, io)).?;
         const zeros: [default_page_size]u8 = @splat(0);
         try writer.file.writePositionalAll(io, &zeros, slots.offsets[latest.slot]);
@@ -42466,7 +42566,7 @@ test "lite redo a no_sync open of a protected file keeps its frontier and issues
         }
         try std.testing.expectEqual(@as(u64, 0), Counting.syncs.load(.monotonic));
         last_sequence = writer.activeCheckpoint().commit_sequence;
-        const frontier = (try NativeFile.readDurableFrontier(a, writer.file, std.testing.io, writer.header)).?.frontier;
+        const frontier = (try NativeFile.readDurableFrontier(writer.page_cipher, a, writer.file, std.testing.io, writer.header)).?.frontier;
         try std.testing.expectEqual(last_sequence, frontier.sequence);
         // Both the private image and path replacement follow the open's
         // sync policy, while the replacement still has a protected baseline.
@@ -42474,7 +42574,7 @@ test "lite redo a no_sync open of a protected file keeps its frontier and issues
         _ = try writer.vacuum();
         try std.testing.expect(writer.test_fail_generation_directory_sync);
         try std.testing.expectEqual(@as(u64, 0), Counting.syncs.load(.monotonic));
-        const replacement = (try NativeFile.readDurableFrontier(a, writer.file, std.testing.io, writer.header)).?.frontier;
+        const replacement = (try NativeFile.readDurableFrontier(writer.page_cipher, a, writer.file, std.testing.io, writer.header)).?.frontier;
         try std.testing.expect(writer.header.protected_redo);
         try std.testing.expect(replacement.sequence >= last_sequence);
     }
@@ -42506,11 +42606,11 @@ test "lite redo combined frontier falls back when its record was lost" {
         try writer.putDocument("beta", "two");
         try writer.commitTransaction();
 
-        const read = try NativeFile.redoFrontierSlots(writer.header).readSlots(writer.file, io);
+        const read = try NativeFile.redoFrontierSlots(writer.page_cipher, writer.header).readSlots(writer.file, io);
         var legacy = read.newest.?;
         try std.testing.expect(!legacy.frontier.combined);
         legacy.frontier.combined = true;
-        try NativeFile.redoFrontierSlots(writer.header).writeSlot(writer.file, io, legacy);
+        try NativeFile.redoFrontierSlots(writer.page_cipher, writer.header).writeSlot(writer.file, io, legacy);
         const newest = legacy.frontier;
         const older = read.other.?.frontier;
         try std.testing.expect(newest.end_offset > older.end_offset);
@@ -42571,16 +42671,16 @@ test "lite redo combined frontier with its records recovers every commit" {
             try writer.putDocument(key, key);
             try writer.commitTransaction();
         }
-        const slots = NativeFile.redoFrontierSlots(writer.header);
+        const slots = NativeFile.redoFrontierSlots(writer.page_cipher, writer.header);
         var legacy = (try slots.readLatest(writer.file, io)).?;
         try std.testing.expect(!legacy.frontier.combined);
         legacy.frontier.combined = true;
         try slots.writeSlot(writer.file, io, legacy);
         var sealed_header = writer.header;
         sealed_header.sealed_redo_required = true;
-        try std.testing.expectError(error.NativeRedoLogCorrupt, NativeFile.readDurableFrontier(a, writer.file, io, sealed_header));
+        try std.testing.expectError(error.NativeRedoLogCorrupt, NativeFile.readDurableFrontier(writer.page_cipher, a, writer.file, io, sealed_header));
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try std.testing.expectError(error.OutOfMemory, NativeFile.readDurableFrontier(failing.allocator(), writer.file, io, writer.header));
+        try std.testing.expectError(error.OutOfMemory, NativeFile.readDurableFrontier(writer.page_cipher, failing.allocator(), writer.file, io, writer.header));
     }
     var region = try shared_lock_region.Region.open(std.heap.page_allocator, io, path);
     defer region.close();
@@ -42850,7 +42950,7 @@ fn exerciseRegionlessSlotVisibility(fail_once: bool) !void {
     } else try writer.allocatePage("physical");
     const sequence = writer.committedSequence();
     try std.testing.expect(sequence > previous);
-    const slots = NativeFile.redoFrontierSlots(writer.header);
+    const slots = NativeFile.redoFrontierSlots(writer.page_cipher, writer.header);
     const proof = (try slots.readSyncedWithoutRegion(writer.file, io)).?;
     try std.testing.expectEqual(redo_log.Frontier{ .generation = 0, .sequence = sequence, .end_offset = 0 }, proof);
 
@@ -42945,13 +43045,13 @@ test "lite redo checkpoint reconciliation rejects a superseding lease publicatio
         try second.beginTransaction();
         try second.putDocument("newer", "durable");
         try second.commitTransaction();
-        proof = (try NativeFile.redoFrontierSlots(second.header).readSyncedWithoutRegion(second.file, io)).?;
+        proof = (try NativeFile.redoFrontierSlots(second.page_cipher, second.header).readSyncedWithoutRegion(second.file, io)).?;
         try std.testing.expect(proof.sequence > first.uncertain_checkpoint.?.commit_sequence);
     }
     var lease = try lockWriterPathWithIo(a, io, path);
     defer lease.close();
     try std.testing.expectError(error.OutcomeReconciliationRequired, first.reconcilePublicationUncertainty());
-    try std.testing.expectEqual(proof, (try NativeFile.redoFrontierSlots(first.header).readSyncedWithoutRegion(first.file, io)).?);
+    try std.testing.expectEqual(proof, (try NativeFile.redoFrontierSlots(first.page_cipher, first.header).readSyncedWithoutRegion(first.file, io)).?);
 }
 
 test "lite redo sidecar registry separates equal inodes on different devices" {
@@ -43147,7 +43247,7 @@ fn exerciseServingRedoCursor(fair: bool) !void {
     try expectRedoDocument(&next, "one", "first");
     try expectRedoDocument(&next, "two", "second");
 
-    const slots = NativeFile.redoFrontierSlots(writer.header);
+    const slots = NativeFile.redoFrontierSlots(writer.page_cipher, writer.header);
     const live = (try slots.readLatest(writer.file, io)).?;
     var prepared = live.frontier;
     prepared.sequence += 1;
@@ -43512,7 +43612,7 @@ fn openPipelinedForTest(path: []const u8) !NativeFile {
 }
 
 fn sealedFrontierForTest(file: *NativeFile) !redo_log.Frontier {
-    return (try NativeFile.redoFrontierSlots(file.header).readLatest(file.file, file.runtimeIo())).?.frontier;
+    return (try NativeFile.redoFrontierSlots(file.page_cipher, file.header).readLatest(file.file, file.runtimeIo())).?.frontier;
 }
 
 // lite-cross-process-commit-sealing.md §5.3: with no later writer, the
@@ -43988,15 +44088,15 @@ test "lite commit sealing: a failed seal never credits a dead sealer's unsynced 
     const dead_tail = (try region.readAppendedTail()).?;
     const later = try appendPipelinedForTest(&file, path, "later", "two");
     {
-        const previous = (try NativeFile.readDurableFrontier(a, file.file, io, file.header)).?;
-        _ = try NativeFile.redoFrontierSlots(file.header).writeNext(file.file, io, previous, .{
+        const previous = (try NativeFile.readDurableFrontier(file.page_cipher, a, file.file, io, file.header)).?;
+        _ = try NativeFile.redoFrontierSlots(file.page_cipher, file.header).writeNext(file.file, io, previous, .{
             .generation = dead_tail.salt,
             .sequence = dead_tail.sequence,
             .end_offset = dead_tail.end_offset,
             .segment = @intCast(dead_tail.segment),
         });
     }
-    try std.testing.expectEqual(dead.sequence, (try NativeFile.readDurableFrontier(a, file.file, io, file.header)).?.frontier.sequence);
+    try std.testing.expectEqual(dead.sequence, (try NativeFile.readDurableFrontier(file.page_cipher, a, file.file, io, file.header)).?.frontier.sequence);
     try std.testing.expect(!region.hasSyncedFrontier(dead_tail.sequence, dead_tail.salt, dead_tail.end_offset, file.durability_policy == .full_fsync));
     file.test_fail_redo_sync = error.InputOutput;
     try std.testing.expectError(error.InputOutput, file.sealThrough(later.sequence, later.cut_generation));
@@ -44291,7 +44391,7 @@ fn exerciseForeignRedoSuffix(damage: bool) !void {
 
     var lease = try lockWriterPathWithIo(a, io, path);
     defer lease.close();
-    const foreign = (try NativeFile.redoFrontierSlots(local.header).readLatest(local.file, io)).?.frontier;
+    const foreign = (try NativeFile.redoFrontierSlots(local.page_cipher, local.header).readLatest(local.file, io)).?.frontier;
     try std.testing.expect(foreign.end_offset > tail);
     if (damage) {
         const zeros: [redo_log.header_len]u8 = @splat(0);
@@ -44409,12 +44509,12 @@ test "lite redo durable frontier survives a checkpoint and log generation reuse"
         try writer.beginTransaction();
         try writer.putDocument("alpha", "one");
         try writer.commitTransaction();
-        const old = (try NativeFile.redoFrontierSlots(writer.header).readLatest(writer.file, io)).?.frontier;
+        const old = (try NativeFile.redoFrontierSlots(writer.page_cipher, writer.header).readLatest(writer.file, io)).?.frontier;
         try writer.checkpointRedoLog();
         try writer.beginTransaction();
         try writer.putDocument("beta", "two");
         try writer.commitTransaction();
-        const next = (try NativeFile.redoFrontierSlots(writer.header).readLatest(writer.file, io)).?.frontier;
+        const next = (try NativeFile.redoFrontierSlots(writer.page_cipher, writer.header).readLatest(writer.file, io)).?.frontier;
         try std.testing.expect(next.sequence > old.sequence);
         try std.testing.expect(next.generation != old.generation);
     }
@@ -45239,7 +45339,8 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
         defer file.close(io);
         const length = header.redo_log_offset + header.redoReservation();
         try file.setLength(io, length);
-        try writeSlotPageTo(&live, file, io, header.page_size, 0, .{ .commit_sequence = 21, .page_count = length / header.page_size });
+        try writeSlotPageTo(&live, file, io, header.page_size, 0, .{ .commit_sequence = 21, .redo_folded_through = 21, .page_count = length / header.page_size });
+        try NativeFile.writeRedoBaseline(&live, file, io, header, 21);
         try file.sync(io);
     }
     const inspected = try inspectWithProvider(a, io, file_path, provider.provider());
@@ -45270,6 +45371,100 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
     var clear: [header_size]u8 = undefined;
     encodeHeader(&clear, header);
     try std.testing.expectError(error.UnsupportedNativeFormatVersion, ProtectedHeader.unlock(a, provider.provider(), &clear));
+}
+
+test "lite encrypted native redo commits logical groups and verifies the cold durable cut" {
+    for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed);
+}
+
+fn testEncryptedNativeRedoRecovery(indexed: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "redo.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = "{\"active\":\"archive\",\"keys\":[{\"id\":\"archive\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}" });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    const marker = "data committed only in the sealed journal";
+    var durable: u64 = undefined;
+    var last_record: u64 = undefined;
+    {
+        var file = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = ring.provider(), .indexed_reclamation = indexed }, 128 * 1024);
+        defer file.close();
+        if (indexed) {
+            try file.beginTransaction();
+            try file.putDocument("folded", marker);
+            try file.commitTransaction();
+            try file.checkpointRedoLog();
+            try std.testing.expectEqual(@as(u1, 1), file.activeRedoSegment());
+        }
+        for ([_][]const u8{ "first", "last" }) |key| {
+            try file.beginTransaction();
+            try file.putDocument(key, marker);
+            try file.commitTransaction();
+        }
+        durable = file.durableSequence();
+        const redo = &file.redo.?;
+        try std.testing.expect(durable > redo.checkpoint_sequence);
+        last_record = file.header.redoOffset() + redo.writer.last_record_start.?;
+    }
+    {
+        var writer = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider() });
+        defer writer.close();
+        var live_reader = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .read_only = true, .internal_reader = true });
+        defer live_reader.close();
+        try writer.beginTransaction();
+        try writer.putDocument("after recovery", marker);
+        try writer.commitTransaction();
+        try live_reader.refreshCrossProcessRedoOverlay();
+        try expectRedoDocument(&live_reader, "after recovery", marker);
+        try std.testing.expect(writer.durableSequence() > durable);
+        durable = writer.durableSequence();
+        last_record = writer.header.redoOffset() + writer.redo.?.writer.last_record_start.?;
+    }
+    const bytes = try tmp.dir.readFileAlloc(io, "redo.aflite", a, .limited(1 << 22));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+    const intact = try inspectWithProvider(a, io, path, ring.provider());
+    try std.testing.expect(intact.valid);
+    try std.testing.expectEqual(durable, intact.durable_sequence.?);
+    try std.testing.expect(intact.commit_sequence < durable);
+    {
+        var reader = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .read_only = true });
+        defer reader.close();
+        var second = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .read_only = true, .pin_read_checkpoint = true });
+        defer second.close();
+        const snapshot = try testPath(a, tmp, "snapshot.aflite");
+        defer a.free(snapshot);
+        _ = try reader.copyStableSnapshotToPath(snapshot, false);
+        const snapshot_bytes = try tmp.dir.readFileAlloc(io, "snapshot.aflite", a, .limited(1 << 22));
+        defer a.free(snapshot_bytes);
+        try std.testing.expect(std.mem.indexOf(u8, snapshot_bytes, marker) == null);
+        var saved = try NativeFile.openWithIo(a, io, snapshot, .{ .file_key_provider = ring.provider(), .read_only = true });
+        defer saved.close();
+        for ([_]*NativeFile{ &reader, &second, &saved }) |handle| {
+            if (indexed) {
+                try std.testing.expectEqual(@as(u1, 1), handle.activeRedoSegment());
+                try expectRedoDocument(handle, "folded", marker);
+            }
+            for ([_][]const u8{ "first", "last", "after recovery" }) |key| {
+                const value = (try handle.getDocumentAlloc(a, key)).?;
+                defer a.free(value);
+                try std.testing.expectEqualStrings(marker, value);
+            }
+        }
+    }
+    // A genuine frontier still names the final record. Erasing its header
+    // must not turn this into a valid scan of the shorter prefix.
+    const corrupt = try tmp.dir.openFile(io, "redo.aflite", .{ .mode = .read_write });
+    defer corrupt.close(io);
+    try corrupt.writePositionalAll(io, &@as([redo_log.header_len]u8, @splat(0)), last_record);
+    const damaged = try inspectWithProvider(a, io, path, ring.provider());
+    try std.testing.expectEqualStrings("invalid_redo_log", damaged.issue.?);
+    try std.testing.expectError(error.InvalidEncryptedRedo, NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .read_only = true }));
 }
 
 test "lite encrypted native checkpoint file creates reopens commits and exports a protected snapshot" {
