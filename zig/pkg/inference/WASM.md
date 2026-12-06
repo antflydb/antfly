@@ -521,9 +521,9 @@ Client-side speech-to-text with NVIDIA Parakeet (FastConformer encoder with a CT
 
 **Weights:** `model.safetensors` (F32) or a `model.<FORMAT>.gguf` variant written by `antfly-inference-dev quantize <dir> --target gguf --format f16|q8_0|q4_0|q4_k`. Variants keep the Hugging Face tensor names, so one loader serves every precision.
 
-**JS API:** `web/runtime/parakeet-session.js` parses either header, streams one tensor at a time through a byte-range reader (`blobReader(file)` in the browser), then `transcribeParakeet()` returns text and stats. Peak memory is the model plus one tensor: the Q4_0 TDT 0.6B v3 model runs in about 760 MB of wasm32 memory. The module has no host clock, so callers time `parakeet_transcribe` themselves.
+**JS API:** `web/runtime/parakeet-session.js` parses either header, streams one tensor at a time through a byte-range reader (`blobReader(file)` in the browser), then `transcribeParakeet()` returns text and stats. Peak memory is the model plus one tensor. While a model loads, `src/web/weight_pool.zig` packs weight payloads into 64 MiB blocks, because the wasm allocator rounds each large allocation plus its header up to a power of two and the encoder's power-of-two matrices would otherwise take twice their size. The TDT 0.6B v3 model runs in about 470 MB of wasm32 memory as Q4_0 and 1.5 GB as F16; F32 (2.5 GB of weights) exceeds the 2 GiB wasm32 limit and needs the wasm64 module (3.4 GB, Node 24). The module has no host clock, so callers time `parakeet_transcribe` themselves.
 
-**Tests:** `PARAKEET_MODEL=<hf-dir> node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`.
+**Tests:** `PARAKEET_MODEL=<hf-dir> [PARAKEET_MEMORY_MODEL=wasm64] node web/test-parakeet-wasm.mjs [--weights model.Q4_0.gguf] [--json] audio.wav...`.
 
 ### CLAP Audio Embeddings
 Audio+text multimodal search in the browser.

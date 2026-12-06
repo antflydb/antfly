@@ -14,8 +14,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Usage: PARAKEET_MODEL=<hf dir> node test-parakeet-wasm.mjs [--weights model.F16.gguf] [--json] audio.wav...
-// Streams weights into wasm32 memory and transcribes each 16-bit PCM WAV file.
+// Usage: PARAKEET_MODEL=<hf dir> [PARAKEET_MEMORY_MODEL=wasm64] node test-parakeet-wasm.mjs
+//        [--weights model.F16.gguf] [--json] audio.wav...
+// Streams weights into wasm memory and transcribes each 16-bit PCM WAV file.
+// F32 weights of a 0.6B model exceed the 2 GiB wasm32 limit; use wasm64.
 
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -88,7 +90,8 @@ function readWav(path) {
 }
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const { wasm, abi } = await instantiateAntflyInferenceWasm(root, { memoryModel: 'wasm32' });
+const memoryModel = process.env.PARAKEET_MEMORY_MODEL ?? 'wasm32';
+const { wasm, abi } = await instantiateAntflyInferenceWasm(root, { memoryModel });
 assert.equal(wasm.parakeet_abi_version(), 1);
 
 const weights = fileReader(join(modelDir, weightsName));
@@ -102,14 +105,14 @@ const model = await loadParakeet({
 });
 weights.close();
 const loadMs = performance.now() - loadStart;
-if (!json) console.log(`loaded ${model.tensorCount} tensors (${(model.weightBytes / 1e6).toFixed(0)} MB, ${model.format}) in ${loadMs.toFixed(0)} ms; wasm memory ${(wasm.memory.buffer.byteLength / 1e6).toFixed(0)} MB`);
+if (!json) console.log(`loaded ${model.tensorCount} tensors (${(model.weightBytes / 1e6).toFixed(0)} MB, ${model.format}) in ${loadMs.toFixed(0)} ms; ${memoryModel} memory ${(wasm.memory.buffer.byteLength / 1e6).toFixed(0)} MB`);
 
 for (const path of audio) {
   const { pcm, rate } = readWav(path);
   const { text, stats } = transcribeParakeet(abi, model, pcm, rate);
   const totalMs = stats.elapsedMs;
   if (json) {
-    console.log(JSON.stringify({ audio: path, weights: weightsName, text, audio_seconds: stats.audioSeconds, weight_bytes: model.weightBytes, load_ms: loadMs, total_ms: totalMs, rtf: totalMs / 1000 / stats.audioSeconds, ...stats }));
+    console.log(JSON.stringify({ audio: path, weights: weightsName, text, audio_seconds: stats.audioSeconds, weight_bytes: model.weightBytes, load_ms: loadMs, memory_bytes: wasm.memory.buffer.byteLength, memory_model: memoryModel, total_ms: totalMs, rtf: totalMs / 1000 / stats.audioSeconds, ...stats }));
   } else {
     console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} frames=${stats.encoderFrames} tokens=${stats.tokens}: ${text}`);
   }

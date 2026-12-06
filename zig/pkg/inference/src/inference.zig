@@ -372,6 +372,7 @@ test {
     _ = @import("models/parakeet.zig");
     _ = @import("architectures/parakeet.zig");
     _ = @import("pipelines/parakeet_features.zig");
+    _ = @import("web/weight_pool.zig");
     _ = whisper_prompt;
     _ = native_read;
     _ = @import("metal_generated_quant_stats.zig");

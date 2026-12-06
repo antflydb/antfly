@@ -28,11 +28,15 @@ const features_mod = @import("../pipelines/parakeet_features.zig");
 const audio = @import("../pipelines/audio.zig");
 const wasm_compute = @import("../ops/wasm_compute.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
+const WeightPool = @import("weight_pool.zig").WeightPool;
 
 pub const abi_version: u32 = 1;
 pub const max_models = 4;
 
 pub const Model = struct {
+    /// Allocates the model, its weights and, once finalized, its activations.
+    backing: std.mem.Allocator,
+    pool: WeightPool,
     compute: wasm_compute.WasmCompute,
     config: parakeet.Config,
     vocab: parakeet.Vocab,
@@ -65,7 +69,8 @@ pub fn create(allocator: std.mem.Allocator, config_json: []const u8, processor_j
     for (&slots, 1..) |*slot, handle| {
         if (slot.* != null) continue;
         const model = try allocator.create(Model);
-        model.* = .{ .compute = wasm_compute.WasmCompute.init(allocator), .config = config, .vocab = vocab };
+        model.* = .{ .backing = allocator, .pool = .{ .backing = allocator }, .compute = undefined, .config = config, .vocab = vocab };
+        model.compute = wasm_compute.WasmCompute.init(model.pool.allocator());
         slot.* = model;
         return @intCast(handle);
     }
@@ -108,6 +113,7 @@ pub fn finalize(handle: u32) !void {
         }
     }
     model.finalized = true;
+    model.pool.packing = false;
 }
 
 pub fn unload(handle: u32) void {
@@ -115,7 +121,8 @@ pub fn unload(handle: u32) void {
     var cb = model.compute.computeBackend();
     cb.deinit();
     model.vocab.deinit();
-    const allocator = model.compute.allocator;
+    model.pool.deinit();
+    const allocator = model.backing;
     allocator.destroy(model);
     slots[handle - 1] = null;
 }
@@ -159,3 +166,4 @@ pub fn lastStats(handle: u32, out: []f64) !u32 {
 pub fn weightBytes(handle: u32) !u64 {
     return (try get(handle)).weight_bytes;
 }
+
