@@ -1125,7 +1125,11 @@ def test_field_embeddings_ready_with_missing_source(
     result = backup_api.query_table(
         table, {"semantic_search": "alpha", "indexes": [index], "limit": 3}
     )
-    assert set(_response_hit_ids(result)) == {"a", "b"}
+    hits = result["responses"][0]["hits"]["hits"]
+    source_ids = {
+        hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+    }
+    assert source_ids == {"a", "b"}, hits
 
 
 def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
