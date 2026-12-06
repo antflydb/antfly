@@ -1106,23 +1106,79 @@
           },
           "matching_output_positions": 512,
           "leading_output_ids": 512
+        },
+        {
+          "order": "pinned then native",
+          "native": {
+            "process_s": 267.907417917,
+            "prefill_s": 27.669711459,
+            "decode_s": 232.35214779100002,
+            "stage_plus_link_s": [
+              41.5874711979996,
+              37.78354126900069,
+              63.31603537399956,
+              89.66509995000017
+            ],
+            "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+            "public_coordinator_source_sha256": "a169cfeb464bedc27979c58940c0719041fdc075fcfbd34d67785cbd59f608c7"
+          },
+          "pinned": {
+            "process_s": 320.25732104200006,
+            "setup_and_process_s": 322.39473220900027,
+            "prefill_s": 35.49057,
+            "decode_s": 214.17774,
+            "decode_steps": 511,
+            "model_load_s": 35.511300000000006,
+            "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f",
+            "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+          },
+          "matching_output_positions": 512,
+          "leading_output_ids": 512
+        },
+        {
+          "order": "native then pinned",
+          "native": {
+            "process_s": 266.50522941699995,
+            "prefill_s": 25.371110292000004,
+            "decode_s": 233.30024620800003,
+            "stage_plus_link_s": [
+              44.61487000100016,
+              38.312061035000006,
+              60.77555233699992,
+              89.59776283499993
+            ],
+            "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+            "public_coordinator_source_sha256": "a169cfeb464bedc27979c58940c0719041fdc075fcfbd34d67785cbd59f608c7"
+          },
+          "pinned": {
+            "process_s": 219.06016924999994,
+            "setup_and_process_s": 220.75643004200037,
+            "prefill_s": 35.787150000000004,
+            "decode_s": 113.13319,
+            "decode_steps": 511,
+            "model_load_s": 35.80597,
+            "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f",
+            "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+          },
+          "matching_output_positions": 512,
+          "leading_output_ids": 512
         }
       ],
       "median": {
         "native": {
-          "process_s": 260.08053008300004,
-          "prefill_s": 30.409337417000003,
-          "decode_s": 221.57107929100002
+          "process_s": 266.50522941699995,
+          "prefill_s": 27.669711459,
+          "decode_s": 232.35214779100002
         },
         "pinned": {
-          "process_s": 442.65006095800004,
-          "prefill_s": 36.40484,
-          "decode_s": 301.72103000000004
+          "process_s": 320.25732104200006,
+          "prefill_s": 35.787150000000004,
+          "decode_s": 214.17774
         }
       },
       "native_paired_wins": {
-        "process_s": 1,
-        "prefill_s": 1,
+        "process_s": 2,
+        "prefill_s": 3,
         "decode_s": 1
       }
     },
@@ -1194,24 +1250,80 @@
           },
           "matching_output_positions": 475,
           "leading_output_ids": 17
+        },
+        {
+          "order": "pinned then native",
+          "native": {
+            "process_s": 180.020563375,
+            "prefill_s": 26.757218709000004,
+            "decode_s": 145.265801,
+            "stage_plus_link_s": [
+              62.79341386499996,
+              8.752776548000085,
+              34.0026323749999,
+              39.71697821200006
+            ],
+            "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "public_coordinator_source_sha256": "a169cfeb464bedc27979c58940c0719041fdc075fcfbd34d67785cbd59f608c7"
+          },
+          "pinned": {
+            "process_s": 357.030358125,
+            "setup_and_process_s": 358.69955608300006,
+            "prefill_s": 27.88597,
+            "decode_s": 218.31784,
+            "decode_steps": 511,
+            "model_load_s": 27.90313,
+            "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f",
+            "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+          },
+          "matching_output_positions": 475,
+          "leading_output_ids": 17
+        },
+        {
+          "order": "native then pinned",
+          "native": {
+            "process_s": 178.39724087500002,
+            "prefill_s": 26.981985416,
+            "decode_s": 143.658943542,
+            "stage_plus_link_s": [
+              63.27607845899974,
+              8.797184340000413,
+              32.8756873699995,
+              38.70999337300036
+            ],
+            "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+            "public_coordinator_source_sha256": "a169cfeb464bedc27979c58940c0719041fdc075fcfbd34d67785cbd59f608c7"
+          },
+          "pinned": {
+            "process_s": 393.38707162499986,
+            "setup_and_process_s": 394.872407459,
+            "prefill_s": 31.35626,
+            "decode_s": 259.71015,
+            "decode_steps": 511,
+            "model_load_s": 31.37677,
+            "stdout_sha256": "52ac0600ca3560b7e2ac03e3f7adbc39266efc06b9673d8e210a7a639ddf855f",
+            "output_sha256": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9"
+          },
+          "matching_output_positions": 475,
+          "leading_output_ids": 17
         }
       ],
       "median": {
         "native": {
-          "process_s": 176.49485037500006,
-          "prefill_s": 27.658585000000002,
-          "decode_s": 139.974363875
+          "process_s": 178.39724087500002,
+          "prefill_s": 26.981985416,
+          "decode_s": 143.658943542
         },
         "pinned": {
           "process_s": 390.612346333,
-          "prefill_s": 38.88067,
+          "prefill_s": 31.35626,
           "decode_s": 221.82761
         }
       },
       "native_paired_wins": {
-        "process_s": 1,
-        "prefill_s": 1,
-        "decode_s": 1
+        "process_s": 3,
+        "prefill_s": 3,
+        "decode_s": 3
       }
     }
   }
