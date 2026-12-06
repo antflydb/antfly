@@ -8419,6 +8419,9 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     if (opts.print_prompt) print("{s}\n", .{rendered});
     if (opts.print_prompt_token_ids and media_inputs.video == null) print("prompt_token_ids: {any}\n", .{ids});
 
+    const arithmetic = @import("architectures/diffusion_gemma_arithmetic.zig");
+    const previous_resident = arithmetic.setResidentText(false);
+    defer _ = arithmetic.setResidentText(previous_resident);
     const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
     var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
     const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
@@ -8436,6 +8439,27 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             trace("end", "cuda_init");
             trace("begin", "admission");
             var device = try compute.deviceMemoryInfo();
+            if (media_inputs.projector == null and compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
+                cfg.num_hidden_layers == 30 and cfg.num_experts_per_tok == 8 and arithmetic.canSelectResidentText(store))
+            {
+                _ = arithmetic.setResidentText(true);
+                const resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+                const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, false) catch |err| switch (err) {
+                    error.MemoryBudgetExceeded => null,
+                    else => return err,
+                };
+                if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
+                    if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
+                        plan = resident_plan;
+                        std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
+                    } else |err| {
+                        std.log.debug("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
+                        _ = arithmetic.setResidentText(false);
+                    }
+                } else {
+                    _ = arithmetic.setResidentText(false);
+                }
+            }
             const decoder = @import("architectures/diffusion_gemma.zig");
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var admission_plan = plan;
@@ -8444,7 +8468,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             else
                 0;
             admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
-            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes);
+            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, true);
             defer {
                 compute.prepared_bf16_banks = null;
                 placement.clear(&compute);
@@ -8458,7 +8482,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                     // Rounded host pages can exhaust a tight combined cap.
                     // Retry the exact-size ordinary plan before rejecting it.
                     placement.clear(&compute);
-                    budget = try admitDiffusionText(plan, opts, device.total_bytes);
+                    budget = try admitDiffusionText(plan, opts, device.total_bytes, true);
                 }
                 compute.prepared_bf16_banks = &placement;
                 std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
@@ -8492,7 +8516,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
         }
     } else if (comptime build_options.enable_metal) {
-        var budget = try admitDiffusionText(plan, opts, 0);
+        var budget = try admitDiffusionText(plan, opts, 0, true);
         var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
         defer hosted.lazy_weights.deinit(allocator);
         var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
@@ -8502,7 +8526,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     return error.UnsupportedBackend;
 }
 
-fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize) !runtime.tier.memory.RunBudget {
+fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, report_denial: bool) !runtime.tier.memory.RunBudget {
     const mem = runtime.tier.memory;
     const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
     var limits = mem.limitsForDiscreteDevice(mem.defaultLimitsForBackend(.gpu), device_bytes, 0);
@@ -8515,7 +8539,7 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
     limits = mem.clampDiscreteDeviceLimits(limits, device_bytes, 0);
     limits = mem.clampUnifiedDeviceLimits(limits, capacity);
     var budget = mem.RunBudget.init(limits);
-    errdefer if (budget.last_denial != null) {
+    errdefer if (report_denial and budget.last_denial != null) {
         var message: [512]u8 = undefined;
         std.log.err("diffusion admission: {s}", .{budget.lastDenialString(&message) catch "memory budget exceeded"});
     };

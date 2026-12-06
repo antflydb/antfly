@@ -18,12 +18,45 @@ const ops = @import("../ops/ops.zig");
 const CT = ops.CT;
 const mps = @import("diffusion_gemma_mps_reference.zig");
 
+/// Scoped to synchronous CLI planning, admission, model load and execution.
+/// Serving and callers that choose explicit switches retain their own policy.
+threadlocal var resident_text: bool = false;
+
+pub fn setResidentText(enabled: bool) bool {
+    const previous = resident_text;
+    resident_text = enabled;
+    return previous;
+}
+
+pub fn residentOption(comptime name: [:0]const u8) bool {
+    return @import("antfly_platform").env.getenvBoolDefault(name, resident_text);
+}
+
+pub fn canSelectResidentText(store: @import("../models/tensor_store.zig").TensorStore) bool {
+    const env = @import("antfly_platform").env;
+    inline for (.{ "REFERENCE", "RESIDENT_EXPERT_SOURCE", "MAPPED_EXPERT_SOURCE", "GROUP_EXPERT_TRANSFERS", "GROUP_EXPERT_ACTIVATION", "DEVICE_EXPERT_MIX", "PACK_EXPERT_ROWS", "WIDE_EXPERT_GROUPS", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS", "DEVICE_SAMPLING" }) |setting| {
+        if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_" ++ setting) != null) return false;
+    }
+    const file = store.ggufFile() orelse return false;
+    var banks: usize = 0;
+    var embedding = false;
+    for (file.tensors) |tensor| {
+        if (@import("std").mem.endsWith(u8, tensor.name, "_exps.weight")) {
+            if (tensor.tensor_type != .known or tensor.tensor_type.known != .BF16 or tensor.dimensions.len != 3 or tensor.dimensions[2] != 128) return false;
+            banks += 1;
+        } else if (@import("std").mem.eql(u8, tensor.name, "token_embd.weight")) {
+            embedding = tensor.tensor_type == .known and tensor.tensor_type.known == .BF16 and @import("std").mem.eql(u64, tensor.dimensions, &.{ 2816, 262144 });
+        }
+    }
+    return banks == 60 and embedding;
+}
+
 pub fn cudaEnabled() bool {
-    return @import("build_options").enable_cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE");
+    return @import("build_options").enable_cuda and residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE");
 }
 
 pub fn cacheCudaLinearWorkspace() bool {
-    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE");
+    return residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE");
 }
 
 pub fn cudaActive(cb: *const ops.ComputeBackend) bool {

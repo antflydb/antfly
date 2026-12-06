@@ -132,14 +132,14 @@ fn gatedGeluProduct(cb: *const ops.ComputeBackend, gate: CT, up: CT) !CT {
 }
 
 pub fn cudaFullConditioning() bool {
-    return arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING");
+    return arithmetic.cudaEnabled() and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING");
 }
 
 /// Source GEMMs consume the checkpoint's BF16 words directly. Keep the tied
 /// embedding separate since it is also used by embedding lookup and conditioning.
 pub fn cudaCompactProjection(name: []const u8) bool {
     if (std.mem.eql(u8, name, "token_embd.weight")) return cudaFullConditioning();
-    if (!arithmetic.cudaEnabled() or !@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS")) return false;
+    if (!arithmetic.cudaEnabled() or !arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS")) return false;
     if (std.mem.startsWith(u8, name, "self_cond_"))
         return std.mem.eql(u8, name, "self_cond_gate.weight") or std.mem.eql(u8, name, "self_cond_up.weight") or std.mem.eql(u8, name, "self_cond_down.weight");
     if (!std.mem.startsWith(u8, name, "blk.")) return false;
@@ -232,23 +232,23 @@ const GptConfig = @import("../models/gpt.zig").Config;
 /// Borrow expert slices directly from the mapped GGUF. Each reference execution
 /// materializes only the matrices for the expert that is currently active.
 pub fn cudaResidentBf16ExpertSources() bool {
-    return @import("build_options").enable_cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE");
+    return @import("build_options").enable_cuda and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE");
 }
 
 pub fn cudaGroupedExpertTransfers() bool {
-    return cudaResidentBf16ExpertSources() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS");
+    return cudaResidentBf16ExpertSources() and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS");
 }
 
 pub fn cudaDeviceExpertMix() bool {
-    return cudaGroupedExpertTransfers() and cudaReferenceExpertMixEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX");
+    return cudaGroupedExpertTransfers() and cudaReferenceExpertMixEnabled() and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX");
 }
 
 pub fn cudaPackExpertRows() bool {
-    return cudaGroupedExpertActivation() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS");
+    return cudaGroupedExpertActivation() and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS");
 }
 
 pub fn cudaGroupedExpertActivation() bool {
-    return cudaGroupedExpertTransfers() and arithmetic.cudaEnabled() and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION");
+    return cudaGroupedExpertTransfers() and arithmetic.cudaEnabled() and arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION");
 }
 
 pub fn cudaMappedBf16ExpertSources() bool {
@@ -485,7 +485,7 @@ pub const RoutedExperts = struct {
             // Pack adjacent routed activations once. Bound each submission so a
             // cancelled request can stop between groups even on a full canvas.
             const max_group_size = 32;
-            const group_size: usize = if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS")) max_group_size else 8;
+            const group_size: usize = if (arithmetic.residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS")) max_group_size else 8;
             const matrix_bytes = @divExact(bank.bytes.len, self.experts);
             var begin: usize = 0;
             while (begin < ends.len) : (begin += group_size) {

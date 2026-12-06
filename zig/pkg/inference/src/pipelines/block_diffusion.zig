@@ -274,7 +274,7 @@ pub const CheckpointMemory = struct {
 };
 
 fn cudaDeviceSamplingRequested() bool {
-    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING");
+    return @import("../architectures/diffusion_gemma_arithmetic.zig").residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING");
 }
 
 pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
