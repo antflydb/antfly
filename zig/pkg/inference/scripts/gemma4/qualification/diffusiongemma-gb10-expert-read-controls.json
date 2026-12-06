@@ -75,5 +75,215 @@
       "first_gpu_copy_ms": 9.391493082046509,
       "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
     }
-  ]
+  ],
+  "shared_file_controls": {
+    "method": "Three rotating trials. Open the same GGUF range read-only with MAP_SHARED and sequential advice. Copy each 32 MiB window with cuMemcpyHtoDAsync, synchronize, then MADV_DONTNEED. The populated control also uses MADV_POPULATE_READ on each window. The candidate uses eight disjoint preadv ranges into a private CUDA managed allocation. After a full device-to-device read, compare SHA-256 over all bytes.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "upload_populate",
+        "bytes": 1015021568,
+        "load_ms": 420.7958559989929,
+        "first_gpu_copy_ms": 9.401521921157837,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "upload_ordinary",
+        "bytes": 1015021568,
+        "load_ms": 127.07272577285767,
+        "first_gpu_copy_ms": 9.37394118309021,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 80.43847393989563,
+        "first_gpu_copy_ms": 9.29568886756897,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "upload_ordinary",
+        "bytes": 1015021568,
+        "load_ms": 144.4202117919922,
+        "first_gpu_copy_ms": 9.384549140930176,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 66.78425884246826,
+        "first_gpu_copy_ms": 9.203103065490723,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "upload_populate",
+        "bytes": 1015021568,
+        "load_ms": 457.6111500263214,
+        "first_gpu_copy_ms": 9.410036087036133,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 70.01936388015747,
+        "first_gpu_copy_ms": 9.17075490951538,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "upload_populate",
+        "bytes": 1015021568,
+        "load_ms": 391.1901960372925,
+        "first_gpu_copy_ms": 9.418131828308105,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "upload_ordinary",
+        "bytes": 1015021568,
+        "load_ms": 124.87887215614319,
+        "first_gpu_copy_ms": 9.337433815002441,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
+  },
+  "reader_scaling": {
+    "method": "Four rotating trials of 1, 2, 4 and 8 direct readers per bank. Time includes allocating the previously absent managed buffer.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 196.90684294700623,
+        "first_gpu_copy_ms": 9.251669883728027,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 139.01839089393616,
+        "first_gpu_copy_ms": 9.207974195480347,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 92.38722801208496,
+        "first_gpu_copy_ms": 9.217574119567871,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 76.43478393554688,
+        "first_gpu_copy_ms": 9.315845012664795,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 126.22488689422607,
+        "first_gpu_copy_ms": 9.202742099761963,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 87.17127704620361,
+        "first_gpu_copy_ms": 9.219350099563599,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 73.42160320281982,
+        "first_gpu_copy_ms": 9.218853950500488,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 200.69051480293274,
+        "first_gpu_copy_ms": 9.243414163589478,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 84.3159658908844,
+        "first_gpu_copy_ms": 9.188935041427612,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 70.18791103363037,
+        "first_gpu_copy_ms": 9.347381114959717,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 195.74741101264954,
+        "first_gpu_copy_ms": 9.192181825637817,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 124.05526900291443,
+        "first_gpu_copy_ms": 9.200805902481079,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 69.73493814468384,
+        "first_gpu_copy_ms": 9.202853918075562,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_1",
+        "bytes": 1015021568,
+        "load_ms": 195.77128195762634,
+        "first_gpu_copy_ms": 9.202486991882324,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_2",
+        "bytes": 1015021568,
+        "load_ms": 136.73984503746033,
+        "first_gpu_copy_ms": 9.349941968917847,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 3,
+        "arm": "managed_4",
+        "bytes": 1015021568,
+        "load_ms": 89.335373878479,
+        "first_gpu_copy_ms": 9.21741509437561,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
+  }
 }

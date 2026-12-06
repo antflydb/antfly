@@ -8172,7 +8172,7 @@ fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
     return opts.mode == .eager and opts.a4b_residency_mode == .resident and
         opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
         opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
-        prompt_tokens == 3750 and opts.max_tokens == 512 and
+        prompt_tokens >= metal_long_prefill_chunk and
         (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
 }
 
@@ -8180,7 +8180,9 @@ test "Metal long prefill preserves shorter, streamed and explicit chunk routes" 
     var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--a4b-residency-mode", "resident", "--raw-prompt", "--max-tokens", "512", "--a4b-metal-long-prefill" });
     try std.testing.expect(opts.a4b_metal_long_prefill);
     try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 870));
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk - 1));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
     opts.prefill_chunk_size = 256;
     try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
     opts.prefill_chunk_size = 0;
@@ -8188,7 +8190,9 @@ test "Metal long prefill preserves shorter, streamed and explicit chunk routes" 
     try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
     opts.a4b_residency_mode = .resident;
     opts.max_tokens = 128;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    opts.max_tokens = 16;
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 4096));
     opts.max_tokens = 512;
     opts.pipeline_stage = .{ 0, 1 };
     try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
