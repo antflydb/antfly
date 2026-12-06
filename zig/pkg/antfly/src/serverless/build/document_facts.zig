@@ -1755,6 +1755,51 @@ test "serverless document facts v10 packs authenticate ranges and preserve legac
     try std.testing.expect(retained.contains(&try output[0].identity(pages.domain)));
 }
 
+test "serverless document facts retained v3 root protects shared data during reclamation" {
+    const a = std.testing.allocator;
+    var memory = @import("objectstore").MemoryClient.init(a);
+    defer memory.deinit();
+    var impl = try @import("../artifacts/object_store.zig").ObjectStore.initWithClient(a, memory.client(), "artifacts", "tenant");
+    var store = impl.artifactStore();
+    defer store.deinit();
+    var reads: u64 = 16 * 1024 * 1024;
+    var writes: u64 = reads;
+    var pages = page_store.PageStore{ .domain = page_store.PageStore.namespaceDomain("retention"), .attempt = @splat(1), .artifacts = &store, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
+    const contents = "{\"text\":\"one\"}";
+    const body = try putBody(a, &pages, contents);
+    const first: Fact = .{ .body = body, .last_lsn = 1, .last_timestamp_ns = 1 };
+    const empty: Root = .{ .domain = pages.domain, .policy_fingerprint = @splat(1) };
+    var plan = try planAlloc(a, pages.store(), empty, &.{.{ .id = "a", .value = first }}, 1);
+    defer plan.deinit();
+    const root = try plan.publish(pages.store(), empty);
+    const ref = try publishRoot(a, &pages, root);
+    defer a.free(ref.artifact_id);
+    defer a.free(ref.checksum);
+    try std.testing.expectEqual(@as(u16, 10), ref.metadata_version);
+    var retained = std.StringHashMapUnmanaged(void).empty;
+    defer {
+        var keys = retained.keyIterator();
+        while (keys.next()) |key| a.free(key.*);
+        retained.deinit(a);
+    }
+    // A retained manifest can still name the old root when a newer manifest
+    // covering the same pages expires. Mark through the old root first.
+    var v3_bytes = root.encode()[0..512].*;
+    @memcpy(v3_bytes[0..8], "AFDFACT3");
+    v3_bytes[8] &= 31;
+    @memset(v3_bytes[472..], 0);
+    const stored = try putEncoded(&pages, &v3_bytes);
+    const id = try stored.identity(pages.domain);
+    const v3: refs.ArtifactRef = .{ .kind = .document_facts, .artifact_id = &id, .byte_len = v3_bytes.len, .checksum = id[7..71], .metadata_version = 3 };
+    try retainRoot(a, &pages, v3, &retained);
+    try std.testing.expect(retained.contains(&id));
+    try std.testing.expect(retained.contains(&try body.identity(pages.domain)));
+    _ = try reclaimRoot(a, &pages, ref, &retained);
+    const surviving = try readBodyAlloc(a, &pages, body);
+    defer a.free(surviving);
+    try std.testing.expectEqualStrings(contents, surviving);
+}
+
 test "serverless merged facts preserve packed bodies media audit provenance and legacy encodings" {
     const a = std.testing.allocator;
     const original = Fact{ .body = .{ .digest = @splat(1), .attempt = @splat(2), .bytes = 32, .pack = .{ .digest = @splat(3), .bytes = 128, .offset = 16 } }, .body_has_dependencies = true, .media_audit = .{ .digest = @splat(4), .attempt = @splat(5), .bytes = 16 }, .source_input_bytes = 1000, .last_lsn = 7, .last_timestamp_ns = 8, .present = 3, .pending = 4 };

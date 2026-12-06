@@ -434,6 +434,45 @@ def backup(server, location, kind):
     assert response.get("backup") == "successful", response
 
 
+def lite_command(binary, *args):
+    result = subprocess.run(
+        [binary, "lite", *args], check=True, stdout=subprocess.PIPE, timeout=120
+    )
+    return json.loads(result.stdout)
+
+
+def seed_lite(binary, release, evidence):
+    source = evidence / "source.aflite"
+    writes = evidence / "lite-batch.json"
+    document = {"writer": release, "sequence": 17}
+    writes.write_text(json.dumps({"inserts": {"upgrade-row": document}}))
+    lite_command(binary, "init", source)
+    lite_command(binary, "batch", source, "--file", writes)
+    control = lite_command(
+        binary, "lookup", source, "--key", "upgrade-row", "--readonly"
+    )
+    assert control["_source"] == document, control
+    lite_command(binary, "backup", source, "--out", evidence / "lite.afb")
+
+
+def qualify_lite(binary, release, evidence):
+    restored = evidence / f"restored-{time.time_ns()}.aflite"
+    lite_command(binary, "restore", evidence / "lite.afb", "--out", restored)
+    report = lite_command(binary, "check", restored)
+    assert report["valid"], report
+    document = lite_command(
+        binary, "lookup", restored, "--key", "upgrade-row", "--readonly"
+    )
+    assert document["_source"] == {"writer": release, "sequence": 17}, document
+    writes = evidence / "lite-update.json"
+    writes.write_text(json.dumps({"inserts": {"upgrade-row": {"sequence": 18}}}))
+    lite_command(binary, "batch", restored, "--file", writes)
+    updated = lite_command(
+        binary, "lookup", restored, "--key", "upgrade-row", "--readonly"
+    )
+    assert updated["_source"] == {"sequence": 18}, updated
+
+
 def seed(binary, release, evidence):
     version = subprocess.check_output(
         [str(binary), "--version"], text=True, stderr=subprocess.STDOUT
@@ -1309,6 +1348,11 @@ def main():
         action="store_true",
         help="Qualify fixed-role Cohere indexes written by a release",
     )
+    parser.add_argument(
+        "--lite-only",
+        action="store_true",
+        help="Qualify a released Lite portable export and restore",
+    )
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument(
         "--backup-format",
@@ -1346,6 +1390,12 @@ def main():
         binary = Path(path).resolve()
         evidence = args.work_dir.resolve() / release
         evidence.mkdir(parents=True, exist_ok=True)
+        if args.lite_only:
+            if not args.verify_only:
+                seed_lite(binary, release, evidence)
+            if not args.seed_only:
+                qualify_lite(args.new_bin.resolve(), release, evidence)
+            continue
         if args.cohere_only:
             qualify_cohere(
                 args.new_bin.resolve() if args.new_bin else None,

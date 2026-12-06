@@ -2,6 +2,14 @@
 
 These decisions apply to the v0.4 server, Lite public JSON API where supported, and the SDKs generated from the release contract. With few consumers, v0.4 is a single migration point for the public APIs. Existing Antfly installations move their first-party writers to the new forms before the server upgrade. The supported direct upgrade starts with a released v0.3.x server. Deployments on v0.2 must upgrade to v0.3.x first.
 
+## Stored formats and continuations
+
+- Standby restores chunked seed artifacts v2 and topology-bound artifacts v4. Both were emitted by v0.3.x. Pruning counts supported generations for each slot and leaves retired v1 and v3 objects untouched.
+- Lite upgrades from v0.3.x use a portable backup from the released writer. Restore into a new v0.4 file. Within the v0.4 file, redo records use the salted v2 header and checksum. [Lite upgrade procedure](../guides/lite.mdx#upgrading-lite)
+- Serverless exact-search continuations require state format 2. The signed cursor envelope remains `antfly-exact-v1`. A caller with expired or retired state can start a fresh search.
+- Retain Raft checkpoint and delta readers. A v0.3 host can skip catalog records during descriptor admission. It rewrites a replica's WAL only after opening that replica and validating its durable snapshot payload.
+- Retain document-facts root versions 3 through 9. Retention traverses roots referenced by immutable manifests to mark child pages before collection. A fresh root for the latest generation does not supersede an older retained manifest.
+
 ## Standby
 
 Use `antfly standby`, the `hot_standby` config section, `--hot-standby-*` standalone flags, and `ANTFLY_STANDBY_ADMIN_URL` and `ANTFLY_STANDBY_ADMIN_TOKEN`. Use the `/admin/v1/standby`, `/standby/v1` and `/internal/v1/standby/replication` routes. Go callers use the Standby names and canonical routes. The old HA interface was unsupported. Remove public route negotiation and duplicate metrics. Keep the internal replication fallback for mixed-version peers through v0.4. The deprecated Go operation constructors forward to canonical Standby paths through v0.4, as promised. Point alerts at `antfly_standby_*`. Colony has no existing customer deployments to migrate. The v0.4 operator supports both released v0.3.x servers and v0.4, including a direct server upgrade between them. It uses the standby admin token and canonical routes on both. Offline seed Jobs run the cluster image and use the identity flags accepted by that binary. v0.3.x requires the `--ha-` prefix for these five flags. v0.4 exposes `--cluster-id`, `--shard-id`, `--table-id`, `--timeline-id` and `--epoch`.
