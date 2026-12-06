@@ -1,0 +1,75 @@
+{
+  "host": "Wolfspider M4 Max",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "native_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+  "cache_dtype": "F16",
+  "model_cache": "GGUF read through before each fresh process",
+  "prompt_tokens": 870,
+  "output_tokens": 512,
+  "runs": [
+    {
+      "arm": "attention",
+      "rep": 0,
+      "same_prefix": 16,
+      "prefill_ms": 2743,
+      "decode_ms": 6281,
+      "wall_s": 9.454098999965936
+    },
+    {
+      "arm": "combined",
+      "rep": 0,
+      "same_prefix": 16,
+      "prefill_ms": 2217,
+      "decode_ms": 6407,
+      "wall_s": 8.966027416987345
+    },
+    {
+      "arm": "control",
+      "rep": 0,
+      "same_prefix": 512,
+      "prefill_ms": 2956,
+      "decode_ms": 6244,
+      "wall_s": 9.588370082899928
+    },
+    {
+      "arm": "expert",
+      "rep": 0,
+      "same_prefix": 512,
+      "prefill_ms": 2403,
+      "decode_ms": 6409,
+      "wall_s": 9.188545041019097
+    },
+    {
+      "arm": "attention",
+      "rep": 1,
+      "same_prefix": 16,
+      "prefill_ms": 2737,
+      "decode_ms": 6417,
+      "wall_s": 9.642461332958192
+    },
+    {
+      "arm": "combined",
+      "rep": 1,
+      "same_prefix": 16,
+      "prefill_ms": 2188,
+      "decode_ms": 6308,
+      "wall_s": 8.847998040961102
+    },
+    {
+      "arm": "control",
+      "rep": 1,
+      "same_prefix": 512,
+      "prefill_ms": 2969,
+      "decode_ms": 6414,
+      "wall_s": 9.827415082836524
+    },
+    {
+      "arm": "expert",
+      "rep": 1,
+      "same_prefix": 512,
+      "prefill_ms": 2403,
+      "decode_ms": 6339,
+      "wall_s": 9.117572458926588
+    }
+  ]
+}

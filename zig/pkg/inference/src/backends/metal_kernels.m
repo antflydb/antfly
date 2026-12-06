@@ -4483,6 +4483,11 @@ bool antfly_metal_set_resident_decode_request(bool enabled) {
     return previous;
 }
 
+static bool termite_metal_a4b_expert_run_matmul_enabled(void) {
+    const char *override = getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL");
+    return override != NULL ? termite_metal_env_flag_enabled(override) : antfly_metal_resident_decode_request;
+}
+
 static bool termite_metal_a4b_high_memory_fast_path_enabled(void) {
     return (antfly_metal_resident_decode_request || termite_metal_env_flag_truthy(
                getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"))) &&
@@ -49575,7 +49580,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
             }
             if (encoder == nil) return -14;
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
-                (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
+                (runtime->grouped_flash_prefill || termite_metal_a4b_expert_run_matmul_enabled());
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot] != 0 &&
                 termite_metal_resident_expert_ranges_enabled(runtime);
             size_t grouped_tiles = 0;
@@ -49761,7 +49766,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             if (!planned_encoder) encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             if (encoder == nil) return -14;
             const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
-                (runtime->grouped_flash_prefill || termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL")));
+                (runtime->grouped_flash_prefill || termite_metal_a4b_expert_run_matmul_enabled());
             const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot_a] != 0 && runtime->mapped_moe_residency_slots_added[slot_b] != 0 &&
                 termite_metal_resident_expert_ranges_enabled(runtime);
             size_t grouped_tiles = 0;
