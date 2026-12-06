@@ -12412,8 +12412,9 @@ fn runMoeWithRuntimeBatches(
 pub fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32, top_k: usize, logit_scale: f32) !MoeSelection {
     const num_experts = router_logits.len;
     if (top_k == 0 or top_k > 8 or top_k > num_experts) return error.InvalidMoeConfig;
-    const probs_buf = try allocator.alloc(f32, num_experts);
-    defer allocator.free(probs_buf);
+    var local_probs: [128]f32 = undefined;
+    const probs_buf = if (num_experts <= local_probs.len) local_probs[0..num_experts] else try allocator.alloc(f32, num_experts);
+    defer if (num_experts > local_probs.len) allocator.free(probs_buf);
     if (logit_scale == 1.0) {
         @memcpy(probs_buf, router_logits);
     } else {
@@ -12428,22 +12429,18 @@ pub fn selectTopExperts(allocator: std.mem.Allocator, router_logits: []const f32
         .indices = @as([8]u32, @splat(0)),
         .weights = @as([8]f32, @splat(0.0)),
     };
-    const used = try allocator.alloc(bool, num_experts);
-    defer allocator.free(used);
-    @memset(used, false);
     var weight_sum: f32 = 0.0;
 
     for (0..top_k) |slot| {
         var best_index: usize = 0;
         var best_value: f32 = -std.math.inf(f32);
         for (probs_buf, 0..) |value, idx| {
-            if (used[idx]) continue;
             if (value > best_value) {
                 best_value = value;
                 best_index = idx;
             }
         }
-        used[best_index] = true;
+        probs_buf[best_index] = -std.math.inf(f32);
         selection.indices[slot] = @intCast(best_index);
         selection.weights[slot] = best_value;
         weight_sum += best_value;
@@ -14777,6 +14774,17 @@ test "selectTopExperts applies a deferred positive router-logit scale" {
     try std.testing.expectEqual(@as(u32, 2), sel.indices[1]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.62245935), sel.weights[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.37754068), sel.weights[1], 1e-6);
+}
+
+test "host top-k keeps tie order across stack and heap workspace sizes" {
+    const logits: [129]f32 = @splat(0);
+    for ([_]usize{ 128, 129 }) |count| {
+        const selected = try selectTopExperts(std.testing.allocator, logits[0..count], 8, 0.25);
+        for (0..8) |i| {
+            try std.testing.expectEqual(@as(u32, @intCast(i)), selected.indices[i]);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.125), selected.weights[i], 1e-6);
+        }
+    }
 }
 
 test "selectTopExperts handles 128 experts with top_k=8" {
