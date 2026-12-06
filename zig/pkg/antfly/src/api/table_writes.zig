@@ -21699,7 +21699,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (group.route_fence) |fence| if (fence.route.execution == .native_local) return false;
         if (self.write_cache == null) return false;
         // Each gated request owns its prepared source and output fences.
-        if (req.commit_requires != null or req.prepared_enrichments_json != null) return false;
+        if (req.commit_requires != null or req.prepared_enrichments_json != null or req.seed_report != null) return false;
         if (group.transforms.items.len != 0) return false;
         if (req.graph_writes.len != 0 or req.graph_deletes.len != 0 or req.predicates.len != 0) return false;
         return switch (req.sync_level) {
@@ -22981,6 +22981,20 @@ pub const ProvisionedTableWriteSource = struct {
         if ((try batchGroupLocalRouted(ptr, alloc, scoped.route.group_id, table, request, scoped)) == null) return error.TableNotFound;
     }
 
+    fn requiresCoordinatedBatch(req: distributed_txn.TableCommitRequest) bool {
+        return req.sql_persistence != null or req.bound_catalog_incarnation != null or
+            req.document_revision_handoffs.len != 0 or req.source_admission != null or
+            req.dag_owners.len != 0 or req.range_guards.len != 0 or req.trigger_receipts.len != 0 or
+            req.graph_preparation != null or req.normalized_graph_rows or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
+            req.integrity.len != 0 or req.integrity_commands.len != 0 or req.relational_activation != null or
+            req.relational_retirement != null or req.relational_index_maintenance != null or
+            req.relational_schema_version != null or req.schema_version != null or
+            req.trigger_minter != null or req.relation_owner_minter != null or
+            req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
+            req.relational_integrity_generation_set != null or req.restore_staging_scope != null or
+            req.restore_staging_plan_id != null or req.relational_repair;
+    }
+
     /// A transaction with one participant is already atomic at the shard DB
     /// boundary. Avoid materializing a durable begin/prepare/resolve protocol
     /// for that case: it adds three writer admissions, recovery bookkeeping,
@@ -23004,9 +23018,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (tables.len != 1) return null;
 
         const table_req = tables[0];
-        if (table_req.sql_persistence != null) return null;
-        if (table_req.dag_owners.len != 0 or table_req.range_guards.len != 0 or table_req.trigger_receipts.len != 0 or table_req.graph_preparation != null or table_req.graph_writes.len != 0 or table_req.graph_deletes.len != 0) return null;
-        if (table_req.integrity.len != 0 or table_req.integrity_commands.len != 0 or table_req.relational_activation != null or table_req.relational_retirement != null or table_req.relational_index_maintenance != null or table_req.relational_schema_version != null or table_req.schema_version != null) return null;
+        if (requiresCoordinatedBatch(table_req)) return null;
         const has_mutations = table_req.writes.len != 0 or
             table_req.deletes.len != 0 or
             table_req.transforms.len != 0;
@@ -23067,6 +23079,7 @@ pub const ProvisionedTableWriteSource = struct {
         // sync-level behavior used by all non-transactional shard writes.
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         const applied = self.batchUnderTableAdmission(alloc, table_req.table_name, .{
+            .seed_report = table_req.seed_report,
             .source_producer = table_req.source_producer,
             .commit_requires = table_req.commit_requires,
             .writes = transactionWritesAsBatchWrites(table_req.writes),
@@ -23106,16 +23119,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (tables.len == 0) return .{ .committed = .{ .participant_count = 0 } };
         if (tables.len != 1) return null;
         const table_req = tables[0];
-        if (table_req.sql_persistence != null) return null;
-        if (table_req.dag_owners.len != 0 or table_req.range_guards.len != 0 or table_req.trigger_receipts.len != 0 or table_req.graph_preparation != null or table_req.graph_writes.len != 0 or table_req.graph_deletes.len != 0) return null;
-        if (table_req.predicates.len != 0 or table_req.integrity.len != 0 or table_req.integrity_commands.len != 0 or table_req.relational_activation != null or table_req.relational_retirement != null or table_req.relational_index_maintenance != null or table_req.relational_schema_version != null or table_req.schema_version != null) return null;
-        // Keep ordinary single-owner transforms (including _edges projections) in
-        // the existing atomic Raft batch. A coordinated vote requires protected
-        // graph preparation; moving this request there invents that requirement.
-        // Never discard private authority, policy, restore, or integrity evidence.
-        if (table_req.trigger_minter != null or table_req.relation_owner_minter != null or
-            table_req.row_policy_principal_proof.len != 0 or table_req.row_policy_database.len != 0 or table_req.row_policy_admitted_at_seconds != 0 or
-            table_req.relational_integrity_generation_set != null or table_req.restore_staging_scope != null or table_req.restore_staging_plan_id != null or table_req.relational_repair) return null;
+        if (requiresCoordinatedBatch(table_req) or table_req.predicates.len != 0) return null;
 
         var budget = self.catalog.budget(null);
         budget.deadline_ns = budget.nowNs() +| write_routing_snapshot_timeout_ns;
@@ -35302,7 +35306,51 @@ fn consumerTests() type {
             protected = graph_request;
             protected.restore_staging_plan_id = @splat(1);
             try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            var local = ProvisionedTableWriteSource.init("unused", ProvisionedWriteCoalesceTestCatalog.iface());
+            defer local.deinit();
+            const handoff: @import("antfly_local_sources").storage_document_revision_reservation.Handoff = .{ .scope = .{
+                .metadata_incarnation = @splat('1'),
+                .transaction_id = @splat(1),
+                .principal_digest = @splat(2),
+                .begin_timestamp = 1,
+                .table_id = 7,
+                .shard_id = 1,
+                .range_id = 1,
+            }, .references = &.{} };
+            for ([_]distributed_txn.TableCommitRequest{
+                .{ .table_name = "docs", .bound_catalog_incarnation = @splat(1) },
+                .{ .table_name = "docs", .document_revision_handoffs = &.{handoff} },
+                .{ .table_name = "docs", .row_policy_principal_proof = "retained-proof" },
+                protected,
+            }) |request| {
+                var guarded = request;
+                guarded.transforms = graph_request.transforms;
+                for ([_]*ProvisionedTableWriteSource{ &local, &source }) |writer|
+                    try std.testing.expect((try writer.commitSingleGroupBatch(std.testing.allocator, &.{guarded}, .write, .none)) == null);
+            }
             try std.testing.expectEqual(@as(usize, 1), capture.calls);
+
+            const Seed = struct {
+                reports: usize = 0,
+                fn report(ptr: *anyopaque, _: []const u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.reports += 1;
+                }
+                fn apply(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: db_mod.types.BatchRequest) !?void {
+                    const sink = req.seed_report orelse return error.MissingSeedReport;
+                    sink.report(sink.ptr, "[]");
+                    return {};
+                }
+            };
+            var seed: Seed = .{};
+            _ = local.withLocalWriteSource(.{ .ptr = &seed, .vtable = &.{ .batch = undefined, .batch_group_local = Seed.apply } });
+            const seeded = (try local.commitSingleGroupBatch(std.testing.allocator, &.{.{
+                .table_name = "docs",
+                .writes = &.{.{ .key = "doc:a", .value = "{}" }},
+                .seed_report = .{ .ptr = &seed, .report = Seed.report },
+            }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(seeded == .committed);
+            try std.testing.expectEqual(1, seed.reports);
 
             const ordinary = (try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
                 .table_name = "docs",
