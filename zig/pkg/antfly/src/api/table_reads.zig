@@ -4306,7 +4306,9 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
         var wait_budget = self.catalog.budget(null);
-        wait_budget.deadline_ns = if (deadline_ns) |deadline| @min(deadline, wait_budget.nowNs() +| 5 * std.time.ns_per_s) else wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
+            wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
         while (true) {
             try wait_budget.checkpoint();
             if (cancellation) |token| try token.check();
@@ -27427,21 +27429,25 @@ fn consumerTests() type {
 
         test "algebraic partial request rejects legacy cardinality bodies" {
             const alloc = std.testing.allocator;
-            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"cardinality\":{\"aggregation_name\":\"x\",\"field\":\"y\"}}",
             ));
-            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"terms_cardinality\":{\"aggregation_name\":\"x\",\"bucket_field\":\"y\",\"children\":[]}}",
             ));
-            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"range_cardinality\":{\"aggregation_name\":\"x\",\"field\":\"amount\",\"kind\":\"numeric\",\"ranges\":[],\"children\":[]}}",
             ));
-            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
+            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"histogram_cardinality\":{\"aggregation_name\":\"x\",\"field\":\"amount\",\"kind\":\"numeric\",\"interval\":10,\"children\":[]}}",
+            ));
+            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(
+                alloc,
+                "{\"tensor_access_paths\":[],\"tensor_exprs\":[],\"cardinality\":null}",
             ));
         }
 

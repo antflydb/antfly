@@ -40,6 +40,7 @@ pub const Client = struct {
     uri: []u8,
     route: []u8,
     schema_version: u32,
+    // SQL scan and snapshot deadlines are absolute platform monotonic timestamps.
     deadline_ns: u64,
     token: registry.Token,
     connection: u128,
@@ -66,7 +67,7 @@ pub const Client = struct {
         try receiver.io().randomSecure(&nonce);
         const connection = std.mem.readInt(u128, &nonce, .little);
         if (connection == 0) return error.ReadUnavailable;
-        self.* = .{ .alloc = alloc, .executor = executor, .uri = uri, .route = encoded_route, .schema_version = schema_version, .deadline_ns = deadline_ns orelse executor.monotonicNs() +| 30 * std.time.ns_per_s, .token = undefined, .connection = connection, .native_descriptor = if (route.route.execution == .native_local) route.route.execution.native_local else null, .owner_minter = route.admission_relation_minter, .table_id = route.table_id, .group_id = route.route.group_id };
+        self.* = .{ .alloc = alloc, .executor = executor, .uri = uri, .route = encoded_route, .schema_version = schema_version, .deadline_ns = deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s, .token = undefined, .connection = connection, .native_descriptor = if (route.route.execution == .native_local) route.route.execution.native_local else null, .owner_minter = route.admission_relation_minter, .table_id = route.table_id, .group_id = route.route.group_id };
         return self;
     }
 
@@ -150,7 +151,7 @@ pub const Client = struct {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
         if (self.poisoned and !cleanup) return error.RetainedReadRestartRequired;
-        const now = self.executor.monotonicNs();
+        const now = time.monotonicNs();
         if (now >= self.deadline_ns and !cleanup) return error.DeadlineExceeded;
         const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (self.deadline_ns -| now) / std.time.ns_per_ms)));
         const body = try std.json.Stringify.valueAlloc(a, request, .{});
@@ -333,14 +334,14 @@ pub const Client = struct {
 
     fn renewRetainedSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !void {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        self.deadline_ns = deadline_ns orelse self.executor.monotonicNs() +| 5 * std.time.ns_per_s;
+        self.deadline_ns = deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
         try self.renewSnapshot(rpc.max_lease_ms);
     }
 
     fn graphPage(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
         const self: *Client = @ptrCast(@alignCast(ptr));
         try request.check();
-        self.deadline_ns = request.execution_deadline_ns orelse self.executor.monotonicNs() +| 5 * std.time.ns_per_s;
+        self.deadline_ns = request.execution_deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
         var response = try self.callWithCancellation(.{ .operation = .graph_page, .schema_version = self.schema_version, .token = self.token, .graph_page_request = .{
             .index = request.index,
             .key = request.key,
@@ -360,7 +361,7 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ptr));
         if (opts.cancellation) |token| try token.check();
         // Forks use the current statement budget, never a stale capture budget.
-        self.deadline_ns = opts.execution_deadline_ns orelse self.executor.monotonicNs() +| 30 * std.time.ns_per_s;
+        self.deadline_ns = opts.execution_deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s;
         return self.openKind(alloc, from, to, opts, .open_snapshot, "");
     }
 
@@ -523,11 +524,19 @@ fn consumerTests() type {
             var lifetime = try registry.Registry.init(a, std.testing.io, 1, 8, 8, 30 * std.time.ns_per_s);
             defer lifetime.deinit();
             var fixture: Fixture = .{ .registry_owner = &lifetime };
-            const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
+            // A live native deadline must survive an unrelated HTTP clock epoch.
+            var vtable = std.testing.io.vtable.*;
+            vtable.now = struct {
+                fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+                    return .{ .nanoseconds = std.math.maxInt(u64) };
+                }
+            }.now;
+            const transport_io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+            const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&transport_io), .vtable = &.{ .execute = Fixture.execute } };
             const client = try Client.create(a, executor, "http://peer", "rows", Fixture.route, 5, null);
             var client_closed = false;
             defer if (!client_closed) Client.close(client);
-            const now = executor.monotonicNs();
+            const now = time.monotonicNs();
             client.deadline_ns = now + 10 * std.time.ns_per_s;
             const request_deadline = client.deadline_ns;
             client.token = try lifetime.insert(Fixture.scope, client.connection, now, now + std.time.ns_per_s, .{ .ptr = &fixture, .close = Fixture.release, .kind = .snapshot });
