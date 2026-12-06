@@ -270,6 +270,7 @@ fn TransBColsCtx(comptime observing: bool, comptime BT: type, comptime add_slice
 }
 
 const min_cols_per_worker: usize = 64;
+const cols_min_b_elements: usize = 256 * 1024;
 
 /// Returns false when column dispatch does not apply; the caller then uses
 /// row dispatch.
@@ -282,7 +283,9 @@ fn dispatchColsTransB(
     work: u64,
 ) Cancelable!bool {
     if (m >= 2 * sgemm_tile.MR) return false;
-    if (work < sgemm_thread_flops_threshold or builtin.single_threaded) return false;
+    // Few-row products stream B once and are bandwidth-bound: split them by
+    // columns once B reaches 1 MiB of f32, below the FMA threshold.
+    if (builtin.single_threaded or (work < sgemm_thread_flops_threshold and work / @max(m, 1) < cols_min_b_elements)) return false;
     const workers = @min(@min(sgemm_max_workers, cachedCpuCount()), n / min_cols_per_worker);
     if (workers <= 1) return false;
     var contexts: [sgemm_max_workers]CtxT = undefined;
@@ -308,8 +311,110 @@ fn dispatchColsTransB(
     return true;
 }
 
+pub const PanelEncoding = gemm.PanelEncoding;
+
+/// Rows of A from which decoding B into column panels once per call beats
+/// the dot-product tiles. Measured on AVX2 and AVX-512 hosts for 16 to 750
+/// rows; other targets keep the dot-product tiles.
+const panel_min_rows: usize = 16;
+
+/// Whether `sgemmTransB*` routes this shape to the column-panel kernel.
+pub fn transBPanelsPreferred(m: usize, n: usize, k: usize) bool {
+    if (comptime !gemm.x86.enabled) return false;
+    if (!gemm.x86.selected().hasAvx2()) return false;
+    return m >= panel_min_rows and n >= 2 * gemm.transBPanelColumns() and k >= 32;
+}
+
+fn PanelsCtx(comptime observing: bool) type {
+    return struct {
+        n_start: usize,
+        n_end: usize,
+        encoding: PanelEncoding,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        a: []const f32,
+        b: []const u8,
+        c_out: []f32,
+        measurement: if (observing) struct { out: *GemmObservation, evidence: GemmObservation = .{} } else void = if (observing) undefined else {},
+        pub const observe_workers = observing;
+        fn collect(contexts: []const @This()) void {
+            if (comptime !observing) return;
+            if (contexts.len == 0) return;
+            const out = contexts[0].measurement.out;
+            out.dispatched_workers += contexts.len;
+            for (contexts) |ctx| {
+                out.entered_workers += ctx.measurement.evidence.entered_workers;
+                out.returned_workers += ctx.measurement.evidence.returned_workers;
+                for (&out.successful_leaf_returns, ctx.measurement.evidence.successful_leaf_returns) |*count, value| count.* += value;
+            }
+        }
+
+        fn run(raw: *anyopaque) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw));
+            if (comptime observing) ctx.measurement.evidence.entered_workers = 1;
+            defer if (comptime observing) {
+                ctx.measurement.evidence.returned_workers = 1;
+            };
+            const body = gemm.sgemmTransBPanelsSelected(ctx.encoding, ctx.n_start, ctx.n_end, ctx.m, ctx.n, ctx.k, ctx.alpha, ctx.a, ctx.b, ctx.c_out);
+            if (comptime observing) ctx.measurement.evidence.successful_leaf_returns[@backingInt(body)] += 1;
+        }
+    };
+}
+
+/// Splits output columns across workers in whole panel tiles; every worker
+/// decodes only its own rows of B and streams all rows of A against them.
+fn dispatchPanelsTransB(io: ?Io, comptime observing: bool, template: PanelsCtx(observing)) Cancelable!void {
+    const tile = gemm.transBPanelColumns();
+    const work = @as(u64, template.m) * @as(u64, template.n) * @as(u64, template.k);
+    const workers = pickWorkers(template.n, work, 2 * tile);
+    var contexts: [sgemm_max_workers]PanelsCtx(observing) = undefined;
+    var jobs: [sgemm_max_workers]PoolJob = undefined;
+    var num_jobs: usize = 0;
+    const tiles = template.n / tile;
+    for (0..workers) |w| {
+        const start = tiles * w / workers * tile;
+        const end = if (w + 1 == workers) template.n else tiles * (w + 1) / workers * tile;
+        if (start >= end) continue;
+        contexts[num_jobs] = template;
+        contexts[num_jobs].n_start = start;
+        contexts[num_jobs].n_end = end;
+        jobs[num_jobs] = .{ .fn_ptr = PanelsCtx(observing).run, .ctx = @ptrCast(&contexts[num_jobs]) };
+        num_jobs += 1;
+    }
+    defer if (comptime observing) PanelsCtx(observing).collect(contexts[0..num_jobs]);
+    if (num_jobs == 1) {
+        PanelsCtx(observing).run(@ptrCast(&contexts[0]));
+    } else if (io) |io_runtime| {
+        try pool.dispatchJobsIo(io_runtime, jobs[0..num_jobs]);
+    } else {
+        dispatchJobs(jobs[0..num_jobs]);
+    }
+}
+
+fn panelsTemplate(comptime observing: bool, encoding: PanelEncoding, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c_out: []f32, out: if (observing) *GemmObservation else void) PanelsCtx(observing) {
+    return .{ .n_start = 0, .n_end = 0, .encoding = encoding, .m = m, .n = n, .k = k, .alpha = alpha, .a = a, .b = b, .c_out = c_out, .measurement = if (observing) .{ .out = out } else {} };
+}
+
+/// C = alpha * A @ B^T + beta * C with B[n, k] rows stored in `encoding`
+/// (f32, f16, or 32-value q4_0 / q8_0 blocks; k must be a multiple of 32
+/// for blocks). B is decoded into column panels once per call, so the cost
+/// is the f32 panel GEMM plus one pass over B, whatever the encoding.
+pub fn sgemmTransBPanels(io: ?Io, encoding: PanelEncoding, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, beta: f32, c_out: []f32) (Cancelable || error{InvalidTensorShape})!void {
+    const row_bytes = encoding.rowBytes(k) orelse return error.InvalidTensorShape;
+    if (a.len < m * k or b.len < n * row_bytes or c_out.len < m * n) return error.InvalidTensorShape;
+    if (m == 0 or n == 0) return;
+    applyBeta(c_out[0 .. m * n], beta);
+    if (k == 0) return;
+    try dispatchPanelsTransB(io, false, panelsTemplate(false, encoding, m, n, k, alpha, a, b, c_out, {}));
+}
+
 fn SgemmTransBF16ColsCtx(comptime observing: bool) type {
     return TransBColsCtx(observing, f16, sgemmTransBF16AddSlice, gemm.sgemmTransBF16AddSliceSelected);
+}
+fn SgemmTransBColsCtx(comptime observing: bool) type {
+    return TransBColsCtx(observing, f32, sgemmTransBAddSlice, gemm.sgemmTransBAddSliceSelected);
 }
 fn SgemmCtx(comptime observing: bool) type {
     return SgemmDispatchCtx(observing, f32, sgemmAddSlice, gemm.sgemmAddSliceSelected);
@@ -431,6 +536,9 @@ fn sgemmTransBF16WeightsSyncPolicy(
     if (m == 0 or n == 0) return;
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
+    if (transBPanelsPreferred(m, n, k)) {
+        return dispatchPanelsTransB(null, observing, panelsTemplate(observing, .f16, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out)) catch unreachable;
+    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     if (dispatchColsTransB(null, SgemmTransBF16ColsCtx(observing), .{
         .n_start = 0,
@@ -501,7 +609,22 @@ fn sgemmTransBSyncPolicy(
     if (m == 0 or n == 0) return;
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
+    if (transBPanelsPreferred(m, n, k)) {
+        return dispatchPanelsTransB(null, observing, panelsTemplate(observing, .f32, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out)) catch unreachable;
+    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
+    if (dispatchColsTransB(null, SgemmTransBColsCtx(observing), .{
+        .n_start = 0,
+        .n_end = 0,
+        .m = m,
+        .n = n,
+        .k = k,
+        .alpha = alpha,
+        .a = a,
+        .b = b,
+        .c_out = c_out,
+        .measurement = if (observing) .{ .out = out } else {},
+    }, m, n, work) catch unreachable) return;
     dispatchRows(null, SgemmTransBCtx(observing), .{
         .m_start = 0,
         .m_end = 0,
@@ -706,7 +829,22 @@ fn sgemmTransBPolicy(
     if (m == 0 or n == 0) return;
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
+    if (transBPanelsPreferred(m, n, k)) {
+        return dispatchPanelsTransB(io, observing, panelsTemplate(observing, .f32, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out));
+    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
+    if (try dispatchColsTransB(io, SgemmTransBColsCtx(observing), .{
+        .n_start = 0,
+        .n_end = 0,
+        .m = m,
+        .n = n,
+        .k = k,
+        .alpha = alpha,
+        .a = a,
+        .b = b,
+        .c_out = c_out,
+        .measurement = if (observing) .{ .out = out } else {},
+    }, m, n, work)) return;
     return dispatchRows(io, SgemmTransBCtx(observing), .{
         .m_start = 0,
         .m_end = 0,
@@ -767,6 +905,9 @@ fn sgemmTransBF16WeightsPolicy(
     if (m == 0 or n == 0) return;
     applyBeta(c_out[0 .. m * n], beta);
     if (k == 0) return;
+    if (transBPanelsPreferred(m, n, k)) {
+        return dispatchPanelsTransB(io, observing, panelsTemplate(observing, .f16, m, n, k, alpha, a, std.mem.sliceAsBytes(b), c_out, out));
+    }
     const work = @as(u64, m) * @as(u64, n) * @as(u64, k);
     if (try dispatchColsTransB(io, SgemmTransBF16ColsCtx(observing), .{
         .n_start = 0,
@@ -1314,7 +1455,7 @@ fn PreparedCtx(comptime observing: bool) type {
                 self.measurement.returned = true;
             };
             if (comptime x86.enabled) {
-                if (x86.selected() == .avx2) {
+                if (x86.selected().hasAvx2()) {
                     if (comptime observing) self.measurement.selected = .x86_avx2_prepared;
                     antfly_x86_sgemm_prepared(self.m_start, self.m_end, self.panels.n, self.panels.k, self.panels.data.len, self.panels.data.ptr, self.a.ptr, self.c.ptr);
                     return;
@@ -1400,7 +1541,8 @@ test "dense GEMM value observations retain row and column schedules and exact F3
             try std.testing.expect(evidence.dispatched_workers > 0);
             try std.testing.expectEqual(evidence.dispatched_workers, evidence.returned_workers);
             try std.testing.expectEqual(evidence.entered_workers, evidence.returned_workers);
-            try std.testing.expectEqual(evidence.returned_workers, evidence.successful_leaf_returns[family * 2] + evidence.successful_leaf_returns[family * 2 + 1]);
+            const panel_leaves = if (family != 0 and transBPanelsPreferred(m, n, k)) evidence.successful_leaf_returns[6] + evidence.successful_leaf_returns[7] + evidence.successful_leaf_returns[8] else 0;
+            try std.testing.expectEqual(evidence.returned_workers, evidence.successful_leaf_returns[family * 2] + evidence.successful_leaf_returns[family * 2 + 1] + panel_leaves);
             for (c) |value| try std.testing.expectEqual(@as(f32, 1028), value);
         }
     }
@@ -1446,3 +1588,52 @@ pub const segmentAttentionGroupedHostWithGemmParallelIoObserved = attention.segm
 pub const relativeAttentionHostObserved = attention.relativeAttentionHostObserved;
 pub const denseAttentionHostWithGemmIoObserved = attention.denseAttentionHostWithGemmIoObserved;
 pub const denseAttentionPortableHostWithIoObserved = attention.denseAttentionPortableHostWithIoObserved;
+
+test "transposed column panels match the original dot-product tiles through threaded dispatch" {
+    const allocator = std.testing.allocator;
+    const m = 37;
+    const n = 200;
+    const k = 96;
+    const a = try allocator.alloc(f32, m * k);
+    defer allocator.free(a);
+    for (a, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 7 % 23)) - 11)) / 23;
+    const dense = try allocator.alloc(f32, n * k);
+    defer allocator.free(dense);
+    const half = try allocator.alloc(f16, n * k);
+    defer allocator.free(half);
+    const blocks = try allocator.alloc(u8, n * PanelEncoding.q4_0.rowBytes(k).?);
+    defer allocator.free(blocks);
+    // q4_0 rows whose decoded values are exact in f16 and f32.
+    for (0..n) |j| for (0..k / 32) |blk| {
+        const block = blocks[(j * (k / 32) + blk) * 18 ..][0..18];
+        const scale: f16 = @floatCast(0.25 * @as(f32, @floatFromInt(1 + (j + blk) % 4)));
+        std.mem.writeInt(u16, block[0..2], @bitCast(scale), .little);
+        for (0..16) |q| block[2 + q] = @truncate((j * 5 + blk * 3 + q * 11) % 256);
+        for (0..32) |l| {
+            const byte = block[2 + l % 16];
+            const nibble: i32 = if (l < 16) byte & 0x0f else byte >> 4;
+            const value = @as(f32, @floatFromInt(nibble - 8)) * @as(f32, scale);
+            dense[j * k + blk * 32 + l] = value;
+            half[j * k + blk * 32 + l] = @floatCast(value);
+        }
+    };
+    const expected = try allocator.alloc(f32, m * n);
+    defer allocator.free(expected);
+    const actual = try allocator.alloc(f32, m * n);
+    defer allocator.free(actual);
+    @memset(expected, 1);
+    sgemmTransBSequential(m, n, k, 0.5, a, dense, 2, expected);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for (0..4) |route| {
+        @memset(actual, 1);
+        switch (route) {
+            0 => sgemmTransBSync(m, n, k, 0.5, a, dense, 2, actual),
+            1 => try sgemmTransB(io, m, n, k, 0.5, a, dense, 2, actual),
+            2 => sgemmTransBF16WeightsSync(m, n, k, 0.5, a, half, 2, actual),
+            3 => try sgemmTransBPanels(null, .q4_0, m, n, k, 0.5, a, blocks, 2, actual),
+            else => unreachable,
+        }
+        for (expected, actual) |e, v| try std.testing.expectApproxEqAbs(e, v, 1e-4);
+    }
+    try std.testing.expectError(error.InvalidTensorShape, sgemmTransBPanels(null, .q8_0, m, n, k + 1, 1, a, blocks, 0, actual));
+}

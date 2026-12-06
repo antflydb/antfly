@@ -29,6 +29,20 @@ import subprocess
 import tempfile
 
 
+def cpu_flags():
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
+            for line in cpuinfo:
+                if line.startswith("flags"):
+                    return " " + line.split(":", 1)[1].strip() + " "
+    except OSError:
+        pass
+    return ""
+
+
+host_flags = cpu_flags()
+
+
 def run(argv, *, env=None, success=True):
     result = subprocess.run(
         [str(x) for x in argv],
@@ -84,6 +98,26 @@ def main():
             )
             if not re.search(r"\bvfmadd\w*ps\b", assembly.read_text()):
                 raise RuntimeError("accelerated object lacks packed FMA")
+            wide = out / f"avx512-{abi}.o"
+            wide_assembly = out / f"avx512-{abi}.s"
+            run(
+                [
+                    args.zig,
+                    "build-obj",
+                    source / "x86_avx512.zig",
+                    "-target",
+                    target,
+                    "-mcpu=baseline+avx+avx2+fma+f16c+avx512f+avx512bw+avx512dq+avx512vl",
+                    "-O",
+                    "fast",
+                    "-fPIC",
+                    f"-femit-bin={wide}",
+                    f"-femit-asm={wide_assembly}",
+                    *cache,
+                ]
+            )
+            if not re.search(r"\bvfmadd\w*ps\b[^\n]*%zmm", wide_assembly.read_text()):
+                raise RuntimeError("AVX-512 object lacks 512-bit packed FMA")
             portable_asm = out / f"portable-{abi}.s"
             run(
                 [
@@ -111,6 +145,7 @@ def main():
                     args.zig,
                     "test",
                     obj,
+                    wide,
                     "-target",
                     target,
                     "-mcpu=baseline",
@@ -133,6 +168,7 @@ def main():
                     args.zig,
                     "test",
                     obj,
+                    wide,
                     "-lc",
                     "-target",
                     target,
@@ -145,7 +181,9 @@ def main():
                     *linalg_modules,
                 ]
             )
-            for kernel in ("auto", "portable"):
+            # On AVX-512 hosts auto selects the AVX-512 object; also force AVX2.
+            forced = ("avx2",) if " avx512f" in host_flags else ()
+            for kernel in ("auto", *forced, "portable"):
                 env = dict(
                     os.environ,
                     ANTFLY_INFERENCE_X86_KERNEL=kernel,

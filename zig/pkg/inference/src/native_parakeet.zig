@@ -165,6 +165,10 @@ pub const Model = struct {
         const compute = try allocator.create(native.NativeCompute);
         errdefer allocator.destroy(compute);
         compute.* = if (io) |handle| native.NativeCompute.initWithIo(allocator, store, null, handle) else native.NativeCompute.init(allocator, store, null);
+        // Every rank-two F16 tensor in a Parakeet export is a linear weight
+        // (norms, biases, convolution kernels and LSTM weights stay F32), so
+        // linears read F16 rows in place instead of an F32 copy per call.
+        compute.borrow_typed_matrix_weights = true;
         return .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes };
     }
 

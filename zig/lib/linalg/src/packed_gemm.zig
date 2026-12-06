@@ -98,6 +98,224 @@ pub fn rowsTiled(comptime kc: usize, comptime mc: usize, p: Panels, start: usize
     }
 }
 
+/// Row encodings of a transposed weight matrix B[n, k] that `transBColumns`
+/// decodes into panels. Block formats store 32 values per block behind an
+/// f16 scale: q4_0 as 16 bytes of offset-8 nibbles (low halves first), q8_0
+/// as 32 signed bytes.
+pub const Encoding = enum(u8) {
+    f32,
+    f16,
+    q4_0,
+    q8_0,
+
+    pub fn rowBytes(self: Encoding, k: usize) ?usize {
+        return switch (self) {
+            .f32 => k * 4,
+            .f16 => k * 2,
+            .q4_0 => if (k % 32 == 0) k / 32 * 18 else null,
+            .q8_0 => if (k % 32 == 0) k / 32 * 34 else null,
+        };
+    }
+};
+
+/// Panel geometry for one target: `mr` rows of A against `panel_vectors`
+/// vectors of panel columns per register tile, `depth` values of k per
+/// packed block, `block_columns` columns of B per packed block. One block
+/// of B (depth x block_columns f32, 256 KiB) and one packed tile of A live
+/// on the calling thread's stack.
+pub fn PanelTile(comptime vector: usize) type {
+    return struct {
+        pub const lanes = vector;
+        // AVX-512: 6 x 4 zmm accumulators; AVX2: 6 x 2 ymm. Measured at
+        // 16-750 rows, 1024-4096 columns and depths.
+        pub const panel_vectors = if (lanes == 16) 4 else 2;
+        pub const nr = lanes * panel_vectors;
+        pub const mr = if (lanes >= 8) 6 else 4;
+        pub const depth = 256;
+        pub const block_columns = 256;
+    };
+}
+pub const panel_tile = PanelTile(width);
+
+/// C[0..m, n_start..n_end] += alpha * A[m, k] * B[n, k]^T where B rows are
+/// `encoding` values with `rowBytes(k)` bytes each. Per block of k and of
+/// output columns, rows of B are decoded a vector at a time and transposed
+/// in registers into column panels; then each `mr`-row tile of A is packed
+/// once and streamed against every panel of the block with a broadcast FMA
+/// register tile. Callers split work by output columns, so each worker
+/// decodes only its own rows of B, once per call.
+pub fn transBColumns(encoding: Encoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+    switch (encoding) {
+        inline else => |e| transBColumnsTiled(e, panel_tile, n_start, n_end, m, n, k, alpha, a, b, c),
+    }
+}
+
+pub fn transBColumnsTiled(comptime encoding: Encoding, comptime T: type, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) void {
+    const V = @Vector(T.lanes, f32);
+    const NR = T.nr;
+    const row_bytes = encoding.rowBytes(k).?;
+    var block: [T.depth * T.block_columns]f32 align(64) = undefined;
+    var tile: [T.depth * T.mr]f32 align(64) = undefined;
+    var kb: usize = 0;
+    while (kb < k) : (kb += T.depth) {
+        const kc = @min(T.depth, k - kb);
+        var jb = n_start;
+        while (jb < n_end) : (jb += T.block_columns) {
+            const nc = @min(T.block_columns, n_end - jb);
+            const panels = (nc + NR - 1) / NR;
+            packColumns(encoding, T, b[jb * row_bytes ..], row_bytes, kb, kc, nc, panels * NR, &block);
+            var i: usize = 0;
+            while (i < m) : (i += T.mr) {
+                const live = @min(T.mr, m - i);
+                for (0..T.mr) |r| {
+                    if (r < live) {
+                        const src = a[(i + r) * k + kb ..][0..kc];
+                        for (src, 0..) |value, l| tile[l * T.mr + r] = value;
+                    } else for (0..kc) |l| {
+                        tile[l * T.mr + r] = 0;
+                    }
+                }
+                for (0..panels) |p| {
+                    const panel = block[p * T.depth * NR ..];
+                    var acc: [T.mr][T.panel_vectors]V = undefined;
+                    inline for (0..T.mr) |r| inline for (0..T.panel_vectors) |v| {
+                        acc[r][v] = @splat(0);
+                    };
+                    for (0..kc) |l| {
+                        var bv: [T.panel_vectors]V = undefined;
+                        inline for (0..T.panel_vectors) |v| bv[v] = panel[l * NR + v * T.lanes ..][0..T.lanes].*;
+                        inline for (0..T.mr) |r| {
+                            const av: V = @splat(tile[l * T.mr + r]);
+                            inline for (0..T.panel_vectors) |v| acc[r][v] = primitives.mulAdd(V, av, bv[v], acc[r][v]);
+                        }
+                    }
+                    const j = jb + p * NR;
+                    const cols = @min(NR, jb + nc - j);
+                    const scale: V = @splat(alpha);
+                    inline for (0..T.mr) |r| if (r < live) {
+                        const row = c[(i + r) * n + j ..];
+                        if (cols == NR) {
+                            inline for (0..T.panel_vectors) |v| {
+                                const old: V = row[v * T.lanes ..][0..T.lanes].*;
+                                row[v * T.lanes ..][0..T.lanes].* = primitives.mulAdd(V, acc[r][v], scale, old);
+                            }
+                        } else {
+                            const flat: [NR]f32 = @bitCast(acc[r]);
+                            for (0..cols) |col| row[col] += alpha * flat[col];
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Decodes rows [0, nc) of `rows` (B rows starting at the block's first
+/// column), values [kb, kb + kc), into panels `[panel][l][nr]`; columns
+/// [nc, padded) are zero. Full `lanes x lanes` squares are decoded a row
+/// vector at a time and transposed in registers.
+fn packColumns(comptime encoding: Encoding, comptime T: type, source: []const u8, row_bytes: usize, kb: usize, kc: usize, nc: usize, padded: usize, block: []f32) void {
+    const N = T.lanes;
+    const V = @Vector(N, f32);
+    var col: usize = 0;
+    while (col < padded) : (col += N) {
+        const panel = block[(col / T.nr) * T.depth * T.nr ..];
+        const lane = col % T.nr;
+        var l: usize = 0;
+        if (col + N <= nc) {
+            while (l + N <= kc) : (l += N) {
+                var square: [N]V = undefined;
+                inline for (0..N) |r| square[r] = decodeVector(encoding, N, source[(col + r) * row_bytes ..][0..row_bytes], kb + l);
+                const transposed = transposeSquare(N, square);
+                inline for (0..N) |t| panel[(l + t) * T.nr + lane ..][0..N].* = transposed[t];
+            }
+        }
+        for (0..N) |r| {
+            if (col + r < nc) {
+                const row = source[(col + r) * row_bytes ..][0..row_bytes];
+                for (l..kc) |x| panel[x * T.nr + lane + r] = decodeScalar(encoding, row, kb + x);
+            } else for (l..kc) |x| {
+                panel[x * T.nr + lane + r] = 0;
+            }
+        }
+    }
+}
+
+/// `out[i][j] = in[j][i]`: swap off-diagonal blocks at every scale.
+fn transposeSquare(comptime N: usize, in: [N]@Vector(N, f32)) [N]@Vector(N, f32) {
+    var square = in;
+    comptime var h = N / 2;
+    inline while (h >= 1) : (h /= 2) {
+        const low = comptime blk: {
+            var mask: [N]i32 = undefined;
+            for (0..N) |j| mask[j] = if (j & h == 0) @intCast(j) else ~@as(i32, @intCast(j - h));
+            break :blk mask;
+        };
+        const high = comptime blk: {
+            var mask: [N]i32 = undefined;
+            for (0..N) |j| mask[j] = if (j & h == 0) @intCast(j + h) else ~@as(i32, @intCast(j));
+            break :blk mask;
+        };
+        inline for (0..N) |i| if (i & h == 0) {
+            const top = square[i];
+            const bottom = square[i + h];
+            square[i] = @shuffle(f32, top, bottom, low);
+            square[i + h] = @shuffle(f32, top, bottom, high);
+        };
+    }
+    return square;
+}
+
+fn blockScale(block: []const u8) f32 {
+    return @as(f16, @bitCast(std.mem.readInt(u16, block[0..2], .little)));
+}
+
+/// Values [l, l + N) of one row; `l` is a multiple of N and N divides 16.
+inline fn decodeVector(comptime encoding: Encoding, comptime N: usize, row: []const u8, l: usize) @Vector(N, f32) {
+    switch (encoding) {
+        .f32 => {
+            const values: *align(1) const [N]f32 = @ptrCast(row[l * 4 ..][0 .. N * 4].ptr);
+            return values.*;
+        },
+        .f16 => {
+            const values: *align(1) const [N]f16 = @ptrCast(row[l * 2 ..][0 .. N * 2].ptr);
+            const half: @Vector(N, f16) = values.*;
+            return @floatCast(half);
+        },
+        .q4_0 => {
+            const block = row[l / 32 * 18 ..][0..18];
+            const j = l % 32;
+            const q: @Vector(N, u8) = block[2 + j % 16 ..][0..N].*;
+            const nibbles = if (j < 16) q & @as(@Vector(N, u8), @splat(0x0f)) else q >> @splat(4);
+            const centered = @as(@Vector(N, i16), nibbles) - @as(@Vector(N, i16), @splat(8));
+            return @as(@Vector(N, f32), @floatFromInt(centered)) * @as(@Vector(N, f32), @splat(blockScale(block)));
+        },
+        .q8_0 => {
+            const block = row[l / 32 * 34 ..][0..34];
+            const q: @Vector(N, i8) = @bitCast(block[2 + l % 32 ..][0..N].*);
+            return @as(@Vector(N, f32), @floatFromInt(q)) * @as(@Vector(N, f32), @splat(blockScale(block)));
+        },
+    }
+}
+
+fn decodeScalar(comptime encoding: Encoding, row: []const u8, l: usize) f32 {
+    return switch (encoding) {
+        .f32 => @bitCast(std.mem.readInt(u32, row[l * 4 ..][0..4], .little)),
+        .f16 => @as(f16, @bitCast(std.mem.readInt(u16, row[l * 2 ..][0..2], .little))),
+        .q4_0 => blk: {
+            const block = row[l / 32 * 18 ..][0..18];
+            const j = l % 32;
+            const byte = block[2 + j % 16];
+            const nibble: i32 = if (j < 16) byte & 0x0f else byte >> 4;
+            break :blk @as(f32, @floatFromInt(nibble - 8)) * blockScale(block);
+        },
+        .q8_0 => blk: {
+            const block = row[l / 32 * 34 ..][0..34];
+            break :blk @as(f32, @floatFromInt(@as(i8, @bitCast(block[2 + l % 32])))) * blockScale(block);
+        },
+    };
+}
+
 test "prepared GEMM tails blocks row partitions and independent double reference" {
     const a = std.testing.allocator;
     for ([_][3]usize{ .{ 1, 1, 1 }, .{ 7, 19, 137 }, .{ 35, 67, 259 }, .{ 64, 256, 512 } }) |s| {
@@ -121,5 +339,64 @@ test "prepared GEMM tails blocks row partitions and independent double reference
             for (0..k) |l| expected += @as(f64, x[i * k + l]) * (@as(f64, @floatFromInt(@as(i32, @intCast((j * k + l) % 37)) - 18)) / 37);
             try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), y[i * n + j], 2e-5);
         };
+    }
+}
+
+test "transposed panel GEMM decodes f32 f16 q4_0 q8_0 rows against a double reference" {
+    const a = std.testing.allocator;
+    for ([_][3]usize{ .{ 1, 1, 32 }, .{ 13, 37, 64 }, .{ 29, 67, 288 }, .{ 50, 130, 544 }, .{ 31, 300, 96 } }) |s| {
+        const m, const n, const k = .{ s[0], s[1], s[2] };
+        const x = try a.alloc(f32, m * k);
+        defer a.free(x);
+        for (x, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 31)) - 15)) / 31;
+        const reference = try a.alloc(f32, n * k);
+        defer a.free(reference);
+        inline for (.{ Encoding.f32, Encoding.f16, Encoding.q4_0, Encoding.q8_0 }) |encoding| {
+            const row_bytes = encoding.rowBytes(k).?;
+            const bytes = try a.alloc(u8, n * row_bytes);
+            defer a.free(bytes);
+            for (0..n) |j| {
+                const row = bytes[j * row_bytes ..][0..row_bytes];
+                for (0..k) |l| {
+                    const code: i32 = @intCast((j * 7 + l * 3) % 15);
+                    switch (encoding) {
+                        .f32 => {
+                            const value = @as(f32, @floatFromInt(code - 7)) / 9;
+                            std.mem.writeInt(u32, row[l * 4 ..][0..4], @bitCast(value), .little);
+                            reference[j * k + l] = value;
+                        },
+                        .f16 => {
+                            const value: f16 = @floatCast(@as(f32, @floatFromInt(code - 7)) / 8);
+                            std.mem.writeInt(u16, row[l * 2 ..][0..2], @bitCast(value), .little);
+                            reference[j * k + l] = value;
+                        },
+                        .q4_0, .q8_0 => {
+                            const block_bytes: usize = if (encoding == .q4_0) 18 else 34;
+                            const block = row[l / 32 * block_bytes ..][0..block_bytes];
+                            const scale: f16 = @floatCast(0.125 * @as(f32, @floatFromInt(1 + j % 3)));
+                            std.mem.writeInt(u16, block[0..2], @bitCast(scale), .little);
+                            const q: i32 = if (encoding == .q4_0) code - 8 else code * 9 - 63;
+                            if (encoding == .q4_0) {
+                                const index = l % 32;
+                                const nibble: u8 = @intCast(q + 8);
+                                if (index < 16) block[2 + index] = (block[2 + index] & 0xf0) | nibble else block[2 + index - 16] = (block[2 + index - 16] & 0x0f) | (nibble << 4);
+                            } else block[2 + l % 32] = @bitCast(@as(i8, @intCast(q)));
+                            reference[j * k + l] = @as(f32, @floatFromInt(q)) * @as(f32, scale);
+                        },
+                    }
+                }
+            }
+            const y = try a.alloc(f32, m * n);
+            defer a.free(y);
+            @memset(y, 0.5);
+            const split = (n / 2) / panel_tile.nr * panel_tile.nr;
+            transBColumns(encoding, 0, split, m, n, k, 2, x, bytes, y);
+            transBColumns(encoding, split, n, m, n, k, 2, x, bytes, y);
+            for (0..m) |i| for (0..n) |j| {
+                var expected: f64 = 0;
+                for (0..k) |l| expected += @as(f64, x[i * k + l]) * reference[j * k + l];
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(0.5 + 2 * expected)), y[i * n + j], 1e-3);
+            };
+        }
     }
 }

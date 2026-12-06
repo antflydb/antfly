@@ -360,14 +360,7 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     // Pointwise conv to 2D channels, then GLU over the channel halves.
     const expanded = try w.linear(input, t, d, 2 * d, bias, "encoder.layers.{d}.conv.pointwise_conv1", .{layer});
     defer cb.free(expanded);
-    const wide = shapeI64(.{ t, 2 * d });
-    const value = try cb.primSlice(expanded, &.{ 0, 0 }, &shapeI64(.{ t, d }), &.{ 1, 1 }, &wide);
-    defer cb.free(value);
-    const gate_pre = try cb.primSlice(expanded, &shapeI64(.{ 0, d }), &wide, &.{ 1, 1 }, &wide);
-    defer cb.free(gate_pre);
-    const gate = try cb.sigmoid(gate_pre);
-    defer cb.free(gate);
-    const glu = try cb.multiply(value, gate);
+    const glu = (try cb.gluRows(expanded, t, d)) orelse try gluSlices(cb, expanded, t, d);
     defer cb.free(glu);
 
     // Depthwise conv over time with batch norm folded into its weights.
@@ -389,6 +382,19 @@ fn convolutionModule(cb: *const ComputeBackend, allocator: std.mem.Allocator, co
     const time_major = try cb.primTranspose(channel_rows, &.{ 1, 0 }, &shapeI64(.{ d, t }));
     defer cb.free(time_major);
     return w.linear(time_major, t, d, d, bias, "encoder.layers.{d}.conv.pointwise_conv2", .{layer});
+}
+
+/// `value * sigmoid(gate)` over the halves of `[t, 2d]` rows, for backends
+/// without a fused gated linear unit.
+fn gluSlices(cb: *const ComputeBackend, expanded: CT, t: usize, d: usize) !CT {
+    const wide = shapeI64(.{ t, 2 * d });
+    const value = try cb.primSlice(expanded, &.{ 0, 0 }, &shapeI64(.{ t, d }), &.{ 1, 1 }, &wide);
+    defer cb.free(value);
+    const gate_pre = try cb.primSlice(expanded, &shapeI64(.{ 0, d }), &wide, &.{ 1, 1 }, &wide);
+    defer cb.free(gate_pre);
+    const gate = try cb.sigmoid(gate_pre);
+    defer cb.free(gate);
+    return cb.multiply(value, gate);
 }
 
 const Folded = struct { weight: CT, bias: CT };

@@ -3880,6 +3880,13 @@ fn linearNoBiasSourceTensorWithWorkspace(
         (if (!kernel_geometry.byteRangesOverlap(@intFromPtr(source.ptr), tensor.data.len, @intFromPtr(output.ptr), output.len * @sizeOf(f32))) source else null)
     else
         null;
+    // Without vendor BLAS a borrowed matrix needs no blocks: one product
+    // writes the output in place, without staging copies or per-block
+    // column partitions.
+    if (prepared == null and !native.useBlas()) if (borrowed_weight) |source| {
+        try self.dispatchSgemmTransB(rows, out_dim, in_dim, 1.0, input, source, 0.0, output);
+        return;
+    };
     const scratch_plan = if (prepared) |selected| selected.* else try SourceLinearWorkspacePlan.init(if (borrowed_weight != null) .borrowed_f32 else .converted_f32, .{ .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, native.useBlas());
     if (scratch_plan.use_blas != native.useBlas() or scratch_plan.geometry.rows != rows or scratch_plan.geometry.in_dim != in_dim or scratch_plan.geometry.out_dim != out_dim or scratch_plan.family == .aligned_f16 or (scratch_plan.family == .borrowed_f32 and borrowed_weight == null)) return error.PreparedKernelBindingChanged;
     const block_rows = scratch_plan.block_rows;
@@ -8004,6 +8011,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .silu = &siluOp,
     .quickGelu = &quickGeluOp,
     .sigmoid = &sigmoidOp,
+    .gluRows = &gluRowsOp,
     .tanh_act = &tanhOp,
     .unaryConsume = &unaryConsumeOp,
     .concat = &concatOp,
@@ -9612,6 +9620,50 @@ fn validateQuantLinearPlan(plan: ops.OperatorPlan, storage: *const QuantizedStor
     }
 }
 
+/// Row encodings the linalg column-panel GEMM decodes directly.
+fn panelEncoding(storage: *const QuantizedStorage, in_dim: usize, out_dim: usize) ?linalg.PanelEncoding {
+    if (storage.packed_expert != null or storage.shape.len != 2) return null;
+    if (storage.shape[0] != std.math.cast(i64, out_dim) or storage.shape[1] != std.math.cast(i64, in_dim)) return null;
+    const known = switch (storage.tensor_type) {
+        .known => |value| value,
+        else => return null,
+    };
+    const encoding: linalg.PanelEncoding = switch (known) {
+        .F32 => .f32,
+        .F16 => .f16,
+        .Q4_0 => .q4_0,
+        .Q8_0 => .q8_0,
+        else => return null,
+    };
+    const row_bytes = encoding.rowBytes(in_dim) orelse return null;
+    if (storage.raw_bytes.len != out_dim * row_bytes) return null;
+    return encoding;
+}
+
+/// Multi-row single projections over F16, Q4_0 and Q8_0 rows (encoder
+/// sequences, prefill) run the f32 column-panel GEMM, decoding each weight
+/// row once per call. Activations stay f32, so this also satisfies the
+/// strict F32 activation policy. Planned, prepared and grouped requests keep
+/// their declared programs.
+fn panelQuantizedLinear(request: QuantLinearRequest) !bool {
+    if (request.plan != null or request.dense_prepared or request.group_prepared) return false;
+    if (request.kind != .single_no_bias and request.kind != .single_bias) return false;
+    if (!linalg.transBPanelsPreferred(request.rows, request.out_dim, request.in_dim)) return false;
+    const encoding = panelEncoding(request.storage_a, request.in_dim, request.out_dim) orelse return false;
+    const output = request.output_a[0 .. request.rows * request.out_dim];
+    var beta: f32 = 0;
+    if (request.kind == .single_bias) {
+        const bias = request.bias_a orelse return false;
+        for (0..request.rows) |row| @memcpy(output[row * request.out_dim ..][0..request.out_dim], bias[0..request.out_dim]);
+        beta = 1;
+    }
+    linalg.sgemmTransBPanels(request.compute.io, encoding, request.rows, request.out_dim, request.in_dim, 1, request.input, request.storage_a.raw_bytes, beta, output) catch |err| switch (err) {
+        error.InvalidTensorShape => return false,
+        else => |e| return e,
+    };
+    return true;
+}
+
 fn dispatchQuantizedLinear(request: QuantLinearRequest) !bool {
     if (request.plan) |plan| {
         try validateQuantLinearPlan(plan, request.storage_a, request.rows, request.in_dim, request.out_dim);
@@ -9622,6 +9674,7 @@ fn dispatchQuantizedLinear(request: QuantLinearRequest) !bool {
     for (source_buffers, 0..) |maybe, index| if (maybe) |buf| {
         stores[index] = if (buf.whole_named_weight and weightOrigin(buf) != null) weightData(self, buf) else null;
     };
+    if (try panelQuantizedLinear(request)) return true;
     if (self.quantized_activation_policy == .strict_f32) return dispatchQuantizedLinearStrictF32(request);
     switch (request.kind) {
         .single_no_bias => {
@@ -34664,6 +34717,25 @@ fn sigmoidOp(ctx: *anyopaque, input: CT) anyerror!CT {
     return owned_output.intoResult();
 }
 
+/// Gated linear unit over rows of width `2 * dim`:
+/// `out[r, j] = x[r, j] * sigmoid(x[r, dim + j])`.
+fn gluRowsOp(ctx: *anyopaque, input: CT, rows: usize, dim: usize) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const data = getData(input);
+    const count = std.math.mul(usize, rows, dim) catch return error.InvalidInputShape;
+    if (data.len != 2 * count) return error.InvalidInputShape;
+    var owned_output = try OwnedDenseOutput.alloc(self, count);
+    defer owned_output.deinit();
+    const output = owned_output.storage.?;
+    for (0..rows) |r| {
+        const gate = output[r * dim ..][0..dim];
+        @memcpy(gate, data[r * 2 * dim + dim ..][0..dim]);
+        activations_mod.sigmoid(gate);
+        for (gate, data[r * 2 * dim ..][0..dim]) |*value, x| value.* *= x;
+    }
+    return try owned_output.intoShape(&.{ @intCast(rows), @intCast(dim) });
+}
+
 fn tanhOp(ctx: *anyopaque, input: CT) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const data = getData(input);
@@ -35878,6 +35950,83 @@ fn conv1dOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_c
     return owned_output.intoShape(&.{ @intCast(batch), @intCast(out_channels), @intCast(out_time) });
 }
 
+/// Depthwise 2D convolution over channel planes `[planes, height, width]`
+/// (plane = batch * channels + channel). Each output row accumulates whole
+/// kernel taps across its valid column range, and planes split across
+/// workers.
+const DepthwiseConv = struct {
+    input: []const f32,
+    weight: []const f32,
+    bias: []const f32,
+    output: []f32,
+    channels: usize,
+    height: usize,
+    width: usize,
+    out_h: usize,
+    out_w: usize,
+    kernel_h: usize,
+    kernel_w: usize,
+    stride_h: usize,
+    stride_w: usize,
+    padding_h: usize,
+    padding_w: usize,
+    plane_start: usize = 0,
+    plane_end: usize = 0,
+
+    fn dispatch(self: DepthwiseConv, io: ?std.Io, planes: usize) !void {
+        const work = planes * self.out_h * self.out_w * self.kernel_h * self.kernel_w;
+        const workers = if (work < 1 << 20) 1 else @max(1, @min(@min(linalg.pool.max_workers, linalg.pool.cachedCpuCount()), planes));
+        var contexts: [linalg.pool.max_workers]DepthwiseConv = undefined;
+        var jobs: [linalg.pool.max_workers]linalg.pool.Job = undefined;
+        for (0..workers) |w| {
+            contexts[w] = self;
+            contexts[w].plane_start = planes * w / workers;
+            contexts[w].plane_end = planes * (w + 1) / workers;
+            jobs[w] = .{ .fn_ptr = run, .ctx = @ptrCast(&contexts[w]) };
+        }
+        if (workers == 1) {
+            run(@ptrCast(&contexts[0]));
+        } else if (io) |runtime_io| {
+            try linalg.pool.dispatchJobsIo(runtime_io, jobs[0..workers]);
+        } else linalg.pool.dispatchJobs(jobs[0..workers]);
+    }
+
+    fn run(raw: *anyopaque) void {
+        const self: *const DepthwiseConv = @ptrCast(@alignCast(raw));
+        const taps = self.kernel_h * self.kernel_w;
+        for (self.plane_start..self.plane_end) |plane| {
+            const c = plane % self.channels;
+            const kernel = self.weight[c * taps ..][0..taps];
+            const source = self.input[plane * self.height * self.width ..][0 .. self.height * self.width];
+            const target = self.output[plane * self.out_h * self.out_w ..][0 .. self.out_h * self.out_w];
+            for (0..self.out_h) |oy| {
+                const row = target[oy * self.out_w ..][0..self.out_w];
+                @memset(row, self.bias[c]);
+                for (0..self.kernel_h) |ky| {
+                    const in_y = oy * self.stride_h + ky;
+                    if (in_y < self.padding_h or in_y - self.padding_h >= self.height) continue;
+                    const src = source[(in_y - self.padding_h) * self.width ..][0..self.width];
+                    for (0..self.kernel_w) |kx| {
+                        const tap = kernel[ky * self.kernel_w + kx];
+                        // Valid ox: padding_w <= ox * stride_w + kx < width + padding_w.
+                        const first = if (kx >= self.padding_w) 0 else std.math.divCeil(usize, self.padding_w - kx, self.stride_w) catch unreachable;
+                        const limit = self.width + self.padding_w;
+                        if (kx >= limit) continue;
+                        const last = @min(self.out_w, (limit - kx - 1) / self.stride_w + 1);
+                        if (first >= last) continue;
+                        if (self.stride_w == 1) {
+                            const offset = first + kx - self.padding_w;
+                            for (row[first..last], src[offset..][0 .. last - first]) |*out, value| out.* += value * tap;
+                        } else for (first..last) |ox| {
+                            row[ox] += src[ox * self.stride_w + kx - self.padding_w] * tap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
 fn conv2dOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     defer maybeDiscardMappedWeightAfterUse(self, weight);
@@ -35956,86 +36105,60 @@ fn conv2dOp(ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_c
             });
             return error.UnsupportedShape;
         }
+        // Channel-major im2col `[in_channels * kh * kw, out_h * out_w]`: the
+        // product `weight[out_channels, k] x cols[k, area]` is then already
+        // the channel-major output, so no output transpose is needed.
         const cols = try self.allocator.alloc(f32, cols_elems);
         defer self.allocator.free(cols);
 
         for (0..batch) |b| {
-            for (0..out_h) |oy| {
-                for (0..out_w) |ox| {
-                    const row = oy * out_w + ox;
-                    const row_base = row * k_dim;
-                    for (0..in_channels) |ic| {
-                        for (0..kernel_h) |ky| {
-                            for (0..kernel_w) |kx| {
-                                const col_idx = ((ic * kernel_h + ky) * kernel_w) + kx;
-                                const in_y_signed: i64 = @as(i64, @intCast(oy * stride_h + ky)) - @as(i64, @intCast(padding_h));
-                                const in_x_signed: i64 = @as(i64, @intCast(ox * stride_w + kx)) - @as(i64, @intCast(padding_w));
-                                cols[row_base + col_idx] = if (in_y_signed < 0 or in_x_signed < 0 or in_y_signed >= @as(i64, @intCast(height)) or in_x_signed >= @as(i64, @intCast(width))) 0.0 else blk: {
-                                    const in_y: usize = @intCast(in_y_signed);
-                                    const in_x: usize = @intCast(in_x_signed);
-                                    const in_idx = ((b * in_channels + ic) * height + in_y) * width + in_x;
-                                    break :blk input_data[in_idx];
-                                };
-                            }
+            for (0..in_channels) |ic| {
+                const plane = input_data[(b * in_channels + ic) * height * width ..][0 .. height * width];
+                for (0..kernel_h) |ky| for (0..kernel_w) |kx| {
+                    const col_idx = ((ic * kernel_h + ky) * kernel_w) + kx;
+                    const dst = cols[col_idx * rows ..][0..rows];
+                    for (0..out_h) |oy| {
+                        const dst_row = dst[oy * out_w ..][0..out_w];
+                        const in_y = oy * stride_h + ky;
+                        if (in_y < padding_h or in_y - padding_h >= height) {
+                            @memset(dst_row, 0);
+                            continue;
+                        }
+                        const src_row = plane[(in_y - padding_h) * width ..][0..width];
+                        for (dst_row, 0..) |*value, ox| {
+                            const in_x = ox * stride_w + kx;
+                            value.* = if (in_x < padding_w or in_x - padding_w >= width) 0 else src_row[in_x - padding_w];
                         }
                     }
-                }
+                };
             }
 
             const batch_out = output[b * out_channels * rows ..][0 .. out_channels * rows];
-            for (0..rows) |row| {
-                const dst = batch_out[row * out_channels ..][0..out_channels];
-                @memcpy(dst, bias_data[0..out_channels]);
-            }
-            try self.dispatchSgemmTransB(rows, out_channels, k_dim, 1.0, cols, weight_data, 1.0, batch_out);
+            for (0..out_channels) |oc| @memset(batch_out[oc * rows ..][0..rows], bias_data[oc]);
+            try self.dispatchSgemm(out_channels, rows, k_dim, 1.0, weight_data, cols, 1.0, batch_out);
         }
-
-        const transposed = try self.allocator.alloc(f32, output.len);
-        defer self.allocator.free(transposed);
-        for (0..batch) |b| {
-            const src_batch = output[b * out_channels * rows ..][0 .. out_channels * rows];
-            const dst_batch = transposed[b * out_channels * rows ..][0 .. out_channels * rows];
-            for (0..rows) |row| {
-                for (0..out_channels) |oc| {
-                    dst_batch[(oc * rows) + row] = src_batch[row * out_channels + oc];
-                }
-            }
-        }
-        @memcpy(output, transposed);
         return owned_output.intoShape(&.{ @intCast(batch), @intCast(out_channels), @intCast(out_h), @intCast(out_w) });
     }
 
     if (groups == in_channels and groups == out_channels) {
-        const kernel_size = kernel_elems;
-        for (0..batch) |b| {
-            for (0..out_channels) |c| {
-                const weight_channel = weight_data[c * kernel_size ..][0..kernel_size];
-                const input_base = (b * in_channels + c) * height * width;
-                const output_base = (b * out_channels + c) * out_h * out_w;
-                for (0..out_h) |oy| {
-                    const in_y_origin = oy * stride_h;
-                    for (0..out_w) |ox| {
-                        const in_x_origin = ox * stride_w;
-                        var acc = bias_data[c];
-                        for (0..kernel_h) |ky| {
-                            const in_y_signed: i64 = @as(i64, @intCast(in_y_origin + ky)) - @as(i64, @intCast(padding_h));
-                            if (in_y_signed < 0 or in_y_signed >= @as(i64, @intCast(height))) continue;
-                            const in_y: usize = @intCast(in_y_signed);
-                            const row_base = input_base + in_y * width;
-                            const weight_row_base = ky * kernel_w;
-                            for (0..kernel_w) |kx| {
-                                const in_x_signed: i64 = @as(i64, @intCast(in_x_origin + kx)) - @as(i64, @intCast(padding_w));
-                                if (in_x_signed < 0 or in_x_signed >= @as(i64, @intCast(width))) continue;
-                                const in_x: usize = @intCast(in_x_signed);
-                                acc += input_data[row_base + in_x] * weight_channel[weight_row_base + kx];
-                            }
-                        }
-                        output[output_base + oy * out_w + ox] = acc;
-                    }
-                }
-            }
-        }
-
+        const job: DepthwiseConv = .{
+            .input = input_data,
+            .weight = weight_data,
+            .bias = bias_data,
+            .output = output,
+            .channels = out_channels,
+            .height = height,
+            .width = width,
+            .out_h = out_h,
+            .out_w = out_w,
+            .kernel_h = kernel_h,
+            .kernel_w = kernel_w,
+            .stride_h = stride_h,
+            .stride_w = stride_w,
+            .padding_h = padding_h,
+            .padding_w = padding_w,
+        };
+        try job.dispatch(self.io, batch * out_channels);
         return owned_output.intoShape(&.{ @intCast(batch), @intCast(out_channels), @intCast(out_h), @intCast(out_w) });
     }
 

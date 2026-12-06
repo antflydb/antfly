@@ -23,7 +23,10 @@ pub const sgemm_tile = core.sgemm_tile;
 pub const applyBeta = core.applyBeta;
 /// Identity is chosen at the actual authored terminal dispatch branch. The
 /// shim/core's inner vector tiles and CPU instructions are not enumerated.
-pub const SelectedBody = enum { portable_sgemm, x86_avx2_sgemm_shim, portable_transb_f32, x86_avx2_transb_f32_shim, portable_transb_f16, x86_avx2_transb_f16_shim };
+pub const SelectedBody = enum { portable_sgemm, x86_avx2_sgemm_shim, portable_transb_f32, x86_avx2_transb_f32_shim, portable_transb_f16, x86_avx2_transb_f16_shim, portable_transb_panels, x86_avx2_transb_panels, x86_avx512_transb_panels };
+pub const selected_body_count = 9;
+const panels = @import("packed_gemm.zig");
+pub const PanelEncoding = panels.Encoding;
 pub const sgemmTransA = core.sgemmTransA;
 
 extern fn antfly_x86_sgemm(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const f32, c: [*]f32) callconv(.c) void;
@@ -33,7 +36,7 @@ pub fn sgemmAddSlice(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f3
 }
 pub fn sgemmAddSliceSelected(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f32, c: []f32) SelectedBody {
     if (comptime x86.enabled) {
-        if (x86.selected() == .avx2) {
+        if (x86.selected().hasAvx2()) {
             antfly_x86_sgemm(m_start, m_end, n, k, alpha, a.ptr, b.ptr, c.ptr);
             return .x86_avx2_sgemm_shim;
         }
@@ -49,7 +52,7 @@ pub fn sgemmTransBAddSlice(m_start: usize, m_end: usize, n: usize, k: usize, alp
 }
 pub fn sgemmTransBAddSliceSelected(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f32, c: []f32) SelectedBody {
     if (comptime x86.enabled) {
-        if (x86.selected() == .avx2) {
+        if (x86.selected().hasAvx2()) {
             antfly_x86_sgemm_transb(m_start, m_end, n, k, alpha, a.ptr, b.ptr, c.ptr);
             return .x86_avx2_transb_f32_shim;
         }
@@ -65,7 +68,7 @@ pub fn sgemmTransBF16AddSlice(m_start: usize, m_end: usize, n: usize, k: usize, 
 }
 pub fn sgemmTransBF16AddSliceSelected(m_start: usize, m_end: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const f16, c: []f32) SelectedBody {
     if (comptime x86.enabled) {
-        if (x86.selected() == .avx2) {
+        if (x86.selected().hasAvx2()) {
             antfly_x86_sgemm_transb_f16(m_start, m_end, n, k, alpha, a.ptr, b.ptr, c.ptr);
             return .x86_avx2_transb_f16_shim;
         }
@@ -76,6 +79,40 @@ pub fn sgemmTransBF16AddSliceSelected(m_start: usize, m_end: usize, n: usize, k:
 
 // Native hot entries keep their alignment as linked backend code changes.
 // WebAssembly rejects explicit function alignment and uses the same core math.
+extern fn antfly_x86_sgemm_transb_panels(encoding: u8, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void;
+extern fn antfly_x86_avx512_sgemm_transb_panels(encoding: u8, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: [*]const f32, b: [*]const u8, c: [*]f32) callconv(.c) void;
+
+/// Output columns [n_start, n_end) of C += alpha * A @ B^T with B rows in
+/// `encoding`; see `packed_gemm.transBColumns`.
+pub fn sgemmTransBPanelsSelected(encoding: PanelEncoding, n_start: usize, n_end: usize, m: usize, n: usize, k: usize, alpha: f32, a: []const f32, b: []const u8, c: []f32) SelectedBody {
+    if (comptime x86.enabled) {
+        switch (x86.selected()) {
+            .avx512 => {
+                antfly_x86_avx512_sgemm_transb_panels(@intFromEnum(encoding), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, c.ptr);
+                return .x86_avx512_transb_panels;
+            },
+            .avx2 => {
+                antfly_x86_sgemm_transb_panels(@intFromEnum(encoding), n_start, n_end, m, n, k, alpha, a.ptr, b.ptr, c.ptr);
+                return .x86_avx2_transb_panels;
+            },
+            .portable => {},
+        }
+    }
+    panels.transBColumns(encoding, n_start, n_end, m, n, k, alpha, a, b, c);
+    return .portable_transb_panels;
+}
+
+/// Panel-tile column width for the selected kernel; column partitions stay
+/// multiples of it so every worker keeps full register tiles.
+pub fn transBPanelColumns() usize {
+    if (comptime x86.enabled) switch (x86.selected()) {
+        .avx512 => return panels.PanelTile(16).nr,
+        .avx2 => return panels.PanelTile(8).nr,
+        .portable => {},
+    };
+    return panels.panel_tile.nr;
+}
+
 pub const sgemmSequential = if (builtin.cpu.arch.isWasm()) core.sgemmSequential else sgemmSequentialAligned;
 pub const sgemmTransBSequential = if (builtin.cpu.arch.isWasm()) core.sgemmTransBSequential else sgemmTransBSequentialAligned;
 
@@ -97,7 +134,7 @@ fn sgemmTransBSequentialAligned(m: usize, n: usize, k: usize, alpha: f32, a: []c
 
 pub const GemmObservation = struct {
     /// selected-body enum order is declared at the actual dispatch boundary.
-    successful_leaf_returns: [6]u64 = @splat(0),
+    successful_leaf_returns: [selected_body_count]u64 = @splat(0),
     dispatched_workers: u64 = 0,
     entered_workers: u64 = 0,
     returned_workers: u64 = 0,
