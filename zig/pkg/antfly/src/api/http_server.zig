@@ -181,7 +181,7 @@ const ParsedGlobalQueryTable = struct {
 };
 
 fn parseGlobalQueryTable(alloc: std.mem.Allocator, body: []const u8) !ParsedGlobalQueryTable {
-    var parsed = parsePublicGlobalQueryBody(alloc, body) catch return error.InvalidQueryRequest;
+    var parsed = try parsePublicGlobalQueryBody(alloc, body);
     errdefer parsed.deinit();
     if ((parsed.value.table == null) == (parsed.value.table_target == null)) return error.InvalidQueryRequest;
     const target: system_catalog.Target = if (parsed.value.table_target) |target| .{
@@ -229,8 +229,8 @@ test "OCC version zero matches only an absent document" {
     try std.testing.expect(ApiHttpServer.readSetVersionMatches(7, 7));
 }
 
-fn parsePublicGlobalQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.GlobalStatefulQueryRequest) {
-    try query_contract.validatePublicQuerySortTupleContract(alloc, body);
+pub fn parsePublicGlobalQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.GlobalStatefulQueryRequest) {
+    try query_contract.validateQuerySortTuple(alloc, body, .discard);
     return metadata_server_openapi.server.parseGlobalQueryBody(alloc, body);
 }
 
@@ -24689,8 +24689,10 @@ pub const ApiHttpServer = struct {
             if (line.len == 0) continue;
 
             const logical_table_name = if (route_table_name) |name| name else blk: {
-                var parsed_table = parseGlobalQueryTable(arena, line) catch {
-                    return try contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
+                var parsed_table = parseGlobalQueryTable(arena, line) catch |err| {
+                    if (try query_request_diagnostics.globalEnvelopeErrorBody(self.alloc, line, err)) |detail|
+                        return contextual_operations.jsonWithStatus(400, detail, false);
+                    return contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
                 };
                 defer parsed_table.deinit();
                 if (parsed_table.table_name.len == 0) {
@@ -64117,8 +64119,6 @@ test "admission routing standalone query preserves hierarchy pointers over HTTP"
     };
 
     const FakeReads = struct {
-        query_error: anyerror,
-
         fn source(self: *@This()) table_reads.TableReadSource {
             return .{
                 .ptr = self,
@@ -64126,8 +64126,6 @@ test "admission routing standalone query preserves hierarchy pointers over HTTP"
                     .lookup = lookup,
                     .scan = scan,
                     .query = query,
-                    .document_artifact_manifest = artifactManifest,
-                    .document_artifact_manifests = artifactManifests,
                 },
             };
         }
@@ -64156,44 +64154,80 @@ test "admission routing standalone query preserves hierarchy pointers over HTTP"
         }
 
         fn query(
-            ptr: *anyopaque,
-            _: std.mem.Allocator,
+            _: *anyopaque,
+            a: std.mem.Allocator,
             table_name: []const u8,
             _: db_mod.types.SearchRequest,
             _: raft_mod.ReadConsistency,
         ) !?query_api.QueryResponse {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table_name);
-            return self.query_error;
-        }
-
-        fn artifactManifest(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifest {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.query_error;
-        }
-
-        fn artifactManifests(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.query_error;
+            return .{ .json = try a.dupe(u8, "{\"responses\":[{\"hits\":{\"hits\":[]}}]}") };
         }
     };
 
-    var reads = FakeReads{ .query_error = error.TestUnexpectedResult };
+    var reads = FakeReads{};
     var server = ApiHttpServer.init(alloc, .{}, FakeSource.iface(), reads.source(), null);
     defer server.deinit();
-    var response = try executeHttpxTestRequest(&server, .{
-        .method = .POST,
-        .uri = "/db/v1/tables/docs/query",
-        .content_type = "application/json",
-        .body = "{\"fields\":[],\"hierarchy\":{\"group_by\":{\"level\":\"source\",\"matches\":{}}}}",
-    });
-    defer response.deinit(alloc);
-    try std.testing.expectEqual(@as(u16, 400), response.status);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("/hierarchy/group_by/matches/fields", parsed.value.object.get("pointer").?.string);
-    try std.testing.expectEqualStrings("invalid_query_request", parsed.value.object.get("error").?.string);
-    try std.testing.expect(!parsed.value.object.get("retryable").?.bool);
+    // Global envelope failures return before the table executor binds its diagnostics.
+    db_mod.recordSortRejectionDiagnostic("outer", "outer_reason", "outer_detail");
+    defer db_mod.resetLastSortRejectionDiagnostic();
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicGlobalQueryBody(alloc,
+        \\{"table":"docs","order_\u0062y":[{"field":"inner","unknown":true}]}
+    ));
+    try std.testing.expectEqualStrings("outer", db_mod.takeLastSortRejectionDiagnostic().?.field);
+    const valid_body =
+        \\{"table":"docs","full_text_search":{"match":"pelican"},"fields":[],"hierarchy":{"group_by":{"level":"source","matches":{"fields":[]}}}}
+    ;
+    const cases = [_]struct { body: []const u8, pointer: []const u8 }{
+        .{
+            .body =
+            \\{"table":"docs","fields":[],"hierarchy":{"group_by":{"level":"source","matches":{"limit":1}}}}
+            ,
+            .pointer = "/hierarchy/group_by/matches/fields",
+        },
+        .{
+            .body =
+            \\{"table":"docs","full_text_search":{"match":"pelican"},"hierarchy":{"group_by":{"level":"source","matches":{"fields":["text"]}}}}
+            ,
+            .pointer = "/fields",
+        },
+        .{
+            .body =
+            \\{"table":"docs","hierarchy":{"group_by":{"level":"source","matches":{}}}}
+            ,
+            .pointer = "/hierarchy/group_by/matches/fields",
+        },
+    };
+    for ([_][]const u8{ "/db/v1/tables/docs/query", "/db/v1/query" }) |uri| {
+        for ([_][]const u8{ "application/json", "application/x-ndjson" }) |content_type| {
+            for (cases) |case| {
+                const body = if (isNdjsonContentType(content_type))
+                    try std.mem.join(alloc, "\n", &.{ valid_body, case.body })
+                else
+                    case.body;
+                defer if (isNdjsonContentType(content_type)) alloc.free(body);
+                var response = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = uri, .content_type = content_type, .body = body });
+                defer response.deinit(alloc);
+                try std.testing.expectEqual(@as(u16, 400), response.status);
+                try std.testing.expectEqualStrings("application/json", response.content_type.?);
+                var parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.body, .{});
+                defer parsed.deinit();
+                const object = parsed.value.object;
+                try std.testing.expectEqualStrings(case.pointer, object.get("pointer").?.string);
+                try std.testing.expectEqualStrings("invalid_query_request", object.get("error").?.string);
+                try std.testing.expect(std.mem.indexOf(u8, object.get("message").?.string, "Use []") != null);
+                try std.testing.expect(!object.get("retryable").?.bool);
+            }
+            var valid = try executeHttpxTestRequest(&server, .{
+                .method = .POST,
+                .uri = uri,
+                .content_type = content_type,
+                .body = valid_body,
+            });
+            defer valid.deinit(alloc);
+            try std.testing.expectEqual(@as(u16, 200), valid.status);
+        }
+    }
 }
 
 test "admission routing table creation preserves permanent validation refusals over HTTP" {
