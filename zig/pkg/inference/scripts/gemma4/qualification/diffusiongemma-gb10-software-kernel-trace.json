@@ -282,5 +282,44 @@
       "first_commit_ns": 41120148241,
       "first_visible_ns": 41120239960
     }
+  },
+  "grouped_query_control": {
+    "device": "Glowworm CUDA",
+    "operation": "PyTorch BF16 bmm on captured checkpoint Q/K/V. Both arms use 16 query heads, 256 query positions and 267 key positions. Sliding attention has 8 KV heads of width 256. Full attention has 2 KV heads of width 512. The expanded arm repeats each KV head. The collapsed arm folds its adjacent query heads into rows. The value test uses identical BF16 softmax probabilities from the expanded score product.",
+    "timing": "Median CUDA-event milliseconds per invocation across ten alternating batches of ten calls. These small GEMMs and the repeated operand preparation are timed independently of the CLI.",
+    "runs": [
+      {
+        "kind": "sliding",
+        "phase": "scores",
+        "words": 1093632,
+        "different": 0,
+        "expanded_ms": 0.050785601139068604,
+        "collapsed_ms": 0.03161759972572327
+      },
+      {
+        "kind": "sliding",
+        "phase": "value",
+        "words": 1048576,
+        "different": 0,
+        "expanded_ms": 0.033169600367546084,
+        "collapsed_ms": 0.025286400318145753
+      },
+      {
+        "kind": "full",
+        "phase": "scores",
+        "words": 1093632,
+        "different": 0,
+        "expanded_ms": 0.07601920068264008,
+        "collapsed_ms": 0.05998879969120026
+      },
+      {
+        "kind": "full",
+        "phase": "value",
+        "words": 2097152,
+        "different": 0,
+        "expanded_ms": 0.05604959726333618,
+        "collapsed_ms": 0.04134880006313324
+      }
+    ]
   }
 }
