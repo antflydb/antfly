@@ -26590,6 +26590,17 @@ pub fn authenticateOpenFile(allocator: Allocator, io: std.Io, file: std.Io.File,
     return opened.cipher;
 }
 
+/// Unlock the exact header included in the inspection digest. The key ID
+/// borrows the supplied header bytes and becomes evidence after a stable scan.
+pub fn authenticateInspectionHeader(allocator: Allocator, raw: *const [header_size]u8, provider: FileKeyProvider, wrapping_key_id: *[]const u8) !FileKey {
+    var opened = try ProtectedHeader.unlock(allocator, provider, raw);
+    defer opened.cipher.deinit();
+    const end = try ProtectedHeader.payloadStart(raw);
+    const envelope = try @import("../../common/secret_record.zig").decode(raw[ProtectedHeader.envelope_at..end]);
+    wrapping_key_id.* = envelope.key_id;
+    return opened.cipher;
+}
+
 fn readReplacementHeader(io: std.Io, path: []const u8) !?[header_size]u8 {
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,

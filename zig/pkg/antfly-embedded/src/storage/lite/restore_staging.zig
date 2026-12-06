@@ -158,27 +158,37 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     var magic: [8]u8 = undefined;
     if (try source.readPositionalAll(io, &magic, 0) != magic.len) return error.InvalidMagic;
     const protected = lite_backend.native.isProtectedFile(&magic);
+    var raw_header: [lite_backend.native.header_size]u8 = undefined;
     if (protected) {
         report.format = "lite";
         report.encrypted_lite = true;
-    }
-    if (protected and options.file_keyring == null) {
-        var header: [lite_backend.native.header_size]u8 = undefined;
-        if (try source.readPositionalAll(io, &header, 0) != header.len) return error.TruncatedNativeHeader;
-        // Checks public framing before reporting the missing credential.
-        _ = try lite_backend.native.decodeHeader(&header);
-        return error.SourceFileChanged;
+        if (initial.size < raw_header.len or try source.readPositionalAll(io, &raw_header, 0) != raw_header.len) return error.TruncatedNativeHeader;
+        if (options.file_keyring == null) {
+            // Checks public framing before reporting the missing credential.
+            _ = try lite_backend.native.decodeHeader(&raw_header);
+            return error.SourceFileChanged;
+        }
     }
     if (!protected and options.file_keyring != null) return error.UnexpectedFileKeyring;
-    const digest = try preflightFileDigest(io, source, initial.size, options);
+    var protection: ?preflight.FileProtection = null;
+    const digest = try preflightFileDigest(io, source, initial.size, options, if (protected) &raw_header else "");
     if (protected or std.mem.startsWith(u8, &magic, "AFLITE")) {
         report.format = "lite";
         const Keyring = @import("../../common/secret_keyring.zig").Keyring;
-        var keyring: ?Keyring = if (options.file_keyring) |path| .{ .alloc = allocator, .io = io, .path = path } else null;
+        // The same header bytes contribute to the digest and authenticate the
+        // metadata. Opening the engine with the mounted key avoids a second unwrap.
+        var mounted: ?lite_backend.native.FileKey = null;
+        defer if (mounted) |*key| key.deinit();
+        if (options.file_keyring) |path| {
+            var keyring = Keyring{ .alloc = allocator, .io = io, .path = path };
+            var id: []const u8 = undefined;
+            mounted = try lite_backend.native.authenticateInspectionHeader(allocator, &raw_header, keyring.provider(), &id);
+            protection = .{ .file_id = std.fmt.bytesToHex(mounted.?.file_id, .lower), .wrapping_key_id = id };
+        }
         if (protected and stores.options.staging_dir == null) stores.options.staging_dir = std.fs.path.dirname(input_path) orelse ".";
         var lite = try lite_backend.Handle.open(allocator, input_path, .{
             .read_only = true,
-            .file_key_provider = if (keyring) |*ring| ring.provider() else null,
+            .mounted_file_key = if (mounted) |*key| key else null,
         });
         defer lite.deinit();
         report.format_version = lite_backend.native.magic[6];
@@ -255,21 +265,23 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         }
     } else return error.InvalidMagic;
     if (!backups_api.localArtifactStatsEqual(initial, try source.stat(io))) return error.SourceFileChanged;
-    const final_digest = try preflightFileDigest(io, source, initial.size, options);
+    const final_digest = try preflightFileDigest(io, source, initial.size, options, "");
     if (!std.mem.eql(u8, &digest, &final_digest)) return error.SourceFileChanged;
     // Path replacement is distinct from in-place descriptor mutation.
     var final_source = try openInputFile(io, input_path);
     defer final_source.close(io);
     if (!backups_api.localArtifactStatsEqual(initial, try final_source.stat(io))) return error.SourceFileChanged;
+    if (protection) |p| report.file_protection = .{ .file_id = p.file_id, .wrapping_key_id = try allocator.dupe(u8, p.wrapping_key_id) };
     report.source_sha256 = digest;
     report.scan_complete = true;
     report.counts_complete = report.analysis_complete;
 }
 
-fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: preflight.Options) !preflight.Digest {
+fn preflightFileDigest(io: std.Io, source: std.Io.File, size: u64, options: preflight.Options, prefix: []const u8) !preflight.Digest {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
-    var offset: u64 = 0;
+    hasher.update(prefix);
+    var offset: u64 = prefix.len;
     while (offset < size) {
         try options.cancellation.check();
         const want: usize = @intCast(@min(buffer.len, size - offset));
@@ -2574,7 +2586,7 @@ test "backup preflight Lite and portable inspect all records without changing so
         var file = try openInputFile(io, path);
         defer file.close(io);
         const before = try file.stat(io);
-        const digest = try preflightFileDigest(io, file, before.size, .{});
+        const digest = try preflightFileDigest(io, file, before.size, .{}, "");
         const json = try inspectInputJsonAlloc(a, path, null, .{});
         defer a.free(json);
         var p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
@@ -2583,7 +2595,7 @@ test "backup preflight Lite and portable inspect all records without changing so
         try std.testing.expectEqual(@as(i64, 1), p.value.object.get("inventory").?.object.get("documents").?.integer);
         try std.testing.expectEqualStrings(&digest, p.value.object.get("source").?.object.get("sha256").?.string);
         try std.testing.expect(backups_api.localArtifactStatsEqual(before, try file.stat(io)));
-        try std.testing.expectEqualStrings(&digest, &try preflightFileDigest(io, file, before.size, .{}));
+        try std.testing.expectEqualStrings(&digest, &try preflightFileDigest(io, file, before.size, .{}, ""));
         const limited = try inspectInputJsonAlloc(a, path, null, .{ .max_input_bytes = 1 });
         defer a.free(limited);
         try std.testing.expect(std.mem.indexOf(u8, limited, "limit_exceeded") != null);

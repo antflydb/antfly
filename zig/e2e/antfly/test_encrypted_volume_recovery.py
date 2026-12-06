@@ -147,6 +147,56 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     ]
     check_lite_cli_cold_recovery(tmp_path, *keys)
 
+    # Reconcile the two retained formats after the writer and archive
+    # credentials are gone. Only the recovery keyring is still available.
+    copies = []
+    for name, fmt in (("rewrapped.aflite", "aflite"), ("rekey.afe", "afe")):
+        with (tmp_path / name).open("rb") as ciphertext:
+            digest = hashlib.file_digest(ciphertext, "sha256").hexdigest()
+        copies.append(
+            {"ref": f"fixture:{name}:1", "path": name, "format": fmt, "sha256": digest}
+        )
+    manifest = tmp_path / "retention.json"
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "verify_retained_backup_keys.py"
+    )
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    def audit(retiring):
+        manifest.write_text(json.dumps({"version": 1, "copies": copies}))
+        result = subprocess.run(
+            [
+                sys.executable,
+                script,
+                manifest,
+                "--retiring-key",
+                retiring,
+                "--file-keyring",
+                keys[2],
+                "--archive-keyring",
+                keys[2],
+                "--antfly",
+                binary,
+                "--staging-dir",
+                tmp_path / "scratch",
+            ],
+            capture_output=True,
+            timeout=180,
+        )
+        report = json.loads(result.stdout)
+        assert (
+            report["inventory_sha256"]
+            == hashlib.sha256(manifest.read_bytes()).hexdigest()
+        )
+        return result.returncode, [r["status"] for r in report["copies"]]
+
+    assert audit("writer") == (0, ["verified_other_key", "verified_other_key"])
+    assert audit("recovery") == (1, ["requires_key", "requires_key"])
+    copies[1]["sha256"] = "0" * 64
+    assert audit("recovery") == (2, ["requires_key", "unverified"])
+
 
 @pytest.mark.e2e_resource("antfly_process")
 @pytest.mark.skipif(
@@ -279,18 +329,53 @@ def check_lite_cli_cold_recovery(
         assert b"wrapping_key_id" not in failed.stdout
     for artifact in (db, snapshot, archive):
         assert marker.encode() not in artifact.read_bytes()
-    inspect = (
-        "--no-agent",
-        "backup",
-        "inspect",
-        "--input",
-        snapshot,
-        "--staging-dir",
-        scratch,
-    )
-    report = json.loads(cli(*inspect, "--file-keyring", writer).stdout)
-    assert report["completeness"]["scan_complete"]
-    assert report["inventory"]["documents"] == 1
+
+    def inspect_physical(path, keys=None, env=None):
+        args = [
+            "--no-agent",
+            "backup",
+            "inspect",
+            "--input",
+            path,
+            "--staging-dir",
+            scratch,
+        ]
+        if keys is not None:
+            args.extend(("--file-keyring", keys))
+        return json.loads(cli(*args, env=env).stdout)
+
+    def check_physical(path, keys, env=None):
+        report = inspect_physical(path, keys, env)
+        assert report["completeness"]["scan_complete"]
+        assert report["inventory"]["documents"] == 1
+        source = report["source"]
+        with path.open("rb") as ciphertext:
+            assert (
+                source["sha256"]
+                == hashlib.file_digest(ciphertext, "sha256").hexdigest()
+            )
+            ciphertext.seek(8)
+            assert source["file_protection"]["file_id"] == ciphertext.read(16).hex()
+        assert (
+            source["file_protection"]["wrapping_key_id"]
+            == json.loads(keys.read_text())["active"]
+        )
+        return source
+
+    initial = check_physical(snapshot, writer)
+    # The wrapping provider still accepts this envelope. A changed protected
+    # header tag must prevent publication of either identity or digest.
+    tampered = tmp_path / "damaged-header.aflite"
+    shutil.copyfile(snapshot, tampered)
+    with tampered.open("r+b") as file:
+        file.seek(4095)
+        corrupted = file.read(1)[0] ^ 1
+        file.seek(4095)
+        file.write(bytes([corrupted]))
+    invalid = inspect_physical(tampered, writer)
+    assert not invalid["completeness"]["scan_complete"]
+    assert invalid["source"]["file_protection"] is None
+    assert invalid["source"]["sha256"] is None
 
     rotated_files = [tmp_path / "rewrapped.aflite", tmp_path / "rekeyed.aflite"]
     for mode, output in zip(("rewrap", "rekey"), rotated_files, strict=True):
@@ -307,6 +392,12 @@ def check_lite_cli_cold_recovery(
         assert failed.returncode and not output.exists()
         cli(*source, mode, db, "--out", output, "--new-keyring", recovery)
         assert cli(*source, "status", output, check=False).returncode
+        rotated = check_physical(output, recovery, env=recovery_env)
+        assert rotated["sha256"] != initial["sha256"]
+        assert (
+            rotated["file_protection"]["file_id"]
+            == initial["file_protection"]["file_id"]
+        ) == (mode == "rewrap")
     if recovery_env is not None:
         # The keyring and a valid physical snapshot are both still present.
         # The recovery role must be denied decryption under the writer ARN.
@@ -317,8 +408,10 @@ def check_lite_cli_cold_recovery(
     writer.unlink()
     db.unlink()
     batch.unlink()
-    locked = json.loads(cli(*inspect).stdout)
+    locked = inspect_physical(snapshot)
     assert locked["completeness"]["failure_code"] == "file_key_required"
+    assert locked["source"]["file_protection"] is None
+    assert locked["source"]["sha256"] is None
     assert not locked["completeness"]["scan_complete"]
     assert cli(
         "lite", "--file-keyring", recovery, "status", snapshot, check=False

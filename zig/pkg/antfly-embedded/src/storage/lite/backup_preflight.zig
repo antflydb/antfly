@@ -89,11 +89,13 @@ pub const Requirement = struct {
     }
 };
 pub const Evaluation = struct { requirement_sha256: []const u8, verdict: Verdict, reason_code: []const u8, remediation: []const u8 };
+pub const FileProtection = struct { file_id: [32]u8, wrapping_key_id: []const u8 };
 pub const Report = struct {
     allocator: Allocator,
     format: []const u8 = "unknown",
     format_version: u32 = 0,
     encrypted_lite: bool = false,
+    file_protection: ?FileProtection = null,
     source_sha256: ?Digest = null,
     source_bytes: u64 = 0,
     catalog_source: ?[]const u8 = null,
@@ -119,6 +121,7 @@ pub const Report = struct {
             r.examples.deinit(self.allocator);
         }
         self.requirements.deinit(self.allocator);
+        if (self.file_protection) |p| self.allocator.free(p.wrapping_key_id);
         self.* = undefined;
     }
 
@@ -173,7 +176,15 @@ pub const Report = struct {
         return std.json.Stringify.valueAlloc(self.allocator, .{
             .report_version = report_version,
             .inspector_version = inspector_version,
-            .source = .{ .catalog_source = self.catalog_source, .catalog_sha256 = if (self.catalog_sha256) |*d| d[0..] else null, .format = self.format, .format_version = self.format_version, .size_bytes = self.source_bytes, .sha256 = if (self.source_sha256) |*d| d[0..] else null },
+            .source = .{
+                .file_protection = if (self.file_protection) |*p| .{ .file_id = p.file_id[0..], .wrapping_key_id = p.wrapping_key_id } else null,
+                .catalog_source = self.catalog_source,
+                .catalog_sha256 = if (self.catalog_sha256) |*d| d[0..] else null,
+                .format = self.format,
+                .format_version = self.format_version,
+                .size_bytes = self.source_bytes,
+                .sha256 = if (self.source_sha256) |*d| d[0..] else null,
+            },
             .completeness = .{ .scan_complete = self.scan_complete, .dependency_analysis_complete = self.analysis_complete, .counts_complete = self.counts_complete, .failure_code = self.failure_code },
             .inventory = .{ .documents = self.documents, .metadata_records = self.metadata_records, .artifact_records = self.artifact_records, .shards = self.shards, .requirements = self.requirements.items },
             .destination = .{ .capabilities_sha256 = if (dest_digest) |*d| d[0..] else null, .supplied = destination != null },

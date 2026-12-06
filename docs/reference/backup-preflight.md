@@ -34,6 +34,15 @@ antfly backup inspect --input snapshot.aflite --file-keyring /run/keys/db.json -
 
 Inspection defaults to the database's directory for encrypted Lite input. It reports `file_key_required` when the database keyring is omitted and `file_key_unavailable` when the provider cannot load the referenced key. In either case the inventory is incomplete. Portable encrypted backup archives use the separate `--keyring` option below.
 
+A complete, stable scan returns `source.file_protection.file_id` (32 lowercase
+hex characters) and `source.file_protection.wrapping_key_id`. The wrapping key
+ID identifies the key that opened this copy, even if the keyring now has a
+different active key. Record both fields, `source.sha256`, and the immutable
+storage location or object version for each retained copy. A physical rewrap
+preserves the file ID and changes the wrapping key and digest. A rekey also
+generates a new file ID. Incomplete scans and plaintext inputs have a null
+`source.file_protection`.
+
 ## Encrypted backup exports
 
 For a server table backup on a shared filesystem, add `--out snapshot.afe
@@ -98,6 +107,35 @@ verify engine and destination compatibility.
 The default input limit is 64 GiB and the default combined manifest and
 payload limit is 128 GiB. Use `--max-input-bytes` and `--max-expanded-bytes`
 to select limits for the archive being checked.
+
+### Check a retention inventory before retiring a wrapping key
+
+Export the list of surviving versions from your retention catalog, including
+off-site copies and replicas. Stage those versions read-only. Supply a version
+1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
+`ref` identifying the immutable version, its local `path` (relative to the
+inventory or absolute), `format` (`aflite` or `afe`), and the lowercase
+ciphertext `sha256` recorded when the copy entered retention. Keep the catalog
+and its digests independently of the files being checked.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py retention.json \
+  --retiring-key old-key --file-keyring /run/keys/db.json \
+  --archive-keyring /run/keys/archive.json --staging-dir /secure/work
+```
+
+Run the check under the recovery identity while historical keys are still
+available. Set `--max-input-bytes`, `--max-expanded-bytes` or `--timeout` for
+copies that exceed the default limits. It invokes the native verifier or inspector once per listed copy
+and binds the report to the SHA-256 of the inventory. Exit 0 means every
+listed digest matched and every copy opened under a different wrapping key.
+Exit 1 means at least one verified copy still needs the named key. Exit 2
+means the inventory is invalid or at least one copy could not be verified.
+The per-copy results preserve known dependencies even when another copy
+fails. The comparison uses the exact key ID. For offline keys, maintain a
+distinct ID for each wrapping key and account for aliases in older keyrings. An unlisted version, a running database, a volume snapshot, or an
+object-store encryption key needs its own lifecycle evidence. The check
+performs no key-management operations.
 
 ## Report version 1
 

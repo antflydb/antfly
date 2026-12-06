@@ -68,9 +68,13 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
     try Cli.run(&.{ "--file-keyring", db_keys, "check", snapshot_path });
     const inspect = @import("../standalone/restore_staging_bridge.zig").inspectInputWithKeysJsonAlloc;
     const Inspection = struct {
+        source: struct { sha256: ?[]const u8, file_protection: ?struct { file_id: []const u8, wrapping_key_id: []const u8 } },
         completeness: struct { scan_complete: bool, failure_code: ?[]const u8 },
         inventory: struct { documents: u64 },
     };
+    // The active local key can already have rotated. Report the one that
+    // actually unwrapped the retained copy.
+    try tmp.dir.writeFile(io, .{ .sub_path = "db-keys", .data = "{\"active\":\"archive\",\"keys\":[" ++ owner_key ++ "," ++ archive_key ++ "]}" });
     for ([_]?[]const u8{ null, backup_keys, db_keys }, [_]?[]const u8{ "file_key_required", "file_key_unavailable", null }) |keyring_path, expected_error| {
         const json = try inspect(a, snapshot_path, null, 64 << 20, 64 << 20, keyring_path, root);
         defer a.free(json);
@@ -79,11 +83,24 @@ test "lite CLI keeps database and archive keys independent during snapshot and r
         try std.testing.expectEqual(expected_error == null, parsed.value.completeness.scan_complete);
         if (expected_error) |code| {
             try std.testing.expectEqualStrings(code, parsed.value.completeness.failure_code orelse return error.MissingFailureCode);
+            try std.testing.expect(parsed.value.source.file_protection == null);
         } else {
             try std.testing.expect(parsed.value.completeness.failure_code == null);
             try std.testing.expectEqual(@as(u64, 1), parsed.value.inventory.documents);
+            const identity = parsed.value.source.file_protection orelse return error.MissingIdentity;
+            try std.testing.expectEqualStrings("owner", identity.wrapping_key_id);
+            try std.testing.expectEqual(@as(usize, 32), identity.file_id.len);
+            try std.testing.expect(parsed.value.source.sha256 != null);
         }
     }
+    const limited = try inspect(a, snapshot_path, null, 64 << 20, 1, db_keys, root);
+    defer a.free(limited);
+    const failed = try std.json.parseFromSlice(Inspection, a, limited, .{ .ignore_unknown_fields = true });
+    defer failed.deinit();
+    try std.testing.expect(!failed.value.completeness.scan_complete);
+    try std.testing.expect(failed.value.source.file_protection == null);
+    try std.testing.expect(failed.value.source.sha256 == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "db-keys", .data = original });
     try Cli.run(&.{ "--file-keyring", db_keys, "backup", db, "--out", archive, "--keyring", backup_keys });
     try Cli.run(&.{ "--file-keyring", db_keys, "restore", archive, "--out", restored, "--keyring", backup_keys, "--staging-dir", root });
     try std.testing.expectError(error.LiteFileKeyRequired, Cli.run(&.{ "status", restored }));
