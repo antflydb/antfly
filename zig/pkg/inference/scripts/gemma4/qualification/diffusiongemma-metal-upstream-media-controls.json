@@ -954,6 +954,193 @@
         "relative_l2": 0.04471442475914955
       }
     ],
-    "operation_sweep_method": "With compact query and key axes, restored the physical shape for exactly one of QK, softmax or probability times V across all 27 layers. Restoring only softmax width reproduced all mixed products on their respective inputs and the original projected rows. The logit control fed fully cropped tower embeddings into the unchanged upstream MPS decoder."
+    "operation_sweep_method": "With compact query and key axes, restored the physical shape for exactly one of QK, softmax or probability times V across all 27 layers. Restoring only softmax width reproduced all mixed products on their respective inputs and the original projected rows. The logit control fed fully cropped tower embeddings into the unchanged upstream MPS decoder.",
+    "native_provider_replay": {
+      "method": "Called the measured native MPS provider entry points for both BF16 batched GEMMs and the FP32 softmax in place of attention in the original MPS tower. The host padded only the key dimension of softmax and compacted its result before the value product. All 27 layers for each input. Observations cover the provider on upstream operands, with upstream norms, rotary, MLP and pooling.",
+      "totals": {
+        "probabilities": 3697534656,
+        "probability_differences": 0,
+        "mixed": 218909952,
+        "mixed_differences": 0
+      },
+      "by_input": [
+        {
+          "case": "invoice",
+          "layers": 27,
+          "projected_words": 760320,
+          "different_projected_words": 0,
+          "probabilities": 2550916800,
+          "probability_differences": 0,
+          "mixed": 75582720,
+          "mixed_differences": 0
+        },
+        {
+          "case": "forward",
+          "layers": 27,
+          "projected_words": 720896,
+          "different_projected_words": 0,
+          "probabilities": 573308928,
+          "probability_differences": 0,
+          "mixed": 71663616,
+          "mixed_differences": 0
+        },
+        {
+          "case": "reverse",
+          "layers": 27,
+          "projected_words": 720896,
+          "different_projected_words": 0,
+          "probabilities": 573308928,
+          "probability_differences": 0,
+          "mixed": 71663616,
+          "mixed_differences": 0
+        }
+      ]
+    }
+  },
+  "bound-linear-tower-control": {
+    "method": "Exported native matrix provider substituted into the upstream MPS vision tower.",
+    "by_input": [
+      {
+        "case": "forward",
+        "calls": 189,
+        "compared": 893804544,
+        "different": 0,
+        "first_differences": [],
+        "projected_words": 720896,
+        "projected_differences": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "calls": 189,
+        "compared": 893804544,
+        "different": 0,
+        "first_differences": [],
+        "projected_words": 720896,
+        "projected_differences": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "invoice",
+        "calls": 189,
+        "compared": 942684480,
+        "different": 0,
+        "first_differences": [],
+        "projected_words": 760320,
+        "projected_differences": 0,
+        "relative_l2": 0.0
+      }
+    ]
+  },
+  "simulated-rms-tower-control": {
+    "method": "NumPy emulation of the proposed reduction order substituted into the upstream tower. Native RMS execution requires separate verification.",
+    "by_input": [
+      {
+        "case": "forward",
+        "calls": 189,
+        "compared": 501645312,
+        "different": 0,
+        "first_differences": [],
+        "projected_words": 720896,
+        "projected_differences": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "reverse",
+        "calls": 189,
+        "compared": 501645312,
+        "different": 0,
+        "first_differences": [],
+        "projected_words": 720896,
+        "projected_differences": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "case": "invoice",
+        "calls": 189,
+        "compared": 529079040,
+        "different": 0,
+        "first_differences": [],
+        "projected_words": 760320,
+        "projected_differences": 0,
+        "relative_l2": 0.0
+      }
+    ]
+  },
+  "host_rotary_coefficient_control": {
+    "method": "Scalar host powf, sinf and cosf with BF16 coefficient publication against the upstream MPS rotary module at every valid position.",
+    "by_input": [
+      {
+        "case": "invoice",
+        "trig": "cosf",
+        "words": 174960,
+        "different": 0,
+        "max_position": 89
+      },
+      {
+        "case": "invoice",
+        "trig": "sinf",
+        "words": 174960,
+        "different": 0,
+        "max_position": 89
+      },
+      {
+        "case": "forward",
+        "trig": "cosf",
+        "words": 165888,
+        "different": 0,
+        "max_position": 23
+      },
+      {
+        "case": "forward",
+        "trig": "sinf",
+        "words": 165888,
+        "different": 0,
+        "max_position": 23
+      },
+      {
+        "case": "reverse",
+        "trig": "cosf",
+        "words": 165888,
+        "different": 0,
+        "max_position": 23
+      },
+      {
+        "case": "reverse",
+        "trig": "sinf",
+        "words": 165888,
+        "different": 0,
+        "max_position": 23
+      }
+    ]
+  },
+  "archived_layer_zero_activation_control": {
+    "method": "Replay sampled native BF16 gate and up tensors through MPS GELU(tanh) and multiplication. Compare against the archived native gated tensor. Signed zero differs at 15 sampled invoice elements.",
+    "by_input": [
+      {
+        "case": "invoice",
+        "words": 82353,
+        "different": 0,
+        "different_sign_zeros": 15,
+        "l2": 0.0,
+        "examples": []
+      },
+      {
+        "case": "forward",
+        "words": 78083,
+        "different": 0,
+        "different_sign_zeros": 0,
+        "l2": 0.0,
+        "examples": []
+      },
+      {
+        "case": "reverse",
+        "words": 78083,
+        "different": 0,
+        "different_sign_zeros": 0,
+        "l2": 0.0,
+        "examples": []
+      }
+    ]
   }
 }
