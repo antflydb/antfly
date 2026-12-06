@@ -1723,6 +1723,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             // borrows these contracts without collecting them a second time.
             "api.runtime_status.consumerTests.Suite.test.",
             "coverage policy accepts only the public embeddings contract",
+            "embeddings coverage policy agrees for public and translated storage sources",
             "index configs receive persistent private incarnations across index kinds",
             "create table parser preserves supported metadata fields",
             "create table rejects caller-managed schema versions",

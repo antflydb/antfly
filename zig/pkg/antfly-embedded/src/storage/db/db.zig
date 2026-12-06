@@ -24635,17 +24635,13 @@ pub const DB = struct {
     fn indexDerivedCoverageOwnership(alloc: Allocator, cfg: types.IndexConfig) ?IndexDerivedCoverageOwnership {
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, cfg.config_json, .{}) catch return null;
         defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        if (parsed.value.object.get("external")) |external| {
-            if (external != .bool) return null;
-            if (external.bool) return .external;
-        }
-        const configured = parsed.value.object.get("coverage_policy") orelse return .{ .managed = .strict };
-        if (configured != .string) return null;
-        if (std.mem.eql(u8, configured.string, "strict")) return .{ .managed = .strict };
-        if (std.mem.eql(u8, configured.string, "partial")) return .{ .managed = .partial };
-        if (std.mem.eql(u8, configured.string, "best_effort")) return .{ .managed = .best_effort };
-        return null;
+        const policy = @import("../../api/coverage_policy.zig").embeddingsPolicy(parsed.value, .storage_index) catch return null;
+        return switch (policy) {
+            .external => .external,
+            .strict => .{ .managed = .strict },
+            .partial => .{ .managed = .partial },
+            .best_effort => .{ .managed = .best_effort },
+        };
     }
 
     fn committedIndexCoverageDisposition(self: *DB, alloc: Allocator, index_name: []const u8) !CommittedCoverageDisposition {
