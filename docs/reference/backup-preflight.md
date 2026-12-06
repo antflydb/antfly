@@ -24,6 +24,16 @@ not initialize a server client or read server credentials. Restore target,
 connection and catalog-scope flags are not accepted. The draft
 `restore --preflight` spelling has been replaced by `backup inspect`.
 
+## Encrypted Lite files
+
+Inspect a closed encrypted database with its database keyring. Choose an encrypted volume for the private scratch files used to inspect the table inventory.
+
+```sh
+antfly backup inspect --input snapshot.aflite --file-keyring /run/keys/db.json --staging-dir /secure/work
+```
+
+Inspection defaults to the database's directory for encrypted Lite input. It reports `file_key_required` when the database keyring is omitted and `file_key_unavailable` when the provider cannot load the referenced key. In either case the inventory is incomplete. Portable encrypted backup archives use the separate `--keyring` option below.
+
 ## Encrypted backup exports
 
 For a server table backup on a shared filesystem, add `--out snapshot.afe

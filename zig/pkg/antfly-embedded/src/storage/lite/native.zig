@@ -11365,6 +11365,12 @@ pub const NativeFile = struct {
         const writer_lock = try acquireWriterLock(allocator, io, path);
         var writer_lock_file = writer_lock.file;
         errdefer writer_lock_file.close(io);
+        if (!opts.exclusive) {
+            if (try readReplacementHeader(io, path)) |raw| {
+                var previous = try ProtectedHeader.unlock(allocator, opts.file_key_provider orelse return error.LiteFileKeyRequired, &raw);
+                previous.cipher.deinit();
+            }
+        }
         if (opts.writer_lock_marker.len > 0) {
             try writer_lock_file.writePositionalAll(io, opts.writer_lock_marker, 0);
             try writer_lock_file.setLength(io, opts.writer_lock_marker.len);
@@ -12929,7 +12935,12 @@ pub const NativeFile = struct {
         // `openWithRuntime`'s own fallback (no coordinator, no region, or
         // the region's slot table exhausted) degrades to exactly today's
         // inode-only fence, never a reason to fail this open.
-        reader.* = try NativeFile.openWithIo(self.allocator, self.runtime(), self.path, .{ .read_only = true, .pin_read_checkpoint = true, .reader_coordinator = self.reader_coordinator, .resource_manager = self.page_cache.resource_manager });
+        reader.* = try self.openGenerationReader(self.allocator, self.runtime(), .{
+            .read_only = true,
+            .pin_read_checkpoint = true,
+            .reader_coordinator = self.reader_coordinator,
+            .resource_manager = self.page_cache.resource_manager,
+        }, null);
         errdefer reader.close();
         reader.page_cache_policy = .metadata_only;
         reader.allocator_cancel_token = cancel;
@@ -12969,13 +12980,13 @@ pub const NativeFile = struct {
         const guard_pin: inode_lock.ReaderPin = .{ .data = guard_sequence, .metadata = guard_sequence };
         try inode_lock.pinReader(entry, self.runtime(), guard_pin);
         errdefer inode_lock.unpinReader(entry, self.runtime(), guard_pin);
-        var reader = try NativeFile.openWithIo(self.allocator, self.runtime(), self.path, .{
+        var reader = try self.openGenerationReader(self.allocator, self.runtime(), .{
             .read_only = true,
             .internal_reader = coordinated,
             .reader_coordinator = if (coordinated) self.reader_coordinator else null,
             .no_sync = self.syncsSkipped(),
             .resource_manager = self.page_cache.resource_manager,
-        });
+        }, null);
         errdefer reader.close();
         const identity = reader.dataIdentity() orelse return error.EnrichmentWaitCanceled;
         // §9.7a: a redo-log file's *inactive* checkpoint slot is never
@@ -20238,11 +20249,24 @@ pub const NativeFile = struct {
         }
     }
 
+    fn authenticateSnapshotDestination(self: *NativeFile, io: std.Io, path: []const u8, provider: ?FileKeyProvider) !void {
+        const raw = (try readReplacementHeader(io, path)) orelse return;
+        const key = self.page_cipher orelse return error.LiteFileKeyRequired;
+        if (provider) |wrapping| {
+            var opened = try ProtectedHeader.unlock(self.allocator, wrapping, &raw);
+            opened.cipher.deinit();
+        } else _ = try ProtectedHeader.decodeWithKey(&raw, key);
+    }
+
     pub fn copyStableSnapshotToPath(self: *NativeFile, dest_path: []const u8, replace: bool) !StableSnapshotReport {
         return self.copyStableSnapshotControlled(dest_path, replace, std.math.maxInt(u64), null);
     }
 
     pub fn copyStableSnapshotControlled(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken) !StableSnapshotReport {
+        return self.copyStableSnapshotWithProvider(dest_path, replace, limit, cancel, null);
+    }
+
+    pub fn copyStableSnapshotWithProvider(self: *NativeFile, dest_path: []const u8, replace: bool, limit: u64, cancel: ?*const maintenance.CancelToken, provider: ?FileKeyProvider) !StableSnapshotReport {
         if (cancel) |token| try token.check();
         const io = self.runtimeIo();
         if (std.mem.eql(u8, self.path, dest_path) or try pathsReferToSameExistingFile(self.allocator, io, self.path, dest_path)) {
@@ -20255,6 +20279,8 @@ pub const NativeFile = struct {
         defer dest_lock.close();
 
         if (!replace and !dest_exists and pathExists(io, dest_path)) return error.PathAlreadyExists;
+
+        if (replace) try self.authenticateSnapshotDestination(io, dest_path, provider);
 
         if (self.redo_frontier_uncertain or self.checkpoint_publication_uncertain) return error.OutcomeUnknown;
         if (!self.read_only and self.durable_header != null) try self.sync();
@@ -26338,7 +26364,39 @@ fn inspectEncryptedRedo(allocator: Allocator, file: std.Io.File, io: std.Io, hea
     return @max(frontier.sequence, slot.commit_sequence);
 }
 
+pub fn isProtectedFile(prefix: []const u8) bool {
+    return std.mem.startsWith(u8, prefix, ProtectedHeader.signature);
+}
+
+fn readReplacementHeader(io: std.Io, path: []const u8) !?[header_size]u8 {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    var raw: [header_size]u8 = undefined;
+    const n = try file.readPositionalAll(io, &raw, 0);
+    if (!isProtectedFile(raw[0..n])) return null;
+    if (n != raw.len) return error.TruncatedNativeHeader;
+    return raw;
+}
+
+/// Read an existing destination's protection under the caller's writer lock.
+/// An ordinary destination (including a missing one) carries no file key.
+pub fn replacementGenerationKey(allocator: Allocator, io: std.Io, path: []const u8, provider: ?FileKeyProvider) !?GenerationKey {
+    const raw = (try readReplacementHeader(io, path)) orelse return null;
+    var opened = try ProtectedHeader.unlock(allocator, provider orelse return error.LiteFileKeyRequired, &raw);
+    defer opened.cipher.deinit();
+    const end = try ProtectedHeader.payloadStart(&raw);
+    const envelope = try allocator.dupe(u8, raw[ProtectedHeader.envelope_at..end]);
+    return .{ .cipher = opened.cipher, .envelope = envelope };
+}
+
 pub fn checkFile(allocator: Allocator, path: []const u8) !CheckReport {
+    return checkFileWithProvider(allocator, path, null);
+}
+
+pub fn checkFileWithProvider(allocator: Allocator, path: []const u8, provider: ?FileKeyProvider) !CheckReport {
     var io_impl = std.Io.Threaded.init(allocator, .{});
     defer io_impl.deinit();
     const io = io_impl.io();
@@ -26356,7 +26414,7 @@ pub fn checkFile(allocator: Allocator, path: []const u8) !CheckReport {
     // string is not worth two independent implementations of recovery to
     // keep in sync. Every failure mode open() can hit already has a
     // specific `issueForDecodeError` mapping.
-    var native_file = NativeFile.open(allocator, path, true) catch |err| {
+    var native_file = NativeFile.openWithIo(allocator, io, path, .{ .read_only = true, .file_key_provider = provider }) catch |err| {
         return invalidCheck(.{
             .valid = true,
             .file_size = file_size,
@@ -45585,12 +45643,26 @@ fn testEncryptedCheckpointLifecycle(indexed: bool) !void {
     }
     const raw_file = try tmp.dir.readFileAlloc(io, "documents.aflite", a, .limited(1 << 22));
     defer a.free(raw_file);
+    try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.createWithIo(a, io, path, .{ .exclusive = false }));
     try std.testing.expect(std.mem.indexOf(u8, raw_file, id) == null);
     try std.testing.expect(std.mem.indexOf(u8, raw_file, marker) == null);
     try std.testing.expect(std.mem.indexOf(u8, raw_file, "derived private index segments") == null);
     try std.testing.expectError(error.LiteFileKeyRequired, NativeFile.openWithIo(a, io, path, .{ .read_only = true }));
     var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .file_key_provider = ring.provider(), .pin_read_checkpoint = true });
     defer reader.close();
+    {
+        var pinned = try reader.captureFullReadSnapshot();
+        defer pinned.close();
+        const document = (try pinned.getDocumentAlloc(a, id)).?;
+        defer a.free(document);
+        try std.testing.expectEqualStrings(contents, document);
+    }
+    if (indexed) {
+        const verification = try reader.captureAllocatorVerificationSnapshot(null);
+        defer a.destroy(verification);
+        defer verification.close();
+        try verification.completeAllocatorVerification();
+    }
     const value = (try reader.getDocumentAlloc(a, id)).?;
     defer a.free(value);
     try std.testing.expectEqualStrings(contents, value);

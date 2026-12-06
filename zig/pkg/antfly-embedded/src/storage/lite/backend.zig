@@ -815,10 +815,14 @@ pub const Handle = struct {
     }
 
     pub fn copyStableSnapshot(self: *Handle, dest_path: []const u8, replace: bool) !StableSnapshotReport {
+        return self.copyStableSnapshotWithProvider(dest_path, replace, null);
+    }
+
+    pub fn copyStableSnapshotWithProvider(self: *Handle, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !StableSnapshotReport {
         if (!isAflitePath(dest_path)) return error.InvalidArgument;
         return switch (self.engine) {
             .bridge_lsm_container => error.UnsupportedLiteSnapshot,
-            .native_single_file => try nativeStableSnapshot(self, dest_path, replace),
+            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithProvider(dest_path, replace, provider),
         };
     }
 };
@@ -1038,11 +1042,6 @@ fn nativeVacuumReport(handle: *Handle, cancel: ?*const maintenance.CancelToken) 
         .live_file_count = report.live_file_count,
         .live_bytes = report.live_bytes,
     };
-}
-
-fn nativeStableSnapshot(handle: *Handle, dest_path: []const u8, replace: bool) !StableSnapshotReport {
-    const store = handle.native_docstore.?;
-    return try store.copyStableSnapshot(dest_path, replace);
 }
 
 fn testPath(allocator: Allocator, tmp: std.testing.TmpDir, name: []const u8) ![]u8 {

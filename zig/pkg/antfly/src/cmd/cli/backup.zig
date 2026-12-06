@@ -88,6 +88,7 @@ const BackupArgs = struct {
 };
 
 const InspectArgs = struct {
+    file_keyring: ?[]const u8 = null,
     help: bool = false,
     input_path: ?[]const u8 = null,
     keyring: ?[]const u8 = null,
@@ -127,7 +128,7 @@ pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Alloc
 pub fn runInspect(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const opts = parseInspectArgs(args) catch cli.argumentError("invalid backup inspect arguments; use antfly backup inspect --help", .{});
     if (opts.help) {
-        cli.output.notice("usage: antfly backup inspect --input FILE [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]\nEmits a JSON report; command success does not imply restore compatibility.\n", .{});
+        cli.output.notice("usage: antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]\nEmits a JSON report; command success does not imply restore compatibility.\n", .{});
         return;
     }
     validateInspectArgs(opts) catch cli.argumentError("backup inspect requires --input FILE and positive size limits", .{});
@@ -154,7 +155,7 @@ pub fn runInspect(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
             break :blk try report.jsonAlloc(capabilities);
         };
         defer input.deinit(allocator, io);
-        break :blk try lite_restore_staging.inspectInputJsonAlloc(allocator, input.path, capabilities, opts.max_input_bytes, opts.max_expanded_bytes);
+        break :blk try lite_restore_staging.inspectInputWithKeysJsonAlloc(allocator, input.path, capabilities, opts.max_input_bytes, opts.max_expanded_bytes, opts.file_keyring, opts.staging_dir orelse input.directory);
     };
     defer allocator.free(json);
     // The inspection report is a portable JSON artifact. Presentation policy
@@ -167,6 +168,9 @@ fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
     while (args.next()) |arg| {
         if (cli.isHelpArg(arg) or std.mem.eql(u8, arg, "help")) {
             out.help = true;
+        } else if (std.mem.eql(u8, arg, "--file-keyring")) {
+            if (out.file_keyring != null) return error.DuplicateArgument;
+            out.file_keyring = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--keyring")) {
             if (out.keyring != null) return error.DuplicateArgument;
             out.keyring = try nextRequired(args);
@@ -777,7 +781,7 @@ pub const usage =
     \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE
     \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
     \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
-    \\  antfly backup inspect --input FILE [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
+    \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
     \\
     \\notes:
     \\  Network backups are written by the server through the named connection.
@@ -862,7 +866,8 @@ test "backup cli accepts native AFB2 output from a shared local repository" {
     var iter = std.process.Args.Iterator.init(.{ .vector = argv[0..] });
     const opts = try parseBackupArgs(&iter);
     try validateBackupArgs(opts);
-    try std.testing.expectEqualStrings("docs.afb", opts.bundle_out.?, opts.keyring);
+    try std.testing.expectEqualStrings("docs.afb", opts.bundle_out.?);
+    try std.testing.expect(opts.keyring == null);
 }
 
 test "network backup requires explicit location" {

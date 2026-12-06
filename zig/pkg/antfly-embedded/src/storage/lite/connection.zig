@@ -86,8 +86,15 @@ pub const Connection = struct {
     }
 
     pub fn createWithOptions(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options) !Connection {
+        return createGeneration(allocator, path, exclusive, opts, null);
+    }
+
+    /// A portable restore into an existing encrypted target inherits the target
+    /// file key and its current envelope when building the unpublished image.
+    pub fn createGeneration(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options, generation_key: ?*const backend.native.GenerationKey) !Connection {
         var lite_backend = try backend.Handle.createWithOptions(allocator, path, .{
-            .file_key_provider = opts.file_key_provider,
+            .file_key_provider = if (generation_key == null) opts.file_key_provider else null,
+            .generation_key = generation_key,
             .reclamation = opts.reclamation,
             .exclusive = exclusive,
             .no_sync = !opts.fsync,

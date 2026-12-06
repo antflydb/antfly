@@ -41,6 +41,8 @@ const full_text_index_defaults = @import("../../common/full_text_index_defaults.
 pub const max_afb_file_bytes: usize = 64 * 1024 * 1024 * 1024;
 
 pub const PreparationOptions = struct {
+    file_key_provider: ?lite_backend.native.FileKeyProvider = null,
+    staging_dir: ?[]const u8 = null,
     max_input_bytes: u64 = max_afb_file_bytes,
     max_prepared_bytes: u64 = 128 * 1024 * 1024 * 1024,
 };
@@ -114,6 +116,10 @@ pub fn inspectInputJsonAllocWithLiteInspector(allocator: Allocator, input_path: 
             error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.PreflightLimitExceeded => "limit_exceeded",
             error.SourceFileChanged => "source_changed",
             error.WriterLocked => "source_busy",
+            error.UnexpectedFileKeyring => "unexpected_file_keyring",
+            error.LiteFileKeyRequired => "file_key_required",
+            error.Unavailable => if (options.file_keyring != null) "file_key_unavailable" else "input_uninspectable",
+            error.AuthenticationFailed, error.CorruptInput, error.InvalidNativeKeyEnvelope, error.InvalidLiteFileKey, error.TruncatedNativeHeader => if (report.encrypted_lite) "encrypted_input_invalid" else "input_uninspectable",
             error.BackupBaseRequired => "base_required",
             error.BackupArtifactIntegrityMismatch => "artifact_integrity_mismatch",
             error.UnsupportedLiteInspectionLayout, error.StandaloneLiteCatalogRequiresApi => "unsupported_lite_layout",
@@ -149,14 +155,33 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
     try checkInputLimit(io, source, options.max_input_bytes);
     const initial = try source.stat(io);
     report.source_bytes = initial.size;
-    const digest = try preflightFileDigest(io, source, initial.size, options);
     var magic: [8]u8 = undefined;
     if (try source.readPositionalAll(io, &magic, 0) != magic.len) return error.InvalidMagic;
-    if (std.mem.startsWith(u8, &magic, "AFLITE")) {
+    const protected = lite_backend.native.isProtectedFile(&magic);
+    if (protected) {
         report.format = "lite";
-        report.format_version = magic[6];
-        var lite = try lite_backend.Handle.open(allocator, input_path, .{ .read_only = true });
+        report.encrypted_lite = true;
+    }
+    if (protected and options.file_keyring == null) {
+        var header: [lite_backend.native.header_size]u8 = undefined;
+        if (try source.readPositionalAll(io, &header, 0) != header.len) return error.TruncatedNativeHeader;
+        // Checks public framing before reporting the missing credential.
+        _ = try lite_backend.native.decodeHeader(&header);
+        return error.SourceFileChanged;
+    }
+    if (!protected and options.file_keyring != null) return error.UnexpectedFileKeyring;
+    const digest = try preflightFileDigest(io, source, initial.size, options);
+    if (protected or std.mem.startsWith(u8, &magic, "AFLITE")) {
+        report.format = "lite";
+        const Keyring = @import("../../common/secret_keyring.zig").Keyring;
+        var keyring: ?Keyring = if (options.file_keyring) |path| .{ .alloc = allocator, .io = io, .path = path } else null;
+        if (protected and stores.options.staging_dir == null) stores.options.staging_dir = std.fs.path.dirname(input_path) orelse ".";
+        var lite = try lite_backend.Handle.open(allocator, input_path, .{
+            .read_only = true,
+            .file_key_provider = if (keyring) |*ring| ring.provider() else null,
+        });
         defer lite.deinit();
+        report.format_version = lite_backend.native.magic[6];
         // The reopened path must still identify the descriptor hashed above.
         var reopened = try openInputFile(io, input_path);
         defer reopened.close(io);
@@ -184,7 +209,7 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
                 // Charge both before allowing exports of any shard.
                 for (root.value.objects) |object| try stores.reserveExpansion(object.size_bytes);
                 for (root.value.blobs) |blob| if (blob.included) try stores.reserveExpansion(blob.logical_size_bytes);
-                const scratch = try temporaryPreparationPath(allocator, io, "antfly-inspect-", "");
+                const scratch = try temporaryPreparationPathIn(allocator, io, "antfly-inspect-", "", options.staging_dir);
                 defer allocator.free(scratch);
                 defer std.Io.Dir.cwd().deleteTree(io, scratch) catch {};
                 try backup_bundle_io.extractNativeFileToStagingDirectoryCancellableLimited(allocator, io, source, initial.size, scratch, options.cancellation, max_block_bytes);
@@ -289,7 +314,7 @@ pub const StoreInspection = struct {
 
     pub fn inspect(self: *StoreInspection, store: *@import("../docstore.zig").DocStore, catalogs: InspectionCatalogs) !void {
         try self.options.cancellation.check();
-        const scratch = try temporaryPortablePath(self.allocator, self.io);
+        const scratch = try temporaryPreparationPathIn(self.allocator, self.io, "antfly-prepare-", ".afb", self.options.staging_dir);
         defer self.allocator.free(scratch);
         defer std.Io.Dir.cwd().deleteFile(self.io, scratch) catch {};
         var file = try fs_paths.createFilePortable(self.io, scratch, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
@@ -405,7 +430,7 @@ pub fn stageInputRestoreBackupWithOptions(
     try checkInputLimit(io, source, options.max_input_bytes);
     var magic: [8]u8 = undefined;
     if (try source.readPositionalAll(io, &magic, 0) != magic.len) return error.InvalidMagic;
-    if (std.mem.startsWith(u8, &magic, "AFLITE"))
+    if (std.mem.startsWith(u8, &magic, "AFLITE") or lite_backend.native.isProtectedFile(&magic))
         return stageAfliteRestoreBackupWithOptions(allocator, input_path, table_name, resolved_backup_id, location_uri, options);
     if (backup_codec.isAfbFormat(&magic))
         return stageAfbRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, resolved_backup_id, location_uri, options);
@@ -435,7 +460,7 @@ pub fn stageAfliteRestoreBackup(
     return stageAfliteRestoreBackupWithOptions(allocator, path, table_name, backup_id, location_uri, .{});
 }
 
-fn stageAfliteRestoreBackupWithOptions(
+pub fn stageAfliteRestoreBackupWithOptions(
     allocator: Allocator,
     path: []const u8,
     table_name: []const u8,
@@ -457,10 +482,11 @@ fn stageAfliteRestoreBackupWithOptions(
     const max_attempts = 8;
     var attempt: usize = 1;
     while (true) : (attempt += 1) {
-        var lite = try LiteDb.open(allocator, path, .query_readonly);
+        var lite = try LiteDb.openWithOptions(allocator, path, .query_readonly, .{ .file_key_provider = options.file_key_provider });
         defer lite.close();
 
-        const scratch = try temporaryPortablePath(allocator, io);
+        const scratch_dir = options.staging_dir orelse if (options.file_key_provider != null) std.fs.path.dirname(path) orelse "." else null;
+        const scratch = try temporaryPreparationPathIn(allocator, io, "antfly-prepare-", ".afb", scratch_dir);
         defer allocator.free(scratch);
         defer std.Io.Dir.cwd().deleteFile(io, scratch) catch {};
         var output = try fs_paths.createFilePortable(io, scratch, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
@@ -477,7 +503,7 @@ fn stageAfliteRestoreBackupWithOptions(
         try output.sync(io);
         // Read metadata from the exported snapshot, not a separate live DB read.
         // Both metadata and records must describe the same pinned read transaction.
-        return stagePortableFile(allocator, io, output, scratch, table_name, backup_id, location_uri, options.max_prepared_bytes, options.max_prepared_bytes);
+        return stagePortableFile(allocator, io, output, scratch, table_name, backup_id, location_uri, options.max_prepared_bytes, options.max_prepared_bytes, scratch_dir);
     }
 }
 
@@ -486,10 +512,14 @@ fn temporaryPortablePath(allocator: Allocator, io: std.Io) ![]u8 {
 }
 
 fn temporaryPreparationPath(allocator: Allocator, io: std.Io, prefix: []const u8, suffix: []const u8) ![]u8 {
+    return temporaryPreparationPathIn(allocator, io, prefix, suffix, null);
+}
+
+fn temporaryPreparationPathIn(allocator: Allocator, io: std.Io, prefix: []const u8, suffix: []const u8, scratch_dir: ?[]const u8) ![]u8 {
     var nonce: [16]u8 = undefined;
     try io.randomSecure(&nonce);
     const env = @import("antfly_platform").env;
-    const directory = env.getenv("TMPDIR") orelse env.getenv("TEMP") orelse "/tmp";
+    const directory = scratch_dir orelse env.getenv("TMPDIR") orelse env.getenv("TEMP") orelse "/tmp";
     const name = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, std.fmt.bytesToHex(nonce, .lower), suffix });
     defer allocator.free(name);
     return std.fs.path.join(allocator, &.{ directory, name });
@@ -573,7 +603,7 @@ fn stageAfbRestoreBackupWithOptions(
         header.format_version != backup_codec.format_version)
         return error.BackupArtifactFormatMismatch;
     if (header.format_version == backup_codec.legacy_format_version)
-        return try stagePortableFile(allocator, io, source, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes);
+        return try stagePortableFile(allocator, io, source, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes, options.staging_dir);
     var root_manifest = try backup_bundle_io.readManifestFromFile(allocator, io, source, source_stat.size);
     defer root_manifest.deinit();
     if (root_manifest.value.mode != .full) return error.BackupBaseRequired;
@@ -589,10 +619,11 @@ fn stageAfbRestoreBackupWithOptions(
             requested_backup_id,
             location_uri,
             root_manifest.value,
+            options.staging_dir,
         );
     }
 
-    return try stagePortableFile(allocator, io, source, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes);
+    return try stagePortableFile(allocator, io, source, path, table_name, portable_backup_id, location_uri, options.max_input_bytes, options.max_prepared_bytes, options.staging_dir);
 }
 
 fn stagePortableFile(
@@ -605,6 +636,7 @@ fn stagePortableFile(
     location_uri: []const u8,
     max_input_bytes: u64,
     max_prepared_bytes: u64,
+    scratch_dir: ?[]const u8,
 ) !StagedRestore {
     try backups_api.validateBackupId(portable_backup_id);
     const initial_stat = try source.stat(io);
@@ -629,7 +661,7 @@ fn stagePortableFile(
 
     // Pin the verified file in private scratch before opening a remote location.
     // Copy + hash is bounded and rejects a replaced or changed input descriptor.
-    const scratch = try temporaryPortablePath(allocator, io);
+    const scratch = try temporaryPreparationPathIn(allocator, io, "antfly-prepare-", ".afb", scratch_dir);
     defer allocator.free(scratch);
     defer std.Io.Dir.cwd().deleteFile(io, scratch) catch {};
     var scratch_file = try fs_paths.createFilePortable(io, scratch, .{ .exclusive = true, .permissions = .fromMode(0o600) });
@@ -769,6 +801,7 @@ fn stageNativeAfbRestoreBackup(
     requested_backup_id: []const u8,
     location_uri: []const u8,
     root_manifest: backup_bundle.Manifest,
+    scratch_dir: ?[]const u8,
 ) !StagedRestore {
     if (root_manifest.mode != .full or root_manifest.backup_id.len == 0 or root_manifest.table_name.len == 0)
         return error.BackupArtifactFormatMismatch;
@@ -790,7 +823,7 @@ fn stageNativeAfbRestoreBackup(
         if (!backups_api.localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
         if (hasActiveMigration(&embedded)) return error.UnsupportedBackupMigrationState;
     }
-    const staging_root = try temporaryPreparationPath(allocator, io, "antfly-afb2-", "");
+    const staging_root = try temporaryPreparationPathIn(allocator, io, "antfly-afb2-", "", scratch_dir);
     defer allocator.free(staging_root);
     defer std.Io.Dir.cwd().deleteTree(io, staging_root) catch {};
     try backup_bundle_io.extractNativeFileToStagingDirectory(allocator, io, source, initial_stat.size, staging_root);
@@ -2444,6 +2477,7 @@ test "lite restore staging rejects same-size native source changes since admissi
         "test",
         location,
         .{ .representation = .native, .backup_id = "test", .table_name = "docs" },
+        null,
     ));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "never-created", .{}));
 }

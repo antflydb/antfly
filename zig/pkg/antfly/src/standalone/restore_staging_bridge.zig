@@ -178,6 +178,10 @@ pub const InspectContext = extern struct {
     input_len: usize,
     destination_ptr: ?[*]const u8,
     destination_len: usize,
+    file_keyring_ptr: ?[*]const u8,
+    file_keyring_len: usize,
+    staging_dir_ptr: ?[*]const u8,
+    staging_dir_len: usize,
     max_input_bytes: u64,
     max_expanded_bytes: u64,
     result_ptr: *?[*]u8,
@@ -187,10 +191,27 @@ extern fn antfly_backup_preflight(context: *const InspectContext) callconv(.c) c
 extern fn antfly_backup_preflight_free(ptr: [*]u8, len: usize) callconv(.c) void;
 
 pub fn inspectInputJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64) ![]u8 {
-    if (comptime use_direct_implementation) return @import("backup_inspection.zig").inspectInputJsonAlloc(allocator, input, destination, .{ .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes });
+    return inspectInputWithKeysJsonAlloc(allocator, input, destination, max_input_bytes, max_expanded_bytes, null, null);
+}
+
+pub fn inspectInputWithKeysJsonAlloc(allocator: std.mem.Allocator, input: []const u8, destination: ?[]const u8, max_input_bytes: u64, max_expanded_bytes: u64, file_keyring: ?[]const u8, staging_dir: ?[]const u8) ![]u8 {
+    if (comptime use_direct_implementation) return @import("backup_inspection.zig").inspectInputJsonAlloc(allocator, input, destination, .{ .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes, .file_keyring = file_keyring, .staging_dir = staging_dir });
     var ptr: ?[*]u8 = null;
     var len: usize = 0;
-    const status = antfly_backup_preflight(&.{ .input_ptr = input.ptr, .input_len = input.len, .destination_ptr = if (destination) |d| d.ptr else null, .destination_len = if (destination) |d| d.len else 0, .max_input_bytes = max_input_bytes, .max_expanded_bytes = max_expanded_bytes, .result_ptr = &ptr, .result_len = &len });
+    const status = antfly_backup_preflight(&.{
+        .input_ptr = input.ptr,
+        .input_len = input.len,
+        .destination_ptr = if (destination) |d| d.ptr else null,
+        .destination_len = if (destination) |d| d.len else 0,
+        .file_keyring_ptr = if (file_keyring) |path| path.ptr else null,
+        .file_keyring_len = if (file_keyring) |path| path.len else 0,
+        .staging_dir_ptr = if (staging_dir) |path| path.ptr else null,
+        .staging_dir_len = if (staging_dir) |path| path.len else 0,
+        .max_input_bytes = max_input_bytes,
+        .max_expanded_bytes = max_expanded_bytes,
+        .result_ptr = &ptr,
+        .result_len = &len,
+    });
     if (status != Status.ok) return if (status == Status.out_of_memory) error.OutOfMemory else error.InvalidPreflightRequest;
     const bytes = (ptr orelse return error.InvalidPreflightResponse)[0..len];
     defer antfly_backup_preflight_free(bytes.ptr, bytes.len);
