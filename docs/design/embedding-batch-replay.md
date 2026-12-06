@@ -267,6 +267,6 @@ Each replacement retains an exact output precondition, so late work from an old
 revision cannot overwrite a newer result. Receiver-local ASC5 stream checkpoints
 also retain that revision: accepted members are validated in bounded pages once
 per observation and model revision, then completed checks reuse the checkpoint.
-Legacy ASC4 checkpoints decode without an execution revision and are rescanned
-when the provider resolves a revision. Checkpoint keys stay stable across model
+An ASC5 checkpoint without an execution revision is rescanned when the
+provider resolves one. Checkpoint keys stay stable across model
 updates, avoiding accumulated records for every deployed revision.

@@ -126,6 +126,19 @@ invitation lists return `invitation_id`. Emailed links use the issued bearer tok
 The metering scheduler uses `cloud_meter_resources`. The queue migration renames
 outstanding `cloud_meter_node_hours` jobs before the new workers start.
 
+## Internal RPC and worker formats
+
+Retained SQL row pages use `application/vnd.antfly.sql-page.v2` (ARP2 with
+NCB2 column blocks). Retained-read control replies use JSON. Algebraic
+partials carry binary values in `value_base64`. Coordinators advertise both
+encodings when talking to v0.3.x workers. Run
+`scripts/ci/qualify-v03-server-upgrade.py --rpc-only` with the release and
+candidate binaries to check both coordinator/worker combinations.
+
+Inventory stream checkpoints resume from ASC5, including checkpoints with no
+execution revision. Worker output coverage uses AMO2, which includes diarization
+counters. The earlier ASC4 and AMO1 layouts predate the supported v0.3.x formats.
+
 ## Index observations and query errors
 
 Full-text, embeddings, algebraic and graph index stats expose serving and convergence through

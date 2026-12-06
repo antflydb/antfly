@@ -25,6 +25,7 @@ Pass --old-bin v0.3.0=/path/to/released/antfly (repeat for each release),
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -38,6 +39,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -221,8 +224,10 @@ class Server:
 class Swarm:
     """Stopped-upgrade corpus with real metadata/data Raft journals."""
 
-    def __init__(self, binary, root, label):
+    def __init__(self, binary, root, label, *, worker_binary=None, advertise_url=None):
         self.binary, self.root, self.label = binary, root, label
+        self.worker_binary = worker_binary or binary
+        self.advertise_url = advertise_url
         self.nodes = []
         self.logs = []
 
@@ -246,7 +251,7 @@ class Swarm:
             )
         )
         self.metadata = Server(self.binary, self.root, self.label)
-        self.data = Server(self.binary, self.root, self.label)
+        self.data = Server(self.worker_binary, self.root, self.label)
         try:
             for role, api_port, raft_port, node_id in (
                 ("metadata", meta_api, meta_raft, 1),
@@ -255,7 +260,7 @@ class Swarm:
                 root = self.root / role
                 root.mkdir(exist_ok=True)
                 command = [
-                    str(self.binary),
+                    str(self.binary if role == "metadata" else self.worker_binary),
                     role,
                     "--config",
                     str(config),
@@ -293,6 +298,8 @@ class Swarm:
                             f"http://127.0.0.1:{meta_api}",
                         ]
                     )
+                if role == "data" and self.advertise_url:
+                    command.extend(["--api-advertise-url", self.advertise_url])
                 log = (self.root / f"{role}-{self.label}.log").open("ab")
                 self.logs.append(log)
                 process = subprocess.Popen(
@@ -558,6 +565,169 @@ def seed_standby(binary, release, evidence):
         f"{release}: released standby WAL/capture and same-binary control passed",
         flush=True,
     )
+
+
+def qualify_rpc(coordinator, worker, evidence):
+    """Exercise a real remote owner and observe the actual coordinator headers."""
+    page_type = "application/vnd.antfly.sql-page.v2"
+    encoding = "X-Antfly-Algebraic-Partials-Encoding"
+    evidence.mkdir(parents=True, exist_ok=False)
+    ports = [port() for _ in range(4)]
+    (evidence / "ports.json").write_text(json.dumps(ports))
+    groups = {}
+    saw_typed_page = threading.Event()
+
+    class Recorder(BaseHTTPRequestHandler):
+        def forward(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            headers = {
+                k: v
+                for k, v in self.headers.items()
+                if k.lower() not in ("host", "connection", "content-length")
+            }
+            with closing(HTTPConnection("127.0.0.1", ports[2], timeout=30)) as conn:
+                conn.request(self.command, self.path, body or None, headers)
+                reply = conn.getresponse()
+                raw = reply.read()
+                if (
+                    self.path.endswith("/retained-read")
+                    and json.loads(body)["operation"] == "next"
+                ):
+                    if (
+                        reply.status == 200
+                        and self.headers.get("Accept") == page_type
+                        and reply.getheader("Content-Type") == page_type
+                        and raw.startswith(b"ARP\x02")
+                        and b"NCB\x02" in raw
+                    ):
+                        (evidence / "retained-page.bin").write_bytes(raw)
+                        saw_typed_page.set()
+                if self.path.endswith("/algebraic-partials") and reply.status == 200:
+                    if self.headers.get(encoding) == "base64-v1":
+                        groups[self.path] = headers
+                self.send_response(reply.status)
+                for key, value in reply.getheaders():
+                    if key.lower() not in (
+                        "transfer-encoding",
+                        "connection",
+                        "content-length",
+                    ):
+                        self.send_header(key, value)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = forward
+
+        def log_message(self, *_):
+            pass
+
+    fixture_path = (
+        Path(__file__).resolve().parents[2]
+        / "zig/e2e/antfly/fixtures/time-series-sdk.json"
+    )
+    fixture = json.loads(fixture_path.read_text())
+    table = fixture["table"]
+    table["num_shards"] = 2
+    table["indexes"]["series_aggregates"]["aggregates"].append(
+        {"name": "all_sum", "op": "sum", "measure": "temperature", "group_by": []}
+    )
+    with ThreadingHTTPServer(("127.0.0.1", 0), Recorder) as proxy:
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with Swarm(
+                coordinator,
+                evidence,
+                "mixed-rpc",
+                worker_binary=worker,
+                advertise_url=f"http://127.0.0.1:{proxy.server_port}",
+            ) as swarm:
+                wait(
+                    lambda: (
+                        swarm.metadata.request("POST", "/tables/upgrade", table)
+                        is not None
+                    ),
+                    "two-shard RPC table creation",
+                )
+                swarm.data.batch(
+                    {
+                        "a": {
+                            "device_id": "sensor",
+                            "region": "west",
+                            "observed_at": "2026-11-06T12:01:00Z",
+                            "temperature": 10,
+                        }
+                    }
+                )
+                sql = swarm.metadata.request(
+                    "POST", "/sql", {"statement": "SELECT device_id FROM upgrade"}
+                )
+                assert sql["rows"] == [["sensor"]] and saw_typed_page.is_set(), sql
+                aggregate = swarm.metadata.query(
+                    {**fixture["query"], "table": "upgrade"}
+                )
+                bucket = aggregate["aggregations"]["series"]["buckets"][0]
+                point = bucket["sub_aggregations"]["points"]["buckets"][0]
+                assert (
+                    bucket["key"] == "sensor"
+                    and point["sub_aggregations"]["average"]["avg"] == 10
+                ), bucket
+
+                # Temporal queries use the same route with a different response
+                # schema. Request the ordinary sum partial on each observed shard.
+                # This is the v0.3 planner's materialized scalar expression ID.
+                expr = "expr:.{ .hi = 2510227678801791195, .lo = 270788543677681334 }"
+                request = json.dumps(
+                    {
+                        "index_name": "series_aggregates",
+                        "tensor_exprs": [
+                            {
+                                "expr_id": expr,
+                                "fragment": "reduce",
+                                "input_dims": ["doc", "scalar"],
+                                "output_dims": ["scalar"],
+                                "semantic_id": "all_sum",
+                                "layout": "materialized_expr",
+                                "law_id": "sum",
+                            }
+                        ],
+                        "tensor_access_paths": [
+                            {
+                                "owner": expr,
+                                "layout": "materialized_expr",
+                                "fragments": ["slice", "reduce", "merge"],
+                                "output_dims": ["scalar"],
+                                "law_ids": ["sum"],
+                            }
+                        ],
+                    }
+                )
+                assert len(groups) == 2, list(groups)
+                values = []
+                for path, headers in groups.items():
+                    with closing(
+                        HTTPConnection("127.0.0.1", ports[2], timeout=30)
+                    ) as conn:
+                        conn.request("POST", path, request, headers)
+                        reply = conn.getresponse()
+                        raw = reply.read()
+                        assert reply.status == 200, (reply.status, raw)
+                        partials = json.loads(raw)["partials"]
+                        if partials:
+                            (evidence / "algebraic-partials.json").write_bytes(raw)
+                        for partial in partials:
+                            assert (
+                                partial["metric"] == "all_sum"
+                                and partial["law"] == "sum"
+                            ), partial
+                            values.append(
+                                base64.b64decode(partial["value_base64"], validate=True)
+                            )
+                assert values == [b"10"], values
+        finally:
+            proxy.shutdown()
+            thread.join()
 
 
 def qualify_swarm(
@@ -1370,6 +1540,11 @@ def main():
         action="store_true",
         help="Qualify stopped metadata/data Raft upgrade",
     )
+    parser.add_argument(
+        "--rpc-only",
+        action="store_true",
+        help="Qualify retained pages and algebraic partials with a released peer in each role",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--seed-only", action="store_true")
     mode.add_argument("--verify-only", action="store_true")
@@ -1381,6 +1556,8 @@ def main():
     args = parser.parse_args()
     if not args.seed_only and not args.new_bin:
         parser.error("--new-bin is required unless --seed-only")
+    if args.rpc_only and (args.seed_only or args.verify_only):
+        parser.error("--rpc-only runs both peers live and requires --new-bin")
     if args.chunked and not args.managed_only:
         parser.error("--chunked requires --managed-only")
     for item in args.old_bin:
@@ -1390,6 +1567,13 @@ def main():
         binary = Path(path).resolve()
         evidence = args.work_dir.resolve() / release
         evidence.mkdir(parents=True, exist_ok=True)
+        if args.rpc_only:
+            root = Path(tempfile.mkdtemp(prefix="mixed-rpc-", dir=evidence))
+            print(f"{release}: mixed-version RPC evidence in {root}", flush=True)
+            qualify_rpc(args.new_bin.resolve(), binary, root / "released-worker")
+            qualify_rpc(binary, args.new_bin.resolve(), root / "released-coordinator")
+            print(f"{release}: both mixed-version RPC directions passed")
+            continue
         if args.lite_only:
             if not args.verify_only:
                 seed_lite(binary, release, evidence)

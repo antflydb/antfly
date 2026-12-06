@@ -1396,6 +1396,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .filters = &.{
             "retained read owner",
             "retained read RPC",
+            "algebraic partial response base64",
             "retained read client",
             "privacy source vtables retain static lifetime",
             "certified graph point cohorts",
