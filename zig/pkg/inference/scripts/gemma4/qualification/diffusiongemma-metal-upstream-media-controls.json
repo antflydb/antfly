@@ -42,6 +42,56 @@
           "relative_l2": 0.16555770083364754,
           "argmax_matches": 256
         }
+      },
+      "same_input_upstream_repeat": {
+        "different_words": 0,
+        "words": 67108864,
+        "relative_l2": 0.0,
+        "argmax_matches": 256
+      },
+      "upstream_hidden_capture": {
+        "layers_per_side": 30,
+        "sides": [
+          "encoder",
+          "decoder"
+        ],
+        "first_logits_equal_to_uninstrumented": true
+      },
+      "first_input_norm_controls": {
+        "encoder": [
+          {
+            "segments": 28,
+            "mean_differences": 99,
+            "published_word_differences": 2
+          },
+          {
+            "segments": 29,
+            "mean_differences": 0,
+            "published_word_differences": 0
+          },
+          {
+            "segments": 32,
+            "mean_differences": 93,
+            "published_word_differences": 1
+          },
+          {
+            "segments": 44,
+            "mean_differences": 96,
+            "published_word_differences": 3
+          }
+        ],
+        "decoder": [
+          {
+            "segments": 32,
+            "mean_differences": 0,
+            "published_word_differences": 0
+          },
+          {
+            "segments": 44,
+            "mean_differences": 71,
+            "published_word_differences": 2
+          }
+        ]
       }
     },
     "forward": {

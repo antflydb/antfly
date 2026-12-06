@@ -92,7 +92,14 @@ def weight_reader(path):
 
 @torch.inference_mode()
 def capture(
-    config, weight, ids, device, layer_output_dir=None, layer_index=None, media=None
+    config,
+    weight,
+    ids,
+    device,
+    layer_output_dir=None,
+    layer_index=None,
+    media=None,
+    hidden_output_dir=None,
 ):
     config._attn_implementation = "eager"
     config._experts_implementation = "grouped_mm"
@@ -140,6 +147,8 @@ def capture(
                 groups[:, :, None] >= 0
             )
             mask.masked_fill_(same_span[:, None], 0)
+    if hidden_output_dir is not None:
+        hidden_output_dir.mkdir(parents=True, exist_ok=True)
     cache = PrefixCache(config.num_hidden_layers)
     for i, kind in enumerate(config.layer_types):
         with torch.device("meta"):
@@ -170,6 +179,11 @@ def capture(
                     position_ids=positions[side],
                     cache=cache,
                 )
+                if hidden_output_dir is not None:
+                    name = ("encoder", "decoder")[side]
+                    hidden[side].float().cpu().numpy().astype("<f4", copy=False).tofile(
+                        hidden_output_dir / f"{name}-{i:02d}.f32"
+                    )
         cache.layers[i] = None
         del encoder, decoder, net, state
         if device.type == "mps":
@@ -242,6 +256,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--device", default="mps")
     parser.add_argument(
+        "--hidden-output-dir",
+        type=Path,
+        help="Write each layer output as raw FP32 for the native layer dump comparison",
+    )
+    parser.add_argument(
         "--native-logits",
         type=Path,
         help="Check raw FP32 first-pass logits from the same native invocation",
@@ -298,6 +317,7 @@ def main():
         args.layer_output_dir,
         args.layer_output_index,
         media,
+        args.hidden_output_dir,
     )
     save_file(
         dict(prompt_ids=ids[0], canvas_ids=ids[1], first_logits=logits), args.output
