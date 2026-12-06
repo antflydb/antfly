@@ -31,11 +31,17 @@ def main():
         "request", type=Path, help="JSON containing the expanded prompt_ids"
     )
     parser.add_argument("output", type=Path)
-    parser.add_argument("--embeddings", type=Path)
+    media = parser.add_mutually_exclusive_group()
+    media.add_argument("--embeddings", type=Path, help="reference safetensors")
+    media.add_argument(
+        "--raw-embeddings",
+        type=Path,
+        help="little-endian FP32 rows from the fork projector",
+    )
     parser.add_argument("--placeholder", choices=("<|image|>", "<|video|>"))
     args = parser.parse_args()
-    if bool(args.embeddings) != bool(args.placeholder):
-        parser.error("--embeddings and --placeholder must be used together")
+    if bool(args.embeddings or args.raw_embeddings) != bool(args.placeholder):
+        parser.error("projected rows and --placeholder must be used together")
     reader = GGUFReader(args.model)
     weight = next(t for t in reader.tensors if t.name == "token_embd.weight")
     if weight.tensor_type != GGMLQuantizationType.BF16:
@@ -48,15 +54,28 @@ def main():
         raise ValueError("invalid prompt_ids")
     bits = weight.data.view("<u2").reshape(vocab, width)[ids, :].astype("<u4")
     rows = (bits << 16).view("<f4")
-    if args.embeddings:
+    if args.embeddings or args.raw_embeddings:
         tokens = reader.get_field("tokenizer.ggml.tokens")
         locations = [
             i
             for i, token in enumerate(ids)
             if tokens.contents(token) == args.placeholder
         ]
-        with safe_open(args.embeddings, framework="numpy") as source:
-            vision = source.get_tensor("embeddings")
+        if args.raw_embeddings:
+            expected_bytes = len(locations) * width * np.dtype("<f4").itemsize
+            if not locations or args.raw_embeddings.stat().st_size != expected_bytes:
+                raise ValueError(
+                    "raw projector output size differs from expanded prompt"
+                )
+            vision = np.memmap(
+                args.raw_embeddings,
+                dtype="<f4",
+                mode="r",
+                shape=(len(locations), width),
+            )
+        else:
+            with safe_open(args.embeddings, framework="numpy") as source:
+                vision = source.get_tensor("embeddings")
         if (
             not locations
             or vision.shape != (len(locations), width)
