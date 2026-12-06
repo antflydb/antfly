@@ -1,0 +1,65 @@
+{
+  "model_revision": "cd40195554d3cfcb56f34b9adfb66efc790ed5b6",
+  "device": "local Apple M4 Max",
+  "reference": "Upstream PyTorch MPS vision tower, projector and layer-streamed encoder and decoder. Original upstream processor tensors for the PNG and ordered RGB frames, same public prompt and first canvas. Relative L2 denominator is the MPS result.",
+  "reference_words_per_input": 67108864,
+  "runs": {
+    "invoice": {
+      "upstream_cuda": {
+        "relative_l2": 0.33564839197303586,
+        "argmax_matches": 256,
+        "exact_words": 117775
+      },
+      "baseline": {
+        "relative_l2": 0.28220369333365636,
+        "argmax_matches": 256,
+        "exact_words": 99742
+      },
+      "vision_shape": [
+        270,
+        2816
+      ],
+      "input_sha256": "392699283c4e9746c3c75a4fbcb7108dc91a7d3a120f7a5789cda07571292e2b",
+      "vision_fixture_sha256": "beb4c59f6afa5ae63caa8d095846bf431f00949efb7f00f5a87bdd9f17ed99f1",
+      "first_pass_fixture_sha256": "a615fb6bdac8cb5f2aa39e41c306ae95730e0981f3aca5a259c9de330110d363"
+    },
+    "forward": {
+      "upstream_cuda": {
+        "relative_l2": 0.2394060366238583,
+        "argmax_matches": 252,
+        "exact_words": 187000
+      },
+      "baseline": {
+        "relative_l2": 0.29431542209356876,
+        "argmax_matches": 251,
+        "exact_words": 105242
+      },
+      "vision_shape": [
+        256,
+        2816
+      ],
+      "input_sha256": "12ca9c7942d2db81f97eb91373ffebb0276bcbf9a015c140d9a079c5ab1fa2c7",
+      "vision_fixture_sha256": "ef5cab3ba4ad83cb4e4895b28a047b0567015ee028b57bdd72707c2773c8699d",
+      "first_pass_fixture_sha256": "47c23c0d3ebe96a7a76ffef4fd2e72e152c1d4420a263ffd0f34062932cf4c40"
+    },
+    "reverse": {
+      "upstream_cuda": {
+        "relative_l2": 0.25734929010795227,
+        "argmax_matches": 252,
+        "exact_words": 181853
+      },
+      "baseline": {
+        "relative_l2": 0.2498673623181975,
+        "argmax_matches": 252,
+        "exact_words": 139130
+      },
+      "vision_shape": [
+        256,
+        2816
+      ],
+      "input_sha256": "cca88f028fce6fd76979ff794d12373a356cd9ca23033dd5f89c7e54a778690b",
+      "vision_fixture_sha256": "e41967a300f4a6fbcb9d5e8c9df919053036c3cb029e0dd45b50b2307786a256",
+      "first_pass_fixture_sha256": "a1e475a54049d3de72f5d6a8a990c9c2efc628f222832bbfabd9546ac6e1ee86"
+    }
+  }
+}
