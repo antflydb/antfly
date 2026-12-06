@@ -307,5 +307,248 @@
         }
       ]
     }
-  ]
+  ],
+  "icmp_probes_over_tailscale": {
+    "requested_per_directed_edge": 5,
+    "description": "macOS ping between each ordered pair. Missing replies are excluded from the samples. Probe times were collected separately from inference.",
+    "edges": [
+      {
+        "src": "local",
+        "dst": "wolfspider",
+        "samples": [
+          {
+            "ms": 17.028
+          },
+          {
+            "ms": 57.584
+          },
+          {
+            "ms": 17.073
+          },
+          {
+            "ms": 15.206
+          },
+          {
+            "ms": 16.937
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "local",
+        "dst": "stinkbug",
+        "samples": [
+          {
+            "ms": 6.029
+          },
+          {
+            "ms": 15.402
+          },
+          {
+            "ms": 6.108
+          },
+          {
+            "ms": 23.465
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "local",
+        "dst": "spiderbeetle",
+        "samples": [
+          {
+            "ms": 618.081
+          },
+          {
+            "ms": 140.667
+          },
+          {
+            "ms": 17.361
+          },
+          {
+            "ms": 46.171
+          },
+          {
+            "ms": 11.669
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "wolfspider",
+        "dst": "local",
+        "samples": [
+          {
+            "ms": 16.756
+          },
+          {
+            "ms": 16.324
+          },
+          {
+            "ms": 19.364
+          },
+          {
+            "ms": 16.665
+          },
+          {
+            "ms": 17.628
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "wolfspider",
+        "dst": "stinkbug",
+        "samples": [
+          {
+            "ms": 33.923
+          },
+          {
+            "ms": 40.662
+          },
+          {
+            "ms": 31.862
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "wolfspider",
+        "dst": "spiderbeetle",
+        "samples": [
+          {
+            "ms": 36.534
+          },
+          {
+            "ms": 64.407
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "stinkbug",
+        "dst": "local",
+        "samples": [
+          {
+            "ms": 5.032
+          },
+          {
+            "ms": 9.513
+          },
+          {
+            "ms": 10.269
+          },
+          {
+            "ms": 5.135
+          },
+          {
+            "ms": 4.7
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "stinkbug",
+        "dst": "wolfspider",
+        "samples": [
+          {
+            "ms": 16.048
+          },
+          {
+            "ms": 20.446
+          },
+          {
+            "ms": 16.99
+          },
+          {
+            "ms": 17.29
+          },
+          {
+            "ms": 16.222
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "stinkbug",
+        "dst": "spiderbeetle",
+        "samples": [
+          {
+            "ms": 11.335
+          },
+          {
+            "ms": 13.473
+          },
+          {
+            "ms": 13.123
+          },
+          {
+            "ms": 13.374
+          },
+          {
+            "ms": 83.009
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "spiderbeetle",
+        "dst": "local",
+        "samples": [
+          {
+            "ms": 5.728
+          },
+          {
+            "ms": 10.329
+          },
+          {
+            "ms": 27.211
+          },
+          {
+            "ms": 11.539
+          },
+          {
+            "ms": 12.047
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "spiderbeetle",
+        "dst": "wolfspider",
+        "samples": [
+          {
+            "ms": 136.201
+          },
+          {
+            "ms": 20.027
+          }
+        ],
+        "rc": 0
+      },
+      {
+        "src": "spiderbeetle",
+        "dst": "stinkbug",
+        "samples": [
+          {
+            "ms": 48.414
+          },
+          {
+            "ms": 246.098
+          },
+          {
+            "ms": 18.563
+          },
+          {
+            "ms": 174.285
+          },
+          {
+            "ms": 259.443
+          }
+        ],
+        "rc": 0
+      }
+    ]
+  }
 }
