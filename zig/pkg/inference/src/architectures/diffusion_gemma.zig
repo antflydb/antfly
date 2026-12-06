@@ -46,14 +46,13 @@ pub const SelfConditioning = struct {
         const meta = @import("../gguf/metadata.zig").View.init(file);
         if (!std.mem.eql(u8, meta.getString("general.architecture") orelse "", "diffusion-gemma") or
             width == 0 or intermediate == 0 or !std.math.isFinite(epsilon) or epsilon <= 0) return error.InvalidCheckpoint;
-        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
-        const norm = try loadDeviceWeight(cb, allocator, source, "self_cond_pre_norm.weight", &.{width});
+        const norm = try loadDeviceWeight(cb, allocator, store, "self_cond_pre_norm.weight", &.{width});
         errdefer cb.free(norm);
-        const gate = try loadDeviceWeight(cb, allocator, source, "self_cond_gate.weight", &.{ intermediate, width });
+        const gate = try loadDeviceWeight(cb, allocator, store, "self_cond_gate.weight", &.{ intermediate, width });
         errdefer cb.free(gate);
-        const up = try loadDeviceWeight(cb, allocator, source, "self_cond_up.weight", &.{ intermediate, width });
+        const up = try loadDeviceWeight(cb, allocator, store, "self_cond_up.weight", &.{ intermediate, width });
         errdefer cb.free(up);
-        const down = try loadDeviceWeight(cb, allocator, source, "self_cond_down.weight", &.{ width, intermediate });
+        const down = try loadDeviceWeight(cb, allocator, store, "self_cond_down.weight", &.{ width, intermediate });
         return .{ .pre_norm = norm, .gate = gate, .up = up, .down = down, .width = width, .intermediate = intermediate, .epsilon = epsilon };
     }
 
@@ -144,9 +143,10 @@ pub fn cudaCompactProjection(name: []const u8) bool {
     return false;
 }
 
-fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
+fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, name: []const u8, shape: []const i64) !CT {
     tracePhase("begin", name);
     defer tracePhase("end", name);
+    const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
     var loaded = try source.getTensor(name);
     tracePhase("read", name);
     defer loaded.deinit();
@@ -155,7 +155,11 @@ fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
         loaded.tensor.dtype == .bf16 and cudaCompactProjection(name))
     {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const bank = try compute.uploadBf16Bank(loaded.tensor.data, null, null);
+        // A split or converted tensor may not borrow the primary GGUF. Only
+        // use its descriptor after checking the complete source range.
+        const mapping = if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FILE_PROJECTIONS")) store.primaryGgufMapping() else null;
+        const mapped = if (mapping) |primary| @import("../util/c_file.zig").mappedSliceOffset(primary.bytes, loaded.tensor.data) != null else false;
+        const bank = try compute.uploadBf16Bank(loaded.tensor.data, if (mapped) mapping.?.bytes else null, if (mapped) mapping.?.fd else null, .projection);
         defer cb.free(bank);
         return compute.bf16BankSlice(bank, 0, shape, .bf16);
     }
@@ -294,7 +298,7 @@ const ExpertMatrix = struct {
                 matrix.resident = try compute.tryMapBf16Bank(matrix.bytes, matrix.mapping.?, matrix.fd.?, matrix.file_offset);
                 std.log.info("diffusion CUDA BF16 expert source {s} storage={s} bytes={d}", .{ name, if (matrix.resident != null) "mapped" else "upload", matrix.bytes.len });
             }
-            if (matrix.resident == null) matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping, matrix.fd);
+            if (matrix.resident == null) matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping, matrix.fd, .expert);
         }
         return matrix;
     }
@@ -422,10 +426,9 @@ pub const RoutedExperts = struct {
         const inner = cfg.expertIntermediateSize();
         if (width == 0 or inner == 0 or cfg.num_local_experts == 0 or layer >= cfg.num_hidden_layers) return error.InvalidCheckpoint;
         var buf: [96]u8 = undefined;
-        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
-        const pre = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.pre_ffw_norm_2.weight", .{layer}), &.{width});
+        const pre = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.pre_ffw_norm_2.weight", .{layer}), &.{width});
         errdefer cb.free(pre);
-        const post = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.post_ffw_norm_2.weight", .{layer}), &.{width});
+        const post = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.post_ffw_norm_2.weight", .{layer}), &.{width});
         errdefer cb.free(post);
         const gate_up = try ExpertMatrix.init(cb, store, try std.fmt.bufPrint(&buf, "blk.{d}.ffn_gate_up_exps.weight", .{layer}), width, try std.math.mul(u32, inner, 2), cfg.num_local_experts);
         errdefer if (gate_up.resident) |bank| cb.free(bank);
@@ -880,7 +883,7 @@ pub const LayerFeedForward = struct {
             .{ "decoder_scale", "layer_output_scale.weight", .{1} },
         }) |entry| {
             const dims: [entry[2].len]i64 = entry[2];
-            @field(result, entry[0]) = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ layer, entry[1] }), &dims);
+            @field(result, entry[0]) = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.{s}", .{ layer, entry[1] }), &dims);
             loaded[count] = @field(result, entry[0]);
             count += 1;
         }
@@ -1094,19 +1097,18 @@ pub const DecoderAttentionWeights = struct {
             rotary_dim == 0 or rotary_dim > dim or rotary_dim % 2 != 0) return error.InvalidCheckpoint;
         const qw = try std.math.mul(u32, dim, heads);
         const kw = try std.math.mul(u32, dim, kv_heads);
-        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
         var buf: [96]u8 = undefined;
-        const q = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{layer}), &.{ qw, width });
+        const q = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q.weight", .{layer}), &.{ qw, width });
         errdefer cb.free(q);
-        const k = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{layer}), &.{ kw, width });
+        const k = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k.weight", .{layer}), &.{ kw, width });
         errdefer cb.free(k);
-        const v = if (config.layerUsesSlidingAttention(layer)) try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{layer}), &.{ kw, width }) else null;
+        const v = if (config.layerUsesSlidingAttention(layer)) try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.attn_v.weight", .{layer}), &.{ kw, width }) else null;
         errdefer if (v) |weight| cb.free(weight);
-        const output = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{layer}), &.{ width, qw });
+        const output = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.attn_output.weight", .{layer}), &.{ width, qw });
         errdefer cb.free(output);
-        const q_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{layer}), &.{dim});
+        const q_norm = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.attn_q_norm.weight", .{layer}), &.{dim});
         errdefer cb.free(q_norm);
-        const k_norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{layer}), &.{dim});
+        const k_norm = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&buf, "blk.{d}.attn_k_norm.weight", .{layer}), &.{dim});
         return .{ .allocator = allocator, .q = q, .k = k, .v = v, .q_norm = q_norm, .k_norm = k_norm, .output = output, .hidden_size = width, .heads = heads, .kv_heads = kv_heads, .dim = dim, .rotary_dim = rotary_dim, .original_rope_theta = config.layerRopeTheta(layer), .frequency_dim = config.layerRopeFrequencyDim(layer), .sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0, .theta = config.layerRopeEffectiveTheta(layer), .epsilon = config.norm_eps };
     }
 
@@ -1330,9 +1332,8 @@ pub const Layer = struct {
     moe: RoutedExperts,
 
     pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore, cfg: GptConfig, layer: usize) !Layer {
-        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
         var name: [64]u8 = undefined;
-        const norm = try loadDeviceWeight(cb, allocator, source, try std.fmt.bufPrint(&name, "blk.{d}.attn_norm.weight", .{layer}), &.{cfg.hidden_size});
+        const norm = try loadDeviceWeight(cb, allocator, store, try std.fmt.bufPrint(&name, "blk.{d}.attn_norm.weight", .{layer}), &.{cfg.hidden_size});
         errdefer cb.free(norm);
         const attention = try DecoderAttentionWeights.loadGguf(cb, allocator, store, cfg, layer);
         errdefer attention.deinit(cb);
@@ -1739,13 +1740,12 @@ fn compareAttentionFixture(cb: *const ops.ComputeBackend, path: []const u8) !voi
         const gguf = try stores.GgufStore.initAbsolute(allocator, gguf_path);
         defer gguf.tensorStore().deinit();
         gguf.tensorStore().preserveFileCacheOnDeinit();
-        const source = (try gguf.tensorStore().weightSource()) orelse return error.InvalidCheckpoint;
         const name = switch (q_shape[2]) {
             256 => "blk.0.attn_output.weight",
             512 => "blk.5.attn_output.weight",
             else => return error.InvalidFixture,
         };
-        const weight = try loadDeviceWeight(cb, allocator, source, name, &.{ 2816, q_shape[0] * q_shape[2] });
+        const weight = try loadDeviceWeight(cb, allocator, gguf.tensorStore(), name, &.{ 2816, q_shape[0] * q_shape[2] });
         defer cb.free(weight);
         const projected = try decoderAttentionProjected(cb, q, .{ .key = pk, .value = pv }, .{ .key = ck, .value = cv }, weight);
         defer cb.free(projected);
@@ -1857,11 +1857,10 @@ fn checkFirstLayerBoundaries(cb: *const ops.ComputeBackend, directory: []const u
     const gguf = try stores.GgufStore.initAbsolute(a, path);
     defer gguf.tensorStore().deinit();
     gguf.tensorStore().preserveFileCacheOnDeinit();
-    const source = (try gguf.tensorStore().weightSource()) orelse return error.InvalidCheckpoint;
     const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(a, gguf.tensorStore());
-    const table = try loadDeviceWeight(cb, a, source, "token_embd.weight", &.{ cfg.vocab_size, cfg.hidden_size });
+    const table = try loadDeviceWeight(cb, a, gguf.tensorStore(), "token_embd.weight", &.{ cfg.vocab_size, cfg.hidden_size });
     defer cb.free(table);
-    const norm = try loadDeviceWeight(cb, a, source, "blk.0.attn_norm.weight", &.{cfg.hidden_size});
+    const norm = try loadDeviceWeight(cb, a, gguf.tensorStore(), "blk.0.attn_norm.weight", &.{cfg.hidden_size});
     defer cb.free(norm);
     const weights = try DecoderAttentionWeights.loadGguf(cb, a, gguf.tensorStore(), cfg, 0);
     defer weights.deinit(cb);
@@ -2227,7 +2226,6 @@ pub const TextModel = struct {
         const cond_gate = catalog.find("self_cond_gate.weight") orelse return error.InvalidCheckpoint;
         if (cond_gate.dimensions.len != 2) return error.InvalidTensorShape;
         const inner = std.math.cast(u32, cond_gate.dimensions[1]) orelse return error.InvalidTensorShape;
-        const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
         const embedding_shape = [_]i64{ actual_cfg.vocab_size, cfg.hidden_size };
         const embedding = embedding: {
             tracePhase("begin", "tied_embedding");
@@ -2244,10 +2242,10 @@ pub const TextModel = struct {
                     if (try compute.tryReadManagedBf16Weight(primary.fd, table.data_offset, &embedding_shape)) |resident| break :embedding resident;
                 }
             }
-            break :embedding try loadDeviceWeight(cb, allocator, source, "token_embd.weight", &embedding_shape);
+            break :embedding try loadDeviceWeight(cb, allocator, store, "token_embd.weight", &embedding_shape);
         };
         errdefer cb.free(embedding);
-        const norm = try loadDeviceWeight(cb, allocator, source, "output_norm.weight", &.{cfg.hidden_size});
+        const norm = try loadDeviceWeight(cb, allocator, store, "output_norm.weight", &.{cfg.hidden_size});
         errdefer cb.free(norm);
         const conditioning = try SelfConditioning.loadGguf(cb, allocator, store, cfg.hidden_size, inner, cfg.norm_eps);
         errdefer conditioning.deinit(cb);

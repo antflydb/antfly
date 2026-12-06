@@ -537,16 +537,25 @@ pub fn encodeProjectedVideoWithBudget(
                 .{ .embeddings = self.output.?, .tokens = self.tokens[0] }
             else
                 try encodeResidentPatchBatch(self.cb, self.allocator, self.weights, batch_cfg, patches, g, count, self.resample == .torchvision_bicubic);
-            const direct = self.planned_frames == count and self.count == 0;
+            const distinct = for (self.pending[0..count]) |entry| {
+                if (entry.repetitions != 1) break false;
+            } else true;
+            const direct = distinct and self.planned_frames == count and self.count == 0;
             defer if (!direct and !matches) self.cb.free(projected.embeddings);
             if (direct) self.output = projected.embeddings;
             if (self.output == null) self.output = (try self.cb.allocUninitF32Shape(&.{ @intCast(self.planned_frames * projected.tokens), @intCast(self.cfg.text_hidden) })) orelse return error.UnsupportedVideoBackend;
+            const contiguous = distinct and !matches and !direct;
+            if (contiguous) {
+                if (count > self.planned_frames - self.count or (self.count != 0 and self.tokens[0] != projected.tokens)) return error.InvalidVideoGeometry;
+                if (!try self.cb.copyRows2D(self.allocator, self.output.?, self.rows, projected.embeddings, 0, count * projected.tokens, self.cfg.text_hidden))
+                    return error.UnsupportedVideoBackend;
+            }
             for (self.pending[0..count], 0..) |entry, slot| {
                 const source_row = if (matches) self.previous_rows[slot] else slot * projected.tokens;
                 if (!matches) self.previous_rows[slot] = self.rows;
                 if (entry.repetitions == 0 or entry.repetitions > self.planned_frames - self.count or (self.count != 0 and self.tokens[0] != projected.tokens)) return error.InvalidVideoGeometry;
                 for (0..entry.repetitions) |_| {
-                    if (!direct and !try self.cb.copyRows2D(self.allocator, self.output.?, self.rows, projected.embeddings, source_row, projected.tokens, self.cfg.text_hidden))
+                    if (!direct and !contiguous and !try self.cb.copyRows2D(self.allocator, self.output.?, self.rows, projected.embeddings, source_row, projected.tokens, self.cfg.text_hidden))
                         return error.UnsupportedVideoBackend;
                     self.tokens[self.count] = projected.tokens;
                     self.timestamps[self.count] = entry.timestamp;

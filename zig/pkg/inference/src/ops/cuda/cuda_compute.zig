@@ -12471,10 +12471,13 @@ pub const CudaCompute = struct {
         return true;
     }
 
+    pub const Bf16BankRole = enum { expert, projection };
+
     /// Keep an immutable BF16 weight bank on device across execution scopes.
-    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8, fd: ?std.posix.fd_t) !CT {
+    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8, fd: ?std.posix.fd_t, role: Bf16BankRole) !CT {
         if (bytes.len == 0 or bytes.len % @sizeOf(u16) != 0) return error.InvalidShape;
-        if (self.mapped_bf16_funding) |funding| switch (funding) {
+        const expert_funding = if (role == .expert) self.mapped_bf16_funding else null;
+        if (expert_funding) |funding| switch (funding) {
             .prepaid => |fallbacks| if (mapping) |full| {
                 const offset = c_file.mappedSliceOffset(full, bytes) orelse return error.InvalidShape;
                 if (offset % 16 == 0) try fallbacks.reserve(self.allocator, bytes.len);
