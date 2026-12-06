@@ -55,5 +55,154 @@
     "cap": 16,
     "rep": 0,
     "fresh": 6.791158509906381
-  }
+  },
+  "same_prompt_contiguous_rows_512_pairs": [
+    {
+      "timing": {
+        "tokens": 512,
+        "first_token_id": 2094,
+        "output_sha256": "421fdf80599fc2468d3dc30ca70043e66c06ecc665094d84a063301e22cbc762",
+        "prompt_positions": 1747,
+        "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+        "first_sample_us": 30486,
+        "decode_us": 7462899,
+        "vision_prefill_us": 2881367
+      },
+      "engine": "llama",
+      "cap": 512,
+      "rep": 0,
+      "fresh": 13.753592706983909
+    },
+    {
+      "phases": {
+        "frames": 24,
+        "decoded": 96,
+        "batches": 6,
+        "demux_decode_delivery_ns": 53185202,
+        "prepare_pixels_ns": 11776819,
+        "vision_and_row_copy_ns": 2178837333,
+        "total_ns": 2243799354
+      },
+      "timing_ms": {
+        "load_model": 2116,
+        "prompt_prep": 1,
+        "scheduler": 0,
+        "backend_setup": 1,
+        "decode_setup": 1,
+        "generate": 9894,
+        "total": 12015,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2325,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 651,
+        "decode_inner": 6907,
+        "text_decode_inner": 0,
+        "total_inner": 9883
+      },
+      "exact_ids": 512,
+      "engine": "native",
+      "cap": 512,
+      "rep": 0,
+      "fresh": 12.605280896183103
+    },
+    {
+      "timing": {
+        "tokens": 512,
+        "first_token_id": 2094,
+        "output_sha256": "421fdf80599fc2468d3dc30ca70043e66c06ecc665094d84a063301e22cbc762",
+        "prompt_positions": 1747,
+        "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+        "first_sample_us": 29457,
+        "decode_us": 7472699,
+        "vision_prefill_us": 2921265
+      },
+      "engine": "llama",
+      "cap": 512,
+      "rep": 1,
+      "fresh": 14.136158503126353
+    },
+    {
+      "phases": {
+        "frames": 24,
+        "decoded": 96,
+        "batches": 6,
+        "demux_decode_delivery_ns": 53287967,
+        "prepare_pixels_ns": 13235362,
+        "vision_and_row_copy_ns": 2143889323,
+        "total_ns": 2210412652
+      },
+      "timing_ms": {
+        "load_model": 2557,
+        "prompt_prep": 3,
+        "scheduler": 0,
+        "backend_setup": 2,
+        "decode_setup": 2,
+        "generate": 9886,
+        "total": 12451,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2293,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 651,
+        "decode_inner": 6929,
+        "text_decode_inner": 0,
+        "total_inner": 9873
+      },
+      "exact_ids": 512,
+      "engine": "native",
+      "cap": 512,
+      "rep": 1,
+      "fresh": 13.079062831122428
+    },
+    {
+      "timing": {
+        "tokens": 512,
+        "first_token_id": 2094,
+        "output_sha256": "421fdf80599fc2468d3dc30ca70043e66c06ecc665094d84a063301e22cbc762",
+        "prompt_positions": 1747,
+        "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
+        "first_sample_us": 30029,
+        "decode_us": 7482266,
+        "vision_prefill_us": 2868269
+      },
+      "engine": "llama",
+      "cap": 512,
+      "rep": 2,
+      "fresh": 13.731351932976395
+    },
+    {
+      "phases": {
+        "frames": 24,
+        "decoded": 96,
+        "batches": 6,
+        "demux_decode_delivery_ns": 57692914,
+        "prepare_pixels_ns": 12886681,
+        "vision_and_row_copy_ns": 2147645094,
+        "total_ns": 2218224689
+      },
+      "timing_ms": {
+        "load_model": 3057,
+        "prompt_prep": 1,
+        "scheduler": 0,
+        "backend_setup": 2,
+        "decode_setup": 1,
+        "generate": 9847,
+        "total": 12910,
+        "prompt_format_inner": 0,
+        "tokenize_inner": 0,
+        "multimodal_prepare_inner": 2300,
+        "runtime_prepare_inner": 0,
+        "prefill_inner": 636,
+        "decode_inner": 6899,
+        "text_decode_inner": 0,
+        "total_inner": 9835
+      },
+      "exact_ids": 512,
+      "engine": "native",
+      "cap": 512,
+      "rep": 2,
+      "fresh": 13.54159577889368
+    }
+  ]
 }
