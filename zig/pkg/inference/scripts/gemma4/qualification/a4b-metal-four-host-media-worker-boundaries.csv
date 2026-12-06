@@ -1,0 +1,13 @@
+case,stage,host,layers,prompt_positions,output_ids,decode_frames,feedback_messages,worker_to_relay_decode_bytes,relay_to_next_decode_bytes,median_decode_compute_readback_ms_after_first_frame,median_decode_input_wait_ms_after_first_frame,coordinator_decode_stage_and_transport_s,ready_to_last_token_s,fresh_after_checkpoint_verification_s,checkpoint_verification_s
+invoice,0,Spiderbeetle,1,294,11,11,0,123992,123992,18.302,623.247,1.6182,35.6978,54.8363,7.015
+invoice,1,local,10,294,11,11,0,123992,123992,35.724,551.707,5.7054,35.6978,54.8363,7.015
+invoice,2,Stinkbug,10,294,11,11,0,123992,123992,43.736,584.983,4.7748,35.6978,54.8363,7.015
+invoice,3,Wolfspider,9,294,11,11,10,132,52,24.453,580.717,0.904,35.6978,54.8363,7.015
+forward,0,Spiderbeetle,1,321,7,7,0,78904,78904,27.619,824.09,0.8631,22.5762,31.5412,7.1782
+forward,1,local,10,321,7,7,0,78904,78904,26.898,369.311,2.0694,22.5762,31.5412,7.1782
+forward,2,Stinkbug,10,321,7,7,0,78904,78904,41.754,421.333,2.5522,22.5762,31.5412,7.1782
+forward,3,Wolfspider,9,321,7,7,6,84,36,25.245,549.831,0.5507,22.5762,31.5412,7.1782
+reverse,0,Spiderbeetle,1,321,7,7,0,78904,78904,29.744,1487.039,1.8367,22.4988,29.8393,7.1643
+reverse,1,local,10,321,7,7,0,78904,78904,34.672,830.609,2.3305,22.4988,29.8393,7.1643
+reverse,2,Stinkbug,10,321,7,7,0,78904,78904,96.403,1079.105,3.6079,22.4988,29.8393,7.1643
+reverse,3,Wolfspider,9,321,7,7,6,84,36,25.86,1137.783,0.806,22.4988,29.8393,7.1643

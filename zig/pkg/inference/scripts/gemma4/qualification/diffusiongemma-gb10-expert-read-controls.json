@@ -963,5 +963,170 @@
         "peak_rss_at_return": 4875239424
       }
     ]
+  },
+  "direct_loader_refinement_screen": {
+    "method": "Same 45/512 fixture and packaged executable. Each combination of fused reduction and compact K/V ran one first-pass oracle plus two fresh timing runs. Timing runs reject any pass fingerprints. Each arm reproduced all frozen IDs and both commits.",
+    "runs": [
+      {
+        "trial": "compute-0-0-logits",
+        "fresh": 45.404521435,
+        "loaded": 14.161436492,
+        "first": 36.394559694,
+        "outside": 31.243084943,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 51302760448,
+        "sampled_gpu_peak_bytes": 5354733568,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-0-0-timing-0-untraced",
+        "fresh": 42.437915378,
+        "loaded": 14.043571101,
+        "first": 33.188460627,
+        "outside": 28.394344277000002,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50248687616,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-0-0-timing-1-untraced",
+        "fresh": 38.175815621,
+        "loaded": 13.872926121,
+        "first": 29.297181507,
+        "outside": 24.3028895,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50802782208,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-0-1-logits",
+        "fresh": 37.959402079,
+        "loaded": 13.297772251,
+        "first": 29.579839092,
+        "outside": 24.661629828000002,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 51323723776,
+        "sampled_gpu_peak_bytes": 5320982528,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-0-1-timing-0-untraced",
+        "fresh": 38.289530719,
+        "loaded": 13.340716422,
+        "first": 29.879529389,
+        "outside": 24.948814297,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 51103412224,
+        "sampled_gpu_peak_bytes": 5320982528
+      },
+      {
+        "trial": "compute-0-1-timing-1-untraced",
+        "fresh": 43.365515141,
+        "loaded": 13.301580173,
+        "first": 34.577188143,
+        "outside": 30.063934968000005,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50888441856,
+        "sampled_gpu_peak_bytes": 5320982528
+      },
+      {
+        "trial": "compute-1-0-logits",
+        "fresh": 37.403916323,
+        "loaded": 12.525978938,
+        "first": 29.357243397,
+        "outside": 24.877937384999996,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 51299676160,
+        "sampled_gpu_peak_bytes": 5354733568,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-1-0-timing-0-untraced",
+        "fresh": 37.399053362,
+        "loaded": 12.684166909,
+        "first": 29.312601191,
+        "outside": 24.714886453,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 51081158656,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-1-0-timing-1-untraced",
+        "fresh": 37.111033802,
+        "loaded": 13.037338857,
+        "first": 29.012993973,
+        "outside": 24.073694945,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 51012636672,
+        "sampled_gpu_peak_bytes": 5354733568
+      },
+      {
+        "trial": "compute-1-1-logits",
+        "fresh": 66.438390982,
+        "loaded": 12.479706156,
+        "first": 58.319001389,
+        "outside": 53.958684826,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 29,
+        "peak_rss": 50634907648,
+        "sampled_gpu_peak_bytes": 5320982528,
+        "exact_first_pass_words": 67108864
+      },
+      {
+        "trial": "compute-1-1-timing-0-untraced",
+        "fresh": 28.074297579,
+        "loaded": 11.78194935,
+        "first": 19.947976794,
+        "outside": 16.292348228999998,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 49954349056,
+        "sampled_gpu_peak_bytes": 5320982528
+      },
+      {
+        "trial": "compute-1-1-timing-1-untraced",
+        "fresh": 36.660179611,
+        "loaded": 12.550593308,
+        "first": 28.750990709,
+        "outside": 24.109586302999997,
+        "correct": true,
+        "matched_ids": 512,
+        "blocks": 2,
+        "fingerprints_checked": 0,
+        "peak_rss": 50817388544,
+        "sampled_gpu_peak_bytes": 5320982528
+      }
+    ]
   }
 }
