@@ -14238,14 +14238,20 @@ pub const ApiHttpServer = struct {
     pub fn boundedBackupRequest(
         self: *const ApiHttpServer,
         request: api_operation.RequestContext,
-    ) api_operation.RequestContext {
-        var bounded = request;
+    ) error{ Canceled, DeadlineExceeded, InternalFailure }!api_operation.RequestContext {
+        // The native pin owner and writer lease use platform monotonic time.
+        var bounded = request.platformDeadline() catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.DeadlineExceeded => error.DeadlineExceeded,
+            else => error.InternalFailure,
+        };
         const configured_duration_ns = @max(
             @as(u64, 1),
             self.cfg.backup_operation_timeout_ms,
         ) *| std.time.ns_per_ms;
         const configured_deadline_ns = platform_time.monotonicNs() +| configured_duration_ns;
-        bounded.deadline_ns = if (request.deadline_ns) |deadline_ns|
+        bounded.deadline_io = null;
+        bounded.deadline_ns = if (bounded.deadline_ns) |deadline_ns|
             @min(deadline_ns, configured_deadline_ns)
         else
             configured_deadline_ns;
@@ -14525,7 +14531,7 @@ pub const ApiHttpServer = struct {
         // lease so a long snapshot remains valid and stale-attempt cleanup
         // cannot race an in-flight upload after the coordinator disconnects.
         try ensure_writer_active(io, writer_not_after);
-        const bounded_request = self.boundedBackupRequest(request);
+        const bounded_request = try self.boundedBackupRequest(request);
         var operation_control = try backupOperationControl(io, fence, bounded_request);
         var writer_lease: TableBackupWriterLeaseHeartbeat = .{
             .alloc = self.alloc,
@@ -14643,7 +14649,7 @@ pub const ApiHttpServer = struct {
         }
     };
 
-    fn backupCohortContext(self: *ApiHttpServer) api_operation.RequestContext {
+    fn backupCohortContext(self: *ApiHttpServer) !api_operation.RequestContext {
         return self.boundedBackupRequest(.{ .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_s });
     }
 
@@ -14652,7 +14658,7 @@ pub const ApiHttpServer = struct {
     fn recoverBackupCohortSlice(self: *ApiHttpServer) !void {
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.restoreExecutionPermitted()) return;
         if (self.source.vtable.list_backup_cohorts == null) return;
-        const records = try self.source.listBackupCohorts(self.alloc, if (self.backup_cohort_recovery_cursor_len == 0) null else self.backup_cohort_recovery_cursor[0..self.backup_cohort_recovery_cursor_len], 1, self.backupCohortContext());
+        const records = try self.source.listBackupCohorts(self.alloc, if (self.backup_cohort_recovery_cursor_len == 0) null else self.backup_cohort_recovery_cursor[0..self.backup_cohort_recovery_cursor_len], 1, try self.backupCohortContext());
         defer {
             for (records) |entry| {
                 self.alloc.free(entry.key);
@@ -14679,7 +14685,7 @@ pub const ApiHttpServer = struct {
     fn reconcileBackupCohortAttempt(self: *ApiHttpServer, io: std.Io, location: *backups_api.BackupLocation, attempt_id: []const u8) !void {
         if (self.source.vtable.get_backup_cohort == null) return;
         var authority: BackupAuthorityControl = .{ .server = self, .upstream = null, .term = self.restore_leadership_term.load(.acquire) };
-        const context = authority.bind(self.backupCohortContext());
+        const context = authority.bind(try self.backupCohortContext());
         try context.ensureActive();
         var session = (try BackupCohortSession.load(self.alloc, self.source, self.table_reads orelse return error.UnsupportedOperation, self.table_writes orelse return error.UnsupportedOperation, context, backup_cohort_driver.idForAttempt(attempt_id))) orelse return;
         defer session.deinit();
@@ -19179,7 +19185,7 @@ pub const ApiHttpServer = struct {
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteBackupError!void {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
-        const operation_request = self.boundedBackupRequest(request);
+        const operation_request = try self.boundedBackupRequest(request);
         try ensureTableOperationActive(operation_request);
         if (expected_fence == null and self.source.vtable.compare_and_set_backup_cohort != null) {
             receipt.recordArtifactBackupId(backup_id);
@@ -22357,7 +22363,7 @@ pub const ApiHttpServer = struct {
             break :zig017_failure error.NotLeader;
         };
         var authority: BackupAuthorityControl = .{ .server = self, .upstream = request.cancellation, .term = self.restore_leadership_term.load(.acquire) };
-        const operation_request = authority.bind(self.boundedBackupRequest(request));
+        const operation_request = authority.bind(try self.boundedBackupRequest(request));
         operation_request.ensureActive() catch |err| switch (err) {
             error.Canceled => return zig017_failure: {
                 zig017_return_error = error.Canceled;

@@ -3758,7 +3758,10 @@ pub const AntflyApiHandler = struct {
                 return textResponse(ctx, 400, "invalid backup pin control");
             defer parsed.deinit();
             const source = self.api_server.table_writes orelse return textResponse(ctx, 503, "backup owner unavailable");
-            const request = self.api_server.boundedBackupRequest(operationContext(ctx, null));
+            const request = self.api_server.boundedBackupRequest(operationContext(ctx, null)) catch |err| return switch (err) {
+                error.Canceled, error.DeadlineExceeded => textResponse(ctx, 408, "backup pin request expired or canceled"),
+                error.InternalFailure => textResponse(ctx, 500, "backup pin clock unavailable"),
+            };
             const response = source.backupPinControl(ctx.allocator, params.table_name, params.group_id, parsed.value, .{ .deadline_ns = request.deadline_ns.?, .cancellation = request.cancellation, .owner_local_only = true }) catch |err| {
                 if (backup_pin_diagnostic_gate.admit(platform_time.monotonicNs()))
                     std.log.warn("backup pin failed phase=owner_dispatch action={s} group_id={d} class={s}", .{ @tagName(parsed.value), params.group_id, @errorName(err) });
@@ -26869,6 +26872,26 @@ test "public execution deadlines use the ingress clock and preserve earlier boun
     try request.setHeader(limits.timeout_header, "0");
     try AntflyApiHandler.establishPublicExecutionDeadline(&ctx);
     try std.testing.expect(ctx.application_deadline_invalid);
+}
+
+test "public execution backup pins and writer leases inherit the remaining ingress clock budget" {
+    var sim = try @import("vopr").vopr_io.VoprIo.init(.{});
+    defer sim.deinit();
+    var server = ApiHttpServer.init(std.testing.allocator, .{ .backup_operation_timeout_ms = 60_000 }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    const io = sim.io();
+    var request: operation_contract.RequestContext = .{
+        .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+        .deadline_ns = 250 * std.time.ns_per_ms,
+    };
+    const before = platform_time.monotonicNs();
+    const bounded = try server.boundedBackupRequest(request);
+    const after = platform_time.monotonicNs();
+    try std.testing.expect(bounded.deadline_io == null);
+    try std.testing.expect(bounded.deadline_ns.? >= before + 250 * std.time.ns_per_ms);
+    try std.testing.expect(bounded.deadline_ns.? <= after + 250 * std.time.ns_per_ms);
+    request.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, server.boundedBackupRequest(request));
 }
 
 test "public execution query cancellation preserves ingress deadline and clock" {
