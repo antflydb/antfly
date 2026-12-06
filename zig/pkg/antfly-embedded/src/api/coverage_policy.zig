@@ -70,10 +70,12 @@ fn stringifyJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
 /// coverage counters retain the same incarnation across an upgrade.
 pub fn embeddingsPolicy(config: std.json.Value, shape: enum { public_index, storage_index }) !Policy {
     if (config != .object) return error.InvalidCoveragePolicy;
-    if (config.object.get("external")) |external| {
-        if (external != .bool) return error.InvalidCoveragePolicy;
-        if (external.bool) return .external;
-    }
+    if (config.object.get("external")) |external| switch (external) {
+        .bool => |enabled| if (enabled) return .external,
+        // The public translator treats an optional null flag as omitted.
+        .null => if (shape == .storage_index) return error.InvalidCoveragePolicy,
+        else => return error.InvalidCoveragePolicy,
+    };
     if (config.object.get("coverage_policy")) |policy| return parse(policy);
 
     // Only a direct document field is optional by default. A translated
@@ -331,6 +333,8 @@ pub fn withMissingIncarnationsAlloc(alloc: std.mem.Allocator, indexes_json: []co
 test "embeddings coverage policy agrees for public and translated storage sources" {
     const cases = .{
         .{ .partial, "{\"field\":\"body\"}", "{\"generator\":{\"source_field\":\"body\"}}" },
+        .{ .partial, "{\"field\":\"body\",\"external\":null}", "{\"generator\":{\"source_field\":\"body\"}}" },
+        .{ .best_effort, "{\"field\":\"body\",\"external\":null,\"coverage_policy\":\"best_effort\"}", "{\"generator\":{\"source_field\":\"body\"},\"coverage_policy\":\"best_effort\"}" },
         .{ .strict, "{\"template\":\"{{body}}\"}", "{\"generator\":{\"source_field\":\"body\",\"source_template\":\"{{body}}\"}}" },
         .{ .strict, "{\"sources\":[{\"artifact\":\"v\"}]}", "{\"field\":\"body\",\"sources\":[{\"artifact\":\"v\"}]}" },
         .{ .strict, "{\"field\":\"body\",\"embedding_name\":\"v\"}", "{\"field\":\"body\",\"embedding_name\":\"v\"}" },
