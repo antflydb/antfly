@@ -45662,14 +45662,26 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
             try source.commitTransaction();
             var source_key = (try source.captureGenerationKey(a)).?;
             defer source_key.deinit(a);
+            var pinned = try source.openGenerationReader(a, io, .{ .read_only = true, .pin_read_checkpoint = true }, null);
+            defer pinned.close();
+            if (redo) try source.checkpointRedoLog();
+            try source.beginTransaction();
+            try source.putDocument("after pin", "only in the source");
+            try source.commitTransaction();
             for (std.meta.tags(FileKeyRotation)) |mode| {
                 const keys: SnapshotKeyOptions = .{ .rotation = .{ .mode = mode, .provider = new.provider() } };
-                _ = try source.copyStableSnapshotWithKeys(output, false, std.math.maxInt(u64), null, keys);
+                if (mode == .rekey) {
+                    try std.testing.expectError(error.QueryCandidateBudgetExceeded, pinned.copyStableSnapshotWithKeys(output, false, header_size, null, keys));
+                    try std.testing.expect(!pathExists(io, output));
+                }
+                _ = try pinned.copyStableSnapshotWithKeys(output, false, std.math.maxInt(u64), null, keys);
                 defer tmp.dir.deleteFile(io, "rotated.aflite") catch {};
-                try std.testing.expectError(error.PathAlreadyExists, source.copyStableSnapshotWithKeys(output, false, std.math.maxInt(u64), null, keys));
+                try std.testing.expectError(error.PathAlreadyExists, pinned.copyStableSnapshotWithKeys(output, false, std.math.maxInt(u64), null, keys));
                 try std.testing.expectError(error.Unavailable, NativeFile.openWithIo(a, io, output, .{ .read_only = true, .file_key_provider = old.provider() }));
                 var opened = try NativeFile.openWithIo(a, io, output, .{ .file_key_provider = new.provider() });
                 defer opened.close();
+                try std.testing.expectEqual(pinned.committedSequence(), opened.committedSequence());
+                try std.testing.expectEqual(@as(?[]u8, null), try opened.getDocumentAlloc(a, "after pin"));
                 const preserved = mode == .rewrap;
                 try std.testing.expectEqual(preserved, std.mem.eql(u8, &source_key.cipher.key, &opened.page_cipher.?.key));
                 try std.testing.expectEqual(preserved, std.mem.eql(u8, &source_key.cipher.file_id, &opened.page_cipher.?.file_id));
@@ -45681,7 +45693,7 @@ test "lite encrypted snapshot rotation preserves or replaces the file key across
                     try std.testing.expectEqualSlices(u8, value, bytes);
                 }
                 if (!redo and preserved) {
-                    const offset = source.activeCheckpoint().catalog_root_page * @as(u64, source.header.page_size);
+                    const offset = pinned.activeCheckpoint().catalog_root_page * @as(u64, source.header.page_size);
                     var original_page: [default_page_size]u8 = undefined;
                     var rotated_page: [default_page_size]u8 = undefined;
                     try readExactAt(source.file, io, &original_page, offset);
