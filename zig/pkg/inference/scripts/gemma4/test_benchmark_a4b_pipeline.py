@@ -231,7 +231,16 @@ w.flush()
                                 ("write_ns", 5),
                             ):
                                 self.assertEqual(phase[key], cost * phase["frames"])
+                    for stage in traffic[:-1]:
+                        phase = stage["prefill"]
+                        self.assertGreater(phase["coordinator_header_wait_ns"], 0)
+                        self.assertGreater(phase["coordinator_send_ns"], 0)
+                        self.assertGreaterEqual(
+                            phase["activation_forward_ns"], phase["coordinator_send_ns"]
+                        )
                     final_stage = traffic[-1]
+                    for phase in final_stage.values():
+                        self.assertEqual(phase["activation_forward_ns"], 0)
                     feedback = sum(
                         p["token_feedback_messages"] for p in final_stage.values()
                     )

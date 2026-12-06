@@ -72,9 +72,13 @@ async def file_digests(host, paths, known_hosts=None):
             await proc.wait()
 
 
-async def send(proc, data):
+async def send(proc, data, counts=None):
+    if counts is not None:
+        start = time.monotonic_ns()
     proc.stdin.write(data)
     await proc.stdin.drain()
+    if counts is not None:
+        counts["coordinator_send_ns"] += time.monotonic_ns() - start
 
 
 async def activation_blocks(reader, raw_bytes, compressed, read_ahead=False):
@@ -121,6 +125,10 @@ async def relay_stage(
     while position < prompt_len + tokens - 1:
         rows = min(chunk, prompt_len - position) if position < prompt_len else 1
         position += rows
+        counts = None
+        if traffic is not None:
+            counts = traffic["prefill" if position <= prompt_len else "decode"]
+            header_start = time.monotonic_ns()
         try:
             header = await proc.stdout.readexactly(8)
         except asyncio.IncompleteReadError as exc:
@@ -134,8 +142,9 @@ async def relay_stage(
             raise
         if header != struct.pack("<2I", position, rows):
             raise ValueError(f"stage {idx} returned an invalid KV position")
-        if traffic is not None:
-            counts = traffic["prefill" if position <= prompt_len else "decode"]
+        if counts is not None:
+            header_received = time.monotonic_ns()
+            counts["coordinator_header_wait_ns"] += header_received - header_start
             counts["worker_to_coordinator_bytes"] += len(header)
             counts["frames"] += 1
         if position <= prompt_len:
@@ -158,7 +167,7 @@ async def relay_stage(
                 following.stdin.write(header)
                 for block in buffered:
                     wire_bytes += len(block)
-                    await send(following, block)
+                    await send(following, block, counts)
                 del buffered
             else:
                 async for block in blocks:
@@ -171,8 +180,10 @@ async def relay_stage(
                     if header:
                         following.stdin.write(header)
                         header = b""
-                    await send(following, block)
-            if traffic is not None:
+                    await send(following, block, counts)
+            if counts is not None:
+                # Includes reading the upstream payload and any downstream pipe backpressure.
+                counts["activation_forward_ns"] += time.monotonic_ns() - header_received
                 counts["worker_to_coordinator_bytes"] += wire_bytes
                 counts["coordinator_to_next_bytes"] += 8 + wire_bytes
             if position <= prompt_len:
@@ -196,14 +207,20 @@ async def relay_stage(
                     if traffic is not None:
                         counts["stop_messages"] += len(workers) - 1
                         counts["coordinator_to_next_bytes"] += 4 * (len(workers) - 1)
+                    if counts is not None:
+                        stop_start = time.monotonic_ns()
                     await asyncio.gather(*(send(peer, token) for peer in workers[:-1]))
+                    if counts is not None:
+                        counts["coordinator_send_ns"] += (
+                            time.monotonic_ns() - stop_start
+                        )
                 break
             generated.append(struct.unpack("<I", token)[0])
             if len(generated) < tokens and len(workers) > 1:
                 if traffic is not None:
                     counts["token_feedback_messages"] += 1
                     counts["coordinator_to_next_bytes"] += 4
-                await send(workers[0], token)
+                await send(workers[0], token, counts)
     return generated, first_token, prefill_frames
 
 
@@ -427,6 +444,9 @@ async def benchmark(args):
                         frames=0,
                         worker_to_coordinator_bytes=0,
                         coordinator_to_next_bytes=0,
+                        coordinator_header_wait_ns=0,
+                        activation_forward_ns=0,
+                        coordinator_send_ns=0,
                         token_feedback_messages=0,
                         stop_messages=0,
                     )
