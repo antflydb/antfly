@@ -5516,9 +5516,23 @@ const LockFile = struct {
     file: std.Io.File,
 };
 
+/// Credentials for a private replacement generation of the same logical file.
+pub const GenerationKey = struct {
+    cipher: redo_log.FileCipher,
+    envelope: []u8,
+
+    pub fn deinit(self: *GenerationKey, allocator: Allocator) void {
+        self.cipher.deinit();
+        allocator.free(self.envelope);
+        self.* = undefined;
+    }
+};
+
 pub const CreateOptions = struct {
     /// Wrap a fresh data key before writing the checkpoint file.
     file_key_provider: ?FileKeyProvider = null,
+    /// Use the live target's key when creating an exclusive restore generation.
+    generation_key: ?*const GenerationKey = null,
     indexed_reclamation: bool = false,
     versioned_text_required: bool = false,
     exclusive: bool = false,
@@ -7766,15 +7780,27 @@ pub const NativeFile = struct {
         return decodeHeader(bytes);
     }
 
+    fn readMountedEnvelope(self: *NativeFile, key: *const redo_log.FileCipher, raw: *[header_size]u8) ![]const u8 {
+        try readHeaderExactAt(self.file, self.runtimeIo(), raw);
+        _ = try ProtectedHeader.decodeWithKey(raw, key);
+        const end = try ProtectedHeader.payloadStart(raw);
+        return raw[ProtectedHeader.envelope_at..end];
+    }
+
+    pub fn captureGenerationKey(self: *NativeFile, allocator: Allocator) !?GenerationKey {
+        const key = self.page_cipher orelse return null;
+        var raw: [header_size]u8 = undefined;
+        const envelope = try allocator.dupe(u8, try self.readMountedEnvelope(key, &raw));
+        return .{ .cipher = key.*, .envelope = envelope };
+    }
+
     fn writeDiskHeaderTo(self: *NativeFile, destination: std.Io.File, next: Header) !void {
         const io = self.runtimeIo();
         var encoded: [header_size]u8 = undefined;
         if (self.page_cipher) |key| {
             var previous: [header_size]u8 = undefined;
-            try readHeaderExactAt(self.file, io, &previous);
-            _ = try ProtectedHeader.decodeWithKey(&previous, key);
-            const start = try ProtectedHeader.payloadStart(&previous);
-            try ProtectedHeader.encode(&encoded, io, next, key, previous[ProtectedHeader.envelope_at..start]);
+            const envelope = try self.readMountedEnvelope(key, &previous);
+            try ProtectedHeader.encode(&encoded, io, next, key, envelope);
         } else encodeHeader(&encoded, next);
         try destination.writePositionalAll(io, &encoded, 0);
     }
@@ -8053,7 +8079,7 @@ pub const NativeFile = struct {
     /// allocated, rather than assuming a fixed `reserved_header_pages`
     /// start.
     pub fn createWithRedoLog(allocator: Allocator, io: std.Io, path: []const u8, opts: CreateOptions, redo_log_capacity_bytes: u64) !NativeFile {
-        if (opts.file_key_provider != null and opts.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
+        if ((opts.file_key_provider != null or opts.generation_key != null) and opts.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
         var file = try createWithIo(allocator, io, path, opts);
         errdefer file.close();
         try file.enableRedoLog(redo_log_capacity_bytes, !opts.no_sync);
@@ -8066,7 +8092,7 @@ pub const NativeFile = struct {
     /// default-for-new-files policy (docstore.zig's `Store.createWithOptions`)
     /// needs this: it is reached whenever a caller passes no `opts.io`.
     pub fn createWithRedoLogOwnedIo(allocator: Allocator, path: []const u8, opts: CreateOptions, redo_log_capacity_bytes: u64) !NativeFile {
-        if (opts.file_key_provider != null and opts.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
+        if ((opts.file_key_provider != null or opts.generation_key != null) and opts.no_sync) return error.EncryptedLiteRedoOpenUnsupported;
         var file = try createWithOptions(allocator, path, opts);
         errdefer file.close();
         try file.enableRedoLog(redo_log_capacity_bytes, !opts.no_sync);
@@ -9464,7 +9490,19 @@ pub const NativeFile = struct {
                 }
             }
             skip_scan = if (replay_ceiling) |ceiling| ceiling <= folded_through else false;
-            if (self.page_cipher != null and !skip_scan and persisted_frontier == null) return error.FileBusy;
+            if (self.page_cipher != null and !skip_scan and persisted_frontier == null) {
+                // A physical catalog commit may follow a fold without appending
+                // any WAL. A newly adopted generation can therefore have a live
+                // checkpoint ahead of both the last seal and the region tuple.
+                const seal = (try readDurableFrontier(self.page_cipher, allocator, self.file, io, self.header)) orelse return error.InvalidEncryptedRedoFrontier;
+                if (seal.frontier.sequence > folded_through or (replay_ceiling orelse return error.FileBusy) > checkpoint.commit_sequence or
+                    (promised_durable orelse 0) > checkpoint.commit_sequence) return error.FileBusy;
+                skip_scan = true;
+                // No WAL record corresponds to the physical commit. The
+                // checkpoint also covers the shared overlay through this cut.
+                overlay_caught_up = true;
+                published_offset = 0;
+            }
             // The first opener in this process lets its overlay population
             // be the only scan: one read and checksum of each payload, with
             // the checks below run inside it so a failed check discards the
@@ -11298,6 +11336,7 @@ pub const NativeFile = struct {
         io_impl: std.Io.Threaded,
         borrowed_io: ?std.Io,
     ) !NativeFile {
+        if (opts.generation_key != null and (!opts.exclusive or opts.file_key_provider != null)) return error.InvalidArgument;
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
 
@@ -11334,14 +11373,16 @@ pub const NativeFile = struct {
 
         var encoded: [header_size]u8 = undefined;
         var initialized_header: Header = .{ .versioned_text_required = opts.versioned_text_required };
-        const cipher = if (opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
+        const cipher = if (opts.file_key_provider != null or opts.generation_key != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
-        if (cipher) |key| key.* = try redo_log.FileCipher.create(io);
+        if (cipher) |key| key.* = if (opts.generation_key) |captured| captured.cipher else try redo_log.FileCipher.create(io);
         errdefer if (cipher) |key| key.deinit();
-        if (cipher) |key| {
-            const envelope = try key.wrap(allocator, io, opts.file_key_provider.?);
+        if (opts.generation_key) |captured| {
+            try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, captured.envelope);
+        } else if (opts.file_key_provider) |provider| {
+            const envelope = try cipher.?.wrap(allocator, io, provider);
             defer allocator.free(envelope);
-            try ProtectedHeader.encode(&encoded, io, initialized_header, key, envelope);
+            try ProtectedHeader.encode(&encoded, io, initialized_header, cipher.?, envelope);
         } else encodeHeader(&encoded, initialized_header);
 
         const replace_existing = !opts.exclusive and pathExists(io, path);
@@ -15631,6 +15672,10 @@ pub const NativeFile = struct {
     /// source alive and unchanged throughout this call. No staged data enters
     /// the committed catalog until the final checkpoint publication.
     pub fn putIndexCatalogRecordFromFile(self: *NativeFile, key: []const u8, source: std.Io.File, len: usize, options: WriteOptions) !void {
+        return self.putIndexCatalogRecordFromReader(key, source, len, options);
+    }
+
+    pub fn putIndexCatalogRecordFromReader(self: *NativeFile, key: []const u8, source: anytype, len: usize, options: WriteOptions) !void {
         if (self.change_capture) |capture| capture.record(self.allocator, .index, key);
         if (self.read_only) return error.ReadOnly;
         if (key.len > catalog_key_len_mask or len > std.math.maxInt(u32)) return error.RecordTooLarge;
@@ -27687,7 +27732,7 @@ fn maxFreeMapEntries(page_size: u32) usize {
     return (@as(usize, @intCast(page_size)) - page_header_size - free_map_header_size) / 8;
 }
 
-fn readExactAt(file: std.Io.File, io: std.Io, out: []u8, offset: u64) !void {
+fn readExactAt(file: anytype, io: std.Io, out: []u8, offset: u64) !void {
     const read = try file.readPositionalAll(io, out, offset);
     if (read != out.len) return error.EndOfStream;
 }

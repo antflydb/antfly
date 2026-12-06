@@ -3110,6 +3110,7 @@ pub const OpenOptions = struct {
 };
 
 pub const CreateOptions = struct {
+    generation_key: ?*const native.GenerationKey = null,
     file_key_provider: ?native.FileKeyProvider = null,
     externally_locked: bool = false,
     require_versioned_text: bool = false,
@@ -3860,6 +3861,7 @@ pub const Store = struct {
     pub fn createWithOptions(allocator: Allocator, path: []const u8, opts: CreateOptions) !Store {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.CreateOptions{
+            .generation_key = opts.generation_key,
             .file_key_provider = opts.file_key_provider,
             .versioned_text_required = opts.require_versioned_text,
             .exclusive = opts.exclusive,
@@ -3902,7 +3904,7 @@ pub const Store = struct {
         // of the budget, floored at 64 KiB so there is still a usable log
         // -- rather than the flat default; an unbounded (`0`) budget, the
         // common/production case, keeps the full default untouched.
-        if (opts.file_key_provider != null and use_redo_log and opts.externally_locked) return error.EncryptedLiteRedoOpenUnsupported;
+        if ((opts.file_key_provider != null or opts.generation_key != null) and use_redo_log and opts.externally_locked) return error.EncryptedLiteRedoOpenUnsupported;
         const redo_log_capacity_bytes = if (opts.no_sync)
             native.NativeFile.redoLogCapacityForBudget(opts.reclamation.max_storage_bytes)
         else
@@ -5864,6 +5866,12 @@ pub const Store = struct {
             self.* = undefined;
         }
     };
+
+    pub fn captureGenerationKey(self: *Store, allocator: Allocator) !?native.GenerationKey {
+        lockStore(self);
+        defer self.mutex.unlock();
+        return self.file.captureGenerationKey(allocator);
+    }
 
     pub fn reserveGenerationWorkspace(self: *Store) !GenerationWorkspace {
         if (self.read_only) return error.ReadOnly;

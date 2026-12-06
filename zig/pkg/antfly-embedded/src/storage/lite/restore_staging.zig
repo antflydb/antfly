@@ -1240,6 +1240,58 @@ test "lite portable restore stages and publishes beside a symlink target" {
     }
 }
 
+test "lite encrypted portable restore protects unpublished and adopted database generations" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source.aflite", .{tmp.sub_path});
+    defer a.free(source_path);
+    const target_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/target.aflite", .{tmp.sub_path});
+    defer a.free(target_path);
+    const key_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/keyring", .{tmp.sub_path});
+    defer a.free(key_path);
+    const marker = "private restoration marker";
+    var portable = std.ArrayList(u8).empty;
+    defer portable.deinit(a);
+    {
+        var source = try LiteDb.create(a, source_path, true);
+        defer source.close();
+        try source.db.batch(.{ .writes = &.{.{ .key = "document", .value = "{\"title\":\"" ++ marker ++ "\"}" }} });
+        try portable_backup.exportPortable(a, source.db.core.store, &portable);
+    }
+    const credentials = "{\"active\":\"target\",\"keys\":[{\"id\":\"target\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    const Populate = struct {
+        fn run(bytes: []const u8, alloc: Allocator, staged: *LiteDb) !void {
+            try populateUnpublishedLiteDb(alloc, &staged.db, bytes);
+            const path = staged.backend.native_docstore.?.file.path;
+            try std.testing.expectError(error.LiteFileKeyRequired, LiteDb.open(alloc, path, .query_readonly));
+            const wire = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(32 << 20));
+            defer alloc.free(wire);
+            try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+        }
+    };
+    {
+        var target = try LiteDb.openOrCreateWithOptions(a, target_path, .{ .file_key_provider = ring.provider() });
+        defer target.close();
+        try tmp.dir.deleteFile(io, "keyring");
+        try @import("portable_restore.zig").importPreparedIntoLiteDb(a, &target.db, &target.backend, connection.embeddedRootIdentity(), portable.items, Populate.run);
+        var doc = (try target.db.lookup(a, "document", .{})) orelse return error.NotFound;
+        defer doc.deinit(a);
+        try std.testing.expect(std.mem.indexOf(u8, doc.json, marker) != null);
+    }
+    try std.testing.expectError(error.LiteFileKeyRequired, LiteDb.open(a, target_path, .query_readonly));
+    try std.testing.expectError(error.Unavailable, LiteDb.openWithOptions(a, target_path, .query_readonly, .{ .file_key_provider = ring.provider() }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = credentials });
+    var recovered = try LiteDb.openWithOptions(a, target_path, .query_readonly, .{ .file_key_provider = ring.provider() });
+    defer recovered.close();
+    var doc = (try recovered.db.lookup(a, "document", .{})) orelse return error.NotFound;
+    defer doc.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, doc.json, marker) != null);
+}
+
 test "lite portable restore enforces staging budget and preserves target" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

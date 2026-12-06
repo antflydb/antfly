@@ -169,12 +169,17 @@ pub fn importPreparedIntoLiteDb(
         deleteFileIfExists(io, tmp_path) catch {};
         workspace.deinit();
     }
-    var staged_backend = try @import("backend.zig").Handle.createWithOptions(allocator, tmp_path, .{
-        .exclusive = true,
-        .reclamation = workspace.options,
-        .no_sync = lite_backend.native_docstore.?.file.no_sync,
-        .writer_lock_marker = portable_generation_lease_magic,
-    });
+    var staged_backend = staged: {
+        var protection = try lite_backend.native_docstore.?.captureGenerationKey(allocator);
+        defer if (protection) |*key| key.deinit(allocator);
+        break :staged try @import("backend.zig").Handle.createWithOptions(allocator, tmp_path, .{
+            .exclusive = true,
+            .generation_key = if (protection) |*key| key else null,
+            .reclamation = workspace.options,
+            .no_sync = lite_backend.native_docstore.?.file.no_sync,
+            .writer_lock_marker = portable_generation_lease_magic,
+        });
+    };
     var staged_backend_owned = true;
     errdefer if (staged_backend_owned) staged_backend.deinit();
     var staged_opts = db_mod.OpenOptions{ .identity_namespace = root_identity, .prefer_existing_identity_namespace = false };

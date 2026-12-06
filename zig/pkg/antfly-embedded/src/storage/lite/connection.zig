@@ -29,6 +29,7 @@ pub const Connection = struct {
     open_mode: db_mod.OpenOptions.OpenMode,
 
     pub const Options = struct {
+        file_key_provider: ?backend.native.FileKeyProvider = null,
         fsync: bool = true,
         writer_lock_marker: []const u8 = "",
         reclamation: backend.ReclamationOptions = .{},
@@ -56,6 +57,7 @@ pub const Connection = struct {
 
     fn openWithOptionsOnce(allocator: Allocator, path: []const u8, open_mode: db_mod.OpenOptions.OpenMode, opts: Options) !Connection {
         var lite_backend = try backend.Handle.open(allocator, path, .{
+            .file_key_provider = opts.file_key_provider,
             .reclamation = opts.reclamation,
             .read_only = openModeRequiresReadOnlyBackends(open_mode),
             .no_sync = !opts.fsync,
@@ -85,6 +87,7 @@ pub const Connection = struct {
 
     pub fn createWithOptions(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options) !Connection {
         var lite_backend = try backend.Handle.createWithOptions(allocator, path, .{
+            .file_key_provider = opts.file_key_provider,
             .reclamation = opts.reclamation,
             .exclusive = exclusive,
             .no_sync = !opts.fsync,
