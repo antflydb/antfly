@@ -139,7 +139,7 @@ const Options = struct {
     raw_decode_bench: bool = false,
     pipeline_stage: ?[2]u16 = null,
     stage_forwarded_prompt: bool = false,
-    stage_text_device_kv: bool = false,
+    stage_device_kv: enum { automatic, text, media } = .automatic,
     ignore_eos: bool = false,
     cache_dtype: ?[]const u8 = null,
     cache_compaction_ratio: ?f32 = null,
@@ -316,7 +316,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
     const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
-    if (opts.stage_text_device_kv and (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or stage_media)) return error.InvalidArguments;
+    if (opts.stage_device_kv != .automatic and
+        (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or (opts.stage_device_kv == .media) != stage_media))
+        return error.InvalidArguments;
     if (opts.stage_forwarded_prompt and (!stage_media or opts.pipeline_stage.?[0] == 0)) return error.InvalidArguments;
     if (opts.pipeline_stage != null and (opts.backend != .metal or opts.mode != .eager or opts.max_tokens < 1 or
         opts.temperature != 0 or !opts.ignore_eos or (stage_media and opts.raw_prompt) or opts.draft_model != null or
@@ -951,10 +953,10 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();
-    if (opts.stage_text_device_kv and kv_dtype != .f16) return error.InvalidArguments;
-    if (opts.stage_text_device_kv or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
+    if (opts.stage_device_kv != .automatic and kv_dtype != .f16) return error.InvalidArguments;
+    if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
         try cb.provisionKvDeviceWriteHook(&kv_storage);
-        if (opts.stage_text_device_kv) {
+        if (opts.stage_device_kv != .automatic) {
             if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
             if (comptime build_options.enable_metal) {
                 if (opts.a4b_residency_mode == .streamed) {
@@ -7658,7 +7660,9 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.InvalidArguments;
             opts.repetition_penalty = try std.fmt.parseFloat(f32, args[i]);
         } else if (std.mem.eql(u8, arg, "--a4b-text-device-kv")) {
-            opts.stage_text_device_kv = true;
+            opts.stage_device_kv = .text;
+        } else if (std.mem.eql(u8, arg, "--a4b-media-device-kv")) {
+            opts.stage_device_kv = .media;
         } else if (std.mem.eql(u8, arg, "--a4b-stage-forwarded-prompt")) {
             opts.stage_forwarded_prompt = true;
         } else if (std.mem.eql(u8, arg, "--a4b-pipeline-stage")) {
@@ -8320,7 +8324,9 @@ const DiffusionMediaInputs = struct {
             self.video = bytes;
             self.video_allowance = try video.promptAllowance(allocator, bytes, .{}, null);
             self.host_bytes +|= bytes.len;
-            self.workspace_bytes +|= try @import("pipelines/diffusion_media.zig").videoWorkspace(self.projector.?, cuda);
+            const plan = try @import("pipelines/diffusion_media.zig").videoPlan(self.projector.?, cuda);
+            self.workspace_bytes +|= plan.workspace;
+            self.host_bytes +|= plan.host;
         }
         for (paths) |image_path| {
             const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
@@ -8355,6 +8361,10 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
         else => return error.UnsupportedBackend,
     };
     const start = platform.time.monotonicNs();
+    const trace = pipeline.model.tracePhase;
+    trace("begin", "cli");
+    defer trace("end", "cli");
+    trace("begin", "manifest");
     const selection = try @import("registry/model_selection.zig").fromDirectory(allocator, io, opts.model_dir);
     var construction = try @import("models/session_loader.zig").ComponentConstruction.init(allocator, io, selection, null, null);
     defer construction.deinit();
@@ -8364,10 +8374,13 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     defer manifest.deinit();
     const artifact_path = manifest.gguf_path orelse return error.MissingCheckpoint;
     try construction.verifyPath(artifact_path);
+    trace("end", "manifest");
+    trace("begin", "tokenizer");
     const loader = @import("models/tokenizer_loader.zig");
     var loaded = try loader.loadSelected(allocator, opts.model_dir, &manifest, try loader.select(allocator, opts.model_dir, manifest), .{ .artifacts = construction.artifacts() });
     defer loaded.deinit(allocator);
     const tokenizer = if (loaded.hf) |h| h.tokenizer() else if (loaded.sp) |sp| sp.tokenizer() else return error.NoTokenizerFound;
+    trace("end", "tokenizer");
     var media_inputs = DiffusionMediaInputs{};
     defer media_inputs.deinit(allocator);
     var parts: [9]generation.Message.ContentPart = undefined;
@@ -8388,6 +8401,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
         break :blk try template.applyWithOptions(allocator, &messages, .{ .enable_thinking = opts.enable_thinking });
     };
     defer allocator.free(rendered);
+    trace("begin", "gguf");
     const gguf = try @import("models/tensor_store.zig").GgufStore.initAbsolute(allocator, artifact_path);
     const store = gguf.tensorStore();
     defer store.deinit();
@@ -8413,10 +8427,14 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     plan.backend_weights +|= media_inputs.backend_bytes;
     plan.request.scratch_bytes +|= media_inputs.workspace_bytes;
     if (media_inputs.projector != null) plan.request.host_metadata_bytes +|= reserved_prompt *| @as(usize, cfg.hidden_size) *| 4;
+    trace("end", "gguf");
     if (backend == .cuda) {
         if (comptime build_options.enable_cuda) {
+            trace("begin", "cuda_init");
             var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
             defer compute.deinit();
+            trace("end", "cuda_init");
+            trace("begin", "admission");
             var device = try compute.deviceMemoryInfo();
             const decoder = @import("architectures/diffusion_gemma.zig");
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
@@ -8470,6 +8488,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                 std.log.err("diffusion CUDA admission requires {d} bytes on the device, driver reports {d} free of {d}", .{ budget.backendTotalBytes(), device.free_bytes, device.total_bytes });
                 return error.MemoryBudgetExceeded;
             }
+            trace("end", "admission");
             return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
         }
     } else if (comptime build_options.enable_metal) {
@@ -8508,6 +8527,10 @@ fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryP
 
 fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, initial_ids: []const i64, rendered: []const u8, start: u64, media_inputs: *const DiffusionMediaInputs, encoding: DiffusionPromptEncoding, budget: *runtime.tier.memory.RunBudget) !void {
     const diffusion = @import("pipelines/block_diffusion.zig");
+    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
+    var provider = if (cb.kind() == .metal) try source_arithmetic.Provider.openConfigured(allocator) else null;
+    defer if (provider) |*loaded| loaded.close();
+    if (provider) |*loaded| try loaded.activate();
     const projection_start = platform.time.monotonicNs();
     var projected = if (media_inputs.count != 0) try DiffusionMediaInputs.Projector.encodeProjectedImagesWithResample(cb, allocator, media_inputs.projector.?, media_inputs.bytes[0..media_inputs.count], .torchvision_bicubic) else null;
     defer if (projected) |*rows| rows.deinit();
@@ -8525,19 +8548,14 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
         if (ids.len > initial_ids.len + media_inputs.video_allowance) return error.PromptTooLong;
         if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
     }
-    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
-    var provider = if (cb.kind() == .metal) open: {
-        const path = source_arithmetic.configuredPath() orelse break :open null;
-        if (!std.fs.path.isAbsolute(path)) return error.InvalidReferenceProvider;
-        break :open try source_arithmetic.Provider.open(allocator, path);
-    } else null;
-    defer if (provider) |*loaded| loaded.close();
-    if (provider) |*loaded| {
-        if (loaded.device_matrix == null or loaded.device_rms == null) return error.InvalidReferenceProvider;
-        try loaded.activate();
-    }
+    diffusion.model.tracePhase("begin", "weights");
     const weights = try diffusion.model.TextModel.loadGguf(cb, allocator, store);
-    defer weights.deinit(cb);
+    diffusion.model.tracePhase("end", "weights");
+    defer {
+        diffusion.model.tracePhase("begin", "weight_release");
+        weights.deinit(cb);
+        diffusion.model.tracePhase("end", "weight_release");
+    }
     const Projection = @import("pipelines/gemma4_channels.zig").Projection;
     const header = try tokenizer.encode(allocator, "<|channel>thought\n");
     defer allocator.free(header);
@@ -8658,6 +8676,7 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
             .request_ns = finished - loaded_at,
             .total_ns = finished - start,
             .first_commit_ns = if (sink.first) |at| at - start else null,
+            .first_commit_monotonic_ns = sink.first,
             .first_visible_ns = if (sink.visible) |at| at - start else null,
         };
         const bytes = try std.json.Stringify.valueAlloc(allocator, timing, .{});
@@ -8665,6 +8684,7 @@ fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Optio
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
     }
     if (opts.print_timing) print("diffusion: passes={d} blocks={d} first_commit_ns={?d} total_ns={d}\n", .{ result.decoder_passes, result.committed_blocks, if (sink.first) |at| at - start else null, finished - start });
+    diffusion.model.tracePhase("begin", "teardown");
 }
 
 fn preflightModelLoadBudget(
@@ -8907,7 +8927,9 @@ fn printUsage() void {
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
-        \\  --a4b-device-kv-stage INDEX keeps KV on the GPU for the selected resident noninitial text stage. Repeat to select additional stages.
+        \\  --a4b-device-kv-stage INDEX keeps FP16 KV on Metal for a noninitial text, image, or video stage. Repeat to select additional stages.
+        \\  --trace-shard-boundaries records per-stage relay traffic and worker timings for a distributed request.
+        \\  --share-media-prompt lets suffix workers consume the first worker's expanded media prompt. --suffix-device-kv keeps KV on Metal for a 1:29 media split.
         \\  Distributed generation requires Python 3 and greedy sampling. --coordinator-worker INDEX optionally runs the relay on an SSH worker.
         \\  With --server or ANTFLY_INFERENCE_SERVER_URL, sends the request to an already-running inference server.
         \\  --prompt-file reads up to 16 MiB of text, supporting prompts beyond process argument limits.

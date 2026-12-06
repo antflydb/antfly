@@ -420,19 +420,22 @@ pub fn encodeProjectedVideoWithBudget(
         compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         permit.deinit();
     };
-    const max_video_batch = 4;
+    const max_video_batch = 8;
     var batch_capacity: usize = 1;
     if (session) |source| {
         const four_frames = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR");
-        if (!cfg.direct_unified and (cudaNativePlanSelected(cb) or (four_frames and compute.a4b_runtime != null))) {
+        const batch_override = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_SIZE");
+        const requested = std.math.clamp(batch_override orelse @as(usize, if (four_frames) 4 else 2), 1, max_video_batch);
+        const explicit_batch = four_frames or batch_override != null;
+        if (!cfg.direct_unified and (cudaNativePlanSelected(cb) or (explicit_batch and compute.a4b_runtime != null))) {
             const patch_width = try std.math.mul(usize, cfg.patch_size, cfg.patch_size * 3);
             const bytes_per_patch = try std.math.mul(usize, patch_width, 2 * @sizeOf(f32));
-            var capacity: usize = if (four_frames) max_video_batch else 2;
+            var capacity: usize = requested;
             while (capacity >= 2) : (capacity /= 2) {
                 const patches = try std.math.mul(usize, cfg.maxPatchCount(), capacity);
                 const ingress_bytes = try std.math.mul(usize, patches, bytes_per_patch);
                 const scratch = try std.math.add(usize, ingress_bytes, try imageScratchBytes(cfg, patches));
-                if (four_frames) if (run_budget) |budget| {
+                if (explicit_batch) if (run_budget) |budget| {
                     const estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = scratch, .scratch_tier = .backend };
                     budget.reserveEstimate(estimate) catch continue;
                     batch_charge = estimate;
@@ -488,6 +491,9 @@ pub fn encodeProjectedVideoWithBudget(
         previous_count: usize = 0,
         previous_rows: [max_video_batch]usize = undefined,
 
+        trace_phases: bool,
+        prepare_ns: u64 = 0,
+        project_ns: u64 = 0,
         staging_event: @import("../ops/cuda/driver.zig").CUevent,
 
         fn ready(raw: *anyopaque) !void {
@@ -501,6 +507,7 @@ pub fn encodeProjectedVideoWithBudget(
         fn flush(self: *@This()) !void {
             const count = self.pending_count;
             if (count == 0) return;
+            const begin = if (self.trace_phases) platform.time.monotonicNs() else 0;
             const g = self.geometry.?;
             const patch_rows = g.grid_x * g.grid_y;
             const patch_width = self.cfg.patch_size * self.cfg.patch_size * 3;
@@ -557,6 +564,10 @@ pub fn encodeProjectedVideoWithBudget(
                 self.previous_count = count;
                 self.batches += 1;
             }
+            if (self.trace_phases) {
+                try self.cb.synchronize();
+                self.project_ns += platform.time.monotonicNs() - begin;
+            }
             self.max_batch = @max(self.max_batch, count);
         }
 
@@ -573,6 +584,7 @@ pub fn encodeProjectedVideoWithBudget(
             const gpu_compute: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
             if (frame.planned_frames == 0 or frame.planned_frames > max_frames or (self.planned_frames != 0 and self.planned_frames != frame.planned_frames)) return error.UnsupportedVideoFormat;
             self.planned_frames = frame.planned_frames;
+            const begin = if (self.trace_phases) platform.time.monotonicNs() else 0;
             if (self.preprocess == null) self.preprocess = try video.Preprocessor.init(self.allocator, &gpu_compute.ctx);
             const patches = if (self.resample == .torchvision_bicubic) resized: {
                 const raster = frame.rasterSize();
@@ -588,12 +600,16 @@ pub fn encodeProjectedVideoWithBudget(
             };
             self.pending[self.pending_count] = .{ .patches = patches, .timestamp = frame.timestamp_us, .repetitions = frame.repetitions };
             self.pending_count += 1;
+            if (self.trace_phases) {
+                try self.cb.synchronize();
+                self.prepare_ns += platform.time.monotonicNs() - begin;
+            }
             if (self.pending_count == self.capacity) try self.flush();
         }
     };
     const staging_event = try compute.ctx.createStreamEvent();
     defer _ = compute.ctx.driver.fns.cuEventDestroy(staging_event);
-    var state = State{ .reuse_enabled = reuse_charge != null, .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = batch_capacity };
+    var state = State{ .trace_phases = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_TRACE_PHASES"), .reuse_enabled = reuse_charge != null, .staging_event = staging_event, .cb = cb, .allocator = allocator, .weights = &weights, .cfg = cfg, .resample = videoResample(cb, cfg), .capacity = batch_capacity };
     defer if (state.previous_pixels) |values| allocator.free(values);
     defer if (state.preprocess) |*preprocess| preprocess.deinit();
     defer {
@@ -601,8 +617,13 @@ pub fn encodeProjectedVideoWithBudget(
         if (state.output) |out| cb.free(out);
     }
     errdefer compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    const begin = if (state.trace_phases) platform.time.monotonicNs() else 0;
     const stats = try video.decodeMp4Sampled(allocator, &compute.ctx, bytes, .{ .context = &state, .consume = State.consume, .check = State.check, .surface_ready = State.ready, .coalesce_repetitions = true }, .gemma4);
     try state.flush();
+    if (state.trace_phases) {
+        const total = platform.time.monotonicNs() - begin;
+        std.log.info("gemma4_video_phases frames={d} decoded={d} batches={d} demux_decode_delivery_ns={d} prepare_pixels_ns={d} vision_and_row_copy_ns={d} total_ns={d}", .{ state.count, stats.decoded_frames, state.batches, total - state.prepare_ns - state.project_ns, state.prepare_ns, state.project_ns, total });
+    }
     if (state.count != state.planned_frames) return error.InvalidVideoGeometry;
     const embeddings = state.output orelse return error.InvalidVideoGeometry;
     state.output = null;
@@ -627,7 +648,7 @@ pub const PortableVideoFrames = struct {
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, projector: *ProjectorStore, frames: usize) !PortableVideoFrames {
         var result = try initMetadata(cb, allocator, &projector.gguf.parsed, frames);
         result.weights = ProjectorWeights.init(cb, allocator, projector.gguf, projector);
-        if (cb.kind() == .cuda and projector.diffusion_source) result.resample = .torchvision_bicubic;
+        if ((cb.kind() == .cuda and projector.diffusion_source) or result.weights.?.metalDiffusionSource()) result.resample = .torchvision_bicubic;
         return result;
     }
 
@@ -904,6 +925,7 @@ pub const ProjectorStore = struct {
     gguf: *tensor_store_mod.GgufStore,
     owns_gguf: bool = true,
     diffusion_source: bool = false,
+    diffusion_checkpoint: bool = false,
     /// Scalar clamp bounds per linear prefix, resolved on first use.
     clamp_specs: std.StringHashMapUnmanaged(ClampSpec) = .empty,
     clamp_mutex: std.atomic.Mutex = .unlocked,
@@ -918,6 +940,7 @@ pub const ProjectorStore = struct {
 
     pub fn openDiffusion(allocator: std.mem.Allocator, path: []const u8) !*ProjectorStore {
         const self = try open(allocator, path);
+        self.diffusion_checkpoint = true;
         self.diffusion_source = @import("diffusion_gemma_arithmetic.zig").cudaEnabled();
         return self;
     }
@@ -974,6 +997,11 @@ const ProjectorWeights = struct {
 
     fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, gguf: *tensor_store_mod.GgufStore, owner: ?*ProjectorStore) ProjectorWeights {
         return .{ .cb = cb, .allocator = allocator, .gguf = gguf, .owner = owner };
+    }
+
+    fn metalDiffusionSource(self: *const ProjectorWeights) bool {
+        return self.cb.kind() == .metal and self.owner != null and self.owner.?.diffusion_checkpoint and
+            @import("diffusion_gemma_mps_reference.zig").active();
     }
 
     fn diffusionSource(self: *const ProjectorWeights) bool {
@@ -1274,6 +1302,19 @@ pub fn diffusionSourceVisionWorkspace(source: *const ProjectorStore, video: bool
     const scores = try std.math.mul(usize, try std.math.mul(usize, rows, rows), cfg.head_count);
     const per_frame = try std.math.add(usize, try imageLayerScratchBytes(cfg, rows), try std.math.mul(usize, scores, @sizeOf(u16)));
     return std.math.mul(usize, per_frame, if (video) (ImageBatchOptions{}).max_batch else 1);
+}
+
+/// The MPS softmax stages the source and result on the host and binds a
+/// shared input and a graph output while the native score tensor is live.
+pub fn diffusionMpsAttentionStaging(source: *const ProjectorStore, image_geometry: ?Geometry) !struct { host: usize, device: usize } {
+    var cfg = try parseConfig(&source.gguf.parsed);
+    if (image_geometry == null) cfg.max_image_tokens = video_tokens_per_frame;
+    const rows = if (image_geometry) |g| try std.math.mul(usize, g.grid_x, g.grid_y) else cfg.maxPatchCount();
+    const frames = if (image_geometry != null) 1 else (ImageBatchOptions{}).max_batch;
+    const heads = try std.math.mul(usize, frames, cfg.head_count);
+    const scores = try std.math.mul(usize, heads, try std.math.mul(usize, rows, rows));
+    const bytes = try std.math.mul(usize, scores, 2 * @sizeOf(f32));
+    return .{ .host = bytes, .device = bytes };
 }
 
 pub fn imageInputGeometry(file: *const gguf_format.File, width: u32, height: u32) !Geometry {
@@ -4634,7 +4675,7 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
 
     // Group only our own frames. External frame owners keep their lifetime
     // boundary; stage diagnostics keep their synchronized per-layer behavior.
-    const can_group = cb.kind() == .metal and cfg.embedding_gemma2_f32_attention and
+    const can_group = cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
         !platform.env.getenvBool("TERMITE_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
@@ -4717,12 +4758,24 @@ fn encodePositionedBatchResidentInto(cb: *const ComputeBackend, allocator: std.m
     hidden_live = false;
     defer cb.free(standardized);
     try diffusionVisionTestStage(cb, allocator, store, "standardized", standardized);
-    const normed_pooled = try normalizeSpatialTensor(cb, allocator, standardized, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.layer_norm_eps, source_bf16);
+    const normed_pooled = if (store.metalDiffusionSource())
+        try @import("diffusion_gemma_vision.zig").normalize(cb, standardized, null, cfg.vision_hidden, cfg.layer_norm_eps)
+    else
+        try normalizeSpatialTensor(cb, allocator, standardized, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.layer_norm_eps, source_bf16);
     defer cb.free(normed_pooled);
     try diffusionVisionTestStage(cb, allocator, store, "normalized_pooled", normed_pooled);
 
     const projection_w = try projectorLinearWeightCt(cb, allocator, store, "mm.input_projection.weight", cfg.vision_hidden, cfg.text_hidden);
-    const projected = try projectSpatialTensor(cb, allocator, normed_pooled, projection_w, output, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.text_hidden, source_bf16);
+    const projected = if (store.metalDiffusionSource()) projected: {
+        const rows = batch * geometry.tokenCount();
+        const value = try @import("diffusion_gemma_arithmetic.zig").linear(cb, normed_pooled, projection_w, rows, cfg.vision_hidden, cfg.text_hidden);
+        if (output) |target| {
+            defer cb.free(value);
+            if (!try cb.copyRows2D(allocator, target, 0, value, 0, rows, cfg.text_hidden)) return error.SourceArithmeticUnavailable;
+            break :projected target;
+        }
+        break :projected value;
+    } else try projectSpatialTensor(cb, allocator, normed_pooled, projection_w, output, batch * geometry.tokenCount(), cfg.vision_hidden, cfg.text_hidden, source_bf16);
     errdefer if (output == null) cb.free(projected);
     try diffusionVisionTestStage(cb, allocator, store, "embeddings", projected);
     try projector_frame.finishWithActivationViews();
@@ -7476,8 +7529,8 @@ fn patchEmbedBatchTensor(
     geometry: Geometry,
     batch: usize,
 ) !CT {
-    if (store.diffusionSource()) {
-        if (comptime @import("build_options").enable_cuda)
+    if (store.diffusionSource() or store.metalDiffusionSource()) {
+        if (comptime @import("build_options").enable_cuda) if (store.diffusionSource())
             try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
         const rows = batch * geometry.grid_x * geometry.grid_y;
         const width = cfg.patch_size * cfg.patch_size * 3;
@@ -7842,8 +7895,8 @@ fn visionNorm(cb: *const ComputeBackend, cfg: Config, store: *ProjectorWeights, 
     if (visionFollowup(cb, store, cfg)) {
         if (residual) |res| if (try cb.rmsNormResidual(input, weight, res, cfg.vision_hidden, cfg.layer_norm_eps, 1, 1)) |out| return out;
     }
-    if (store.diffusionSource()) {
-        const normed = try @import("diffusion_gemma_arithmetic.zig").rmsNorm(cb, input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
+    if (store.diffusionSource() or store.metalDiffusionSource()) {
+        const normed = try @import("diffusion_gemma_vision.zig").normalize(cb, input, weight, cfg.vision_hidden, cfg.layer_norm_eps);
         if (residual) |res| {
             defer cb.free(normed);
             return publishSourceStoredTensor(cb, .bf16, try cb.add(res, normed));
@@ -7874,7 +7927,7 @@ fn encoderBlockBatch(
     // One owned command frame per vision layer amortizes dispatch/wait costs.
     // Existing active-frame owners retain their boundary. Runtime frame leases
     // keep freed producer buffers alive until completion or cancellation.
-    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and
+    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource() and
         !platform.env.getenvBool("TERMITE_METAL_DISABLE_GEMMA4_VISION_FRAMES"));
     defer frame.deinit();
     var profile = VisionProfile.init(cb, layer);
@@ -7930,7 +7983,7 @@ fn selfAttentionBatch(
     const total = batch * sequence;
     const head_dim = cfg.vision_hidden / cfg.head_count;
 
-    if (store.diffusionSource()) {
+    if (store.diffusionSource() or store.metalDiffusionSource()) {
         const source = @import("diffusion_gemma_vision.zig");
         var projected: [3]CT = undefined;
         var count: usize = 0;
@@ -8199,7 +8252,7 @@ fn feedForward(
     defer cb.free(up);
     try diffusionVisionLayerStage(cb, allocator, store, layer, "ffn_up", up);
 
-    const gated = if (store.diffusionSource()) source: {
+    const gated = if (store.diffusionSource() or store.metalDiffusionSource()) source: {
         const activated = try publishSourceStoredTensor(cb, .bf16, try cb.geluNew(gate));
         defer cb.free(activated);
         break :source try publishSourceStoredTensor(cb, .bf16, try cb.multiply(activated, up));
@@ -8238,7 +8291,7 @@ fn addPositionEmbeddingsTensor(cb: *const ComputeBackend, allocator: std.mem.All
 }
 
 fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, batch: usize) !CT {
-    if (store.diffusionSource()) {
+    if (store.diffusionSource() or store.metalDiffusionSource()) {
         const g = geometry;
         const rows = g.grid_x * g.grid_y;
         const offsets = try allocator.alloc(f32, rows * cfg.vision_hidden);
@@ -8499,7 +8552,8 @@ fn projectSpatialTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator,
 }
 
 fn prepareSpatialProjector(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, input: CT, cfg: Config, geometry: Geometry, batch: usize, source_bf16: bool, physical_rows: ?usize) !CT {
-    if (cb.vtable.spatialPoolPrepare != null) {
+    const metal_source = store.metalDiffusionSource();
+    if (cb.vtable.spatialPoolPrepare != null and (!metal_source or platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_SPARSE_POOL"))) {
         var bias: ?CT = null;
         var scale: ?CT = null;
         defer if (bias) |value| cb.free(value);
@@ -8515,7 +8569,37 @@ fn prepareSpatialProjector(cb: *const ComputeBackend, allocator: std.mem.Allocat
                 scale = try deviceResidentFromFloat32(cb, sc.?.data, &.{@intCast(cfg.vision_hidden)});
             }
         }
-        if (try cb.spatialPoolPrepare(input, bias, scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = if (source_bf16) .bf16_mean_scaled else .full_f32, .physical_rows = @intCast(physical_rows orelse 0), .batched_source_gemm = store.diffusionSource() and batch > 1 })) |result| return result;
+        if (try cb.spatialPoolPrepare(input, bias, scale, .{ .batch = @intCast(batch), .grid_x = @intCast(geometry.grid_x), .grid_y = @intCast(geometry.grid_y), .merge = @intCast(cfg.spatial_merge_size), .dim = @intCast(cfg.vision_hidden), .publication = if (source_bf16 or metal_source) .bf16_mean_scaled else .full_f32, .physical_rows = @intCast(physical_rows orelse 0), .batched_source_gemm = store.diffusionSource() and batch > 1 })) |result| return result;
+    }
+    if (metal_source) {
+        const tokens = geometry.tokenCount();
+        const patches = geometry.grid_x * geometry.grid_y;
+        const elements = try std.math.mul(usize, tokens, patches);
+        const coefficients = try allocator.alloc(f32, elements);
+        defer allocator.free(coefficients);
+        @memset(coefficients, 0);
+        const merge = cfg.spatial_merge_size;
+        const fraction = 1.0 / @as(f32, @floatFromInt(merge * merge));
+        for (0..patches) |patch| {
+            const row = (patch / geometry.grid_x / merge) * geometry.pooled_x + patch % geometry.grid_x / merge;
+            coefficients[row * patches + patch] = fraction;
+        }
+        const weight_shape = [_]i64{ @intCast(tokens), @intCast(patches) };
+        const weight = try deviceResidentFromFloat32(cb, coefficients, &.{ @intCast(tokens), @intCast(patches) });
+        defer cb.free(weight);
+        const input_shape = [_]i64{ @intCast(batch), @intCast(patches), @intCast(cfg.vision_hidden) };
+        const view = try cb.primReshape(input, &input_shape);
+        defer cb.free(view);
+        const batched = [_]i64{ @intCast(batch), weight_shape[0], weight_shape[1] };
+        const weights = try cb.primBroadcastInDim(weight, &batched, &.{ 1, 2 }, &weight_shape);
+        defer cb.free(weights);
+        const mean = try publishSourceStoredTensor(cb, .bf16, try cb.primDotGeneral(weights, view, &batched, &input_shape, &.{2}, &.{1}, &.{0}, &.{0}));
+        defer cb.free(mean);
+        const flat = try cb.primReshape(mean, &.{ @intCast(batch * tokens), @intCast(cfg.vision_hidden) });
+        defer cb.free(flat);
+        const scaled = (try cb.multiplyScalar(flat, @sqrt(@as(f32, @floatFromInt(cfg.vision_hidden))))) orelse return error.SourceArithmeticUnavailable;
+        defer cb.free(scaled);
+        return publishSourceStoredTensor(cb, .bf16, try standardizeSpatialTensor(cb, allocator, store, scaled, cfg));
     }
     // Never silently erase source eager-storage boundaries via the F32 fallback.
     if (source_bf16) return error.SourceArithmeticUnavailable;
@@ -8840,7 +8924,8 @@ fn linearNoBiasScalarClipped(
     silu_output: bool,
     segments: []const usize,
 ) !CT {
-    if (segments.len <= 1 and !audioHostOps().clamp and cb.vtable.clippedLinear != null) {
+    const metal_source = store.metalDiffusionSource();
+    if (!metal_source and segments.len <= 1 and !audioHostOps().clamp and cb.vtable.clippedLinear != null) {
         const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
         if (try cb.clippedLinear(input, weight, .{
             .rows = std.math.cast(u32, rows) orelse return error.InvalidTensorShape,
@@ -8862,7 +8947,10 @@ fn linearNoBiasScalarClipped(
     defer if (free_linear_input) cb.free(linear_input);
 
     const weight = try projectorLinearWeightCt(cb, allocator, store, weight_name, in_dim, out_dim);
-    const output = try linearNoBiasRows(cb, linear_input, weight, rows, in_dim, out_dim, segments);
+    const output = if (metal_source)
+        try @import("diffusion_gemma_mps_reference.zig").linear(cb, linear_input, weight, rows, in_dim, out_dim)
+    else
+        try linearNoBiasRows(cb, linear_input, weight, rows, in_dim, out_dim, segments);
     errdefer cb.free(output);
     if (silu_output) {
         if (!audioHostOps().clamp) if (try cb.clampSilu(output, spec.output_min, spec.output_max)) |fused| {

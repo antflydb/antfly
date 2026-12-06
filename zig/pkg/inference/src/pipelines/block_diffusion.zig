@@ -437,6 +437,7 @@ pub const TextRequest = struct {
     pub fn decodePass(self: *TextRequest, canvas: *const Tokens, temperature_value: f32, pass: *Pass) !void {
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
+        model.tracePhase("begin", "refine_logits");
         const logits = logits: {
             const soft = if (self.device_signal) |signal|
                 try self.weights.projectDeviceSignal(self.cb, signal, canvas_length, self.sink.control)
@@ -450,6 +451,10 @@ pub const TextRequest = struct {
         };
         var logits_live = true;
         defer if (logits_live) self.cb.free(logits);
+        if (self.cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) try self.cb.synchronize();
+        model.tracePhase("end", "refine_logits");
+        model.tracePhase("begin", "sample");
+        defer model.tracePhase("end", "sample");
         try self.check();
         const data = if (!self.device_sampling or self.sink.first_refinement != null) try self.cb.toFloat32(logits, self.allocator) else null;
         defer if (data) |values| self.allocator.free(values);

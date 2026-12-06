@@ -50,8 +50,9 @@ const MediaRequest = struct {
                 const source = projector orelse return error.MissingProjector;
                 self.video = bytes;
                 self.allowance = try video_pipeline.promptAllowance(a, bytes, control, null);
-                self.workspace = try media.videoWorkspace(source, kind == .cuda);
-                self.host = bytes.len;
+                const plan = try media.videoPlan(source, kind == .cuda);
+                self.workspace = plan.workspace;
+                self.host = bytes.len +| plan.host;
                 if (kind != .cuda) {
                     const reserved = try video_pipeline.reservationControlled(bytes, control);
                     self.host +|= reserved.host_bytes;
@@ -152,12 +153,14 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
     };
     return struct {
         const Self = @This();
+        const mps = @import("diffusion_gemma_mps_reference.zig");
         allocator: std.mem.Allocator,
         store: stores.TensorStore,
         memory: diffusion.CheckpointMemory,
         device: Device,
         bf16_upload_fallbacks: ?@import("../ops/cuda/mapped_readonly_bank.zig").UploadFallbacks = null,
         weights: diffusion.model.TextModel,
+        source_provider: ?mps.Provider = null,
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
         gate: std.atomic.Mutex = .unlocked,
@@ -195,6 +198,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 self.projector.?.gguf.tensorStore().preserveFileCacheOnDeinit();
             }
             errdefer if (self.projector) |source| source.close();
+            if (backend_kind == .metal) self.source_provider = try mps.Provider.openConfigured(a);
+            errdefer if (self.source_provider) |*provider| provider.close();
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
             return .{ .ptr = self, .vtable = &vtable };
         }
@@ -209,6 +214,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const reserved = @min(encoding.limit, try std.math.add(usize, prompt.len, prepared.allowance));
             var estimate = try self.memory.requestEstimate(cfg, reserved, std.mem.alignForward(usize, limit, diffusion.canvas_length));
             if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg);
+            if (self.source_provider != null) mps.reserveWorkspace(&estimate, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
             if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
             estimate.host_metadata_bytes +|= prepared.host;
             estimate.scratch_bytes +|= prepared.workspace;
@@ -220,6 +226,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer permit.deinit();
             try Scheduler.acquireSelected(&waiter, control);
             defer Scheduler.releaseGate(&waiter);
+            if (self.source_provider) |*provider| try provider.activate();
+            defer if (self.source_provider) |*provider| provider.deactivate();
             var controlled = sink;
             controlled.control = &control;
             var cb = self.device.computeBackend();
@@ -269,6 +277,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         fn close(ptr: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
             self.weights.deinit(&self.device.computeBackend());
+            if (self.source_provider) |*provider| provider.close();
             self.deinitDevice();
             if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(self.allocator);
             if (self.projector) |source| source.close();

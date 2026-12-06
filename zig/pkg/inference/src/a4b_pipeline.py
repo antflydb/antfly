@@ -257,12 +257,10 @@ async def benchmark(args):
         raise ValueError("suffix device KV requires a 1:29 image or video placement")
     device_kv_stages = getattr(args, "a4b_device_kv_stage", None) or []
     if device_kv_stages and (
-        image_paths
-        or video_paths
-        or len(set(device_kv_stages)) != len(device_kv_stages)
+        len(set(device_kv_stages)) != len(device_kv_stages)
         or any(not 0 < index < len(args.worker) for index in device_kv_stages)
     ):
-        raise ValueError("device KV requires distinct noninitial text stage indices")
+        raise ValueError("device KV requires distinct noninitial stage indices")
     streamed = {}
     for index, budget in getattr(args, "streamed_stage", None) or []:
         if index in streamed or not 0 <= index < len(args.worker) or budget < 1:
@@ -356,7 +354,9 @@ async def benchmark(args):
             if idx and share_media_prompt:
                 command.append("--a4b-stage-forwarded-prompt")
             if idx in device_kv_stages:
-                command.append("--a4b-text-device-kv")
+                command.append(
+                    "--a4b-media-device-kv" if media else "--a4b-text-device-kv"
+                )
             for name in MEMORY_LIMITS:
                 limit = getattr(args, name, None)
                 if limit is not None:
@@ -474,6 +474,7 @@ async def benchmark(args):
             proc.stdin.close()
         if any(await asyncio.gather(*(p.wait() for p in workers))):
             raise RuntimeError("a worker failed during shutdown")
+        workers_exited = time.monotonic()
         if traffic is not None:
             response["shard_boundary_traffic"] = traffic
             response["shard_worker_timings"] = [
@@ -497,10 +498,14 @@ async def benchmark(args):
             "media_sha256": media_digest,
             "share_media_prompt": share_media_prompt,
             "suffix_device_kv": suffix_device_kv,
-            "text_device_kv_stages": device_kv_stages,
+            "text_device_kv_stages": [] if media else device_kv_stages,
+            "media_device_kv_stages": device_kv_stages if media else [],
             "time_to_first_token_seconds": first_token - verified,
             "time_to_last_token_seconds": finished - verified,
-            "end_to_end_seconds": time.monotonic() - verified,
+            "end_to_end_seconds": workers_exited - verified,
+            "verify_through_worker_exit_seconds": workers_exited - started,
+            "ready_to_last_token_seconds": finished - ready,
+            "last_token_to_worker_exit_seconds": workers_exited - finished,
             "prefill_chunk": chunk,
             "prefill_read_ahead": args.prefill_read_ahead,
             "compress_prefill": compress_prefill,
@@ -672,7 +677,7 @@ def main():
         action="append",
         type=int,
         metavar="INDEX",
-        help="Use device KV on a resident noninitial Metal text stage (repeatable)",
+        help="Use device KV on this noninitial Metal stage (repeatable)",
     )
     add_media_stage_options(parser)
     parser.add_argument("--timeout", type=float)
@@ -769,7 +774,7 @@ def public_generate(argv):
         action="append",
         type=int,
         metavar="INDEX",
-        help="Use device KV on a resident noninitial Metal text stage (repeatable)",
+        help="Use device KV on this noninitial Metal stage (repeatable)",
     )
     parser.add_argument("--coordinator-worker", type=int)
     parser.add_argument("--worker-known-hosts")

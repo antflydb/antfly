@@ -2113,6 +2113,7 @@ typedef struct termite_metal_decode_runtime {
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
     BOOL grouped_flash_prefill;
+    BOOL paired_q4_prefill_schedule;
     BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
     BOOL a4b_concurrent_hazard_enabled;
@@ -7542,7 +7543,9 @@ TERMITE_METAL_ABI_DECLARE_TAGGED(conv2d_f32)
 // original argument names, buffer slots, types and execution builtins exactly.
 #define TERMITE_MSL_ABI_QUANT_LINEAR_SCALAR(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {"
 #define TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant termite_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
-#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant termite_metal_linear_params &p [[buffer(5)]], uint2 tid [[thread_position_in_grid]]) {"
+#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(Kernel, Extra) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant termite_metal_linear_params &p [[buffer(5)]], uint2 tid [[thread_position_in_grid]]" Extra ") {"
+#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_GRID(Kernel) TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(Kernel, ", uint2 grid [[threads_per_grid]]")
+#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR(Kernel) TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(Kernel, "")
 #define TERMITE_MSL_ABI_QUANT_PAIR_ACTIVATION_SIMD(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_gate [[buffer(1)]], device const uchar *weight_up [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], constant termite_metal_apply_activation_params &ap [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
 #define TERMITE_MSL_ABI_QUANT_PAIR_REDUCE(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_gate [[buffer(1)]], device const uchar *weight_up [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], constant termite_metal_apply_activation_params &ap [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
 #define TERMITE_MSL_ABI_QUANT_RHS_REDUCE(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device const float *rhs [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], constant termite_metal_apply_activation_params &ap [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
@@ -8486,7 +8489,11 @@ static NSString *termite_metal_tensor_program_source(void) {
     "for (uint dt = 0u; dt < 2u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, " Scale ", " Accumulator "); " Accumulator " = scaled; }"
 
 static NSString *termite_metal_shader_source(void) {
-    return [[[NSString stringWithUTF8String:antfly_msl_depthwise_source] stringByAppendingString:[NSString stringWithUTF8String:antfly_msl_masked_pool_source]] stringByAppendingString:@"#include <metal_stdlib>\n"
+    NSString *shared = [[NSString stringWithUTF8String:antfly_msl_depthwise_source] stringByAppendingString:[NSString stringWithUTF8String:antfly_msl_masked_pool_source]];
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_Q4_HALF_UNPACK"))) {
+        shared = [shared stringByAppendingString:@"\n#define ANTFLY_Q4_HALF_UNPACK 1\n"];
+    }
+    return [shared stringByAppendingString:@"#include <metal_stdlib>\n"
            "using namespace metal;\n"
            "#define TERMITE_FOR_UNROLL(x) _Pragma(\"clang loop unroll(full)\") for (x)\n"
            "struct termite_metal_linear_params { " TERMITE_METAL_LINEAR_FIELDS(TERMITE_METAL_PARAM_MSL, termite_metal_linear_params) "};\n"
@@ -8820,7 +8827,33 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end expert.projection.direct.1 family
            // tile-codegen:begin projection.direct.abi.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           TERMITE_MSL_ABI_QUANT_PAIR_SCALAR(termite_q4_0_pair_linear) "\n"
+           TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_GRID(termite_q4_0_pair_linear) "\n"
+           "    if (grid.y < p.rows) {\n"
+           "        const uint o = tid.x, r = 2u * tid.y;\n"
+           "        if (o >= p.out_dim || r >= p.rows) return;\n"
+           "        const uint second = min(r + 1u, p.rows - 1u);\n"
+           "        float2 acc_a = 0.0f, acc_b = 0.0f;\n"
+           "        for (uint b = 0; b < p.row_blocks; ++b) {\n"
+           "            const uint off = (o * p.row_blocks + b) * 18u;\n"
+           "            const float da = float(as_type<half>(ushort(ushort(weight_a[off]) | (ushort(weight_a[off + 1u]) << 8))));\n"
+           "            const float db = float(as_type<half>(ushort(ushort(weight_b[off]) | (ushort(weight_b[off + 1u]) << 8))));\n"
+           "            const device float *x = input + r * p.in_dim + b * 32u;\n"
+           "            const device float *y = input + second * p.in_dim + b * 32u;\n"
+           "            for (uint i = 0; i < 16u; ++i) {\n"
+           "                const uchar qa = weight_a[off + 2u + i], qb = weight_b[off + 2u + i];\n"
+           "                const float2 lo(x[i], y[i]), hi(x[i + 16u], y[i + 16u]);\n"
+           "                acc_a += lo * (da * float(int(qa & 15u) - 8)) + hi * (da * float(int(qa >> 4) - 8));\n"
+           "                acc_b += lo * (db * float(int(qb & 15u) - 8)) + hi * (db * float(int(qb >> 4) - 8));\n"
+           "            }\n"
+           "        }\n"
+           "        output_a[r * p.out_dim + o] = acc_a.x;\n"
+           "        output_b[r * p.out_dim + o] = acc_b.x;\n"
+           "        if (second != r) {\n"
+           "            output_a[second * p.out_dim + o] = acc_a.y;\n"
+           "            output_b[second * p.out_dim + o] = acc_b.y;\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
            "    uint o = tid.x; uint r = tid.y; if (o >= p.out_dim || r >= p.rows) return; uint row_offset = o * p.row_blocks * 18u; float acc_a = 0.0f; float acc_b = 0.0f;\n"
            "    for (uint b = 0; b < p.row_blocks; ++b) { uint off = row_offset + b * 18u; ushort bits_a = (ushort(weight_a[off + 1]) << 8) | ushort(weight_a[off]); ushort bits_b = (ushort(weight_b[off + 1]) << 8) | ushort(weight_b[off]); float d_a = float(as_type<half>(bits_a)); float d_b = float(as_type<half>(bits_b)); const device uchar *qs_a = weight_a + off + 2u; const device uchar *qs_b = weight_b + off + 2u; uint in_off = r * p.in_dim + b * 32u; for (uint i = 0; i < 16; ++i) { float x_lo = input[in_off + i]; float x_hi = input[in_off + 16u + i]; uchar packed_a = qs_a[i]; uchar packed_b = qs_b[i]; float lo_a = float(int(packed_a & 0x0Fu) - 8); float hi_a = float(int((packed_a >> 4) & 0x0Fu) - 8); float lo_b = float(int(packed_b & 0x0Fu) - 8); float hi_b = float(int((packed_b >> 4) & 0x0Fu) - 8); acc_a += x_lo * (d_a * lo_a) + x_hi * (d_a * hi_a); acc_b += x_lo * (d_b * lo_b) + x_hi * (d_b * hi_b); } }\n"
            "    output_a[r * p.out_dim + o] = acc_a;\n"
@@ -10487,6 +10520,15 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end quant_metal.q4_0_linear_r_ext4 family
            "struct termite_block_q4_0 { half d; uchar qs[16]; };\n"
            "inline void termite_dequantize_q4_0_4x4_half(device const termite_block_q4_0 *xb, short il, thread half4x4 &reg) {\n"
+           "#if defined(ANTFLY_Q4_HALF_UNPACK)\n"
+           "    const ushort shift = il ? 4u : 0u;\n"
+           "    device const packed_uchar4 *qs = reinterpret_cast<device const packed_uchar4 *>(xb->qs);\n"
+           "    for (ushort i = 0; i < 4; ++i) {\n"
+           "        const uchar4 packed = uchar4(qs[i]);\n"
+           "        const short4 centered = short4((packed >> shift) & uchar4(15u)) - short4(8);\n"
+           "        reg[i] = select(half4(centered) * xb->d, half4(0.0h), (centered == short4(0)) | bool4(xb->d == 0.0h));\n"
+           "    }\n"
+           "#else\n"
            "    device const ushort *qs = reinterpret_cast<device const ushort *>(&xb->qs[0]);\n"
            "    const float d1 = il ? (float(xb->d) / 16.0f) : float(xb->d);\n"
            "    const float d2 = d1 / 256.0f;\n"
@@ -10494,6 +10536,7 @@ static NSString *termite_metal_shader_source(void) {
            "    const ushort mask0 = il ? ushort(0x00F0) : ushort(0x000F);\n"
            "    const ushort mask1 = mask0 << 8;\n"
            "    for (short i = 0; i < 8; ++i) { reg[i / 2][2 * (i % 2) + 0] = half(d1 * float(qs[i] & mask0) + md); reg[i / 2][2 * (i % 2) + 1] = half(d2 * float(qs[i] & mask1) + md); }\n"
+           "#endif\n"
            "}\n"
            "struct termite_block_q8_0 { half d; char qs[32]; };\n"
            "inline void termite_dequantize_q8_0_4x4_half(device const termite_block_q8_0 *xb, short il, thread half4x4 &reg) {\n"
@@ -15911,6 +15954,17 @@ static NSString *termite_metal_shader_source(void) {
            "    uint channel=i%p.dim, row=i/p.dim, px=p.gx/p.merge, py=p.gy/p.merge;\n"
            "    uint batch=row/(px*py), y=(row/px)%py, x=row%px;\n"
            "    uint base=(batch*p.gx*p.gy+y*p.merge*p.gx+x*p.merge)*p.dim+channel;\n"
+           "    if ((p.flags & 2u) != 0u) {\n"
+           "        const float fraction = precise::divide(1.0f, float(p.merge * p.merge));\n"
+           "        float mean = 0.0f;\n"
+           "        for (uint dy = 0; dy < p.merge; ++dy)\n"
+           "            for (uint dx = 0; dx < p.merge; ++dx)\n"
+           "                mean = fma(input[base + (dy * p.gx + dx) * p.dim], fraction, mean);\n"
+           "        float value = float(bfloat(mean)) * p.factor;\n"
+           "        if (p.flags & 1u) value = (value - bias[channel]) * scale[channel];\n"
+           "        output[i] = float(bfloat(value));\n"
+           "        return;\n"
+           "    }\n"
            "    float sum=input[base];\n"
            "    for (uint dy=0; dy<p.merge; ++dy) for (uint dx=0; dx<p.merge; ++dx) if (dy || dx) sum=sum+input[base+(dy*p.gx+dx)*p.dim];\n"
            "    float value=sum*p.factor;\n"
@@ -23801,6 +23855,7 @@ int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *r
         }
     }
     runtime->grouped_flash_prefill = enable != 0;
+    runtime->paired_q4_prefill_schedule = enable != 0 && [runtime->device.name isEqualToString:@"Apple M4 Max"];
     const char *encoder_setting = getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS");
     runtime->separate_prefill_encoders = enable != 0 && (encoder_setting != NULL
         ? termite_metal_env_flag_enabled(encoder_setting)
@@ -27764,7 +27819,19 @@ static int termite_metal_encode_quant_matmul_generic_pair_on_encoder(
         NSUInteger thread_width = pipeline.maxTotalThreadsPerThreadgroup;
         if (thread_width == 0) thread_width = 32;
         if (thread_width > descriptor->out_dim && descriptor->out_dim > 0) thread_width = descriptor->out_dim;
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, descriptor->rows, 1), MTLSizeMake(thread_width, 1, 1));
+        MTLSize group = MTLSizeMake(thread_width, 1, 1);
+        NSUInteger dispatch_rows = descriptor->rows;
+        if (pipeline == runtime->q4_0_pair_pipeline && descriptor->rows >= 8) {
+            const char *group_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP");
+            const char *rows_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS");
+            if (thread_width >= 64 && (group_setting ? termite_metal_env_flag_enabled(group_setting) : runtime->paired_q4_prefill_schedule)) {
+                group = MTLSizeMake(8, 8, 1);
+            }
+            if (rows_setting ? termite_metal_env_flag_enabled(rows_setting) : runtime->paired_q4_prefill_schedule) {
+                dispatch_rows = (dispatch_rows + 1) / 2;
+            }
+        }
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, dispatch_rows, 1), group);
     } else {
         const size_t total = descriptor->rows * descriptor->out_dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(pipeline, total), 1, 1));
@@ -50933,6 +51000,7 @@ static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
     uint32_t kv_format,
     size_t q_slot,
     size_t k_slot,
+    size_t v_slot,
     id<MTLBuffer> input_buffer,
     size_t input_offset,
     size_t rows,
@@ -51572,6 +51640,7 @@ int antfly_metal_encode_quantized_qkv(
                     k_format,
                     q_slot,
                     k_slot,
+                    v_slot,
                     input_buffer,
                     input_offset,
                     rows,
@@ -52798,6 +52867,7 @@ static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
     uint32_t kv_format,
     size_t q_slot,
     size_t k_slot,
+    size_t v_slot,
     id<MTLBuffer> input_buffer,
     size_t input_offset,
     size_t rows,
@@ -52866,6 +52936,31 @@ static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
         .failure_code = q_failure_code,
     };
     if (termite_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &q_descriptor) != 0) return q_failure_code;
+
+    // Sliding attention shares the input activation across its K/V projections.
+    // Large prefill batches can use the same tiled Q4_0 GEMM selected for Q.
+    if (runtime->grouped_flash_prefill && kv_format == TERMITE_METAL_QUANT_FORMAT_Q4_0 &&
+        rows >= 64u && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_TILED_KV_PROJECTIONS"))) {
+        const termite_metal_quant_linear_slot_view *views[2] = { k_view, v_view };
+        id<MTLBuffer> outputs[2] = { k_output_buffer, v_output_buffer };
+        const size_t offsets[2] = { k_output_offset, v_output_offset };
+        for (size_t index = 0; index < 2; ++index) {
+            termite_metal_quant_matmul_descriptor projection = q_descriptor;
+            projection.slot = index == 0 ? k_slot : v_slot;
+            projection.format = kv_format;
+            projection.fallback_pipeline = views[index]->pipeline;
+            projection.weight_buffer = views[index]->weight_buffer;
+            projection.weight_offset = views[index]->weight_offset;
+            projection.output_buffer = outputs[index];
+            projection.output_offset = offsets[index];
+            projection.out_dim = kv_out_dim;
+            projection.values_per_block = views[index]->values_per_block;
+            projection.bytes_per_block = views[index]->bytes_per_block;
+            projection.failure_code = kv_failure_code;
+            if (termite_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &projection) != 0) return kv_failure_code;
+        }
+        return 0;
+    }
 
     termite_metal_quant_matmul_descriptor kv_descriptor = {
         .slot = k_slot,
@@ -52963,6 +53058,7 @@ int termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
             kv_format,
             q_slot,
             k_slot,
+            v_slot,
             input_buffer,
             0,
             rows,
@@ -53044,6 +53140,7 @@ static int termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slo
             kv_format,
             q_slot,
             k_slot,
+            v_slot,
             input_buffer,
             input_offset,
             rows,
@@ -64784,7 +64881,7 @@ int termite_metal_decode_runtime_norm_residual_device(
 typedef struct { uint32_t total, gx, gy, merge, dim, flags; float factor; } termite_spatial_pool_params;
 int termite_metal_decode_runtime_spatial_pool_prepare_device(
     termite_metal_decode_runtime *runtime, void *input, size_t input_offset,
-    size_t total, uint32_t gx, uint32_t gy, uint32_t merge, uint32_t dim,
+    size_t total, uint32_t source_bf16, uint32_t gx, uint32_t gy, uint32_t merge, uint32_t dim,
     void *bias, size_t bias_offset, void *scale, size_t scale_offset,
     void *output, size_t output_offset
 ) {
@@ -64799,7 +64896,8 @@ int termite_metal_decode_runtime_spatial_pool_prepare_device(
         { (__bridge id<MTLBuffer>)(scale ? scale : input), scale ? scale_offset : input_offset, dim*sizeof(float), false },
         { (__bridge id<MTLBuffer>)output, output_offset, total*sizeof(float), true },
     };
-    const termite_spatial_pool_params params = { (uint32_t)total, gx, gy, merge, dim, bias != NULL, sqrtf((float)dim)/(float)((uint64_t)merge*merge) };
+    const float factor = source_bf16 ? sqrtf((float)dim) : sqrtf((float)dim)/(float)((uint64_t)merge*merge);
+    const termite_spatial_pool_params params = { (uint32_t)total, gx, gy, merge, dim, (bias != NULL) | (source_bf16 ? 2u : 0u), factor };
     return termite_metal_decode_runtime_gemma4_audio_dispatch(runtime, runtime->spatial_pool_prepare_pipeline, bindings, 4, &params, sizeof(params), total, 0, 0, __func__);
 }
 

@@ -22857,7 +22857,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn spatialPoolPrepareOp(ctx: *anyopaque, input: CT, bias: ?CT, scale: ?CT, params: ops.SpatialPoolParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (params.publication != .full_f32) return null;
+        if (params.physical_rows != 0 or params.batched_source_gemm) return null;
         if (disableRuntimeElementwise()) return null;
         try params.validate();
         const x = denseDeviceF32(input) orelse return null;
@@ -22866,7 +22866,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const sc = if (scale) |value| denseDeviceF32(value) orelse return null else null;
         if ((b == null) != (sc == null)) return error.InvalidTensorShape;
         if (b) |value| if (value.elemCount() != params.dim or sc.?.elemCount() != params.dim) return error.InvalidTensorShape;
-        const result = (try metal_runtime.decoderRuntimeSpatialPoolPrepare(self.provider_impl, x, b, sc, params.batch, params.grid_x, params.grid_y, params.merge, params.dim)) orelse return null;
+        const result = (try metal_runtime.decoderRuntimeSpatialPoolPrepare(self.provider_impl, x, b, sc, params.batch, params.grid_x, params.grid_y, params.merge, params.dim, params.publication == .bf16_mean_scaled)) orelse return null;
         return self.takeTensor(result);
     }
 

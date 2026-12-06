@@ -22,6 +22,13 @@ const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const stores = @import("../models/tensor_store.zig");
 const weight_source = @import("../models/weight_source.zig");
 
+/// CLOCK_MONOTONIC markers for the quiet-host loader and refinement qualification.
+pub fn tracePhase(event: []const u8, name: []const u8) void {
+    const platform = @import("antfly_platform");
+    if (platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+        std.log.info("diffusion_phase ns={d} event={s} name={s}", .{ platform.time.monotonicNs(), event, name });
+}
+
 pub const SelfConditioning = struct {
     pre_norm: CT,
     gate: CT,
@@ -88,8 +95,8 @@ fn publishBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
 
 fn linearPublishedBf16(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
     const output = try arithmetic.linear(cb, input, weight, rows, width, columns);
-    // sourceLinear widens a BF16 cuBLAS result into its F32 destination.
-    if (arithmetic.cudaActive(cb)) return output;
+    // Both source providers return widened BF16 matrix results.
+    if (arithmetic.linearUsesBf16(cb)) return output;
     return publishBf16(cb, output);
 }
 
@@ -97,7 +104,7 @@ fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, 
     const pair = try arithmetic.linearPair(cb, normalized, gate, up, rows, width, intermediate);
     defer cb.free(pair.first);
     defer cb.free(pair.second);
-    if (arithmetic.cudaActive(cb)) return gatedGeluDown(cb, pair.first, pair.second, down, rows, width, intermediate);
+    if (arithmetic.linearUsesBf16(cb)) return gatedGeluDown(cb, pair.first, pair.second, down, rows, width, intermediate);
     const gate_bf16 = try roundBf16(cb, pair.first);
     defer cb.free(gate_bf16);
     const up_bf16 = try roundBf16(cb, pair.second);
@@ -106,15 +113,17 @@ fn gatedGeluProjection(cb: *const ops.ComputeBackend, normalized: CT, gate: CT, 
 }
 
 fn gatedGeluDown(cb: *const ops.ComputeBackend, gate: CT, up: CT, down: CT, rows: usize, width: usize, intermediate: usize) !CT {
-    const activated = try publishBf16(cb, try cb.geluNew(gate));
-    defer cb.free(activated);
-    const multiplied = try cb.multiply(activated, up);
-    defer cb.free(multiplied);
-    // Source projection packs its input to BF16 before the GEMM.
-    if (arithmetic.cudaActive(cb)) return arithmetic.linear(cb, multiplied, down, rows, intermediate, width);
-    const product = try roundBf16(cb, multiplied);
+    const product = try gatedGeluProduct(cb, gate, up);
     defer cb.free(product);
     return linearPublishedBf16(cb, product, down, rows, intermediate, width);
+}
+
+fn gatedGeluProduct(cb: *const ops.ComputeBackend, gate: CT, up: CT) !CT {
+    const activated = try publishBf16(cb, try cb.geluNew(gate));
+    defer cb.free(activated);
+    const product = try cb.multiply(activated, up);
+    // Source projection packs its input to BF16 before the GEMM.
+    return if (arithmetic.linearUsesBf16(cb)) product else publishBf16(cb, product);
 }
 
 pub fn cudaFullConditioning() bool {
@@ -136,14 +145,17 @@ pub fn cudaCompactProjection(name: []const u8) bool {
 }
 
 fn loadDeviceWeight(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, source: weight_source.WeightSource, name: []const u8, shape: []const i64) !CT {
+    tracePhase("begin", name);
+    defer tracePhase("end", name);
     var loaded = try source.getTensor(name);
+    tracePhase("read", name);
     defer loaded.deinit();
     if (!std.mem.eql(i64, shape, loaded.tensor.shape)) return error.InvalidTensorShape;
     if (@import("build_options").enable_cuda and cb.kind() == .cuda and shape.len == 2 and
         loaded.tensor.dtype == .bf16 and cudaCompactProjection(name))
     {
         const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        const bank = try compute.uploadBf16Bank(loaded.tensor.data, null);
+        const bank = try compute.uploadBf16Bank(loaded.tensor.data, null, null);
         defer cb.free(bank);
         return compute.bf16BankSlice(bank, 0, shape, .bf16);
     }
@@ -264,6 +276,8 @@ const ExpertMatrix = struct {
     rows: u32,
 
     fn init(cb: *const ops.ComputeBackend, store: stores.TensorStore, name: []const u8, columns: u32, rows: u32, experts: u32) !ExpertMatrix {
+        tracePhase("begin", name);
+        defer tracePhase("end", name);
         const gguf = store.ggufFile() orelse return error.InvalidCheckpoint;
         const t = @import("../gguf/tensor_catalog.zig").Catalog.init(gguf).find(name) orelse return error.TensorNotFound;
         if (!std.mem.eql(u64, t.dimensions, &.{ columns, rows, experts })) return error.InvalidTensorShape;
@@ -280,9 +294,21 @@ const ExpertMatrix = struct {
                 matrix.resident = try compute.tryMapBf16Bank(matrix.bytes, matrix.mapping.?, matrix.fd.?, matrix.file_offset);
                 std.log.info("diffusion CUDA BF16 expert source {s} storage={s} bytes={d}", .{ name, if (matrix.resident != null) "mapped" else "upload", matrix.bytes.len });
             }
-            if (matrix.resident == null) matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping);
+            if (matrix.resident == null) matrix.resident = try compute.uploadBf16Bank(matrix.bytes, matrix.mapping, matrix.fd);
         }
         return matrix;
+    }
+
+    fn linear(self: ExpertMatrix, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, input: CT, expert: usize, experts: usize, rows: usize) !CT {
+        if (mps_reference.active() and self.dtype == .known and self.dtype.known == .BF16) {
+            if (self.fd) |fd| {
+                const offset = try std.math.add(u64, self.file_offset, expert * @divExact(self.bytes.len, experts));
+                if (try mps_reference.linearFile(cb, input, fd, offset, rows, self.columns, self.rows)) |y| return y;
+            }
+        }
+        const weights = try self.projection(cb, allocator, expert, experts, 0, 1);
+        defer cb.free(weights);
+        return linearPublishedBf16(cb, input, weights, rows, self.columns, self.rows);
     }
 
     fn projection(self: ExpertMatrix, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, expert: usize, experts: usize, part: usize, parts: usize) !CT {
@@ -423,22 +449,20 @@ pub const RoutedExperts = struct {
     fn projectExpert(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, input: CT, expert: usize, rows: usize) !CT {
         const width = self.down.rows;
         const inner = self.down.columns;
-        const down = try self.down.projection(cb, allocator, expert, self.experts, 0, 1);
-        defer cb.free(down);
         if ((cb.kind() == .cuda or mps_reference.active()) and self.gate_up.dtype == .known and self.gate_up.dtype.known == .BF16) {
             // The GGUF stores one expert's gate rows immediately before its up rows.
-            const pair = pair: {
-                const weights = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 1);
-                defer cb.free(weights);
-                break :pair try linearPublishedBf16(cb, input, weights, rows, width, self.gate_up.rows);
-            };
+            const pair = try self.gate_up.linear(cb, allocator, input, expert, self.experts, rows);
             defer cb.free(pair);
             const gate = try cb.sliceLastDim(pair, 0, inner);
             defer cb.free(gate);
             const up = try cb.sliceLastDim(pair, inner, self.gate_up.rows);
             defer cb.free(up);
-            return gatedGeluDown(cb, gate, up, down, rows, width, inner);
+            const product = try gatedGeluProduct(cb, gate, up);
+            defer cb.free(product);
+            return self.down.linear(cb, allocator, product, expert, self.experts, rows);
         }
+        const down = try self.down.projection(cb, allocator, expert, self.experts, 0, 1);
+        defer cb.free(down);
         const gate = try self.gate_up.projection(cb, allocator, expert, self.experts, 0, 2);
         defer cb.free(gate);
         const up = try self.gate_up.projection(cb, allocator, expert, self.experts, 1, 2);
@@ -575,6 +599,14 @@ pub const RoutedExperts = struct {
     }
 
     fn mixGroupedRanks(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, grouped: CT, routes: ops.MoeRouteSelection, indices: []const usize) !CT {
+        if (@import("build_options").enable_cuda and cb.kind() == .cuda and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_EXPERT_MIX", arithmetic.qualifiedGroupedSource(cb))) {
+            if (try @import("../ops/cuda/cuda_compute.zig").gatherWeightedPairs8(cb, grouped, indices, routes.route_weights, routes.rows, self.down.rows)) |mixed| {
+                defer cb.free(mixed);
+                return self.normalizeMix(cb, mixed);
+            }
+        }
+        if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+            std.log.info("diffusion_broadcast caller=weighted_rank rows={d} width={d} calls={d}", .{ routes.rows, self.down.rows, routes.top_k });
         const positions = try allocator.alloc(i64, indices.len);
         defer allocator.free(positions);
         for (indices, 0..) |route, slot| positions[(route % 8) * routes.rows + route / 8] = @intCast(slot);
@@ -596,6 +628,10 @@ pub const RoutedExperts = struct {
         }
         const rounded = try roundBf16(cb, sum.?);
         defer cb.free(rounded);
+        return self.normalizeMix(cb, rounded);
+    }
+
+    fn normalizeMix(self: RoutedExperts, cb: *const ops.ComputeBackend, rounded: CT) !CT {
         const post = try arithmetic.rmsNorm(cb, rounded, self.post_norm, self.down.rows, self.epsilon);
         defer cb.free(post);
         return roundBf16(cb, post);
@@ -982,7 +1018,51 @@ pub const LayerFeedForward = struct {
     }
 };
 
+const RotaryTables = struct {
+    cos: CT,
+    sin: CT,
+
+    fn deinit(self: RotaryTables, cb: *const ops.ComputeBackend) void {
+        cb.free(self.sin);
+        cb.free(self.cos);
+    }
+};
+
+// A pass has one backend and one source arithmetic policy. Keep the two most
+// common table geometries separate so a full-attention layer can reuse its
+// coefficients after the intervening sliding layers.
+const PassRotaryTables = struct {
+    const Key = struct {
+        rows: usize,
+        offset: usize,
+        dim: u32,
+        rotary_dim: u32,
+        frequency_dim: u32,
+        theta: f32,
+        original_theta: f32,
+    };
+    const Entry = struct { key: Key, tables: RotaryTables };
+    entries: [2]?Entry = .{ null, null },
+
+    fn get(self: *PassRotaryTables, cb: *const ops.ComputeBackend, weights: DecoderAttentionWeights, rows: usize, offset: usize) !RotaryTables {
+        const key = Key{ .rows = rows, .offset = offset, .dim = weights.dim, .rotary_dim = weights.rotary_dim, .frequency_dim = weights.frequency_dim, .theta = weights.theta, .original_theta = weights.original_rope_theta };
+        const entry = &self.entries[@intFromBool(weights.sliding_window == 0)];
+        if (entry.*) |old| {
+            if (std.meta.eql(old.key, key)) return old.tables;
+        }
+        const tables = try weights.makeRotaryTables(cb, rows, offset);
+        if (entry.*) |old| old.tables.deinit(cb);
+        entry.* = .{ .key = key, .tables = tables };
+        return tables;
+    }
+
+    fn deinit(self: *PassRotaryTables, cb: *const ops.ComputeBackend) void {
+        for (self.entries) |entry| if (entry) |e| e.tables.deinit(cb);
+    }
+};
+
 pub const DecoderAttentionWeights = struct {
+    pass_rotary: ?*PassRotaryTables = null,
     allocator: std.mem.Allocator,
     q: CT,
     k: CT,
@@ -1039,12 +1119,7 @@ pub const DecoderAttentionWeights = struct {
         cb.free(self.q);
     }
 
-    fn normalizedRotary(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, input: CT, norm: CT, rows: usize, heads: usize, offset: usize) !CT {
-        const width = heads * self.dim;
-        const lanes = try cb.primReshape(input, &.{ @intCast(rows * heads), self.dim });
-        defer cb.free(lanes);
-        const scaled = try publishBf16(cb, try arithmetic.rmsNorm(cb, lanes, norm, self.dim, self.epsilon));
-        defer cb.free(scaled);
+    fn makeRotaryTables(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, rows: usize, offset: usize) !RotaryTables {
         // The reference stores cos/sin, each product, and the sum in BF16.
         // Global attention pairs the two physical head halves even when
         // only their leading quarter uses nonzero frequencies.
@@ -1056,7 +1131,8 @@ pub const DecoderAttentionWeights = struct {
         defer self.allocator.free(sin);
         const round = @import("antfly_tile").fexpr.roundBf16Value;
         const cuda_source = arithmetic.cudaActive(cb);
-        const registered = if (cuda_source)
+        const source_rotary = cuda_source or mps_reference.active();
+        const registered = if (source_rotary)
             @import("diffusion_gemma_rotary.zig").registeredFrequencies(self.original_rope_theta, self.frequency_dim, self.rotary_dim)
         else
             null;
@@ -1065,7 +1141,7 @@ pub const DecoderAttentionWeights = struct {
                 0
             else if (registered) |words|
                 @bitCast(words[lane])
-            else if (mps_reference.active() or cuda_source)
+            else if (source_rotary)
                 1 / @as(f32, @floatCast(std.math.pow(f64, self.original_rope_theta, @as(f64, @floatFromInt(2 * lane)) / @as(f64, @floatFromInt(self.frequency_dim)))))
             else
                 1 / std.math.pow(f32, self.theta, @as(f32, @floatFromInt(2 * lane)) / @as(f32, @floatFromInt(self.rotary_dim)));
@@ -1078,6 +1154,24 @@ pub const DecoderAttentionWeights = struct {
                 sin[lo] = -sin[lo + half];
             }
         }
+        const shape = [_]i32{ @intCast(rows), @intCast(self.dim) };
+        const cos_tensor = try cb.fromFloat32Shape(cos, &shape);
+        errdefer cb.free(cos_tensor);
+        return .{ .cos = cos_tensor, .sin = try cb.fromFloat32Shape(sin, &shape) };
+    }
+
+    fn normalizedRotary(self: DecoderAttentionWeights, cb: *const ops.ComputeBackend, input: CT, norm: CT, rows: usize, heads: usize, offset: usize) !CT {
+        const width = heads * self.dim;
+        const lanes = try cb.primReshape(input, &.{ @intCast(rows * heads), self.dim });
+        defer cb.free(lanes);
+        const scaled = try publishBf16(cb, try arithmetic.rmsNorm(cb, lanes, norm, self.dim, self.epsilon));
+        defer cb.free(scaled);
+        const tables = if (self.pass_rotary) |cache| try cache.get(cb, self, rows, offset) else try self.makeRotaryTables(cb, rows, offset);
+        defer if (self.pass_rotary == null) tables.deinit(cb);
+        if (@import("build_options").enable_cuda and arithmetic.cudaActive(cb) and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_FUSED_ROTARY_PRODUCTS")) {
+            if (try @import("../ops/cuda/cuda_compute.zig").rotaryTableProducts(cb, scaled, tables.cos, tables.sin, rows, heads, self.dim)) |out| return out;
+        }
+        const half = self.dim / 2;
         const table_shape = [_]i64{ @intCast(rows), self.dim };
         const shape = [_]i64{ @intCast(rows), @intCast(heads), self.dim };
         const lower = try cb.sliceLastDim(scaled, 0, half);
@@ -1089,9 +1183,7 @@ pub const DecoderAttentionWeights = struct {
         var products: [2]CT = undefined;
         var count: usize = 0;
         defer for (products[0..count]) |t| cb.free(t);
-        for ([_][]const f32{ cos, sin }, [_]CT{ scaled, swapped }) |table, input_lanes| {
-            const coefficients = try cb.fromFloat32Shape(table, &.{ @intCast(rows), @intCast(self.dim) });
-            defer cb.free(coefficients);
+        for ([_]CT{ tables.cos, tables.sin }, [_]CT{ scaled, swapped }) |coefficients, input_lanes| {
             const repeated = try cb.primBroadcastInDim(coefficients, &shape, &.{ 0, 2 }, &table_shape);
             defer cb.free(repeated);
             const values = try cb.primReshape(input_lanes, &shape);
@@ -1268,6 +1360,17 @@ pub const Layer = struct {
         defer cb.free(routed);
         const shared = try self.ffn.sharedBranch(cb, residual);
         defer cb.free(shared);
+        if (comptime @import("builtin").is_test) {
+            // Compare the first divergent layer with capture_layer_modules, using
+            // the original batch geometry and the actual encoder prefix cache.
+            if (@import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_CAPTURE_LAYER")) |selected| {
+                if (self.ffn.layer == try std.fmt.parseInt(usize, selected, 10)) {
+                    for ([_]CT{ input, attention, residual, logits, shared, routed }, [_][]const u8{ "input", "attention", "residual", "router_logits", "shared_output", "routed_output" }) |value, name| {
+                        try captureRefinementTensor(cb, value, side, self.ffn.layer, name);
+                    }
+                }
+            }
+        }
         const result = try self.ffn.finish(cb, residual, shared, routed, side);
         defer cb.free(result);
         return roundBf16(cb, result);
@@ -1412,10 +1515,17 @@ pub fn cudaBf16AttentionEnabled() bool {
 
 fn attentionProduct(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, q: [3]i64, k: [3]i64, values: bool) !CT {
     if (cb.kind() != .cuda or !cudaBf16AttentionEnabled()) return mps_reference.attentionDot(cb, lhs, rhs, q, k, values);
+    // Within a KV head, query heads occupy consecutive row blocks. A grouped
+    // GEMM can consume that existing layout for both QK and probability × V.
+    if (@import("antfly_platform").env.getenvBoolDefault("ANTFLY_DIFFUSIONGEMMA_CUDA_GROUPED_KV_GEMM", arithmetic.qualifiedGroupedSource(cb))) {
+        return (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = lhs, .rhs = rhs, .transpose_rhs = !values } })) orelse error.SourceArithmeticUnavailable;
+    }
     const groups = @divExact(q[0], k[0]);
     const lhs_dims = [3]i64{ q[0], q[1], if (values) k[1] else k[2] };
     const heads = try cb.primReshape(lhs, &lhs_dims);
     defer cb.free(heads);
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+        std.log.info("diffusion_broadcast caller=grouped_kv heads={d} keys={d} dim={d}", .{ q[0], k[1], k[2] });
     const repeated = try cb.primBroadcastInDim(rhs, &.{ k[0], groups, k[1], k[2] }, &.{ 0, 2, 3 }, &k);
     defer cb.free(repeated);
     const rhs_dims = [3]i64{ q[0], k[1], k[2] };
@@ -1583,6 +1693,9 @@ fn checkOnDevice(fixture: []const u8, comptime compare: anytype) !void {
         defer store.lazy_weights.deinit(allocator);
         var compute = try metal.MetalCompute.init(allocator, &store, null);
         defer compute.deinit();
+        var provider = if (mps_reference.configuredPath()) |path| try mps_reference.Provider.open(allocator, path) else null;
+        defer if (provider) |*p| p.close();
+        if (provider) |*p| try p.activate();
         try compare(&compute.computeBackend(), fixture);
     } else return error.SkipZigTest;
 }
@@ -2115,7 +2228,24 @@ pub const TextModel = struct {
         if (cond_gate.dimensions.len != 2) return error.InvalidTensorShape;
         const inner = std.math.cast(u32, cond_gate.dimensions[1]) orelse return error.InvalidTensorShape;
         const source = (try store.weightSource()) orelse return error.InvalidCheckpoint;
-        const embedding = try loadDeviceWeight(cb, allocator, source, "token_embd.weight", &.{ actual_cfg.vocab_size, cfg.hidden_size });
+        const embedding_shape = [_]i64{ actual_cfg.vocab_size, cfg.hidden_size };
+        const embedding = embedding: {
+            tracePhase("begin", "tied_embedding");
+            defer tracePhase("end", "tied_embedding");
+            if (@import("build_options").enable_cuda and cb.kind() == .cuda and cudaFullConditioning() and
+                table.tensor_type == .known and table.tensor_type.known == .BF16 and
+                @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_DIRECT_EMBEDDING_READ"))
+            {
+                if (store.primaryGgufMapping()) |primary| {
+                    const byte_count = @import("../gguf/tensor_types.zig").byteLen(table.tensor_type, table.dimensions) orelse return error.InvalidTensorShape;
+                    const end = try std.math.add(u64, table.data_offset, byte_count);
+                    if (end > primary.bytes.len) return error.InvalidCheckpoint;
+                    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+                    if (try compute.tryReadManagedBf16Weight(primary.fd, table.data_offset, &embedding_shape)) |resident| break :embedding resident;
+                }
+            }
+            break :embedding try loadDeviceWeight(cb, allocator, source, "token_embd.weight", &embedding_shape);
+        };
         errdefer cb.free(embedding);
         const norm = try loadDeviceWeight(cb, allocator, source, "output_norm.weight", &.{cfg.hidden_size});
         errdefer cb.free(norm);
@@ -2298,11 +2428,20 @@ pub const TextModel = struct {
         defer self.allocator.free(next);
         @memset(next, .{});
         defer for (next) |*entry| entry.deinit(cb);
-        for (self.layers, cache, next, 0..) |layer, previous, *pending, i| {
+        var rotary: PassRotaryTables = .{};
+        defer rotary.deinit(cb);
+        const reuse_rotary = cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REUSE_ROTARY_TABLES");
+        for (self.layers, cache, next, 0..) |stored_layer, previous, *pending, i| {
+            var layer = stored_layer;
+            if (reuse_rotary) layer.attention.pass_rotary = &rotary;
             if (previous.positions != cache[0].positions) return error.InvalidCheckpoint;
             pending.positions = previous.positions;
             if (previous.prefix) |p| pending.prefix = try p.suffix(cb, (try p.shape(cb))[1]);
             const output = try layer.forwardWithVision(cb, hidden, pending, .encoder, control, spans);
+            if (i == 0 and cache[0].positions == 0 and cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES")) {
+                try cb.synchronize();
+                tracePhase("mark", "first_prompt_gpu_layer_complete");
+            }
             cb.free(hidden);
             hidden = output;
             if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .encoder, i);
@@ -2320,7 +2459,12 @@ pub const TextModel = struct {
         defer cb.free(conditioned);
         var hidden = try roundBf16(cb, conditioned);
         defer cb.free(hidden);
-        for (self.layers, cache, 0..) |layer, *entry, i| {
+        var rotary: PassRotaryTables = .{};
+        defer rotary.deinit(cb);
+        const reuse_rotary = cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REUSE_ROTARY_TABLES");
+        for (self.layers, cache, 0..) |stored_layer, *entry, i| {
+            var layer = stored_layer;
+            if (reuse_rotary) layer.attention.pass_rotary = &rotary;
             if (entry.positions != cache[0].positions or entry.prefix == null) return error.InvalidCheckpoint;
             const output = try layer.forward(cb, hidden, entry, .decoder, control);
             cb.free(hidden);
@@ -2349,9 +2493,13 @@ pub const TextModel = struct {
 };
 
 fn captureRefinementLayer(cb: *const ops.ComputeBackend, hidden: CT, side: LayerFeedForward.Side, index: usize) !void {
+    return captureRefinementTensor(cb, hidden, side, index, "");
+}
+
+fn captureRefinementTensor(cb: *const ops.ComputeBackend, hidden: CT, side: LayerFeedForward.Side, index: usize, name: []const u8) !void {
     const directory = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEST_LAYER_DUMP") orelse return;
     const allocator = std.testing.allocator;
-    const path = try std.fmt.allocPrint(allocator, "{s}/{s}-{d:0>2}.f32", .{ directory, @tagName(side), index });
+    const path = try std.fmt.allocPrint(allocator, "{s}/{s}-{d:0>2}{s}{s}.f32", .{ directory, @tagName(side), index, if (name.len > 0) "-" else "", name });
     defer allocator.free(path);
     const values = try cb.toFloat32(hidden, allocator);
     defer allocator.free(values);
@@ -2359,13 +2507,6 @@ fn captureRefinementLayer(cb: *const ops.ComputeBackend, hidden: CT, side: Layer
 }
 
 fn compareFirstTextRefinement(cb: *const ops.ComputeBackend, fixture: []const u8) !void {
-    const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_MPS_REFERENCE");
-    var provider = if (path) |library| selected: {
-        if (cb.kind() != .metal) return error.UnsupportedBackend;
-        break :selected try mps_reference.Provider.open(std.testing.allocator, library);
-    } else null;
-    defer if (provider) |*loaded| loaded.close();
-    if (provider) |*loaded| try loaded.activate();
     try compareCheckpointRefinement(cb, fixture, null);
 }
 

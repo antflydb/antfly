@@ -30,6 +30,19 @@ pub fn cudaActive(cb: *const ops.ComputeBackend) bool {
     return cb.kind() == .cuda and cudaEnabled();
 }
 
+/// Exact compact attention and eight-rank reduction were qualified on SM121.
+pub fn qualifiedGroupedSource(cb: *const ops.ComputeBackend) bool {
+    if (comptime !@import("build_options").enable_cuda) return false;
+    if (!cudaActive(cb)) return false;
+    const device: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return device.ctx.info.compute_major == 12 and device.ctx.info.compute_minor == 1;
+}
+
+/// Both providers round operands to BF16 and widen an already rounded BF16 result.
+pub fn linearUsesBf16(cb: *const ops.ComputeBackend) bool {
+    return cudaActive(cb) or (cb.kind() == .metal and mps.active());
+}
+
 pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
     if (!cudaActive(cb)) return mps.linear(cb, input, weight, rows, width, columns);
     return (try cb.tryBf16SourceOperation(&.{ .linear = .{

@@ -30,9 +30,14 @@ pub fn projectorMemory(source: *projector.ProjectorStore) !struct { host: usize,
     return .{ .host = mapped.len, .backend = backend_bytes };
 }
 
-pub fn videoWorkspace(source: *projector.ProjectorStore, cuda: bool) !usize {
-    if (cuda and source.diffusion_source) return projector.diffusionSourceVisionWorkspace(source, true);
-    return projector.videoProjectionWorkspace(&source.gguf.parsed);
+pub fn videoPlan(source: *projector.ProjectorStore, cuda: bool) !struct { host: usize, workspace: usize } {
+    if (cuda and source.diffusion_source) return .{ .host = 0, .workspace = try projector.diffusionSourceVisionWorkspace(source, true) };
+    const workspace = try projector.videoProjectionWorkspace(&source.gguf.parsed);
+    if (!cuda and @import("../architectures/diffusion_gemma_mps_reference.zig").configuredPath() != null) {
+        const staging = try projector.diffusionMpsAttentionStaging(source, null);
+        return .{ .host = staging.host, .workspace = workspace +| staging.device };
+    }
+    return .{ .host = 0, .workspace = workspace };
 }
 
 /// Includes the encoded image, decoded RGBA, model-sized F32 pixels and device projection workspace.
@@ -40,10 +45,14 @@ pub fn imagePlan(source: *projector.ProjectorStore, bytes: []const u8, cuda: boo
     const file = &source.gguf.parsed;
     const info = try @import("image.zig").inspectEncodedForInference(bytes, null);
     const shape = try projector.imageInputGeometry(file, @intCast(info.width), @intCast(info.height));
+    const staging = if (!cuda and @import("../architectures/diffusion_gemma_mps_reference.zig").configuredPath() != null)
+        try projector.diffusionMpsAttentionStaging(source, shape)
+    else
+        null;
     return .{
         .tokens = shape.tokenCount(),
-        .host = bytes.len +| @as(usize, info.width) *| info.height *| 4 +| shape.width *| shape.height *| 12,
-        .workspace = if (cuda and source.diffusion_source) try projector.diffusionSourceVisionWorkspace(source, false) else try projector.imageTensorWorkspace(file, shape.width, shape.height, 1),
+        .host = bytes.len +| @as(usize, info.width) *| info.height *| 4 +| shape.width *| shape.height *| 12 +| (if (staging) |s| s.host else 0),
+        .workspace = if (cuda and source.diffusion_source) try projector.diffusionSourceVisionWorkspace(source, false) else (try projector.imageTensorWorkspace(file, shape.width, shape.height, 1)) +| (if (staging) |s| s.device else 0),
     };
 }
 

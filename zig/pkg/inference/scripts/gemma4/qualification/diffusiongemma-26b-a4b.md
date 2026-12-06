@@ -21,6 +21,9 @@ On the same v12 executable with pass fingerprint tracing enabled, three rotating
 
 At 45/512 with the direct loader, median loaded time over two untraced runs was 13.958 s with the original reduction and expanded KV, 12.861 s with only fused expert reduction, 13.321 s with only compact grouped KV, and 12.166 s with both. Each combination separately matched all 67,108,864 reference logits, all 29 pass fingerprints, both commits and all 512 native IDs. [Paired screening receipts](diffusiongemma-gb10-expert-read-controls.json)
 
+In separate Nsight Systems runs, the two changes together reduced GPU kernel launches from 297,835 to 259,705. Primitive broadcasts fell from 13,080 launches taking 2.089 s to 3,780 taking 0.587 s. Fused reduction alone removed all 7,200 broadcasts with 2,816 thread blocks. Summed kernel time fell from 13.049 to 10.981 s. The untraced runs above measure the effect on loaded wall time. [Four kernel profiles](diffusiongemma-gb10-refinement-kernel-profiles.json)
+
+Five alternating fresh-process pairs with direct reads and both arithmetic changes preserved all 512 native IDs. Antfly took a median 66.317 s fresh, 11.897 s loaded and 58.301 s to first commit. The pinned fork took 20.298, 9.838 and 14.712 s. Native fresh time ranged from 31.837 to 72.446 s. Peak process RSS reached roughly 50 GB native and 4.9 GB in the fork. The receipts include Linux storage reads and pre-run memory pressure for each pair. [All five pairs](diffusiongemma-gb10-direct-combined-five-pairs.csv)
 
 ## Reference refinements
 

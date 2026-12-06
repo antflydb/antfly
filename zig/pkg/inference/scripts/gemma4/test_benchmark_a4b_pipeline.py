@@ -70,6 +70,8 @@ for flag, value in [('--backend-budget-mb','20480'),('--combined-budget-mb','409
     assert args[args.index(flag) + 1] == value
 if '--a4b-text-device-kv' in args:
     assert lo == 1 and hi == 15 and '--video' not in args and '--image' not in args
+if '--a4b-media-device-kv' in args:
+    assert lo == 1 and hi == 15 and '--video' in args
 raw = '--raw-prompt' in args
 assert args[1] == 'generate' and '--disable-thinking' in args
 if '--image' in args or '--video' in args:
@@ -173,6 +175,14 @@ w.flush()
                     "stop",
                     "猫",
                 ),
+                (
+                    "video-device-kv",
+                    9,
+                    ["--video", str(model), "--a4b-device-kv-stage", "1"],
+                    [0, 1, 2],
+                    "stop",
+                    "猫",
+                ),
                 ("first-eos", 9, ["--raw-prompt"], [], "stop", ""),
                 ("eos-at-limit", 4, [], [0, 1, 2], "stop", "猫"),
                 ("one-token", 1, [], [0], "length", "\ufffd"),
@@ -199,6 +209,16 @@ w.flush()
                     self.assertEqual(result["token_ids"], ids)
                     self.assertEqual(
                         result["share_media_prompt"], "--share-media-prompt" in extra
+                    )
+                    self.assertAlmostEqual(
+                        result["verify_through_worker_exit_seconds"],
+                        result["verify_seconds"] + result["end_to_end_seconds"],
+                    )
+                    self.assertAlmostEqual(
+                        result["end_to_end_seconds"],
+                        result["startup_seconds"]
+                        + result["ready_to_last_token_seconds"]
+                        + result["last_token_to_worker_exit_seconds"],
                     )
                     traffic = result["shard_boundary_traffic"]
                     self.assertEqual(len(traffic), 3)
@@ -229,7 +249,13 @@ w.flush()
                     self.assertEqual(result["finish_reason"], reason)
                     self.assertEqual(
                         result["text_device_kv_stages"],
-                        [1] if "--a4b-device-kv-stage" in extra else [],
+                        [1]
+                        if "--a4b-device-kv-stage" in extra and "--video" not in extra
+                        else [],
+                    )
+                    self.assertEqual(
+                        result["media_device_kv_stages"],
+                        [1] if name == "video-device-kv" else [],
                     )
                     self.assertIn("token_ids:", proc.stderr)
 

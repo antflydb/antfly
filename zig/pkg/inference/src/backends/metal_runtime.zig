@@ -10976,15 +10976,15 @@ pub fn decoderRuntimeAudioFrontend(self: anytype, input: MetalTensor, auxiliary:
 }
 extern fn antfly_metal_audio_frontend(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, aux: ?*anyopaque, aux_offset: usize, params: *const @import("../ops/ops.zig").AudioFrontendParams, output: ?*anyopaque, output_offset: usize) c_int;
 
-pub fn decoderRuntimeSpatialPoolPrepare(self: anytype, input: MetalTensor, bias: ?MetalTensor, scale: ?MetalTensor, batch: u32, gx: u32, gy: u32, merge: u32, dim: u32) !?MetalTensor {
+pub fn decoderRuntimeSpatialPoolPrepare(self: anytype, input: MetalTensor, bias: ?MetalTensor, scale: ?MetalTensor, batch: u32, gx: u32, gy: u32, merge: u32, dim: u32, source_bf16: bool) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     const rows = @as(usize, batch) * (gx / merge) * (gy / merge);
     var output = try MetalTensor.deviceAllocate(runtime, rows * dim * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(dim) });
     errdefer output.deinit();
-    const rc = termite_metal_decode_runtime_spatial_pool_prepare_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows * dim, gx, gy, merge, dim, if (bias) |b| b.deviceHandle() else null, if (bias) |b| b.deviceByteOffset() else 0, if (scale) |s| s.deviceHandle() else null, if (scale) |s| s.deviceByteOffset() else 0, output.deviceHandle(), output.deviceByteOffset());
+    const rc = termite_metal_decode_runtime_spatial_pool_prepare_device(runtime, input.deviceHandle(), input.deviceByteOffset(), rows * dim, @intFromBool(source_bf16), gx, gy, merge, dim, if (bias) |b| b.deviceHandle() else null, if (bias) |b| b.deviceByteOffset() else 0, if (scale) |s| s.deviceHandle() else null, if (scale) |s| s.deviceByteOffset() else 0, output.deviceHandle(), output.deviceByteOffset());
     return finishDeviceOutput(&output, rc);
 }
-pub extern fn termite_metal_decode_runtime_spatial_pool_prepare_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, gx: u32, gy: u32, merge: u32, dim: u32, bias: ?*anyopaque, bias_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
+pub extern fn termite_metal_decode_runtime_spatial_pool_prepare_device(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, total: usize, source_bf16: u32, gx: u32, gy: u32, merge: u32, dim: u32, bias: ?*anyopaque, bias_offset: usize, scale: ?*anyopaque, scale_offset: usize, output: ?*anyopaque, output_offset: usize) c_int;
 
 pub fn decoderRuntimeClampSilu(self: anytype, input: MetalTensor, min_value: ?f32, max_value: ?f32) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;

@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Gemma 4 axial vision attention in the DiffusionGemma CUDA reference mode.
+//! Gemma 4 axial vision attention in the DiffusionGemma source arithmetic mode.
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const arithmetic = @import("diffusion_gemma_arithmetic.zig");
@@ -28,10 +28,17 @@ fn publish(cb: *const ops.ComputeBackend, owned: CT) !CT {
     return rounded;
 }
 
+/// The vision tower consumes the published BF16 norm in its rotary and
+/// residual arithmetic. Metal's norm primitive returns an F32 tensor.
+pub fn normalize(cb: *const ops.ComputeBackend, input: CT, weight: ?CT, width: usize, eps: f32) !CT {
+    const normed = if (weight) |w| try arithmetic.rmsNorm(cb, input, w, width, eps) else (try arithmetic.rmsNormBare(cb, input, width, eps)) orelse return error.SourceArithmeticUnavailable;
+    return if (cb.kind() == .metal) publish(cb, normed) else normed;
+}
+
 pub fn normalizeHeads(cb: *const ops.ComputeBackend, input: CT, weight: ?CT, rows: usize, heads: usize, dim: usize, eps: f32) !CT {
     const chunks = try cb.primReshape(input, &.{ @intCast(rows * heads), @intCast(dim) });
     defer cb.free(chunks);
-    return if (weight) |w| arithmetic.rmsNorm(cb, chunks, w, dim, eps) else (try arithmetic.rmsNormBare(cb, chunks, dim, eps)) orelse error.SourceArithmeticUnavailable;
+    return normalize(cb, chunks, weight, dim, eps);
 }
 
 pub fn rotate(cb: *const ops.ComputeBackend, a: std.mem.Allocator, normed: CT, grid_x: usize, grid_y: usize, batch: usize, heads: usize, dim: usize, theta: f32) !CT {
@@ -137,29 +144,40 @@ pub fn attend(cb: *const ops.ComputeBackend, a: std.mem.Allocator, query: CT, ke
     if (physical < sequence) return error.InvalidShape;
     // Both physical axes and the full head batch select the source BF16 GEMM
     // schedule. Changing only the last query tile can first diverge in layer 12.
-    const q = try paddedHeads(cb, a, query, batch, sequence, physical, heads, dim);
+    const mps = @import("diffusion_gemma_mps_reference.zig");
+    // MPS score and value products can use compact rows. The softmax
+    // reduction must retain the reference key width for source arithmetic.
+    const metal_source = cb.kind() == .metal and mps.active();
+    const physical_mps = metal_source and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION");
+    const extent = if (metal_source) sequence else physical;
+    const operand_shape = [3]i64{ @intCast(batch * heads), @intCast(extent), @intCast(dim) };
+    const q = try paddedHeads(cb, a, query, batch, sequence, extent, heads, dim);
     defer cb.free(q);
-    const k = try paddedHeads(cb, a, key, batch, sequence, physical, heads, dim);
+    const k = try paddedHeads(cb, a, key, batch, sequence, extent, heads, dim);
     defer cb.free(k);
-    const v = try paddedHeads(cb, a, value, batch, sequence, physical, heads, dim);
+    const v = try paddedHeads(cb, a, value, batch, sequence, extent, heads, dim);
     defer cb.free(v);
-    const mask = try keyPadding(cb, a, sequence, physical);
+    const mask = if (metal_source) null else try keyPadding(cb, a, sequence, extent);
     defer if (mask) |t| cb.free(t);
     try cb.checkExecutionControl();
-    const probs = try scoreProbabilities(cb, q, k, mask, batch * heads * physical, physical);
+    const probs = if (metal_source) probabilities: {
+        const scores = try mps.attentionDot(cb, q, k, operand_shape, operand_shape, false);
+        defer cb.free(scores);
+        break :probabilities try mps.softmaxPaddedWidth(cb, scores, extent, operand_shape[0], operand_shape[1], if (physical_mps) physical else extent);
+    } else try scoreProbabilities(cb, q, k, mask, batch * heads * extent, extent);
     defer cb.free(probs);
-    const mixed = (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
+    const mixed = if (metal_source) try mps.attentionDot(cb, probs, v, .{ operand_shape[0], operand_shape[1], operand_shape[1] }, operand_shape, true) else (try cb.tryBf16SourceOperation(&.{ .batched_matmul = .{ .lhs = probs, .rhs = v, .transpose_rhs = false } })) orelse return error.SourceArithmeticUnavailable;
     defer cb.free(mixed);
-    const shape = [_]i64{ @intCast(batch), @intCast(heads), @intCast(physical), @intCast(dim) };
+    const shape = [_]i64{ @intCast(batch), @intCast(heads), @intCast(extent), @intCast(dim) };
     const separated = try cb.primReshape(mixed, &shape);
     defer cb.free(separated);
     const transposed = try cb.primTranspose(separated, &.{ 0, 2, 1, 3 }, &shape);
     defer cb.free(transposed);
-    const rows = try cb.primReshape(transposed, &.{ @intCast(batch * physical), @intCast(heads * dim) });
-    if (sequence == physical) return rows;
+    const rows = try cb.primReshape(transposed, &.{ @intCast(batch * extent), @intCast(heads * dim) });
+    if (sequence == extent) return rows;
     defer cb.free(rows);
     const result = (try cb.allocUninitF32Shape(&.{ @intCast(batch * sequence), @intCast(heads * dim) })) orelse return error.SourceArithmeticUnavailable;
     errdefer cb.free(result);
-    for (0..batch) |b| if (!try cb.copyRows2D(a, result, b * sequence, rows, b * physical, sequence, heads * dim)) return error.SourceArithmeticUnavailable;
+    for (0..batch) |b| if (!try cb.copyRows2D(a, result, b * sequence, rows, b * extent, sequence, heads * dim)) return error.SourceArithmeticUnavailable;
     return result;
 }
