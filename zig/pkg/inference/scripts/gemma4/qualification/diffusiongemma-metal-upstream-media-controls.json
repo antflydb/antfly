@@ -1386,5 +1386,896 @@
       "mixed": 218909952,
       "mixed_differences": 0
     }
+  },
+  "dynamic_cache_reference": {
+    "invoice_first_pass_vs_previous_mps": {
+      "words": 67108864,
+      "different": 0
+    },
+    "long_text": {
+      "prompt_ids": 1098,
+      "canvas_ids": 256,
+      "source": "Wolfspider-built Metal source-vision generation binary on M4 Max. Over-window oracle uses upstream per-layer masks and DynamicCache.",
+      "comparison": {
+        "positions": 256,
+        "logits": 67108864,
+        "argmax_matches": 253,
+        "different_elements": 66960446,
+        "max_abs": 13.479100704193115,
+        "relative_l2": 0.23099995296002782
+      }
+    }
+  },
+  "wolfspider_build_raw_media_fixed": {
+    "invoice": {
+      "case": "invoice",
+      "exact_words": 550425,
+      "relative_l2": 0.09503106017107914,
+      "argmax_matches": 256,
+      "words": 67108864,
+      "wall_s": 178.93458829100018,
+      "answer": "The invoice number is 12345.",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10335473904,
+        "peak_process_rss_bytes": 5656084480,
+        "model_dir": "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-a4b-comparison/.benchmark-results/diffusiongemma/goal-full-media-model",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 287,
+        "output_tokens": 15,
+        "committed_blocks": 1,
+        "decoder_passes": 2,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 37088779000,
+        "media_projection_ns": 21964781000,
+        "prompt_prefill_ns": 44597029000,
+        "refinement_ns": 96728600000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 141333919000,
+        "total_ns": 178422698000,
+        "first_commit_ns": 178415329000,
+        "first_visible_ns": 178421982000
+      },
+      "asset_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+      "exe_sha256": "0ca6bee374155cfdea910c0c7a32b37621442688c5f3f2a3eb698a1ac54c2227"
+    },
+    "forward": {
+      "case": "forward",
+      "exact_words": 144058,
+      "relative_l2": 0.2061471783948771,
+      "argmax_matches": 253,
+      "words": 67108864,
+      "wall_s": 561.7803051660001,
+      "answer": "The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10347368688,
+        "peak_process_rss_bytes": 3423846400,
+        "model_dir": "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-a4b-comparison/.benchmark-results/diffusiongemma/goal-full-media-model",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 307,
+        "output_tokens": 27,
+        "committed_blocks": 1,
+        "decoder_passes": 4,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 52677974000,
+        "media_projection_ns": 21984662000,
+        "prompt_prefill_ns": 48027894000,
+        "refinement_ns": 460194658000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 508243394000,
+        "total_ns": 560921368000,
+        "first_commit_ns": 560900933000,
+        "first_visible_ns": 560919953000
+      },
+      "asset_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "exe_sha256": "0ca6bee374155cfdea910c0c7a32b37621442688c5f3f2a3eb698a1ac54c2227"
+    },
+    "reverse": {
+      "case": "reverse",
+      "exact_words": 138263,
+      "relative_l2": 0.24386667689334451,
+      "argmax_matches": 253,
+      "words": 67108864,
+      "wall_s": 756.5223590420001,
+      "answer": "The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "timing": {
+        "peak_cuda_owned_device_buffer_bytes": null,
+        "peak_metal_owned_tensor_bytes": 10347368688,
+        "peak_process_rss_bytes": 3431972864,
+        "model_dir": "/Users/ajroetker/go/src/github.com/antflydb/antfly/.worktrees/perf-a4b-comparison/.benchmark-results/diffusiongemma/goal-full-media-model",
+        "architecture": "diffusion-gemma",
+        "prompt_tokens": 307,
+        "output_tokens": 27,
+        "committed_blocks": 1,
+        "decoder_passes": 5,
+        "finish_reason": "eos",
+        "load_and_prompt_ns": 62892391000,
+        "media_projection_ns": 33507368000,
+        "prompt_prefill_ns": 76486731000,
+        "refinement_ns": 616622860000,
+        "committed_block_encode_ns": 0,
+        "request_ns": 693129326000,
+        "total_ns": 756021717000,
+        "first_commit_ns": 756004163000,
+        "first_visible_ns": 756019656000
+      },
+      "asset_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "exe_sha256": "0ca6bee374155cfdea910c0c7a32b37621442688c5f3f2a3eb698a1ac54c2227"
+    }
+  },
+  "invoice_verified_rows_layer_replay": {
+    "reference": "MPS encoder and decoder outputs, identical projected rows and prompt/canvas IDs",
+    "complete_layers_compared": [
+      {
+        "side": "decoder",
+        "layer": 0,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 1,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 2,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 3,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 4,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 5,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 6,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 7,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 8,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 9,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 10,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 11,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 12,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 13,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 14,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 15,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 16,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 17,
+        "values": 720896,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "decoder",
+        "layer": 18,
+        "values": 720896,
+        "different": 246393,
+        "rows_affected": 256,
+        "relative_l2": 0.009657086474282607
+      },
+      {
+        "side": "decoder",
+        "layer": 19,
+        "values": 720896,
+        "different": 551585,
+        "rows_affected": 256,
+        "relative_l2": 0.01624696128353569
+      },
+      {
+        "side": "decoder",
+        "layer": 20,
+        "values": 720896,
+        "different": 596585,
+        "rows_affected": 256,
+        "relative_l2": 0.023672674666359826
+      },
+      {
+        "side": "decoder",
+        "layer": 21,
+        "values": 720896,
+        "different": 631966,
+        "rows_affected": 256,
+        "relative_l2": 0.037924059505983314
+      },
+      {
+        "side": "decoder",
+        "layer": 22,
+        "values": 720896,
+        "different": 644570,
+        "rows_affected": 256,
+        "relative_l2": 0.05032086048387591
+      },
+      {
+        "side": "decoder",
+        "layer": 23,
+        "values": 720896,
+        "different": 660750,
+        "rows_affected": 256,
+        "relative_l2": 0.06325621396422497
+      },
+      {
+        "side": "decoder",
+        "layer": 24,
+        "values": 720896,
+        "different": 671909,
+        "rows_affected": 256,
+        "relative_l2": 0.08155147102162331
+      },
+      {
+        "side": "decoder",
+        "layer": 25,
+        "values": 720896,
+        "different": 679492,
+        "rows_affected": 256,
+        "relative_l2": 0.08543453972950499
+      },
+      {
+        "side": "decoder",
+        "layer": 26,
+        "values": 720896,
+        "different": 685660,
+        "rows_affected": 256,
+        "relative_l2": 0.11184885908629746
+      },
+      {
+        "side": "decoder",
+        "layer": 27,
+        "values": 720896,
+        "different": 687460,
+        "rows_affected": 256,
+        "relative_l2": 0.10018997563526837
+      },
+      {
+        "side": "encoder",
+        "layer": 0,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 1,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 2,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 3,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 4,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 5,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 6,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 7,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 8,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 9,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 10,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 11,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 12,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 13,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 14,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 15,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 16,
+        "values": 808192,
+        "different": 0,
+        "rows_affected": 0,
+        "relative_l2": 0.0
+      },
+      {
+        "side": "encoder",
+        "layer": 17,
+        "values": 808192,
+        "different": 710,
+        "rows_affected": 1,
+        "relative_l2": 0.00016757205912663797
+      },
+      {
+        "side": "encoder",
+        "layer": 18,
+        "values": 808192,
+        "different": 11249,
+        "rows_affected": 9,
+        "relative_l2": 0.0025573888097983792
+      },
+      {
+        "side": "encoder",
+        "layer": 19,
+        "values": 808192,
+        "different": 19375,
+        "rows_affected": 9,
+        "relative_l2": 0.001633413342741009
+      },
+      {
+        "side": "encoder",
+        "layer": 20,
+        "values": 808192,
+        "different": 20873,
+        "rows_affected": 9,
+        "relative_l2": 0.0028605995867915213
+      },
+      {
+        "side": "encoder",
+        "layer": 21,
+        "values": 808192,
+        "different": 21553,
+        "rows_affected": 9,
+        "relative_l2": 0.0032227829521216996
+      },
+      {
+        "side": "encoder",
+        "layer": 22,
+        "values": 808192,
+        "different": 21197,
+        "rows_affected": 9,
+        "relative_l2": 0.0026294197887857594
+      },
+      {
+        "side": "encoder",
+        "layer": 23,
+        "values": 808192,
+        "different": 22105,
+        "rows_affected": 9,
+        "relative_l2": 0.0030526757272939815
+      },
+      {
+        "side": "encoder",
+        "layer": 24,
+        "values": 808192,
+        "different": 22200,
+        "rows_affected": 9,
+        "relative_l2": 0.00310214088596962
+      },
+      {
+        "side": "encoder",
+        "layer": 25,
+        "values": 808192,
+        "different": 22384,
+        "rows_affected": 9,
+        "relative_l2": 0.0029010256131754048
+      },
+      {
+        "side": "encoder",
+        "layer": 26,
+        "values": 808192,
+        "different": 22128,
+        "rows_affected": 9,
+        "relative_l2": 0.002956745493746829
+      },
+      {
+        "side": "encoder",
+        "layer": 27,
+        "values": 808192,
+        "different": 22462,
+        "rows_affected": 9,
+        "relative_l2": 0.003261368533484643
+      },
+      {
+        "side": "encoder",
+        "layer": 28,
+        "values": 808192,
+        "different": 22883,
+        "rows_affected": 9,
+        "relative_l2": 0.003577114745344435
+      },
+      {
+        "side": "encoder",
+        "layer": 29,
+        "values": 808192,
+        "different": 23473,
+        "rows_affected": 9,
+        "relative_l2": 0.0044277795160122604
+      }
+    ],
+    "layer17_stable_top8_matches_on_reference_logits": 287,
+    "layer17_stable_top8_rows": 287,
+    "isolated_layer17_expert_relative_l2_earlier_scalar_publication_harness": 0.000827
+  },
+  "invoice_layer_17_stages": {
+    "encoder": {
+      "input": {
+        "exact_words": 808192,
+        "words": 808192,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "attention": {
+        "exact_words": 808099,
+        "words": 808192,
+        "affected_rows": [
+          278
+        ],
+        "max_abs": 0.0078125,
+        "relative_l2": 7.2515131829733574e-06
+      },
+      "residual": {
+        "exact_words": 808179,
+        "words": 808192,
+        "affected_rows": [
+          278
+        ],
+        "max_abs": 0.0078125,
+        "relative_l2": 7.42808831466902e-06
+      },
+      "router_logits": {
+        "exact_words": 36735,
+        "words": 36736,
+        "affected_rows": [
+          278
+        ],
+        "max_abs": 6.103515625e-05,
+        "relative_l2": 1.9565855051679754e-07
+      },
+      "shared_output": {
+        "exact_words": 807228,
+        "words": 808192,
+        "affected_rows": [
+          278
+        ],
+        "max_abs": 0.125,
+        "relative_l2": 6.0571407097076345e-05
+      },
+      "routed_output": {
+        "exact_words": 807072,
+        "words": 808192,
+        "affected_rows": [
+          278
+        ],
+        "max_abs": 0.125,
+        "relative_l2": 0.00014611712492003002
+      },
+      "output": {
+        "exact_words": 807482,
+        "words": 808192,
+        "affected_rows": [
+          278
+        ],
+        "max_abs": 0.125,
+        "relative_l2": 0.00016757205912663797
+      }
+    },
+    "decoder": {
+      "input": {
+        "exact_words": 720896,
+        "words": 720896,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "attention": {
+        "exact_words": 720896,
+        "words": 720896,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "residual": {
+        "exact_words": 720896,
+        "words": 720896,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "router_logits": {
+        "exact_words": 32768,
+        "words": 32768,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "shared_output": {
+        "exact_words": 720896,
+        "words": 720896,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "routed_output": {
+        "exact_words": 720896,
+        "words": 720896,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      },
+      "output": {
+        "exact_words": 720896,
+        "words": 720896,
+        "affected_rows": [],
+        "max_abs": 0.0,
+        "relative_l2": 0.0
+      }
+    }
+  },
+  "invoice_layer_17_rotary_replay": {
+    "attention": {
+      "registered": {
+        "words": 808192,
+        "vs_upstream": 0,
+        "vs_native_before_fix": 93
+      },
+      "scalar": {
+        "words": 808192,
+        "vs_upstream": 93,
+        "vs_native_before_fix": 0
+      }
+    },
+    "host_scalar_tables": {
+      "full_attention": {
+        "different_inv_freq": [
+          29
+        ],
+        "cos": {
+          "mismatches": 9,
+          "invoice": [
+            [
+              278,
+              29
+            ]
+          ],
+          "examples": [
+            [
+              278,
+              29
+            ],
+            [
+              293,
+              29
+            ],
+            [
+              593,
+              44
+            ],
+            [
+              819,
+              29
+            ],
+            [
+              864,
+              29
+            ],
+            [
+              879,
+              29
+            ],
+            [
+              894,
+              29
+            ],
+            [
+              1162,
+              29
+            ],
+            [
+              1254,
+              29
+            ]
+          ]
+        },
+        "sin": {
+          "mismatches": 13,
+          "invoice": [],
+          "examples": [
+            [
+              556,
+              29
+            ],
+            [
+              571,
+              29
+            ],
+            [
+              586,
+              29
+            ],
+            [
+              964,
+              29
+            ],
+            [
+              1067,
+              29
+            ],
+            [
+              1112,
+              29
+            ],
+            [
+              1127,
+              29
+            ],
+            [
+              1142,
+              29
+            ],
+            [
+              1157,
+              29
+            ],
+            [
+              1172,
+              29
+            ],
+            [
+              1187,
+              29
+            ],
+            [
+              1264,
+              29
+            ],
+            [
+              1352,
+              29
+            ]
+          ]
+        }
+      },
+      "sliding_attention": {
+        "different_inv_freq": [
+          111
+        ],
+        "cos": {
+          "mismatches": 1,
+          "invoice": [],
+          "examples": [
+            [
+              593,
+              33
+            ]
+          ]
+        },
+        "sin": {
+          "mismatches": 0,
+          "invoice": [],
+          "examples": []
+        }
+      }
+    },
+    "registered_tables": {
+      "full_attention": {
+        "different_inv_freq": [],
+        "cos": {
+          "mismatches": 1,
+          "invoice": [],
+          "examples": [
+            [
+              593,
+              44
+            ]
+          ]
+        },
+        "sin": {
+          "mismatches": 0,
+          "invoice": [],
+          "examples": []
+        }
+      },
+      "sliding_attention": {
+        "different_inv_freq": [],
+        "cos": {
+          "mismatches": 1,
+          "invoice": [],
+          "examples": [
+            [
+              593,
+              33
+            ]
+          ]
+        },
+        "sin": {
+          "mismatches": 0,
+          "invoice": [],
+          "examples": []
+        }
+      }
+    },
+    "positions_checked": 1354,
+    "reference": "Transformers rotary embedding on MPS, BF16 coefficients, active full and sliding lanes. Registered frequencies match at all lanes. Host cosine differs at position 593 in both layer types."
   }
 }

@@ -352,6 +352,349 @@
         "first_gpu_copy_ms": 17.209759950637817,
         "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
       }
+    ],
+    "device_attributes": {
+      "pageable_memory_access": 1,
+      "host_register_supported": 1,
+      "pageable_memory_access_uses_host_page_tables": 1,
+      "direct_managed_mem_access_from_host": 0,
+      "read_only_host_register_supported": 0
+    }
+  },
+  "private_mapping_controls": {
+    "method": "Three rotating trials on one warm expert bank. The file descriptor is read-only. Both file mappings are private. Ordinary host registration can fault pages during registration. The unregistered mapping defers faults to first GPU use.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "registered_private",
+        "bytes": 1015021568,
+        "load_ms": 441.97419786453247,
+        "first_gpu_copy_ms": 32.784422159194946,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "unregistered_private",
+        "bytes": 1015021568,
+        "load_ms": 0.4410209655761719,
+        "first_gpu_copy_ms": 444.23872804641724,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 193.34277987480164,
+        "first_gpu_copy_ms": 20.59173607826233,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "unregistered_private",
+        "bytes": 1015021568,
+        "load_ms": 0.09644699096679688,
+        "first_gpu_copy_ms": 416.6440501213074,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 142.58958196640015,
+        "first_gpu_copy_ms": 20.84706211090088,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "registered_private",
+        "bytes": 1015021568,
+        "load_ms": 440.37986397743225,
+        "first_gpu_copy_ms": 32.9019410610199,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 155.24674701690674,
+        "first_gpu_copy_ms": 21.03840398788452,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "registered_private",
+        "bytes": 1015021568,
+        "load_ms": 461.16025495529175,
+        "first_gpu_copy_ms": 32.83205485343933,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "unregistered_private",
+        "bytes": 1015021568,
+        "load_ms": 0.27292585372924805,
+        "first_gpu_copy_ms": 488.0619361400604,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
+  },
+  "tied_embedding_controls": {
+    "method": "Three rotating trials on the tied 1,476,395,008-byte BF16 table. Compared copying from the file mapping into ordinary host storage then uploading, against eight reads into final managed storage. Both paths performed a full device copy and verified every byte against the GGUF. Isolated timings coincided with host compilation.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "copy_then_upload",
+        "bytes": 1476395008,
+        "load_ms": 442.48904299736023,
+        "first_gpu_copy_ms": 29.922505855560303,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1476395008,
+        "load_ms": 215.06525206565857,
+        "first_gpu_copy_ms": 29.44492506980896,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1476395008,
+        "load_ms": 210.0528209209442,
+        "first_gpu_copy_ms": 30.515015125274658,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 1,
+        "arm": "copy_then_upload",
+        "bytes": 1476395008,
+        "load_ms": 368.47502398490906,
+        "first_gpu_copy_ms": 29.51305389404297,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 2,
+        "arm": "copy_then_upload",
+        "bytes": 1476395008,
+        "load_ms": 369.7690169811249,
+        "first_gpu_copy_ms": 27.91335105895996,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1476395008,
+        "load_ms": 184.56825494766235,
+        "first_gpu_copy_ms": 28.590627908706665,
+        "sha256": "c44d37bf12a8b20d4b656d5e9a6a70183f5a93e0e118190ba5ad44f3f0c6c8ec"
+      }
+    ]
+  },
+  "v12_device_controls": {
+    "fused_eight_expert_reduction": [
+      {
+        "rows": 1,
+        "width": 1,
+        "words": 1,
+        "different": 0
+      },
+      {
+        "rows": 3,
+        "width": 37,
+        "words": 111,
+        "different": 0
+      },
+      {
+        "rows": 45,
+        "width": 2816,
+        "words": 126720,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "width": 2816,
+        "words": 720896,
+        "different": 0
+      }
+    ],
+    "rotary_products": [
+      {
+        "rows": 1,
+        "heads": 1,
+        "dim": 2,
+        "offset": 0,
+        "words": 2,
+        "different": 0
+      },
+      {
+        "rows": 45,
+        "heads": 16,
+        "dim": 256,
+        "offset": 0,
+        "words": 184320,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "heads": 8,
+        "dim": 256,
+        "offset": 45,
+        "words": 524288,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "heads": 16,
+        "dim": 512,
+        "offset": 593,
+        "words": 2097152,
+        "different": 0
+      },
+      {
+        "rows": 256,
+        "heads": 2,
+        "dim": 512,
+        "offset": 2048,
+        "words": 262144,
+        "different": 0
+      }
+    ],
+    "parallel_read_extent_test": [
+      "1/1 goal-managed-read-test.test.parallel checkpoint reads preserve unaligned extents and join on short reads...OK",
+      "All 1 tests passed."
+    ]
+  },
+  "v12_same_binary_quiet_loader_screen": {
+    "binary_sha256": "46413347d7e91dfe377a22150e12ce4e921f277e07d1d53b44ca67caa6dbb73a",
+    "method": "Rotating three-arm fresh processes with file-warmed BF16 GGUF on Glowworm. Exclusive timing and build locks. Foreign GPU processes or compiler samples trigger a retry. Correctness covers all 512 output IDs, two commits, and the 29-pass trajectory.",
+    "runs": [
+      {
+        "arm": "direct",
+        "fresh": 41.478273926,
+        "first": 30.8414843,
+        "loaded": 14.200525631,
+        "outside": 27.277748295000002,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 50227564544,
+        "storage_read_bytes": 6139424768,
+        "pre_run_memavailable_kb": 124037724
+      },
+      {
+        "arm": "managed",
+        "fresh": 52.928936536,
+        "first": 43.627408472,
+        "loaded": 13.995580403,
+        "outside": 38.933356133000004,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 50752614400,
+        "storage_read_bytes": 5717057536,
+        "pre_run_memavailable_kb": 123562416
+      },
+      {
+        "arm": "upload",
+        "fresh": 35.159971661,
+        "first": 26.74880683,
+        "loaded": 13.320752166,
+        "outside": 21.839219495000002,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 5674332160,
+        "storage_read_bytes": 0,
+        "pre_run_memavailable_kb": 123579288
+      },
+      {
+        "arm": "direct",
+        "fresh": 37.869931042,
+        "first": 29.00021132,
+        "loaded": 13.801535306,
+        "outside": 24.068395736,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 51030859776,
+        "storage_read_bytes": 6657306624,
+        "pre_run_memavailable_kb": 124039268
+      },
+      {
+        "arm": "managed",
+        "fresh": 47.412953492,
+        "first": 38.452288441,
+        "loaded": 13.884110515,
+        "outside": 33.528842977,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 50283261952,
+        "storage_read_bytes": 11380097024,
+        "pre_run_memavailable_kb": 123999448
+      },
+      {
+        "arm": "upload",
+        "fresh": 46.439973858,
+        "first": 38.427515643,
+        "loaded": 12.884353259,
+        "outside": 33.555620599,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 5676195840,
+        "storage_read_bytes": 0,
+        "pre_run_memavailable_kb": 124022376
+      },
+      {
+        "arm": "direct",
+        "fresh": 39.503510038,
+        "first": 30.402964826,
+        "loaded": 14.041962419,
+        "outside": 25.461547619,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 51100004352,
+        "storage_read_bytes": 7651246080,
+        "pre_run_memavailable_kb": 123663256
+      },
+      {
+        "arm": "managed",
+        "fresh": 49.098334631,
+        "first": 39.815051828,
+        "loaded": 14.028036303,
+        "outside": 35.070298328,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 49487900672,
+        "storage_read_bytes": 3854163968,
+        "pre_run_memavailable_kb": 123867588
+      },
+      {
+        "arm": "upload",
+        "fresh": 39.918577684,
+        "first": 31.866256105,
+        "loaded": 12.954512595,
+        "outside": 26.964065088999998,
+        "correct": true,
+        "output_tokens": 512,
+        "blocks": 2,
+        "passes": 29,
+        "peak_rss": 5666652160,
+        "storage_read_bytes": 8712192,
+        "pre_run_memavailable_kb": 124077832
+      }
     ]
   }
 }

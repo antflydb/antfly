@@ -1420,6 +1420,24 @@
           "fork_rpc_setup_and_shutdown": 1.6627188750001096
         }
       }
+    },
+    "single_wolfspider_control": {
+      "workload": "Same original 3750-position prompt, 512 generated tokens. Three paired runs on Wolfspider.",
+      "receipt": "a4b-metal-q4-prefill-schedule-trials.json, trials.wolf-separate-prefill",
+      "median_seconds": {
+        "native": {
+          "wall": 12.54414733289741,
+          "prefill": 5.955,
+          "decode": 6.151,
+          "phase_sum": 12.116
+        },
+        "llama_cpp": {
+          "wall": 9.38178279204294,
+          "prefill": 3.06534,
+          "decode": 5.22576,
+          "phase_sum": 8.28962
+        }
+      }
     }
   }
 }
