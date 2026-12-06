@@ -315,5 +315,109 @@
         "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
       }
     ]
-  }
+  },
+  "stinkbug_separate_prefill": [
+    {
+      "arm": "named0",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+      },
+      "chunk": null,
+      "wall": 19.520617250003852,
+      "prefill": 6.307,
+      "decode": 6.745,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "ordered0",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+        "ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS": "1"
+      },
+      "chunk": null,
+      "wall": 13.340659915993456,
+      "prefill": 6.132,
+      "decode": 6.746,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "pinned0",
+      "wall": 9.43598758301232,
+      "prefill": 2.94451,
+      "decode": 5.45952,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    },
+    {
+      "arm": "pinned1",
+      "wall": 9.37561429204652,
+      "prefill": 2.94693,
+      "decode": 5.46058,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    },
+    {
+      "arm": "ordered1",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+        "ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS": "1"
+      },
+      "chunk": null,
+      "wall": 13.270373500010464,
+      "prefill": 6.129,
+      "decode": 6.747,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "named1",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+      },
+      "chunk": null,
+      "wall": 13.427503583021462,
+      "prefill": 6.301,
+      "decode": 6.748,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "ordered2",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1",
+        "ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS": "1"
+      },
+      "chunk": null,
+      "wall": 13.288703250000253,
+      "prefill": 6.134,
+      "decode": 6.753,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "named2",
+      "flags": {
+        "ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_ORDERED": "1"
+      },
+      "chunk": null,
+      "wall": 13.48648779198993,
+      "prefill": 6.295,
+      "decode": 6.756,
+      "stable_prefix": 512,
+      "output_sha256": "a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf",
+      "prompt_sha256": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355"
+    },
+    {
+      "arm": "pinned2",
+      "wall": 9.355078916007187,
+      "prefill": 2.94803,
+      "decode": 5.47141,
+      "stdout_sha256": "6652dbc08c365983b852109cc1df1c668f3099507740443e99ac99d95aee4b81"
+    }
+  ]
 }

@@ -23801,7 +23801,10 @@ int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *r
         }
     }
     runtime->grouped_flash_prefill = enable != 0;
-    runtime->separate_prefill_encoders = enable != 0 && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS"));
+    const char *encoder_setting = getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS");
+    runtime->separate_prefill_encoders = enable != 0 && (encoder_setting != NULL
+        ? termite_metal_env_flag_enabled(encoder_setting)
+        : [runtime->device.name isEqualToString:@"Apple M4 Max"]);
     return 0;
 }
 
