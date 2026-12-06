@@ -5271,10 +5271,12 @@ pub const SharedReadHandle = struct {
     }
 };
 
+pub const FileKeyProvider = @import("../../common/secret_record.zig").KeyProvider;
+
 pub const OpenOptions = struct {
     /// Require an authenticated encrypted checkpoint file. The provider is
     /// used only during open.
-    file_key_provider: ?ProtectedHeader.KeyProvider = null,
+    file_key_provider: ?FileKeyProvider = null,
     /// Recovery can resume here when the inode, physical fold, and
     /// sealed WAL generation agree.
     redo_recovery_base: ?RedoRecoveryCursor = null,
@@ -5516,7 +5518,7 @@ const LockFile = struct {
 
 pub const CreateOptions = struct {
     /// Wrap a fresh data key before writing the checkpoint file.
-    file_key_provider: ?ProtectedHeader.KeyProvider = null,
+    file_key_provider: ?FileKeyProvider = null,
     indexed_reclamation: bool = false,
     versioned_text_required: bool = false,
     exclusive: bool = false,
@@ -7792,20 +7794,28 @@ pub const NativeFile = struct {
     pub fn openWithOptions(allocator: Allocator, path: []const u8, opts: OpenOptions) !NativeFile {
         var io_impl = threaded_io_limits.initService(allocator);
         errdefer io_impl.deinit();
-        return try openWithRuntime(allocator, path, opts, io_impl, null, null);
+        return try openWithRuntime(allocator, path, opts, io_impl, null, null, null);
     }
 
     /// Opens a Lite file using a caller-owned std.Io runtime. The runtime must
     /// outlive the returned file. No native thread or host-I/O escape is
     /// created by this path.
     pub fn openWithIo(allocator: Allocator, io: std.Io, path: []const u8, opts: OpenOptions) !NativeFile {
-        return try openWithRuntime(allocator, path, opts, undefined, io, null);
+        return try openWithRuntime(allocator, path, opts, undefined, io, null, null);
     }
 
     /// The registry holds the store generation lock while selecting this
     /// descriptor. NativeFile still owns its own checkpoint and inode grants.
     pub fn openArtifactReader(allocator: Allocator, io: std.Io, shared: *SharedReadHandle) !NativeFile {
-        return openWithRuntime(allocator, shared.path, .{ .read_only = true, .internal_reader = true, .no_sync = true }, undefined, io, shared);
+        return openWithRuntime(allocator, shared.path, .{ .read_only = true, .internal_reader = true, .no_sync = true }, undefined, io, shared, null);
+    }
+
+    /// Open an independent reader of this database using the already mounted
+    /// key. The new descriptor must authenticate its own header before it can
+    /// use the key. Its lifetime is independent of the opening handle.
+    pub fn openGenerationReader(self: *const NativeFile, allocator: Allocator, io: std.Io, opts: OpenOptions, shared: ?*SharedReadHandle) !NativeFile {
+        if (!opts.read_only or opts.file_key_provider != null) return error.InvalidTransactionState;
+        return openWithRuntime(allocator, if (shared) |reader| reader.path else self.path, opts, undefined, io, shared, self.page_cipher);
     }
 
     fn openWithRuntime(
@@ -7815,6 +7825,7 @@ pub const NativeFile = struct {
         io_impl: std.Io.Threaded,
         borrowed_io: ?std.Io,
         shared_reader: ?*SharedReadHandle,
+        mounted_key: ?*const redo_log.FileCipher,
     ) !NativeFile {
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
@@ -7863,9 +7874,13 @@ pub const NativeFile = struct {
 
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(file, io, &header_bytes);
-        const cipher = if (opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
+        const cipher = if (mounted_key != null or opts.file_key_provider != null) try allocator.create(redo_log.FileCipher) else null;
         errdefer if (cipher) |key| allocator.destroy(key);
-        var header = if (opts.file_key_provider) |provider| protected: {
+        var header = if (mounted_key) |key| inherited: {
+            const authenticated = try ProtectedHeader.decodeWithKey(&header_bytes, key);
+            cipher.?.* = key.*;
+            break :inherited authenticated;
+        } else if (opts.file_key_provider) |provider| protected: {
             var opened = try ProtectedHeader.unlock(allocator, provider, &header_bytes);
             defer opened.cipher.deinit();
             cipher.?.* = opened.cipher;
@@ -26220,7 +26235,7 @@ pub fn inspect(allocator: Allocator, io: std.Io, path: []const u8) !InspectRepor
 
 /// Verify a closed file. For encrypted redo, authenticate the durable frontier
 /// and every needed journal record without applying changes to the database.
-pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, provider: ?ProtectedHeader.KeyProvider) !InspectReport {
+pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, provider: ?FileKeyProvider) !InspectReport {
     const invalid = struct {
         fn of(err: anyerror) InspectReport {
             return .{ .valid = false, .format_version = 0, .page_size = 0, .active_checkpoint = 0, .commit_sequence = 0, .page_count = 0, .issue = issueForDecodeError(err) };
@@ -26369,7 +26384,6 @@ const ProtectedHeader = struct {
     const geometry_len = text_fence_synced_offset + 1;
     const private_len = geometry_len + 4;
     const max_envelope = header_size - envelope_at - redo_log.FileCipher.overhead - private_len;
-    const KeyProvider = @import("../../common/secret_record.zig").KeyProvider;
     const Opened = struct { header: Header, cipher: redo_log.FileCipher };
 
     fn payloadStart(raw: *const [header_size]u8) !usize {
@@ -26416,7 +26430,7 @@ const ProtectedHeader = struct {
         return decodeHeader(&clear);
     }
 
-    fn unlock(allocator: Allocator, provider: KeyProvider, raw: *const [header_size]u8) !Opened {
+    fn unlock(allocator: Allocator, provider: FileKeyProvider, raw: *const [header_size]u8) !Opened {
         const start = try payloadStart(raw);
         var cipher = try redo_log.FileCipher.unlock(allocator, provider, raw[signature.len..][0..16].*, raw[envelope_at..start]);
         errdefer cipher.deinit();

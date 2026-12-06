@@ -384,11 +384,11 @@ pub const Registry = struct {
         // sources use the established external-reader lock, since they cannot
         // publish a lease and external writers must not reuse their pages.
         var reader = if (reader_fenced)
-            try native.NativeFile.openWithIo(a, runtime, self.path, .{ .read_only = true, .reader_coordinator = owner.file.reader_coordinator, .no_sync = true })
+            try owner.file.openGenerationReader(a, runtime, .{ .read_only = true, .reader_coordinator = owner.file.reader_coordinator, .no_sync = true }, null)
         else reader: {
             const shared = try self.acquireGenerationReader();
             defer shared.release(runtime);
-            break :reader try native.NativeFile.openArtifactReader(a, runtime, shared);
+            break :reader try owner.file.openGenerationReader(a, runtime, .{ .read_only = true, .internal_reader = true, .no_sync = true }, shared);
         };
         errdefer reader.close();
         reader.page_cache_enabled.store(false, .monotonic);
