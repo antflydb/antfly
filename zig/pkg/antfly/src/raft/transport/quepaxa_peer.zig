@@ -464,20 +464,45 @@ pub fn Peer(comptime Log: type) type {
         /// Open the application's consistent snapshot after this call. A
         /// returned index is a lower bound for that read, never a lease.
         pub fn readBarrier(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize) !u64 {
+            return self.readPrefix(sink, random, max_entries, max_rounds, null);
+        }
+
+        /// Capture a local view of multiple apply destinations at one cursor.
+        /// capture.open(index) must copy the result or pin independent storage
+        /// snapshots before returning. It runs under the replica mutex and
+        /// must not reenter this peer. A failed capture does not yield a view.
+        pub fn readSnapshot(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
+            if (@TypeOf(capture) == @TypeOf(null)) @compileError("readSnapshot requires a capture object");
+            return self.readPrefix(sink, random, max_entries, max_rounds, capture);
+        }
+
+        fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype) !u64 {
             const upper = try self.readQuorum();
             var entries = max_entries;
             var rounds = max_rounds;
-            while (true) switch (try self.advanceApplication(sink, upper, &entries)) {
-                .ready => |cursor| {
+            while (true) {
+                const progress = blk: {
                     try self.mutex.lock(self.io);
                     defer self.mutex.unlock(self.io);
-                    if (self.log.sealed != null) return error.ConfigurationSealed;
-                    return cursor;
-                },
-                .advanced => continue,
-                .missing => |slot| try self.recoverReadSlot(slot, random, &rounds),
-                .limit => return error.ReadApplyBudgetExhausted,
-            };
+                    // An apply attempt after the probes may already have
+                    // written one destination before failing. Finish any such
+                    // local entry before opening a cross-store view.
+                    const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
+                    const progress = try self.advanceApplicationLocked(sink, target, &entries);
+                    if (progress == .ready) {
+                        if (self.log.sealed != null) return error.ConfigurationSealed;
+                        if (@TypeOf(capture) != @TypeOf(null)) try capture.open(progress.ready);
+                        return progress.ready;
+                    }
+                    break :blk progress;
+                };
+                switch (progress) {
+                    .ready => unreachable,
+                    .advanced => continue,
+                    .missing => |slot| try self.recoverReadSlot(slot, random, &rounds),
+                    .limit => return error.ReadApplyBudgetExhausted,
+                }
+            }
         }
 
         const ApplyProgress = union(enum) { ready: u64, advanced, missing: Log.SlotId, limit };
@@ -487,6 +512,10 @@ pub fn Peer(comptime Log: type) type {
         fn advanceApplication(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
+            return self.advanceApplicationLocked(sink, target, remaining);
+        }
+
+        fn advanceApplicationLocked(self: *Self, sink: anytype, target: u64, remaining: *usize) !ApplyProgress {
             _ = try self.log.readUpperBound();
             const group = self.log.config.group;
             const cursor = try sink.appliedIndex(group);

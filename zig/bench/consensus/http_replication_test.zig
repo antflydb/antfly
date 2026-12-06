@@ -383,3 +383,75 @@ test "QuePaxa HTTP host drains one mounted peer while other groups stay availabl
     try std.testing.expectEqual(@as(u16, 400), try Fake.status(call, .{ .method = .POST, .uri = req.uri, .body = frame[0..35] }));
     try std.testing.expectEqual(@as(u16, 405), try Fake.status(call, .{ .method = .GET, .uri = req.uri }));
 }
+
+test "QuePaxa HTTP application checkpoint verifies the recovered history and fences ambiguous publication" {
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(group_id, 47);
+    defer cluster.deinit();
+    var foreign: Cluster = undefined;
+    try foreign.initWithApplication(group_id, 47);
+    defer foreign.deinit();
+    var rng = std.Random.DefaultPrng.init(19);
+    const p = &cluster.peers[0];
+    const io = std.testing.io;
+    const dir = cluster.dir.dir;
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink() };
+    const destination = machine.stateMachine();
+    const Cursor = sm.QuePaxaCheckpointedApply;
+    var capture: struct {
+        peer: *Group,
+        index: ?u64 = null,
+
+        pub fn open(self: *@This(), index: u64) !void {
+            if (self.peer.mutex.tryLock()) {
+                self.peer.mutex.unlock(self.peer.io);
+                return error.SnapshotOutsideApplyLock;
+            }
+            self.index = index;
+        }
+    } = .{ .peer = p };
+    try std.testing.expectError(error.FileNotFound, Cursor.open(io, dir, p.log, destination, .recover));
+    {
+        var checkpoint = try Cursor.open(io, dir, p.log, destination, .create);
+        defer checkpoint.deinit();
+        try std.testing.expectError(error.ApplicationAlreadyOpen, Cursor.open(io, dir, p.log, destination, .recover));
+        try std.testing.expectError(error.WrongApplicationCheckpoint, checkpoint.appliedIndex(group_id + 1));
+        try std.testing.expectEqual(@as(u64, 1), try p.submitApplied(6, "first", rng.random(), 32, &checkpoint, 1));
+        try std.testing.expectEqual(@as(u64, 2), try p.submit(7, "second", rng.random(), 32));
+
+        try std.testing.expectError(error.ReadApplyBudgetExhausted, p.readSnapshot(&checkpoint, rng.random(), 0, 32, &capture));
+        try std.testing.expectEqual(null, capture.index);
+
+        // Inject an error at atomic replacement after the state machine ran.
+        // Even an otherwise-caught-up read must ask for recovery from here.
+        try dir.rename("quepaxa-applied.v1", dir, "saved-checkpoint", io);
+        try dir.createDir(io, "quepaxa-applied.v1", .default_dir);
+        if (p.applyOne(&checkpoint)) |_| return error.ExpectedCheckpointFailure else |_| {}
+        try std.testing.expectError(error.ApplicationRecoveryRequired, checkpoint.appliedIndex(group_id));
+        try std.testing.expectError(error.ApplicationRecoveryRequired, p.readBarrier(&checkpoint, rng.random(), 8, 32));
+        try std.testing.expectError(error.ApplicationRecoveryRequired, p.readSnapshot(&checkpoint, rng.random(), 8, 32, &capture));
+        try std.testing.expectEqual(null, capture.index);
+        try dir.deleteDir(io, "quepaxa-applied.v1");
+        try dir.rename("saved-checkpoint", dir, "quepaxa-applied.v1", io);
+    }
+    try std.testing.expectError(error.PathAlreadyExists, Cursor.open(io, dir, p.log, destination, .create));
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, Cursor.open(io, dir, &foreign.logs[0], destination, .recover));
+    _ = try foreign.peers[0].submit(6, "different", rng.random(), 32);
+    try std.testing.expectError(error.WrongApplicationHistory, Cursor.open(io, dir, &foreign.logs[0], destination, .recover));
+    {
+        var checkpoint = try Cursor.open(io, dir, p.log, destination, .recover);
+        defer checkpoint.deinit();
+        try std.testing.expectEqual(@as(u64, 1), checkpoint.index);
+        try std.testing.expectEqual(@as(u64, 2), try p.readSnapshot(&checkpoint, rng.random(), 8, 32, &capture));
+        try std.testing.expectEqual(@as(?u64, 2), capture.index);
+    }
+    var bytes: [256]u8 = undefined;
+    const frame = try dir.readFile(io, "quepaxa-applied.v1", &bytes);
+    // A valid frame with trailing bytes must fail as well as a torn frame.
+    bytes[frame.len] = 0;
+    try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = bytes[0 .. frame.len + 1] });
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
+    bytes[28] ^= 1;
+    try dir.writeFile(io, .{ .sub_path = "quepaxa-applied.v1", .data = frame });
+    try std.testing.expectError(error.InvalidApplicationCheckpoint, Cursor.open(io, dir, p.log, destination, .recover));
+}

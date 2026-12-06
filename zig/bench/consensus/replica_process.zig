@@ -6,23 +6,55 @@ const std = @import("std");
 const antfly = @import("antfly");
 const qp = @import("quepaxa");
 const transport = antfly.raft.transport;
+const doc = @import("document_process.zig");
 const sm = antfly.raft.state_machine;
 const group = 162;
 const members = [3]u64{ 11, 12, 13 };
 const successor = [3]u64{ 21, 22, 23 };
 const a = std.heap.c_allocator;
 
-const Cut = enum(u8) { none, vote, decision, applied, inherited, activation };
+const Mode = enum {
+    create,
+    recover,
+    @"ordered-create",
+    @"ordered-recover",
+    join,
+    @"successor-recover",
+    @"document-create",
+    @"document-recover",
+    @"document-join",
+    @"document-join-retained",
+    @"document-successor-recover",
+
+    fn documents(self: Mode) bool {
+        return switch (self) {
+            .@"document-create", .@"document-recover", .@"document-join", .@"document-join-retained", .@"document-successor-recover" => true,
+            else => false,
+        };
+    }
+};
+
+const Cut = enum(u8) { none, vote, decision, projection, document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
     stopped: std.Io.Event = .unset,
+
+    fn documentBoundary(ptr: *anyopaque, cut: doc.Cut) !void {
+        const self: *Fault = @ptrCast(@alignCast(ptr));
+        try self.visit(switch (cut) {
+            .projection => .projection,
+            .document => .document,
+        });
+    }
 
     fn visit(self: *Fault, point: Cut) !void {
         if (point == .none or self.armed.load(.acquire) != point) return;
         try std.Io.File.stdout().writeStreamingAll(self.io, switch (point) {
             .vote => "cut vote\n",
             .decision => "cut decision\n",
+            .projection => "cut projection\n",
+            .document => "cut document\n",
             .applied => "cut applied\n",
             .inherited => "cut inherited\n",
             .activation => "cut activation\n",
@@ -65,14 +97,16 @@ const Log = qp.ReplicaLog(3, CrashWal);
 const Peer = transport.QuePaxaPeer(Log);
 const Sink = struct {
     machine: sm.QuePaxaApply,
+    checkpoint: ?*sm.QuePaxaCheckpointedApply = null,
     fault: *Fault,
     calls: usize = 0,
 
     pub fn appliedIndex(self: *Sink, id: u64) !u64 {
+        if (self.checkpoint) |cp| return cp.appliedIndex(id);
         return self.machine.appliedIndex(id);
     }
     pub fn applyEntry(self: *Sink, entry: Log.Entry) !void {
-        try self.machine.applyEntry(entry);
+        if (self.checkpoint) |cp| try cp.applyEntry(entry) else try self.machine.applyEntry(entry);
         self.calls += 1;
         try self.fault.visit(.applied);
     }
@@ -84,10 +118,25 @@ fn cursor(raw: *anyopaque, id: u64) !u64 {
 }
 
 const Control = struct {
+    documents: ?*doc.Documents = null,
     peer: *Peer,
     sink: *Sink,
     store: *antfly.data.RaftApplyStore,
     rng: std.Random.DefaultPrng,
+
+    const DocumentRead = struct {
+        documents: *doc.Documents,
+        control: *Control,
+        index: u64 = 0,
+        raw: u64 = 0,
+        value: ?[]u8 = null,
+
+        pub fn open(self: *@This(), index: u64) !void {
+            self.index = index;
+            self.raw = try cursor(self.control.store, group);
+            self.value = try self.documents.row();
+        }
+    };
 
     fn command(self: *Control, line: []const u8, out: *std.Io.Writer) !void {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
@@ -111,9 +160,19 @@ const Control = struct {
             const cut = try self.peer.reconfigure(&successor, self.rng.random(), 128);
             return out.print("ok {d}\n", .{cut});
         }
-        if (std.mem.eql(u8, op, "read")) {
-            _ = try self.peer.readBarrier(self.sink, self.rng.random(), 128, 128);
-        } else if (!std.mem.eql(u8, op, "inspect")) return error.UnknownCommand;
+        const read = std.mem.eql(u8, op, "read");
+        if (!read and !std.mem.eql(u8, op, "inspect")) return error.UnknownCommand;
+        if (self.documents) |documents| {
+            var capture = DocumentRead{ .documents = documents, .control = self };
+            defer if (capture.value) |bytes| a.free(bytes);
+            if (read) {
+                _ = try self.peer.readSnapshot(self.sink, self.rng.random(), 128, 128, &capture);
+            } else try capture.open(try self.sink.appliedIndex(group));
+            const state = .{ .cursor = capture.index, .raw = capture.raw, .document = capture.value, .applications = self.sink.calls };
+            try std.json.Stringify.value(state, .{}, out);
+            return out.writeByte('\n');
+        }
+        if (read) _ = try self.peer.readBarrier(self.sink, self.rng.random(), 128, 128);
         const rows = try self.store.groupState(a, group);
         defer {
             for (rows) |row| {
@@ -133,7 +192,7 @@ pub fn main(init: std.process.Init) !void {
     _ = args.skip();
     const node = try std.fmt.parseInt(usize, args.next() orelse return error.MissingNode, 10);
     if (node >= members.len) return error.UnknownVoter;
-    const mode = args.next() orelse return error.MissingMode;
+    const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.MissingMode) orelse return error.InvalidMode;
     const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
     const root = args.next() orelse return error.MissingRoot;
     const wal_path = try std.fmt.allocPrintSentinel(a, "{s}/wal", .{root}, 0);
@@ -146,24 +205,45 @@ pub fn main(init: std.process.Init) !void {
     var http: transport.StdHttpExecutor = undefined;
     try http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 });
     defer http.deinit();
-    const join = std.mem.eql(u8, mode, "join");
-    const installed = std.mem.eql(u8, mode, "successor-recover");
+    const documents_enabled = mode.documents();
+    const join = mode == .join or mode == .@"document-join" or mode == .@"document-join-retained";
+    const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
     const voters = if (join or installed) successor else members;
-    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .ordered_membership = join or installed or std.mem.startsWith(u8, mode, "ordered-") };
+    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (documents_enabled) 0x444f4353 else 0, .ordered_membership = mode != .create and mode != .recover };
     var log = if (join) blk: {
         const donor = try std.fmt.parseInt(u64, args.next() orelse return error.MissingDonor, 10);
         const uri = args.next() orelse return error.MissingDonor;
         const boundary = std.meta.stringToEnum(Cut, args.next() orelse return error.UnknownCut) orelse return error.UnknownCut;
         fault.armed.store(boundary, .release);
-        const parent: Log.Config = .{ .node = donor, .group = group, .epoch = 1, .members = members, .ordered_membership = true };
+        const parent: Log.Config = .{ .node = donor, .group = group, .epoch = 1, .members = members, .application = cfg.application, .ordered_membership = true };
         var transfer: Peer.HandoffClient = .{ .group = group, .epoch = 1, .donor = donor, .receiver = cfg.node, .key = parent.handoffKey(@splat(71), cfg.node), .endpoint = uri, .transport = http.executor(), .max_bytes = 1 << 20, .timeout_ms = 2000 };
         break :blk try Log.installSuccessor(a, &wal, &transfer, cfg.node, successor);
-    } else if (installed) try Log.recoverInstalled(a, &wal, cfg) else if (std.mem.eql(u8, mode, "create") or std.mem.eql(u8, mode, "ordered-create")) try Log.create(a, &wal, cfg) else if (std.mem.eql(u8, mode, "recover") or std.mem.eql(u8, mode, "ordered-recover")) try Log.recover(a, &wal, cfg) else return error.InvalidMode;
+    } else if (installed) try Log.recoverInstalled(a, &wal, cfg) else switch (mode) {
+        .create, .@"ordered-create", .@"document-create" => try Log.create(a, &wal, cfg),
+        else => try Log.recover(a, &wal, cfg),
+    };
     defer log.deinit();
-    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = apply_path });
+    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
     defer store.deinit();
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
     var sink = Sink{ .machine = .{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor }, .fault = &fault };
+    var documents: doc.Documents = undefined;
+    var checkpoint: sm.QuePaxaCheckpointedApply = undefined;
+    var app_dir: std.Io.Dir = undefined;
+    if (documents_enabled) {
+        app_dir = try std.Io.Dir.cwd().openDir(init.io, root, .{});
+        errdefer app_dir.close(init.io);
+        try documents.init(root, &store, &fault, Fault.documentBoundary);
+        errdefer documents.deinit();
+        machine.delegate = documents.machine();
+        checkpoint = try sm.QuePaxaCheckpointedApply.open(init.io, app_dir, &log, machine.stateMachine(), if (mode == .@"document-create" or mode == .@"document-join") .create else .recover);
+        sink.checkpoint = &checkpoint;
+    }
+    defer if (documents_enabled) {
+        checkpoint.deinit();
+        documents.deinit();
+        app_dir.close(init.io);
+    };
     var peer = Peer{
         .io = init.io,
         .alloc = a,
@@ -200,7 +280,7 @@ pub fn main(init: std.process.Init) !void {
     for (urls, 0..) |uri, i| peer.config.endpoints[i] = uri;
     var seed: u64 = undefined;
     try init.io.randomSecure(std.mem.asBytes(&seed));
-    var control = Control{ .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
+    var control = Control{ .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {

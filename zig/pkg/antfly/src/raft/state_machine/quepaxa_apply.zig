@@ -28,11 +28,15 @@ pub const QuePaxaApply = struct {
     }
 
     pub fn applyEntry(self: *QuePaxaApply, entry: anytype) !void {
-        // (configuration, index) is the replay position. Authority to serve
-        // reads or run owner-only work is established separately.
-        // Duplicate/conflicting requests still consume their committed slot.
-        const bytes = if (entry.disposition == .execute) entry.content.bytes() else &.{};
-        const committed: raft.core.Entry = .{ .term = entry.slot.configuration, .index = entry.slot.index, .data = @constCast(bytes) };
-        try self.machine.applyReady(entry.slot.group, null, &.{committed}, &.{});
+        return deliver(self.machine, entry);
     }
 };
+
+pub fn deliver(machine: raft.runtime.storage_iface.StateMachine, entry: anytype) !void {
+    // (configuration, index) is the replay position. Authority to serve
+    // reads or run owner-only work is established separately.
+    // Duplicate/conflicting requests still consume their committed slot.
+    const bytes = if (entry.disposition == .execute) entry.content.bytes() else &.{};
+    const committed: raft.core.Entry = .{ .term = entry.slot.configuration, .index = entry.slot.index, .data = @constCast(bytes) };
+    try machine.applyReady(entry.slot.group, null, &.{committed}, &.{});
+}

@@ -18,7 +18,7 @@ The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two 
 
 Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 value covers that ID and the exact command bytes. `retain` verifies and persists content before a vote. A replica missing a payload returns `MissingPayload` so the host can fetch it from a peer. `receive` persists the local quorum decision before returning it. `catchUp` validates the sending member, slot identity and content before installing a remote decision.
 
-`receipt` reports the first index of an exact request only after all earlier slots have decisions. `applyOne` resumes at the application sink's durable index. Each entry records whether to execute, consume a duplicate, or reject reuse of a request ID with different content. The sink must atomically publish its state change, any cached client result, and the new applied index. The log stores payloads on disk and retains their locations, per-slot decisions and request history in memory.
+`receipt` reports the first index of an exact request only after all earlier slots have decisions. `applyOne` resumes at the application sink's durable index. Each entry records whether to execute, consume a duplicate, or reject reuse of a request ID with different content. The sink must durably complete the state change and any cached client result before advancing the applied index. When the outputs span transactions, each destination must tolerate replay at the original group, epoch and index. The log stores payloads on disk and retains their locations, per-slot decisions and request history in memory.
 
 ## Membership changes
 
@@ -38,6 +38,8 @@ Antfly's `HttpHostDeps.quepaxa_peer` accepts a `QuePaxaRouter` executor. A singl
 
 `QuePaxaPeer` fans recorder requests out concurrently, installs decisions locally, and supports explicit announcement and pull-based catch-up. A caller can retry a bounded attempt with the same request ID. The host must drive dissemination, scheduling and client routing. `QuePaxaApply` feeds consecutive entries into Antfly's existing state-machine interface. Its cursor must reflect durable completion of every mounted apply delegate. The configuration number in a replayed entry is never an ownership token.
 
+For a shard with a raw projection and a native table database, `QuePaxaCheckpointedApply` holds an exclusive directory lock and publishes a checksummed completion record after both delegates return. Recovery checks the group, application profile, index and ordered history hash against the replica WAL. A failure to publish the record fences reads and applies until reopen. The checkpoint and the durable outputs must be provisioned and backed up together. Restoring an individual database behind a valid checkpoint requires a separate rebuild.
+
 A host that promises local application on a successful write can use `submitApplied`. It waits for the original request index to be committed and applied, reading the same durable cursor as the read barrier. A bounded attempt can exhaust its application budget after committing. Retrying the same ID and bytes resumes from the durable cursor and returns the original index, including when later writes have already applied.
 
 ## Reads
@@ -45,6 +47,10 @@ A host that promises local application on a successful write can use `submitAppl
 Within an epoch, `QuePaxaPeer.readBarrier` obtains fresh responses from a majority. Each recorder reports the highest slot for which it has a durable vote or decision, including slots above a gap. WAL replay reconstructs this number before the recorder answers. A probe carries a random 256-bit challenge, and the response authenticates the exact request. The largest reported index covers every pre-read decision because each decision's voting majority intersects the read majority. A local commit index alone can lag an acknowledged write when its proposer crashes before announcement.
 
 The reader fills its prefix up to that index. It can learn an existing decision from a peer or re-propose a recorder's retained candidate at the original slot and wait for consensus. It applies entries in order and checks the state machine's durable cursor. Callers must open a fresh, consistent snapshot of the same local state machine after the barrier succeeds. Every subsequent linearizable read needs its own barrier. An isolated reader returns an error even with a current local cursor. An unfinished write can be completed during repair. The entry and round budgets limit work per call and a retry keeps durable progress.
+
+For a read spanning multiple local stores, `readSnapshot` first obtains the same fresh quorum. It completes the locally committed prefix and calls the host’s snapshot capture under the mutex that serializes apply. This also finishes any newer local entry whose earlier apply attempt stopped between destinations. The capture callback must copy its result or pin all of its storage snapshots before returning. Budget exhaustion or an uncertain checkpoint prevents capture.
+
+The [application recovery model](../../specs/tla/QuePaxaApplication.tla) explores interrupted applies, both rename outcomes, and a read overlapping a later commit. TLC checked 680 distinct states with four counter increments. Disabling destination replay protection produces a double increment. Allowing capture at just the earlier probe index exposes a partial write.
 
 The [bounded TLA+ model](../../specs/tla/QuePaxaRead.tla) separates durable votes, decisions, learning, application and individual probe responses. TLC checked all 35,034 distinct states with three replicas and two slots. Reducing the read quorum to one produces a counterexample with an already-chosen prefix. The model assumes single-slot agreement, durable votes across restart and fresh authenticated probes. It checks read-prefix safety within those assumptions.
 
@@ -78,11 +84,13 @@ The POSIX process test starts three voting processes on loopback with separate W
 
 The metadata case runs the existing binary job-state compare-and-set commands through the same peer transport and Antfly's durable metadata state machine. Two surviving replicas reopen their metadata stores and WALs after a handoff. Each consumes delayed commands that reference the first attempt, both during a later attempt and after that attempt publishes its result. The stored job result and checkpoint are verified at each slot. This uses the job row's existing content-hash precondition and distinct attempt values. General worker fencing needs a durable generation that cannot be reused, including after deletion or restore.
 
+The document process fixture mounts the data runtime’s physical table writer. It replicates an insert and counter increments, kills the proposer after the raw projection, after the native mutation, and after the shared completion record. On restart it compares the two cursors with the stored document, retries the lost replies, and verifies the counter on a different majority. A disjoint successor group mounts one complete, stopped application image and rebuilds two fresh databases from the authenticated log. The harness checks that all three preserve the same counter and old request receipts after restarting in the new epoch. The fixture supplies its own catalog and peer addresses. Public API routing and the linked storage ABI still need end-to-end qualification.
+
 The membership suite covers a three-to-five-to-three voter change, preserving both terminal entries and request deduplication. It restarts an import at each WAL-record boundary, tests mismatched voter order and corrupted parent hashes, and rejects voting from a partial import. The native suites exercise disjoint shard voters and a retained metadata worker. The process harness kills a seal proposer, an importing receiver and a receiver immediately after its activation sync. It reopens both groups from disk and checks which group can serve reads and writes.
 
 The [bounded membership model](../../specs/tla/QuePaxaMembership.tla) assumes single-slot agreement and durable vote/learn state. TLC checked all 7,621 distinct states for a potential cut, a following slot, three voters per configuration, two candidate successors and an old-group read after successor activation. Disabling the predecessor check or the successor-identity check permits two writing quorums. Disabling import completion permits a voter to activate with a partial prefix. Ignoring the terminal decision during quorum read repair allows a stale old-group read.
 
-Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, model checking across agreement rounds and arbitrary crash schedules, broader reconfiguration histories, power-loss testing and deployment-scale measurements.
+Production qualification still requires multi-group client routing, production table and transaction service integration, metadata service admission and read routing, model checking across agreement rounds and arbitrary crash schedules, broader reconfiguration histories, power-loss testing and deployment-scale measurements.
 
 ## Verification
 
@@ -90,7 +98,7 @@ From `zig/`, run:
 
 ```sh
 zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe
-make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-membership
+make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-application tla-check-quepaxa-membership
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

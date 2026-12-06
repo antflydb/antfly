@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -281,6 +282,130 @@ def exercise_membership(binary, root):
             n.kill(verify=False)
 
 
+def exercise_documents(binary, directory):
+    root = directory / "documents"
+    root.mkdir()
+    nodes = [Replica(binary, root, i) for i in range(3)]
+    successor = root / "successor"
+    successor.mkdir()
+    new = [Replica(binary, successor, i) for i in range(3)]
+    a, b, c = nodes
+
+    def start(*peers):
+        for peer in peers:
+            peer.start("document-recover" if peer.url else "document-create")
+        endpoints = " ".join(n.url for n in nodes)
+        for peer in peers:
+            peer.check(endpoints, "configured")
+
+    def batch(**mutation):
+        return json.dumps(
+            {"table": "docs", "batch": {**mutation, "sync_level": "write"}},
+            separators=(",", ":"),
+        )
+
+    def state(peer, command, cursor, raw, count, applications=None):
+        line = peer.request(command)
+        observed = json.loads(line)
+        expect(observed["cursor"], cursor)
+        expect(observed["raw"], raw)
+        expect(json.loads(observed["document"])["count"], count)
+        if applications is not None:
+            expect(observed["applications"], applications)
+
+    insert = batch(inserts={"counter": {"count": 0}})
+    increment = batch(
+        transforms=[
+            {
+                "key": "counter",
+                "operations": [{"op": "$inc", "path": "count", "value": 1}],
+            }
+        ]
+    )
+    try:
+        start(*nodes)
+        a.check(f"write 1 8 {insert}", "ok 1")
+        state(a, "read", 1, 1, 0)
+
+        # The projection is durable, but the document mutation has not run.
+        a.check("arm projection", "armed")
+        a.check(f"write 2 8 {increment}", "cut projection")
+        for peer in nodes:
+            peer.kill()
+        start(a)
+        state(a, "inspect", 1, 2, 0)
+        a.check("read", "error QuorumUnavailable")
+        start(b)
+        a.check(f"write 2 8 {increment}", "ok 2")
+        state(a, "read", 2, 2, 1)
+
+        # The exact-position native receipt and transform have both landed.
+        # Replaying slot three must not increment the counter a second time.
+        a.check("arm document", "armed")
+        a.check(f"write 3 8 {increment}", "cut document")
+        a.kill()
+        b.kill()
+        start(a)
+        state(a, "inspect", 2, 3, 2)
+        start(c)
+        a.check(f"write 3 8 {increment}", "ok 3")
+        state(a, "read", 3, 3, 2)
+        state(c, "read", 3, 3, 2)
+        a.check(f"write 3 8 {insert}", "error RequestConflict")
+        # The completion receipt is durable but the client loses its reply.
+        a.check("arm applied", "armed")
+        a.check(f"write 4 8 {increment}", "cut applied")
+        a.kill()
+        start(b)
+        state(b, "read", 4, 4, 3)
+        c.check(f"write 4 8 {increment}", "ok 4")
+        b.kill()
+        c.kill()
+        start(*nodes)
+        state(a, "read", 4, 4, 3, applications=0)
+        for peer in (b, c):
+            state(peer, "read", 4, 4, 3)
+
+        for peer in nodes:
+            peer.check("seal", "ok 5")
+        a.kill()
+        # Copy the complete, stopped application to one new voter. Its
+        # successor WAL is supplied independently by a sealed donor.
+        shutil.copytree(
+            a.root,
+            new[0].root,
+            dirs_exist_ok=True,
+            ignore=lambda path, _: {"wal"} if Path(path) == a.root else set(),
+        )
+        donor = ("12", b.url + "/quepaxa/v1/peer", "none")
+        for index, peer in enumerate(new):
+            peer.start(
+                "document-join-retained" if index == 0 else "document-join", donor
+            )
+        for peer in (b, c):
+            peer.check(f"write 5 8 {increment}", "error ConfigurationSealed")
+            peer.kill()
+        endpoints = " ".join(peer.url for peer in new)
+        for peer in new:
+            peer.check(endpoints, "configured")
+        state(new[0], "inspect", 4, 4, 3, applications=0)
+        for index, peer in enumerate(new):
+            state(peer, "read", 5, 5, 3, applications=1 if index == 0 else 5)
+            peer.check(f"write 4 0 {increment}", "ok 4")
+        new[0].check(f"write 5 8 {increment}", "ok 6")
+        for peer in new:
+            peer.kill()
+        for peer in new:
+            peer.start("document-successor-recover")
+        for peer in new:
+            peer.check(endpoints, "configured")
+        for peer in new:
+            state(peer, "read", 6, 6, 4)
+    finally:
+        for peer in nodes + new:
+            peer.kill(verify=False)
+
+
 if __name__ == "__main__":
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
@@ -289,6 +414,7 @@ if __name__ == "__main__":
         directory = Path(root).resolve()
         exercise(binary, directory)
         exercise_membership(binary, directory)
+        exercise_documents(binary, directory)
     print(
-        "Process recovery passed at vote, decision, application, history import and epoch activation boundaries."
+        "Process recovery passed at vote, decision, application, document projection, native mutation, history import and epoch activation boundaries."
     )

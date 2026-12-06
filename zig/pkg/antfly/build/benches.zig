@@ -338,6 +338,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .optimize = optimize,
     });
     replica_process.addImport("antfly", antfly_mod);
+    replica_process.addImport("raft_engine", raft_engine_mod);
     replica_process.addImport("quepaxa", quepaxa_mod);
     const replica_exe = b.addExecutable(.{ .name = "quepaxa-test-replica", .root_module = replica_process });
     const crash_test = b.addSystemCommand(&.{"python3"});

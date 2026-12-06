@@ -1,0 +1,108 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Local completion receipt for state machines with multiple durable outputs.
+//! Each output must tolerate replay at the same group, original epoch and
+//! index. The directory and every output form one application recovery unit.
+const std = @import("std");
+const fs = @import("antfly_runtime_fs").fs_paths;
+const raft = @import("raft_engine");
+const deliver = @import("quepaxa_apply.zig").deliver;
+
+pub const CheckpointedApply = struct {
+    const filename = "quepaxa-applied.v1";
+    const size = 92;
+    io: std.Io,
+    dir: std.Io.Dir,
+    lock: std.Io.File,
+    machine: raft.runtime.storage_iface.StateMachine,
+    group: u64,
+    application: u64,
+    index: u64 = 0,
+    hash: [32]u8 = @splat(0),
+    uncertain: bool = false,
+
+    /// Caller owns the directory handle and supplies the log while it is
+    /// quiescent. Only provision an empty projection with create. Reopen an
+    /// existing dataset with recover, even when its checkpoint is at zero.
+    pub fn open(io: std.Io, dir: std.Io.Dir, log: anytype, machine: raft.runtime.storage_iface.StateMachine, mode: enum { create, recover }) !CheckpointedApply {
+        const lock = dir.createFile(io, "quepaxa-applied.lock", .{ .read = true, .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+            error.WouldBlock => return error.ApplicationAlreadyOpen,
+            else => return err,
+        };
+        errdefer lock.close(io);
+        var self = CheckpointedApply{ .io = io, .dir = dir, .lock = lock, .machine = machine, .group = log.config.group, .application = log.config.application };
+        if (mode == .create) {
+            try self.publish(0, try log.prefixHash(0), false);
+        } else {
+            var buffer: [size + 1]u8 = undefined;
+            const bytes = try dir.readFile(io, filename, &buffer);
+            if (bytes.len != size or !std.mem.eql(u8, bytes[0..4], "QPC1")) return error.InvalidApplicationCheckpoint;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(bytes[0..60], &digest, .{});
+            if (!std.mem.eql(u8, &digest, bytes[60..92])) return error.InvalidApplicationCheckpoint;
+            if (std.mem.readInt(u64, bytes[4..12], .little) != self.group or std.mem.readInt(u64, bytes[12..20], .little) != self.application) return error.WrongApplicationCheckpoint;
+            self.index = std.mem.readInt(u64, bytes[20..28], .little);
+            self.hash = bytes[28..60].*;
+            if (!std.meta.eql(self.hash, try log.prefixHash(self.index))) return error.WrongApplicationHistory;
+            // A previous process may have stopped after rename and before
+            // directory fsync. Settle that publication before serving a read.
+            try fs.syncDirectoryHandlePortable(io, dir);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *CheckpointedApply) void {
+        self.lock.close(self.io);
+        self.* = undefined;
+    }
+
+    pub fn appliedIndex(self: *const CheckpointedApply, group: u64) !u64 {
+        if (self.uncertain) return error.ApplicationRecoveryRequired;
+        if (self.group != group) return error.WrongApplicationCheckpoint;
+        return self.index;
+    }
+
+    /// Invoked under the peer's apply lock. Errors from the state machine
+    /// leave the old completion receipt available for exact-position replay.
+    pub fn applyEntry(self: *CheckpointedApply, entry: anytype) !void {
+        const before = try self.appliedIndex(entry.slot.group);
+        if (entry.slot.index != try std.math.add(u64, before, 1)) return error.NoncontiguousApplication;
+        const hash = entry.extendPrefix(self.hash);
+        try deliver(self.machine, entry);
+        self.publish(entry.slot.index, hash, true) catch |err| {
+            self.uncertain = true;
+            return err;
+        };
+        self.index = entry.slot.index;
+        self.hash = hash;
+    }
+
+    fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {
+        var bytes: [size]u8 = undefined;
+        bytes[0..4].* = "QPC1".*;
+        std.mem.writeInt(u64, bytes[4..12], self.group, .little);
+        std.mem.writeInt(u64, bytes[12..20], self.application, .little);
+        std.mem.writeInt(u64, bytes[20..28], index, .little);
+        bytes[28..60].* = hash;
+        std.crypto.hash.Blake3.hash(bytes[0..60], bytes[60..92], .{});
+        var atomic = try self.dir.createFileAtomic(self.io, filename, .{ .replace = replace });
+        defer atomic.deinit(self.io);
+        try atomic.file.writeStreamingAll(self.io, &bytes);
+        try atomic.file.sync(self.io);
+        if (replace) try atomic.replace(self.io) else try atomic.link(self.io);
+        try fs.syncDirectoryHandlePortable(self.io, self.dir);
+    }
+};

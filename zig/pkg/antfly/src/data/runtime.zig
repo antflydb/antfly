@@ -1264,7 +1264,7 @@ const DataDescriptorFactory = struct {
     }
 };
 
-const RaftTableApplyStateMachine = struct {
+pub const RaftTableApplyStateMachine = struct {
     const RetryApplyCheckpoint = struct {
         native_snapshot_installed: u64 = 0,
         completed_index: u64 = 0,
@@ -1745,7 +1745,7 @@ const RaftTableApplyStateMachine = struct {
         try admission.check(self.alloc, observation, context);
     }
 
-    fn init(
+    pub fn init(
         alloc: std.mem.Allocator,
         replica_root_dir: []const u8,
         catalog: antfly.public_api.table_catalog.CatalogSource,
@@ -1835,7 +1835,7 @@ const RaftTableApplyStateMachine = struct {
         self.applied_mutex.unlock();
     }
 
-    fn attachProvisionedStorage(
+    pub fn attachProvisionedStorage(
         self: *RaftTableApplyStateMachine,
         storage: *antfly.public_api.ProvisionedGroupStorage,
     ) void {
@@ -2604,7 +2604,7 @@ const RaftTableApplyStateMachine = struct {
         self.read_barriers.retireGroup(group_id);
     }
 
-    fn stateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
+    pub fn stateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
         return .{
             .ptr = self,
             .vtable = &.{

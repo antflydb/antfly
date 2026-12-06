@@ -113,6 +113,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             first_index: u64,
             disposition: enum { execute, duplicate, request_conflict, reconfigure },
             content: Content,
+
+            pub fn extendPrefix(self: Entry, prior: [32]u8) [32]u8 {
+                return qp.membership.extend(prior, self.slot.configuration, self.value);
+            }
         };
         pub const PeerProtocol = qp.wire.Protocol(voters);
         pub const voter_count = voters;
@@ -423,9 +427,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         /// after is the state machine's durable applied index. The sink must
-        /// commit its mutations (including cached results) and that index in
-        /// one transaction. Duplicate and conflicting retries advance the
-        /// index without executing the command again.
+        /// durably complete all mutations and cached results before advancing
+        /// that cursor. Outputs committed separately must tolerate replay at
+        /// the same slot. Duplicate and conflicting retries only advance it.
         pub fn next(self: *Self, a: std.mem.Allocator, after: u64) !?Entry {
             try self.checkReady();
             if (after > self.committed) return error.AppliedIndexAheadOfLog;
@@ -462,7 +466,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.learn(id, value);
         }
 
-        /// applyEntry must atomically consume one slot and persist its cursor.
+        /// applyEntry must durably consume the slot before publishing its cursor.
         /// Reading the sink's cursor on every retry handles a lost apply ack.
         pub fn applyOne(self: *Self, a: std.mem.Allocator, sink: anytype) !bool {
             const cursor = try sink.appliedIndex(self.config.group);
@@ -470,6 +474,21 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             defer entry.content.deinit(a);
             try sink.applyEntry(entry);
             return true;
+        }
+
+        /// Check an application checkpoint against this replica's contiguous
+        /// history, including the original epochs of transferred entries.
+        pub fn prefixHash(self: *const Self, index: u64) ![32]u8 {
+            try self.checkReady();
+            if (index > self.committed) return error.AppliedIndexAheadOfLog;
+            if (self.config.ordered_membership and index == self.committed) return self.prefix_hash;
+            var hash: [32]u8 = @splat(0);
+            var i: u64 = 0;
+            while (i < index) {
+                i += 1;
+                hash = qp.membership.extend(hash, self.originalEpoch(i), self.decisions.get(i).?);
+            }
+            return hash;
         }
 
         fn originalEpoch(self: *const Self, index: u64) u64 {
