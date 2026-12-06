@@ -196,7 +196,7 @@ const ParsedGlobalQueryTable = struct {
 };
 
 fn parseGlobalQueryTable(alloc: std.mem.Allocator, body: []const u8) !ParsedGlobalQueryTable {
-    var parsed = parsePublicGlobalQueryBody(alloc, body) catch return error.InvalidQueryRequest;
+    var parsed = try parsePublicGlobalQueryBody(alloc, body);
     errdefer parsed.deinit();
     if ((parsed.value.table == null) == (parsed.value.table_target == null)) return error.InvalidQueryRequest;
     const target: system_catalog.Target = if (parsed.value.table_target) |target| .{
@@ -248,8 +248,8 @@ test "OCC version zero matches only an absent document" {
     try std.testing.expect(ApiHttpServer.readSetVersionMatches(7, 7));
 }
 
-fn parsePublicGlobalQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.GlobalStatefulQueryRequest) {
-    try query_contract.validatePublicQuerySortTupleContract(alloc, body);
+pub fn parsePublicGlobalQueryBody(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(metadata_openapi.GlobalStatefulQueryRequest) {
+    try query_contract.validateQuerySortTuple(alloc, body, .discard);
     return metadata_server_openapi.server.parseGlobalQueryBody(alloc, body);
 }
 
@@ -28034,8 +28034,10 @@ pub const ApiHttpServer = struct {
             if (line.len == 0) continue;
 
             const logical_table_name = if (route_table_name) |name| name else blk: {
-                var parsed_table = parseGlobalQueryTable(arena, line) catch {
-                    return query_request_diagnostics.invalidGlobalQueryResponse(self.alloc, line);
+                var parsed_table = parseGlobalQueryTable(arena, line) catch |err| {
+                    if (try query_request_diagnostics.globalEnvelopeErrorBody(self.alloc, line, err)) |detail|
+                        return contextual_operations.jsonWithStatus(400, detail, false);
+                    return contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
                 };
                 defer parsed_table.deinit();
                 if (parsed_table.table_name.len == 0) {
@@ -68228,6 +68230,13 @@ test "admission routing standalone query preserves hierarchy pointers over HTTP"
     var reads = FakeReads{};
     var server = ApiHttpServer.init(alloc, .{}, FakeSource.iface(), reads.source(), null);
     defer server.deinit();
+    // Global envelope failures return before the table executor binds its diagnostics.
+    db_mod.recordSortRejectionDiagnostic("outer", "outer_reason", "outer_detail");
+    defer db_mod.resetLastSortRejectionDiagnostic();
+    try std.testing.expectError(error.InvalidQueryRequest, parsePublicGlobalQueryBody(alloc,
+        \\{"table":"docs","order_\u0062y":[{"field":"inner","unknown":true}]}
+    ));
+    try std.testing.expectEqualStrings("outer", db_mod.takeLastSortRejectionDiagnostic().?.field);
     const valid_body =
         \\{"table":"docs","full_text_search":{"match":"pelican"},"fields":[],"hierarchy":{"group_by":{"level":"source","matches":{"fields":[]}}}}
     ;

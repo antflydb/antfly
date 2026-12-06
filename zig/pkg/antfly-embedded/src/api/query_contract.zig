@@ -21,6 +21,14 @@ pub const ValidationDiagnostic = struct {
     pointer: []const u8,
     message: []const u8,
 };
+pub const missing_group_fields_diagnostic: ValidationDiagnostic = .{
+    .pointer = "/fields",
+    .message = "Specify top-level fields when using hierarchy.group_by. Use [] for group identity without stored fields.",
+};
+pub const missing_match_fields_diagnostic: ValidationDiagnostic = .{
+    .pointer = "/hierarchy/group_by/matches/fields",
+    .message = "Specify hierarchy.group_by.matches.fields. Use [] for match identity without stored fields.",
+};
 pub const ValidationDiagnosticStorage = struct {
     diagnostic: ?ValidationDiagnostic = null,
 };
@@ -310,28 +318,44 @@ pub fn publicExactSortRejection(reason: []const u8, detail: []const u8) PublicEx
 }
 
 pub fn validatePublicQuerySortTupleContract(alloc: std.mem.Allocator, body: []const u8) !void {
-    if (std.mem.indexOf(u8, body, "\"order_by\"") == null) return;
+    return validateQuerySortTuple(alloc, body, .record);
+}
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
+/// Global envelope decoding has no consumer for an exact-sort diagnostic.
+/// Keep that preflight from overwriting the caller's worker-local sort state.
+pub fn validateQuerySortTuple(alloc: std.mem.Allocator, body: []const u8, diagnostic: enum { record, discard }) !void {
+    if (std.mem.indexOf(u8, body, "\"order_by\"") == null and std.mem.indexOf(u8, body, "\\u00") == null) return;
+
+    // An escaped member name is equivalent to its literal spelling. Decode the
+    // key while skipping unrelated values such as large embedding arrays.
+    const input = std.mem.trimStart(u8, body, " \t\r\n");
+    if (!std.mem.startsWith(u8, input, "{")) {
+        if (!try std.json.validate(alloc, input)) return error.InvalidQueryRequest;
+        return;
+    }
+    const Sort = struct { order_by: ?std.json.Value = null };
+    const parsed = std.json.parseFromSlice(Sort, alloc, input, .{ .ignore_unknown_fields = true }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
-    const object = switch (parsed.value) {
-        .object => |object| object,
-        else => return,
-    };
-    const order_by = object.get("order_by") orelse return;
-    if (order_by == .null) return;
-    if (order_by != .array) return recordInvalidSortTuple("*");
+    if (invalidSortTupleField(parsed.value.order_by orelse return)) |field| {
+        if (diagnostic == .record) recordUnsupportedExactSortDiagnostic(field, "invalid_sort_tuple", "invalid_sort_tuple");
+        return error.InvalidQueryRequest;
+    }
+}
+
+fn invalidSortTupleField(order_by: std.json.Value) ?[]const u8 {
+    if (order_by != .array) return "*";
 
     for (order_by.array.items) |item| {
-        if (item != .object) return recordInvalidSortTuple("*");
-        const field = publicSortTupleFieldName(item.object) orelse "*";
+        if (item != .object) return "*";
         var it = item.object.iterator();
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
             if (std.mem.eql(u8, key, "field") or std.mem.eql(u8, key, "desc")) continue;
-            return recordInvalidSortTuple(field);
+            return publicSortTupleFieldName(item.object) orelse "*";
         }
     }
+    return null;
 }
 
 fn publicSortTupleFieldName(object: std.json.ObjectMap) ?[]const u8 {
@@ -340,11 +364,6 @@ fn publicSortTupleFieldName(object: std.json.ObjectMap) ?[]const u8 {
         .string => |value| value,
         else => null,
     };
-}
-
-fn recordInvalidSortTuple(field: []const u8) error{InvalidQueryRequest} {
-    recordUnsupportedExactSortDiagnostic(field, "invalid_sort_tuple", "invalid_sort_tuple");
-    return error.InvalidQueryRequest;
 }
 
 pub fn publicExactSortReason(reason: []const u8, detail: []const u8) []const u8 {
@@ -12603,7 +12622,7 @@ fn applyPublicHierarchyControls(
                             return error.InvalidQueryRequest;
                         }
                     }
-                    if (!fields_set) return invalidQueryField("/hierarchy/group_by/matches/fields", "Specify hierarchy.group_by.matches.fields. Use [] for match identity without stored fields.");
+                    if (!fields_set) return invalidQueryField(missing_match_fields_diagnostic.pointer, missing_match_fields_diagnostic.message);
                 } else {
                     return error.InvalidQueryRequest;
                 }
@@ -12751,7 +12770,7 @@ fn applyPublicHierarchyControls(
         // so canonical grouping cannot accidentally recreate the
         // unbounded `_chunks.*` response shape it is intended to avoid.
         if (!objectHasNonNullField(parsed.value.object, "fields"))
-            return invalidQueryField("/fields", "Specify top-level fields when using hierarchy.group_by. Use [] for group identity without stored fields.");
+            return invalidQueryField(missing_group_fields_diagnostic.pointer, missing_group_fields_diagnostic.message);
         // A source group already carries its projected source document in
         // the top-level hit. Repeating it on the group and every nested
         // match defeats the bounded hierarchy response contract.
