@@ -915,14 +915,9 @@ pub const MetadataHttpClient = struct {
         try mapResponseStatus(response, error.InvalidNodeRegistrationRequest, null, null);
     }
 
-    /// A successful authenticated response proves the metadata leader has
-    /// durably activated the store-root UUID decoder on every member that can
-    /// apply the subsequent registration. Absent/upgrade-required routes are
-    /// a safe legacy registration verdict; all other failures remain errors.
-    pub fn storeRootReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
-        return (try self.storeRootActivatedVersion(base_uri)) != 0;
-    }
-
+    /// Return the topology version activated across the metadata membership.
+    /// Zero selects the baseline registration when the route is unavailable on
+    /// a released peer. Transient failures and malformed replies remain errors.
     pub fn storeRootActivatedVersion(self: *MetadataHttpClient, base_uri: []const u8) !u16 {
         return self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version);
     }
@@ -3270,11 +3265,12 @@ fn consumerTests() type {
                     };
                 }
             };
-            const cases = [_]struct { status: u16, body: []const u8, result: ?bool, err: ?anyerror }{
-                .{ .status = 200, .body = "{\"activated_version\":17}", .result = true, .err = null },
-                .{ .status = 404, .body = "", .result = false, .err = null },
-                .{ .status = 405, .body = "", .result = false, .err = null },
-                .{ .status = 426, .body = "", .result = false, .err = null },
+            const cases = [_]struct { status: u16, body: []const u8, result: ?u16, err: ?anyerror }{
+                .{ .status = 200, .body = "{\"activated_version\":17}", .result = 17, .err = null },
+                .{ .status = 200, .body = "{\"activated_version\":100}", .result = 100, .err = null },
+                .{ .status = 404, .body = "", .result = 0, .err = null },
+                .{ .status = 405, .body = "", .result = 0, .err = null },
+                .{ .status = 426, .body = "", .result = 0, .err = null },
                 .{ .status = 200, .body = "{\"activated_version\":16}", .result = null, .err = error.InvalidStoreRootReadinessResponse },
                 .{ .status = 200, .body = "not json", .result = null, .err = error.InvalidStoreRootReadinessResponse },
                 .{ .status = 200, .body = "{\"activated_version\":17,\"padding\":\"" ++ (z17RepeatString("x", 1024)) ++ "\"}", .result = null, .err = error.InvalidStoreRootReadinessResponse },
@@ -3284,14 +3280,11 @@ fn consumerTests() type {
                 var executor = ResponseExecutor{ .status = case.status, .body = case.body };
                 var client = MetadataHttpClient.init(std.testing.allocator, executor.executor());
                 if (case.err) |expected| {
-                    try std.testing.expectError(expected, client.storeRootReadiness("http://127.0.0.1:9000"));
+                    try std.testing.expectError(expected, client.storeRootActivatedVersion("http://127.0.0.1:9000"));
                 } else {
-                    try std.testing.expectEqual(case.result.?, try client.storeRootReadiness("http://127.0.0.1:9000"));
+                    try std.testing.expectEqual(case.result.?, try client.storeRootActivatedVersion("http://127.0.0.1:9000"));
                 }
             }
-            var current = ResponseExecutor{ .status = 200, .body = "{\"activated_version\":100}" };
-            var version_client = MetadataHttpClient.init(std.testing.allocator, current.executor());
-            try std.testing.expectEqual(@as(u16, 100), try version_client.storeRootActivatedVersion("http://127.0.0.1:9000"));
             const signing_cases = [_]struct { status: u16, body: []const u8, result: ?bool, err: ?anyerror }{
                 .{ .status = 200, .body = "{\"activated_version\":18}", .result = true, .err = null },
                 .{ .status = 200, .body = "{\"activated_version\":17}", .result = null, .err = error.InvalidStoreRootReadinessResponse },

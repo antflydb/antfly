@@ -1708,10 +1708,10 @@ const RoutePinnedCatalog = struct {
 
     // Retain the base catalog's compact read/validation capability. Rebuilding
     // a bulk projection here loses sources that deliberately expose only the
-    // exact table route. Callers still compare the fresh result to their fence.
+    // exact table route. Related-table reads resolve their own namespace here.
+    // Fence validation still requires this request's pinned table.
     fn resolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
         const self = cast(ptr);
-        if (!std.mem.eql(u8, self.table_name, table_name)) return error.RouteIdentityNotPinned;
         if (self.base.vtable.resolve_route) |resolve|
             return try resolve(self.base.ptr, alloc, table_name, query, deadline_ns);
         return try table_catalog.resolveRoute(alloc, try self.base.routingSource(), table_name, query, deadline_ns);
@@ -24315,6 +24315,10 @@ fn consumerTests() type {
                 8001,
             );
             try std.testing.expect(related_namespace.eql(.{ .table_id = 9, .shard_id = 8001, .range_id = 31 }));
+            try std.testing.expectError(
+                error.RouteIdentityNotPinned,
+                table_catalog.validateCatalogRouteFenceUntil(std.testing.allocator, pinned_source, "related", fence, null),
+            );
             try std.testing.expectEqual(@as(usize, 2), stale.admin_calls);
         }
 
