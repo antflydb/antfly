@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
 pub const wal = @import("antfly_local_sources").storage_wal;
 
 pub const CommitStats = wal.CommitStats;

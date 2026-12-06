@@ -124,8 +124,12 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             if (self.poisoned) return error.RecoveryRequired;
             const expected = try std.math.add(u64, self.last_lsn, 1);
             errdefer self.poisoned = true;
-            if (try self.wal.append(frame) != expected) return error.WrongLogSequence;
-            try self.wal.sync(true);
+            // appendSynced covers both the bytes and their replay position.
+            // Older adapters require an explicit barrier before any reply.
+            const synced_append = @hasDecl(Wal, "appendSynced");
+            const lsn = if (synced_append) try self.wal.appendSynced(frame) else try self.wal.append(frame);
+            if (lsn != expected) return error.WrongLogSequence;
+            if (!synced_append) try self.wal.sync(true);
             self.last_lsn = expected;
             return expected;
         }

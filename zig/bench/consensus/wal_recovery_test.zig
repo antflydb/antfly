@@ -44,6 +44,68 @@ test "QuePaxa recorder and fast proposal survive Antfly WAL reopen" {
     try std.testing.expectEqual(@as(u64, 4), wal.lastLsn());
 }
 
+test "QuePaxa acknowledged votes survive loss of all unsynced device state" {
+    const sim = @import("wal").storage_sim;
+    const Q = qp.Slot(u64, 3);
+    const Store = qp.WalStore(u64, 3, WAL);
+    const id: qp.SlotId = .{ .group = 4, .configuration = 1, .index = 1 };
+    var rng = std.Random.DefaultPrng.init(42);
+    const a = std.testing.allocator;
+
+    for ([_]bool{ false, true }) |no_sync| {
+        var device = sim.ModeledDevice.init(a);
+        defer device.deinit();
+        const path = "/quepaxa-durable-vote";
+        const opts: @import("wal").WalOptions = .{
+            .backend = .lsm,
+            .storage = device.storage(),
+            .no_sync = no_sync,
+            .lsm_options = .{ .wal_segment_bytes = 32 },
+        };
+        var vote: Q.Request = undefined;
+        {
+            var wal = try WAL.open(path, opts);
+            defer wal.abandonAfterCrash();
+            var store = try Store.open(a, &wal, 1001);
+            defer store.deinit();
+
+            var proposer = try Q.Proposer.init(id, 0, 42, &store);
+            vote = try proposer.request(1, rng.random());
+            _ = try Q.Recorder.record(id, vote, &store);
+            try device.device().crash();
+        }
+        var later = vote;
+        later.step += 1;
+        {
+            var wal = try WAL.open(path, opts);
+            defer wal.abandonAfterCrash();
+            try std.testing.expectEqual(@as(u64, 2), wal.lastLsn());
+            var store = try Store.open(a, &wal, 1001);
+            defer store.deinit();
+            try std.testing.expectEqual(@as(u64, 42), try store.bind(id, 99));
+            try std.testing.expectEqualDeep(vote.proposal, (try store.load(id)).first);
+
+            // A failed barrier must suppress both the new reply and a stale
+            // reply based on the previous in-memory recorder.
+            device.injectSyncFailure();
+            try std.testing.expectError(error.InjectedSyncFault, Q.Recorder.record(id, later, &store));
+            try std.testing.expectError(error.RecoveryRequired, Q.Recorder.record(id, vote, &store));
+            try device.device().crash();
+        }
+        var wal = try WAL.open(path, opts);
+        defer wal.close();
+        var store = try Store.open(a, &wal, 1001);
+        defer store.deinit();
+        try std.testing.expectEqual(@as(u64, 42), try store.bind(id, 99));
+        const recovered = try store.load(id);
+        try std.testing.expect(recovered.step == vote.step or recovered.step == later.step);
+        try std.testing.expectEqualDeep(vote.proposal, recovered.first);
+        const reply = try Q.Recorder.record(id, later, &store);
+        try std.testing.expectEqual(later.step, reply.step);
+        try std.testing.expectEqualDeep(vote.proposal, reply.previous);
+    }
+}
+
 fn ReplicaFiles(comptime n: usize) type {
     return struct {
         const Self = @This();

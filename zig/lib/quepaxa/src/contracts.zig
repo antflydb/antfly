@@ -102,6 +102,48 @@ test "ambiguous persistence prevents later replies until durable state is recove
     try std.testing.expectError(error.InvalidConsensusRecord, Store.open(a, &wal, 1));
 }
 
+test "synced append with a lost acknowledgement requires recorder recovery" {
+    const SyncedWal = struct {
+        inner: TestWal,
+        lose_reply: bool = false,
+        barriers: usize = 0,
+
+        pub fn appendSynced(self: *@This(), bytes: []const u8) !u64 {
+            const lsn = try self.inner.append(bytes);
+            if (self.lose_reply) return error.LostAcknowledgement;
+            return lsn;
+        }
+        pub fn lastLsn(self: *@This()) u64 {
+            return self.inner.lastLsn();
+        }
+        pub fn readAt(self: *@This(), a: std.mem.Allocator, lsn: u64) @TypeOf(self.inner.readAt(a, lsn)) {
+            return self.inner.readAt(a, lsn);
+        }
+        pub fn sync(self: *@This(), _: bool) !void {
+            self.barriers += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    const Replica = qp.WalStore(u64, 5, SyncedWal);
+    var wal = SyncedWal{ .inner = .{ .allocator = a } };
+    defer wal.inner.deinit();
+    {
+        var store = try Replica.open(a, &wal, 10);
+        defer store.deinit();
+        var p = try Q.Proposer.init(id, 0, 42, &store);
+        var rng = std.Random.DefaultPrng.init(5);
+        const vote = try p.request(1, rng.random());
+        wal.lose_reply = true;
+        try std.testing.expectError(error.LostAcknowledgement, Q.Recorder.record(id, vote, &store));
+        try std.testing.expectError(error.RecoveryRequired, Q.Recorder.record(id, vote, &store));
+        try std.testing.expectEqual(@as(usize, 1), wal.barriers);
+    }
+    var store = try Replica.open(a, &wal, 10);
+    defer store.deinit();
+    try std.testing.expectEqual(@as(u64, 42), (try store.load(id)).first.value);
+    try std.testing.expectEqual(@as(u64, 42), try store.bind(id, 99));
+}
+
 test "every supported Antfly replication factor requires a strict majority" {
     inline for (.{ 1, 2, 3, 4, 5 }) |n| {
         const Core = qp.Slot(u64, n);

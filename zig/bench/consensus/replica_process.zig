@@ -69,26 +69,22 @@ const Fault = struct {
     }
 };
 
-// Delegate all file operations to the real WAL. For the two selected QPX1
-// recorder and QPD1 decision frames, stop after fsync and before returning
-// control to the protocol. ReplicaLog serializes this wrapper with the WAL.
+// Stop at selected durable frames before returning control to the protocol.
 const CrashWal = struct {
     inner: antfly.wal.WAL,
     fault: *Fault,
-    pending: Cut = .none,
 
     pub fn appendAt(self: *CrashWal, lsn: u64, data: []const u8) !u64 {
         return self.inner.appendAt(lsn, data);
     }
-    pub fn append(self: *CrashWal, data: []const u8) !u64 {
-        const lsn = try self.inner.append(data);
-        self.pending = if (std.mem.startsWith(u8, data, "QPH1")) .inherited else if (std.mem.eql(u8, data, "QPA1")) .activation else if (std.mem.startsWith(u8, data, "QPD1")) .decision else if (data.len > 5 and std.mem.startsWith(u8, data, "QPX1") and data[5] == 2) .vote else .none;
+    pub fn appendSynced(self: *CrashWal, data: []const u8) !u64 {
+        const lsn = try self.inner.appendSynced(data);
+        const cut: Cut = if (std.mem.startsWith(u8, data, "QPH1")) .inherited else if (std.mem.eql(u8, data, "QPA1")) .activation else if (std.mem.startsWith(u8, data, "QPD1")) .decision else if (data.len > 5 and std.mem.startsWith(u8, data, "QPX1") and data[5] == 2) .vote else .none;
+        try self.fault.visit(cut);
         return lsn;
     }
     pub fn sync(self: *CrashWal, force: bool) !void {
         try self.inner.sync(force);
-        try self.fault.visit(self.pending);
-        self.pending = .none;
     }
     pub fn lastLsn(self: *CrashWal) u64 {
         return self.inner.lastLsn();

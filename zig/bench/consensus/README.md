@@ -127,12 +127,16 @@ starts before process startup and ends when both restored projections contain
 all 153 rows. Raft elects a leader, and QuePaxa runs a quorum read that can
 recover an unannounced decision. The remaining voter rejoins and must reach
 the same state through replication. Data equality checks use local inspection.
+The controller then stops all three voters and sums the logical file sizes in
+each replica directory, including its consensus and application state.
 
 These measurements cover one host, one raw shard projection and a serial
 client. Production HTTP admission, metadata workloads, native document and
 index costs, concurrent clients and inter-host latency need separate trials.
 
-### Measured on Apple M4 Max, macOS 27.0.1, Zig 0.17.0 ReleaseSafe
+### Before the native WAL change
+
+Apple M4 Max, macOS 27.0.1, Zig 0.17.0 ReleaseSafe.
 
 | Protocol | Healthy p50 | Healthy p99 | Healthy writes/s | Gap after SIGKILL | Gap after SIGSTOP | Cold majority |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -144,3 +148,25 @@ measurements per protocol. Each fault column reports the median of its four
 trials. All 16 clusters recovered all 153 expected rows on every voter.
 The Raft baseline asserted that its asynchronous sender pool was active.
 This was a shared workstation. See the [per-trial results](results/durable-loopback-macos-arm64.jsonl).
+
+### With the native WAL durability boundary
+
+The original QuePaxa adapter called `sync(true)` after every WAL append.
+For a synchronous LSM commit, the record and its replay position are already
+durable. The extra call also flushes deferred LSM work. The native adapter
+now completes these writes at the synchronous commit. When the backend
+cannot guarantee a synchronous commit, it still calls `sync(true)`.
+
+| Protocol | Healthy p50 | Healthy p99 | Healthy writes/s | Gap after SIGKILL | Gap after SIGSTOP | Cold majority | Files across three voters after rejoin |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raft | 0.82 ms | 7.76 ms | 724 | 4,883 ms | 4,856 ms | 4,100 ms | 365 KiB |
+| QuePaxa | 2.80 ms | 5.54 ms | 354 | 9.7 ms | 4.8 ms | 59 ms | 743 KiB |
+
+On the same workstation and workload, QuePaxa healthy throughput rose from
+82 to 354 writes/s. It reached 49% of the paired Raft throughput and used
+about twice the total file bytes at the end of this short run. File sizes
+include catalog and projection state and any retained WAL. Measuring write
+amplification or long-run disk usage requires additional instrumentation
+and a longer run. All 16 clusters recovered all 153 rows on all three voters.
+The columns use the same per-cluster medians as the earlier comparison.
+[Per-trial results with the native WAL change](results/durable-synced-wal-macos-arm64.jsonl).

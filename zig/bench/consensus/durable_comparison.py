@@ -127,6 +127,14 @@ def run_cluster(binary, protocol, root, writes, fault):
         cold_end = time.monotonic_ns()
         start(nodes, [writer], protocol)
         verify(nodes, [writer], protocol, expected)
+        for node in nodes:
+            node.kill()
+        # Include consensus, catalog and projection files after rejoin. Stop
+        # the processes first so background storage work cannot race the walk.
+        replica_file_bytes = [
+            sum(path.stat().st_size for path in node.root.rglob("*") if path.is_file())
+            for node in nodes
+        ]
         ordered = sorted(healthy)
         return {
             "protocol": protocol,
@@ -138,6 +146,7 @@ def run_cluster(binary, protocol, root, writes, fault):
             "failover_gap_ms": round((recovered - end) / 1e6, 3),
             "cold_majority_ms": round((cold_end - cold_start) / 1e6, 3),
             "verified_rows_per_voter": len(expected),
+            "recovered_replica_file_bytes": replica_file_bytes,
         }
     finally:
         for node in nodes:
