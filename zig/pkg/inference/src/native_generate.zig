@@ -8466,6 +8466,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             defer compute.deinit();
             trace("end", "cuda_init");
             trace("begin", "admission");
+            var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var device = try compute.deviceMemoryInfo();
             if (media_inputs.projector == null and compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
                 cfg.num_hidden_layers == 30 and cfg.num_experts_per_tok == 8 and arithmetic.canSelectResidentText(store))
@@ -8476,20 +8477,21 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                     error.MemoryBudgetExceeded => null,
                     else => return err,
                 };
+                if (resident_budget) |budget| try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, budget.backendTotalBytes(), &device);
                 if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
                     if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
                         plan = resident_plan;
                         std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
                     } else |err| {
-                        std.log.debug("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
+                        std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
                         _ = arithmetic.setResidentText(false);
                     }
                 } else {
+                    std.log.info("diffusion CUDA resident BF16 admission declined: plan_admitted={} driver_free_bytes={d}", .{ resident_budget != null, device.free_bytes });
                     _ = arithmetic.setResidentText(false);
                 }
             }
             const decoder = @import("architectures/diffusion_gemma.zig");
-            var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var admission_plan = plan;
             const candidate_bytes = if (decoder.cudaMappedBf16ExpertSources() and compute.supportsMappedBf16Banks())
                 try decoder.visitMappedExpertBanks(store, null, &compute)
@@ -8515,27 +8517,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                 compute.prepared_bf16_banks = &placement;
                 std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
             }
-            if (budget.backendTotalBytes() > device.free_bytes and @import("builtin").os.tag == .linux and
-                @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
-                (try compute.ctx.driver.defaultDeviceMemory()).unified)
-            {
-                // On integrated Linux CUDA devices the driver can report MemFree
-                // even when our read-only expert banks are in reclaimable cache.
-                // Release the last banks first to preserve the next upload's pages.
-                var remaining = gguf.parsed.tensors.len;
-                while (remaining > 0 and budget.backendTotalBytes() > device.free_bytes) {
-                    remaining -= 1;
-                    const tensor = gguf.parsed.tensors[remaining];
-                    if (!std.mem.endsWith(u8, tensor.name, "_exps.weight") or tensor.tensor_type != .known or tensor.tensor_type.known != .BF16) continue;
-                    if (placement.by_source.count() != 0) {
-                        const primary = store.ggufMappedArtifactBytes() orelse return error.InvalidCheckpoint;
-                        if (tensor.data_offset >= primary.len) return error.InvalidCheckpoint;
-                        if (placement.by_source.contains(@intFromPtr(primary.ptr + @as(usize, @intCast(tensor.data_offset))))) continue;
-                    }
-                    gguf.discardTensorFileCache(tensor.name);
-                    device = try compute.deviceMemoryInfo();
-                }
-            }
+            try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, budget.backendTotalBytes(), &device);
             if (budget.backendTotalBytes() > device.free_bytes) {
                 std.log.err("diffusion CUDA admission requires {d} bytes on the device, driver reports {d} free of {d}", .{ budget.backendTotalBytes(), device.free_bytes, device.total_bytes });
                 return error.MemoryBudgetExceeded;
@@ -8552,6 +8534,37 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
         return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
     }
     return error.UnsupportedBackend;
+}
+
+fn reclaimDiffusionUploadPages(
+    compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute,
+    gguf: *@import("models/tensor_store.zig").GgufStore,
+    store: @import("models/tensor_store.zig").TensorStore,
+    placement: *const @import("ops/cuda/cuda_compute.zig").CudaCompute.Bf16BankPlacement,
+    required: usize,
+    device: *@import("ops/cuda/context.zig").DeviceMemoryInfo,
+) !void {
+    if (required > device.free_bytes and @import("builtin").os.tag == .linux and
+        @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
+        (try compute.ctx.driver.defaultDeviceMemory()).unified)
+    {
+        // On integrated Linux CUDA devices the driver can report MemFree
+        // even when our read-only expert banks are in reclaimable cache.
+        // Release the last banks first to preserve the next upload's pages.
+        var remaining = gguf.parsed.tensors.len;
+        while (remaining > 0 and required > device.free_bytes) {
+            remaining -= 1;
+            const tensor = gguf.parsed.tensors[remaining];
+            if (!std.mem.endsWith(u8, tensor.name, "_exps.weight") or tensor.tensor_type != .known or tensor.tensor_type.known != .BF16) continue;
+            if (placement.by_source.count() != 0) {
+                const primary = store.ggufMappedArtifactBytes() orelse return error.InvalidCheckpoint;
+                if (tensor.data_offset >= primary.len) return error.InvalidCheckpoint;
+                if (placement.by_source.contains(@intFromPtr(primary.ptr + @as(usize, @intCast(tensor.data_offset))))) continue;
+            }
+            gguf.discardTensorFileCache(tensor.name);
+            device.* = try compute.deviceMemoryInfo();
+        }
+    }
 }
 
 fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, report_denial: bool) !runtime.tier.memory.RunBudget {
