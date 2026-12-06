@@ -97,26 +97,29 @@ const InspectArgs = struct {
     max_expanded_bytes: u64 = 128 * 1024 * 1024 * 1024,
 };
 
-pub fn runArchiveEncryption(rewrap: bool, allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+pub const EncryptionCommand = enum { encrypt, rewrap, rekey };
+
+pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     var input: ?[]const u8 = null;
     var output: ?[]const u8 = null;
     var keyring: ?[]const u8 = null;
     var new_keyring: ?[]const u8 = null;
     while (args.next()) |arg| {
         if (cli.isHelpArg(arg)) {
-            if (rewrap) cli.output.notice("usage: antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{}) else cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE\n", .{});
+            if (command != .encrypt) cli.output.notice("usage: antfly backup {s} --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{@tagName(command)}) else cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE\n", .{});
             return;
         }
-        const dest = if (std.mem.eql(u8, arg, "--input")) &input else if (std.mem.eql(u8, arg, "--out")) &output else if (std.mem.eql(u8, arg, "--keyring")) &keyring else if (rewrap and std.mem.eql(u8, arg, "--new-keyring")) &new_keyring else return error.UnknownArgument;
+        const dest = if (std.mem.eql(u8, arg, "--input")) &input else if (std.mem.eql(u8, arg, "--out")) &output else if (std.mem.eql(u8, arg, "--keyring")) &keyring else if (command != .encrypt and std.mem.eql(u8, arg, "--new-keyring")) &new_keyring else return error.UnknownArgument;
         if (dest.* != null) return error.DuplicateArgument;
         dest.* = try nextRequired(args);
     }
     const source = input orelse return error.MissingArgument;
     const destination = output orelse return error.MissingArgument;
     const recovery = keyring orelse return error.BackupKeyRequired;
-    if (rewrap) {
-        try encrypted.rewrap(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired);
-    } else try encrypted.encrypt(allocator, io, source, destination, recovery);
+    switch (command) {
+        .encrypt => try encrypted.encrypt(allocator, io, source, destination, recovery),
+        inline .rewrap, .rekey => |action| try @field(encrypted, @tagName(action))(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired),
+    }
     try cli.output.acknowledge("backup");
 }
 
@@ -773,6 +776,7 @@ pub const usage =
     \\
     \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE
     \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
+    \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
     \\  antfly backup inspect --input FILE [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
     \\
     \\notes:

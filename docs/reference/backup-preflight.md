@@ -51,7 +51,10 @@ reference them. To change the wrapping key on a retained archive, use
 It verifies every frame while copying the encrypted payload and wraps the
 same archive data key for the new recovery identity. Verify the rotated
 archive under that identity before retiring either the original or its key.
-A compromised data key requires a fresh encrypted export.
+To replace the archive data key itself, use
+`antfly backup rekey --input snapshot.afe --out fresh.afe --keyring OLD --new-keyring NEW`.
+It streams authenticated plaintext frames in memory into a fresh archive with a new
+ID and data key. The original archive and any copies still use the old data key.
 Back up the keyring separately from the encrypted archive.
 
 Inspection and input restore decrypt into a private temporary directory

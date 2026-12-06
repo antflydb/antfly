@@ -247,6 +247,34 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
         inspect(rotated, "--keyring", old)["completeness"]["failure_code"]
         == "backup_key_unavailable"
     )
+    rekeyed = tmp_path / "rekeyed.afe"
+    backup(
+        "rekey",
+        "--input",
+        original,
+        "--out",
+        rekeyed,
+        "--keyring",
+        old,
+        "--new-keyring",
+        new,
+    )
+
+    def frames(path):
+        raw = path.read_bytes()
+        envelope_len = int.from_bytes(raw[26:30], "little")
+        return raw[10:26], raw[30 + envelope_len :]
+
+    assert frames(original) == frames(rotated)
+    assert all(
+        before != after
+        for before, after in zip(frames(original), frames(rekeyed), strict=True)
+    )
+    assert (
+        inspect(rekeyed, "--keyring", old)["completeness"]["failure_code"]
+        == "backup_key_unavailable"
+    )
+    assert inspect(rekeyed, "--keyring", new, "--staging-dir", tmp_path) == baseline
     old.unlink()
     assert inspect(rotated, "--keyring", new, "--staging-dir", tmp_path) == baseline
 
@@ -260,6 +288,22 @@ def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
     assert (
         backup(
             "rewrap",
+            "--input",
+            damaged,
+            "--out",
+            unpublished,
+            "--keyring",
+            new,
+            "--new-keyring",
+            new,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert not unpublished.exists()
+    assert (
+        backup(
+            "rekey",
             "--input",
             damaged,
             "--out",

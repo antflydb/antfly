@@ -203,9 +203,12 @@ File size, frame lengths and the key ID are observable. Archive contents and
 the companion manifest require the archive key.
 
 Readers authenticate into private scratch before handing the AFB and companion
-to the existing validator. Rewrapping verifies and copies the original frame
-bytes under a newly wrapped archive key. Existing file publication uses an
-exclusive temporary file, file sync and a no-replace link at the destination.
+to the existing validator. `backup rewrap` verifies and copies the original
+frames and wraps their archive key under the new recovery key. `backup rekey`
+generates a new archive ID and data key, authenticates each source frame, and
+streams the recovered bytes into the new ciphertext. Both operations publish
+the destination after the authenticated end frame and physical EOF. They use
+an exclusive temporary file, file sync and a no-replace link at the destination.
 See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
 
 To exercise cold recovery on macOS, build the Antfly binary and run this from

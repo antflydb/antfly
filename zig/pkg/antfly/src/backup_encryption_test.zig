@@ -16,6 +16,17 @@
 const std = @import("std");
 const codec = @import("antfly_local_sources").storage_encrypted_backup;
 const Keyring = @import("antfly_local_sources").common_secret_keyring.Keyring;
+const record = @import("antfly_local_sources").common_secret_record;
+
+fn unwrapArchiveKey(bytes: []const u8, keyring: *Keyring) !record.SecretBytes {
+    var reader: std.Io.Reader = .fixed(bytes);
+    const prefix = try reader.takeArray(codec.magic.len + 2);
+    try std.testing.expectEqualStrings(codec.magic, prefix[0..codec.magic.len]);
+    const id = std.fmt.bytesToHex((try reader.takeArray(16)).*, .lower);
+    const size = try reader.takeInt(u32, .little);
+    const envelope = try reader.take(size);
+    return record.open(std.testing.allocator, keyring.provider(), .{ .scope = "antfly/backup-stream-key/v1", .key = &id, .revision = 1 }, envelope);
+}
 
 test "encrypted backup stream authenticates every chunk and its end before publication" {
     const alloc = std.testing.allocator;
@@ -138,6 +149,21 @@ test "encrypted backup stream stages bundled companion only after complete authe
     const old_size = std.mem.readInt(u32, sealed[envelope_length_offset..][0..4], .little);
     const rotated_size = std.mem.readInt(u32, rotated[envelope_length_offset..][0..4], .little);
     try std.testing.expectEqualSlices(u8, sealed[start + old_size ..], rotated[start + rotated_size ..]);
+    var old_ring: Keyring = .{ .alloc = alloc, .io = io, .path = key };
+    var new_ring: Keyring = .{ .alloc = alloc, .io = io, .path = new_key };
+    var original_key = try unwrapArchiveKey(sealed, &old_ring);
+    defer original_key.deinit(alloc);
+    var rewrapped_key = try unwrapArchiveKey(rotated, &new_ring);
+    defer rewrapped_key.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, original_key.bytes, rewrapped_key.bytes);
+    const rekeyed_path = try std.fs.path.join(alloc, &.{ root, "rekeyed.afe" });
+    defer alloc.free(rekeyed_path);
+    try files.rekey(alloc, io, dst, rekeyed_path, key, new_key);
+    const rekeyed = try tmp.dir.readFileAlloc(io, "rekeyed.afe", alloc, .limited(4096));
+    defer alloc.free(rekeyed);
+    var replacement_key = try unwrapArchiveKey(rekeyed, &new_ring);
+    defer replacement_key.deinit(alloc);
+    try std.testing.expect(!std.mem.eql(u8, replacement_key.bytes, original_key.bytes));
     try std.testing.expectError(error.CorruptInput, files.prepare(alloc, io, rotated_path, key, root, 4096, 4096));
     {
         const recovered = try files.prepare(alloc, io, rotated_path, new_key, root, 4096, 4096);

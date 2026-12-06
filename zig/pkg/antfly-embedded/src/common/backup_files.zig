@@ -55,9 +55,14 @@ pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u
     try writeArchive(alloc, io, input, output, old_keyring, .{ .rewrap = new_keyring });
 }
 
+pub fn rekey(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
+    try writeArchive(alloc, io, input, output, old_keyring, .{ .rekey = new_keyring });
+}
+
 const Operation = union(enum) {
     encrypt: struct { manifest: []const u8, expected: ?Integrity },
     rewrap: []const u8,
+    rekey: []const u8,
 };
 
 fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: Operation) !void {
@@ -82,9 +87,9 @@ fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const
     var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
     var extra: [1]u8 = undefined;
     switch (operation) {
-        .rewrap => |new_path| {
+        inline .rewrap, .rekey => |new_path, action| {
             var new: Keyring = .{ .alloc = alloc, .io = io, .path = new_path };
-            try codec.rewrap(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit);
+            try @field(codec, @tagName(action))(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit);
         },
         .encrypt => |options| if (options.expected) |identity| {
             var hash = std.crypto.hash.sha2.Sha256.init(.{});

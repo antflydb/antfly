@@ -162,7 +162,10 @@ pub fn seal(alloc: Allocator, io: std.Io, provider: record.KeyProvider, manifest
 pub fn open(alloc: Allocator, provider: record.KeyProvider, input: *std.Io.Reader, staging: *std.Io.Writer, max_plaintext_bytes: u64) !record.SecretBytes {
     var header = try Header.read(alloc, provider, input);
     defer header.key.deinit(alloc);
-    return processFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes);
+    var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
+    errdefer manifest.deinit(alloc);
+    try transferFrames(alloc, &header, input, .{ .open = staging }, max_plaintext_bytes - manifest.bytes.len);
+    return manifest;
 }
 
 /// Rewrap the stream key and retain the source frame bytes verbatim. The
@@ -175,8 +178,21 @@ pub fn rewrap(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record
     defer alloc.free(wrapped);
     try staged.writeAll(&header.prefix);
     try writeKeyEnvelope(staged, wrapped);
-    var manifest = try processFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes);
-    manifest.deinit(alloc);
+    var manifest = try readManifest(alloc, &header, input, staged, max_plaintext_bytes);
+    defer manifest.deinit(alloc);
+    try transferFrames(alloc, &header, input, .{ .rewrap = staged }, max_plaintext_bytes - manifest.bytes.len);
+}
+
+/// Replace a data key using the retained ciphertext as the sole source.
+pub fn rekey(alloc: Allocator, io: std.Io, old: record.KeyProvider, new: record.KeyProvider, input: *std.Io.Reader, staged: *std.Io.Writer, max_plaintext_bytes: u64) !void {
+    var header = try Header.read(alloc, old, input);
+    defer header.key.deinit(alloc);
+    var manifest = try readManifest(alloc, &header, input, null, max_plaintext_bytes);
+    defer manifest.deinit(alloc);
+    var destination = try Sealer.init(alloc, io, new, manifest.bytes, staged);
+    defer destination.deinit(alloc);
+    try transferFrames(alloc, &header, input, .{ .open = &destination.interface }, max_plaintext_bytes - manifest.bytes.len);
+    try destination.finish();
 }
 
 const Output = union(enum) {
@@ -191,12 +207,7 @@ const Output = union(enum) {
     }
 };
 
-fn processFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_plaintext_bytes: u64) !record.SecretBytes {
-    const buffer = try alloc.alloc(u8, chunk_bytes);
-    defer {
-        std.crypto.secureZero(u8, buffer);
-        alloc.free(buffer);
-    }
+fn readManifest(alloc: Allocator, header: *const Header, input: *std.Io.Reader, retain: ?*std.Io.Writer, max_plaintext_bytes: u64) !record.SecretBytes {
     var first: [4 + Aead.tag_length]u8 = undefined;
     try input.readSliceAll(&first);
     const manifest_len = std.mem.readInt(u32, first[0..4], .little);
@@ -205,10 +216,22 @@ fn processFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader,
     var manifest: record.SecretBytes = .{ .bytes = try alloc.alloc(u8, manifest_len) };
     errdefer manifest.deinit(alloc);
     try input.readSliceAll(manifest.bytes);
-    try output.retainFrame(&first, manifest.bytes);
+    if (retain) |writer| {
+        try writer.writeAll(&first);
+        try writer.writeAll(manifest.bytes);
+    }
     Aead.decrypt(manifest.bytes, manifest.bytes, first[4..].*, &header.prefix, nonce(0), header.key.bytes[0..32].*) catch
         return error.InvalidEncryptedBackup;
-    var remaining = max_plaintext_bytes - manifest_len;
+    return manifest;
+}
+
+fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader, output: Output, max_payload_bytes: u64) !void {
+    const buffer = try alloc.alloc(u8, chunk_bytes);
+    defer {
+        std.crypto.secureZero(u8, buffer);
+        alloc.free(buffer);
+    }
+    var remaining = max_payload_bytes;
     var index: u64 = 1;
     while (true) {
         var frame: [4 + Aead.tag_length]u8 = undefined;
@@ -223,7 +246,7 @@ fn processFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader,
             return error.InvalidEncryptedBackup;
         if (n == 0) {
             if (try input.readSliceShort(buffer[0..1]) != 0) return error.InvalidEncryptedBackup;
-            return manifest;
+            return;
         }
         if (output == .open) try output.open.writeAll(bytes);
         remaining -= n;

@@ -151,10 +151,9 @@ fn runConfigured(init: std.process.Init, command: []const u8, args: *std.process
     if (std.mem.eql(u8, command, "backup")) {
         var probe = args.*;
         if (probe.next()) |subcommand| {
-            const rewrap = std.mem.eql(u8, subcommand, "rewrap");
-            if (rewrap or std.mem.eql(u8, subcommand, "encrypt")) {
+            if (std.meta.stringToEnum(cli.backup.EncryptionCommand, subcommand)) |action| {
                 _ = args.next();
-                return cli.backup.runArchiveEncryption(rewrap, init.gpa, io, args);
+                return cli.backup.runArchiveEncryption(action, init.gpa, io, args);
             }
             if (std.mem.eql(u8, subcommand, "inspect")) {
                 _ = args.next();
