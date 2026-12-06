@@ -42,9 +42,12 @@ pub fn highMemoryFeatureEnabledForValues(
     return (umbrella or enable) and !disable;
 }
 
+// The standalone Metal CLI scopes this to one admitted synchronous request.
+pub threadlocal var resident_decode_request: bool = false;
+
 pub fn highMemoryFastPathEnabled() bool {
     return highMemoryFastPathEnabledForValues(
-        cachedEnvBool("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
+        resident_decode_request or cachedEnvBool("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"),
         cachedEnvBool("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"),
     );
 }

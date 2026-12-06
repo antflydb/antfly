@@ -80,7 +80,7 @@ pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
     // high-memory bundle until its token-level parity gate passes.  This also
     // gives us a stable, same-binary rollback/control lane while iterating on
     // the frame implementation.
-    return getenvBool("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE");
+    return @import("../util/a4b_feature_flags.zig").resident_decode_request or getenvBool("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE");
 }
 
 pub fn wholeFramePrefillExplicitlyDisabled() bool {

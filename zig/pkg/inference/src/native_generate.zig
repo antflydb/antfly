@@ -690,6 +690,34 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         prompt_tokens,
         @intCast(@max(opts.max_tokens, 1)),
     );
+    const a4b_flags = @import("util/a4b_feature_flags.zig");
+    const previous_resident_request = a4b_flags.resident_decode_request;
+    const resident_decode = if (comptime build_options.enable_metal)
+        backend_kind == .metal and kv_dtype == .f16 and opts.mode == .eager and
+            opts.a4b_residency_mode == .resident and opts.pipeline_stage == null and
+            opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
+            draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
+            ((prompt_tokens <= 32 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
+                (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
+            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
+            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE") == null
+    else
+        false;
+    const previous_metal_request = if (comptime build_options.enable_metal) blk: {
+        if (!resident_decode) break :blk false;
+        a4b_flags.resident_decode_request = true;
+        if (opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
+        break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
+    } else false;
+    defer if (comptime build_options.enable_metal) {
+        if (resident_decode) {
+            _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
+            a4b_flags.resident_decode_request = previous_resident_request;
+        }
+    };
     if (opts.print_timing and kv_dtype != requested_kv_dtype) {
         print("cache_dtype_effective: requested={s} effective={s}\n", .{ @tagName(requested_kv_dtype), @tagName(kv_dtype) });
     }

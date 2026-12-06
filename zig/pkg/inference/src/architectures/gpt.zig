@@ -6787,8 +6787,7 @@ fn decoderBlock(
             decode_context.?.query_sequence_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config) and
             !getenvBool("TERMITE_METAL_DISABLE_A4B_PREFILL_LAYER_FRAME") and
             (getenvBool("TERMITE_METAL_ENABLE_A4B_PREFILL_LAYER_FRAME") or
-                (getenvBool("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") and
-                    !getenvBool("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH")))) break :regime .prefill;
+                a4b_feature_flags.highMemoryFastPathEnabled())) break :regime .prefill;
         if (config.family == .qwen3_vl) {
             if (decode and qwen3VlMetalDecodeFrameEnabled()) break :regime .decode;
             if (qwen3VlMetalPrefillFastPathEnabled() and
