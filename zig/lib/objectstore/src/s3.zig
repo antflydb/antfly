@@ -37,6 +37,7 @@ pub const S3Path = s3_compat.S3Path;
 
 pub const Config = struct {
     credentials: Credentials,
+    sse_kms_key_id: ?[]u8 = null,
     addressing_style: AddressingStyle = .virtual_hosted,
     credential_provider: ?CredentialProvider = null,
     /// Optional hard ceiling for one object-store HTTP request. Production
@@ -53,7 +54,27 @@ pub const Config = struct {
 
     pub fn deinit(self: *Config, alloc: Allocator) void {
         self.credentials.deinit(alloc);
+        if (self.sse_kms_key_id) |key| alloc.free(key);
         self.* = undefined;
+    }
+
+    pub fn setSseKmsKeyId(self: *Config, alloc: Allocator, key: ?[]const u8) !void {
+        const owned = if (key) |id| blk: {
+            if (!self.credentials.use_ssl or id.len == 0 or id.len > 2048) return error.InvalidSseKmsConfig;
+            for (id) |ch| if (ch < 0x21 or ch > 0x7e) return error.InvalidSseKmsConfig;
+            break :blk try alloc.dupe(u8, id);
+        } else null;
+        if (self.sse_kms_key_id) |previous| alloc.free(previous);
+        self.sse_kms_key_id = owned;
+    }
+
+    fn encryptionHeaders(self: Config, buffer: *[2]HeaderPair) []const HeaderPair {
+        const key = self.sse_kms_key_id orelse return &.{};
+        buffer.* = .{
+            .{ "x-amz-server-side-encryption", "aws:kms" },
+            .{ "x-amz-server-side-encryption-aws-kms-key-id", key },
+        };
+        return buffer;
     }
 
     pub fn compat(self: Config) s3_compat.Config {
@@ -784,6 +805,8 @@ pub const Client = struct {
         defer headers.deinit(alloc);
         const owned_if_match = try appendConditionalHeaders(alloc, &headers, opts.if_match_etag, opts.if_none_match);
         defer if (owned_if_match) |value| alloc.free(value);
+        var encryption_headers: [2]HeaderPair = undefined;
+        try headers.appendSlice(alloc, self.cfg.encryptionHeaders(&encryption_headers));
         if (opts.checksum_sha256_base64) |value| {
             try headers.append(alloc, .{ "x-amz-checksum-sha256", value });
         }
@@ -866,11 +889,12 @@ pub const Client = struct {
         defer freeQueryPairs(alloc, initiate_pairs);
         var initiate_target = try objectTargetAllocWithQuery(alloc, self.cfg, bucket, key, initiate_pairs);
         defer initiate_target.deinit(alloc);
+        var encryption_headers: [2]HeaderPair = undefined;
         var initiated = try self.performWithResponseLimitAndCancellationAlloc(
             alloc,
             .POST,
             initiate_target,
-            &.{},
+            self.cfg.encryptionHeaders(&encryption_headers),
             null,
             opts.content_type,
             null,
@@ -2773,9 +2797,27 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
     const State = struct {
         calls: usize = 0,
 
-        fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, _: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
+        fn request(ctx: ?*anyopaque, request_alloc: Allocator, method: HttpMethod, url: []const u8, headers: []const HeaderPair, body: ?[]const u8, _: ?[]const u8, _: ?usize, _: ?types.CancellationToken) !TransportResponse {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             defer self.calls += 1;
+            const creates_object = self.calls == 0 or self.calls == 3;
+            var algorithm = false;
+            var key = false;
+            var signed = false;
+            for (headers) |pair| {
+                if (std.ascii.eqlIgnoreCase(pair[0], "x-amz-server-side-encryption")) {
+                    try std.testing.expectEqualStrings("aws:kms", pair[1]);
+                    algorithm = true;
+                } else if (std.ascii.eqlIgnoreCase(pair[0], "x-amz-server-side-encryption-aws-kms-key-id")) {
+                    try std.testing.expectEqualStrings("alias/archive", pair[1]);
+                    key = true;
+                } else if (std.ascii.eqlIgnoreCase(pair[0], "Authorization")) {
+                    signed = std.mem.indexOf(u8, pair[1], "x-amz-server-side-encryption;x-amz-server-side-encryption-aws-kms-key-id") != null;
+                }
+            }
+            try std.testing.expectEqual(creates_object, algorithm);
+            try std.testing.expectEqual(creates_object, key);
+            try std.testing.expectEqual(creates_object, signed);
             return switch (self.calls) {
                 0 => blk: {
                     try std.testing.expectEqual(HttpMethod.POST, method);
@@ -2794,11 +2836,15 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
                     try std.testing.expect(std.mem.indexOf(u8, body.?, "<PartNumber>1</PartNumber>") != null);
                     break :blk .{ .status = 200, .body = try request_alloc.dupe(u8, "<CompleteMultipartUploadResult><ETag>\"final-etag\"</ETag></CompleteMultipartUploadResult>") };
                 },
+                3 => blk: {
+                    try std.testing.expectEqual(HttpMethod.PUT, method);
+                    break :blk .{ .status = 200, .body = try request_alloc.alloc(u8, 0) };
+                },
                 else => error.UnexpectedCall,
             };
         }
     };
-    const cfg = Config{
+    var cfg = Config{
         .credentials = .{
             .endpoint = try alloc.dupe(u8, "127.0.0.1:9000"),
             .use_ssl = false,
@@ -2808,6 +2854,10 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
         },
         .addressing_style = .path,
     };
+    try std.testing.expectError(error.InvalidSseKmsConfig, cfg.setSseKmsKeyId(alloc, "alias/archive"));
+    cfg.credentials.use_ssl = true;
+    try std.testing.expectError(error.InvalidSseKmsConfig, cfg.setSseKmsKeyId(alloc, "invalid\nkey"));
+    try cfg.setSseKmsKeyId(alloc, "alias/archive");
     var state = State{};
     var s3_client = Client.initWithRequestFn(alloc, cfg, &state, State.request);
     var client = s3_client.client();
@@ -2815,7 +2865,9 @@ test "s3 file upload completes a multipart lifecycle with bounded parts" {
     var result = try s3_client.putFileWithThreshold(alloc, io, "bucket", "backup/segment", source_path, .{}, 0);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("final-etag", result.etag.?);
-    try std.testing.expectEqual(@as(usize, 3), state.calls);
+    var single = try client.putObject("bucket", "backup/manifest", "manifest", .{ .if_none_match = true });
+    defer single.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 4), state.calls);
 }
 
 test "s3 client signs and issues object operations through request fn" {

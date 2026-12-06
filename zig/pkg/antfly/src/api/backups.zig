@@ -18452,7 +18452,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     const json = try std.fmt.allocPrint(alloc,
         \\{{
         \\  "connections": {{
-        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
+        \\    "profile": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"sse_kms_key_id":"alias/archive","credentials":{{"source":"profile","profile":"archive","shared_credentials_file":"{s}"}}}}}},
         \\    "web": {{"kind":"external_io","capabilities":["backup.write"],"external_io":{{"protocol":"s3","region":"us-east-1","buckets":["prod-archive"],"credentials":{{"source":"web_identity","role_arn":"arn:aws:iam::123456789012:role/archive","token_file":"{s}","session_name":"antfly-test","sts_endpoint":"http://sts.invalid"}}}}}}
         \\  }}
         \\}}
@@ -18464,6 +18464,7 @@ test "dynamic s3 profile and web identity retain explicit credential authorities
     var profile_context: ?*AwsCredentialContext = null;
     var profile_cfg = try s3ConfigForConnection(alloc, config.connections.get("profile").?.external_io.?, &profile_context, network_io, filesystem_io);
     defer profile_cfg.deinit(alloc);
+    try std.testing.expectEqualStrings("alias/archive", profile_cfg.sse_kms_key_id.?);
     defer {
         profile_context.?.deinit();
         alloc.destroy(profile_context.?);

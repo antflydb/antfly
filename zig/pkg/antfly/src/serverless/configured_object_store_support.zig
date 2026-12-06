@@ -417,6 +417,7 @@ fn openCredentialedS3PrefixAlloc(
             .endpoint = endpoint,
             .region = resolved.region,
             .use_ssl = external_io.use_ssl orelse true,
+            .sse_kms_key_id = external_io.sse_kms_key_id,
             .access_key_id = resolved.credentials.access_key_id,
             .secret_access_key = resolved.credentials.secret_access_key,
             .session_token = resolved.credentials.session_token,

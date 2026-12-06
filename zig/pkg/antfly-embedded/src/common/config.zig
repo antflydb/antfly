@@ -718,6 +718,7 @@ pub const Config = struct {
         protocol: ExternalIoProtocol,
         endpoint: ?[]u8 = null,
         region: ?[]u8 = null,
+        sse_kms_key_id: ?[]u8 = null,
         addressing_style: S3AddressingStyle = .virtual_hosted,
         bucket_provisioning: BucketProvisioning = .require_existing,
         buckets: []const []u8 = &.{},
@@ -734,6 +735,7 @@ pub const Config = struct {
         pub fn deinit(self: *ExternalIoConnectionConfig, alloc: std.mem.Allocator) void {
             if (self.endpoint) |value| alloc.free(value);
             if (self.region) |value| alloc.free(value);
+            if (self.sse_kms_key_id) |value| alloc.free(value);
             freeOwnedStringSlice(alloc, self.buckets);
             if (self.prefix) |value| alloc.free(value);
             freeOwnedStringSlice(alloc, self.hosts);
@@ -2711,9 +2713,10 @@ fn parseExternalIoConnectionConfig(alloc: std.mem.Allocator, value: std.json.Val
     errdefer cfg.deinit(alloc);
     switch (cfg.protocol) {
         .s3 => {
-            if (!objectContainsOnly(value.object, &.{ "protocol", "endpoint", "region", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" })) return error.InvalidConfig;
+            if (!objectContainsOnly(value.object, &.{ "protocol", "endpoint", "region", "sse_kms_key_id", "addressing_style", "bucket_provisioning", "buckets", "prefix", "credentials", "use_ssl" })) return error.InvalidConfig;
             cfg.endpoint = try optionalStringFieldDup(alloc, value.object, "endpoint");
             cfg.region = try optionalStringFieldDup(alloc, value.object, "region");
+            cfg.sse_kms_key_id = try optionalStringFieldDup(alloc, value.object, "sse_kms_key_id");
             cfg.addressing_style = try optionalEnumField(Config.S3AddressingStyle, value.object, "addressing_style") orelse .virtual_hosted;
             cfg.bucket_provisioning = try optionalEnumField(Config.BucketProvisioning, value.object, "bucket_provisioning") orelse .require_existing;
             cfg.buckets = try optionalStringArrayField(alloc, value.object, "buckets") orelse &.{};

@@ -63,6 +63,14 @@ capability-scoped connection:
 }
 ```
 
+Set `external_io.sse_kms_key_id` on an HTTPS S3 connection to request a
+specific KMS key for new objects. Use a full key ARN when writers and the
+bucket belong to different accounts. Antfly signs the encryption headers
+on single-object writes and when starting a multipart upload. Omitting the
+setting uses the bucket's encryption default. Changing the setting applies
+to future uploads. Keep recovery access to keys protecting retained versions.
+[PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) · [CreateMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html)
+
 The root location supplies defaults. Each lane can override `connection`,
 `bucket`, or `prefix`:
 

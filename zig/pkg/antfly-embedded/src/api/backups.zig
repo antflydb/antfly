@@ -259,6 +259,7 @@ pub fn s3ConfigForConnection(
         },
     );
     errdefer cfg.deinit(alloc);
+    try cfg.setSseKmsKeyId(alloc, external.sse_kms_key_id);
     if (static) return cfg;
 
     const source: aws.CredentialSource = switch (external.credentials.source) {
@@ -440,7 +441,10 @@ pub const RemoteBackupStore = struct {
             );
         };
         cfg.io = network_io;
-        s3.* = try object_storage.S3.Client.init(alloc, cfg);
+        s3.* = object_storage.S3.Client.init(alloc, cfg) catch |err| {
+            cfg.deinit(alloc);
+            return err;
+        };
         errdefer {
             var client = s3.client();
             client.deinit();

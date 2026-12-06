@@ -611,6 +611,7 @@ fn storageS3Options(
     const external = resolved_credentials.*.?.apply(configured_external);
     var options = serverless.BootstrapConfig.S3Options{
         .endpoint = external.endpoint,
+        .sse_kms_key_id = external.sse_kms_key_id,
         .region = external.region,
         .use_ssl = external.use_ssl orelse true,
         .addressing_style = switch (external.addressing_style) {
