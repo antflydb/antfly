@@ -47,6 +47,8 @@ antfly lite --file-keyring recovery-db-keys.json restore patients.afe --out reco
 
 To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
 
+The packaged CLI at `5bd86ccf7a` passed a cold restore with these three credentials on macOS. After removing the writer key and original database, a separate process recovered the document from the archive. After removing the archive and archive key, another process opened the new database with its recovery file keyring. [CLI recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
 A physical `lite snapshot` preserves the source file key. A portable restore to a new destination creates a fresh file key. When replacing an encrypted destination from a portable backup, supply the destination's keyring. The restore authenticates the destination and preserves its file key. Changing the keyring's active wrapping key affects new databases.
 
 A portable `.afb` export contains plaintext. Restoring an `.afe` uses private plaintext scratch in the selected staging directory (the working directory by default). Promoting an encrypted Lite database stages an ordinary portable backup for the server. Put both the promotion scratch (`--staging-dir`, defaulting to the encrypted source file's directory when a file keyring is supplied) and the shared backup destination on encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)

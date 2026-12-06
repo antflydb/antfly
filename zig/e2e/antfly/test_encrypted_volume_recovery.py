@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in cold recovery onto an independently encrypted macOS volume."""
+"""Cold recovery with independent keys and opt-in encrypted macOS volumes."""
 
 import json
 import os
@@ -136,6 +136,81 @@ def keyring(path, key_id):
             key,
         )
     return path
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    writer = keyring(tmp_path / "writer.json", "writer")
+    archive_key = keyring(tmp_path / "archive.json", "archive")
+    recovery = keyring(tmp_path / "recovery.json", "recovery")
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    db = tmp_path / "patients.aflite"
+    snapshot = tmp_path / "physical.aflite"
+    archive = tmp_path / "logical.afe"
+    restored = tmp_path / "recovered.aflite"
+    marker = secrets.token_hex(32)
+    batch = tmp_path / "batch.json"
+    batch.write_text(json.dumps({"inserts": {"record": {"value": marker}}}))
+
+    def cli(*args, check=True):
+        return subprocess.run(
+            [binary, *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=90,
+            check=check,
+        )
+
+    source = ("lite", "--file-keyring", writer)
+    cli(*source, "init", db)
+    cli(*source, "batch", db, "--file", batch)
+    cli(*source, "snapshot", db, "--out", snapshot)
+    cli(*source, "backup", db, "--out", archive, "--keyring", archive_key)
+    for artifact in (db, snapshot, archive):
+        assert marker.encode() not in artifact.read_bytes()
+    inspect = (
+        "--no-agent",
+        "backup",
+        "inspect",
+        "--input",
+        snapshot,
+        "--staging-dir",
+        scratch,
+    )
+    report = json.loads(cli(*inspect, "--file-keyring", writer).stdout)
+    assert report["completeness"]["scan_complete"]
+    assert report["inventory"]["documents"] == 1
+
+    writer.unlink()
+    db.unlink()
+    batch.unlink()
+    locked = json.loads(cli(*inspect).stdout)
+    assert locked["completeness"]["failure_code"] == "file_key_required"
+    assert not locked["completeness"]["scan_complete"]
+    assert cli(
+        "lite", "--file-keyring", recovery, "status", snapshot, check=False
+    ).returncode
+    target = ("lite", "--file-keyring", recovery)
+    cli(
+        *target,
+        "restore",
+        archive,
+        "--out",
+        restored,
+        "--keyring",
+        archive_key,
+        "--staging-dir",
+        scratch,
+    )
+    archive_key.unlink()
+    archive.unlink()
+    assert list(scratch.iterdir()) == []
+    assert marker.encode() not in restored.read_bytes()
+    assert cli("lite", "status", restored, check=False).returncode
+    row = json.loads(cli(*target, "lookup", restored, "--key", "record").stdout)
+    assert row["_source"]["value"] == marker
 
 
 @pytest.mark.e2e_resource("antfly_process")
