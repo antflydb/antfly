@@ -37,6 +37,7 @@ pub fn Peer(comptime Log: type) type {
             endpoints: [n][]const u8,
             max_frame_bytes: usize,
             request_timeout_ms: u32,
+            max_prefix_entries_per_vote: usize = 32,
         };
         io: std.Io,
         alloc: std.mem.Allocator,
@@ -57,7 +58,7 @@ pub fn Peer(comptime Log: type) type {
                 error.UnauthenticatedPeer, error.UnknownVoter => return .{ .status = 403 },
                 error.FrameTooLarge => return .{ .status = 413 },
                 error.InvalidFrame, error.InvalidRequest, error.PayloadDigestMismatch, error.UnsupportedPeerProtocol, error.UnexpectedPeerMessage => return .{ .status = 400 },
-                error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
+                error.ConfigurationSealed, error.WrongSuccessor, error.HistoricalSlot, error.MissingCommittedPrefix, error.WrongSlot, error.ConflictingDecision, error.WrongRecipient => return .{ .status = 409 },
                 error.RecoveryRequired => return .{ .status = 503 },
                 else => return err,
             };
@@ -81,6 +82,7 @@ pub fn Peer(comptime Log: type) type {
                         if (r.content) |c| try self.log.retain(c.value, c.request, c.bytes);
                         const reply = self.log.record(r.req) catch |err| switch (err) {
                             error.MissingPayload => break :blk .missing,
+                            error.MissingCommittedPrefix => break :blk .{ .prefix_needed = self.log.committed + 1 },
                             else => return err,
                         };
                         break :blk .{ .vote = reply };
@@ -177,20 +179,26 @@ pub fn Peer(comptime Log: type) type {
         pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
 
         pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
-            return self.startAfter(null, request_id, bytes);
+            return self.startAfter(null, request_id, bytes, false);
         }
 
-        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8) !Start {
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
             if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
                 return error.FrameTooLarge;
             const value = Log.digest(request_id, bytes);
             try self.mutex.lock(self.io);
             defer self.mutex.unlock(self.io);
+            if (self.log.config.ordered_membership and request_id == 0 and !control) return error.ReservedRequestId;
+            if (control) if (self.log.sealed) |cut| {
+                if ((try self.log.decision(try self.log.slot(cut))).? != value) return error.WrongSuccessor;
+                return .{ .committed = cut };
+            };
             if (try self.log.receipt(request_id, value)) |index| {
                 if (prefix) |expected| if (index - 1 != expected) return error.PrefixChanged;
                 return .{ .committed = index };
             }
             if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
+            if (self.log.sealed != null) return error.ConfigurationSealed;
             try self.log.retain(value, request_id, bytes);
             const index = try std.math.add(u64, self.log.committed, 1);
             return .{ .proposal = try self.log.propose(index, value) };
@@ -206,11 +214,18 @@ pub fn Peer(comptime Log: type) type {
                 error.MissingPayload => null,
                 else => return err,
             };
-            for (0..2) |_| {
+            var remaining = self.config.max_prefix_entries_per_vote;
+            while (true) {
                 const value = req.proposal.value;
                 var got = try self.call(voter, req.slot, .{ .record = .{ .req = req, .content = if (owned) |c| .{ .value = value, .request = c.request, .bytes = c.bytes() } else null } });
                 defer got.response.deinit(self.alloc);
                 if (got.message == .vote) return got.message.vote;
+                if (got.message == .prefix_needed) {
+                    if (remaining == 0) return error.MissingCommittedPrefix;
+                    remaining -= 1;
+                    try self.announce(voter, got.message.prefix_needed);
+                    continue;
+                }
                 if (owned != null) return error.UnexpectedPeerMessage;
                 owned = self.localContent(value) catch |err| switch (err) {
                     error.MissingPayload => blk: {
@@ -220,7 +235,6 @@ pub fn Peer(comptime Log: type) type {
                     else => return err,
                 };
             }
-            return error.UnexpectedPeerMessage;
         }
 
         pub fn accept(self: *Self, p: *Log.Proposal, voter: usize, reply: Log.Reply) !Log.Action {
@@ -276,9 +290,22 @@ pub fn Peer(comptime Log: type) type {
         /// to completion before trying this request again. A bounded attempt
         /// may be retried using the same request ID and bytes.
         pub fn submit(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize) !u64 {
+            return self.submitValue(request_id, bytes, random, step_budget, false);
+        }
+
+        /// Decide the old epoch's final slot. A retry with the winning ordered
+        /// membership returns the original cut, including after a restart.
+        pub fn reconfigure(self: *Self, members: []const u64, random: std.Random, step_budget: usize) !u64 {
+            if (!self.log.config.ordered_membership) return error.FixedConfiguration;
+            const bytes = try Log.encodeSuccessor(self.alloc, try std.math.add(u64, self.log.config.epoch, 1), members);
+            defer self.alloc.free(bytes);
+            return self.submitValue(0, bytes, random, step_budget, true);
+        }
+
+        fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
             var steps: usize = 0;
             while (true) {
-                var p = switch (try self.start(request_id, bytes)) {
+                var p = switch (try self.startAfter(null, request_id, bytes, control)) {
                     .committed => |index| return index,
                     .proposal => |p| p,
                 };
@@ -292,7 +319,7 @@ pub fn Peer(comptime Log: type) type {
         /// Propose only at prefix + 1. A caller that authorized a command
         /// against that prefix must repeat its check if another command wins.
         pub fn submitAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize) !u64 {
-            var proposal = switch (try self.startAfter(prefix, request_id, bytes)) {
+            var proposal = switch (try self.startAfter(prefix, request_id, bytes, false)) {
                 .committed => |index| return index,
                 .proposal => |p| p,
             };
@@ -424,7 +451,12 @@ pub fn Peer(comptime Log: type) type {
             var entries = max_entries;
             var rounds = max_rounds;
             while (true) switch (try self.advanceApplication(sink, upper, &entries)) {
-                .ready => |cursor| return cursor,
+                .ready => |cursor| {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (self.log.sealed != null) return error.ConfigurationSealed;
+                    return cursor;
+                },
                 .advanced => continue,
                 .missing => |slot| try self.recoverReadSlot(slot, random, &rounds),
                 .limit => return error.ReadApplyBudgetExhausted,

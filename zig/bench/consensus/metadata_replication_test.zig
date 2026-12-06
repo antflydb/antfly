@@ -230,3 +230,44 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expectError(error.QuorumUnavailable, b.claim(last.generation));
     }
 }
+
+test "QuePaxa membership cut revokes inherited worker grants on a retained node" {
+    const fixture = @import("http_cluster.zig");
+    const jobs = antfly.metadata.quepaxa_jobs;
+    const Authority = jobs.Group(fixture.Group);
+    const group = 42;
+    var old: Cluster = undefined;
+    try old.initGroups(group, jobs.application_id, true, fixture.members, null);
+    defer old.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const path = try std.fmt.allocPrint(work, ".zig-cache/tmp/{s}/metadata", .{old.dir.sub_path});
+    // Reuse the actual durable projection on the member retained across epochs.
+    var store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var first = try Authority.init(&old.peers[0], &store);
+    const grant = try first.claim(0);
+    const key = "documents/handoff";
+    const active = "{\"owner\":\"alice\",\"state\":\"running\"}";
+    const done = "{\"owner\":\"alice\",\"state\":\"succeeded\"}";
+    try std.testing.expect(try first.persistence().compareExchange(key, null, active, grant.generation));
+    const members = [3]u64{ fixture.members[0], 25, 26 };
+    var rng = std.Random.DefaultPrng.init(89);
+    const cut = try old.peers[0].reconfigure(&members, rng.random(), 32);
+    old.stop(0);
+    try old.recover(0);
+    var fresh: Cluster = undefined;
+    try fresh.initGroups(group, jobs.application_id, true, members, &old.logs[0]);
+    defer fresh.deinit();
+    var second = try Authority.init(&fresh.peers[0], &store);
+    try std.testing.expectEqual(null, try second.owner());
+    const hash = antfly.metadata.job_state.digest(active);
+    try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
+    const current = try second.claim(0);
+    try std.testing.expectEqual(cut + 1, current.generation);
+    try std.testing.expectEqual(grant.node, current.node);
+    try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
+    try std.testing.expect(try second.persistence().compareExchange(key, &hash, done, current.generation));
+    try std.testing.expectEqualStrings(done, (try second.persistence().get(work, key)) orelse return error.MissingJob);
+}

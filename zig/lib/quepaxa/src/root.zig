@@ -20,6 +20,7 @@
 //! Callers serialize operations for each local slot and authenticate the sender.
 const std = @import("std");
 
+pub const membership = @import("membership.zig");
 pub const wire = @import("wire.zig");
 pub const testing = @import("testing.zig");
 pub const ReplicaLog = @import("replica_log.zig").ReplicaLog;
