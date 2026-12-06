@@ -2720,94 +2720,11 @@ test "distributed SQL preserves strict v2 readers and avoids admission reads on 
     try std.testing.expect(Observe.records >= 6);
 }
 
-test "distributed SQL inline admission is read-only and checkpoints retain the original v2 schema" {
+test "distributed SQL rejects retired inline retry limits" {
     const a = std.testing.allocator;
     const bytes = try std.json.Stringify.valueAlloc(a, .{ .plan = @as(state.Digest, @splat('a')), .expires_ms = @as(u64, 1000), .task_attempt_limit = @as(u16, 1) }, .{});
     defer a.free(bytes);
-    const old = try std.json.parseFromSlice(state.Record, a, bytes, .{});
-    defer old.deinit();
-    try std.testing.expectEqual(@as(?u16, 1), old.value.task_attempt_limit);
-    const checkpoint = try std.json.Stringify.valueAlloc(a, old.value, .{});
-    defer a.free(checkpoint);
-    const compatible = try std.json.parseFromSlice(OriginalV2Record, a, checkpoint, .{});
-    defer compatible.deinit();
-    try std.testing.expectEqual(old.value.plan, compatible.value.plan);
-}
-
-test "distributed SQL migrates inline retry authority before claims renewals and checkpoints" {
-    const a = std.testing.allocator;
-    for ([_]enum { claim, renew, checkpoint, cancel, terminate }{ .claim, .renew, .checkpoint, .cancel, .terminate }) |operation| {
-        var memory = storage.MemoryClient.init(a);
-        defer memory.deinit();
-        var client = memory.client();
-        try client.makeBucket("queries");
-        const Fault = struct {
-            var base: @FieldType(storage.Client.VTable, "put_object") = undefined;
-            var fail: bool = true;
-            fn put(raw: *anyopaque, allocator: A, bucket: []const u8, key: []const u8, body: []const u8, options: storage.PutOptions) !storage.PutResult {
-                if (fail and std.mem.endsWith(u8, key, "/admission-v1.json")) return error.NetworkUnreachable;
-                return base(raw, allocator, bucket, key, body, options);
-            }
-        };
-        Fault.base = client.vtable.put_object;
-        Fault.fail = true;
-        var table = client.vtable.*;
-        table.put_object = Fault.put;
-        client.vtable = &table;
-        const records: state.Store = .{ .client = client, .bucket = "queries", .prefix = "tenant", .tenant = @splat('a'), .now_ms = 1000 };
-        const query: state.Query = .{ .id = @splat('b'), .expires_ms = 1000000 };
-        const key = try records.key(a, query, null, 0);
-        defer a.free(key);
-        // Emit the exact previous inline format, bypassing the new serializer.
-        const bytes = try std.json.Stringify.valueAlloc(a, .{ .plan = query.id, .expires_ms = query.expires_ms, .tenant = records.tenant, .task_attempt_limit = @as(u16, 1), .status = if (operation == .claim) state.Status.pending else state.Status.running, .owner = if (operation == .claim) "" else "owner", .epoch = @as(u64, if (operation == .claim) 0 else 1), .until_ms = @as(u64, if (operation == .claim) 0 else 60000) }, .{});
-        defer a.free(bytes);
-        var original = try client.putObject(records.bucket, key, bytes, .{});
-        original.deinit(a);
-        const Write = struct {
-            fn run(store: state.Store, allocator: A, path: []const u8, kind: @TypeOf(operation)) !void {
-                const claim: state.Claim = .{ .owner = "owner", .epoch = 1 };
-                switch (kind) {
-                    .claim => _ = try store.claim(allocator, path, "owner", 60000),
-                    .renew => try store.renew(allocator, path, claim, 60000),
-                    .checkpoint => try store.checkpointTasks(allocator, path, claim, 0, 1, &.{0}),
-                    .cancel => try store.requestCancel(allocator, path),
-                    .terminate => try store.terminate(allocator, path, claim, .failed, "TaskFailed"),
-                }
-            }
-        };
-        if (operation == .cancel or operation == .terminate) {
-            try Write.run(records, a, key, operation);
-            var stopped = try client.getObject(records.bucket, key, .{});
-            defer stopped.deinit(a);
-            const compatible = try std.json.parseFromSlice(OriginalV2Record, a, stopped.body, .{});
-            defer compatible.deinit();
-            try std.testing.expect(if (operation == .cancel) compatible.value.cancel_requested else compatible.value.status == .failed);
-            const admission_key = try records.admissionKey(a, query);
-            defer a.free(admission_key);
-            try std.testing.expect((try records.load(a, admission_key)) == null);
-            continue;
-        }
-        try std.testing.expectError(error.NetworkUnreachable, Write.run(records, a, key, operation));
-        var unchanged = (try records.load(a, key)).?;
-        defer unchanged.deinit(a);
-        try std.testing.expectEqual(@as(?u16, 1), unchanged.value.task_attempt_limit);
-        Fault.fail = false;
-        try Write.run(records, a, key, operation);
-        var updated = try client.getObject(records.bucket, key, .{});
-        defer updated.deinit(a);
-        const compatible = try std.json.parseFromSlice(OriginalV2Record, a, updated.body, .{});
-        defer compatible.deinit();
-        try std.testing.expectEqual(query.id, compatible.value.plan);
-        const admission_key = try records.admissionKey(a, query);
-        defer a.free(admission_key);
-        var admission = try client.getObject(records.bucket, admission_key, .{});
-        defer admission.deinit(a);
-        const authority = try std.json.parseFromSlice(state.Admission, a, admission.body, .{});
-        defer authority.deinit();
-        try std.testing.expectEqual(query, authority.value.query);
-        try std.testing.expectEqual(records.tenant.?, authority.value.tenant);
-        try std.testing.expectEqual(@as(u16, 1), authority.value.task_attempt_limit);
-    }
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(state.Record, a, bytes, .{}));
 }
 
 test "distributed SQL spill admission bounds concurrent envelopes and releases reservations" {

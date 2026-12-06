@@ -593,15 +593,11 @@ pub const ObjectProgressStore = struct {
         const trimmed = std.mem.trim(u8, result.body, " \t\r\n");
         var record: head_coordination.Record = undefined;
         var owned_owner_id: ?[]u8 = null;
-        if (trimmed.len != 0 and trimmed[0] == '{') {
-            // Transitional compatibility with the short-lived JSON-body
-            // format. The next successful write migrates it back to the
-            // legacy-readable decimal-plus-whitespace representation.
-            var parsed = try std.json.parseFromSlice(head_coordination.Record, self.alloc, trimmed, .{
-                .ignore_unknown_fields = false,
-            });
+        const body_head = std.fmt.parseInt(u64, trimmed, 10) catch return error.InvalidHeadCoordinationRecord;
+        if (try head_coordination.parseContentTypeAlloc(self.alloc, result.metadata.content_type)) |parsed_value| {
+            var parsed = parsed_value;
             defer parsed.deinit();
-            if (!head_coordination.valid(parsed.value))
+            if (!head_coordination.valid(parsed.value) or parsed.value.head_version != body_head)
                 return error.InvalidHeadCoordinationRecord;
             if (parsed.value.owner_id) |owner_id| {
                 owned_owner_id = try self.alloc.dupe(u8, owner_id);
@@ -609,20 +605,7 @@ pub const ObjectProgressStore = struct {
             record = parsed.value;
             record.owner_id = owned_owner_id;
         } else {
-            const body_head = try std.fmt.parseInt(u64, trimmed, 10);
-            if (try head_coordination.parseContentTypeAlloc(self.alloc, result.metadata.content_type)) |parsed_value| {
-                var parsed = parsed_value;
-                defer parsed.deinit();
-                if (!head_coordination.valid(parsed.value) or parsed.value.head_version != body_head)
-                    return error.InvalidHeadCoordinationRecord;
-                if (parsed.value.owner_id) |owner_id| {
-                    owned_owner_id = try self.alloc.dupe(u8, owner_id);
-                }
-                record = parsed.value;
-                record.owner_id = owned_owner_id;
-            } else {
-                record = head_coordination.Record.fromLegacyHead(body_head);
-            }
+            record = head_coordination.Record.fromLegacyHead(body_head);
         }
         errdefer if (owned_owner_id) |owner_id| self.alloc.free(owner_id);
         return .{

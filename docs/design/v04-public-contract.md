@@ -9,6 +9,9 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Serverless exact-search continuations require state format 2. The signed cursor envelope remains `antfly-exact-v1`. A caller with expired or retired state can start a fresh search.
 - Retain Raft checkpoint and delta readers. A v0.3 host can skip catalog records during descriptor admission. It rewrites a replica's WAL only after opening that replica and validating its durable snapshot payload.
 - Serverless upgrade support starts at v0.3.x. Those releases wrote document-facts root versions 10 through 14. Read all five formats and reject roots 3 through 9. Retention follows each retained manifest to protect shared pages across generations.
+- Stable v0.3.x serverless writers emitted tightly sized v2 flat text segments and base document-fact records of 80, 136, 144, or 184 bytes. Reject v1 text segments, padded v2 segments, and 120-byte packed fact records.
+- Read serverless coordination HEADs as decimal generation numbers, preserving coordination metadata and the whitespace fingerprint used by lease updates. Reject the pre-release JSON body. Distributed SQL reads retry limits from its admission object and rejects the pre-release inline field on mutable v2 records.
+- Serverless manifests use wire version 25. Remove `--manifest-write-version` and `ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION` from deployments before upgrading.
 
 ## Standby
 

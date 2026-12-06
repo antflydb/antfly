@@ -311,7 +311,6 @@ const values = [_]anyerror{
     error.UnsupportedLakeSidecarTextColumn,
     error.UnsupportedLakeSidecarVectorColumn,
     error.UnsupportedManifestVersion,
-    error.UnsupportedManifestWriteVersion,
     error.UnsupportedNativeAggregateComposition,
     error.UnsupportedSegmentVersion,
     error.UnsupportedServerlessArtifactIndexSources,

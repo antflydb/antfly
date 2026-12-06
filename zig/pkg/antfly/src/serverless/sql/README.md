@@ -402,13 +402,9 @@ another execution attempt. Retry limits are checked before plan/layout reads,
 with an unconditional global cap of 16 attempts. Older queries without a sidecar
 retain this global cap and use their exact plan limit once the plan is readable.
 
-Mutable v2 records keep their original wire schema for strict older readers.
-The inline `task_attempt_limit` field is accepted only on read; serializers omit
-it even when non-null. Live mutations upgrading such an in-flight query publish
-the sidecar before a claim, renewal or checkpoint removes the inline field.
-Cancellation and terminal writes skip migration, preserving their availability
-when admission storage is unavailable. New extensions
-must use versioned metadata rather than adding fields to mutable v2 records.
+Mutable v2 records keep their released wire schema. The versioned admission
+object stores the retry limit. Claims, renewals and checkpoints preserve that
+object for the lifetime of the query.
 
 Control RPCs share task delivery's process-owned endpoint quarantine and recovery
 probes. A failed first control peer is skipped on subsequent polls; a cooldown

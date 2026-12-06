@@ -201,28 +201,22 @@ pub const Fact = struct {
         return decodeBase(bytes, false);
     }
     fn decodeBase(bytes: []const u8, leaf: bool) !Fact {
-        const legacy_pack = bytes.len == 120;
-        if (bytes.len != 80 and bytes.len != 120 and bytes.len != 136 and bytes.len != 144 and bytes.len != 184) return error.InvalidDocumentFact;
+        if (bytes.len != 80 and bytes.len != 136 and bytes.len != 144 and bytes.len != 184) return error.InvalidDocumentFact;
         if (bytes[72] > 7 or bytes[73] > 31) return error.InvalidDocumentFact;
-        const has_pack = legacy_pack or bytes.len == 184;
-        if (legacy_pack) {
-            if (bytes[74] != 1 or !std.mem.allEqual(u8, bytes[75..80], 0)) return error.InvalidDocumentFact;
-        } else {
-            if (bytes[74] > 1 or bytes[75] > 1 or bytes[76] > 1 or bytes[77] != @as(u8, if (has_pack) 1 else 0) or !std.mem.allEqual(u8, bytes[78..80], 0)) return error.InvalidDocumentFact;
-            if (bytes[75] == 1 and bytes.len < 136) return error.InvalidDocumentFact;
-            if (bytes.len >= 136 and bytes[75] == 0 and !std.mem.allEqual(u8, bytes[80..136], 0)) return error.InvalidDocumentFact;
-            if (bytes[76] == 1 and bytes.len < 144) return error.InvalidDocumentFact;
-            if (bytes.len >= 144 and bytes[76] == 0 and !std.mem.allEqual(u8, bytes[136..144], 0)) return error.InvalidDocumentFact;
-        }
+        const has_pack = bytes.len == 184;
+        if (bytes[74] > 1 or bytes[75] > 1 or bytes[76] > 1 or bytes[77] != @intFromBool(has_pack) or !std.mem.allEqual(u8, bytes[78..80], 0)) return error.InvalidDocumentFact;
+        if (bytes[75] == 1 and bytes.len < 136) return error.InvalidDocumentFact;
+        if (bytes.len >= 136 and bytes[75] == 0 and !std.mem.allEqual(u8, bytes[80..136], 0)) return error.InvalidDocumentFact;
+        if (bytes[76] == 1 and bytes.len < 144) return error.InvalidDocumentFact;
+        if (bytes.len >= 144 and bytes[76] == 0 and !std.mem.allEqual(u8, bytes[136..144], 0)) return error.InvalidDocumentFact;
         const body_len = std.mem.readInt(u64, bytes[48..56], .little);
-        const offset: usize = if (legacy_pack) 80 else 144;
-        const pack: ?BodyPack = if (has_pack) .{ .digest = bytes[offset..][0..32].*, .bytes = std.mem.readInt(u32, bytes[offset + 32 ..][0..4], .little), .offset = std.mem.readInt(u32, bytes[offset + 36 ..][0..4], .little) } else null;
+        const pack: ?BodyPack = if (has_pack) .{ .digest = bytes[144..176].*, .bytes = std.mem.readInt(u32, bytes[176..180], .little), .offset = std.mem.readInt(u32, bytes[180..184], .little) } else null;
         if (pack) |value| if (value.bytes > (if (leaf) @as(u32, tree.max_page_bytes) else @as(u32, max_body_pack_bytes)) or value.offset < 16 or value.offset > value.bytes or body_len < body_header_bytes or body_len > value.bytes - value.offset) return error.InvalidDocumentFact;
         return .{
-            .source_input_bytes = if (!legacy_pack and bytes[76] == 1) std.mem.readInt(u64, bytes[136..144], .little) else null,
+            .source_input_bytes = if (bytes[76] == 1) std.mem.readInt(u64, bytes[136..144], .little) else null,
             .body = .{ .digest = bytes[0..32].*, .attempt = bytes[32..48].*, .bytes = body_len, .pack = pack },
-            .body_has_dependencies = !legacy_pack and bytes[74] == 1,
-            .media_audit = if (!legacy_pack and bytes[75] == 1) .{ .digest = bytes[80..112].*, .attempt = bytes[112..128].*, .bytes = std.mem.readInt(u64, bytes[128..136], .little) } else null,
+            .body_has_dependencies = bytes[74] == 1,
+            .media_audit = if (bytes[75] == 1) .{ .digest = bytes[80..112].*, .attempt = bytes[112..128].*, .bytes = std.mem.readInt(u64, bytes[128..136], .little) } else null,
             .last_lsn = std.mem.readInt(u64, bytes[56..64], .little),
             .last_timestamp_ns = std.mem.readInt(u64, bytes[64..72], .little),
             .present = @intCast(bytes[72]),
@@ -241,7 +235,7 @@ pub fn inlineBody(bytes: []const u8) ?[]const u8 {
     const canonical = std.mem.eql(u8, bytes[0..8], canonical_magic);
     if (!canonical and !std.mem.eql(u8, bytes[0..8], inline_magic)) return null;
     const base = std.mem.readInt(u32, bytes[8..12], .little);
-    if (base != 80 and base != 120 and base != 136 and base != 144 and base != 184) return null;
+    if (base != 80 and base != 136 and base != 144 and base != 184) return null;
     const length = std.mem.readInt(u32, bytes[12..16], .little);
     const header: usize = if (canonical) body_header_bytes else 0;
     if (length > max_inline_body_bytes or bytes.len != @max(185, 16 + base + header + length)) return null;
@@ -1778,7 +1772,7 @@ test "serverless document facts retained v10 root protects shared data during re
     try std.testing.expectEqualStrings(contents, surviving);
 }
 
-test "serverless merged facts preserve packed bodies media audit provenance and legacy encodings" {
+test "serverless document facts preserve v0.3 record encodings and reject retired body packs" {
     const a = std.testing.allocator;
     const original = Fact{ .body = .{ .digest = @splat(1), .attempt = @splat(2), .bytes = 32, .pack = .{ .digest = @splat(3), .bytes = 128, .offset = 16 } }, .body_has_dependencies = true, .media_audit = .{ .digest = @splat(4), .attempt = @splat(5), .bytes = 16 }, .source_input_bytes = 1000, .last_lsn = 7, .last_timestamp_ns = 8, .present = 3, .pending = 4 };
     const encoded = try original.encodeAlloc(a);
@@ -1805,10 +1799,13 @@ test "serverless merged facts preserve packed bodies media audit provenance and 
     @memcpy(legacy[80..112], &original.body.pack.?.digest);
     std.mem.writeInt(u32, legacy[112..116], 128, .little);
     std.mem.writeInt(u32, legacy[116..120], 16, .little);
-    var expected = plain;
-    expected.body = original.body;
-    expected.body_has_dependencies = false;
-    try std.testing.expectEqual(expected, try Fact.decode(&legacy));
+    try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(&legacy));
+    var wrapped: [185]u8 = @splat(0);
+    @memcpy(wrapped[0..8], inline_magic);
+    std.mem.writeInt(u32, wrapped[8..12], legacy.len, .little);
+    @memcpy(wrapped[16..][0..legacy.len], &legacy);
+    try std.testing.expect(inlineBody(&wrapped) == null);
+    try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(&wrapped));
 }
 
 test "serverless document facts reject roots predating v0.3.x" {

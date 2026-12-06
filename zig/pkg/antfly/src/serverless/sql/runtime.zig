@@ -179,8 +179,7 @@ pub const Service = struct {
         self.notify(query);
         return query;
     }
-    fn retryLimit(self: Service, a: A, query: state.Query, record: state.Record) !u16 {
-        if (record.task_attempt_limit) |limit| return limit;
+    fn retryLimit(self: Service, a: A, query: state.Query) !u16 {
         const key = try self.store().admissionKey(a, query);
         defer a.free(key);
         var client = self.state_store.client;
@@ -496,12 +495,11 @@ pub const Service = struct {
             allocator: A,
             task_allocator: A,
             ticket: plan.Ticket,
-            record: state.Record,
             preparation: *TaskPreparation,
             spill: *?local.sql_spill.Manager,
             fn load(raw: *anyopaque) !u16 {
                 const value: *const @This() = @ptrCast(@alignCast(raw));
-                return value.service.retryLimit(value.allocator, value.ticket.query, value.record);
+                return value.service.retryLimit(value.allocator, value.ticket.query);
             }
             fn prepare(raw: *anyopaque, epoch: u64, limit: u16) !void {
                 const value: *@This() = @ptrCast(@alignCast(raw));
@@ -521,7 +519,7 @@ pub const Service = struct {
                     value.spill.* = parent.admit(value.task_allocator, spec.limits.task_spill_bytes) orelse return error.SqlTaskAdmissionUnavailable;
             }
         };
-        var retry: Retry = .{ .service = scoped_service, .allocator = a, .task_allocator = task_allocator, .ticket = ticket, .record = query.value, .preparation = &preparation, .spill = &task_spill };
+        var retry: Retry = .{ .service = scoped_service, .allocator = a, .task_allocator = task_allocator, .ticket = ticket, .preparation = &preparation, .spill = &task_spill };
         const admitted = (try scoped_service.store().claimTask(a, key, self.owner, 60_000, .{ .ptr = &retry, .load = Retry.load, .prepare = Retry.prepare })) orelse return;
         if (task_spill) |*manager| {
             manager.context = &context;
