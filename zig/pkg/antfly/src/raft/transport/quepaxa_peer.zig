@@ -436,6 +436,44 @@ pub fn Peer(comptime Log: type) type {
             return true;
         }
 
+        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+
+        /// Pull decided entries from one voter and apply the local contiguous
+        /// prefix. Each fetched or applied entry consumes one unit of budget.
+        /// The local voter only drains application work, including when all
+        /// remote links are down. An undecided vote needs normal quorum repair.
+        pub fn followOnce(self: *Self, voter: usize, sink: anytype, budget: usize) !FollowStatus {
+            if (voter >= n) return error.UnknownVoter;
+            if (budget == 0) return error.InvalidFollowBudget;
+            var remaining = budget;
+            while (remaining > 0) {
+                const slot = blk: {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    switch (try self.advanceApplicationLocked(sink, self.log.committed, &remaining)) {
+                        .advanced => continue,
+                        .ready => {},
+                        .missing, .limit => unreachable,
+                    }
+                    if (self.log.sealed != null) return .sealed;
+                    if (voter == self.log.local) return .idle;
+                    break :blk try self.log.slot(try std.math.add(u64, self.log.committed, 1));
+                };
+                var got = self.call(voter, slot, .lookup) catch |err| switch (err) {
+                    error.Canceled, error.OutOfMemory => return err,
+                    else => return .unavailable,
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message == .undecided) return .idle;
+                const c = got.message.learned;
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                try self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
+                remaining -= 1;
+            }
+            return .more;
+        }
+
         fn probe(self: *Self, voter: usize, nonce: [32]u8) anyerror!u64 {
             var got = try self.call(voter, try self.log.slot(1), .{ .read_probe = nonce });
             defer got.response.deinit(self.alloc);

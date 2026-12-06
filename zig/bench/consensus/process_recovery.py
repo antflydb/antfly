@@ -285,6 +285,62 @@ def exercise_stalled_voter(binary, root):
             node.kill(verify=False)
 
 
+def exercise_followers(binary, root):
+    directory = root / "followers"
+    directory.mkdir()
+    nodes = [Replica(binary, directory, i, peer_timeout_ms=120_000) for i in range(3)]
+    a, b, c = nodes
+
+    def projected(node, cursor, expected):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = json.loads(node.request("inspect"))
+            if state["cursor"] == cursor:
+                expect({r["key"]: r["value"] for r in state["rows"]}, expected)
+                return
+            time.sleep(0.01)
+        raise TimeoutError(
+            f"voter {node.node} did not apply slot {cursor} in the background"
+        )
+
+    try:
+        for node in nodes:
+            node.start("follow-create")
+        addresses = " ".join(n.url for n in nodes)
+        for node in nodes:
+            node.check(addresses, "configured")
+        a.check("write 41 8 put:x=one", "ok 1")
+        projected(b, 1, {"x": "one"})
+        projected(c, 1, {"x": "one"})
+        os.kill(a.process.pid, signal.SIGSTOP)
+        _, status = os.waitpid(a.process.pid, os.WUNTRACED)
+        expect(os.WIFSTOPPED(status), True)
+        b.check("write 42 8 put:y=two", "ok 2")
+        projected(c, 2, {"x": "one", "y": "two"})
+
+        # Closing the control stream drains a worker even while one remote
+        # call is waiting on a stopped process with a 120-second timeout.
+        c.process.stdin.close()
+        expect(c.process.wait(timeout=10), 0)
+        c.process.stdout.close()
+        c.process = None
+        b.kill()
+        c.start("follow-recover")
+        c.check(addresses, "configured")
+        projected(c, 2, {"x": "one", "y": "two"})
+        os.kill(a.process.pid, signal.SIGCONT)
+        projected(a, 2, {"x": "one", "y": "two"})
+        c.check("seal", "ok 3")
+        b.start("follow-recover")
+        b.check(addresses, "configured")
+        for node in nodes:
+            projected(node, 3, {"x": "one", "y": "two"})
+            node.check("write 43 8 put:z=stale", "error ConfigurationSealed")
+    finally:
+        for node in nodes:
+            node.kill(verify=False)
+
+
 def exercise_membership(binary, root):
     before, after = root / "before", root / "after"
     before.mkdir()
@@ -876,6 +932,7 @@ if __name__ == "__main__":
         directory = Path(root).resolve()
         exercise(binary, directory)
         exercise_stalled_voter(binary, directory)
+        exercise_followers(binary, directory)
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
         exercise_cross_shard(binary, directory)

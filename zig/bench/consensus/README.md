@@ -86,3 +86,61 @@ fresh clusters was 2,021 ms on `087c354050` and 17 ms with concurrent repair.
 This comparison measures the change to QuePaxa's repair path on one host.
 The process recovery suite exercises the same fault with a 120-second RPC
 timeout, a 30-second controller deadline, and subsequent writes and rejoin.
+
+## Three-process durable write comparison
+
+From `zig/`, run `zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe`.
+The target emits one JSON row per cluster. It runs four paired trials per
+fault, alternating protocol and fault order. Use `-- --fault pause --trials 2`
+to select the suspended-process case. Each cluster starts three independent processes on loopback
+with its own directories, consensus WALs and fully synchronized Antfly shard
+projections. Both use the production consensus listener with up to 32 concurrent
+connections per voter. Both use the same ordered `put` command bytes and
+`RaftApplyStore` projection. The client sends one operation at a time over a
+pipe to its selected proposer. Each acknowledgement requires a consensus
+decision and durable local application. Raft also checks continued leadership
+in the accepting term. This workload uses unique keys and does not retry an
+ambiguous write.
+
+Each trial warms up with eight writes and waits for the rows to appear on
+all three local projections. It measures 128 writes of distinct 64-byte
+values. Latency includes the client round trip. Throughput includes command
+generation and receipt checking. Immediately after the last measured receipt, the controller sends SIGKILL
+or suspends the initial writer with SIGSTOP. A suspended writer keeps its TCP
+connections open throughout failover. The elapsed gap ends at the first
+acknowledged write on the surviving pair. The controller knows which process
+it stopped. It sends directly to a QuePaxa survivor or polls the surviving
+Raft nodes for the newly elected leader every 10 ms.
+
+Antfly's managed Raft HTTP host uses the data-shard consensus settings, the
+WAL replica provider, production backend runtime, asynchronous peer senders
+and the progress driver with its 100 ms tick and
+event-driven Ready processing. QuePaxa uses the ordered-membership log and
+background followers with a ten-millisecond idle interval and a budget of 32
+entries per turn. Both use their ordinary peer protocols for replication.
+The controller campaigns the initial Raft proposer during setup. Subsequent
+Raft elections occur on the configured timers.
+
+After another 16 writes, every remaining process receives SIGKILL. Only the two voters
+excluding the last acknowledging writer restart. The cold-majority measurement
+starts before process startup and ends when both restored projections contain
+all 153 rows. Raft elects a leader, and QuePaxa runs a quorum read that can
+recover an unannounced decision. The remaining voter rejoins and must reach
+the same state through replication. Data equality checks use local inspection.
+
+These measurements cover one host, one raw shard projection and a serial
+client. Production HTTP admission, metadata workloads, native document and
+index costs, concurrent clients and inter-host latency need separate trials.
+
+### Measured on Apple M4 Max, macOS 27.0.1, Zig 0.17.0 ReleaseSafe
+
+| Protocol | Healthy p50 | Healthy p99 | Healthy writes/s | Gap after SIGKILL | Gap after SIGSTOP | Cold majority |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Raft | 0.78 ms | 7.02 ms | 772 | 4,183 ms | 4,188 ms | 4,109 ms |
+| QuePaxa | 11.98 ms | 16.16 ms | 82 | 24 ms | 18 ms | 117 ms |
+
+Healthy and cold-majority columns report medians of eight per-cluster
+measurements per protocol. Each fault column reports the median of its four
+trials. All 16 clusters recovered all 153 expected rows on every voter.
+The Raft baseline asserted that its asynchronous sender pool was active.
+This was a shared workstation. See the [per-trial results](results/durable-loopback-macos-arm64.jsonl).

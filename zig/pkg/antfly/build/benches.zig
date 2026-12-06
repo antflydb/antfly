@@ -348,6 +348,24 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     crash_test.has_side_effects = true;
     b.step("quepaxa-process-test", "Kill and cold-restart independent QuePaxa voting processes").dependOn(&crash_test.step);
 
+    const raft_replica_module = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/raft_replica_process.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    raft_replica_module.addImport("antfly", antfly_mod);
+    raft_replica_module.addImport("raft_engine", raft_engine_mod);
+    raft_replica_module.addImport("local", antfly_mod.import_table.get("antfly_local_sources").?);
+    const raft_replica = b.addExecutable(.{ .name = "raft-bench-replica", .root_module = raft_replica_module });
+    const durable_comparison = b.addSystemCommand(&.{"python3"});
+    durable_comparison.addFileArg(b.path("bench/consensus/durable_comparison.py"));
+    durable_comparison.addArtifactArg(raft_replica);
+    durable_comparison.addArtifactArg(replica_exe);
+    durable_comparison.addPassthruArgs();
+    durable_comparison.setCwd(b.path("."));
+    durable_comparison.has_side_effects = true;
+    b.step("shard-consensus-durable-bench", "Compare Raft and QuePaxa writes across durable voting processes").dependOn(&durable_comparison.step);
+
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,

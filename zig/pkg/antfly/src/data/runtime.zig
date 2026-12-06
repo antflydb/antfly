@@ -483,7 +483,24 @@ const data_raft_max_inflight_bytes_per_peer: usize = data_raft_max_regular_ready
 const data_raft_max_single_ready_bytes: usize =
     data_raft_max_snapshot_transfer_bytes + data_raft_max_regular_ready_bytes;
 
-fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
+pub fn dataRaftConfig(group: u64, node: u64, peers: []const u64) raft_engine.core.Config {
+    return .{
+        .id = node,
+        .group_id = group,
+        .peers = peers,
+        .election_tick = 30,
+        .heartbeat_tick = 1,
+        .pre_vote = true,
+        .check_quorum = true,
+        .step_down_on_removal = true,
+        .max_size_per_msg = data_raft_max_regular_ready_bytes,
+        .max_inflight_bytes = data_raft_max_inflight_bytes_per_peer,
+        .max_committed_size_per_ready = data_raft_max_regular_ready_bytes,
+        .random_seed = antfly.raft.stableRandomSeed(group, node),
+    };
+}
+
+pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     var cfg: raft_engine.runtime.RuntimeConfig = .{};
     // The empty-queue liveness grant must remain large enough for one accepted
     // snapshot or regular batch, while still failing closed before an
@@ -1236,20 +1253,7 @@ const DataDescriptorFactory = struct {
             .group = .{
                 .group_id = record.group_id,
                 .local_node_id = record.local_node_id,
-                .raft_config = .{
-                    .id = record.local_node_id,
-                    .group_id = record.group_id,
-                    .peers = peers,
-                    .election_tick = 30,
-                    .heartbeat_tick = 1,
-                    .pre_vote = true,
-                    .check_quorum = true,
-                    .step_down_on_removal = true,
-                    .max_size_per_msg = data_raft_max_regular_ready_bytes,
-                    .max_inflight_bytes = data_raft_max_inflight_bytes_per_peer,
-                    .max_committed_size_per_ready = data_raft_max_regular_ready_bytes,
-                    .random_seed = antfly.raft.stableRandomSeed(record.group_id, record.local_node_id),
-                },
+                .raft_config = dataRaftConfig(record.group_id, record.local_node_id, peers),
                 .storage = store.storage(),
             },
             .initial_voters = initial_voters,

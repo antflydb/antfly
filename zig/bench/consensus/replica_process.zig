@@ -17,6 +17,8 @@ const a = std.heap.c_allocator;
 const Mode = enum {
     create,
     recover,
+    @"follow-create",
+    @"follow-recover",
     @"ordered-create",
     @"ordered-recover",
     join,
@@ -271,6 +273,8 @@ const Control = struct {
             return out.writeByte('\n');
         }
         if (read) _ = try self.peer.readBarrier(self.sink, self.rng.random(), 128, 128);
+        try self.peer.mutex.lock(self.peer.io);
+        defer self.peer.mutex.unlock(self.peer.io);
         const rows = try self.store.groupState(a, group);
         defer {
             for (rows) |row| {
@@ -360,7 +364,7 @@ pub fn main(init: std.process.Init) !void {
         var transfer: Peer.HandoffClient = .{ .group = group, .epoch = 1, .donor = donor, .receiver = cfg.node, .key = parent.handoffKey(@splat(71), cfg.node), .endpoint = uri, .transport = http.executor(), .max_bytes = 1 << 20, .timeout_ms = 2000 };
         break :blk try Log.installSuccessor(a, &wal, &transfer, cfg.node, successor);
     } else if (installed) try Log.recoverInstalled(a, &wal, cfg) else switch (mode) {
-        .create, .@"ordered-create", .@"document-create" => try Log.create(a, &wal, cfg),
+        .create, .@"follow-create", .@"ordered-create", .@"document-create" => try Log.create(a, &wal, cfg),
         else => try Log.recover(a, &wal, cfg),
     };
     defer log.deinit();
@@ -403,7 +407,7 @@ pub fn main(init: std.process.Init) !void {
         _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
     }
     defer if (documents_enabled) recipient.deinit();
-    var listener = transport.StdHttpListener.init(a, .{ .bind_port = port }, .{ .ptr = &ingress, .vtable = &.{ .execute = ParticipantIngress.execute, .supports_concurrent_requests = ParticipantIngress.concurrent } });
+    var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), .{ .ptr = &ingress, .vtable = &.{ .execute = ParticipantIngress.execute, .supports_concurrent_requests = ParticipantIngress.concurrent } });
     defer listener.deinit();
     try listener.start();
     const base = try listener.baseUri(a);
@@ -427,12 +431,16 @@ pub fn main(init: std.process.Init) !void {
     }
     if (endpoints.next() != null) return error.InvalidEndpoints;
     for (urls, 0..) |uri, i| peer.config.endpoints[i] = uri;
+    var follower = transport.QuePaxaFollower(Peer, Sink){ .peer = &peer, .sink = &sink, .idle_ms = 10, .entry_budget = 32 };
+    if (mode == .@"follow-create" or mode == .@"follow-recover") try follower.start();
+    defer follower.stop();
     var seed: u64 = undefined;
     try init.io.randomSecure(std.mem.asBytes(&seed));
     var control = Control{ .service_key = service_key, .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {
+        try follower.check();
         control.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         try out.flush();
     }
