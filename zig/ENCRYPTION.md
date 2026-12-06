@@ -11,7 +11,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Exercise distributed nodes, failover volumes and retained cloud backups. |
 | S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, the retained snapshot that supplied a replacement volume, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
 | Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Offline verification authenticates the whole archive and reports its wrapping key ID and ciphertext digest without staging plaintext. Restore uses private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
-| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the macOS indexed-writer trials to sustained macOS and Linux workloads, and qualify mixed-version writers. |
+| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Directory and distributed storage rely on deployment encryption. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
@@ -43,6 +43,15 @@ the archive cipher. [Embedded database backup API](CAPI.md)
 | 128 | AFE | 8,435,650 | 0.49 s | 75.2 MiB |
 | 512 | AFB | 33,735,474 | 3.48 s | 342.6 MiB |
 | 512 | AFE | 33,739,202 | 1.72 s | 108.0 MiB |
+
+The embedded importer validates the inner archive digest and record framing
+once before publishing a replacement. On the 512-row fixture, three macOS
+debug trials per version alternated order. Creating, importing and closing
+the encrypted destination took a median 12.74 s before this change
+(range 12.45–13.13 s) and 12.29 s after it (12.29–13.65 s). Peak process
+RSS, including a read-only reopen and integrity check, reached 493.2 MiB
+and 469.2 MiB respectively. The timing ranges overlap. A separate restore
+reopened read-only and matched all 512 values against the seeded input.
 
 ### Native Lite writer recovery
 
@@ -103,8 +112,7 @@ encrypted benchmark runs with two writers and three 15-second plaintext runs
 with four writers also passed cold verification. With encrypted pipelining
 enabled, five ten-second trials at each of two and four writers passed the
 read-only integrity check and recovered each worker's final write. These
-trials used the default full-text index. Sustained contention on Linux and
-mixed-version writer admission remain open. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
+trials used the default full-text index. Mixed-version writer admission remains open. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
 
 Four additional pairs on the same macOS arm64 debug library used four
 writers with encryption and the default full-text index. Each ten-second
@@ -115,6 +123,17 @@ files passed cold verification. Other builds were active on the host.
 | --- | ---: | ---: | ---: |
 | Synchronous | 4,019 | 85.5 | 79.2–112.8 |
 | Pipelined | 4,044 | 91.5 | 77.2–102.6 |
+
+On Linux arm64 (Docker Desktop, kernel `7.0.14-linuxkit`), six Python SDK
+tests passed against the cross-built debug library. They included archive
+recovery under independent keys and a full read of 768 indexed documents
+after two processes closed. The data and keyrings lived on the container's
+Linux filesystem. In each commit mode, three ten-second trials used two
+writers and three used four. All twelve passed the cold integrity check and
+recovered each worker's final write. Two further 120-second trials used four
+writers each. Synchronous commits completed 2,447 writes and pipelined
+commits completed 2,299. Both passed the same cold verification. These
+measurements used the Docker VM's local filesystem.
 
 ### Cost of rotating a native Lite file
 
