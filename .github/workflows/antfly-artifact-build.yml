@@ -323,6 +323,10 @@ jobs:
             --old-bin "v0.3.0=$stage/old/antfly" \
             --new-bin "$stage/new/antfly" \
             --work-dir "$stage/evidence"
+          python3 scripts/ci/qualify-v03-server-upgrade.py --lite-only \
+            --old-bin "v0.3.0=$stage/old/antfly" \
+            --new-bin "$stage/new/antfly" \
+            --work-dir "$stage/evidence/lite"
 
       - name: Upload in-place upgrade evidence
         if: ${{ always() && (inputs.release_line == '0.3' || inputs.release_line == '0.4' || inputs.release_line == 'nightly') }}

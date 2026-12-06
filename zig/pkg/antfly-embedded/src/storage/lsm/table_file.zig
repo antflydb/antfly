@@ -1829,9 +1829,11 @@ fn compareBytesToPrefixSuccessor(bytes: []const u8, prefix: []const u8, pivot: u
 }
 
 pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) !Decoded {
-    const owned_raw = try allocator.dupe(u8, raw);
-    errdefer allocator.free(owned_raw);
-    var borrowed = try decodeBorrowedOwnedAlloc(allocator, owned_raw);
+    var borrowed = transfer: {
+        const owned_raw = try allocator.dupe(u8, raw);
+        errdefer allocator.free(owned_raw);
+        break :transfer try decodeBorrowedOwnedAlloc(allocator, owned_raw);
+    };
     defer borrowed.deinit(allocator);
 
     const entries = try allocator.alloc(OwnedEntry, borrowed.entryCount());
@@ -1842,12 +1844,12 @@ pub fn decodeAlloc(allocator: std.mem.Allocator, raw: []const u8) !Decoded {
 
     while (initialized < entries.len) : (initialized += 1) {
         const entry = try borrowed.entryAt(initialized);
-        entries[initialized] = .{
-            .namespace_name = if (entry.namespace_name) |name| try allocator.dupe(u8, name) else null,
-            .key = try allocator.dupe(u8, entry.key),
-            .value = try allocator.dupe(u8, entry.value),
-            .tombstone = entry.tombstone,
-        };
+        const namespace = if (entry.namespace_name) |name| try allocator.dupe(u8, name) else null;
+        errdefer if (namespace) |name| allocator.free(name);
+        const key = try allocator.dupe(u8, entry.key);
+        errdefer allocator.free(key);
+        const value = try allocator.dupe(u8, entry.value);
+        entries[initialized] = .{ .namespace_name = namespace, .key = key, .value = value, .tombstone = entry.tombstone };
     }
 
     return .{
@@ -4348,5 +4350,30 @@ test "indexed point reader adapts dense sparse backwards repeated and missing pr
             try std.testing.expectEqual(row.index, found.?.index);
             try std.testing.expectEqual(row.entry.tombstone, found.?.entry.tombstone);
         }
+    }
+}
+
+test "legacy table decode owns each allocation across compression formats" {
+    const Decode = struct {
+        fn run(a: std.mem.Allocator, raw: []const u8) !void {
+            var decoded = try decodeAlloc(a, raw);
+            defer decoded.deinit(a);
+            try std.testing.expectEqualStrings("docs", decoded.entries[0].namespace_name.?);
+            try std.testing.expectEqualStrings("key", decoded.entries[0].key);
+            try std.testing.expectEqual(@as(usize, 4096), decoded.entries[0].value.len);
+        }
+    };
+    const a = std.testing.allocator;
+    const payload: [4096]u8 = @splat('v');
+    const entries = [_]Entry{.{ .namespace_name = "docs", .key = "key", .value = &payload }};
+    var filter = try buildFilterAlloc(a, &entries, default_filter_config);
+    defer filter.deinit(a);
+    for ([_]CompressionPolicy{ .none, .snappy_adaptive }) |policy| {
+        const raw = try encodeWithFilterAllocOptions(a, &entries, filter, .{ .block_compression = policy });
+        defer a.free(raw);
+        var index = try decodeIndexAlloc(a, raw);
+        defer index.deinit(a);
+        try std.testing.expectEqual(policy != .none, indexHasCompressedBlocks(&index));
+        try std.testing.checkAllAllocationFailures(a, Decode.run, .{raw});
     }
 }

@@ -1794,17 +1794,7 @@ fn embeddingsCoveragePolicyRequiresTableCoverage(policy: EmbeddingsCoveragePolic
 }
 
 fn embeddingsCoveragePolicy(config: std.json.Value) EmbeddingsCoveragePolicy {
-    if (config != .object) return .strict;
-    if (config.object.get("external")) |external| {
-        switch (external) {
-            .bool => |value| if (value) return .external,
-            else => {},
-        }
-    }
-    if (config.object.get("coverage_policy")) |policy| {
-        return coverage_policy_mod.parse(policy) catch .strict;
-    }
-    return .strict;
+    return coverage_policy_mod.embeddingsPolicy(config, .public_index) catch .strict;
 }
 
 fn embeddingsIsSparse(config: std.json.Value) bool {
@@ -10097,7 +10087,7 @@ fn consumerTests() type {
                 \\    "complete": { "reached": false, "blockers": ["replay", "publication"] }
                 \\  },
                 \\  "source_coverage": {
-                \\    "policy": "strict",
+                \\    "policy": "partial",
                 \\    "total": 1,
                 \\    "pending": 0,
                 \\    "covered": 1,
@@ -10561,7 +10551,7 @@ fn consumerTests() type {
         }
 
         test "managed embeddings skipped terminal sources complete backfill without fabricating replay debt" {
-            const config_json = "{\"type\":\"embeddings\",\"field\":\"semantic_content\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
+            const config_json = "{\"type\":\"embeddings\",\"coverage_policy\":\"strict\",\"field\":\"semantic_content\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
             var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);

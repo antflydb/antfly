@@ -6753,7 +6753,7 @@ fn appendJoinReadJobs(ctx: JoinContext, alloc: std.mem.Allocator, source: table_
         return true;
     }
     const Slot = struct {
-        arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+        arena: std.heap.ArenaAllocator,
         hits: ?std.json.Array = null,
         failure: ?anyerror = null,
         supported: bool = false,
@@ -6768,11 +6768,13 @@ fn appendJoinReadJobs(ctx: JoinContext, alloc: std.mem.Allocator, source: table_
     };
     var receiver = try ctx.fanout_io.?.receive();
     const io = receiver.io();
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
     const width = 8;
     var start: usize = 0;
     while (start < jobs.len) : (start += width) {
         try ctx.ensureExecutionDeadline();
-        var slots: [width]Slot = @splat(.{});
+        var slots: [width]Slot = undefined;
+        for (&slots) |*slot| slot.* = .{ .arena = .init(scratch.allocator()) };
         defer for (&slots) |*slot| slot.arena.deinit();
         const batch = jobs[start..@min(start + width, jobs.len)];
         var tasks: std.Io.Group = .init;

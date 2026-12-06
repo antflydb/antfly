@@ -299,7 +299,7 @@ The `enrichment_runtime` object carries sequence progress, retry and failure cou
 
 During capacity contention, `retrying: true`, `last_error_code: "EmbedAdmissionRefused"` (or `ResourceTemporarilyUnavailable`), and `next_retry_at_ms` explain the wait. Admission refusals do not consume the provider-failure attempt budget. A separate ceiling allows 16 admission attempts for the same request, approximately five minutes of capped backoff excluding execution time. That counter survives restart. Persistent refusals then become terminal repair debt, preserving the underlying error; they do not retry indefinitely. Once capacity or configuration is corrected, run a bounded repair pass for the affected documents.
 
-Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Query hierarchy validation reports a JSON pointer and a reason when grouped matches omit `fields` or child navigation uses an invalid `order_by`.
+Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Queries using `hierarchy.group_by` require top-level `fields` for the group hits and, when requesting nested matches, `hierarchy.group_by.matches.fields` for each match. Use `[]` at either level to return identity and hierarchy metadata without stored fields. Both query endpoints return HTTP 400 with a JSON pointer to the missing projection. Child navigation also reports a pointer for invalid `order_by`.
 
 For keys that have reached the durable repair queues, ask the bounded operator endpoint:
 

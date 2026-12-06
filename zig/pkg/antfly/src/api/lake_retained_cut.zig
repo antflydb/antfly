@@ -85,7 +85,7 @@ const State = struct {
     recent_runs: []const @import("lake_recent_vectors.zig").Run,
 };
 const LeaseEnvelope = struct {
-    version: u16 = 2,
+    version: u16,
     expires_ms: u64,
     table_id: u64,
     object_generation: u64,
@@ -126,7 +126,7 @@ fn saveReference(a: A, store: *stores.ArtifactStore, store_identity: catalog.Dig
     if (descriptor.expires_ms <= now or descriptor.expires_ms > now +| max_ttl_ms) return error.DeadlineExceeded;
     const state_ref = try savePayloadReference(a, store, store_identity, io, descriptor, cancellation, cache);
     const cache_scope = store.cacheScope(store_identity);
-    const envelope: LeaseEnvelope = .{ .expires_ms = descriptor.expires_ms, .table_id = descriptor.table_id, .object_generation = descriptor.object_generation, .desired = descriptor.desired, .reader_token = descriptor.reader_token, .state = state_ref };
+    const envelope: LeaseEnvelope = .{ .version = 2, .expires_ms = descriptor.expires_ms, .table_id = descriptor.table_id, .object_generation = descriptor.object_generation, .desired = descriptor.desired, .reader_token = descriptor.reader_token, .state = state_ref };
     const lease_key = leaseKey(cache_scope, envelope);
     if (cache) |memo| if (try memo.get(a, lease_key, now)) |ref| {
         try validateStateRef(ref, domain(descriptor.table_id, store_identity), descriptor.expires_ms);
@@ -561,7 +561,6 @@ pub fn loadWithGroups(a: A, store: *stores.ArtifactStore, store_identity: catalo
 fn loadImpl(a: A, store: *stores.ArtifactStore, store_identity: catalog.Digest, token: []const u8, table: local.common_topology_records.TableRecord, now: u64, cancellation: Token, cache: ?*local.serverless_query_lake_decoded_cache.Cache, context: local.serverless_query_lake_read_context.Context, groups: ?*local.serverless_query_lake_decoded_cache.Cache) !Pinned {
     var held: ?local.serverless_query_lake_decoded_cache.Lease = null;
     errdefer if (held) |lease| lease.release();
-    var overlay: ?@import("lake_search_overlay.zig").Overlay = null;
     try context.ensureActive();
     try cancellation.check();
     if (!std.mem.startsWith(u8, token, prefix)) return error.InvalidQueryRequest;
@@ -572,56 +571,55 @@ fn loadImpl(a: A, store: *stores.ArtifactStore, store_identity: catalog.Digest, 
     if (!std.mem.eql(u8, &scope.domain, &expected_domain) or scope.fencingToken() <= now) return error.CatalogGenerationChanged;
     const bytes = try readRetained(store, envelope, cancellation);
     defer store.allocator.free(bytes);
-    const version = (try std.json.parseFromSliceLeaky(struct { version: u16 }, a, bytes, .{ .ignore_unknown_fields = true })).version;
-    const result: Descriptor = if (version == 2) modern: {
-        const lease = try std.json.parseFromSliceLeaky(LeaseEnvelope, a, bytes, .{ .allocate = .alloc_always });
-        if (lease.expires_ms <= now or lease.expires_ms > now +| max_ttl_ms or lease.expires_ms != scope.fencingToken() or lease.table_id != table.table_id or lease.object_generation != table.object_storage_generation or !std.mem.eql(u8, &lease.desired, &(try catalog.desiredFingerprint(a, table)))) return error.CatalogGenerationChanged;
-        try validateStateRef(lease.state, expected_domain, lease.expires_ms);
-        const decoded: Decoded = if (cache) |memo| shared: {
-            const key = @import("lake_wal_image.zig").digest(.{ .format = "retained-decoded-state-v1", .store = store_identity, .cache_scope = store.cacheScope(store_identity), .table = table.table_id, .incarnation = table.object_storage_generation, .ref = lease.state });
-            var loader: StateLoader = .{ .store = store.*, .ref = lease.state, .domain = expected_domain, .expiry = lease.expires_ms, .cancellation = cancellation, .groups = groups, .context = context };
-            const Check = struct {
-                token: Token,
-                parent: local.serverless_query_lake_read_context.Context,
-                fn check(raw: *anyopaque) !void {
-                    const self: *@This() = @ptrCast(@alignCast(raw));
-                    try self.token.check();
-                    try self.parent.ensureActive();
-                }
-            };
-            var check: Check = .{ .token = cancellation, .parent = context };
-            var checked = context;
-            checked.checkpoint = .{ .ptr = &check, .check = Check.check };
-            loader.context = checked;
-            // Cache admission is optional. A valid cut can need more bounded
-            // workspace than current shared cache residency allows.
-            // Private items still use the cache's process-accounted allocator.
-            held = memo.acquire(key, 64 * 1024 * 1024, checked, .{ .ptr = &loader, .load = StateLoader.decode }) catch |err| switch (err) {
-                error.OutOfMemory, error.SqlMemoryLimitExceeded => private: {
-                    try checked.ensureActive();
-                    const pin = try memo.create(256 * 1024 * 1024);
-                    errdefer pin.release();
-                    try StateLoader.decode(&loader, pin.item);
-                    try checked.ensureActive();
-                    break :private pin;
-                },
-                else => return err,
-            };
-            const value: *const Decoded = @ptrCast(@alignCast(held.?.item.payload.extension));
-            break :shared value.*;
-        } else try decodeState(a, store, lease.state, expected_domain, lease.expires_ms, cancellation, null, null);
-        const state = decoded.state;
-        // A shared decode is data only: the current envelope still proves
-        // every transitive scope covers this reader's independent lifetime.
-        for (state.change_parts) |part| try validateStateRef(part, expected_domain, lease.expires_ms);
-        overlay = decoded.overlay;
-        break :modern .{ .expires_ms = lease.expires_ms, .table_id = lease.table_id, .object_generation = lease.object_generation, .desired = lease.desired, .reader_token = lease.reader_token, .publication = state.publication, .pending = state.pending, .catalog_metadata = state.catalog_metadata, .published_only = state.published_only, .recent = state.recent, .recent_cloud = state.recent_cloud, .recent_runs = state.recent_runs };
-    } else return error.InvalidQueryRequest;
-    if (result.expires_ms != scope.fencingToken() or result.expires_ms <= now or result.expires_ms > now +| max_ttl_ms or result.table_id != table.table_id or result.object_generation != table.object_storage_generation or !std.mem.eql(u8, &result.desired, &(try catalog.desiredFingerprint(a, table)))) return error.CatalogGenerationChanged;
+    const lease = std.json.parseFromSliceLeaky(LeaseEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidQueryRequest,
+    };
+    if (lease.version != 2) return error.InvalidQueryRequest;
+    if (lease.expires_ms <= now or lease.expires_ms > now +| max_ttl_ms or lease.expires_ms != scope.fencingToken() or lease.table_id != table.table_id or lease.object_generation != table.object_storage_generation or !std.mem.eql(u8, &lease.desired, &(try catalog.desiredFingerprint(a, table)))) return error.CatalogGenerationChanged;
+    try validateStateRef(lease.state, expected_domain, lease.expires_ms);
+    const decoded: Decoded = if (cache) |memo| shared: {
+        const key = @import("lake_wal_image.zig").digest(.{ .format = "retained-decoded-state-v1", .store = store_identity, .cache_scope = store.cacheScope(store_identity), .table = table.table_id, .incarnation = table.object_storage_generation, .ref = lease.state });
+        var loader: StateLoader = .{ .store = store.*, .ref = lease.state, .domain = expected_domain, .expiry = lease.expires_ms, .cancellation = cancellation, .groups = groups, .context = context };
+        const Check = struct {
+            token: Token,
+            parent: local.serverless_query_lake_read_context.Context,
+            fn check(raw: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                try self.token.check();
+                try self.parent.ensureActive();
+            }
+        };
+        var check: Check = .{ .token = cancellation, .parent = context };
+        var checked = context;
+        checked.checkpoint = .{ .ptr = &check, .check = Check.check };
+        loader.context = checked;
+        // Cache admission is optional. A valid cut can need more bounded
+        // workspace than current shared cache residency allows.
+        // Private items still use the cache's process-accounted allocator.
+        held = memo.acquire(key, 64 * 1024 * 1024, checked, .{ .ptr = &loader, .load = StateLoader.decode }) catch |err| switch (err) {
+            error.OutOfMemory, error.SqlMemoryLimitExceeded => private: {
+                try checked.ensureActive();
+                const pin = try memo.create(256 * 1024 * 1024);
+                errdefer pin.release();
+                try StateLoader.decode(&loader, pin.item);
+                try checked.ensureActive();
+                break :private pin;
+            },
+            else => return err,
+        };
+        const value: *const Decoded = @ptrCast(@alignCast(held.?.item.payload.extension));
+        break :shared value.*;
+    } else try decodeState(a, store, lease.state, expected_domain, lease.expires_ms, cancellation, null, null);
+    const state = decoded.state;
+    // A shared decode is data only: the current envelope still proves
+    // every transitive scope covers this reader's independent lifetime.
+    for (state.change_parts) |part| try validateStateRef(part, expected_domain, lease.expires_ms);
+    const result: Descriptor = .{ .expires_ms = lease.expires_ms, .table_id = lease.table_id, .object_generation = lease.object_generation, .desired = lease.desired, .reader_token = lease.reader_token, .publication = state.publication, .pending = state.pending, .catalog_metadata = state.catalog_metadata, .published_only = state.published_only, .recent = state.recent, .recent_cloud = state.recent_cloud, .recent_runs = state.recent_runs };
     try result.publication.validate();
     try context.ensureActive();
     try cancellation.check();
-    return .{ .descriptor = result, .overlay = overlay, .lease = held };
+    return .{ .descriptor = result, .overlay = decoded.overlay, .lease = held };
 }
 /// Bounded discovery over a dedicated domain; archive generations use a
 /// different domain and cannot be collected by this path.
@@ -712,6 +710,13 @@ test "external lake bounded WAL retained cuts survive reopening and fence expira
     const same = try saveCached(sa, &artifacts, identity, std.testing.io, descriptor, .none, &cache);
     try std.testing.expectEqualStrings(token, same);
     const old_envelope = try Read.envelope(sa, &artifacts, token);
+    var unversioned = try std.json.parseFromSliceLeaky(std.json.Value, sa, try std.json.Stringify.valueAlloc(sa, old_envelope, .{}), .{});
+    _ = unversioned.object.orderedRemove("version");
+    const unversioned_scope = try stores.UploadScope.forPublication(domain(4, identity), descriptor.expires_ms, std.testing.io);
+    var unversioned_meta = try artifacts.putScoped(unversioned_scope, try std.json.Stringify.valueAlloc(sa, unversioned, .{}), .none);
+    defer unversioned_meta.deinit(artifacts.allocator);
+    const unversioned_token = try generations.encode(sa, prefix, unversioned_meta);
+    try std.testing.expectError(error.InvalidQueryRequest, load(sa, &artifacts, identity, unversioned_token, table, now, .none));
     const old_state = try Read.state(sa, &artifacts, old_envelope.state);
     try std.testing.expectEqual(@as(usize, 2), old_state.change_parts.len);
     try std.testing.expectEqual(@as(u64, 4), cache.puts);

@@ -21,6 +21,8 @@ const http_client = @import("api/http_client.zig");
 const storage_db = @import("antfly_source_root").antfly_sources.selected_db;
 
 test {
+    _ = @import("api/fanout_memory_benchmark.zig");
+    _ = @import("api/lake_index_reader_lease.zig");
     _ = @import("antfly_local_sources").api_index_metadata.aliases;
     _ = @import("antfly_local_sources").metadata_lake_index_catalog;
     _ = @import("api/index_aliases.zig");

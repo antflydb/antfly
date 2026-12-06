@@ -15,10 +15,11 @@
 
 import{test}from'node:test';
 import assert from'node:assert/strict';
+import{createHmac}from'node:crypto';
 import{exactSearch,rejectPrivateScanInput}from'../exact-search.mjs';
 const env={ANTFLY_INCARNATION:'tenant-a',API_TOKEN:'local-test-key',EXACT_SCAN_INLINE_STEPS:'1'};
 const query={op:'search',mode:'vector',search_effort:1,vector:[1,0],limit:2};
-const state={format:1,generation:'9007199254740993',cutoff:'9007199254740994',query:Array(32).fill(1),after:'a'.repeat(72),scanned:'512',top:[{doc_id:'a',score:1,distance:.9}]};
+const state={format:2,refined_records:'512',pruned_records:'0',pending:[],generation:'9007199254740993',cutoff:'9007199254740994',query:Array(32).fill(1),after:'a'.repeat(72),scanned:'512',top:[{doc_id:'a',score:1,distance:.9}]};
 const partial={hits:[],complete:false,exact_state:state,step_records:512,visibility:'fence'};
 test('exact search authenticates portable state and hides partial heaps',async()=>{
  let clock=1000,called=0;
@@ -35,6 +36,18 @@ test('exact cursor rejects tampering, another tenant/query, expiry and key rotat
  const execute=async()=>{calls++;throw Error('unverified state reached native reader');};
  for(const[e,q,time]of[[env,{...query,cursor:first.cursor.slice(0,-4)+'AAAA'},1001],[{...env,ANTFLY_INCARNATION:'tenant-b'},{...query,cursor:first.cursor},1001],[env,{...query,vector:[0,1],cursor:first.cursor},1001],[env,{...query,cursor:first.cursor},301000],[{...env,API_TOKEN:'rotated'},{...query,cursor:first.cursor},1001]])await assert.rejects(exactSearch(e,q,execute,{now:()=>time}),/ExactScan/);
  assert.equal(calls,0);
+});
+test('exact search rejects retired state before signing a continuation',async()=>{
+ await assert.rejects(exactSearch(env,query,async()=>({...partial,exact_state:{...state,format:1}})),/InvalidExactScanResponse/);
+});
+test('a signed format-1 continuation is rejected before a reader is acquired',async()=>{
+ const first=await exactSearch(env,query,async()=>structuredClone(partial),{now:()=>1000});
+ const payload=JSON.parse(Buffer.from(first.cursor.split('.')[0],'base64url'));
+ payload.state.format=1;
+ const bytes=Buffer.from(JSON.stringify(payload));
+ const signature=createHmac('sha256',env.API_TOKEN).update(bytes).digest('base64url');
+ const cursor=bytes.toString('base64url')+'.'+signature;
+ await assert.rejects(exactSearch(env,{...query,cursor},()=>assert.fail('retired cursor reached reader'),{now:()=>1001}),/ExactScanBindingMismatch/);
 });
 test('exact steps release their execution call, preserve freshness at capture and honor cancellation',async()=>{
  let calls=0;const controller=new AbortController();

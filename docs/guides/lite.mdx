@@ -588,6 +588,14 @@ Keep a dynamically loaded `libantfly` loaded until the host process exits. Closi
 
 ## Upgrading Lite
 
+To move a v0.3.x native database to v0.4, stop writes and use the v0.3.x CLI to export a portable backup. Restore it to a new file with the v0.4 CLI, check the result, and point clients at the restored file. Keep the original database and its sidecars until verification is complete.
+
+```bash
+/path/to/v0.3/antfly lite backup app.aflite --out upgrade.afb
+/path/to/v0.4/antfly lite restore upgrade.afb --out upgraded.aflite
+/path/to/v0.4/antfly lite check upgraded.aflite
+```
+
 When upgrading to a build that uses lock-region format v6, stop every Lite process that has the database open before starting the upgraded processes. This includes read-only clients. A rolling restart can leave new readers waiting on an older writer's live lock region. The first upgraded opener rebuilds the coordination sidecar once the old processes have closed it. Keep the database and its sidecars in place during the restart.
 
 ## Maintenance

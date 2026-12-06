@@ -54,7 +54,6 @@ const internal_join_operations = @import("internal_join_operations.zig");
 const internal_repair_operations = @import("internal_repair_operations.zig");
 const internal_batch_forwarding = @import("internal_batch_forwarding.zig");
 const internal_service_auth = @import("internal_service_auth.zig");
-const algebraic_partials_wire = @import("algebraic_partials_wire.zig");
 const http_client = @import("http_client.zig");
 const repair_jobs = @import("repair_jobs.zig");
 const ApiHttpServer = http_server_mod.ApiHttpServer;
@@ -170,8 +169,7 @@ const ResumeRaftQuarantineRequest = struct {
 };
 
 fn parseGlobalQueryTable(alloc: std.mem.Allocator, body: []const u8) !ParsedGlobalQueryTable {
-    try query_contract.validatePublicQuerySortTupleContract(alloc, body);
-    var parsed = metadata_server_openapi.server.parseGlobalQueryBody(alloc, body) catch return error.InvalidQueryRequest;
+    var parsed = try http_server_mod.parsePublicGlobalQueryBody(alloc, body);
     errdefer parsed.deinit();
     const table_name = parsed.value.table orelse return error.InvalidQueryRequest;
     if (table_name.len == 0) return error.InvalidQueryRequest;
@@ -5095,6 +5093,7 @@ pub const AntflyApiHandler = struct {
         request: *db_mod.types.SearchRequest,
     ) !?httpx.Response {
         const prepared = @import("prepared_query_routing.zig");
+        request.omit_resolved_indexes = !std.mem.eql(u8, ctx.header(@import("http_routes.zig").resolved_indexes_header) orelse "", "1");
         const applied = prepared.apply(ctx.allocator, table_name, ctx.header(prepared.header_name), ctx.header(metadata_api.catalog_route_fence_header), request) catch |err| return try textResponse(ctx, 400, @errorName(err));
         if (applied) return null;
         query_context.routeQuery(table_name, request) catch |err| {
@@ -5278,20 +5277,20 @@ pub const AntflyApiHandler = struct {
         var principal: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(identity.credential_principal, &principal, .{});
         const runtime = self.api_server.retainedReadRuntime() catch return textResponse(ctx, 503, "retained read owner unavailable");
-        const encoded = rpc.executeWithCodec(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
+        const encoded = rpc.execute(ctx.allocator, .{ .registry = &runtime.registry, .source = source }, .{
             .principal = principal,
             .authorization_revision = 1,
             .table_id = route.table_id,
             .group_id = route.route.group_id,
             .topology_revision = route.topology_epoch,
             .schema_version = parsed.value.schema_version,
-        }, params.table_name, parsed.value, @import("retained_read_page.zig").formatForAccept(ctx.header("accept") orelse "")) catch |err| {
+        }, params.table_name, parsed.value) catch |err| {
             if (parsed.value.operation == .normalize or parsed.value.operation == .graph_page)
                 return textResponse(ctx, rpc.normalizationFailureHttpStatus(err), @errorName(err));
             return textResponse(ctx, rpc.errorStatus(err), @errorName(err));
         };
         defer ctx.allocator.free(encoded);
-        try ctx.setHeader("content-type", if (std.mem.startsWith(u8, encoded, @import("retained_read_page.zig").compact_magic)) @import("retained_read_page.zig").compact_media_type else if (std.mem.startsWith(u8, encoded, @import("retained_read_page.zig").magic)) @import("retained_read_page.zig").media_type else "application/json");
+        try ctx.setHeader("content-type", if (parsed.value.operation == .next) @import("retained_read_page.zig").media_type else "application/json");
         try ctx.setHeader(metadata_api.catalog_route_fence_ack_header, metadata_api.catalog_route_fence_ack_value);
         try privacyFenceAck(ctx, parsed.value.privacy_policy_version);
         return ctx.response.body(try ctx.allocator.dupe(u8, encoded)).build();
@@ -5488,15 +5487,12 @@ pub const AntflyApiHandler = struct {
         defer params.deinit(ctx.allocator);
         const body = (try ctx.body()) orelse "";
         var result = self.internalGroupOperations().algebraicPartials(ctx.allocator, operationContext(ctx, null), params.group_id, params.table_name, body) catch |err|
-            return if (err == error.InvalidArgument) textResponse(ctx, 400, "invalid algebraic partials request") else internalGroupErrorResponse(ctx, err);
+            return switch (err) {
+                error.OutOfMemory => textResponse(ctx, 500, "OutOfMemory"),
+                else => internalGroupErrorResponse(ctx, err),
+            };
         defer result.deinit(ctx.allocator);
-        if (algebraic_partials_wire.acceptsBase64V1(ctx.header(algebraic_partials_wire.response_encoding_header))) {
-            return jsonResponse(ctx, 200, result.json);
-        }
-        const legacy = algebraic_partials_wire.base64V1ToLegacyAlloc(ctx.allocator, result.json) catch
-            return textResponse(ctx, 500, "internal server error");
-        defer ctx.allocator.free(legacy);
-        return jsonResponse(ctx, 200, legacy);
+        return jsonResponse(ctx, 200, result.json);
     }
 
     fn internalGroupRoutedBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -9971,7 +9967,11 @@ pub const AntflyApiHandler = struct {
             );
             return respondOwnedContextualResponse(ctx, &resp, self.api_server.alloc);
         }
-        var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch {
+        var parsed_table = parseGlobalQueryTable(ctx.allocator, body_data) catch |err| {
+            if (try query_request_diagnostics.globalEnvelopeErrorBody(ctx.allocator, body_data, err)) |detail| {
+                var resp = contextual_operations.jsonWithStatus(400, detail, false);
+                return respondOwnedContextualResponse(ctx, &resp, ctx.allocator);
+            }
             _ = ctx.status(400);
             return ctx.text("invalid query request");
         };

@@ -18,6 +18,7 @@ const Context = @import("context.zig").CudaContext;
 const driver = @import("driver.zig");
 const Buffer = @import("buffer.zig").DeviceBuffer;
 const Blas = @import("libraries.zig").Cublas;
+const embedded = @import("embedded_module.zig");
 const programs = @import("../../tile/cuda_standalone.zig");
 const Op = @import("hybrid_decode_ops.zig").Op;
 
@@ -41,8 +42,12 @@ pub const Device = struct {
         errdefer d.blas.deinit();
         if (!d.blas.supportsBf16Linears() or !d.blas.supportsWorkspace()) return error.UnsupportedCublasWorkspace;
         errdefer d.releaseResources();
-        const images = .{ @embedFile("hybrid_decode_sm121a.cubin"), @embedFile(programs.stream_gates.file), @embedFile(programs.paged_causal_prefill.file) };
-        inline for (images, 0..) |image, i| try d.ctx.driver.check(d.ctx.driver.fns.cuModuleLoadDataEx(&d.modules[i], image, 0, null, null));
+        const images = [_][]const u8{
+            @embedFile("hybrid_decode_sm121a.cubin"),
+            embedded.profile(programs.stream_gates).image,
+            embedded.profile(programs.paged_causal_prefill).image,
+        };
+        inline for (images, 0..) |image, i| try d.ctx.driver.check(d.ctx.driver.fns.cuModuleLoadDataEx(&d.modules[i], image.ptr, 0, null, null));
         inline for (std.enums.values(Op)) |op| {
             const module = switch (op) {
                 .mean, .add => 1,

@@ -21,6 +21,14 @@ pub const ValidationDiagnostic = struct {
     pointer: []const u8,
     message: []const u8,
 };
+pub const missing_group_fields_diagnostic: ValidationDiagnostic = .{
+    .pointer = "/fields",
+    .message = "Specify top-level fields when using hierarchy.group_by. Use [] for group identity without stored fields.",
+};
+pub const missing_match_fields_diagnostic: ValidationDiagnostic = .{
+    .pointer = "/hierarchy/group_by/matches/fields",
+    .message = "Specify hierarchy.group_by.matches.fields. Use [] for match identity without stored fields.",
+};
 pub const ValidationDiagnosticStorage = struct {
     diagnostic: ?ValidationDiagnostic = null,
 };
@@ -310,28 +318,44 @@ pub fn publicExactSortRejection(reason: []const u8, detail: []const u8) PublicEx
 }
 
 pub fn validatePublicQuerySortTupleContract(alloc: std.mem.Allocator, body: []const u8) !void {
-    if (std.mem.indexOf(u8, body, "\"order_by\"") == null) return;
+    return validateQuerySortTuple(alloc, body, .record);
+}
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
+/// Global envelope decoding has no consumer for an exact-sort diagnostic.
+/// Keep that preflight from overwriting the caller's worker-local sort state.
+pub fn validateQuerySortTuple(alloc: std.mem.Allocator, body: []const u8, diagnostic: enum { record, discard }) !void {
+    if (std.mem.indexOf(u8, body, "\"order_by\"") == null and std.mem.indexOf(u8, body, "\\u00") == null) return;
+
+    // An escaped member name is equivalent to its literal spelling. Decode the
+    // key while skipping unrelated values such as large embedding arrays.
+    const input = std.mem.trimStart(u8, body, " \t\r\n");
+    if (!std.mem.startsWith(u8, input, "{")) {
+        if (!try std.json.validate(alloc, input)) return error.InvalidQueryRequest;
+        return;
+    }
+    const Sort = struct { order_by: ?std.json.Value = null };
+    const parsed = std.json.parseFromSlice(Sort, alloc, input, .{ .ignore_unknown_fields = true }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidQueryRequest;
     defer parsed.deinit();
-    const object = switch (parsed.value) {
-        .object => |object| object,
-        else => return,
-    };
-    const order_by = object.get("order_by") orelse return;
-    if (order_by == .null) return;
-    if (order_by != .array) return recordInvalidSortTuple("*");
+    if (invalidSortTupleField(parsed.value.order_by orelse return)) |field| {
+        if (diagnostic == .record) recordUnsupportedExactSortDiagnostic(field, "invalid_sort_tuple", "invalid_sort_tuple");
+        return error.InvalidQueryRequest;
+    }
+}
+
+fn invalidSortTupleField(order_by: std.json.Value) ?[]const u8 {
+    if (order_by != .array) return "*";
 
     for (order_by.array.items) |item| {
-        if (item != .object) return recordInvalidSortTuple("*");
-        const field = publicSortTupleFieldName(item.object) orelse "*";
+        if (item != .object) return "*";
         var it = item.object.iterator();
         while (it.next()) |entry| {
             const key = entry.key_ptr.*;
             if (std.mem.eql(u8, key, "field") or std.mem.eql(u8, key, "desc")) continue;
-            return recordInvalidSortTuple(field);
+            return publicSortTupleFieldName(item.object) orelse "*";
         }
     }
+    return null;
 }
 
 fn publicSortTupleFieldName(object: std.json.ObjectMap) ?[]const u8 {
@@ -340,11 +364,6 @@ fn publicSortTupleFieldName(object: std.json.ObjectMap) ?[]const u8 {
         .string => |value| value,
         else => null,
     };
-}
-
-fn recordInvalidSortTuple(field: []const u8) error{InvalidQueryRequest} {
-    recordUnsupportedExactSortDiagnostic(field, "invalid_sort_tuple", "invalid_sort_tuple");
-    return error.InvalidQueryRequest;
 }
 
 pub fn publicExactSortReason(reason: []const u8, detail: []const u8) []const u8 {
@@ -4244,6 +4263,7 @@ pub fn resolvedIndexNames(a: std.mem.Allocator, req: db_mod.types.SearchRequest)
 }
 
 fn responseResolvedIndexNames(a: std.mem.Allocator, req: db_mod.types.SearchRequest, meta: QueryResponseMeta) !?[]const []const u8 {
+    if (req.omit_resolved_indexes) return null;
     const selected = meta.resolved_indexes orelse return resolvedIndexNames(a, req);
     var names = std.ArrayListUnmanaged([]const u8).empty;
     for (selected) |name| try appendUniqueOwnedString(a, &names, name);
@@ -4262,6 +4282,13 @@ test "index alias response metadata reports concrete execution sources" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("model_b", names[0].string);
     try std.testing.expectEqualStrings("text", names[1].string);
+
+    const controls = @import("../storage/query_controls.zig");
+    var worker: db_mod.types.SearchRequest = .{ .index_name = "model_b" };
+    controls.applyExecutionOptions(&worker, controls.executionOptions(.{ .omit_resolved_indexes = true }));
+    var released = try encodeQueryResponses(a, "docs", worker, .{ .resolved_indexes = &selected }, .{ .alloc = a, .hits = &.{}, .total_hits = 0 });
+    defer released.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, released.json, "resolved_indexes") == null);
 }
 
 fn toOpenApiHitForWire(a: std.mem.Allocator, req: db_mod.types.SearchRequest, hit: *db_mod.types.SearchHit, projection: ?*const field_projection.Plan) !metadata_openapi.QueryHit {
@@ -5129,7 +5156,7 @@ fn chunkHitJsonValue(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
     if (hit.stored_data) |stored_data| {
         const match_projection_configured = !req.hierarchy_match_include_all_fields;
         const source = if (req.defer_stored_projection or match_projection_configured)
-            try projectHierarchyMemberSource(alloc, stored_data, .{
+            try projectHierarchyMemberSource(alloc, stored_data, hit.artifact_ref, .{
                 .fields = if (match_projection_configured) req.hierarchy_match_fields else req.fields,
                 .include_all_fields = if (match_projection_configured) false else req.include_all_fields,
             })
@@ -5158,9 +5185,24 @@ fn chunkHitJsonValue(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, 
 // Copy/text assets retain raw UTF-8, whereas chunks and extraction units are
 // JSON objects. Apply the same explicit projection to a synthetic text field
 // instead of feeding raw bytes into the JSON-only document projector.
-fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, options: db_mod.types.LookupOptions) !std.json.Value {
+pub fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, artifact: ?db_mod.types.ArtifactRef, options: db_mod.types.LookupOptions) !std.json.Value {
     var value = try parseStoredSourceValue(alloc, raw);
     defer db_mod.types.deinitJsonValue(alloc, &value);
+    // Persisted text chunks may name their passage after the producer field.
+    // Resolve an explicit text selector without duplicating the passage in
+    // wildcard projections or exposing it through an exclusion mask.
+    const selects_text = for (options.fields) |field| {
+        if (std.mem.eql(u8, field, "text")) break true;
+    } else false;
+    if (selects_text and artifact != null and artifact.?.kind == .chunk and value == .object and !value.object.contains("text")) {
+        if (@import("../chunking/chunk.zig").artifactText(value, "text")) |text| {
+            const key = try alloc.dupe(u8, "text");
+            errdefer alloc.free(key);
+            const owned = try alloc.dupe(u8, text);
+            errdefer alloc.free(owned);
+            try value.object.put(alloc, key, .{ .string = owned });
+        }
+    }
     if (value != .object) {
         var object = std.json.ObjectMap.empty;
         var scalar_field: []const u8 = "$";
@@ -5180,13 +5222,13 @@ fn projectHierarchyMemberSource(alloc: std.mem.Allocator, raw: []const u8, optio
 
 test "api query contract projects raw text asset evidence without exposing unrequested fields" {
     const a = std.testing.allocator;
-    var projected = try projectHierarchyMemberSource(a, "launch at 04:12", .{ .fields = &.{"text"}, .include_all_fields = false });
+    var projected = try projectHierarchyMemberSource(a, "launch at 04:12", null, .{ .fields = &.{"text"}, .include_all_fields = false });
     defer db_mod.types.deinitJsonValue(a, &projected);
     try std.testing.expectEqualStrings("launch at 04:12", projected.object.get("text").?.string);
-    var scalar = try projectHierarchyMemberSource(a, "launch at 04:12", .{ .fields = &.{"$"}, .include_all_fields = false });
+    var scalar = try projectHierarchyMemberSource(a, "launch at 04:12", null, .{ .fields = &.{"$"}, .include_all_fields = false });
     defer db_mod.types.deinitJsonValue(a, &scalar);
     try std.testing.expectEqualStrings("launch at 04:12", scalar.object.get("$").?.string);
-    var hidden = try projectHierarchyMemberSource(a, "launch at 04:12", .{ .fields = &.{"provenance"}, .include_all_fields = false });
+    var hidden = try projectHierarchyMemberSource(a, "launch at 04:12", null, .{ .fields = &.{"provenance"}, .include_all_fields = false });
     defer db_mod.types.deinitJsonValue(a, &hidden);
     try std.testing.expectEqual(@as(usize, 0), hidden.object.count());
 }
@@ -12603,7 +12645,7 @@ fn applyPublicHierarchyControls(
                             return error.InvalidQueryRequest;
                         }
                     }
-                    if (!fields_set) return invalidQueryField("/hierarchy/group_by/matches/fields", "fields is required when hierarchy.group_by.matches is configured; use an explicit field array (which may be empty)");
+                    if (!fields_set) return invalidQueryField(missing_match_fields_diagnostic.pointer, missing_match_fields_diagnostic.message);
                 } else {
                     return error.InvalidQueryRequest;
                 }
@@ -12750,7 +12792,8 @@ fn applyPublicHierarchyControls(
         // stored child materializations. Require an explicit projection
         // so canonical grouping cannot accidentally recreate the
         // unbounded `_chunks.*` response shape it is intended to avoid.
-        if (!objectHasNonNullField(parsed.value.object, "fields")) return error.InvalidQueryRequest;
+        if (!objectHasNonNullField(parsed.value.object, "fields"))
+            return invalidQueryField(missing_group_fields_diagnostic.pointer, missing_group_fields_diagnostic.message);
         // A source group already carries its projected source document in
         // the top-level hit. Repeating it on the group and every nested
         // match defeats the bounded hierarchy response contract.
@@ -20435,7 +20478,7 @@ test "api query contract scalar evidence preserves JSON-shaped plaintext bytes" 
     for ([_][]const u8{ "123", "true", "\"quoted\"", "{\"text\":\"launch\"}" }) |raw| {
         const encoded = try std.json.Stringify.valueAlloc(a, .{ .@"$" = raw }, .{});
         defer a.free(encoded);
-        var projected = try projectHierarchyMemberSource(a, encoded, .{ .fields = &.{"$"}, .include_all_fields = false });
+        var projected = try projectHierarchyMemberSource(a, encoded, null, .{ .fields = &.{"$"}, .include_all_fields = false });
         defer db_mod.types.deinitJsonValue(a, &projected);
         try std.testing.expectEqualStrings(raw, projected.object.get("$").?.string);
     }
@@ -20443,7 +20486,7 @@ test "api query contract scalar evidence preserves JSON-shaped plaintext bytes" 
 
 test "api query contract structured dollar projection never exposes internal fields" {
     const a = std.testing.allocator;
-    var projected = try projectHierarchyMemberSource(a, "{\"text\":\"visible\",\"_artifact_unit_fingerprint\":\"private-proof\",\"_resolution_work\":{}}", .{ .fields = &.{"$"}, .include_all_fields = false });
+    var projected = try projectHierarchyMemberSource(a, "{\"text\":\"visible\",\"_artifact_unit_fingerprint\":\"private-proof\",\"_resolution_work\":{}}", null, .{ .fields = &.{"$"}, .include_all_fields = false });
     defer db_mod.types.deinitJsonValue(a, &projected);
     const wire = try std.json.Stringify.valueAlloc(a, projected, .{});
     defer a.free(wire);

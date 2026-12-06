@@ -112,7 +112,7 @@ bound value count before admission. Scalar V2 carries referenced canonical typed
 parameters with explicit SQL NULL tags, preserving JSON null, exact NUMERIC scale
 and SQL array dimensions. Workers decode one bounded statement frame per fragment;
 scalar, vector and Grace evaluation borrow it without repeated input conversion.
-V1 fragments remain readable. Fragment decoding preserves numeric lexemes before
+Fragment decoding requires an explicit version of 2 and preserves numeric lexemes before
 JSON can round them through floating point, keeping literals and plan digests
 stable across native HTTP, durable storage and hosted WASM. A scope plus
 plan content identifies a query. Version-2 query references carry that full digest
@@ -271,8 +271,8 @@ pass sorts candidate digests and checks each relevant key page once. Only keys
 and a suppression bitmap share task memory. A second pinned pass streams
 surviving payloads; fully suppressed splits skip that pass entirely. Both passes
 use unfiltered ordinals to keep the bitmap aligned. Image pages are invocation
-private. New writers use binary SHA-256 pages; readers also accept legacy ASCII
-pages. All child references bind the parent's table/store domain and expiry.
+private. Retained cuts store 32-byte binary SHA-256 digests in each key page
+and hexadecimal bounds in the page directory. All child references bind the parent's table/store domain and expiry.
 Small cuts remain inline, and local cut readers can materialize paged cuts.
 
 Paged cuts include WAL bytes/rows in planning and advertise minimum parallelism
@@ -323,8 +323,9 @@ Adaptive tile indexing makes one shared map pass for every hot partition. All
 partition tails live in an authenticated packed buffer object capped at 4 MiB;
 the coordinator CAS references it alongside the immutable page lists. Each turn
 either reads eight map directories or flushes at most eight tile pages, keeping
-storage operation counts linear in maps plus published pages. Older in-flight
-per-partition checkpoints retain their recovery path during rolling upgrades.
+storage operation counts linear in maps plus published pages. During a v0.3.x
+upgrade, the coordinator can resume either the initial counting pass or shared
+tile indexing from its checkpoint.
 
 Pending-task reconciliation persists the last examined task ID with the pending
 set and admission cursor in one fenced CAS. Reads overlap in native waves of
@@ -399,16 +400,12 @@ Workers read it only when retrying, so successful first attempts add no
 metadata reads. Hosted immutable caching includes this versioned object. Admission
 reads precede acquiring a retry lease, so unavailable metadata never consumes
 another execution attempt. Retry limits are checked before plan/layout reads,
-with an unconditional global cap of 16 attempts. Older queries without a sidecar
-retain this global cap and use their exact plan limit once the plan is readable.
+with an unconditional global cap of 16 attempts. A missing admission object
+blocks a retry until the recorded limit can be read.
 
-Mutable v2 records keep their original wire schema for strict older readers.
-The inline `task_attempt_limit` field is accepted only on read; serializers omit
-it even when non-null. Live mutations upgrading such an in-flight query publish
-the sidecar before a claim, renewal or checkpoint removes the inline field.
-Cancellation and terminal writes skip migration, preserving their availability
-when admission storage is unavailable. New extensions
-must use versioned metadata rather than adding fields to mutable v2 records.
+Mutable v2 records keep their released wire schema. The versioned admission
+object stores the retry limit. Claims, renewals and checkpoints preserve that
+object for the lifetime of the query.
 
 Control RPCs share task delivery's process-owned endpoint quarantine and recovery
 probes. A failed first control peer is skipped on subsequent polls; a cooldown

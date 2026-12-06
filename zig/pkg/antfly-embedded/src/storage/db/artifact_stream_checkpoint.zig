@@ -119,12 +119,11 @@ pub fn appendMember(state: anytype, scope: []const u8, accepted_digest: publicat
 pub const Loaded = struct { state: State, digest: publication.Digest };
 
 pub fn decode(raw: []const u8) !Loaded {
-    if (raw.len < 242 or raw.len > 275 + 2 * max_cursor_bytes + logical_position.max_encoded_bytes or raw[141] > 3) return error.ArtifactCatalogCorrupt;
-    const legacy = std.mem.eql(u8, raw[0..4], "ASC4");
-    if (!legacy and (!std.mem.eql(u8, raw[0..4], "ASC5") or raw.len < 275 or raw[210] > 1)) return error.ArtifactCatalogCorrupt;
-    const start: usize = if (legacy) 210 else 243;
-    const execution_revision: ?publication.Digest = if (!legacy and raw[210] == 1) raw[211..243].* else null;
-    if (!legacy and raw[210] == 0 and !std.mem.allEqual(u8, raw[211..243], 0)) return error.ArtifactCatalogCorrupt;
+    if (raw.len < 275 or raw.len > 275 + 2 * max_cursor_bytes + logical_position.max_encoded_bytes or raw[141] > 3) return error.ArtifactCatalogCorrupt;
+    if (!std.mem.eql(u8, raw[0..4], "ASC5") or raw[210] > 1) return error.ArtifactCatalogCorrupt;
+    const start: usize = 243;
+    const execution_revision: ?publication.Digest = if (raw[210] == 1) raw[211..243].* else null;
+    if (raw[210] == 0 and !std.mem.allEqual(u8, raw[211..243], 0)) return error.ArtifactCatalogCorrupt;
     const len = std.mem.readInt(u32, raw[182..186], .little);
     const scan_len = std.mem.readInt(u32, raw[202..206], .little);
     const logical_len = std.mem.readInt(u32, raw[206..210], .little);
@@ -291,9 +290,14 @@ test "ordered artifact inventory stream checkpoints encode bounded binary cursor
     try std.testing.expectError(error.InvalidBatchRequest, state.encodeAlloc(std.testing.allocator));
 }
 
-test "ordered artifact inventory checkpoints bind model revision and read legacy records" {
+test "ordered artifact inventory checkpoints resume with optional model revision and reject ASC4" {
     const a = std.testing.allocator;
-    const state: State = .{ .root_incarnation = 17, .observation = .{ .authority = .{ .namespace = @splat(1), .epoch = 3, .catalog_digest = @splat(2) }, .document_digest = @splat(4), .revision = .{ .raft = .{ .term = 2, .index = 7 } }, .validation_epoch = 12 }, .execution_revision = @splat(9) };
+    var state: State = .{ .root_incarnation = 17, .observation = .{ .authority = .{ .namespace = @splat(1), .epoch = 3, .catalog_digest = @splat(2) }, .document_digest = @splat(4), .revision = .{ .raft = .{ .term = 2, .index = 7 } }, .validation_epoch = 12 } };
+    try state.append("long-inventory-cursor-with-a-persisted-member", @splat(5));
+    const unbound = try state.encodeAlloc(a);
+    defer a.free(unbound);
+    try std.testing.expectEqualDeep(state, (try decode(unbound)).state);
+    state.execution_revision = @splat(9);
     const raw = try state.encodeAlloc(a);
     defer a.free(raw);
     try std.testing.expectEqualDeep(state, (try decode(raw)).state);
@@ -303,7 +307,5 @@ test "ordered artifact inventory checkpoints bind model revision and read legacy
     @memcpy(legacy[0..4], "ASC4");
     @memcpy(legacy[210..], raw[243..]);
     std.crypto.hash.Blake3.hash(legacy[0 .. legacy.len - 32], legacy[legacy.len - 32 ..][0..32], .{});
-    const decoded = try decode(legacy);
-    try std.testing.expectEqual(@as(?publication.Digest, null), decoded.state.execution_revision);
-    try std.testing.expectEqualDeep(state.observation, decoded.state.observation);
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, decode(legacy));
 }

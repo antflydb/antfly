@@ -47531,7 +47531,7 @@ test "dense repair read retains source cut across scratch recycling and native g
         scope.source.useLsmResidency();
         try std.testing.expectEqualStrings("old", try scope.source.get(&store, "fixture-payload"));
     }
-    const record = try @import("../derived/derived_types.zig").encodeLogRecord(a, .{ .sequence = 1 });
+    const record = try @import("../derived/change_journal.zig").encodeRecord(a, .{ .sequence = 1 });
     defer a.free(record);
     {
         var batch = try store.beginWriteBatch();

@@ -24635,17 +24635,13 @@ pub const DB = struct {
     fn indexDerivedCoverageOwnership(alloc: Allocator, cfg: types.IndexConfig) ?IndexDerivedCoverageOwnership {
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, cfg.config_json, .{}) catch return null;
         defer parsed.deinit();
-        if (parsed.value != .object) return null;
-        if (parsed.value.object.get("external")) |external| {
-            if (external != .bool) return null;
-            if (external.bool) return .external;
-        }
-        const configured = parsed.value.object.get("coverage_policy") orelse return .{ .managed = .strict };
-        if (configured != .string) return null;
-        if (std.mem.eql(u8, configured.string, "strict")) return .{ .managed = .strict };
-        if (std.mem.eql(u8, configured.string, "partial")) return .{ .managed = .partial };
-        if (std.mem.eql(u8, configured.string, "best_effort")) return .{ .managed = .best_effort };
-        return null;
+        const policy = @import("../../api/coverage_policy.zig").embeddingsPolicy(parsed.value, .storage_index) catch return null;
+        return switch (policy) {
+            .external => .external,
+            .strict => .{ .managed = .strict },
+            .partial => .{ .managed = .partial },
+            .best_effort => .{ .managed = .best_effort },
+        };
     }
 
     fn committedIndexCoverageDisposition(self: *DB, alloc: Allocator, index_name: []const u8) !CommittedCoverageDisposition {
@@ -30681,9 +30677,6 @@ pub const DB = struct {
         }
     };
 
-    const graph_ownership_restore_cursor_magic_v1 = "GRC1";
-    const graph_ownership_restore_cursor_magic_v2 = "GRC2";
-    const graph_ownership_restore_cursor_magic_v3 = "GRC3";
     const graph_ownership_restore_cursor_magic = "GRC4";
 
     const GraphOwnershipRestoreCursor = struct {
@@ -30698,45 +30691,13 @@ pub const DB = struct {
 
     fn decodeGraphOwnershipRestoreCursor(cursor: ?[]const u8) !?GraphOwnershipRestoreCursor {
         const raw = cursor orelse return null;
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic_v1)) {
-            const header_len = graph_ownership_restore_cursor_magic_v1.len + @sizeOf(u32);
-            if (raw.len <= header_len) return error.InvalidRestoreState;
-            return .{
-                .artifact_key = raw[header_len..],
-                .graph_index_offset = std.mem.readInt(u32, raw[graph_ownership_restore_cursor_magic_v1.len..header_len], .big),
-            };
-        }
-        const v2_header_len = graph_ownership_restore_cursor_magic_v2.len + 4 * @sizeOf(u32);
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic_v2)) {
-            if (raw.len <= v2_header_len) return error.InvalidRestoreState;
-            var pos = graph_ownership_restore_cursor_magic_v2.len;
-            return .{
-                .artifact_key = raw[v2_header_len..],
-                .graph_index_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .item_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .segment_index = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .key_count = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-            };
-        }
-        const v3_header_len = graph_ownership_restore_cursor_magic_v3.len + 5 * @sizeOf(u32);
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic_v3)) {
-            if (raw.len <= v3_header_len) return error.InvalidRestoreState;
-            var pos = graph_ownership_restore_cursor_magic_v3.len;
-            return .{
-                .artifact_key = raw[v3_header_len..],
-                .graph_index_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .item_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .segment_index = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .key_count = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .manifest_bytes = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-            };
-        }
-        const header_len = graph_ownership_restore_cursor_magic.len + 1 + 5 * @sizeOf(u32);
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic)) {
-            if (raw.len <= header_len) return error.InvalidRestoreState;
-        } else {
+        if (!std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic)) {
+            // A GRC header is an artifact continuation, never a between-artifact scan key.
+            if (std.mem.startsWith(u8, raw, "GRC")) return error.InvalidRestoreState;
             return null;
         }
+        const header_len = graph_ownership_restore_cursor_magic.len + 1 + 5 * @sizeOf(u32);
+        if (raw.len <= header_len) return error.InvalidRestoreState;
         var pos = graph_ownership_restore_cursor_magic.len;
         const mode = raw[pos];
         pos += 1;
@@ -55865,19 +55826,32 @@ pub const DB = struct {
             defer if (unit_filter_json) |value| alloc.free(value);
             if (unit_filter_json) |value| scoped_match_req.filter_query_json = value;
 
+            // A hybrid query can match both the group source and one of its
+            // descendants. Reserve one slot for the source so its lexical hit
+            // cannot displace a real passage from the bounded expansion.
+            if (req.hierarchy_group_level == .source) scoped_match_req.limit += 1;
             var matches = try self.searchLockedWithExecutionContextImpl(alloc, scoped_match_req, exec_ctx, false, null);
             defer matches.deinit();
 
-            const nested_matches: []types.ChunkHit = if (matches.hits.len == 0)
-                &.{}
-            else
-                try alloc.alloc(types.ChunkHit, matches.hits.len);
+            // Keep a source-only match when the group has no descendant hit.
+            var ranked = matches.hits;
+            if (req.hierarchy_group_level == .source and ranked.len > 1) {
+                for (ranked, 0..) |match, i| {
+                    if (std.mem.eql(u8, match.id, parent_id)) {
+                        std.mem.rotate(types.SearchHit, ranked[i..], 1);
+                        ranked = ranked[0 .. ranked.len - 1];
+                        break;
+                    }
+                }
+            }
+            ranked = ranked[0..@min(ranked.len, req.max_chunks_per_parent)];
+            const nested_matches = try alloc.alloc(types.ChunkHit, ranked.len);
             var initialized: usize = 0;
             errdefer {
                 for (nested_matches[0..initialized]) |*match| match.deinit(alloc);
                 if (nested_matches.len > 0) alloc.free(nested_matches);
             }
-            for (matches.hits, 0..) |match, i| {
+            for (ranked, 0..) |match, i| {
                 nested_matches[i] = try chunkHitFromSearchHitAlloc(alloc, match);
                 initialized += 1;
             }
@@ -156391,10 +156365,12 @@ test "db graph ownership restore cursor resumes one artifact index exactly" {
     try std.testing.expectEqual(@as(u32, 65536), decoded.manifest_bytes);
     try std.testing.expect(decoded.rollback);
     try std.testing.expect(try DB.decodeGraphOwnershipRestoreCursor("\x01legacy-scan-cursor") == null);
-    try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC2truncated"));
-    try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC3truncated"));
+    for ([_][]const u8{ "GRC1", "GRC2", "GRC3" }) |magic| {
+        const retired = try std.mem.concat(alloc, u8, &.{ magic, encoded[4..] });
+        defer alloc.free(retired);
+        try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor(retired));
+    }
     try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC4truncated"));
-    try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC1"));
 }
 
 test "db graph ownership restore materializes large artifacts in published segments" {
@@ -157696,10 +157672,11 @@ test "db dense artifact repair retains one source cut across concurrent payload 
                 try putDenseEmbeddingArtifactWithCounterForTest(self.db, ctx.alloc, self.key_a, null, &.{ 0, 1, 0 });
                 try putDenseEmbeddingArtifactWithCounterForTest(self.db, ctx.alloc, self.key_b, null, &.{ 0, 0, 1 });
                 const next = self.cut + 1;
-                const record = try derived_types.encodeLogRecord(ctx.alloc, .{ .sequence = next, .dense_embeddings = &.{
-                    .{ .index_name = "dense_idx", .doc_key = "doc:a", .artifact_key = self.key_a, .vector = &.{ 0, 1, 0 } },
-                    .{ .index_name = "dense_idx", .doc_key = "doc:b", .artifact_key = self.key_b, .vector = &.{ 0, 0, 1 } },
-                } });
+                const record = try change_journal_mod.encodeRecord(ctx.alloc, .{
+                    .sequence = next,
+                    .changed_artifact_keys = &.{ self.key_a, self.key_b },
+                    .target_hints = &.{.dense_vector},
+                });
                 defer ctx.alloc.free(record);
                 var batch = try ctx.store.beginWriteBatch();
                 errdefer batch.abort();
@@ -175893,6 +175870,8 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
         var resolution: types.ExternalTransactionResolution = .{ .txn_id = transaction, .owner = owner, .status = .committed, .commit_version = 300, .ordered_receipt = .{ .term = 2, .index = index + 6 } };
         if (attempt == 0) {
             try authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 });
+            authority.close();
+            authority = try DB.open(alloc, authority_dir.path(), authority_options);
             for ([_]*DB{ &source, &authority }) |participant|
                 try participant.writeReplicatedTransactionAtOrderedReceipt(transaction, .{ .external_activation = true, .external_decision_owner = owner, .timestamp_ns = 200 }, .{ .term = 2, .index = index + 5 });
             var owner_resolution = resolution;

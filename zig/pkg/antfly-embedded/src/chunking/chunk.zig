@@ -314,19 +314,24 @@ pub fn artifactTextAlloc(
         else => return null,
     };
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    const text = artifactText(parsed.value, source_field) orelse return null;
+    return try alloc.dupe(u8, text);
+}
 
-    if (parsed.value.object.get(source_field)) |source| {
-        if (source == .string and source.string.len > 0) return try alloc.dupe(u8, source.string);
+pub fn artifactText(value: std.json.Value, source_field: []const u8) ?[]const u8 {
+    if (value != .object) return null;
+
+    if (value.object.get(source_field)) |source| {
+        if (source == .string and source.string.len > 0) return source.string;
         return null;
     }
     if (!std.mem.eql(u8, source_field, "text")) return null;
 
-    const stored_source_field = parsed.value.object.get("_source_field") orelse return null;
+    const stored_source_field = value.object.get("_source_field") orelse return null;
     if (stored_source_field != .string or stored_source_field.string.len == 0) return null;
-    const source = parsed.value.object.get(stored_source_field.string) orelse return null;
+    const source = value.object.get(stored_source_field.string) orelse return null;
     if (source != .string or source.string.len == 0) return null;
-    return try alloc.dupe(u8, source.string);
+    return source.string;
 }
 
 fn appendProvenanceFields(
