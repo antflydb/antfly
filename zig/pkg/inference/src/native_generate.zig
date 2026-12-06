@@ -8367,6 +8367,18 @@ const DiffusionMediaInputs = struct {
         }
     }
 
+    fn addToMemoryPlan(self: *const @This(), plan: *@import("pipelines/block_diffusion.zig").TextMemoryPlan, prompt: usize, width: usize, source_cuda: bool) !void {
+        const projector = self.projector orelse return;
+        const workspace = if (source_cuda)
+            try std.math.mul(usize, try Projector.diffusionSourceVisionWorkspace(projector, self.video != null), if (self.video != null) 1 else self.count)
+        else
+            self.workspace_bytes;
+        plan.host_weights +|= self.host_bytes;
+        plan.backend_weights +|= self.backend_bytes;
+        plan.request.scratch_bytes +|= workspace;
+        plan.request.host_metadata_bytes +|= prompt *| width *| @sizeOf(f32);
+    }
+
     fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
         if (self.projector) |projector| projector.close();
         if (self.video) |bytes| allocator.free(bytes);
@@ -8454,10 +8466,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
     var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
     const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
     if (backend == .metal and source_arithmetic.configuredPath() != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
-    plan.host_weights +|= media_inputs.host_bytes;
-    plan.backend_weights +|= media_inputs.backend_bytes;
-    plan.request.scratch_bytes +|= media_inputs.workspace_bytes;
-    if (media_inputs.projector != null) plan.request.host_metadata_bytes +|= reserved_prompt *| @as(usize, cfg.hidden_size) *| 4;
+    try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
     trace("end", "gguf");
     if (backend == .cuda) {
         if (comptime build_options.enable_cuda) {
@@ -8468,11 +8477,12 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
             trace("begin", "admission");
             var placement: @TypeOf(compute).Bf16BankPlacement = .{};
             var device = try compute.deviceMemoryInfo();
-            if (media_inputs.projector == null and compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
+            if (compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
                 cfg.num_hidden_layers == 30 and cfg.num_experts_per_tok == 8 and arithmetic.canSelectResidentText(store))
             {
                 _ = arithmetic.setResidentText(true);
-                const resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+                var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+                try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);
                 const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, false) catch |err| switch (err) {
                     error.MemoryBudgetExceeded => null,
                     else => return err,
@@ -8481,6 +8491,7 @@ fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !vo
                 if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
                     if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
                         plan = resident_plan;
+                        if (media_inputs.projector) |projector| projector.diffusion_source = true;
                         std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
                     } else |err| {
                         std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
