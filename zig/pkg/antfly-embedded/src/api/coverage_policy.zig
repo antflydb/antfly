@@ -65,6 +65,43 @@ fn stringifyJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) ![]u8 {
     return out;
 }
 
+/// Resolve omitted policies at read time so existing catalogs and their
+/// coverage counters retain the same incarnation across an upgrade.
+pub fn embeddingsPolicy(config: std.json.Value, shape: enum { public_index, storage_index }) !Policy {
+    if (config != .object) return error.InvalidCoveragePolicy;
+    if (config.object.get("external")) |external| switch (external) {
+        .bool => |enabled| if (enabled) return .external,
+        // The public translator treats an optional null flag as omitted.
+        .null => if (shape == .storage_index) return error.InvalidCoveragePolicy,
+        else => return error.InvalidCoveragePolicy,
+    };
+    if (config.object.get("coverage_policy")) |policy| return parse(policy);
+
+    // Only a direct document field is optional by default. A translated
+    // storage index also has a top-level field for artifact-backed vectors,
+    // so inspect the generator that actually selects its input.
+    switch (shape) {
+        .public_index => {
+            if (config.object.get("sources")) |sources| {
+                if (sources == .array and sources.array.items.len > 0) return .strict;
+            }
+            if (config.object.contains("embedding_name")) return .strict;
+            return sourcePolicy(config.object.get("field"), config.object.get("template"));
+        },
+        .storage_index => {
+            const generator = config.object.get("generator") orelse return .strict;
+            if (generator != .object) return error.InvalidCoveragePolicy;
+            return sourcePolicy(generator.object.get("source_field"), generator.object.get("source_template"));
+        },
+    }
+}
+
+fn sourcePolicy(field: ?std.json.Value, template: ?std.json.Value) Policy {
+    if (template) |value| if (value != .null) return .strict;
+    const value = field orelse return .strict;
+    return if (value == .string and value.string.len != 0) .partial else .strict;
+}
+
 pub fn parse(value: std.json.Value) !Policy {
     if (value != .string) return error.InvalidCoveragePolicy;
     if (std.mem.eql(u8, value.string, "strict")) return .strict;
@@ -186,6 +223,27 @@ pub fn withMissingIncarnationsAlloc(alloc: std.mem.Allocator, indexes_json: []co
         try config.object.put(arena, incarnation_field, .{ .integer = assigned });
     }
     return try stringifyJsonAlloc(alloc, parsed.value);
+}
+
+test "embeddings coverage policy agrees for public and translated storage sources" {
+    const cases = .{
+        .{ .partial, "{\"field\":\"body\"}", "{\"generator\":{\"source_field\":\"body\"}}" },
+        .{ .partial, "{\"field\":\"body\",\"external\":null}", "{\"generator\":{\"source_field\":\"body\"}}" },
+        .{ .best_effort, "{\"field\":\"body\",\"external\":null,\"coverage_policy\":\"best_effort\"}", "{\"generator\":{\"source_field\":\"body\"},\"coverage_policy\":\"best_effort\"}" },
+        .{ .strict, "{\"template\":\"{{body}}\"}", "{\"generator\":{\"source_field\":\"body\",\"source_template\":\"{{body}}\"}}" },
+        .{ .strict, "{\"sources\":[{\"artifact\":\"v\"}]}", "{\"field\":\"body\",\"sources\":[{\"artifact\":\"v\"}]}" },
+        .{ .strict, "{\"field\":\"body\",\"embedding_name\":\"v\"}", "{\"field\":\"body\",\"embedding_name\":\"v\"}" },
+        .{ .strict, "{\"field\":\"body\",\"coverage_policy\":\"strict\"}", "{\"generator\":{\"source_field\":\"body\"},\"coverage_policy\":\"strict\"}" },
+        .{ .external, "{\"external\":true}", "{\"field\":\"embedding\",\"external\":true}" },
+    };
+    inline for (cases) |case| {
+        const public = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case[1], .{});
+        defer public.deinit();
+        const storage = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case[2], .{});
+        defer storage.deinit();
+        try std.testing.expectEqual(@as(Policy, case[0]), try embeddingsPolicy(public.value, .public_index));
+        try std.testing.expectEqual(@as(Policy, case[0]), try embeddingsPolicy(storage.value, .storage_index));
+    }
 }
 
 test "coverage policy accepts only the public embeddings contract" {

@@ -2298,7 +2298,9 @@ components:
         coverage_policy:
           $ref: "#/components/schemas/DerivedCoveragePolicy"
           description: >-
-            Source-unit completeness policy for managed embeddings. `strict`
+            Source-unit completeness policy for managed embeddings. Direct field indexes
+            default to `partial`, including when chunked. Template and artifact indexes
+            default to `strict`. `strict`
             requires one produced outcome per source document; `partial` permits
             intentional skips; `best_effort` also treats terminal failures as
             complete while reporting the index unhealthy. External indexes use
@@ -2447,7 +2449,6 @@ components:
         - strict
         - partial
         - best_effort
-      default: strict
       description: "How generation-scoped source outcomes determine derived-index completeness."
     DerivedCoverageStatusPolicy:
       type: string
