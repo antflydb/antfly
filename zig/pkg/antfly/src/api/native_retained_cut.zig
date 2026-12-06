@@ -23,7 +23,7 @@ const Digest = [32]u8;
 pub const prefix = "native2:";
 const Request = @typeInfo(@FieldType(local.storage_db_types.SearchRequest, "native_query_cut")).optional.child;
 const Range = @typeInfo(@FieldType(Request, "cover")).pointer.child;
-pub const Descriptor = struct { version: u16 = 1, expires_ms: u64, table_id: u64, desired: Digest, id: []const u8, cover: []const Range = &.{} };
+pub const Descriptor = struct { version: u16, expires_ms: u64, table_id: u64, desired: Digest, id: []const u8, cover: []const Range };
 /// A generation belongs to its durable location, independently of rotating
 /// credentials or the process that happens to serve its next page.
 pub fn storeIdentity(a: A, locator: local.metadata_lake_index_catalog.StoreLocator) !Digest {
@@ -87,13 +87,8 @@ test "schema validation publication retained query recipes bind exact primary te
     try std.testing.expectEqualSlices(u8, &legacy, &recipe(borrowed));
 }
 
-pub fn save(a: A, store: *stores.ArtifactStore, identity: Digest, io: std.Io, table: anytype, now: u64, cancellation: @import("antfly_cancellation").CancellationToken) ![]const u8 {
-    return saveWithRetention(a, store, identity, io, table, now, @import("lake_retained_cut.zig").ttl_ms, cancellation);
-}
-pub fn saveWithRetention(a: A, store: *stores.ArtifactStore, identity: Digest, io: std.Io, table: anytype, now: u64, retention_ms: u64, cancellation: @import("antfly_cancellation").CancellationToken) ![]const u8 {
-    return saveWithCover(a, store, identity, io, table, now, retention_ms, &.{}, cancellation);
-}
 pub fn saveWithCover(a: A, store: *stores.ArtifactStore, identity: Digest, io: std.Io, table: anytype, now: u64, retention_ms: u64, cover: []const Range, cancellation: @import("antfly_cancellation").CancellationToken) ![]const u8 {
+    if (cover.len == 0) return error.CatalogGenerationChanged;
     if (retention_ms == 0 or retention_ms > @import("lake_retained_cut.zig").max_ttl_ms) return error.InvalidQueryRequest;
     // Expired capabilities are collected by the maintenance owner. Capture
     // must not enumerate retained history or depend on deletion availability.
@@ -117,7 +112,7 @@ pub fn saveWithCover(a: A, store: *stores.ArtifactStore, identity: Digest, io: s
         range.generation_id = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
         initialized += 1;
     }
-    const descriptor: Descriptor = .{ .expires_ms = now +| retention_ms, .table_id = table.table_id, .desired = recipe(table), .id = &id, .version = if (cover.len == 0) 1 else 3, .cover = physical_cover };
+    const descriptor: Descriptor = .{ .expires_ms = now +| retention_ms, .table_id = table.table_id, .desired = recipe(table), .id = &id, .version = 3, .cover = physical_cover };
     const bytes = try std.json.Stringify.valueAlloc(a, descriptor, .{});
     defer a.free(bytes);
     if (bytes.len > 4 * 1024 * 1024) return error.QueryCandidateBudgetExceeded;
@@ -144,10 +139,8 @@ pub fn load(a: A, store: *stores.ArtifactStore, identity: Digest, token: []const
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };
-    if ((descriptor.version != 1 and descriptor.version != 2 and descriptor.version != 3) or descriptor.expires_ms != scope.fencingToken() or descriptor.expires_ms > now +| @import("lake_retained_cut.zig").max_ttl_ms or descriptor.table_id != table.table_id or !std.mem.eql(u8, &descriptor.desired, &recipe(table)) or descriptor.id.len != 64) return error.CatalogGenerationChanged;
-    // Legacy capabilities omitted the original routing identity. They cannot
-    // safely be resumed once topology may have changed; expire them explicitly.
-    if ((descriptor.version != 2 and descriptor.version != 3) or descriptor.cover.len == 0) return error.CatalogGenerationChanged;
+    if (descriptor.version != 3 or descriptor.cover.len == 0 or descriptor.expires_ms != scope.fencingToken() or descriptor.expires_ms > now +| @import("lake_retained_cut.zig").max_ttl_ms or descriptor.table_id != table.table_id or !std.mem.eql(u8, &descriptor.desired, &recipe(table)) or descriptor.id.len != 64) return error.CatalogGenerationChanged;
+    for (descriptor.cover) |range| if (range.generation_id == null) return error.CatalogGenerationChanged;
     const request: Request = .{ .id = descriptor.id, .table_id = descriptor.table_id, .expires_ms = descriptor.expires_ms, .cover = descriptor.cover, .recipe = .{ .full_text_read_index = textReadIndex(table), .schema_json = table.schema_json, .read_schema_json = table.read_schema_json, .indexes_json = table.indexes_json } };
     try request.validate(now);
     return descriptor;

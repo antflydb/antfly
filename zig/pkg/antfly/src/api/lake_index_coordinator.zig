@@ -819,13 +819,13 @@ test "external lake global frontier coordinator rebuilds missing cloud map direc
     };
     var manager: local.sql_spill.Manager = .{ .alloc = a, .io = std.testing.io, .context = &marker, .checkpoint = Check.call };
     defer manager.deinit();
-    var builder = try logical.Builder.init(a, &manager, &.{"file"}, 64 * 1024, .{ .source = "source", .snapshot = "snapshot" });
-    defer builder.deinit();
-    try builder.add(.{ .id = @splat(5), .values = @splat(6) }, .{ .file = 0, .group = 0, .row = 0 });
     var reads: u64 = 1024 * 1024;
     var writes: u64 = 1024 * 1024;
     var pages: page_api.PageStore = .{ .domain = scope.domain, .attempt = scope.attempt, .artifacts = &artifacts, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
-    var row_root = try builder.finish(&pages, "source", "snapshot", @splat(1), @splat(2), @splat(3));
+    const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &pages, &.{"file"}, null, null, &.{}, "source", "snapshot");
+    defer builder.deinit();
+    try builder.add(.{ .id = @splat(5), .values = @splat(6) }, .{ .file = 0, .group = 0, .row = 0 });
+    var row_root = try builder.finish(@splat(1), @splat(2), @splat(3));
     row_root.artifacts = @splat(7);
     const row_ref = try logical.publish(a, &artifacts, row_root, .none);
     defer a.free(row_ref.artifact_id);

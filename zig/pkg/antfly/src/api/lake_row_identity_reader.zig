@@ -916,9 +916,9 @@ test "external lake index scoped views distinguish same snapshot labels and immu
     var reads: u64 = 16 * 1024 * 1024;
     var writes: u64 = 16 * 1024 * 1024;
     var pages: @import("../serverless/graph_segment/page_store.zig").PageStore = .{ .domain = @splat(7), .attempt = @splat(1), .artifacts = &artifacts, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
-    var original = try identity.Builder.init(a, &manager, &.{"file"}, 64 * 1024, .{ .source = "source", .snapshot = "same" });
+    const original = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &pages, &.{"file"}, null, null, &.{}, "source", "same");
     defer original.deinit();
-    var replacement = try identity.Builder.init(a, &manager, &.{"file"}, 64 * 1024, .{ .source = "source", .snapshot = "same" });
+    const replacement = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &pages, &.{"file"}, null, null, &.{}, "source", "same");
     defer replacement.deinit();
     for (0..2) |row| {
         var id: [32]u8 = @splat(3);
@@ -926,10 +926,9 @@ test "external lake index scoped views distinguish same snapshot labels and immu
         try original.add(.{ .id = id, .values = @splat(4) }, .{ .file = 0, .group = 0, .row = row });
         try replacement.add(.{ .id = id, .values = @splat(5) }, .{ .file = 0, .group = 0, .row = 1 - row });
     }
-    var old = try original.finish(&pages, "source", "same", @splat(1), @splat(2), @splat(3));
+    var old = try original.finish(@splat(1), @splat(2), @splat(3));
     old.current.navigation = .{ .kind = .doc_values, .artifact_id = "test-old-navigation", .checksum = "test", .byte_len = 1 };
-    var current = try replacement.finish(&pages, "source", "same", @splat(1), @splat(2), @splat(4));
-    current.values_format = 2;
+    var current = try replacement.finish(@splat(1), @splat(2), @splat(4));
     current.artifacts = @splat(9);
     current.reused = &.{.{ .name = "body", .space = old.current }};
     try current.reseal(a);

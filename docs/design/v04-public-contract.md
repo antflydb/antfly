@@ -17,6 +17,8 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Native lake index catalogs require reader protocol 103 for serving publications, pending attempts, and construction checkpoints. A v0.3.x build can resume while its previous publication continues to serve.
 - Distributed SQL requires an explicit expression version of 2 and an explicit key width of 32 bytes in paged WAL cuts. Page bounds remain hexadecimal SHA-256 digests.
 - Indexed serverless WAL HEADs accept formats 2 through 8, including the smaller representation used when the inline tail would exceed the object size limit.
+- Lake row-identity roots accept values formats 2 and 3. Composed-search continuations use v3 and preserve each source’s identity pin even while its total is unknown.
+- Native range snapshots require a v3 descriptor with a routing cover and a generation ID for every range. An expired or retired snapshot requires a fresh query. Lake snapshot leases require an explicit envelope version of 2.
 
 ## Standby
 

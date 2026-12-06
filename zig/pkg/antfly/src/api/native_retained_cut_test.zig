@@ -258,9 +258,25 @@ test "external lake native cursor capability fences recipe incarnation scope and
     try std.testing.expectEqual(@as(u16, 3), descriptor.version);
     try std.testing.expectEqual(@as(usize, 64), descriptor.cover[0].generation_id.?.len);
     try std.testing.expectEqual(@as(usize, 1), descriptor.cover.len);
-    const legacy = try retained.save(a, &store, @splat(1), std.testing.io, table, 100, .none);
-    defer a.free(legacy);
-    try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(1), legacy, table, 101, .none));
+    try std.testing.expectError(error.CatalogGenerationChanged, retained.saveWithCover(a, &store, @splat(1), std.testing.io, table, 100, 1000, &.{}, .none));
+    const envelopes = @import("lake_generation_envelope.zig");
+    const original = try envelopes.decode(arena.allocator(), retained.prefix, token, 4 * 1024 * 1024);
+    const stores = @import("../serverless/artifacts/store.zig");
+    const scope = (try stores.uploadScopeFromArtifactId(original.id)).?;
+    for ([_]u16{ 1, 2, 3 }) |version| {
+        var retired = descriptor;
+        retired.version = version;
+        retired.cover = switch (version) {
+            1 => &.{},
+            2 => descriptor.cover,
+            else => &cover, // A v3 descriptor needs per-range generation IDs.
+        };
+        const bytes = try std.json.Stringify.valueAlloc(arena.allocator(), retired, .{});
+        var meta = try store.putScoped(scope, bytes, .none);
+        defer meta.deinit(store.allocator);
+        const invalid = try envelopes.encode(arena.allocator(), retained.prefix, meta);
+        try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(1), invalid, table, 101, .none));
+    }
     try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(2), token, table, 101, .none));
     try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(1), token, table, @import("lake_retained_cut.zig").ttl_ms + 100, .none));
     table.table_id = 8;
