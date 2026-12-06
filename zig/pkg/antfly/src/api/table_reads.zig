@@ -15020,7 +15020,7 @@ fn tryApplyHostedAlgebraicDistributedAggregations(
 }
 
 fn applyHostedAlgebraicDistributedAggregationsWithPlanner(
-    self: *HostedProvisionedTableReadSource,
+    self: anytype,
     alloc: std.mem.Allocator,
     group_ids: []const u64,
     table_name: []const u8,
@@ -15915,7 +15915,7 @@ fn catalogAlgebraicConfigJsonAlloc(
 }
 
 fn collectHostedAlgebraicDistributedPartials(
-    self: *HostedProvisionedTableReadSource,
+    self: anytype,
     alloc: std.mem.Allocator,
     group_ids: []const u64,
     table_name: []const u8,
@@ -29711,6 +29711,8 @@ fn implementationTests() type {
     const Suite = struct {
         test "hosted mixed algebraic fallback releases finished results and preserves terminal shard errors" {
             const Fixture = struct {
+                catalog: table_catalog.CatalogSource = undefined,
+                router: table_router.HostedGroupRouter = undefined,
                 calls: usize = 0,
                 cause: anyerror = error.HllCardinalityUnavailable,
                 cancel_on_failure: bool = false,
@@ -29721,8 +29723,10 @@ fn implementationTests() type {
                     @memset(result, .local);
                     return result;
                 }
-                fn partials(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, _: []const u8) !?query_api.QueryResponse {
-                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                fn internalExecutor(_: *@This()) http_common.RequestExecutor {
+                    unreachable;
+                }
+                fn requireAlgebraicPartialsLocal(self: *@This(), a: std.mem.Allocator, _: u64, _: []const u8, _: []const u8) !query_api.QueryResponse {
                     self.calls += 1;
                     if (self.calls == 1) return .{ .json = try a.dupe(u8, "{\"partials\":[]}") };
                     self.stopped.store(self.cancel_on_failure, .release);
@@ -29731,12 +29735,10 @@ fn implementationTests() type {
             };
             const a = std.testing.allocator;
             var fixture: Fixture = .{};
-            const catalog: table_catalog.CatalogSource = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } };
-            const router: table_router.HostedGroupRouter = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = undefined, .local_status = undefined, .node_base_uri = undefined, .resolve_group_routes = Fixture.routes } };
-            var hosted = HostedProvisionedTableReadSource.init("unused", catalog, raft_mod.read_gate.alreadyReadSafeBarrier(), router, undefined);
-            hosted.local_read_source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .algebraic_partials_group_local = Fixture.partials } };
+            fixture.catalog = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } };
+            fixture.router = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = undefined, .local_status = undefined, .node_base_uri = undefined, .resolve_group_routes = Fixture.routes } };
             var index = try db_mod.algebraic.index.Index.open(a, "alg",
-                \\{"version":1,"table":"docs","group_fields":[{"name":"customer","path":"customer","type":"keyword"}]}
+                \\{"version":1,"table":"docs","group_fields":[{"name":"customer","path":"customer","type":"keyword"}],"materializations":[{"name":"count_by_customer","op":"count","group_by":["customer"]}]}
             );
             defer index.close();
             const requests = [_]db_mod.aggregations.SearchAggregationRequest{
@@ -29750,7 +29752,7 @@ fn implementationTests() type {
                 fixture.cancel_on_failure = expected != null and expected.? == error.Cancelled;
                 var meta: query_api.QueryResponseMeta = .{};
                 defer meta.deinit(a);
-                const planned = applyHostedAlgebraicDistributedAggregationsWithPlanner(&hosted, a, &.{1}, "docs", req, "alg", &.{}, &requests, &meta, .stale, &index, null);
+                const planned = applyHostedAlgebraicDistributedAggregationsWithPlanner(&fixture, a, &.{1}, "docs", req, "alg", &.{}, &requests, &meta, .stale, &index, null);
                 if (expected) |cause| try std.testing.expectError(cause, planned) else try std.testing.expect(!try planned);
                 try std.testing.expectEqual(2, fixture.calls);
                 try std.testing.expectEqual(0, meta.aggregation_results.len);
