@@ -31,7 +31,7 @@ pub fn Protocol(comptime voters: usize) type {
         pub const vote_frame_size = envelope_size + vote_payload_size;
         pub const record_with_content_overhead = envelope_size + 94;
         pub const Content = struct { value: u256, request: u128, bytes: []const u8 };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate, prefix_needed, handoff_info, history_bound, history_lookup, history_entry };
         pub const Message = union(Kind) {
             record: struct { req: Q.Request, content: ?Content },
             vote: Q.Reply,
@@ -46,10 +46,15 @@ pub fn Protocol(comptime voters: usize) type {
             read_probe: [32]u8,
             read_bound: u64,
             candidate,
+            prefix_needed: u64,
+            handoff_info,
+            history_bound: struct { index: u64, hash: [32]u8, application: u64 },
+            history_lookup,
+            history_entry: struct { epoch: u64, content: Content },
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup, .read_probe, .candidate => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate, .handoff_info, .history_lookup => true,
                     else => false,
                 };
             }
@@ -79,7 +84,9 @@ pub fn Protocol(comptime voters: usize) type {
                 .vote => vote_payload_size,
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
                 .fetch, .read_probe => 32,
-                .read_bound => 8,
+                .read_bound, .prefix_needed => 8,
+                .history_bound => 48,
+                .history_entry => |v| try std.math.add(usize, 56, v.content.bytes.len),
                 else => 0,
             };
             const total = try std.math.add(usize, envelope_size, payload_size);
@@ -108,7 +115,16 @@ pub fn Protocol(comptime voters: usize) type {
                 .learn, .learned, .content => |c| try content(&w, c),
                 .fetch => |value| try w.writeInt(u256, value, .big),
                 .read_probe => |nonce| try w.writeAll(&nonce),
-                .read_bound => |index| try w.writeInt(u64, index, .little),
+                .history_bound => |b| {
+                    try w.writeInt(u64, b.index, .little);
+                    try w.writeAll(&b.hash);
+                    try w.writeInt(u64, b.application, .little);
+                },
+                .history_entry => |e| {
+                    try w.writeInt(u64, e.epoch, .little);
+                    try content(&w, e.content);
+                },
+                .read_bound, .prefix_needed => |index| try w.writeInt(u64, index, .little),
                 else => {},
             }
             std.debug.assert(w.buffered().len == total - Mac.mac_length);
@@ -139,6 +155,13 @@ pub fn Protocol(comptime voters: usize) type {
                 return .{ .value = value, .request = request, .bytes = data };
             }
         };
+
+        /// Inspect only enough unauthenticated header to select a read-only
+        /// receiver key. decode authenticates every field before dispatch.
+        pub fn transferReceiver(bytes: []const u8) ?u64 {
+            if (bytes.len < 13 or (bytes[4] != @backingInt(Kind.handoff_info) and bytes[4] != @backingInt(Kind.history_lookup))) return null;
+            return std.mem.readInt(u64, bytes[5..13], .little);
+        }
 
         pub fn tag(bytes: []const u8) !Tag {
             if (bytes.len < Mac.mac_length) return error.InvalidFrame;
@@ -182,6 +205,11 @@ pub fn Protocol(comptime voters: usize) type {
                 .read_probe => .{ .read_probe = (try r.take(32)).* },
                 .read_bound => .{ .read_bound = try r.int(u64) },
                 .candidate => .candidate,
+                .handoff_info => .handoff_info,
+                .history_lookup => .history_lookup,
+                .history_bound => .{ .history_bound = .{ .index = try r.int(u64), .hash = (try r.take(32)).*, .application = try r.int(u64) } },
+                .history_entry => .{ .history_entry = .{ .epoch = try r.int(u64), .content = try r.readContent() } },
+                .prefix_needed => .{ .prefix_needed = try r.int(u64) },
             };
             if (r.bytes.len != 0 or (msg.isRequest() and !std.meta.eql(correlation, request_tag))) return error.InvalidFrame;
             return .{ .from = from, .to = to, .slot = slot, .correlation = correlation, .message = msg };
@@ -191,9 +219,12 @@ pub fn Protocol(comptime voters: usize) type {
             if (req.from != response.to or req.to != response.from or !std.meta.eql(req.slot, response.slot) or
                 !std.meta.eql(request_mac, response.correlation)) return error.MismatchedResponse;
             const valid = switch (req.message) {
-                .record => response.message == .vote or response.message == .missing,
+                .record => response.message == .vote or response.message == .missing or
+                    (response.message == .prefix_needed and response.message.prefix_needed > 0 and response.message.prefix_needed < req.slot.index),
                 .fetch => |v| response.message == .missing or (response.message == .content and response.message.content.value == v),
                 .read_probe => response.message == .read_bound,
+                .handoff_info => response.message == .history_bound,
+                .history_lookup => response.message == .history_entry,
                 .candidate => response.message == .learned or response.message == .content or response.message == .undecided,
                 .lookup => response.message == .learned or response.message == .undecided,
                 .learn => response.message == .ack,

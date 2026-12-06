@@ -9,9 +9,10 @@ const transport = antfly.raft.transport;
 const sm = antfly.raft.state_machine;
 const group = 162;
 const members = [3]u64{ 11, 12, 13 };
+const successor = [3]u64{ 21, 22, 23 };
 const a = std.heap.c_allocator;
 
-const Cut = enum(u8) { none, vote, decision, applied };
+const Cut = enum(u8) { none, vote, decision, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
@@ -23,6 +24,8 @@ const Fault = struct {
             .vote => "cut vote\n",
             .decision => "cut decision\n",
             .applied => "cut applied\n",
+            .inherited => "cut inherited\n",
+            .activation => "cut activation\n",
             .none => unreachable,
         });
         self.stopped.waitUncancelable(self.io);
@@ -42,7 +45,7 @@ const CrashWal = struct {
     }
     pub fn append(self: *CrashWal, data: []const u8) !u64 {
         const lsn = try self.inner.append(data);
-        self.pending = if (std.mem.startsWith(u8, data, "QPD1")) .decision else if (data.len > 5 and std.mem.startsWith(u8, data, "QPX1") and data[5] == 2) .vote else .none;
+        self.pending = if (std.mem.startsWith(u8, data, "QPH1")) .inherited else if (std.mem.eql(u8, data, "QPA1")) .activation else if (std.mem.startsWith(u8, data, "QPD1")) .decision else if (data.len > 5 and std.mem.startsWith(u8, data, "QPX1") and data[5] == 2) .vote else .none;
         return lsn;
     }
     pub fn sync(self: *CrashWal, force: bool) !void {
@@ -104,6 +107,10 @@ const Control = struct {
                 try self.peer.submitApplied(id, bytes, self.rng.random(), 128, self.sink, budget);
             return out.print("ok {d}\n", .{index});
         }
+        if (std.mem.eql(u8, op, "seal")) {
+            const cut = try self.peer.reconfigure(&successor, self.rng.random(), 128);
+            return out.print("ok {d}\n", .{cut});
+        }
         if (std.mem.eql(u8, op, "read")) {
             _ = try self.peer.readBarrier(self.sink, self.rng.random(), 128, 128);
         } else if (!std.mem.eql(u8, op, "inspect")) return error.UnknownCommand;
@@ -136,16 +143,27 @@ pub fn main(init: std.process.Init) !void {
     var fault = Fault{ .io = init.io };
     var wal = CrashWal{ .inner = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm }), .fault = &fault };
     defer wal.inner.close();
-    const cfg: Log.Config = .{ .node = members[node], .group = group, .epoch = 1, .members = members };
-    var log = if (std.mem.eql(u8, mode, "create")) try Log.create(a, &wal, cfg) else if (std.mem.eql(u8, mode, "recover")) try Log.recover(a, &wal, cfg) else return error.InvalidMode;
+    var http: transport.StdHttpExecutor = undefined;
+    try http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 });
+    defer http.deinit();
+    const join = std.mem.eql(u8, mode, "join");
+    const installed = std.mem.eql(u8, mode, "successor-recover");
+    const voters = if (join or installed) successor else members;
+    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .ordered_membership = join or installed or std.mem.startsWith(u8, mode, "ordered-") };
+    var log = if (join) blk: {
+        const donor = try std.fmt.parseInt(u64, args.next() orelse return error.MissingDonor, 10);
+        const uri = args.next() orelse return error.MissingDonor;
+        const boundary = std.meta.stringToEnum(Cut, args.next() orelse return error.UnknownCut) orelse return error.UnknownCut;
+        fault.armed.store(boundary, .release);
+        const parent: Log.Config = .{ .node = donor, .group = group, .epoch = 1, .members = members, .ordered_membership = true };
+        var transfer: Peer.HandoffClient = .{ .group = group, .epoch = 1, .donor = donor, .receiver = cfg.node, .key = parent.handoffKey(@splat(71), cfg.node), .endpoint = uri, .transport = http.executor(), .max_bytes = 1 << 20, .timeout_ms = 2000 };
+        break :blk try Log.installSuccessor(a, &wal, &transfer, cfg.node, successor);
+    } else if (installed) try Log.recoverInstalled(a, &wal, cfg) else if (std.mem.eql(u8, mode, "create") or std.mem.eql(u8, mode, "ordered-create")) try Log.create(a, &wal, cfg) else if (std.mem.eql(u8, mode, "recover") or std.mem.eql(u8, mode, "ordered-recover")) try Log.recover(a, &wal, cfg) else return error.InvalidMode;
     defer log.deinit();
     var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = apply_path });
     defer store.deinit();
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
     var sink = Sink{ .machine = .{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor }, .fault = &fault };
-    var http: transport.StdHttpExecutor = undefined;
-    try http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 });
-    defer http.deinit();
     var peer = Peer{
         .io = init.io,
         .alloc = a,

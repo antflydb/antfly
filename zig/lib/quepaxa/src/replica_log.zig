@@ -22,7 +22,7 @@ const qp = @import("root.zig");
 pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
     const Core = qp.Slot(u256, voters);
     const Store = qp.WalStore(u256, voters, Wal);
-    const Payload = struct { lsn: u64, request: u128 };
+    const Payload = struct { lsn: u64, request: u128, successor_epoch: u64 };
     const content_header = 4 + 32 + 16;
 
     return struct {
@@ -35,9 +35,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             /// Zero selects the original opaque application format. A nonzero
             /// identifier binds the fixed group to its application protocol.
             application: u64 = 0,
+            ordered_membership: bool = false,
+            parent: ?qp.membership.Anchor = null,
 
             fn local(self: Config) !u8 {
                 if (self.group == 0 or self.epoch == 0) return error.InvalidConfiguration;
+                if (self.ordered_membership) {
+                    if ((self.parent == null) != (self.epoch == 1)) return error.InvalidConfiguration;
+                    if (self.parent) |p| if (p.index == 0) return error.InvalidConfiguration;
+                } else if (self.parent != null) return error.InvalidConfiguration;
                 var result: ?u8 = null;
                 for (self.members, 0..) |member, index| {
                     if (member == 0 or std.mem.indexOfScalar(u64, self.members[0..index], member) != null)
@@ -47,26 +53,42 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return result orelse error.UnknownVoter;
             }
 
-            const Manifest = [36 + 8 * voters]u8;
+            const Manifest = [76 + 8 * voters]u8;
 
             fn manifest(self: Config, frame: *Manifest) []const u8 {
-                @memcpy(frame[0..4], if (self.application == 0) "QPL1" else "QPL2");
+                @memcpy(frame[0..4], if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
                 std.mem.writeInt(u64, frame[4..12], self.node, .little);
                 std.mem.writeInt(u64, frame[12..20], self.group, .little);
                 std.mem.writeInt(u64, frame[20..28], self.epoch, .little);
                 for (self.members, 0..) |member, i| std.mem.writeInt(u64, frame[28 + i * 8 ..][0..8], member, .little);
                 const end = 28 + 8 * voters;
-                if (self.application == 0) return frame[0..end];
+                if (!self.ordered_membership and self.application == 0) return frame[0..end];
                 std.mem.writeInt(u64, frame[end..][0..8], self.application, .little);
+                if (!self.ordered_membership) return frame[0 .. end + 8];
+                const anchor = self.parent orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
+                std.mem.writeInt(u64, frame[end + 8 ..][0..8], anchor.index, .little);
+                frame[end + 16 ..][0..32].* = anchor.hash;
                 return frame;
             }
 
+            /// Provision only this derived key to a joining node for reading
+            /// the sealed history of this specific predecessor configuration.
+            pub fn handoffKey(self: Config, shared: [32]u8, receiver: u64) [32]u8 {
+                const voting_key = self.peerKey(shared);
+                var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&voting_key);
+                mac.update("QuePaxa read-only history transfer v1");
+                var id: [8]u8 = undefined;
+                std.mem.writeInt(u64, &id, receiver, .little);
+                mac.update(&id);
+                return mac.finalResult();
+            }
+
             pub fn peerKey(self: Config, shared: [32]u8) [32]u8 {
-                if (self.application == 0) return shared;
+                if (!self.ordered_membership and self.application == 0) return shared;
                 var buffer: Manifest = undefined;
                 const manifest_bytes = self.manifest(&buffer);
                 var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&shared);
-                mac.update("QuePaxa application peer key v1");
+                mac.update(if (self.ordered_membership) "QuePaxa ordered membership peer key v1" else "QuePaxa application peer key v1");
                 // All members share the group, epoch, voter order and format.
                 // The local node field in the on-disk manifest is different.
                 mac.update(manifest_bytes[12..]);
@@ -89,11 +111,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             slot: qp.SlotId,
             value: u256,
             first_index: u64,
-            disposition: enum { execute, duplicate, request_conflict },
+            disposition: enum { execute, duplicate, request_conflict, reconfigure },
             content: Content,
         };
         pub const PeerProtocol = qp.wire.Protocol(voters);
         pub const voter_count = voters;
+        pub const History = qp.membership.History;
+        pub const sealDigest = qp.membership.digest;
+        pub const encodeSuccessor = qp.membership.encode;
         pub const SlotId = qp.SlotId;
         pub const Proposal = Core.Proposer;
         pub const Request = Core.Request;
@@ -108,11 +133,21 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         first_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
         highest_observed: u64 = 0,
+        sealed: ?u64 = null,
+        prefix_hash: [32]u8 = @splat(0),
+        // Sorted cut positions for inherited epochs. Slot numbers never reset.
+        inherited_cuts: std.ArrayList(u64) = .empty,
+        activated: bool = true,
 
         fn init(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
-            return .{ .local = try config.local(), .config = config, .store = .{ .a = a, .wal = wal, .node = config.node } };
+            return .{ .activated = config.parent == null, .local = try config.local(), .config = config, .store = .{ .a = a, .wal = wal, .node = config.node } };
         }
         pub fn create(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
+            if (config.parent != null) return error.ParentHistoryRequired;
+            return createManifest(a, wal, config);
+        }
+
+        fn createManifest(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
             var self = try init(a, wal, config);
             if (wal.lastLsn() != 0) return error.ExistingReplicaLog;
             // appendAt atomically requires an empty Antfly WAL, including
@@ -125,6 +160,30 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         pub fn recover(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
+            var self = try recoverFrames(a, wal, config);
+            errdefer self.deinit();
+            if (!self.activated) return error.IncompleteHandoff;
+            return self;
+        }
+
+        /// Open a provisioned successor after the donor is offline. Recover the
+        /// parent anchor from the local manifest and check the caller's full
+        /// group identity, ordered voter set, epoch and application on replay.
+        pub fn recoverInstalled(a: std.mem.Allocator, wal: *Wal, expected: Config) !Self {
+            if (!expected.ordered_membership or expected.epoch < 2) return error.InvalidConfiguration;
+            if (expected.parent != null) return recover(a, wal, expected);
+            try wal.sync(true);
+            if (wal.lastLsn() == 0) return error.MissingReplicaLog;
+            const first = try wal.readAt(a, 1) orelse return error.MissingConsensusRecord;
+            defer a.free(first.data);
+            if (first.lsn != 1 or first.data.len != @sizeOf(Config.Manifest) or !std.mem.eql(u8, first.data[0..4], "QPL3")) return error.ReplicaManifestMismatch;
+            var cfg = expected;
+            const pos = first.data.len - 40;
+            cfg.parent = .{ .index = std.mem.readInt(u64, first.data[pos..][0..8], .little), .hash = first.data[pos + 8 ..][0..32].* };
+            return recover(a, wal, cfg);
+        }
+
+        fn recoverFrames(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
             var self = try init(a, wal, config);
             errdefer self.deinit();
             try wal.sync(true);
@@ -143,6 +202,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         pub fn deinit(self: *Self) void {
             const a = self.store.a;
+            self.inherited_cuts.deinit(a);
             self.first_requests.deinit(a);
             self.decisions.deinit(a);
             self.payloads.deinit(a);
@@ -174,22 +234,45 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (self.store.poisoned) return error.RecoveryRequired;
         }
 
+        pub fn isControl(value: u256, request: u128, data: []const u8) !bool {
+            if (digest(request, data) == value) return false;
+            if (request == 0 and sealDigest(data) == value) return true;
+            return error.PayloadDigestMismatch;
+        }
+
+        fn successorEpoch(self: *const Self, control: bool, data: []const u8) !u64 {
+            if (!control) return 0;
+            if (!self.config.ordered_membership) return error.FixedConfiguration;
+            if (data.len < 12) return error.InvalidConfiguration;
+            const epoch = std.mem.readInt(u64, data[4..12], .little);
+            try qp.membership.validate(data, epoch);
+            if (self.activated and epoch - 1 != self.config.epoch) return error.WrongSuccessor;
+            return epoch;
+        }
+
+        fn nativePayload(self: *const Self, value: u256) !Payload {
+            const payload = self.payloads.get(value) orelse return error.MissingPayload;
+            if (payload.successor_epoch != 0 and payload.successor_epoch - 1 != self.config.epoch) return error.WrongSuccessor;
+            return payload;
+        }
+
         /// Both local submissions and fetched payloads enter here. A recorder
         /// may only vote after custody of the referenced bytes is durable.
         pub fn retain(self: *Self, expected: u256, request: u128, data: []const u8) !void {
             try self.checkReady();
-            if (digest(request, data) != expected) return error.PayloadDigestMismatch;
+            const control = try isControl(expected, request, data);
+            const successor_epoch = try self.successorEpoch(control, data);
             if (self.payloads.contains(expected)) return;
             const a = self.store.a;
             try self.payloads.ensureUnusedCapacity(a, 1);
             const frame = try a.alloc(u8, try std.math.add(usize, content_header, data.len));
             defer a.free(frame);
-            @memcpy(frame[0..4], "QPB1");
+            @memcpy(frame[0..4], if (control) "QPT1" else "QPB1");
             std.mem.writeInt(u256, frame[4..36], expected, .big);
             std.mem.writeInt(u128, frame[36..52], request, .little);
             @memcpy(frame[content_header..], data);
             const lsn = try self.store.appendFrame(frame);
-            self.payloads.putAssumeCapacity(expected, .{ .lsn = lsn, .request = request });
+            self.payloads.putAssumeCapacity(expected, .{ .lsn = lsn, .request = request, .successor_epoch = successor_epoch });
         }
 
         pub fn fetch(self: *Self, a: std.mem.Allocator, value: u256) !Content {
@@ -210,17 +293,35 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return .{ .request = decoded.request, .frame = row.data };
         }
 
+        fn checkFrontier(self: *const Self, index: u64) !void {
+            if (!self.config.ordered_membership) return;
+            if (!self.activated) return error.IncompleteHandoff;
+            if (self.sealed) |cut| if (index > cut) return error.ConfigurationSealed;
+            if (self.config.parent) |p| if (index <= p.index) return error.HistoricalSlot;
+            if (index - 1 > self.committed) return error.MissingCommittedPrefix;
+        }
+
         pub fn propose(self: *Self, index: u64, value: u256) !Proposal {
             try self.checkReady();
             const id = try self.slot(index);
-            if (!self.payloads.contains(value)) return error.MissingPayload;
+            try self.checkFrontier(index);
+            _ = try self.nativePayload(value);
             return Proposal.init(id, self.local, value, &self.store);
         }
 
         pub fn record(self: *Self, req: Request) !Reply {
+            return self.recordWithContent(req, null);
+        }
+
+        pub fn recordWithContent(self: *Self, req: Request, content: ?PeerProtocol.Content) !Reply {
             try self.checkReady();
             try self.checkSlot(req.slot);
-            if (!self.payloads.contains(req.proposal.value)) return error.MissingPayload;
+            try self.checkFrontier(req.slot.index);
+            if (content) |c| {
+                if (c.value != req.proposal.value) return error.PayloadDigestMismatch;
+                try self.retain(c.value, c.request, c.bytes);
+            }
+            _ = try self.nativePayload(req.proposal.value);
             const reply = try Core.Recorder.record(req.slot, req, &self.store);
             self.highest_observed = @max(self.highest_observed, req.slot.index);
             return reply;
@@ -232,6 +333,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn receive(self: *Self, proposer: *Proposal, from: u64, reply: Reply) !Action {
             try self.checkReady();
             try self.checkSlot(proposer.slot);
+            try self.checkFrontier(proposer.slot.index);
             if (!std.meta.eql(proposer.slot, reply.slot)) return error.WrongSlot;
             const peer = std.mem.indexOfScalar(u64, &self.config.members, from) orelse return error.UnknownVoter;
             const action = try proposer.receive(peer, reply);
@@ -252,18 +354,19 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         fn learn(self: *Self, id: qp.SlotId, value: u256) !void {
             try self.checkReady();
             try self.checkSlot(id);
+            try self.checkFrontier(id.index);
             if (self.decisions.get(id.index)) |prior| {
                 if (prior != value) return error.ConflictingDecision;
                 return;
             }
-            const payload = self.payloads.get(value) orelse return error.MissingPayload;
+            const payload = try self.nativePayload(value);
             try self.reserveDecision(payload.request);
             var frame: [44]u8 = undefined;
             @memcpy(frame[0..4], "QPD1");
             std.mem.writeInt(u64, frame[4..12], id.index, .little);
             std.mem.writeInt(u256, frame[12..44], value, .big);
             _ = try self.store.appendFrame(&frame);
-            self.installDecision(id.index, value, payload.request);
+            self.installDecision(id.index, value, payload.request, self.config.epoch);
         }
 
         fn reserveDecision(self: *Self, request: u128) !void {
@@ -271,11 +374,18 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (!self.first_requests.contains(request)) try self.first_requests.ensureUnusedCapacity(self.store.a, 1);
         }
 
-        fn installDecision(self: *Self, index: u64, value: u256, request: u128) void {
+        fn installDecision(self: *Self, index: u64, value: u256, request: u128, epoch: u64) void {
+            if (self.config.ordered_membership) {
+                std.debug.assert(index == self.committed + 1);
+                self.prefix_hash = qp.membership.extend(self.prefix_hash, epoch, value);
+                if (self.payloads.get(value).?.successor_epoch != 0 and self.activated) self.sealed = index;
+            }
             self.decisions.putAssumeCapacity(index, value);
             self.highest_observed = @max(self.highest_observed, index);
-            const first = self.first_requests.get(request) orelse index;
-            self.first_requests.putAssumeCapacity(request, @min(first, index));
+            if (self.payloads.get(value).?.successor_epoch == 0) {
+                const first = self.first_requests.get(request) orelse index;
+                self.first_requests.putAssumeCapacity(request, @min(first, index));
+            }
             while (self.committed != std.math.maxInt(u64) and self.decisions.contains(self.committed + 1)) self.committed += 1;
         }
 
@@ -298,6 +408,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn decision(self: *const Self, id: qp.SlotId) !?u256 {
             try self.checkReady();
             try self.checkSlot(id);
+            if (self.config.parent) |p| if (id.index <= p.index) return error.HistoricalSlot;
             return self.decisions.get(id.index);
         }
 
@@ -322,12 +433,15 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const index = after + 1;
             const value = self.decisions.get(index).?;
             const content = try self.fetch(a, value);
-            const first = self.first_requests.get(content.request).?;
+            const control = self.payloads.get(value).?.successor_epoch != 0;
+            const first = if (control) index else self.first_requests.get(content.request).?;
+            var original = try self.slot(index);
+            original.configuration = self.originalEpoch(index);
             return .{
-                .slot = try self.slot(index),
+                .slot = original,
                 .value = value,
                 .first_index = first,
-                .disposition = if (index == first) .execute else if (self.decisions.get(first).? == value) .duplicate else .request_conflict,
+                .disposition = if (control) .reconfigure else if (index == first) .execute else if (self.decisions.get(first).? == value) .duplicate else .request_conflict,
                 .content = content,
             };
         }
@@ -338,8 +452,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             if (std.mem.indexOfScalar(u64, &self.config.members, from) == null) return error.UnknownVoter;
             try self.checkSlot(id);
+            try self.checkFrontier(id.index);
             if (self.decisions.get(id.index)) |known| {
                 if (known != value) return error.ConflictingDecision;
+                _ = try isControl(known, request, data);
+                return;
             }
             try self.retain(value, request, data);
             try self.learn(id, value);
@@ -355,12 +472,105 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return true;
         }
 
-        fn decodePayload(frame: []const u8) !struct { value: u256, request: u128 } {
-            if (frame.len < content_header or !std.mem.eql(u8, frame[0..4], "QPB1")) return error.InvalidConsensusRecord;
+        fn originalEpoch(self: *const Self, index: u64) u64 {
+            // Each cut ends one old epoch, starting with genesis epoch one.
+            const parent = self.config.parent orelse return self.config.epoch;
+            if (index > parent.index) return self.config.epoch;
+            return 1 + std.sort.lowerBound(u64, self.inherited_cuts.items, index, struct {
+                fn order(lhs: u64, rhs: u64) std.math.Order {
+                    return std.math.order(lhs, rhs);
+                }
+            }.order);
+        }
+
+        pub fn handoffInfo(self: *const Self, _: std.mem.Allocator) !History {
+            try self.checkReady();
+            const cut = self.sealed orelse return error.ParentNotSealed;
+            return .{ .group = self.config.group, .epoch = self.config.epoch, .application = self.config.application, .anchor = .{ .index = cut, .hash = self.prefix_hash } };
+        }
+
+        pub fn authorizeHandoff(self: *Self, a: std.mem.Allocator, receiver: u64) !void {
+            const cut = self.sealed orelse return error.ParentNotSealed;
+            const c = try self.fetch(a, self.decisions.get(cut).?);
+            defer c.deinit(a);
+            if (!qp.membership.contains(c.bytes(), receiver)) return error.UnknownVoter;
+        }
+
+        /// Import from an authenticated source of a sealed old history. A terminal
+        /// decision can only name one successor, even with disjoint voter sets.
+        /// The host supplies a private WAL for the new voter. Retrying resumes
+        /// a partial transfer; recover never mounts it before the activation sync.
+        pub fn installSuccessor(a: std.mem.Allocator, wal: *Wal, old: anytype, node: u64, members: [voters]u64) !Self {
+            const history = try old.handoffInfo(a);
+            const cut = history.anchor.index;
+            if (cut == 0) return error.InvalidConfiguration;
+            const epoch = try std.math.add(u64, history.epoch, 1);
+            const certificate = (try old.next(a, cut - 1)) orelse return error.ParentNotSealed;
+            defer certificate.content.deinit(a);
+            const desired = try qp.membership.encode(a, epoch, &members);
+            defer a.free(desired);
+            if (certificate.disposition != .reconfigure or !std.mem.eql(u8, certificate.content.bytes(), desired)) return error.WrongSuccessor;
+            const cfg: Config = .{ .node = node, .group = history.group, .epoch = epoch, .application = history.application, .members = members, .ordered_membership = true, .parent = history.anchor };
+            var self = if (wal.lastLsn() == 0) try createManifest(a, wal, cfg) else try recoverFrames(a, wal, cfg);
+            errdefer self.deinit();
+            if (self.activated) return self;
+            while (self.committed < cut) {
+                const e = try old.next(a, self.committed) orelse return error.IncompleteHandoff;
+                defer e.content.deinit(a);
+                try self.retain(e.value, e.content.request, e.content.bytes());
+                var frame: [52]u8 = undefined;
+                @memcpy(frame[0..4], "QPH1");
+                std.mem.writeInt(u64, frame[4..12], e.slot.index, .little);
+                std.mem.writeInt(u64, frame[12..20], e.slot.configuration, .little);
+                std.mem.writeInt(u256, frame[20..52], e.value, .big);
+                // Reserve and validate before appending; after ambiguous I/O
+                // this private in-memory import is discarded and replayed.
+                try self.importDecision(&frame);
+                _ = try self.store.appendFrame(&frame);
+            }
+            try self.validateAnchor();
+            _ = try self.store.appendFrame("QPA1");
+            self.activated = true;
+            return self;
+        }
+
+        fn validateAnchor(self: *Self) !void {
+            const anchor = self.config.parent orelse return error.InvalidConsensusRecord;
+            if (self.activated or self.committed != anchor.index or
+                !std.meta.eql(anchor.hash, self.prefix_hash) or self.inherited_cuts.items.len != self.config.epoch - 1 or
+                self.inherited_cuts.getLast() != anchor.index) return error.InvalidConsensusRecord;
+            const final = try self.fetch(self.store.a, self.decisions.get(anchor.index).?);
+            defer final.deinit(self.store.a);
+            const desired = try qp.membership.encode(self.store.a, self.config.epoch, &self.config.members);
+            defer self.store.a.free(desired);
+            if (!std.mem.eql(u8, final.bytes(), desired)) return error.WrongSuccessor;
+        }
+
+        fn importDecision(self: *Self, frame: []const u8) !void {
+            const anchor = self.config.parent orelse return error.InvalidConsensusRecord;
+            if (self.activated or frame.len != 52) return error.InvalidConsensusRecord;
+            const index = std.mem.readInt(u64, frame[4..12], .little);
+            const epoch = std.mem.readInt(u64, frame[12..20], .little);
+            const value = std.mem.readInt(u256, frame[20..52], .big);
+            if (index == 0 or index - 1 != self.committed or index > anchor.index or epoch >= self.config.epoch or
+                epoch != self.inherited_cuts.items.len + 1) return error.InvalidConsensusRecord;
+            const payload = self.payloads.get(value) orelse return error.MissingPayload;
+            try self.reserveDecision(payload.request);
+            if (payload.successor_epoch != 0) {
+                if (payload.successor_epoch != epoch + 1) return error.InvalidConsensusRecord;
+                try self.inherited_cuts.append(self.store.a, index);
+            }
+            self.installDecision(index, value, payload.request, epoch);
+        }
+
+        fn decodePayload(frame: []const u8) !struct { value: u256, request: u128, control: bool } {
+            if (frame.len < content_header) return error.InvalidConsensusRecord;
+            const control = std.mem.eql(u8, frame[0..4], "QPT1");
+            if (!control and !std.mem.eql(u8, frame[0..4], "QPB1")) return error.InvalidConsensusRecord;
             const value = std.mem.readInt(u256, frame[4..36], .big);
             const request = std.mem.readInt(u128, frame[36..52], .little);
-            if (digest(request, frame[content_header..]) != value) return error.PayloadDigestMismatch;
-            return .{ .value = value, .request = request };
+            if (try isControl(value, request, frame[content_header..]) != control) return error.InvalidConsensusRecord;
+            return .{ .value = value, .request = request, .control = control };
         }
 
         fn replay(self: *Self, lsn: u64, frame: []const u8) !void {
@@ -369,23 +579,31 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 if (!std.mem.eql(u8, frame, self.config.manifest(&manifest))) return error.ReplicaManifestMismatch;
                 return;
             }
-            if (std.mem.startsWith(u8, frame, "QPB1")) {
+            if (std.mem.startsWith(u8, frame, "QPB1") or std.mem.startsWith(u8, frame, "QPT1")) {
                 const content = try decodePayload(frame);
                 if (self.payloads.contains(content.value)) return error.InvalidConsensusRecord;
-                try self.payloads.put(self.store.a, content.value, .{ .lsn = lsn, .request = content.request });
+                const successor_epoch = try self.successorEpoch(content.control, frame[content_header..]);
+                try self.payloads.put(self.store.a, content.value, .{ .lsn = lsn, .request = content.request, .successor_epoch = successor_epoch });
+            } else if (std.mem.startsWith(u8, frame, "QPH1")) {
+                try self.importDecision(frame);
+            } else if (std.mem.eql(u8, frame, "QPA1")) {
+                try self.validateAnchor();
+                self.activated = true;
             } else if (std.mem.startsWith(u8, frame, "QPD1")) {
                 if (frame.len != 44) return error.InvalidConsensusRecord;
                 const index = std.mem.readInt(u64, frame[4..12], .little);
                 const value = std.mem.readInt(u256, frame[12..44], .big);
                 if (index == 0 or self.decisions.contains(index)) return error.InvalidConsensusRecord;
-                const payload = self.payloads.get(value) orelse return error.MissingPayload;
+                try self.checkFrontier(index);
+                const payload = try self.nativePayload(value);
                 try self.reserveDecision(payload.request);
-                self.installDecision(index, value, payload.request);
+                self.installDecision(index, value, payload.request, self.config.epoch);
             } else {
                 const event = try self.store.replay(frame);
                 try self.checkSlot(event.slot);
+                try self.checkFrontier(event.slot.index);
                 if ((try self.store.load(event.slot)).step != 0) self.highest_observed = @max(self.highest_observed, event.slot.index);
-                if (!self.payloads.contains(event.value)) return error.MissingPayload;
+                _ = try self.nativePayload(event.value);
             }
         }
     };

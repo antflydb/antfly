@@ -333,3 +333,139 @@ test "fixed application manifest rejects legacy recovery and isolates peer proto
     log.deinit();
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &legacy, cfg));
 }
+
+test "membership handoff resumes every WAL boundary and preserves two generations of history" {
+    const a = std.testing.allocator;
+    const Old = qp.ReplicaLog(3, TestWal);
+    const Five = qp.ReplicaLog(5, TestWal);
+    const cfg: Old.Config = .{ .node = 1, .members = .{ 1, 2, 3 }, .group = 14, .epoch = 1, .ordered_membership = true };
+    const members = [5]u64{ 3, 4, 5, 6, 7 };
+    try std.testing.expectError(error.InvalidConfiguration, qp.membership.encode(a, 2, &.{ 3, 3 }));
+    try std.testing.expectError(error.InvalidConfiguration, qp.membership.encode(a, 2, &.{0}));
+    var source = TestWal{ .allocator = a };
+    defer source.deinit();
+    var old = try Old.create(a, &source, cfg);
+    defer old.deinit();
+    var fixed = cfg;
+    fixed.ordered_membership = false;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Old.recover(a, &source, fixed));
+    const secret: [32]u8 = @splat(21);
+    try std.testing.expect(!std.meta.eql(fixed.peerKey(secret), cfg.peerKey(secret)));
+    try std.testing.expect(!std.meta.eql(cfg.handoffKey(secret, 3), cfg.peerKey(secret)));
+    try std.testing.expect(!std.meta.eql(cfg.handoffKey(secret, 3), cfg.handoffKey(secret, 7)));
+    var full = TestWal{ .allocator = a };
+    defer full.deinit();
+    try std.testing.expectError(error.ParentNotSealed, Five.installSuccessor(a, &full, &old, 7, members));
+    try std.testing.expectEqual(@as(u64, 0), full.lastLsn());
+    const bytes = try qp.membership.encode(a, 2, &members);
+    defer a.free(bytes);
+    // A client may submit the exact same bytes with ID zero. It receives
+    // an ordinary command receipt distinct from the terminal decision.
+    const value = Old.digest(0, bytes);
+    try old.retain(value, 0, bytes);
+    try std.testing.expectError(error.MissingCommittedPrefix, old.propose(2, value));
+    const future: Old.Request = .{ .slot = try old.slot(2), .step = 4, .proposal = .{ .value = value, .priority = 7, .author = 2 } };
+    try std.testing.expectError(error.MissingCommittedPrefix, old.record(future));
+    try old.learnFrom(2, try old.slot(1), value);
+    try old.learnFrom(2, try old.slot(2), value);
+    const stop = Old.sealDigest(bytes);
+    try std.testing.expect(value != stop);
+    try old.retain(stop, 0, bytes);
+    // An unacknowledged decision sync poisons the source. Recovery must
+    // discover the terminal slot before any old request can get a vote.
+    source.fail_sync = true;
+    try std.testing.expectError(error.SyncFailure, old.learnFrom(2, try old.slot(3), stop));
+    try std.testing.expectError(error.RecoveryRequired, Five.installSuccessor(a, &full, &old, 7, members));
+    source.fail_sync = false;
+    var restarted = try Old.recover(a, &source, cfg);
+    defer restarted.deinit();
+    try std.testing.expectError(error.ConfigurationSealed, restarted.propose(4, value));
+    var wrong = members;
+    std.mem.swap(u64, &wrong[2], &wrong[3]);
+    try std.testing.expectError(error.WrongSuccessor, Five.installSuccessor(a, &full, &restarted, 7, wrong));
+    var middle = try Five.installSuccessor(a, &full, &restarted, 7, members);
+    defer middle.deinit();
+    const activation_lsn = full.lastLsn();
+    for (0..activation_lsn + 1) |limit| {
+        var torn = TestWal{ .allocator = a };
+        defer torn.deinit();
+        for (full.rows.items[0..limit]) |frame| _ = try torn.append(frame);
+        if (limit > 0 and limit < activation_lsn)
+            try std.testing.expectError(error.IncompleteHandoff, Five.recover(a, &torn, middle.config));
+        if (limit == 0) try std.testing.expectError(error.ParentHistoryRequired, Five.create(a, &torn, middle.config));
+        var resumed = try Five.installSuccessor(a, &torn, &restarted, 7, members);
+        defer resumed.deinit();
+        try std.testing.expectEqual(activation_lsn, torn.lastLsn());
+        try std.testing.expectEqualDeep(full.rows.items, torn.rows.items);
+        try std.testing.expectEqual(@as(?u64, 1), try resumed.receipt(0, value));
+        try std.testing.expectEqual(restarted.prefix_hash, resumed.prefix_hash);
+    }
+    var expected = middle.config;
+    expected.parent = null;
+    var offline = try Five.recoverInstalled(a, &full, expected);
+    offline.deinit();
+    expected.members = wrong;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Five.recoverInstalled(a, &full, expected));
+    // Even a different, internally consistent manifest must match the voters
+    // actually named by the inherited terminal decision at activation.
+    std.mem.swap([8]u8, full.rows.items[0][28 + 16 ..][0..8], full.rows.items[0][28 + 24 ..][0..8]);
+    try std.testing.expectError(error.WrongSuccessor, Five.recoverInstalled(a, &full, expected));
+    std.mem.swap([8]u8, full.rows.items[0][28 + 16 ..][0..8], full.rows.items[0][28 + 24 ..][0..8]);
+    expected = middle.config;
+    expected.parent = null;
+    const manifest = full.rows.items[0];
+    manifest[manifest.len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Five.recoverInstalled(a, &full, expected));
+    manifest[manifest.len - 1] ^= 1;
+    try std.testing.expectError(error.HistoricalSlot, middle.propose(1, value));
+    try std.testing.expectError(error.WrongSuccessor, middle.propose(4, stop));
+    const final_members = [3]u64{ 10, 11, 12 };
+    const stop3 = try qp.membership.encode(a, 3, &final_members);
+    defer a.free(stop3);
+    // A real majority of the successor elects both entries through the
+    // slot protocol. The other two members of the five-voter set stay down.
+    var w3 = TestWal{ .allocator = a };
+    defer w3.deinit();
+    var w4 = TestWal{ .allocator = a };
+    defer w4.deinit();
+    var voter3 = try Five.installSuccessor(a, &w3, &restarted, 3, members);
+    defer voter3.deinit();
+    var voter4 = try Five.installSuccessor(a, &w4, &restarted, 4, members);
+    defer voter4.deinit();
+    var rng = std.Random.DefaultPrng.init(539);
+    const majority = [_]*Five{ &voter3, &voter4, &middle };
+    for ([_][]const u8{ bytes, stop3 }, [_]u128{ 0, 0 }, 4..) |data, request, index| {
+        const digest = if (index == 5) Five.sealDigest(data) else Five.digest(request, data);
+        for (majority) |voter| try voter.retain(digest, request, data);
+        var proposer = try voter3.propose(index, digest);
+        for (majority, 0..) |voter, i| {
+            const response = try voter.record(try proposer.request(voter.local, rng.random()));
+            const action = try voter3.receive(&proposer, voter.config.node, response);
+            if (i < 2) try std.testing.expect(action == .wait) else try std.testing.expectEqual(digest, action.decide);
+        }
+        for (majority[1..]) |voter| try voter.catchUp(3, try voter.slot(index), digest, request, data);
+    }
+    var last = TestWal{ .allocator = a };
+    defer last.deinit();
+    var leaf = try Old.installSuccessor(a, &last, &middle, 10, final_members);
+    defer leaf.deinit();
+    var restored = try Old.recover(a, &last, leaf.config);
+    defer restored.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 3, 5 }, restored.inherited_cuts.items);
+    try std.testing.expectEqual(middle.prefix_hash, restored.prefix_hash);
+    try std.testing.expectEqual(@as(?u64, 1), try restored.receipt(0, value));
+    try std.testing.expectError(error.RequestConflict, restored.receipt(0, Old.digest(0, "other")));
+    try restored.catchUp(11, try restored.slot(6), Old.digest(18, "new"), 18, "new");
+    for ([_]u64{ 1, 1, 1, 2, 2, 3 }, 0..) |epoch, i| {
+        const entry = (try restored.next(a, i)) orelse return error.MissingEntry;
+        defer entry.content.deinit(a);
+        try std.testing.expectEqual(epoch, entry.slot.configuration);
+        const disposition: @TypeOf(entry.disposition) = switch (i) {
+            0, 5 => .execute,
+            1, 3 => .duplicate,
+            2, 4 => .reconfigure,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(disposition, entry.disposition);
+    }
+}

@@ -86,14 +86,20 @@ pub fn Group(comptime Peer: type) type {
                 .generation = std.mem.readInt(u64, bytes[8..16], .big),
                 .previous = std.mem.readInt(u64, bytes[16..24], .big),
             };
-            if (holder.generation <= holder.previous or holder.generation > prefix or std.mem.indexOfScalar(u64, &cfg.members, holder.node) == null) return error.InvalidJobOwner;
+            if (holder.generation <= holder.previous or holder.generation > prefix or (self.currentGeneration(holder) and std.mem.indexOfScalar(u64, &cfg.members, holder.node) == null)) return error.InvalidJobOwner;
             return holder;
+        }
+
+        fn currentGeneration(self: *Self, holder: Owner) bool {
+            const parent = self.peer.log.config.parent orelse return true;
+            return holder.generation > parent.index;
         }
 
         pub fn owner(self: *Self) !?Owner {
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
-            return self.readOwner(try self.readPrefix());
+            const holder = try self.readOwner(try self.readPrefix()) orelse return null;
+            return if (self.currentGeneration(holder)) holder else null;
         }
 
         fn append(self: *Self, prefix: u64, command: storage.TransitionCommand) !bool {
@@ -120,8 +126,9 @@ pub fn Group(comptime Peer: type) type {
             for (0..self.max_attempts) |_| {
                 const prefix = try self.readPrefix();
                 const prior = try self.readOwner(prefix);
-                if (prior) |p| if (p.node == local and p.previous == expected) return p;
-                if (expected != (if (prior) |p| p.generation else 0)) return error.JobOwnerChanged;
+                const active = if (prior) |p| if (self.currentGeneration(p)) prior else null else null;
+                if (active) |p| if (p.node == local and p.previous == expected) return p;
+                if (expected != (if (active) |p| p.generation else 0)) return error.JobOwnerChanged;
                 const next: Owner = .{ .node = local, .generation = try std.math.add(u64, prefix, 1), .previous = expected };
                 const hash = if (prior) |p| jobs.digest(&p.encode()) else undefined;
                 if (try self.append(prefix, .{ .compare_and_set_job_state = .{ .key = owner_key, .expected_hash = if (prior != null) &hash else "", .value = &next.encode() } })) {
@@ -138,7 +145,7 @@ pub fn Group(comptime Peer: type) type {
 
         fn requireLocal(self: *Self, prefix: u64) !Owner {
             const holder = try self.readOwner(prefix) orelse return error.NotLeader;
-            if (holder.node != self.peer.log.config.node) return error.NotLeader;
+            if (!self.currentGeneration(holder) or holder.node != self.peer.log.config.node) return error.NotLeader;
             return holder;
         }
 

@@ -167,3 +167,74 @@ test "QuePaxa HTTP conditional append binds both the application profile and pre
     try std.testing.expectError(error.PrefixChanged, sender.submitAfter(0, 53, "delayed", rng.random(), 16));
     try std.testing.expectEqual(@as(u64, 2), sender.log.committed);
 }
+
+test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {
+    var old: Cluster = undefined;
+    try old.initGroups(group_id, 17, true, members, null);
+    defer old.deinit();
+    const successor = [3]u64{ 81, 82, 83 };
+    var rng = std.Random.DefaultPrng.init(80);
+    const random = rng.random();
+    const p = &old.peers[0];
+    try std.testing.expectEqual(@as(u64, 1), try p.submit(0, "put:doc:a=one", random, 32));
+    // One old voter misses both the second command and the terminal decision.
+    old.stop(2);
+    try std.testing.expectEqual(@as(u64, 2), try p.submit(18, "put:doc:b=two", random, 32));
+    try std.testing.expectEqual(@as(u64, 3), try p.reconfigure(&successor, random, 32));
+    try std.testing.expectEqual(@as(u64, 3), try p.reconfigure(&successor, random, 0));
+    try std.testing.expectError(error.WrongSuccessor, p.reconfigure(&members, random, 32));
+    try std.testing.expectError(error.ConfigurationSealed, p.submit(19, "put:stale=yes", random, 32));
+
+    // Kill the decider before announcing the seal. A lagging old member must
+    // recover the same successor from recorder votes with that decider offline.
+    old.stop(0);
+    try old.recover(2);
+    try std.testing.expectError(error.ConfigurationSealed, old.peers[2].submit(19, "put:stale=yes", random, 128));
+    try std.testing.expectEqual(@as(u64, 3), try old.peers[2].reconfigure(&successor, random, 0));
+    var fresh: Cluster = undefined;
+    // Only one old listener is still running. It learns the recovered seal
+    // and transfers entries to each disjoint voter under its read-only key.
+    for (1..4) |i| try old.peers[2].announce(1, i);
+    const stranger = old.source(&old.peers[1], 90);
+    try std.testing.expectError(error.HandoffUnavailable, stranger.handoffInfo(a));
+    var wrong_key = old.source(&old.peers[1], 81);
+    wrong_key.key = old.peers[1].config.key;
+    try std.testing.expectError(error.HandoffUnavailable, wrong_key.handoffInfo(a));
+    const recipient = old.source(&old.peers[1], 81);
+    try expectRejected(&old.http, old.endpoints[1], recipient.key, 81, members[1], 403);
+    try fresh.initGroups(group_id, 17, true, successor, &old.peers[1]);
+    defer fresh.deinit();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/handoff-shard", .{fresh.dir.sub_path});
+    defer a.free(root);
+    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+    var sink = sm.QuePaxaApply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    try std.testing.expectEqual(@as(u64, 3), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
+    try std.testing.expectEqual(@as(u64, 1), try fresh.peers[0].submit(0, "put:doc:a=one", random, 0));
+    try std.testing.expectError(error.RequestConflict, fresh.peers[0].submit(0, "put:doc:a=changed", random, 32));
+    try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].submitApplied(19, "put:doc:c=three", random, 32, &sink, 8));
+    const rows = try store.groupState(a, group_id);
+    defer {
+        for (rows) |row| {
+            a.free(row.key);
+            a.free(row.value);
+        }
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+    for (rows, [_][]const u8{ "one", "two", "three" }) |row, expected| try std.testing.expectEqualStrings(expected, row.value);
+
+    // The old endpoint cannot linearize a read after a successor write. Its
+    // local durable cursor belongs to the old history, so use a separate sink.
+    const old_root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/old-shard", .{old.dir.sub_path});
+    defer a.free(old_root);
+    var old_store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = old_root });
+    defer old_store.deinit();
+    var old_machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = old_store.snapshotBuilder() };
+    var old_sink = sm.QuePaxaApply{ .machine = old_machine.stateMachine(), .cursor_ctx = &old_store, .read_cursor = applied };
+    try std.testing.expectError(error.ConfigurationSealed, old.peers[2].readBarrier(&old_sink, random, 8, 32));
+    fresh.stop(0);
+    try fresh.recover(0);
+    try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
+}

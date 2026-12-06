@@ -1,6 +1,6 @@
 # QuePaxa
 
-The goal is to replace Raft for Antfly's distributed metadata group and replicated data shards. The library implements fixed-membership agreement, durable payload custody, and recovery of an ordered command log. Antfly currently serves distributed traffic through Raft.
+The goal is to replace Raft for Antfly's distributed metadata group and replicated data shards. The library implements agreement within an epoch, durable payload custody, recovery of an ordered command log, and transfer between voting configurations. Antfly currently serves distributed traffic through Raft.
 
 ## Single-slot contract
 
@@ -18,6 +18,18 @@ Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 v
 
 `receipt` reports the first index of an exact request only after all earlier slots have decisions. `applyOne` resumes at the application sink's durable index. Each entry records whether to execute, consume a duplicate, or reject reuse of a request ID with different content. The sink must atomically publish its state change, any cached client result, and the new applied index. The log stores payloads on disk and retains their locations, per-slot decisions and request history in memory.
 
+## Membership changes
+
+Provision an epoch-one group with `Config.ordered_membership = true` to enable membership changes. Its QPL3 manifest and peer key bind the protocol, group, epoch, application, ordered voters and parent history. Existing QPL1 and QPL2 groups use their original formats. A live conversion from those formats requires a separate cutover.
+
+`QuePaxaPeer.reconfigure(next_members, ...)` proposes a terminal entry naming the ordered voters of the next epoch. Terminal entries have a separate BLAKE3 identifier and WAL record type. All 128-bit client request IDs, including zero, retain their existing meaning. Each recorder requires a committed predecessor before voting, and a replica that learns the terminal entry refuses later slots. A lagging recorder asks for its first missing decision. The proposer supplies up to its configured number of prefix entries per vote attempt. A failed proposal can therefore make durable catch-up progress. Across competing changes, one terminal entry can win. Retrying its membership returns the original index. Fresh reads on the old configuration must recover the terminal decision or fail. This follows the stop-sign approach to reconfiguration described by Lamport, Malkhi and Zhou. [Reconfiguring a State Machine](https://www.microsoft.com/en-us/research/publication/reconfiguring-a-state-machine/)
+
+A member of the named successor calls `ReplicaLog.installSuccessor` with a private WAL and either a serialized local predecessor or an authenticated `QuePaxaPeer.HandoffClient`. The host provisions the predecessor group, epoch, donor address and a receiver-specific read-only key from `Config.handoffKey`. The donor serves history only after learning the terminal entry and checking the receiver against it. The successor verifies the exact roster and copies ordered decisions, original epochs and command bytes. A SHA-256 chain binds the imported prefix to the authenticated terminal index and digest in its manifest. The transfer keeps one payload at a time in transit. Each voter syncs its activation record before serving. A failed transfer resumes from its durable prefix with any sealed donor from that history. `recoverInstalled` can reopen a fully installed voter using its local WAL and configured identity after all predecessor nodes have stopped.
+
+Replay retains request receipts and slot numbers across epochs. Application consumes each terminal entry as a no-op at its original epoch and index. Metadata job grants acquired at or before the inherited cut expire. The successor must commit a fresh grant before a worker can publish, including on a retained member with an existing metadata projection.
+
+This protocol pauses new writes between the terminal decision and activation of a successor majority. Each new voter currently copies the full history. Keep predecessor WALs available until a successor majority has durably installed that history. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. Production routing, learner pre-copy, snapshot compaction and measured cutover downtime remain qualification work. Operators must provision a unique genesis per group and preserve the latest history when restoring it.
+
 ## Peer transport and application
 
 Antfly's optional `POST /quepaxa/v1/peer` endpoint mounts one fixed-membership group. Each versioned frame authenticates both endpoints, the slot and its contents with HMAC-SHA256 under a dedicated group key. Responses bind to the MAC of the exact request. The key is shared by trusted crash-fault replicas. Transport confidentiality and key provisioning belong to the host.
@@ -28,7 +40,7 @@ A host that promises local application on a successful write can use `submitAppl
 
 ## Reads
 
-For a fixed group, `QuePaxaPeer.readBarrier` obtains fresh responses from a majority. Each recorder reports the highest slot for which it has a durable vote or decision, including slots above a gap. WAL replay reconstructs this number before the recorder answers. A probe carries a random 256-bit challenge, and the response authenticates the exact request. The largest reported index covers every pre-read decision because each decision's voting majority intersects the read majority. A local commit index alone can lag an acknowledged write when its proposer crashes before announcement.
+Within an epoch, `QuePaxaPeer.readBarrier` obtains fresh responses from a majority. Each recorder reports the highest slot for which it has a durable vote or decision, including slots above a gap. WAL replay reconstructs this number before the recorder answers. A probe carries a random 256-bit challenge, and the response authenticates the exact request. The largest reported index covers every pre-read decision because each decision's voting majority intersects the read majority. A local commit index alone can lag an acknowledged write when its proposer crashes before announcement.
 
 The reader fills its prefix up to that index. It can learn an existing decision from a peer or re-propose a recorder's retained candidate at the original slot and wait for consensus. It applies entries in order and checks the state machine's durable cursor. Callers must open a fresh, consistent snapshot of the same local state machine after the barrier succeeds. Every subsequent linearizable read needs its own barrier. An isolated reader returns an error even with a current local cursor. An unfinished write can be completed during repair. The entry and round budgets limit work per call and a retry keeps durable progress.
 
@@ -38,7 +50,7 @@ The [bounded TLA+ model](../../specs/tla/QuePaxaRead.tla) separates durable vote
 
 The data runtime's context maintenance asks whether the local node leads a group before planning work. Its proposal path treats an absent Raft runtime as local operation. A distributed QuePaxa host needs an explicit group-owner source at both points. The metadata service also admits some commands against an expected Raft term. An equivalent QuePaxa fence must be checked in log order at the mutation destination so a delayed proposal loses authority after handoff. External effect destinations need the same protection or an idempotent operation identity. [Data runtime](../../pkg/antfly/src/data/runtime.zig) and [metadata service](../../pkg/antfly/src/metadata/service.zig).
 
-Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. A fixed group provisioned for `AFMJOBS1` stores its current worker node and generation in the metadata projection. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
+Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. A group provisioned for `AFMJOBS1` stores its current worker node and generation in the metadata projection. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
 
 A job mutation takes a quorum read, checks the worker generation and job preconditions, then proposes only at the next slot with `submitAfter`. If a concurrent handoff or another command takes that slot, the adapter must read again and recheck the original generation before retrying. The assignment, row mutations, quota and due indexes use the existing metadata state machine. Within an uninterrupted group history, returning to the same node still produces a different generation. Recovery from a backup that rolls back the group needs its own incarnation fence before workers resume.
 
@@ -64,7 +76,11 @@ The POSIX process test starts three voting processes on loopback with separate W
 
 The metadata case runs the existing binary job-state compare-and-set commands through the same peer transport and Antfly's durable metadata state machine. Two surviving replicas reopen their metadata stores and WALs after a handoff. Each consumes delayed commands that reference the first attempt, both during a later attempt and after that attempt publishes its result. The stored job result and checkpoint are verified at each slot. This uses the job row's existing content-hash precondition and distinct attempt values. General worker fencing needs a durable generation that cannot be reused, including after deletion or restore.
 
-Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, independent model checking of agreement and reconfiguration, power-loss testing and deployment-scale measurements.
+The membership suite covers a three-to-five-to-three voter change, preserving both terminal entries and request deduplication. It restarts an import at each WAL-record boundary, tests mismatched voter order and corrupted parent hashes, and rejects voting from a partial import. The native suites exercise disjoint shard voters and a retained metadata worker. The process harness kills a seal proposer, an importing receiver and a receiver immediately after its activation sync. It reopens both groups from disk and checks which group can serve reads and writes.
+
+The [bounded membership model](../../specs/tla/QuePaxaMembership.tla) assumes single-slot agreement and durable vote/learn state. TLC checked all 7,621 distinct states for a potential cut, a following slot, three voters per configuration, two candidate successors and an old-group read after successor activation. Disabling the predecessor check or the successor-identity check permits two writing quorums. Disabling import completion permits a voter to activate with a partial prefix. Ignoring the terminal decision during quorum read repair allows a stale old-group read.
+
+Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, independent model checking of the underlying agreement algorithm and broader reconfiguration histories, power-loss testing and deployment-scale measurements.
 
 ## Verification
 
@@ -72,7 +88,7 @@ From `zig/`, run:
 
 ```sh
 zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe
-make tla-check-quepaxa-read tla-check-quepaxa-owner
+make tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-membership
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

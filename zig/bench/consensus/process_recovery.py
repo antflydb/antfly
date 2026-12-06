@@ -28,17 +28,20 @@ class Replica:
         self.url = None
         self.buffer = b""
 
-    def start(self):
+    def start(self, mode=None, extra=(), cut=None):
         port = urlsplit(self.url).port if self.url else 0
-        mode = "recover" if self.url else "create"
+        mode = mode or ("recover" if self.url else "create")
         self.process = subprocess.Popen(
-            [self.binary, str(self.node), mode, str(port), str(self.root)],
+            [self.binary, str(self.node), mode, str(port), str(self.root), *extra],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
         )
         self.buffer = b""
         ready = self.receive()
+        if cut is not None:
+            expect(ready, f"cut {cut}")
+            return
         prefix = "ready http://127.0.0.1:"
         if not ready.startswith(prefix):
             raise AssertionError(f"replica {self.node} reported {ready!r}")
@@ -210,9 +213,82 @@ def exercise(binary, root):
             peer.kill(verify=False)
 
 
+def exercise_membership(binary, root):
+    before, after = root / "before", root / "after"
+    before.mkdir()
+    after.mkdir()
+    old = [Replica(binary, before, i) for i in range(3)]
+    new = [Replica(binary, after, i) for i in range(3)]
+
+    def configure(nodes):
+        addresses = " ".join(n.url for n in nodes)
+        for n in nodes:
+            n.check(addresses, "configured")
+
+    def join(node, donor, cut=None):
+        peer = old[donor]
+        node.start(
+            "join",
+            (str(11 + donor), peer.url + "/quepaxa/v1/peer", cut or "none"),
+            cut=cut,
+        )
+
+    try:
+        for n in old:
+            n.start("ordered-create")
+        configure(old)
+        a, b, c = old
+        a.check("commit 51 put:row=before", "ok 1")
+        a.check("arm decision", "armed")
+        a.check("seal", "cut decision")
+        a.kill()
+        for n in (b, c):
+            n.check("seal", "ok 2")
+
+        # Receiver lost the old donor partway through its own durable import.
+        # Another sealed voter provides the suffix from the same history.
+        join(new[0], 1, "inherited")
+        new[0].kill()
+        b.kill()
+        join(new[0], 2)
+        join(new[1], 2, "activation")
+        new[1].kill()
+        join(new[2], 2)
+        c.kill()
+        # Even the receiver killed before its activation acknowledgment can
+        # boot locally with every old process offline.
+        new[1].start("successor-recover")
+        configure(new)
+        new[0].state("read", 2, {"row": "before"})
+        new[0].check("write 51 0 put:row=before", "ok 1")
+        new[0].check("write 51 0 put:row=other", "error RequestConflict")
+        new[0].check("write 52 16 put:row=after", "ok 3")
+        for n in new:
+            n.kill()
+        for n in new:
+            n.start("successor-recover")
+        configure(new)
+        for n in old:
+            n.start("ordered-recover")
+        configure(old)
+        for n in old:
+            n.check("read", "error ConfigurationSealed")
+            n.check("commit 53 put:row=stale", "error ConfigurationSealed")
+        for n in new:
+            n.state("read", 3, {"row": "after"})
+    finally:
+        for n in old + new:
+            n.kill(verify=False)
+
+
 if __name__ == "__main__":
     cache = Path(".zig-cache")
     cache.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="quepaxa-process-", dir=cache) as root:
-        exercise(Path(sys.argv[1]).resolve(), Path(root).resolve())
-    print("Three-process recovery passed at vote, decision and application boundaries.")
+        binary = Path(sys.argv[1]).resolve()
+        directory = Path(root).resolve()
+        exercise(binary, directory)
+        exercise_membership(binary, directory)
+    print(
+        "Process recovery passed at vote, decision, application, history import and epoch activation boundaries."
+    )
