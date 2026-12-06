@@ -289,8 +289,8 @@ pub fn attachReplicatedRestoreStore(
         return failure;
     }
     const persistence: *const restore_jobs.ReplicatedPersistence = @ptrCast(@alignCast(persistence_opaque));
-    if (persistence.version != restore_jobs.ReplicatedPersistence.abi_version) {
-        std.log.warn("restore job persistence ABI mismatch: provider={d} consumer={d}", .{ persistence.version, restore_jobs.ReplicatedPersistence.abi_version });
+    if (!restore_jobs.ReplicatedPersistence.supportedVersion(persistence.version)) {
+        std.log.warn("restore job persistence ABI mismatch: provider={d} supported={d}..{d}", .{ persistence.version, restore_jobs.ReplicatedPersistence.abi_version, restore_jobs.ReplicatedPersistence.work_authority_version });
         return fail(error.UnsupportedVersion);
     }
     const state: *ServerState = @ptrCast(@alignCast(server_handle));

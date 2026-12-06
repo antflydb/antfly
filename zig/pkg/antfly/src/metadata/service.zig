@@ -10988,7 +10988,7 @@ pub const MetadataHttpService = struct {
         activation_admission: ?CoordinatedDecoderAdmission,
         submitted: ?*bool,
     ) !MetadataProposalReceipt {
-        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{}, true);
+        return self.proposeTransitionCommandWithReceiptInContext(command, expected_term, activation_admission, submitted, .{}, true, null);
     }
 
     fn proposeTransitionCommandWithReceiptInContext(
@@ -10999,6 +10999,7 @@ pub const MetadataHttpService = struct {
         submitted: ?*bool,
         request: api_operation.RequestContext,
         track_receipt: bool,
+        work_token: ?@import("job_state.zig").WorkToken,
     ) !MetadataProposalReceipt {
         try request.ensureActive();
         const decoder = activation_admission orelse try prepareCoordinatedDecoderAdmissionWithContext(self, &.{command}, request);
@@ -11016,6 +11017,10 @@ pub const MetadataHttpService = struct {
         }
         if (expected_term) |term| {
             if (raft_status.hard.current_term != term) return error.NotLeader;
+        }
+        if (work_token) |token| {
+            const current = try self.jobTokenLocked(raft_status.id, raft_status.hard.current_term);
+            if (!std.meta.eql(current, token)) return error.NotLeader;
         }
         const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
         defer self.alloc.free(encoded);
@@ -11154,6 +11159,31 @@ pub const MetadataHttpService = struct {
         return receipt;
     }
 
+    fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const incarnation = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.NotLeader;
+        return .{ .engine = .raft, .group = self.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
+    }
+
+    pub fn acquireJobWork(self: *MetadataHttpService) !@import("job_state.zig").WorkToken {
+        self.lockRuntime();
+        defer self.unlockRuntime();
+        const term = self.localMetadataLeadershipTermLocked() orelse return error.NotLeader;
+        return self.jobTokenLocked(self.raft.host.http_host.host.cfg.local_node_id, term);
+    }
+
+    pub fn publishJobCommand(self: *MetadataHttpService, command: metadata_storage.TransitionCommand, token: @import("job_state.zig").WorkToken) !MetadataProposalReceipt {
+        const key = switch (command) {
+            .compare_and_set_job_state => |cas| cas.key,
+            .remove_job_state_if_matches => |remove| remove.key,
+            else => return error.InvalidDocumentCheckpoint,
+        };
+        if (!@import("job_state.zig").isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(command, token.generation, null, null, .{}, true, token);
+        try self.waitForTransitionApplied(receipt);
+        return receipt;
+    }
+
     pub fn proposeTransitionCommandAndWaitAppliedInTerm(
         self: *MetadataHttpService,
         command: metadata_storage.TransitionCommand,
@@ -11170,7 +11200,7 @@ pub const MetadataHttpService = struct {
         const controlled = hasRequestControl(context);
         const local_deadline = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
         if (controlled) request.deadline_ns = @min(request.deadline_ns orelse local_deadline, local_deadline);
-        const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .apply_transaction_sessions = bytes }, term, null, submitted, request, !controlled);
+        const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .apply_transaction_sessions = bytes }, term, null, submitted, request, !controlled, null);
         if (!controlled) try self.waitForTransitionApplied(receipt);
         const projected = self.projectedStore() orelse return error.MissingMetadataStore;
         while (true) {
@@ -26954,7 +26984,7 @@ fn proposalWithContextResult(comptime ProposalResult: type) type {
 pub fn proposeCatalogWithContext(service: anytype, context: api_operation.RequestContext, command: metadata_storage.TransitionCommand) proposalWithContextResult(@TypeOf(service.proposeTransitionCommandWithReceipt(command))) {
     try context.ensureActive();
     if (comptime @TypeOf(service.*) == MetadataHttpService)
-        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true);
+        return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context, true, null);
     if (comptime @TypeOf(service.*) == MetadataService)
         return service.proposeTransitionCommandWithReceiptInContext(command, null, null, context.sql_completion_submission, context);
     if (comptime @hasDecl(@TypeOf(service.*), "proposeTransitionCommandWithReceiptObserved"))

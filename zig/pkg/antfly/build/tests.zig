@@ -408,6 +408,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         test_imports.configure(b, test_mod.*, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
+    const raft_agent_authority = b.addTest(.{
+        .root_module = metadata_unit_baseline_mods[4],
+        .name = "raft-agent-work-authority",
+        .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
+        .filters = &.{ "Raft metadata agent job rejects a paused worker", "research job replicated store", "research job replicated rows", "restore jobs compound staging persistence transports" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const raft_agent_run = addFilteredTestRunArtifact(b, raft_agent_authority);
+    raft_agent_run.addArg("--require-no-skips");
+    b.step("raft-agent-work-authority-test", "Fence delayed job publications across two real Raft leadership transfers").dependOn(&raft_agent_run.step);
     const native_reporter_recovery_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],
         .filters = &.{ "native reporter", "system catalog baseline", "system catalog schema reader baseline", "runtime status report GC" },

@@ -27,6 +27,8 @@ const A = std.mem.Allocator;
 /// Version one requires document/agent CAS, due indexes and conditional
 /// deletion on every voting member of this dedicated metadata group.
 pub const application_id = std.mem.readInt(u64, "AFMJOBS1", .big);
+pub const fenced_application_id = std.mem.readInt(u64, "AFMJOBS2", .big);
+const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const owner_key = "quepaxa/job-owner-v1";
 
 pub const Owner = struct {
@@ -49,20 +51,20 @@ pub fn Group(comptime Peer: type) type {
     return struct {
         const Self = @This();
         peer: *Peer,
-        store: *storage.RaftApplyStore,
+        store: *storage.ApplyStore,
         mutex: std.Io.Mutex = .init,
         machine: sm.MetadataStateMachine,
         max_rounds: usize = 128,
         max_entries: usize = 128,
         max_attempts: usize = 16,
 
-        pub fn init(peer: *Peer, store: *storage.RaftApplyStore) !Self {
-            if (peer.log.config.application != application_id) return error.WrongJobApplication;
+        pub fn init(peer: *Peer, store: *storage.ApplyStore) !Self {
+            if (peer.log.config.application != application_id and peer.log.config.application != fenced_application_id) return error.WrongJobApplication;
             return .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
         }
 
         fn cursor(raw: *anyopaque, id: u64) !u64 {
-            const store: *storage.RaftApplyStore = @ptrCast(@alignCast(raw));
+            const store: *storage.ApplyStore = @ptrCast(@alignCast(raw));
             return if (try store.latestCheckpoint(id)) |cp| cp.commit_index else 0;
         }
 
@@ -139,6 +141,51 @@ pub fn Group(comptime Peer: type) type {
             return error.ProposalBudgetExhausted;
         }
 
+        /// The control plane chooses a unique identity for a new history.
+        /// All members read it from the same replicated metadata projection.
+        pub fn provisionIncarnation(self: *Self, expected: incarnation.MetadataClusterIncarnation) !void {
+            if (self.peer.log.config.application != fenced_application_id or !incarnation.isValid(expected)) return error.InvalidConfiguration;
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            for (0..self.max_attempts) |_| {
+                const prefix = try self.readPrefix();
+                if (try self.store.getMetadataIncarnation(self.peer.log.config.group)) |current| {
+                    if (!std.meta.eql(current, expected)) return error.ConflictingIncarnation;
+                    return;
+                }
+                if (try self.append(prefix, .{ .initialize_metadata_incarnation = expected })) {
+                    const projected = try self.store.getMetadataIncarnation(self.peer.log.config.group) orelse return error.MissingMetadataIncarnation;
+                    if (!std.meta.eql(projected, expected)) return error.ConflictingIncarnation;
+                    return;
+                }
+            }
+            return error.ProposalBudgetExhausted;
+        }
+
+        fn tokenFor(self: *Self, holder: Owner) !jobs.WorkToken {
+            if (self.peer.log.config.application != fenced_application_id) return error.WrongJobApplication;
+            const group = self.peer.log.config.group;
+            const id = try self.store.getMetadataIncarnation(group) orelse return error.NotLeader;
+            return .{ .engine = .quepaxa, .group = group, .node = holder.node, .generation = holder.generation, .incarnation = id };
+        }
+
+        fn acquire(raw: *anyopaque) !jobs.WorkToken {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            return self.tokenFor(try self.requireLocal(try self.readPrefix()));
+        }
+
+        pub fn workAuthority(self: *Self) jobs.GroupWorkAuthority {
+            return .{ .ptr = self, .methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = acquire, .publish = publish }) };
+        }
+
+        fn publish(raw: *anyopaque, token: jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            if (!jobs.isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+            return self.compareExchange(key, expected, value, token.generation, token);
+        }
+
         pub fn persistence(self: *Self) jobs.Persistence {
             return jobs.Persistence.fromLocal(self, .{ .get = get, .scan = scan, .cas = cas });
         }
@@ -169,6 +216,11 @@ pub fn Group(comptime Peer: type) type {
 
         fn cas(raw: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
             const self: *Self = @ptrCast(@alignCast(raw));
+            if (self.peer.log.config.application == fenced_application_id and jobs.isAgentStateKey(key)) return error.NotLeader;
+            return self.compareExchange(key, expected, value, generation, null);
+        }
+
+        fn compareExchange(self: *Self, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64, token: ?jobs.WorkToken) !bool {
             if (!std.mem.startsWith(u8, key, "documents/")) return error.InvalidDocumentCheckpoint;
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
@@ -177,7 +229,9 @@ pub fn Group(comptime Peer: type) type {
             const deletion = jobs.isDeletion(key, value);
             for (0..self.max_attempts) |_| {
                 const prefix = try self.readPrefix();
-                if ((try self.requireLocal(prefix)).generation != generation) return error.NotLeader;
+                const holder = try self.requireLocal(prefix);
+                if (holder.generation != generation) return error.NotLeader;
+                if (token) |grant| if (!std.meta.eql(try self.tokenFor(holder), grant)) return error.NotLeader;
                 const current = try self.store.getJobState(a, group, key);
                 defer if (current) |v| a.free(v);
                 if (current) |v| {

@@ -5,7 +5,7 @@ const antfly = @import("antfly");
 const sm = antfly.raft.state_machine;
 const Cluster = @import("http_cluster.zig").Cluster;
 const a = std.testing.allocator;
-const MetadataStore = antfly.metadata.storage.raft_apply_store.RaftApplyStore;
+const MetadataStore = antfly.metadata.ApplyStore;
 
 fn metadataApplied(ctx: *anyopaque, id: u64) !u64 {
     const store: *MetadataStore = @ptrCast(@alignCast(ctx));
@@ -126,7 +126,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
     const Authority = antfly.metadata.quepaxa_jobs.Group(fixture.Group);
     const research = antfly.public_api.research_jobs;
     var cluster: Cluster = undefined;
-    try cluster.initWithApplication(group, antfly.metadata.quepaxa_jobs.application_id);
+    try cluster.initWithApplication(group, antfly.metadata.quepaxa_jobs.fenced_application_id);
     defer cluster.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -144,11 +144,12 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         defer store.deinit();
         var first = try Authority.init(&cluster.peers[0], &store);
         try std.testing.expectEqual(null, try first.owner());
+        try first.provisionIncarnation("0123456789abcdef0123456789abcdef".*);
         const grant = try first.claim(0);
         try std.testing.expectEqual(grant, try first.claim(0));
         var worker = research.Store.init(a, .{});
         defer worker.deinit();
-        try worker.attachReplicated(first.persistence());
+        try worker.attachReplicatedWithAuthority(first.persistence(), first.workAuthority());
         try worker.prepareReplicatedLeadership(grant.generation);
         a.free(try worker.createDelegated(a, id, "alice", "question", "{}", null, .{ .principal = "api-key:1", .username = "alice", .instance = "00", .tables = &.{"docs"} }));
         const scheduled = try worker.nextDue(work) orelse return error.ExpectedQueuedJob;
@@ -157,6 +158,9 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expect(attempt == .started);
         const claimed = attempt.started;
         try std.testing.expectEqual(grant.generation, claimed.lease_term);
+        const token = claimed.lease_token orelse return error.MissingWorkToken;
+        try std.testing.expectEqual(try first.workAuthority().acquire(), token);
+        try std.testing.expectError(error.NotLeader, first.persistence().compareExchange("documents/agents:research:bare", null, "{}", token.generation));
         const prefix = (try store.latestCheckpoint(group) orelse return error.MissingCheckpoint).commit_index;
 
         // Pause an authorized mutation immediately after checking its prefix.
@@ -176,6 +180,13 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         generation = returned.generation;
         try std.testing.expectEqual(grant.node, returned.node);
         try std.testing.expect(returned.generation > successor.generation);
+        try std.testing.expectError(error.NotLeader, first.workAuthority().publish(
+            token,
+            "documents/agents:research:late",
+            null,
+            "{}",
+        ));
+        try worker.prepareReplicatedLeadership(returned.generation);
         try std.testing.expectError(error.NotLeader, worker.finish(work, claimed, terminal));
         try std.testing.expectEqual(null, try store.getJobState(work, group, "documents/delayed"));
         const row = try worker.load(work, id, "alice") orelse return error.MissingRunningJob;
@@ -191,7 +202,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expectEqual(generation, (try restored.owner() orelse return error.MissingRestoredOwner).generation);
         var worker = research.Store.init(a, .{});
         defer worker.deinit();
-        try worker.attachReplicated(restored.persistence());
+        try worker.attachReplicatedWithAuthority(restored.persistence(), restored.workAuthority());
         try worker.prepareReplicatedLeadership(generation);
         // The native due index retains the old lease deadline across handoff.
         // A request for the known job can reclaim it immediately by generation.
@@ -212,7 +223,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         const last = try b.claim(generation);
         var observer = research.Store.init(a, .{});
         defer observer.deinit();
-        try observer.attachReplicated(b.persistence());
+        try observer.attachReplicatedWithAuthority(b.persistence(), b.workAuthority());
         try observer.prepareReplicatedLeadership(last.generation);
         const loaded = try observer.load(work, id, "alice") orelse return error.MissingRecoveredJob;
         try std.testing.expect(loaded.state == .succeeded);
@@ -271,4 +282,72 @@ test "QuePaxa HTTP membership cut revokes inherited worker grants on a retained 
     try std.testing.expectError(error.NotLeader, second.persistence().compareExchange(key, &hash, done, grant.generation));
     try std.testing.expect(try second.persistence().compareExchange(key, &hash, done, current.generation));
     try std.testing.expectEqualStrings(done, (try second.persistence().get(work, key)) orelse return error.MissingJob);
+}
+
+test "QuePaxa HTTP metadata equal generations in different incarnations reject a delayed worker" {
+    const jobs = antfly.metadata.quepaxa_jobs;
+    const Group = jobs.Group(@import("http_cluster.zig").Group);
+    var old: Cluster = undefined;
+    try old.initWithApplication(41, jobs.fenced_application_id);
+    defer old.deinit();
+    var fresh: Cluster = undefined;
+    try fresh.initWithApplication(41, jobs.fenced_application_id);
+    defer fresh.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = arena.allocator();
+    const path = try std.fmt.allocPrint(work, ".zig-cache/tmp/{s}/jobs", .{old.dir.sub_path});
+    const fork = try std.fmt.allocPrint(work, ".zig-cache/tmp/{s}/jobs", .{fresh.dir.sub_path});
+    var old_store = try MetadataStore.init(a, .{ .root_dir = path });
+    defer old_store.deinit();
+    var fresh_store = try MetadataStore.init(a, .{ .root_dir = fork });
+    defer fresh_store.deinit();
+    var one = try Group.init(&old.peers[0], &old_store);
+    var two = try Group.init(&fresh.peers[0], &fresh_store);
+    try one.provisionIncarnation("00000000000000000000000000000001".*);
+    try two.provisionIncarnation("00000000000000000000000000000002".*);
+    try std.testing.expectError(error.ConflictingIncarnation, two.provisionIncarnation("00000000000000000000000000000001".*));
+    try std.testing.expectEqual(try one.claim(0), try two.claim(0));
+    const original = try one.workAuthority().acquire();
+    const replacement = try two.workAuthority().acquire();
+    const key = "documents/agents:research:same";
+    const row = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    try std.testing.expectError(error.NotLeader, two.workAuthority().publish(original, key, null, row));
+    var wrong = replacement;
+    wrong.engine = .raft;
+    try std.testing.expectError(error.NotLeader, two.workAuthority().publish(wrong, key, null, row));
+    try std.testing.expectEqual(null, try fresh_store.getJobState(work, 41, key));
+    // Restore the exact running row under the new identity. Its attempt,
+    // owner, lease term and deadline all still match the paused worker.
+    const research = antfly.public_api.research_jobs;
+    var before = research.Store.init(a, .{});
+    defer before.deinit();
+    try before.attachReplicatedWithAuthority(one.persistence(), one.workAuthority());
+    try before.prepareReplicatedLeadership(original.generation);
+    a.free(try before.createDelegated(a, "same", "alice", "question", "{}", null, .{ .principal = "api-key:1", .username = "alice", .instance = "00", .tables = &.{"docs"} }));
+    const claimed = (try before.begin(work, "same", "alice", std.time.ms_per_day)).?.started;
+    const running = (try one.persistence().get(work, key)).?;
+    try std.testing.expect(try two.workAuthority().publish(replacement, key, null, running));
+    var after = research.Store.init(a, .{});
+    defer after.deinit();
+    try after.attachReplicatedWithAuthority(two.persistence(), two.workAuthority());
+    try after.prepareReplicatedLeadership(replacement.generation);
+    const large = try work.alloc(u8, 300 * 1024);
+    @memset(large, 'x');
+    large[0] = '"';
+    large[large.len - 1] = '"';
+    const outcome: research.Outcome = .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = large };
+    try std.testing.expectError(error.NotLeader, after.checkpoint(work, claimed, outcome, 1));
+    try std.testing.expectError(error.NotLeader, after.finish(work, claimed, outcome));
+    var compact: [43]u8 = undefined;
+    const encoded = std.base64.url_safe_no_pad.Encoder.encode(&compact, &antfly.metadata.job_state.digest(large));
+    const chunk = try std.fmt.allocPrint(work, "{s}:{s}:0", .{ key, encoded });
+    try std.testing.expectEqual(null, try two.persistence().get(work, chunk));
+    try std.testing.expectEqualStrings(running, (try two.persistence().get(work, key)).?);
+    const reclaimed = (try after.begin(work, "same", "alice", std.time.ms_per_day)).?.started;
+    try std.testing.expectEqual(replacement, reclaimed.lease_token.?);
+    try std.testing.expectEqual(claimed.attempt + 1, reclaimed.attempt);
+    _ = try after.finish(work, reclaimed, outcome);
+    try std.testing.expect((try two.persistence().get(work, chunk)) != null);
+    try std.testing.expectEqualStrings(large, (try after.load(work, "same", "alice")).?.result.?);
 }

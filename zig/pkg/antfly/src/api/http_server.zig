@@ -5578,11 +5578,12 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn attachReplicatedRestoreJobStore(self: *ApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
+        const authority = try persistence.workAuthority();
         try self.restore_job_store.attachReplicated(persistence);
         if (persistence.job_state.valid()) {
             try self.document_job_store.attachReplicated(persistence.job_state);
-            try self.research_job_store.attachReplicated(persistence.job_state);
-            try self.retrieval_job_store.attachReplicated(persistence.job_state);
+            try self.research_job_store.attachReplicatedWithAuthority(persistence.job_state, authority);
+            try self.retrieval_job_store.attachReplicatedWithAuthority(persistence.job_state, authority);
         }
     }
 

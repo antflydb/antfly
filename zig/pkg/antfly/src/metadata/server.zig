@@ -1170,6 +1170,7 @@ const MetadataAdminMux = struct {
 
 fn metadataRestoreJobPersistence(svc: *service.MetadataHttpService) restore_jobs.ReplicatedPersistence {
     return restore_jobs.ReplicatedPersistence.fromLocal(svc, .{
+        .work_authority = .{ .acquire = metadataJobAcquire, .publish = metadataJobPublish },
         .job_state = .{ .get = metadataJobStateGet, .scan = metadataJobStateScan, .cas = metadataJobStateCas },
         .delete_matching = metadataRestoreJobDeleteMatching,
         .create = metadataRestoreJobCreate,
@@ -2477,14 +2478,23 @@ fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u
 }
 fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    if (@import("job_state.zig").isDeletion(key, value)) {
-        // Decoder admission refuses the proposal until every voter decodes it.
-        _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(.{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected orelse return false } }, term);
-        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-        const remaining = try store.getJobState(svc.alloc, svc.metadata_group_id, key);
-        defer if (remaining) |bytes| svc.alloc.free(bytes);
-        return remaining == null;
-    }
+    if (@import("job_state.zig").isAgentStateKey(key)) return error.NotLeader;
+    return metadataJobCas(svc, key, expected, value, term, null);
+}
+
+fn metadataJobAcquire(ptr: *anyopaque) !@import("job_state.zig").WorkToken {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return svc.acquireJobWork();
+}
+
+fn metadataJobPublish(ptr: *anyopaque, token: @import("job_state.zig").WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+    const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+    return metadataJobCas(svc, key, expected, value, token.generation, token);
+}
+
+fn metadataJobCas(svc: *service.MetadataHttpService, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64, token: ?@import("job_state.zig").WorkToken) !bool {
+    const deletion = @import("job_state.zig").isDeletion(key, value);
+    if (deletion and expected == null) return false;
     if (expected == null and std.mem.startsWith(u8, key, "documents/")) {
         var scratch = std.heap.ArenaAllocator.init(svc.alloc);
         defer scratch.deinit();
@@ -2494,11 +2504,15 @@ fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, 
         defer if (existing) |bytes| svc.alloc.free(bytes);
         if (existing == null and @import("job_state.zig").active(state) and try current.getJobOwnerCount(svc.alloc, svc.metadata_group_id, state.owner) >= @import("job_state.zig").max_active_per_owner) return error.TooManyActiveJobs;
     }
-    _ = try svc.proposeTransitionCommandAndWaitAppliedInTerm(.{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } }, term);
+    const command: metadata_storage.TransitionCommand = if (deletion)
+        .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
+    else
+        .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
+    _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
+    const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
     defer svc.alloc.free(current);
-    return std.mem.eql(u8, current, value);
+    return !deletion and std.mem.eql(u8, current, value);
 }
 
 test "metadata SQL session routing uses issuer IDs and orchestration endpoints" {
@@ -2516,4 +2530,124 @@ test "metadata SQL session routing uses issuer IDs and orchestration endpoints" 
     const uri = (try session_router.nodeBaseUri(std.testing.allocator, 1)).?;
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqualStrings("http://metadata-0:12377", uri);
+}
+
+test "Raft metadata agent job rejects a paused worker after leadership returns" {
+    const runtime = @import("runtime.zig");
+    const research = @import("../api/research_jobs.zig");
+    const progress = @import("../raft/runtime_loop.zig").ManagedProgressDriver;
+    const clock = @import("antfly_platform").clock.Clock.real();
+    const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var endpoints: [3]runtime.MetadataClusterPeer = undefined;
+    var reservations: [3]?std.Io.net.Server = @splat(null);
+    defer for (&reservations) |*entry| if (entry.*) |*listener| listener.deinit(std.testing.io);
+    // Reserve all admin addresses until the corresponding real server binds.
+    for (&endpoints, &reservations, 1..) |*peer, *entry, node| {
+        entry.* = try (std.Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(std.testing.io, .{});
+        peer.* = .{ .node_id = node, .raft_url = "", .orchestration_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{entry.*.?.socket.address.getPort()}) };
+    }
+    var servers: [3]runtime.Server = undefined;
+    var opened: usize = 0;
+    defer for (servers[0..opened]) |*server| server.deinit();
+    for (&servers, &endpoints, &reservations) |*server, *peer, *entry| {
+        const admin_port = entry.*.?.socket.address.getPort();
+        entry.*.?.deinit(std.testing.io);
+        entry.* = null;
+        const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/authority-{d}", .{ tmp.sub_path, peer.node_id });
+        server.* = try runtime.Server.init(alloc, .{
+            .local_node_id = peer.node_id,
+            .metadata_group_id = group,
+            .metadata_cluster_peers = &endpoints,
+            .replica_root_dir = root,
+            .replica_catalog_path = try std.fmt.allocPrint(a, "{s}/catalog", .{root}),
+            .snapshot_root_dir = try std.fmt.allocPrint(a, "{s}/snapshots", .{root}),
+            .admin_bind_port = admin_port,
+            .observe_local_replica_root = false,
+        });
+        opened += 1;
+        try server.start();
+        peer.raft_url = try server.baseUri(a);
+    }
+    var drivers: [3]progress = undefined;
+    var active: usize = 0;
+    defer for (drivers[0..active]) |*driver| driver.deinit();
+    for (&servers, &drivers, endpoints) |*server, *driver, peer| {
+        try server.bootstrapCluster(group, peer.node_id, &endpoints);
+        driver.* = progress.init(std.testing.io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
+        try driver.start();
+        active += 1;
+    }
+    const Election = struct {
+        fn wait(svc: *service.MetadataHttpService, after: u64) !u64 {
+            for (0..1000) |_| {
+                if (svc.localMetadataLeadershipTerm()) |term| if (term > after) return term;
+                @import("antfly_platform").clock.Clock.real().sleepMs(10);
+            }
+            return error.ElectionTimedOut;
+        }
+        fn transfer(svc: *service.MetadataHttpService, target: u64) !void {
+            svc.runtime_mutex.lockUncancelable(std.Options.debug_io);
+            defer svc.runtime_mutex.unlock(std.Options.debug_io);
+            try svc.raft.host.http_host.transferLeader(svc.metadata_group_id, target);
+        }
+    };
+    const first = servers[0].server.svc;
+    const other = servers[1].server.svc;
+    try first.campaignMetadataGroup();
+    const first_term = try Election.wait(first, 0);
+    _ = try first.proposeTransitionCommandAndWaitAppliedInTerm(.{ .initialize_metadata_incarnation = "0123456789abcdef0123456789abcdef".* }, first_term);
+    for (&servers) |*server| {
+        for (0..500) |_| {
+            if (try server.server.svc.metadataIncarnation() != null) break;
+            clock.sleepMs(10);
+        } else return error.MissingMetadataIncarnation;
+    }
+    _ = try first.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").job_state_delete_version);
+    const binding = metadataRestoreJobPersistence(first);
+    const authority = (try binding.workAuthority()).?;
+    const public_server = servers[0].server.owned_public_http_server orelse return error.MissingPublicApiServer;
+    const worker = &public_server.research_job_store;
+    try std.testing.expect(worker.work_authority != null);
+    try std.testing.expect(public_server.retrieval_job_store.work_authority != null);
+    try worker.prepareReplicatedLeadership(first_term);
+    const id = "paused-raft";
+    alloc.free(try worker.createDelegated(alloc, id, "alice", "question", "{}", null, .{ .principal = "api-key:1", .username = "alice", .instance = "00", .tables = &.{"docs"} }));
+    const claimed = (try worker.begin(a, id, "alice", std.time.ms_per_day)).?.started;
+    const token = claimed.lease_token orelse return error.MissingWorkToken;
+    try std.testing.expectEqual(try authority.acquire(), token);
+    const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const key = "documents/agents:research:late";
+    try std.testing.expectError(error.NotLeader, binding.job_state.compareExchange(key, null, value, first_term));
+    try Election.transfer(first, 2);
+    const other_term = try Election.wait(other, first_term);
+    const next = (try metadataRestoreJobPersistence(other).workAuthority()).?;
+    try std.testing.expectEqual(other_term, (try next.acquire()).generation);
+    try std.testing.expectError(error.NotLeader, next.publish(token, key, null, value));
+    try Election.transfer(other, 1);
+    const returned = try Election.wait(first, other_term);
+    try worker.prepareReplicatedLeadership(returned);
+    const current = try authority.acquire();
+    try std.testing.expect(current.node == token.node and current.generation > token.generation);
+    const outcome: research.Outcome = .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = "\"stale\"" };
+    try std.testing.expectError(error.NotLeader, worker.finish(a, claimed, outcome));
+    try std.testing.expectError(error.NotLeader, authority.publish(token, key, null, value));
+    var wrong = current;
+    wrong.incarnation = "00000000000000000000000000000002".*;
+    try std.testing.expectError(error.NotLeader, authority.publish(wrong, key, null, value));
+    wrong = current;
+    wrong.engine = .quepaxa;
+    try std.testing.expectError(error.NotLeader, authority.publish(wrong, key, null, value));
+    try std.testing.expectEqual(null, try binding.job_state.get(a, key));
+    const stored = (try worker.load(a, id, "alice")).?;
+    try std.testing.expect(stored.state == .running and stored.result == null);
+    const renewed = (try worker.begin(a, id, "alice", std.time.ms_per_day)).?.started;
+    try std.testing.expectEqual(current, renewed.lease_token.?);
+    _ = try worker.finish(a, renewed, .{ .state = .succeeded, .phase = "done", .request = renewed.request, .result = "\"current\"" });
+    try std.testing.expectEqualStrings("\"current\"", (try worker.load(a, id, "alice")).?.result.?);
 }
