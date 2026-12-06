@@ -4046,7 +4046,7 @@ pub const PinnedStoreSnapshot = union(enum) {
     pub fn artifactVersion(self: *const PinnedStoreSnapshot) u32 {
         return switch (self.*) {
             .logical => logical_store_artifact_version,
-            .lsm => 1,
+            .lsm => |*checkpoint| checkpoint.artifactVersion(),
         };
     }
 };

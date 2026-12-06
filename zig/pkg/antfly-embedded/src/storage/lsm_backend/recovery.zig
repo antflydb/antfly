@@ -139,7 +139,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             for (loaded_runs.items) |*run| run.deinit(allocator);
             loaded_runs.deinit(allocator);
         }
-        const loaded = try repository_mod.loadManifestWithRecoveryState(
+        const loaded = try repository_mod.loadManifestWithProtection(
             backend.storage.?,
             allocator,
             backend.root_dir.?,
@@ -148,6 +148,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             &loaded_runs,
             &backend.obsolete_paths,
             if (@hasField(BackendType, "recovered_manifest")) &backend.recovered_manifest else null,
+            if (@hasField(@TypeOf(backend.options), "wal_protection")) backend.options.wal_protection else null,
         );
         try compaction_mod.appendOwnedRuns(&backend.runs, allocator, &loaded_runs);
         break :blk loaded;

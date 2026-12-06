@@ -230,6 +230,12 @@ fn emptyForEnrollment(storage: storage_io.Storage, allocator: Allocator, dir: []
 /// clean up or replay anything. The protected index survives WAL reset and
 /// fences older readers that only understand the fixed-size legacy control.
 pub fn admitProtection(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection, create: bool) !void {
+    _ = try admitForOpen(storage, allocator, root_dir, protection, if (create) .create else .read);
+}
+
+pub const OpenMode = enum { read, write_existing, create };
+
+pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection, mode: OpenMode) !enum { journal, standalone } {
     const marker_path = try std.fs.path.join(allocator, &.{ root_dir, "wal.protection" });
     defer allocator.free(marker_path);
     const marker_size: ?u64 = storage.fileSize(marker_path) catch |err| switch (err) {
@@ -247,8 +253,9 @@ pub fn admitProtection(storage: storage_io.Storage, allocator: Allocator, root_d
     }
     const current = readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
         error.FileNotFound => {
-            const key = protection orelse return;
-            if (!create) return error.LsmWalProtectionMissing;
+            const restored_cut = try @import("wal_checkpoint.zig").verifyIfPresent(storage, allocator, root_dir, protection, mode != .read);
+            const key = protection orelse return .journal;
+            if (mode != .create and !restored_cut) return error.LsmWalProtectionMissing;
             const legacy = try legacyPathAlloc(allocator, root_dir);
             defer allocator.free(legacy);
             const legacy_size: ?u64 = storage.fileSize(legacy) catch |e| switch (e) {
@@ -260,16 +267,21 @@ pub fn admitProtection(storage: storage_io.Storage, allocator: Allocator, root_d
             defer allocator.free(dir);
             if (!try emptyForEnrollment(storage, allocator, dir, marker_size != null))
                 return if (marker_size != null) error.LsmWalProtectionMissing else error.LsmWalMigrationRequired;
+            if (mode == .read) {
+                if (marker_size != null) return error.LsmWalProtectionMissing;
+                return .standalone;
+            }
             try storage.createDirPath(dir);
             try storage.syncParentAbsolute(dir);
             if (marker_size == null) try replaceFileAtomically(storage, allocator, marker_path, &key.indexTag(0, 0));
             try writeBoundCurrentSegment(storage, allocator, root_dir, 1, 0, key);
-            return;
+            return .journal;
         },
         else => return err,
     };
     try current.verify(protection);
     if (current.tag != null and marker_size == null) return error.LsmWalProtectionMissing;
+    return .journal;
 }
 
 pub fn pathAlloc(allocator: Allocator, root_dir: []const u8) ![]u8 {
@@ -1922,7 +1934,10 @@ fn readBoundCurrentSegment(storage: storage_io.Storage, allocator: Allocator, ro
 
 fn readVerifiedCurrentIfPresent(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection) !CurrentSegment {
     const current = readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| {
-        if (err == error.FileNotFound and protection != null) return error.LsmWalProtectionMissing;
+        if (err == error.FileNotFound and protection != null) {
+            if (try admitForOpen(storage, allocator, root_dir, protection, .read) == .standalone) return error.FileNotFound;
+            return error.LsmWalProtectionMissing;
+        }
         return err;
     };
     try current.verify(protection);

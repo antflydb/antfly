@@ -2081,7 +2081,8 @@ pub const Backend = struct {
 
     pub fn admitWalProtection(self: *Backend) !void {
         if (self.options.wal_protection != null and !self.options.wal_enabled) return error.LsmWalDisabled;
-        try wal_mod.admitProtection(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, !self.options.backend.read_only and self.options.backend.create_if_missing);
+        const mode: wal_mod.OpenMode = if (self.options.backend.read_only) .read else if (self.options.backend.create_if_missing) .create else .write_existing;
+        _ = try wal_mod.admitForOpen(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, mode);
     }
 
     pub fn prepareWalOperationLockFile(self: *Backend) !void {
@@ -2283,6 +2284,23 @@ pub const Backend = struct {
         run_paths: [][]u8,
         run_sizes: []u64,
 
+        pub fn artifactVersion(self: *const NativeCheckpoint) u32 {
+            return if (std.mem.startsWith(u8, self.manifest_bytes, @import("lsm_backend/wal_checkpoint.zig").magic)) 2 else 1;
+        }
+
+        /// Bind the empty WAL of a restored fork to its own store identity.
+        /// The caller owns this pin exclusively until it is handed to a
+        /// transport. No run bytes or live source files are changed.
+        pub fn rebindRestoredWal(self: *NativeCheckpoint, source: *const WalProtection, destination: *const WalProtection) !void {
+            const checkpoint = @import("lsm_backend/wal_checkpoint.zig");
+            const plain = try checkpoint.open(self.allocator, source, self.manifest_bytes);
+            defer self.allocator.free(plain);
+            defer std.crypto.secureZero(u8, plain);
+            const replacement = try checkpoint.seal(self.allocator, destination, plain);
+            self.allocator.free(self.manifest_bytes);
+            self.manifest_bytes = replacement;
+        }
+
         /// Persist the retained generation using immutable file links. Unlike
         /// process-local run refs, this tree survives owner restart and GC.
         pub fn seal(self: *const NativeCheckpoint, io: std.Io, destination_root: []const u8, cancellation: CancellationToken) !u64 {
@@ -2395,7 +2413,13 @@ pub const Backend = struct {
         // obsolete-file history. Restores need no journal suffix or old SSTs.
         const export_runs = try self.runs.project(self.allocator);
         defer self.allocator.free(export_runs);
-        const manifest_bytes = try repository_mod.encodeManifestAlloc(self.allocator, self.next_run_id, export_runs, &.{});
+        const manifest_bytes = manifest: {
+            const plain = try repository_mod.encodeManifestAlloc(self.allocator, self.next_run_id, export_runs, &.{});
+            const scope = self.options.wal_protection orelse break :manifest plain;
+            defer self.allocator.free(plain);
+            defer std.crypto.secureZero(u8, plain);
+            break :manifest try @import("lsm_backend/wal_checkpoint.zig").seal(self.allocator, scope, plain);
+        };
         errdefer self.allocator.free(manifest_bytes);
         const run_ids = try self.allocator.alloc(u64, self.runs.count());
         errdefer self.allocator.free(run_ids);
@@ -11680,6 +11704,95 @@ fn implementationTests() type {
             var read = try cold.beginRead();
             defer read.abort();
             try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
+        }
+
+        test "lsm wal protected standalone checkpoint restores a scoped writer and a read-only cut" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            const source = try std.fs.path.join(a, &.{ root, "source" });
+            defer a.free(source);
+            var scope = WalProtection.initForStore(io, &@splat(0x42), @splat(1));
+            defer scope.deinit();
+            var other = WalProtection.initForStore(io, &@splat(0x42), @splat(2));
+            defer other.deinit();
+            var source_db = try Backend.open(a, source, .{ .wal_protection = &scope });
+            defer source_db.close();
+            {
+                var write = try source_db.beginWrite();
+                defer write.abort();
+                try write.put(.{}, "private-checkpoint-bound", "before backup");
+                try write.commit();
+            }
+            var checkpoint = try source_db.pinNativeCheckpoint();
+            defer checkpoint.deinit();
+            try std.testing.expect(std.mem.startsWith(u8, checkpoint.manifest_bytes, @import("lsm_backend/wal_checkpoint.zig").magic));
+            try std.testing.expect(std.mem.indexOf(u8, checkpoint.manifest_bytes, "private-checkpoint-bound") == null);
+            for ([_][]const u8{ "copy", "linked", "fork" }, 0..) |name, i| {
+                const fork = i == 2;
+                const key = if (fork) &other else &scope;
+                const wrong = if (fork) &scope else &other;
+                if (fork) {
+                    try std.testing.expectError(error.AuthenticationFailed, checkpoint.rebindRestoredWal(&other, &scope));
+                    try checkpoint.rebindRestoredWal(&scope, &other);
+                }
+                const dest = try std.fs.path.join(a, &.{ root, name });
+                defer a.free(dest);
+                if (i != 1) {
+                    _ = try checkpoint.materialize(io, dest, .none);
+                } else {
+                    _ = try checkpoint.seal(io, dest, .none);
+                }
+                const marker = try std.fs.path.join(a, &.{ dest, "wal.protection" });
+                defer a.free(marker);
+                const manifest = try std.fs.path.join(a, &.{ dest, "manifest.bin" });
+                defer a.free(manifest);
+                try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, dest, .{}));
+                try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, dest, .{ .wal_protection = wrong }));
+                {
+                    var file = try std.Io.Dir.cwd().openFile(io, manifest, .{ .mode = .read_write });
+                    defer file.close(io);
+                    try file.writePositionalAll(io, "X", 0);
+                    try std.testing.expectError(error.InvalidManifest, Backend.open(a, dest, .{ .wal_protection = key }));
+                    try file.writePositionalAll(io, checkpoint.manifest_bytes[0..1], 0);
+                    const last = checkpoint.manifest_bytes.len - 1;
+                    try file.writePositionalAll(io, &.{checkpoint.manifest_bytes[last] ^ 1}, last);
+                    try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, dest, .{ .wal_protection = key }));
+                    try file.writePositionalAll(io, checkpoint.manifest_bytes[last..], last);
+                }
+                {
+                    var db = try Backend.open(a, dest, .{ .backend = .{ .read_only = true, .create_if_missing = false }, .wal_protection = key });
+                    defer db.close();
+                    var txn = try db.beginRead();
+                    defer txn.abort();
+                    try std.testing.expectEqualStrings("before backup", try txn.get(.{}, "private-checkpoint-bound"));
+                }
+                try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, marker, .{}));
+                const options: Options = .{ .backend = .{ .create_if_missing = false }, .wal_protection = key };
+                {
+                    var db = try Backend.open(a, dest, options);
+                    defer db.abandonAfterCrash();
+                    var txn = try db.beginWrite();
+                    defer txn.abort();
+                    try txn.put(.{}, "restored", "after-checkpoint-private-value");
+                    try txn.commit();
+                }
+                const log = try std.fs.path.join(a, &.{ dest, "wal", "00000000000000000001.log" });
+                defer a.free(log);
+                const bytes = try std.Io.Dir.cwd().readFileAlloc(io, log, a, .limited(65536));
+                defer a.free(bytes);
+                try std.testing.expect(bytes.len > 0 and std.mem.indexOf(u8, bytes, "after-checkpoint-private-value") == null);
+                try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, dest, .{}));
+                var db = try Backend.open(a, dest, options);
+                defer db.close();
+                var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("after-checkpoint-private-value", try txn.get(.{}, "restored"));
+                try std.testing.expectEqualStrings("before backup", try txn.get(.{}, "private-checkpoint-bound"));
+            }
         }
 
         test "lsm wal writer reopen preserves an unsupported directory generation" {

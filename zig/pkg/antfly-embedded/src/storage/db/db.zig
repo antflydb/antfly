@@ -27093,7 +27093,12 @@ pub const DB = struct {
         if (std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint")) {
             const primary = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ root, db_core.primary_lsm_checkpoint_directory_name });
             defer self.alloc.free(primary);
-            var backend = try @import("../lsm_backend.zig").Backend.open(self.alloc, primary, .{ .backend = .{ .read_only = true }, .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io) });
+            const primary_owner = if (opened.parsed.value.primary.artifact_version == 2) self.core.primary_store_owner.lsmBackend() else null;
+            var backend = try @import("../lsm_backend.zig").Backend.open(self.alloc, primary, .{
+                .backend = .{ .read_only = true },
+                .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io),
+                .wal_protection = if (primary_owner) |owner| owner.options.wal_protection else null,
+            });
             defer backend.close();
             var store = try docstore_mod.DocStore.openRuntime(self.alloc, try backend.runtimeStore(self.alloc, .{ .name = "docs" }));
             defer store.close();
@@ -29063,10 +29068,21 @@ pub const DB = struct {
             std.mem.eql(u8, manifest.primary.artifact_format, "antfly-lsm-checkpoint")
         else
             false;
-        if (physical_primary) switch (opts.primary_backend) {
-            .lsm => {},
-            else => return error.UnsupportedBackupFormat,
-        };
+        if (physical_primary) {
+            if (opts.primary_backend != .lsm) return error.UnsupportedBackupFormat;
+            const protected = native_manifest.?.primary.artifact_version == 2;
+            if (protected and opts.primary_backend.lsm.wal_protection == null) return error.LsmWalKeyRequired;
+            const manifest_path = try std.fs.path.join(alloc, &.{ path, "manifest.bin" });
+            defer alloc.free(manifest_path);
+            const io = shared_io orelse return error.BackendRuntimeIoUnavailable;
+            const file = try std.Io.Dir.cwd().openFile(io, manifest_path, .{});
+            defer file.close(io);
+            const magic = @import("../lsm_backend/wal_checkpoint.zig").magic;
+            var prefix: [magic.len]u8 = undefined;
+            const count = try file.readPositionalAll(io, &prefix, 0);
+            if (count != prefix.len or protected != std.mem.eql(u8, &prefix, magic))
+                return error.InvalidNativeBackupManifest;
+        }
 
         var opened_primary = try openPrimaryStore(alloc, path, .{
             .map_size = opts.map_size,
@@ -29434,7 +29450,13 @@ pub const DB = struct {
         var native_generation = try native_backup.validateAndMaterializeWithCancellation(alloc, io, snapshot_root, path, cancellation);
         defer if (native_generation) |*manifest| manifest.deinit();
         if (native_generation) |*manifest| {
-            if (std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint")) source_opts.primary_backend = .{ .lsm = .{} };
+            if (std.mem.eql(u8, manifest.value().primary.artifact_format, "antfly-lsm-checkpoint")) {
+                // The decoder owns fresh local storage and still needs the
+                // caller's WAL scope to authenticate a protected native cut.
+                source_opts.primary_backend = .{ .lsm = .{
+                    .wal_protection = if (opts.primary_backend == .lsm) opts.primary_backend.lsm.wal_protection else null,
+                } };
+            }
         }
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, source_opts, null, io, cancellation, if (native_generation) |*manifest| manifest.value() else null, .{ .identity_preserving = expected_namespace });
         source_opts.open_mode = .query_readonly;
@@ -101504,6 +101526,11 @@ test "db directory primary WAL protects document and relational values across re
         primary.flush_threshold = 1 << 20;
         const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
         const marker = "private-primary-wal-value-8cb3";
+        const snapshots = try std.fmt.allocPrint(a, "{s}.snapshots", .{directory.path()});
+        defer a.free(snapshots);
+        defer std.Io.Dir.cwd().deleteTree(std.testing.io, snapshots) catch {};
+        const snapshot = try std.fs.path.join(a, &.{ snapshots, "wal-cut" });
+        defer a.free(snapshot);
         {
             var db = try DB.open(a, directory.path(), options);
             defer db.close();
@@ -101521,10 +101548,47 @@ test "db directory primary WAL protects document and relational values across re
             try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, raw[4..6], .little));
             try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
             try std.testing.expect(std.mem.indexOf(u8, raw, "wal-secret-row") == null);
+            _ = try db.snapshotNative("wal-cut");
         }
         var no_key = options;
         no_key.primary_backend.lsm.wal_protection = null;
         try std.testing.expectError(error.LsmWalKeyRequired, DB.open(a, directory.path(), no_key));
+        var restored_dir = try TestDirectory.init("restored-primary-wal");
+        defer restored_dir.cleanup();
+        const inventory_path = try std.fs.path.join(a, &.{ snapshot, native_backup.manifest_file_name });
+        defer a.free(inventory_path);
+        const inventory = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, inventory_path, a, .limited(native_backup.max_manifest_bytes));
+        defer a.free(inventory);
+        var decoded_inventory = try native_backup.parseManifestBytes(a, inventory);
+        defer decoded_inventory.deinit();
+        try std.testing.expectEqual(@as(u32, 2), decoded_inventory.value().primary.artifact_version);
+        for ([_]bool{ false, true }) |authorized| {
+            var transition = try generation_lifecycle.beginProcessExclusive(restored_dir.path());
+            defer transition.deinit();
+            var stage = try transition.beginStaging();
+            defer stage.deinit();
+            const restore = DB.restoreSnapshotToDeferredRuntimeRepairWithIo(&stage, a, std.testing.io, snapshot, stage.path(), if (authorized) options else no_key, .{
+                .backup_id = "wal-cut",
+                .location = "local",
+                .artifact_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                .snapshot_path = "wal-cut",
+                .group_id = 73,
+            });
+            if (authorized) {
+                try restore;
+                _ = try stage.publish();
+            } else try std.testing.expectError(error.LsmWalKeyRequired, restore);
+        }
+        try std.testing.expectError(error.LsmWalKeyRequired, DB.open(a, restored_dir.path(), no_key));
+        {
+            var restored = try DB.open(a, restored_dir.path(), options);
+            defer restored.close();
+            const row = (try restored.get(a, "wal-secret-row")) orelse return error.TestUnexpectedResult;
+            defer a.free(row);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(marker, parsed.value.object.get("value").?.string);
+        }
         var reopened = try DB.open(a, directory.path(), options);
         defer reopened.close();
         const row = (try reopened.get(a, "wal-secret-row")) orelse return error.TestUnexpectedResult;

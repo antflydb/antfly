@@ -1,0 +1,105 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Standalone native checkpoint manifests carry the source store's WAL scope.
+//! All checkpoint transports already preserve manifest.bin byte-for-byte.
+const std = @import("std");
+const Protection = @import("wal_cipher.zig").Protection;
+const Storage = @import("storage_io.zig").Storage;
+const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
+
+pub const magic = "AFWLCK01";
+pub const max_manifest_bytes = 128 * 1024 * 1024;
+const nonce_end = magic.len + Aead.nonce_length;
+const header_len = nonce_end + 32;
+const overhead = header_len + Aead.tag_length;
+const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
+
+fn checkpointKey(scope: *const Protection) [32]u8 {
+    return scope.controlTag("antfly/directory-wal/standalone-checkpoint-key/v1", "");
+}
+
+pub fn seal(allocator: std.mem.Allocator, scope: *const Protection, plain: []const u8) ![]u8 {
+    if (plain.len > max_manifest_bytes - overhead) return error.FileTooBig;
+    const bytes = try allocator.alloc(u8, overhead + plain.len);
+    errdefer allocator.free(bytes);
+    @memcpy(bytes[0..magic.len], magic);
+    const nonce = bytes[magic.len..][0..Aead.nonce_length];
+    try scope.io.randomSecure(nonce);
+    bytes[nonce_end..header_len].* = scope.controlTag(header_domain, bytes[0..nonce_end]);
+    var key = checkpointKey(scope);
+    defer std.crypto.secureZero(u8, &key);
+    Aead.encrypt(bytes[header_len..][0..plain.len], bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length], plain, bytes[0..header_len], nonce.*, key);
+    return bytes;
+}
+
+pub fn open(allocator: std.mem.Allocator, protection: ?*const Protection, bytes: []const u8) ![]u8 {
+    const scope = protection orelse return error.LsmWalKeyRequired;
+    if (bytes.len < overhead or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidManifest;
+    const plain = try allocator.alloc(u8, bytes.len - overhead);
+    errdefer allocator.free(plain);
+    try decrypt(scope, bytes, plain);
+    return plain;
+}
+
+fn decrypt(scope: *const Protection, bytes: []const u8, plain: []u8) !void {
+    var key = checkpointKey(scope);
+    defer std.crypto.secureZero(u8, &key);
+    try Aead.decrypt(plain, bytes[header_len..][0..plain.len], bytes[bytes.len - Aead.tag_length ..][0..Aead.tag_length].*, bytes[0..header_len], bytes[magic.len..][0..Aead.nonce_length].*, key);
+}
+
+/// A restored standalone cut has no mutable log. Verify the retained bytes
+/// before authorizing initialization of its new WAL under the supplied key.
+pub fn verifyIfPresent(storage: Storage, allocator: std.mem.Allocator, root: []const u8, protection: ?*const Protection, verify_body: bool) !bool {
+    const path = try std.fs.path.join(allocator, &.{ root, "manifest.bin" });
+    defer allocator.free(path);
+    var prefix: [header_len]u8 = undefined;
+    const n = storage.readFileRangeAtMostInto(allocator, path, 0, &prefix) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return err,
+    };
+    if (!std.mem.startsWith(u8, prefix[0..n], magic)) {
+        if (verify_body and protection != null) {
+            // Never enroll a new WAL over a damaged or future checkpoint.
+            // An absent manifest is valid for a brand new database.
+            if (n == 0) {
+                _ = storage.fileSize(path) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => return false,
+                    else => return err,
+                };
+            }
+            const manifest = @import("../lsm/manifest.zig");
+            for ([_][]const u8{ manifest.magic, manifest.journal_magic, @import("manifest_set.zig").magic }) |known| {
+                if (std.mem.startsWith(u8, prefix[0..n], known)) return false;
+            }
+            return error.InvalidManifest;
+        }
+        return false;
+    }
+    const scope = protection orelse return error.LsmWalKeyRequired;
+    if (n != header_len) return error.InvalidManifest;
+    const expected = scope.controlTag(header_domain, prefix[0..nonce_end]);
+    if (!std.crypto.timing_safe.eql([32]u8, expected, prefix[nonce_end..].*)) return error.AuthenticationFailed;
+    // Opening the manifest authenticates its entire body. Later read-only WAL
+    // probes need just the scope proof and the absence of mutable logs.
+    if (!verify_body) return true;
+    const bytes = try storage.readFileAlloc(allocator, path, max_manifest_bytes);
+    defer allocator.free(bytes);
+    if (bytes.len < overhead or !std.mem.eql(u8, &prefix, bytes[0..header_len])) return error.InvalidManifest;
+    const body = bytes[header_len .. bytes.len - Aead.tag_length];
+    defer std.crypto.secureZero(u8, body);
+    try decrypt(scope, bytes, body);
+    return true;
+}

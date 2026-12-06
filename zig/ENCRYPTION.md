@@ -367,6 +367,39 @@ initial checkpoint covering zero segments. An unsigned checkpoint claiming
 retired segments from an earlier draft requires a verified migration. A reader
 without support for the signed checkpoint cannot open that checkpoint format.
 
+A protected directory's standalone native checkpoint seals its manifest with
+XChaCha20-Poly1305 under a distinct key derived from the WAL scope. This
+covers the exported run list and its key bounds. Each capture uses a fresh
+nonce. Copying the checkpoint or sealing it with hard links retains the same
+manifest bytes. Opening the cut requires the original table key and store ID.
+A read-only open authenticates the manifest and checks that the cut has no
+mutable log. The first writable open authenticates the manifest before it
+creates the restored WAL's key verifier and segment index. Protected native
+backup inventories declare primary artifact version 2. Ordinary physical
+checkpoints retain version 1. Restore checks the declared version against
+the installed manifest header before opening the primary.
+[Native backup inventory](pkg/antfly-embedded/src/storage/db/native_backup.zig)
+
+For a replacement of the same store, the checkpoint carries its existing WAL
+scope. For a fork, the owner can call `NativeCheckpoint.rebindRestoredWal`
+on the pin before transport, supplying both source and destination scopes.
+The operation authenticates the original manifest and seals it for the new
+writer. It does not rewrite run files. These checkpoint rules apply to WAL
+protection. Run contents, live manifest metadata and other files in a native
+backup still need encrypted storage. The catalog must provision a new scope
+for each independently writable replica. An authenticated complete older cut
+can still be replayed without an independently trusted generation record.
+[Checkpoint format](pkg/antfly-embedded/src/storage/lsm_backend/wal_checkpoint.zig)
+
+On macOS arm64 the database regression captured and restored a document
+table and a relational table with the native staged restore API. The
+unkeyed attempt failed before publication. The source-pin regression
+reopened a sealed relational cut after a simulated crash and verified the
+portable copy. Native backend tests additionally exercised hard links,
+copied files, a separately keyed fork, and recovery of the fork's first
+committed WAL write. [Database restore test](pkg/antfly-embedded/src/storage/db/db.zig)
+· [Source-pin test](pkg/antfly-embedded/src/storage/db/source_pin.zig)
+
 The protected changefeed publishes its segment number, next sequence and
 committed byte offset together in an authenticated replay index. Readers
 consume only the published extent. On retry the writer discards any bytes

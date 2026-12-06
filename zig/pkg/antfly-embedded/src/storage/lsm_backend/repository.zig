@@ -30,7 +30,8 @@ pub const manifest_set = @import("manifest_set.zig");
 pub const ObsoleteLedger = @import("obsolete_ledger.zig").Ledger;
 
 const max_run_file_read_bytes = 512 * 1024 * 1024;
-const max_manifest_read_bytes = 128 * 1024 * 1024;
+const wal_checkpoint = @import("wal_checkpoint.zig");
+const max_manifest_read_bytes = wal_checkpoint.max_manifest_bytes;
 const table_write_buffer_size = 256 * 1024;
 const table_builder_accounting_step_bytes: u64 = 64 * 1024;
 
@@ -411,6 +412,20 @@ pub fn loadManifestWithRecoveryState(
     obsolete_paths: anytype,
     recovery: ?*?@import("manifest_replay.zig").RecoveryState,
 ) !bool {
+    return loadManifestWithProtection(storage, allocator, root_dir, manifest_backing, next_run_id, runs, obsolete_paths, recovery, null);
+}
+
+pub fn loadManifestWithProtection(
+    storage: storage_io.Storage,
+    allocator: Allocator,
+    root_dir: []const u8,
+    manifest_backing: *?[]u8,
+    next_run_id: *u64,
+    runs: *std.ArrayListUnmanaged(Run),
+    obsolete_paths: anytype,
+    recovery: ?*?@import("manifest_replay.zig").RecoveryState,
+    protection: ?*const @import("wal_cipher.zig").Protection,
+) !bool {
     const manifest_path = try joinPath(allocator, root_dir, "manifest.bin");
     defer allocator.free(manifest_path);
 
@@ -459,7 +474,7 @@ pub fn loadManifestWithRecoveryState(
     }
 
     var manifest_file_high_water: u64 = 0;
-    const raw_manifest = readManifestWithHighWater(storage, allocator, root_dir, &manifest_file_high_water) catch |err| switch (err) {
+    var raw_manifest = readManifestWithHighWater(storage, allocator, root_dir, &manifest_file_high_water) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => {
             logReadFileFailure(storage, manifest_path, max_manifest_read_bytes, "loadManifestIfPresentWithStorage", err);
@@ -468,6 +483,11 @@ pub fn loadManifestWithRecoveryState(
     };
     var raw_manifest_owned = true;
     errdefer if (raw_manifest_owned) allocator.free(raw_manifest);
+    if (std.mem.startsWith(u8, raw_manifest, wal_checkpoint.magic)) {
+        const plain = try wal_checkpoint.open(allocator, protection, raw_manifest);
+        allocator.free(raw_manifest);
+        raw_manifest = plain;
+    }
     var decoded = try lsm_manifest.decodeBorrowedOwnedAlloc(allocator, raw_manifest);
     raw_manifest_owned = false;
     defer decoded.deinit(allocator);
