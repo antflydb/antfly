@@ -1,0 +1,79 @@
+{
+  "device": "Glowworm GB10",
+  "bank": "blk.0.ffn_gate_up_exps.weight",
+  "method": "Three rotating trials read one warm file range. Mapped controls allocated a fresh device bank and copied in 32 MiB chunks from a private, sequential file mapping. The fenced arm synchronized after each chunk. The managed arm read the file range into a new CUDA managed allocation with preadv. Timed first GPU read was a device-to-device copy of the whole bank. After timing, every device byte was read back and SHA-256 checked against the GGUF. These curves do not include full model admission, execution or teardown.",
+  "runs": [
+    {
+      "rep": 0,
+      "arm": "mapped_fenced",
+      "bytes": 1015021568,
+      "load_ms": 7641.44305896759,
+      "first_gpu_copy_ms": 9.367557048797607,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 0,
+      "arm": "mapped_bulk",
+      "bytes": 1015021568,
+      "load_ms": 7518.535554885864,
+      "first_gpu_copy_ms": 9.385427951812744,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 0,
+      "arm": "managed_pread",
+      "bytes": 1015021568,
+      "load_ms": 198.92504787445068,
+      "first_gpu_copy_ms": 9.177462100982666,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 1,
+      "arm": "mapped_bulk",
+      "bytes": 1015021568,
+      "load_ms": 7360.791069984436,
+      "first_gpu_copy_ms": 9.393364906311035,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 1,
+      "arm": "managed_pread",
+      "bytes": 1015021568,
+      "load_ms": 199.40027689933777,
+      "first_gpu_copy_ms": 9.16016697883606,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 1,
+      "arm": "mapped_fenced",
+      "bytes": 1015021568,
+      "load_ms": 7625.413360118866,
+      "first_gpu_copy_ms": 9.408947944641113,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 2,
+      "arm": "managed_pread",
+      "bytes": 1015021568,
+      "load_ms": 198.95299983024597,
+      "first_gpu_copy_ms": 9.169350147247314,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 2,
+      "arm": "mapped_fenced",
+      "bytes": 1015021568,
+      "load_ms": 7446.2432980537415,
+      "first_gpu_copy_ms": 9.39792513847351,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    },
+    {
+      "rep": 2,
+      "arm": "mapped_bulk",
+      "bytes": 1015021568,
+      "load_ms": 7440.359613895416,
+      "first_gpu_copy_ms": 9.391493082046509,
+      "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+    }
+  ]
+}

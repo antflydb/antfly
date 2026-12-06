@@ -728,25 +728,24 @@ pub fn addStandaloneExecutable(b: *std.Build, graph: Graph, target: std.Build.Re
     // unstripped A CLI completed cleanly under a 24 GiB declaration. Its
     // displayed MaxRSS is rounded, so use that declared upper bound rather
     // than inventing byte precision; 25% headroom gives exactly 30 GiB.
-    const measured_all_accelerators_arm_macos = !options.strip and optimize == .fast and
-        options.enable_cuda and options.enable_metal and options.enable_pjrt and target.query.isNative() and
+    const native_metal_arm_macos = !options.strip and optimize == .fast and options.enable_metal and target.query.isNative() and
         b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
         target.result.os.tag == .macos and target.result.cpu.arch == .aarch64;
+    const measured_all_accelerators_arm_macos = native_metal_arm_macos and options.enable_cuda and options.enable_pjrt;
+    // Wolfspider's standalone Metal-only build peaked at 24,442,224,640 bytes.
+    const measured_metal_arm_macos = native_metal_arm_macos and !options.enable_cuda and !options.enable_pjrt;
     // Two unstripped CUDA-only GB10 builds of the default GNU baseline CLI
     // peaked at 28,989,366,272 and 28,329,730,048 bytes on the pinned compiler.
     const default_arm_linux: std.Target.Query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu };
     const measured_cuda_arm_linux = !options.strip and optimize == .fast and options.enable_cuda and
         !options.enable_metal and !options.enable_pjrt and b.graph.host.result.os.tag == .linux and
         b.graph.host.result.cpu.arch == .aarch64 and b.graph.host.result.abi == .gnu and target.query.eql(default_arm_linux);
-    const default_compile_memory_mb: usize = if (measured_cuda_arm_linux) measuredCompileMemoryMiB(28_989_366_272) catch unreachable else if (measured_all_accelerators_arm_macos) 30720 else if (measured_cuda_pjrt_arm_linux) |profile| profile.cli_mib else if (darwin_linux_release) 14976 else if (native_linux_release) 12800 else if (target.result.os.tag == .macos) 14 * 1024 else 7 * 1024;
+    const default_compile_memory_mb: usize = if (measured_cuda_arm_linux) measuredCompileMemoryMiB(28_989_366_272) catch unreachable else if (measured_metal_arm_macos) measuredCompileMemoryMiB(24_442_224_640) catch unreachable else if (measured_all_accelerators_arm_macos) 30720 else if (measured_cuda_pjrt_arm_linux) |profile| profile.cli_mib else if (darwin_linux_release) 14976 else if (native_linux_release) 12800 else if (target.result.os.tag == .macos) 14 * 1024 else 7 * 1024;
     const compile_memory_mb = b.option(usize, "inference-compile-memory-mb", "Declared standalone inference compiler memory bound in MiB") orelse
         default_compile_memory_mb;
     if (compile_memory_mb == 0) @panic("inference compiler memory bound must be positive");
     const exe = b.addExecutable(.{
         .name = "antfly-inference-dev",
-        // The F32 Metal ReleaseFast CLI measured 12.7 GiB during compilation.
-        // Match the inference-test headroom so the scheduler admits this
-        // measured build rather than rejecting its completed artifact.
         .max_rss = std.math.mul(usize, compile_memory_mb, 1024 * 1024) catch @panic("inference compiler memory bound overflows"),
         .root_module = b.createModule(.{
             .root_source_file = b.path(pathJoin(b, inference_root, "src/main.zig")),

@@ -2113,6 +2113,7 @@ typedef struct termite_metal_decode_runtime {
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
     BOOL grouped_flash_prefill;
+    BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
     BOOL a4b_concurrent_hazard_enabled;
     BOOL a4b_concurrent_ffn_scope_active;
@@ -10556,7 +10557,7 @@ static NSString *termite_metal_shader_source(void) {
            "        " ANTFLY_MSL_MATRIX_4X2_MMA("TERMITE_FOR_UNROLL", "simdgroup_barrier(mem_flags::mem_none); ", "lsma", "lsmb", "mc", "4") "\n"
            "    }\n"
            "    if ((!Unrolled || r0 + NR0 <= int(p.out_dim)) && (!Tail || r1 + NR1 <= int(p.rows))) { device float *C = output + uint(r1) * p.out_dim + uint(r0) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * p.out_dim; " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "C", "p.out_dim") " }\n"
-           "    else { threadgroup_barrier(mem_flags::mem_threadgroup); threadgroup float *temp_str = ((threadgroup float *)shmem) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * uint(NR0); " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "temp_str", "uint(NR0)") " threadgroup_barrier(mem_flags::mem_threadgroup); if (sgitg == 0) { for (int j = int(tiitg); j < int(nr1); j += NR1) { device float *D = output + uint(r1 + j) * p.out_dim + uint(r0); threadgroup float *C = ((threadgroup float *)shmem) + uint(j) * uint(NR0); for (uint i = 0u; i < uint(Unrolled ? nr0 : NR0); ++i) D[i] = C[i]; } } }\n"
+           "    else { threadgroup_barrier(mem_flags::mem_threadgroup); threadgroup float *temp_str = ((threadgroup float *)shmem) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * uint(NR0); " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "temp_str", "uint(NR0)") " threadgroup_barrier(mem_flags::mem_threadgroup); const uint columns = uint(Unrolled ? nr0 : NR0); for (uint index = uint(tiitg); index < uint(nr1) * columns; index += 128u) { const uint row = index / columns, col = index % columns; output[(uint(r1) + row) * p.out_dim + uint(r0) + col] = ((threadgroup float *)shmem)[row * uint(NR0) + col]; } }\n"
            "}\n"
            // tile-codegen:begin quant_metal.q4_0_mm_sg.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_unrolled) "\n"
@@ -23249,6 +23250,7 @@ static int termite_metal_decode_runtime_prepare_planned_dense_linear_accesses(
 static bool termite_metal_should_coalesce_planned_compute_encoder(termite_metal_decode_runtime *runtime) {
     return runtime != NULL &&
         runtime->active_frame_cb != nil &&
+        !(runtime->separate_prefill_encoders && runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_PREFILL) &&
         termite_metal_coalesce_planned_compute_encoders_enabled();
 }
 
@@ -23799,6 +23801,7 @@ int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *r
         }
     }
     runtime->grouped_flash_prefill = enable != 0;
+    runtime->separate_prefill_encoders = enable != 0 && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS"));
     return 0;
 }
 
@@ -74644,6 +74647,9 @@ int termite_metal_decode_runtime_set_active_frame_regime(
     if (runtime->active_frame_cb == nil) return -2;
     if (regime > TERMITE_METAL_FRAME_REGIME_DECODE) return -3;
     if (runtime->active_frame_regime == regime) return 0;
+    if (runtime->separate_prefill_encoders && regime == TERMITE_METAL_FRAME_REGIME_PREFILL &&
+        runtime->active_planned_compute_encoder != nil)
+        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
     if (!runtime->stage_timing.enabled || !runtime->stage_timing.supported) {
         runtime->active_frame_regime = regime;
         return 0;

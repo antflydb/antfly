@@ -1,0 +1,924 @@
+{
+  "backend": "Metal, Wolfspider-built focused executable executed on local Mac",
+  "reference": "Upstream BF16 MPS tower and projector on the same Mac, actual PNG and distinct decoded frames. Every 127th valid coefficient sampled. Stage capture reproduced full uninstrumented projector rows exactly.",
+  "runs": {
+    "invoice": {
+      "stage_oracle_sha256": "3b23edbc6845892b09f80cf9f8c7f3f26ac57267bf68730e538d832c9672932d",
+      "stages": {
+        "embeddings": {
+          "count": 5987,
+          "different_words": 5528,
+          "relative_l2": 0.07484369406645547,
+          "max_abs": 2.0625
+        },
+        "layer0_attention_mixed": {
+          "count": 22043,
+          "different_words": 3665,
+          "relative_l2": 0.0018138624329845992,
+          "max_abs": 0.03515625
+        },
+        "layer0_attn_k_linear": {
+          "count": 22043,
+          "different_words": 16,
+          "relative_l2": 6.698886471708124e-05,
+          "max_abs": 0.015625
+        },
+        "layer0_attn_k_normalized": {
+          "count": 22043,
+          "different_words": 22043,
+          "relative_l2": 0.0016498533366933815,
+          "max_abs": 0.007695198059082031
+        },
+        "layer0_attn_k_operand": {
+          "count": 22043,
+          "different_words": 5758,
+          "relative_l2": 0.0029358660689256222,
+          "max_abs": 0.015625
+        },
+        "layer0_attn_norm": {
+          "count": 22043,
+          "different_words": 22041,
+          "relative_l2": 0.0015041788570014103,
+          "max_abs": 0.025709152221679688
+        },
+        "layer0_attn_out": {
+          "count": 22043,
+          "different_words": 7237,
+          "relative_l2": 0.0015321313551883951,
+          "max_abs": 0.125
+        },
+        "layer0_attn_q_linear": {
+          "count": 22043,
+          "different_words": 14,
+          "relative_l2": 0.00022557254590120673,
+          "max_abs": 0.0625
+        },
+        "layer0_attn_q_normalized": {
+          "count": 22043,
+          "different_words": 22043,
+          "relative_l2": 0.0017201449110870776,
+          "max_abs": 0.021279573440551758
+        },
+        "layer0_attn_q_operand": {
+          "count": 22043,
+          "different_words": 5816,
+          "relative_l2": 0.003085928014822374,
+          "max_abs": 0.046875
+        },
+        "layer0_attn_residual": {
+          "count": 22043,
+          "different_words": 8658,
+          "relative_l2": 0.001988454611841315,
+          "max_abs": 0.25
+        },
+        "layer0_attn_v_linear": {
+          "count": 22043,
+          "different_words": 16,
+          "relative_l2": 8.10241557950121e-05,
+          "max_abs": 0.015625
+        },
+        "layer0_attn_v_normalized": {
+          "count": 22043,
+          "different_words": 22041,
+          "relative_l2": 0.0016270260806876434,
+          "max_abs": 0.030971527099609375
+        },
+        "layer0_attn_v_operand": {
+          "count": 22043,
+          "different_words": 22041,
+          "relative_l2": 0.0016270260806876434,
+          "max_abs": 0.030971527099609375
+        },
+        "layer0_ffn_gate": {
+          "count": 82353,
+          "different_words": 36311,
+          "relative_l2": 0.002960627033054478,
+          "max_abs": 0.0625
+        },
+        "layer0_ffn_gated": {
+          "count": 82353,
+          "different_words": 56458,
+          "relative_l2": 0.003827396275197749,
+          "max_abs": 0.5
+        },
+        "layer0_ffn_norm": {
+          "count": 22043,
+          "different_words": 22043,
+          "relative_l2": 0.0029844532824714444,
+          "max_abs": 0.04178476333618164
+        },
+        "layer0_ffn_out": {
+          "count": 22043,
+          "different_words": 13590,
+          "relative_l2": 0.002644367187424956,
+          "max_abs": 0.25
+        },
+        "layer0_ffn_up": {
+          "count": 82353,
+          "different_words": 49375,
+          "relative_l2": 0.002920048104543513,
+          "max_abs": 0.03125
+        },
+        "layer_0": {
+          "count": 22043,
+          "different_words": 12900,
+          "relative_l2": 0.0024181452150520352,
+          "max_abs": 0.25
+        },
+        "layer_1": {
+          "count": 22043,
+          "different_words": 16636,
+          "relative_l2": 0.0030369666835099282,
+          "max_abs": 1.0
+        },
+        "layer_10": {
+          "count": 22043,
+          "different_words": 19436,
+          "relative_l2": 0.0035482988430849314,
+          "max_abs": 4.0
+        },
+        "layer_11": {
+          "count": 22043,
+          "different_words": 19549,
+          "relative_l2": 0.003197633115688409,
+          "max_abs": 4.0
+        },
+        "layer_12": {
+          "count": 22043,
+          "different_words": 19561,
+          "relative_l2": 0.0039821675207056045,
+          "max_abs": 8.0
+        },
+        "layer_13": {
+          "count": 22043,
+          "different_words": 19704,
+          "relative_l2": 0.004261547956611446,
+          "max_abs": 8.0
+        },
+        "layer_14": {
+          "count": 22043,
+          "different_words": 19698,
+          "relative_l2": 0.004810491824208097,
+          "max_abs": 8.0
+        },
+        "layer_15": {
+          "count": 22043,
+          "different_words": 19804,
+          "relative_l2": 0.005275464110072999,
+          "max_abs": 8.0
+        },
+        "layer_16": {
+          "count": 22043,
+          "different_words": 19847,
+          "relative_l2": 0.005417212248019227,
+          "max_abs": 8.0
+        },
+        "layer_17": {
+          "count": 22043,
+          "different_words": 19995,
+          "relative_l2": 0.006186031838981706,
+          "max_abs": 16.0
+        },
+        "layer_18": {
+          "count": 22043,
+          "different_words": 19979,
+          "relative_l2": 0.006642298679419987,
+          "max_abs": 16.0
+        },
+        "layer_19": {
+          "count": 22043,
+          "different_words": 19994,
+          "relative_l2": 0.00736568651409492,
+          "max_abs": 16.0
+        },
+        "layer_2": {
+          "count": 22043,
+          "different_words": 18081,
+          "relative_l2": 0.0037163175850208523,
+          "max_abs": 2.0
+        },
+        "layer_20": {
+          "count": 22043,
+          "different_words": 20015,
+          "relative_l2": 0.008278242913356977,
+          "max_abs": 16.0
+        },
+        "layer_21": {
+          "count": 22043,
+          "different_words": 20089,
+          "relative_l2": 0.010108908495243166,
+          "max_abs": 24.0
+        },
+        "layer_22": {
+          "count": 22043,
+          "different_words": 20061,
+          "relative_l2": 0.01190629512443603,
+          "max_abs": 24.0
+        },
+        "layer_23": {
+          "count": 22043,
+          "different_words": 20214,
+          "relative_l2": 0.016518469072390615,
+          "max_abs": 32.0
+        },
+        "layer_24": {
+          "count": 22043,
+          "different_words": 20264,
+          "relative_l2": 0.02134169456243007,
+          "max_abs": 32.0
+        },
+        "layer_25": {
+          "count": 22043,
+          "different_words": 20487,
+          "relative_l2": 0.02814929349398001,
+          "max_abs": 48.0
+        },
+        "layer_26": {
+          "count": 22043,
+          "different_words": 20825,
+          "relative_l2": 0.06468130566808257,
+          "max_abs": 152.75
+        },
+        "layer_3": {
+          "count": 22043,
+          "different_words": 18357,
+          "relative_l2": 0.0035669542089259705,
+          "max_abs": 2.0
+        },
+        "layer_4": {
+          "count": 22043,
+          "different_words": 18451,
+          "relative_l2": 0.003605726192476688,
+          "max_abs": 2.0
+        },
+        "layer_5": {
+          "count": 22043,
+          "different_words": 18551,
+          "relative_l2": 0.004346324586854433,
+          "max_abs": 2.0
+        },
+        "layer_6": {
+          "count": 22043,
+          "different_words": 18893,
+          "relative_l2": 0.0038438702094136606,
+          "max_abs": 2.0
+        },
+        "layer_7": {
+          "count": 22043,
+          "different_words": 19199,
+          "relative_l2": 0.003726625441105887,
+          "max_abs": 4.0
+        },
+        "layer_8": {
+          "count": 22043,
+          "different_words": 19226,
+          "relative_l2": 0.004129638088417663,
+          "max_abs": 4.0
+        },
+        "layer_9": {
+          "count": 22043,
+          "different_words": 19390,
+          "relative_l2": 0.004014743432651112,
+          "max_abs": 4.0
+        },
+        "linear": {
+          "count": 22043,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "normalized_pooled": {
+          "count": 2450,
+          "different_words": 2450,
+          "relative_l2": 0.09149539361677972,
+          "max_abs": 1.8821203708648682
+        },
+        "positioned": {
+          "count": 22043,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "standardized": {
+          "count": 2450,
+          "different_words": 2248,
+          "relative_l2": 0.06667160513330939,
+          "max_abs": 1.0703125
+        }
+      },
+      "missing_native_stages": []
+    },
+    "forward": {
+      "stage_oracle_sha256": "fb299e959c5023432cb6420f35cc318e0204924bd01385968b7ad015eea88287",
+      "stages": {
+        "embeddings": {
+          "count": 5677,
+          "different_words": 5471,
+          "relative_l2": 0.09526257828944236,
+          "max_abs": 1.4375
+        },
+        "layer0_attention_mixed": {
+          "count": 20900,
+          "different_words": 2968,
+          "relative_l2": 0.0016545648662277966,
+          "max_abs": 0.03125
+        },
+        "layer0_attn_k_linear": {
+          "count": 20900,
+          "different_words": 19,
+          "relative_l2": 7.08350818573759e-05,
+          "max_abs": 0.015625
+        },
+        "layer0_attn_k_normalized": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016145427811623256,
+          "max_abs": 0.007700920104980469
+        },
+        "layer0_attn_k_operand": {
+          "count": 20900,
+          "different_words": 5473,
+          "relative_l2": 0.002922479022256621,
+          "max_abs": 0.015625
+        },
+        "layer0_attn_norm": {
+          "count": 20900,
+          "different_words": 20896,
+          "relative_l2": 0.0017049269901481788,
+          "max_abs": 0.045318603515625
+        },
+        "layer0_attn_out": {
+          "count": 20900,
+          "different_words": 6953,
+          "relative_l2": 0.0016585838133189022,
+          "max_abs": 0.125
+        },
+        "layer0_attn_q_linear": {
+          "count": 20900,
+          "different_words": 13,
+          "relative_l2": 3.332462813681728e-05,
+          "max_abs": 0.0078125
+        },
+        "layer0_attn_q_normalized": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016774012159104714,
+          "max_abs": 0.015569210052490234
+        },
+        "layer0_attn_q_operand": {
+          "count": 20900,
+          "different_words": 5226,
+          "relative_l2": 0.003019069523686332,
+          "max_abs": 0.046875
+        },
+        "layer0_attn_residual": {
+          "count": 20900,
+          "different_words": 7404,
+          "relative_l2": 0.001736187887718958,
+          "max_abs": 0.125
+        },
+        "layer0_attn_v_linear": {
+          "count": 20900,
+          "different_words": 21,
+          "relative_l2": 2.9569338712845567e-05,
+          "max_abs": 0.0078125
+        },
+        "layer0_attn_v_normalized": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016353135615069935,
+          "max_abs": 0.01557302474975586
+        },
+        "layer0_attn_v_operand": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016353135615069935,
+          "max_abs": 0.01557302474975586
+        },
+        "layer0_ffn_gate": {
+          "count": 78083,
+          "different_words": 42873,
+          "relative_l2": 0.003679333072729169,
+          "max_abs": 0.015625
+        },
+        "layer0_ffn_gated": {
+          "count": 78083,
+          "different_words": 54666,
+          "relative_l2": 0.005567461437678937,
+          "max_abs": 0.03125
+        },
+        "layer0_ffn_norm": {
+          "count": 20900,
+          "different_words": 20899,
+          "relative_l2": 0.003585138312176097,
+          "max_abs": 0.05949974060058594
+        },
+        "layer0_ffn_out": {
+          "count": 20900,
+          "different_words": 12352,
+          "relative_l2": 0.0030992710716866265,
+          "max_abs": 0.0625
+        },
+        "layer0_ffn_up": {
+          "count": 78083,
+          "different_words": 44905,
+          "relative_l2": 0.0035170322154079933,
+          "max_abs": 0.01953125
+        },
+        "layer_0": {
+          "count": 20900,
+          "different_words": 11170,
+          "relative_l2": 0.002344747786411509,
+          "max_abs": 0.25
+        },
+        "layer_1": {
+          "count": 20900,
+          "different_words": 14612,
+          "relative_l2": 0.0032956052091485362,
+          "max_abs": 1.0
+        },
+        "layer_10": {
+          "count": 20900,
+          "different_words": 18500,
+          "relative_l2": 0.003848482237385044,
+          "max_abs": 4.0
+        },
+        "layer_11": {
+          "count": 20900,
+          "different_words": 18821,
+          "relative_l2": 0.004292614048225675,
+          "max_abs": 8.0
+        },
+        "layer_12": {
+          "count": 20900,
+          "different_words": 19043,
+          "relative_l2": 0.004535386585215826,
+          "max_abs": 8.0
+        },
+        "layer_13": {
+          "count": 20900,
+          "different_words": 19237,
+          "relative_l2": 0.005853209692006743,
+          "max_abs": 12.0
+        },
+        "layer_14": {
+          "count": 20900,
+          "different_words": 19322,
+          "relative_l2": 0.007630277869024586,
+          "max_abs": 20.0
+        },
+        "layer_15": {
+          "count": 20900,
+          "different_words": 19435,
+          "relative_l2": 0.009197476599468382,
+          "max_abs": 24.0
+        },
+        "layer_16": {
+          "count": 20900,
+          "different_words": 19452,
+          "relative_l2": 0.011243896791495157,
+          "max_abs": 40.0
+        },
+        "layer_17": {
+          "count": 20900,
+          "different_words": 19519,
+          "relative_l2": 0.015420878495878334,
+          "max_abs": 72.0
+        },
+        "layer_18": {
+          "count": 20900,
+          "different_words": 19585,
+          "relative_l2": 0.01884588263663245,
+          "max_abs": 104.0
+        },
+        "layer_19": {
+          "count": 20900,
+          "different_words": 19502,
+          "relative_l2": 0.022753200930615478,
+          "max_abs": 136.0
+        },
+        "layer_2": {
+          "count": 20900,
+          "different_words": 16196,
+          "relative_l2": 0.003241840331712445,
+          "max_abs": 1.0
+        },
+        "layer_20": {
+          "count": 20900,
+          "different_words": 19537,
+          "relative_l2": 0.026964127772393313,
+          "max_abs": 168.0
+        },
+        "layer_21": {
+          "count": 20900,
+          "different_words": 19607,
+          "relative_l2": 0.02811221290371041,
+          "max_abs": 160.0
+        },
+        "layer_22": {
+          "count": 20900,
+          "different_words": 19651,
+          "relative_l2": 0.030356731266518035,
+          "max_abs": 152.0
+        },
+        "layer_23": {
+          "count": 20900,
+          "different_words": 19883,
+          "relative_l2": 0.03715997130468219,
+          "max_abs": 144.0
+        },
+        "layer_24": {
+          "count": 20900,
+          "different_words": 19879,
+          "relative_l2": 0.046411087721257675,
+          "max_abs": 144.0
+        },
+        "layer_25": {
+          "count": 20900,
+          "different_words": 20094,
+          "relative_l2": 0.056385985088171046,
+          "max_abs": 112.0
+        },
+        "layer_26": {
+          "count": 20900,
+          "different_words": 20207,
+          "relative_l2": 0.10077034586983674,
+          "max_abs": 152.0
+        },
+        "layer_3": {
+          "count": 20900,
+          "different_words": 16832,
+          "relative_l2": 0.003991978766563834,
+          "max_abs": 2.0
+        },
+        "layer_4": {
+          "count": 20900,
+          "different_words": 16604,
+          "relative_l2": 0.003529792735927953,
+          "max_abs": 2.0
+        },
+        "layer_5": {
+          "count": 20900,
+          "different_words": 16717,
+          "relative_l2": 0.003991273767583974,
+          "max_abs": 2.0
+        },
+        "layer_6": {
+          "count": 20900,
+          "different_words": 17073,
+          "relative_l2": 0.004165575024174158,
+          "max_abs": 2.0
+        },
+        "layer_7": {
+          "count": 20900,
+          "different_words": 17770,
+          "relative_l2": 0.003707996645617541,
+          "max_abs": 2.0
+        },
+        "layer_8": {
+          "count": 20900,
+          "different_words": 18070,
+          "relative_l2": 0.0037584465895039837,
+          "max_abs": 4.0
+        },
+        "layer_9": {
+          "count": 20900,
+          "different_words": 18220,
+          "relative_l2": 0.0037635225094129372,
+          "max_abs": 4.0
+        },
+        "linear": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "normalized_pooled": {
+          "count": 2323,
+          "different_words": 2323,
+          "relative_l2": 0.11121168233779508,
+          "max_abs": 0.7867761850357056
+        },
+        "positioned": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "standardized": {
+          "count": 2323,
+          "different_words": 2234,
+          "relative_l2": 0.09875058451969636,
+          "max_abs": 0.90625
+        }
+      },
+      "missing_native_stages": []
+    },
+    "reverse": {
+      "stage_oracle_sha256": "8dbfc02283e02804c6d732db25828b35817444d3f3f897e4657d915ae50ab8e6",
+      "stages": {
+        "embeddings": {
+          "count": 5677,
+          "different_words": 5453,
+          "relative_l2": 0.09408477511118685,
+          "max_abs": 1.55078125
+        },
+        "layer0_attention_mixed": {
+          "count": 20900,
+          "different_words": 2859,
+          "relative_l2": 0.0016248514506923876,
+          "max_abs": 0.03125
+        },
+        "layer0_attn_k_linear": {
+          "count": 20900,
+          "different_words": 16,
+          "relative_l2": 4.215673956845107e-05,
+          "max_abs": 0.0078125
+        },
+        "layer0_attn_k_normalized": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016137188724788464,
+          "max_abs": 0.007614612579345703
+        },
+        "layer0_attn_k_operand": {
+          "count": 20900,
+          "different_words": 5342,
+          "relative_l2": 0.0029964599310883144,
+          "max_abs": 0.015625
+        },
+        "layer0_attn_norm": {
+          "count": 20900,
+          "different_words": 20898,
+          "relative_l2": 0.00169253090645557,
+          "max_abs": 0.0454864501953125
+        },
+        "layer0_attn_out": {
+          "count": 20900,
+          "different_words": 6917,
+          "relative_l2": 0.0015692339825673543,
+          "max_abs": 0.125
+        },
+        "layer0_attn_q_linear": {
+          "count": 20900,
+          "different_words": 21,
+          "relative_l2": 0.00013379010310527012,
+          "max_abs": 0.03125
+        },
+        "layer0_attn_q_normalized": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.001674378075691843,
+          "max_abs": 0.015613555908203125
+        },
+        "layer0_attn_q_operand": {
+          "count": 20900,
+          "different_words": 5417,
+          "relative_l2": 0.0030133889276899367,
+          "max_abs": 0.03125
+        },
+        "layer0_attn_residual": {
+          "count": 20900,
+          "different_words": 7372,
+          "relative_l2": 0.0017081992602154023,
+          "max_abs": 0.125
+        },
+        "layer0_attn_v_linear": {
+          "count": 20900,
+          "different_words": 23,
+          "relative_l2": 2.6024032233149462e-05,
+          "max_abs": 0.00390625
+        },
+        "layer0_attn_v_normalized": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016445486463496492,
+          "max_abs": 0.015506744384765625
+        },
+        "layer0_attn_v_operand": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0016445486463496492,
+          "max_abs": 0.015506744384765625
+        },
+        "layer0_ffn_gate": {
+          "count": 78083,
+          "different_words": 43004,
+          "relative_l2": 0.003678198498687393,
+          "max_abs": 0.0078125
+        },
+        "layer0_ffn_gated": {
+          "count": 78083,
+          "different_words": 54664,
+          "relative_l2": 0.005179512442155591,
+          "max_abs": 0.03125
+        },
+        "layer0_ffn_norm": {
+          "count": 20900,
+          "different_words": 20900,
+          "relative_l2": 0.0035863729128393683,
+          "max_abs": 0.05924510955810547
+        },
+        "layer0_ffn_out": {
+          "count": 20900,
+          "different_words": 12478,
+          "relative_l2": 0.003204617979116828,
+          "max_abs": 0.0625
+        },
+        "layer0_ffn_up": {
+          "count": 78083,
+          "different_words": 44856,
+          "relative_l2": 0.0034567582673561545,
+          "max_abs": 0.015625
+        },
+        "layer_0": {
+          "count": 20900,
+          "different_words": 11140,
+          "relative_l2": 0.002249597483862777,
+          "max_abs": 0.25
+        },
+        "layer_1": {
+          "count": 20900,
+          "different_words": 14506,
+          "relative_l2": 0.003558487522194554,
+          "max_abs": 1.0
+        },
+        "layer_10": {
+          "count": 20900,
+          "different_words": 18471,
+          "relative_l2": 0.004284616183788229,
+          "max_abs": 8.0
+        },
+        "layer_11": {
+          "count": 20900,
+          "different_words": 18818,
+          "relative_l2": 0.005140795243767464,
+          "max_abs": 12.0
+        },
+        "layer_12": {
+          "count": 20900,
+          "different_words": 19095,
+          "relative_l2": 0.005367778062011344,
+          "max_abs": 12.0
+        },
+        "layer_13": {
+          "count": 20900,
+          "different_words": 19272,
+          "relative_l2": 0.005532170385835591,
+          "max_abs": 8.0
+        },
+        "layer_14": {
+          "count": 20900,
+          "different_words": 19331,
+          "relative_l2": 0.006659950315877864,
+          "max_abs": 8.0
+        },
+        "layer_15": {
+          "count": 20900,
+          "different_words": 19415,
+          "relative_l2": 0.008477150305301826,
+          "max_abs": 9.171875
+        },
+        "layer_16": {
+          "count": 20900,
+          "different_words": 19463,
+          "relative_l2": 0.010080768039915493,
+          "max_abs": 16.0
+        },
+        "layer_17": {
+          "count": 20900,
+          "different_words": 19458,
+          "relative_l2": 0.011712034514905207,
+          "max_abs": 20.0
+        },
+        "layer_18": {
+          "count": 20900,
+          "different_words": 19533,
+          "relative_l2": 0.013172175625577624,
+          "max_abs": 24.5625
+        },
+        "layer_19": {
+          "count": 20900,
+          "different_words": 19601,
+          "relative_l2": 0.015012770155033493,
+          "max_abs": 28.25
+        },
+        "layer_2": {
+          "count": 20900,
+          "different_words": 16094,
+          "relative_l2": 0.003313019559798692,
+          "max_abs": 1.0
+        },
+        "layer_20": {
+          "count": 20900,
+          "different_words": 19624,
+          "relative_l2": 0.017581776810101868,
+          "max_abs": 25.5157470703125
+        },
+        "layer_21": {
+          "count": 20900,
+          "different_words": 19671,
+          "relative_l2": 0.021283571526685925,
+          "max_abs": 28.125
+        },
+        "layer_22": {
+          "count": 20900,
+          "different_words": 19692,
+          "relative_l2": 0.025650378563337337,
+          "max_abs": 28.3125
+        },
+        "layer_23": {
+          "count": 20900,
+          "different_words": 19850,
+          "relative_l2": 0.03374204486931807,
+          "max_abs": 32.875
+        },
+        "layer_24": {
+          "count": 20900,
+          "different_words": 19884,
+          "relative_l2": 0.043094468666175514,
+          "max_abs": 49.3125
+        },
+        "layer_25": {
+          "count": 20900,
+          "different_words": 20062,
+          "relative_l2": 0.05453626639251391,
+          "max_abs": 74.5
+        },
+        "layer_26": {
+          "count": 20900,
+          "different_words": 20259,
+          "relative_l2": 0.09662188248843727,
+          "max_abs": 124.5
+        },
+        "layer_3": {
+          "count": 20900,
+          "different_words": 16737,
+          "relative_l2": 0.0038366916537182476,
+          "max_abs": 1.0
+        },
+        "layer_4": {
+          "count": 20900,
+          "different_words": 16672,
+          "relative_l2": 0.00339792222322975,
+          "max_abs": 1.0
+        },
+        "layer_5": {
+          "count": 20900,
+          "different_words": 16652,
+          "relative_l2": 0.003973878528745867,
+          "max_abs": 2.0
+        },
+        "layer_6": {
+          "count": 20900,
+          "different_words": 17104,
+          "relative_l2": 0.003447663712947408,
+          "max_abs": 2.0
+        },
+        "layer_7": {
+          "count": 20900,
+          "different_words": 17872,
+          "relative_l2": 0.003906390968688472,
+          "max_abs": 4.0
+        },
+        "layer_8": {
+          "count": 20900,
+          "different_words": 18058,
+          "relative_l2": 0.0044235867236115025,
+          "max_abs": 8.0
+        },
+        "layer_9": {
+          "count": 20900,
+          "different_words": 18165,
+          "relative_l2": 0.0043735257166016015,
+          "max_abs": 8.0
+        },
+        "linear": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "normalized_pooled": {
+          "count": 2323,
+          "different_words": 2323,
+          "relative_l2": 0.10946385768527765,
+          "max_abs": 0.9278675019741058
+        },
+        "positioned": {
+          "count": 20900,
+          "different_words": 0,
+          "relative_l2": 0.0,
+          "max_abs": 0.0
+        },
+        "standardized": {
+          "count": 2323,
+          "different_words": 2204,
+          "relative_l2": 0.09906273817421753,
+          "max_abs": 0.9169921875
+        }
+      },
+      "missing_native_stages": []
+    }
+  }
+}
