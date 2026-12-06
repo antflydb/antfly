@@ -1,0 +1,96 @@
+--- a/metal_kernels.m
++++ b/metal_kernels.m
+@@ -8826,7 +8826,52 @@
+            "}\n"
+            // tile-codegen:end expert.projection.direct.1 family
+            // tile-codegen:begin projection.direct.abi.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+-           TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(termite_q4_0_pair_linear, ", uint2 grid [[threads_per_grid]]") "\n"
++           "kernel void termite_q4_0_pair_linear(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant termite_metal_linear_params &p [[buffer(5)]], uint3 tid [[thread_position_in_grid]], uint3 grid [[threads_per_grid]], uint3 extent [[threads_per_threadgroup]], uint3 local [[thread_position_in_threadgroup]], uint3 group_id [[threadgroup_position_in_grid]], threadgroup float4 *tile [[threadgroup(0)]]) {" "\n"
++           "// 8 output columns x 16 prompt rows. Each 32-lane group stages four K blocks.\n"
++           "// Keep the four-row accumulation order, including the low/high pair boundaries.\n"
++           "if (extent.z == 2u) {\n"
++           "    uint column = group_id.x * 8u + local.x;\n"
++           "    uint team = local.y + 2u * local.z;\n"
++           "    uint r = group_id.y * 16u + 4u * team;\n"
++           "    uint safe_col = min(column, p.out_dim - 1u);\n"
++           "    float4 acc_a = 0.0f, acc_b = 0.0f;\n"
++           "    for (uint base = 0; base < p.row_blocks; base += 4u) {\n"
++           "        uint count = min(4u, p.row_blocks - base);\n"
++           "        for (uint block = 0; block < count; ++block) {\n"
++           "            uint off = (safe_col * p.row_blocks + base + block) * 18u;\n"
++           "            float da = float(as_type<half>(*reinterpret_cast<device const ushort *>(weight_a + off)));\n"
++           "            float db = float(as_type<half>(*reinterpret_cast<device const ushort *>(weight_b + off)));\n"
++           "            for (uint j = team * 4u; j < (team + 1u) * 4u; ++j) {\n"
++           "                uint qa = weight_a[off + 2u + j], qb = weight_b[off + 2u + j];\n"
++           "                tile[(block * 16u + j) * 8u + local.x] = float4(\n"
++           "                    da * float(int(qa & 15u) - 8), da * float(int(qa >> 4u) - 8),\n"
++           "                    db * float(int(qb & 15u) - 8), db * float(int(qb >> 4u) - 8));\n"
++           "            }\n"
++           "        }\n"
++           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++           "        for (uint block = 0; block < count; ++block) {\n"
++           "            const device float *x0 = input + min(r, p.rows-1u)*p.in_dim + (base+block)*32u;\n"
++           "            const device float *x1 = input + min(r+1u, p.rows-1u)*p.in_dim + (base+block)*32u;\n"
++           "            const device float *x2 = input + min(r+2u, p.rows-1u)*p.in_dim + (base+block)*32u;\n"
++           "            const device float *x3 = input + min(r+3u, p.rows-1u)*p.in_dim + (base+block)*32u;\n"
++           "            for (uint j = 0; j < 16u; ++j) {\n"
++           "                float4 weights = tile[(block * 16u + j) * 8u + local.x];\n"
++           "                float4 lo(x0[j],x1[j],x2[j],x3[j]), hi(x0[j+16],x1[j+16],x2[j+16],x3[j+16]);\n"
++           "                acc_a += lo * weights.x + hi * weights.y;\n"
++           "                acc_b += lo * weights.z + hi * weights.w;\n"
++           "            }\n"
++           "        }\n"
++           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
++           "    }\n"
++           "    if (column < p.out_dim) {\n"
++           "        for (uint i = 0; i < 4u && r+i < p.rows; ++i) {\n"
++           "            output_a[(r+i)*p.out_dim+column] = acc_a[i];\n"
++           "            output_b[(r+i)*p.out_dim+column] = acc_b[i];\n"
++           "        }\n"
++           "    }\n"
++           "    return;\n"
++           "}\n"
++
+            "    if (grid.y < p.rows) {\n"
+            "        const uint o = tid.x, r = 4u * tid.y;\n"
+            "        if (o >= p.out_dim || r >= p.rows) return;\n"
+@@ -27816,7 +27861,22 @@
+                 dispatch_rows = (dispatch_rows + 3) / 4;
+             }
+         }
+-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, dispatch_rows, 1), group);
++        const BOOL pair_q4 = pipeline == runtime->q4_0_pair_pipeline;
++        const BOOL tile = pair_q4 && descriptor->rows >= 64 &&
++            pipeline.maxTotalThreadsPerThreadgroup >= 32 &&
++            runtime->device.maxThreadgroupMemoryLength >= 8192 &&
++            termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_SCREEN_PAIRED_Q4_TILE"));
++        if (pair_q4) [encoder setThreadgroupMemoryLength:(tile ? 8192 : 16) atIndex:0];
++        if (pair_q4 && getenv("ANTFLY_METAL_TRACE_Q4_SHAPES"))
++            fprintf(stderr, "q4_pair_shape rows=%zu in=%zu out=%zu tiled=%d\n",
++                (size_t)descriptor->rows,(size_t)descriptor->in_dim,(size_t)descriptor->out_dim,(int)tile);
++        if (tile) {
++            antfly_metal_dispatch_threadgroups(encoder,
++                MTLSizeMake((descriptor->out_dim + 7) / 8, (descriptor->rows + 15) / 16, 1),
++                MTLSizeMake(8,2,2));
++        } else {
++            antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, dispatch_rows, 1), group);
++        }
+     } else {
+         const size_t total = descriptor->rows * descriptor->out_dim;
+         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(pipeline, total), 1, 1));
+@@ -49568,6 +49628,7 @@
+                 size_t run_end = run_start + 1;
+                 while (run_end < rows && expert_ids[run_end] == expert) run_end += 1;
+                 const size_t run_rows = run_end - run_start;
++                if (getenv("ANTFLY_METAL_TRACE_Q4_SHAPES")) fprintf(stderr, "q4_expert_run rows=%zu in=%zu out=%zu\n", run_rows,(size_t)in_dim,(size_t)out_dim);
+                 if (directory != nil && run_rows >= 9) {
+                     run_start = run_end;
+                     continue;
+@@ -49761,6 +49822,7 @@
+                 size_t run_end = run_start + 1;
+                 while (run_end < rows && expert_ids[run_end] == expert) run_end += 1;
+                 const size_t run_rows = run_end - run_start;
++                if (getenv("ANTFLY_METAL_TRACE_Q4_SHAPES")) fprintf(stderr, "q4_expert_run rows=%zu in=%zu out=%zu\n", run_rows,(size_t)in_dim,(size_t)out_dim);
+                 if (directory != nil && run_rows >= 9) {
+                     run_start = run_end;
+                     continue;

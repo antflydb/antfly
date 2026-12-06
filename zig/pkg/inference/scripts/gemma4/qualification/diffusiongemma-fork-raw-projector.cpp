@@ -64,7 +64,9 @@ int main(int argc, char **argv) try {
     }
     llama_backend_init();
     auto params = llama_model_default_params();
-    params.vocab_only = true;
+    // mtmd validates the decoder input width. Vocabulary-only loading skips
+    // the diffusion architecture metadata needed by llama_model_n_embd_inp.
+    params.n_gpu_layers = 0;
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(argv[1], params), llama_model_free);
     if (!model || llama_model_n_embd_inp(model.get()) != 2816)
