@@ -18,6 +18,12 @@ Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 v
 
 `receipt` reports the first index of an exact request only after all earlier slots have decisions. `applyOne` resumes at the application sink's durable index. Each entry records whether to execute, consume a duplicate, or reject reuse of a request ID with different content. The sink must atomically publish its state change, any cached client result, and the new applied index. The log stores payloads on disk and retains their locations, per-slot decisions and request history in memory.
 
+## Peer transport and application
+
+Antfly's optional `POST /quepaxa/v1/peer` endpoint mounts one fixed-membership group. Each versioned frame authenticates both endpoints, the slot and its contents with HMAC-SHA256 under a dedicated group key. Responses bind to the MAC of the exact request. The key is shared by trusted crash-fault replicas. Transport confidentiality and key provisioning belong to the host.
+
+`QuePaxaPeer` fans recorder requests out concurrently, installs decisions locally, and supports explicit announcement and pull-based catch-up. A caller can retry a bounded attempt with the same request ID. The host must drive dissemination, scheduling and client routing. `QuePaxaApply` feeds consecutive entries into Antfly's existing state-machine interface. Its cursor must reflect durable completion of every mounted apply delegate. The configuration number in a replayed entry is never an ownership token.
+
 ## Replacement qualification
 
 | Deliverable | Evidence required to advance |
@@ -30,14 +36,16 @@ Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 v
 
 The three- and five-voter WAL tests retain eight decided slots, discard all process memory, and restart a surviving majority with the preferred proposer unavailable. The survivors recover the original bytes in reverse slot order. Rejoining replicas install and reopen the same prefix with matching duplicate and conflict outcomes. A separate VOPR scenario runs 32 seeds with competing recovery proposals, a second replica restart, reordered learning, application and rejoin. It checks acknowledged values and application outcomes at every transition and exactly replays each trace. Its vote transitions complete one recorder round trip at a time. The single-slot scenario separately exercises arbitrary packet ordering.
 
-Production qualification still requires real transport and client routing, atomic application to Antfly's data and metadata engines, independent model checking, power-loss testing and deployment-scale measurements.
+The HTTP qualification uses three real loopback listeners and a separate Antfly WAL for each replica. It stops the preferred proposer after acknowledgment and before announcement. The two survivors recover that command and commit the next one. The test delivers decisions out of order, checks exact retries and conflicts, and requires a lone survivor to refuse a new commit. It reopens the third replica's WAL and shard projection between applications and checks the stored rows and cursor. Run this target where local TCP listeners are available.
+
+Production qualification still requires multi-group client routing, the native document and metadata apply paths, independent model checking, power-loss testing and deployment-scale measurements.
 
 ## Verification
 
 From `zig/`, run:
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test shard-consensus-bench -Doptimize=ReleaseSafe
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test shard-consensus-bench -Doptimize=ReleaseSafe
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

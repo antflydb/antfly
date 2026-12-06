@@ -74,6 +74,7 @@ pub const Runtime = struct {
         };
         try server.get(routes.Routes.health, httpx.Handler.bind(handler, Handler.proxy));
         try server.get(routes.Routes.capabilities, httpx.Handler.bind(handler, Handler.proxy));
+        try server.post(routes.Routes.quepaxa_peer, httpx.Handler.bind(handler, Handler.proxy));
         try server.post(routes.Routes.raft_batch, httpx.Handler.bind(handler, Handler.proxy));
         try server.post(routes.Routes.snapshot_upload ++ "/:snapshot_id", httpx.Handler.bind(handler, Handler.proxy));
         try server.get(routes.Routes.snapshot_fetch ++ "/:snapshot_id", httpx.Handler.bind(handler, Handler.proxy));

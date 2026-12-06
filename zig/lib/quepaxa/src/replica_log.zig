@@ -73,6 +73,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             disposition: enum { execute, duplicate, request_conflict },
             content: Content,
         };
+        pub const PeerProtocol = qp.wire.Protocol(voters);
+        pub const voter_count = voters;
+        pub const SlotId = qp.SlotId;
         pub const Proposal = Core.Proposer;
         pub const Request = Core.Request;
         pub const Reply = Core.Reply;

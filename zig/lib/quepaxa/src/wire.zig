@@ -1,0 +1,241 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const qp = @import("root.zig");
+
+const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+pub const Tag = [Mac.mac_length]u8;
+pub const request_tag: Tag = @splat(0);
+
+/// All integer fields have fixed widths. The authenticator covers the message
+/// kind, both endpoint identities, slot, request correlation and payload.
+/// HTTP retries may replay a request; every peer operation is idempotent.
+pub fn Protocol(comptime voters: usize) type {
+    const Q = qp.Slot(u256, voters);
+    return struct {
+        const envelope_size = 5 + 5 * 8 + 2 * Mac.mac_length;
+        const vote_payload_size = 16 + 37 * 3;
+        pub const vote_frame_size = envelope_size + vote_payload_size;
+        pub const record_with_content_overhead = envelope_size + 94;
+        pub const Content = struct { value: u256, request: u128, bytes: []const u8 };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided };
+        pub const Message = union(Kind) {
+            record: struct { req: Q.Request, content: ?Content },
+            vote: Q.Reply,
+            learn: Content,
+            fetch: u256,
+            content: Content,
+            lookup,
+            learned: Content,
+            ack,
+            missing,
+            undecided,
+
+            pub fn isRequest(self: Message) bool {
+                return switch (self) {
+                    .record, .learn, .fetch, .lookup => true,
+                    else => false,
+                };
+            }
+        };
+        pub const Frame = struct {
+            from: u64,
+            to: u64,
+            slot: qp.SlotId,
+            correlation: Tag = request_tag,
+            message: Message,
+        };
+
+        fn proposal(w: *std.Io.Writer, p: Q.Proposal) !void {
+            try w.writeInt(u32, p.priority, .little);
+            try w.writeByte(p.author);
+            try w.writeInt(u256, p.value, .big);
+        }
+        fn content(w: *std.Io.Writer, c: Content) !void {
+            try w.writeInt(u256, c.value, .big);
+            try w.writeInt(u128, c.request, .little);
+            try w.writeAll(c.bytes);
+        }
+
+        pub fn encode(a: std.mem.Allocator, key: *const [32]u8, max_bytes: usize, frame: Frame) ![]u8 {
+            const payload_size = switch (frame.message) {
+                .record => |r| if (r.content) |c| try std.math.add(usize, 94, c.bytes.len) else 46,
+                .vote => vote_payload_size,
+                .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
+                .fetch => 32,
+                else => 0,
+            };
+            const total = try std.math.add(usize, envelope_size, payload_size);
+            if (total > max_bytes) return error.FrameTooLarge;
+            const buffer = try a.alloc(u8, total);
+            errdefer a.free(buffer);
+            var w = std.Io.Writer.fixed(buffer[0 .. total - Mac.mac_length]);
+            try w.writeAll("QPN1");
+            try w.writeByte(@backingInt(frame.message));
+            for ([_]u64{ frame.from, frame.to, frame.slot.group, frame.slot.configuration, frame.slot.index }) |v| try w.writeInt(u64, v, .little);
+            try w.writeAll(&frame.correlation);
+            switch (frame.message) {
+                .record => |r| {
+                    if (!std.meta.eql(r.req.slot, frame.slot)) return error.WrongSlot;
+                    try w.writeInt(u64, r.req.step, .little);
+                    try proposal(&w, r.req.proposal);
+                    try w.writeByte(@intFromBool(r.content != null));
+                    if (r.content) |c| try content(&w, c);
+                },
+                .vote => |v| {
+                    if (!std.meta.eql(v.slot, frame.slot)) return error.WrongSlot;
+                    try w.writeInt(u64, v.request_step, .little);
+                    try w.writeInt(u64, v.step, .little);
+                    for ([_]Q.Proposal{ v.submitted, v.first, v.previous }) |p| try proposal(&w, p);
+                },
+                .learn, .learned, .content => |c| try content(&w, c),
+                .fetch => |value| try w.writeInt(u256, value, .big),
+                else => {},
+            }
+            std.debug.assert(w.buffered().len == total - Mac.mac_length);
+            Mac.create(buffer[total - Mac.mac_length ..][0..Mac.mac_length], w.buffered(), key);
+            return buffer;
+        }
+
+        const Reader = struct {
+            bytes: []const u8,
+
+            fn take(self: *Reader, comptime n: usize) !*const [n]u8 {
+                if (self.bytes.len < n) return error.InvalidFrame;
+                const out = self.bytes[0..n];
+                self.bytes = self.bytes[n..];
+                return out;
+            }
+            fn int(self: *Reader, comptime T: type) !T {
+                return std.mem.readInt(T, try self.take(@bitSizeOf(T) / 8), if (T == u256) .big else .little);
+            }
+            fn readProposal(self: *Reader) !Q.Proposal {
+                return .{ .priority = try self.int(u32), .author = try self.int(u8), .value = try self.int(u256) };
+            }
+            fn readContent(self: *Reader) !Content {
+                const value = try self.int(u256);
+                const request = try self.int(u128);
+                const data = self.bytes;
+                self.bytes = &.{};
+                return .{ .value = value, .request = request, .bytes = data };
+            }
+        };
+
+        pub fn tag(bytes: []const u8) !Tag {
+            if (bytes.len < Mac.mac_length) return error.InvalidFrame;
+            return bytes[bytes.len - Mac.mac_length ..][0..Mac.mac_length].*;
+        }
+        pub fn decode(key: *const [32]u8, max_bytes: usize, bytes: []const u8) !Frame {
+            if (bytes.len > max_bytes) return error.FrameTooLarge;
+            const provided = try tag(bytes);
+            var r = Reader{ .bytes = bytes[0 .. bytes.len - Mac.mac_length] };
+            var expected: Tag = undefined;
+            Mac.create(&expected, r.bytes, key);
+            if (!std.crypto.timing_safe.eql(Tag, expected, provided)) return error.UnauthenticatedPeer;
+            if (!std.mem.eql(u8, try r.take(4), "QPN1")) return error.UnsupportedPeerProtocol;
+            const kind = std.enums.fromInt(Kind, try r.int(u8)) orelse return error.InvalidFrame;
+            const from = try r.int(u64);
+            const to = try r.int(u64);
+            const slot: qp.SlotId = .{ .group = try r.int(u64), .configuration = try r.int(u64), .index = try r.int(u64) };
+            const correlation = (try r.take(Mac.mac_length)).*;
+            if (from == 0 or to == 0 or slot.group == 0 or slot.configuration == 0 or slot.index == 0) return error.InvalidFrame;
+            const msg: Message = switch (kind) {
+                .record => blk: {
+                    const req: Q.Request = .{ .slot = slot, .step = try r.int(u64), .proposal = try r.readProposal() };
+                    _ = try (Q.Recorder{}).after(req);
+                    const c: ?Content = switch (try r.int(u8)) {
+                        0 => null,
+                        1 => try r.readContent(),
+                        else => return error.InvalidFrame,
+                    };
+                    if (c) |v| if (v.value != req.proposal.value) return error.PayloadDigestMismatch;
+                    break :blk .{ .record = .{ .req = req, .content = c } };
+                },
+                .vote => .{ .vote = .{ .slot = slot, .request_step = try r.int(u64), .step = try r.int(u64), .submitted = try r.readProposal(), .first = try r.readProposal(), .previous = try r.readProposal() } },
+                .learn => .{ .learn = try r.readContent() },
+                .fetch => .{ .fetch = try r.int(u256) },
+                .content => .{ .content = try r.readContent() },
+                .lookup => .lookup,
+                .learned => .{ .learned = try r.readContent() },
+                .ack => .ack,
+                .missing => .missing,
+                .undecided => .undecided,
+            };
+            if (r.bytes.len != 0 or (msg.isRequest() and !std.meta.eql(correlation, request_tag))) return error.InvalidFrame;
+            return .{ .from = from, .to = to, .slot = slot, .correlation = correlation, .message = msg };
+        }
+
+        pub fn verifyResponse(req: Frame, request_mac: Tag, response: Frame) !void {
+            if (req.from != response.to or req.to != response.from or !std.meta.eql(req.slot, response.slot) or
+                !std.meta.eql(request_mac, response.correlation)) return error.MismatchedResponse;
+            const valid = switch (req.message) {
+                .record => response.message == .vote or response.message == .missing,
+                .fetch => |v| response.message == .missing or (response.message == .content and response.message.content.value == v),
+                .lookup => response.message == .learned or response.message == .undecided,
+                .learn => response.message == .ack,
+                else => false,
+            };
+            if (!valid) return error.UnexpectedPeerMessage;
+        }
+    };
+}
+
+test "authenticated peer frames bind each vote to a slot, recipient and exact request" {
+    const a = std.testing.allocator;
+    const W = Protocol(3);
+    const key: [32]u8 = @splat(0x98);
+    const other_key: [32]u8 = @splat(0x99);
+    const id: qp.SlotId = .{ .group = 8, .configuration = 11, .index = 19 };
+    const q = qp.Slot(u256, 3);
+    const data = "hello\x00world";
+    const p: q.Proposal = .{ .priority = std.math.maxInt(u32), .author = 0, .value = (@as(u256, 1) << 247) + 81 };
+    const request: W.Frame = .{
+        .from = 91,
+        .to = 93,
+        .slot = id,
+        .message = .{ .record = .{ .req = .{ .slot = id, .step = 4, .proposal = p }, .content = .{ .value = p.value, .request = 71, .bytes = data } } },
+    };
+    const encoded = try W.encode(a, &key, 4096, request);
+    defer a.free(encoded);
+    try std.testing.expectEqual(W.record_with_content_overhead + data.len, encoded.len);
+    try std.testing.expectError(error.FrameTooLarge, W.encode(a, &key, encoded.len - 1, request));
+    try std.testing.expectError(error.FrameTooLarge, W.decode(&key, encoded.len - 1, encoded));
+    try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&other_key, 4096, encoded));
+    const decoded = try W.decode(&key, encoded.len, encoded);
+    try std.testing.expectEqualDeep(request, decoded);
+    const response: W.Frame = .{
+        .from = 93,
+        .to = 91,
+        .slot = id,
+        .correlation = try W.tag(encoded),
+        .message = .{ .vote = .{ .slot = id, .request_step = 4, .step = 4, .submitted = p, .first = p, .previous = .{} } },
+    };
+    const answer = try W.encode(a, &key, 4096, response);
+    defer a.free(answer);
+    const vote = try W.decode(&key, 4096, answer);
+    try W.verifyResponse(request, try W.tag(encoded), vote);
+    var wrong = vote;
+    wrong.to = 92;
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(request, try W.tag(encoded), wrong));
+    wrong = vote;
+    wrong.correlation[0] ^= 1;
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(request, try W.tag(encoded), wrong));
+    wrong = vote;
+    wrong.message = .ack;
+    try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, try W.tag(encoded), wrong));
+    encoded[encoded.len - Mac.mac_length - 1] ^= 1;
+    try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, 4096, encoded));
+}

@@ -314,6 +314,20 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     }));
     b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
 
+    const quepaxa_http_test = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/http_replication_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    quepaxa_http_test.addImport("antfly", antfly_mod);
+    quepaxa_http_test.addImport("raft_engine", raft_engine_mod);
+    quepaxa_http_test.addImport("quepaxa", quepaxa_mod);
+    const run_quepaxa_http_test = b.addRunArtifact(b.addTest(.{
+        .root_module = quepaxa_http_test,
+        .filters = &.{"QuePaxa HTTP"},
+    }));
+    b.step("quepaxa-http-test", "Replicate QuePaxa commands over Antfly peer HTTP and apply to a shard").dependOn(&run_quepaxa_http_test.step);
+
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,
