@@ -25,6 +25,8 @@ In separate Nsight Systems runs, the two changes together reduced GPU kernel lau
 
 Five alternating fresh-process pairs with direct reads and both arithmetic changes preserved all 512 native IDs. Antfly took a median 66.317 s fresh, 11.897 s loaded and 58.301 s to first commit. The pinned fork took 20.298, 9.838 and 14.712 s. Native fresh time ranged from 31.837 to 72.446 s. Peak process RSS reached roughly 50 GB native and 4.9 GB in the fork. The receipts include Linux storage reads and pre-run memory pressure for each pair. [All five pairs](diffusiongemma-gb10-direct-combined-five-pairs.csv)
 
+The v12 ordinary CLI completed the same request twice in 445.217 and 444.902 s fresh, taking 437.307 and 437.528 s after load. Both runs took 36 passes, emitted two blocks and matched the frozen reference-mode continuation at 31 of 512 positions. Those results prompted a change to the public text entry point. On SM121 it now checks BF16 checkpoint geometry, device support and memory admission before selecting resident experts and device sampling. The new public path requires its own numerical and timing receipts. [Ordinary CLI controls](diffusiongemma-gb10-v12-ordinary-text.json)
+
 ## Reference refinements
 
 The [capture script](../capture_diffusiongemma_refinement.py) records the prompt, initial canvas, first-pass logits, sampled IDs, acceptance mask, renoised second canvas and second-pass logits. Its cache-length checks passed for both refinements. The BF16 Transformers 5.25.1 CPU capture on Glowworm used PyTorch 2.14.1+cu130, eager attention and seed 17. The safetensors receipt SHA-256 is `f9ca88505d2ed47431561a27e321e008703f658ec81830ad2cf214b9bc8c727c`. An earlier GPU reference load encountered a CUDA primary-context out-of-memory error.
