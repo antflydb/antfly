@@ -19,6 +19,8 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Indexed serverless WAL HEADs accept formats 2 through 8, including the smaller representation used when the inline tail would exceed the object size limit.
 - Lake row-identity roots accept values formats 2 and 3. Composed-search continuations use v3 and preserve each source’s identity pin even while its total is unknown.
 - Native range snapshots require a v3 descriptor with a routing cover and a generation ID for every range. An expired or retired snapshot requires a fresh query. Lake snapshot leases require an explicit envelope version of 2.
+- Derived index replay uses the change journal (`CJ2`). Iceberg changefeed continuations use v3 for single-table and multi-table feeds. Retired continuations require resynchronization.
+- Crash recovery reads `AFDROP2` table-drop intents and `AFRTRM3` replica-retirement intents. Older headers go to quarantine. Graph ownership restore resumes with `GRC4` within an artifact and a raw scan key between artifacts.
 
 ## Standby
 

@@ -33,7 +33,7 @@
   - `replay_stream.zig`: storage-level committed-change helpers for append,
     iterate, truncate, and sequence queries.
   - `derived_log.zig`: legacy payload replay log kept only for compatibility/migration.
-  - `derived_types.zig`: encoded log payloads and apply-time data structures.
+  - `derived_types.zig`: derived batch data structures and their clone and cleanup routines.
   - `replay_source.zig`: replay-source abstraction over journal or storage-level
     replay enumeration.
   - `derived_worker.zig`: replay/catch-up logic per managed index.

@@ -30677,9 +30677,6 @@ pub const DB = struct {
         }
     };
 
-    const graph_ownership_restore_cursor_magic_v1 = "GRC1";
-    const graph_ownership_restore_cursor_magic_v2 = "GRC2";
-    const graph_ownership_restore_cursor_magic_v3 = "GRC3";
     const graph_ownership_restore_cursor_magic = "GRC4";
 
     const GraphOwnershipRestoreCursor = struct {
@@ -30694,45 +30691,13 @@ pub const DB = struct {
 
     fn decodeGraphOwnershipRestoreCursor(cursor: ?[]const u8) !?GraphOwnershipRestoreCursor {
         const raw = cursor orelse return null;
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic_v1)) {
-            const header_len = graph_ownership_restore_cursor_magic_v1.len + @sizeOf(u32);
-            if (raw.len <= header_len) return error.InvalidRestoreState;
-            return .{
-                .artifact_key = raw[header_len..],
-                .graph_index_offset = std.mem.readInt(u32, raw[graph_ownership_restore_cursor_magic_v1.len..header_len], .big),
-            };
-        }
-        const v2_header_len = graph_ownership_restore_cursor_magic_v2.len + 4 * @sizeOf(u32);
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic_v2)) {
-            if (raw.len <= v2_header_len) return error.InvalidRestoreState;
-            var pos = graph_ownership_restore_cursor_magic_v2.len;
-            return .{
-                .artifact_key = raw[v2_header_len..],
-                .graph_index_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .item_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .segment_index = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .key_count = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-            };
-        }
-        const v3_header_len = graph_ownership_restore_cursor_magic_v3.len + 5 * @sizeOf(u32);
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic_v3)) {
-            if (raw.len <= v3_header_len) return error.InvalidRestoreState;
-            var pos = graph_ownership_restore_cursor_magic_v3.len;
-            return .{
-                .artifact_key = raw[v3_header_len..],
-                .graph_index_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .item_offset = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .segment_index = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .key_count = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-                .manifest_bytes = readU32Big(raw, &pos) catch return error.InvalidRestoreState,
-            };
-        }
-        const header_len = graph_ownership_restore_cursor_magic.len + 1 + 5 * @sizeOf(u32);
-        if (std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic)) {
-            if (raw.len <= header_len) return error.InvalidRestoreState;
-        } else {
+        if (!std.mem.startsWith(u8, raw, graph_ownership_restore_cursor_magic)) {
+            // A GRC header is an artifact continuation, never a between-artifact scan key.
+            if (std.mem.startsWith(u8, raw, "GRC")) return error.InvalidRestoreState;
             return null;
         }
+        const header_len = graph_ownership_restore_cursor_magic.len + 1 + 5 * @sizeOf(u32);
+        if (raw.len <= header_len) return error.InvalidRestoreState;
         var pos = graph_ownership_restore_cursor_magic.len;
         const mode = raw[pos];
         pos += 1;
@@ -156399,10 +156364,12 @@ test "db graph ownership restore cursor resumes one artifact index exactly" {
     try std.testing.expectEqual(@as(u32, 65536), decoded.manifest_bytes);
     try std.testing.expect(decoded.rollback);
     try std.testing.expect(try DB.decodeGraphOwnershipRestoreCursor("\x01legacy-scan-cursor") == null);
-    try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC2truncated"));
-    try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC3truncated"));
+    for ([_][]const u8{ "GRC1", "GRC2", "GRC3" }) |magic| {
+        const retired = try std.mem.concat(alloc, u8, &.{ magic, encoded[4..] });
+        defer alloc.free(retired);
+        try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor(retired));
+    }
     try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC4truncated"));
-    try std.testing.expectError(error.InvalidRestoreState, DB.decodeGraphOwnershipRestoreCursor("GRC1"));
 }
 
 test "db graph ownership restore materializes large artifacts in published segments" {
@@ -157704,10 +157671,11 @@ test "db dense artifact repair retains one source cut across concurrent payload 
                 try putDenseEmbeddingArtifactWithCounterForTest(self.db, ctx.alloc, self.key_a, null, &.{ 0, 1, 0 });
                 try putDenseEmbeddingArtifactWithCounterForTest(self.db, ctx.alloc, self.key_b, null, &.{ 0, 0, 1 });
                 const next = self.cut + 1;
-                const record = try derived_types.encodeLogRecord(ctx.alloc, .{ .sequence = next, .dense_embeddings = &.{
-                    .{ .index_name = "dense_idx", .doc_key = "doc:a", .artifact_key = self.key_a, .vector = &.{ 0, 1, 0 } },
-                    .{ .index_name = "dense_idx", .doc_key = "doc:b", .artifact_key = self.key_b, .vector = &.{ 0, 0, 1 } },
-                } });
+                const record = try change_journal_mod.encodeRecord(ctx.alloc, .{
+                    .sequence = next,
+                    .changed_artifact_keys = &.{ self.key_a, self.key_b },
+                    .target_hints = &.{.dense_vector},
+                });
                 defer ctx.alloc.free(record);
                 var batch = try ctx.store.beginWriteBatch();
                 errdefer batch.abort();
