@@ -27,7 +27,7 @@ fn descriptor(ptr: *anyopaque, record: raft.ReplicaRecord) !engine.runtime.Repli
 const Node = struct {
     io: std.Io,
     host: *raft.ManagedHttpHost,
-    store: *antfly.data.RaftApplyStore,
+    store: *antfly.data.ApplyStore,
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
 
@@ -84,7 +84,16 @@ const Node = struct {
             return out.writeByte('\n');
         }
         var args = std.mem.tokenizeScalar(u8, line, ' ');
-        if (!std.mem.eql(u8, args.next() orelse "", "write")) return error.InvalidCommand;
+        const operation = args.next() orelse "";
+        if (std.mem.eql(u8, operation, "export")) {
+            const bytes = try self.store.snapshotBuilder().buildSnapshot(a, group);
+            defer a.free(bytes);
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = args.rest(), .data = bytes });
+            const index = try self.applied();
+            const state = self.host.owned_wal_replica_provider.?.stateForGroup(group).?;
+            return out.print("{d} {d}\n", .{ index, try state.storage().term(index) });
+        }
+        if (!std.mem.eql(u8, operation, "write")) return error.InvalidCommand;
         _ = try std.fmt.parseInt(u128, args.next() orelse return error.InvalidCommand, 10);
         _ = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
         const bytes = args.rest();
@@ -109,7 +118,6 @@ pub fn main(init: std.process.Init) !void {
     if (voter >= members.len) return error.InvalidVoter;
     const node_id = members[voter];
     const mode = args.next() orelse return error.MissingMode;
-    if (!std.mem.eql(u8, mode, "create") and !std.mem.eql(u8, mode, "recover")) return error.InvalidMode;
     const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
     const root = args.next() orelse return error.MissingRoot;
     if (try std.fmt.parseInt(u64, args.next() orelse return error.MissingGroup, 10) != group) return error.InvalidGroup;
@@ -117,8 +125,36 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(catalog);
     const projection = try std.fmt.allocPrint(a, "{s}/shard", .{root});
     defer a.free(projection);
-    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = projection });
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = projection });
     defer store.deinit();
+    if (std.mem.eql(u8, mode, "seal") or std.mem.eql(u8, mode, "prepare")) {
+        const package = try @import("handoff_fixture.zig").read(init.io, a, args.next() orelse return error.MissingPackage);
+        defer package.deinit();
+        if (package.value.plan.group != group) return error.WrongGroup;
+        const key = raft.storage.quepaxa_handoff.voterKey(try @import("handoff_fixture.zig").rootKey(init.environ_map), group, node_id);
+        var held = try raft.storage.WalReplicaState.prepareQuePaxaHandoff(a, root, node_id, package.value.plan, key, &store);
+        defer held.deinit();
+        var stop_after_seal = false;
+        if (std.mem.eql(u8, mode, "prepare")) {
+            try std.Io.File.stdout().writeStreamingAll(init.io, "prepared\n");
+            var buf: [64]u8 = undefined;
+            var input = std.Io.File.stdin().readerStreaming(init.io, &buf);
+            const action = try input.interface.takeDelimiter('\n') orelse return;
+            if (std.mem.eql(u8, action, "abort")) return;
+            stop_after_seal = std.mem.eql(u8, action, "seal-wait");
+            if (!stop_after_seal and !std.mem.eql(u8, action, "seal")) return error.InvalidCommand;
+        }
+        const receipt = try held.seal();
+        if (stop_after_seal) {
+            try std.Io.File.stdout().writeStreamingAll(init.io, "cut seal\n");
+            var stop: std.Io.Event = .unset;
+            stop.waitUncancelable(init.io);
+        }
+        const json = try std.json.Stringify.valueAlloc(a, receipt, .{});
+        defer a.free(json);
+        return std.Io.File.stdout().writeStreamingAll(init.io, json);
+    }
+    if (!std.mem.eql(u8, mode, "create") and !std.mem.eql(u8, mode, "recover")) return error.InvalidMode;
     var fallback = engine.core.MemoryStorage.init(a);
     defer fallback.deinit();
     // The managed data runtime supplies the outbound I/O lanes which enable

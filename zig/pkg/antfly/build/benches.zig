@@ -357,6 +357,29 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     raft_replica_module.addImport("raft_engine", raft_engine_mod);
     raft_replica_module.addImport("local", antfly_mod.import_table.get("antfly_local_sources").?);
     const raft_replica = b.addExecutable(.{ .name = "raft-bench-replica", .root_module = raft_replica_module });
+    const cold_handoff = b.addSystemCommand(&.{"python3"});
+    cold_handoff.addFileArg(b.path("bench/consensus/raft_handoff.py"));
+    cold_handoff.addArtifactArg(raft_replica);
+    cold_handoff.addArtifactArg(replica_exe);
+    cold_handoff.addPassthruArgs();
+    cold_handoff.setCwd(b.path("."));
+    cold_handoff.has_side_effects = true;
+    const handoff_step = b.step("quepaxa-raft-handoff-test", "Seal a durable Raft shard and cold-start QuePaxa from its verified snapshot");
+    handoff_step.dependOn(&cold_handoff.step);
+    const receipt_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/raft/storage/quepaxa_handoff.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    handoff_step.dependOn(&b.addRunArtifact(receipt_tests).step);
+    const source_tests = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/handoff_fixture.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    source_tests.addImport("antfly", antfly_mod);
+    handoff_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = source_tests })).step);
+
     const durable_comparison = b.addSystemCommand(&.{"python3"});
     durable_comparison.addFileArg(b.path("bench/consensus/durable_comparison.py"));
     durable_comparison.addArtifactArg(raft_replica);

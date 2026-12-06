@@ -170,3 +170,14 @@ amplification or long-run disk usage requires additional instrumentation
 and a longer run. All 16 clusters recovered all 153 rows on all three voters.
 The columns use the same per-cluster medians as the earlier comparison.
 [Per-trial results with the native WAL change](results/durable-synced-wal-macos-arm64.jsonl).
+
+### Cold handoff between engines
+
+From `zig/`, build and run the three-source, three-destination raw shard test with the command below. To exercise the previous Raft reader, also supply its saved `raft-bench-replica` binary.
+
+```sh
+zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe
+zig build quepaxa-raft-handoff-test -Doptimize=ReleaseSafe -- --previous-raft /path/to/raft-bench-replica
+```
+
+The controller verifies a pre-seal abort by restarting Raft and committing another row. On the forward path it kills a source after its seal is durable and before its receipt is returned. It interrupts two destination installs, checks that each original voter refuses to restart, writes through QuePaxa, and cold-starts a majority that excludes the acknowledging writer. It compares all rows on every destination and checks retry receipts across the restart.

@@ -598,3 +598,41 @@ test "historical result lookup crosses a sealed epoch within a hash anchor inter
         try std.testing.expectEqual(hash, try reopened.prefixHash(i));
     }
 }
+
+test "a migrated snapshot fences historical slots and anchors retained receipt hashes" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const base: qp.membership.Anchor = .{ .index = 701, .hash = @splat(0x47) };
+    const cfg: Log.Config = .{ .node = 10, .group = 3, .epoch = 1, .members = .{10}, .application = 41, .snapshot_base = base };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    const value = Log.digest(90, "value");
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        try std.testing.expectEqual(base.index, try log.readUpperBound());
+        try std.testing.expectError(error.SnapshotRequired, log.next(a, 0));
+        try std.testing.expectError(error.HistoricalSlot, log.propose(base.index, value));
+        try std.testing.expectError(error.HistoricalSlot, log.catchUp(10, try log.slot(base.index), value, 90, "value"));
+        // Fill a gap across two hash strides with a non-aligned snapshot base.
+        try log.retain(value, 90, "value");
+        var index = base.index + 513;
+        while (index > base.index) : (index -= 1)
+            try log.learnFrom(10, try log.slot(index), value);
+    }
+    var log = try Log.recover(a, &wal, cfg);
+    defer log.deinit();
+    try std.testing.expectEqual(@as(?u64, base.index + 1), try log.receipt(90, value));
+    try std.testing.expectError(error.SnapshotRequired, log.prefixHash(base.index - 1));
+    var expected_hash = base.hash;
+    for (0..514) |i| {
+        try std.testing.expectEqual(expected_hash, try log.prefixHash(base.index + i));
+        expected_hash = qp.membership.extend(expected_hash, 1, value);
+    }
+    var other = cfg;
+    other.snapshot_base.?.hash[0] ^= 1;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, other));
+    try std.testing.expect(!std.mem.eql(u8, &cfg.peerKey(@splat(1)), &other.peerKey(@splat(1))));
+    other.snapshot_base = null;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, other));
+}

@@ -64,6 +64,10 @@ The [bounded TLA+ model](../../specs/tla/QuePaxaRead.tla) separates durable vote
 
 ## Work ownership
 
+Both engines deliver ordered commands to Antfly's existing state machine. The data and metadata namespaces each expose `ApplyStore` and `ApplyStoreConfig`, with the previous Raft-prefixed spellings available to callers. A shared proposal interface must distinguish local acceptance (Raft's `proposeWithReceipt`), quorum commitment, local durable application and the applied command's result. Reads can use Antfly's `ReadSafetyBarrier` contract.
+
+The acceptance test for a shared `GroupWorkAuthority` is to pause a worker after it obtains a token, transfer ownership, then resume the worker and require the destination to reject its publication. Repeat after ownership returns to the original node and after restoration into a new group incarnation. The token must identify the group, incarnation and assignment. Raft can use its term within that incarnation. QuePaxa can use a committed owner generation. The publication path must order validation with the mutation, including when an external system accepts the result.
+
 The data runtime's context maintenance asks whether the local node leads a group before planning work. Its proposal path treats an absent Raft runtime as local operation. A distributed QuePaxa host needs an explicit group-owner source at both points. The metadata service also admits some commands against an expected Raft term. An equivalent QuePaxa fence must be checked in log order at the mutation destination so a delayed proposal loses authority after handoff. External effect destinations need the same protection or an idempotent operation identity. [Data runtime](../../pkg/antfly/src/data/runtime.zig) and [metadata service](../../pkg/antfly/src/metadata/service.zig).
 
 Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. A group provisioned for `AFMJOBS1` stores its current worker node and generation in the metadata projection. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
@@ -73,6 +77,16 @@ A job mutation takes a quorum read, checks the worker generation and job precond
 The research-job integration exercises admission, discovery of queued work, reclaiming a running attempt by ID, publication and conditional deletion through this adapter. As in the Raft-backed store, a running job stays out of the due index until its lease deadline. A request for the known job can reclaim it immediately under a new generation. It pauses an authorized mutation while another member takes ownership, then hands the group back without touching the job row. The old attempt still matches the row and fails on the group generation. The surviving members recover the eventual terminal result after a cold reopen of the first owner's WAL and metadata projection. Cluster startup, worker routing and ownership of external effect destinations still require integration.
 
 The bounded owner model checks authorization between a worker's observation and the chosen slot. It assumes single-slot agreement and a durable log. With two workers and five slots TLC checked 3,669 distinct states. Allowing a delayed publication to move to another slot yields a counterexample in which the same node publishes under a superseded generation. [Job ownership model](../../specs/tla/QuePaxaJobOwner.tla).
+
+## Cold migration of a Raft raw shard
+
+The host provisions a unique migration ID, a source group and voter set, an ordered destination roster and the hash of the exported raw application snapshot. It drains work and stops every source voter. Each source acquires the same exclusive WAL lock that its Raft runtime holds while serving. Preparation checks the stored voter set, final log term, committed and completed application indexes, absence of an uncommitted suffix and the digest of the local application image. The controller can hold all preparations and abort by releasing them before it seals the first voter.
+
+After the first seal, the controller must keep the sources stopped and finish the same plan. Each voter appends its authenticated terminal record to its own WAL and syncs it before returning a receipt. Reopening that voter can recover a lost receipt. The destination verifies every original voter's receipt and compares the plan digest to the current control-plane authorization. The host provisions the verification key and authorized digest independently of the migration package. This requires access to every source disk, including the disk of a previous leader. Preserve the package and snapshot through cold recovery and fence backup restores and external workers separately.
+
+A fresh destination uses a separate directory. Its QPL4 manifest binds the receiving group to the migration digest and starts the ordered log at the final Raft index. The application snapshot and its origin marker publish together. A retry can resume after either the manifest or projection was written. The first new command takes the next index. Historical Raft commands and their request IDs are outside the imported QuePaxa log. The current host path supports a fixed-membership raw shard. Native document and metadata migration, destination-validated worker tokens and a return to Raft after accepting QuePaxa writes still require qualification.
+
+The [handoff model](../../specs/tla/QuePaxaRaftHandoff.tla) explores an in-flight source entry and competing destinations. TLC checked 968 distinct states. Removing a clean source tail, all-source receipts, durable seals, destination identity binding or snapshot verification produces a counterexample.
 
 ## Replacement qualification
 
@@ -115,8 +129,8 @@ Production qualification still requires multi-group client routing, production t
 From `zig/`, run:
 
 ```sh
-zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe
-make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership
+zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test quepaxa-raft-handoff-test shard-consensus-bench -Doptimize=ReleaseSafe
+make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-application tla-check-quepaxa-result tla-check-quepaxa-membership tla-check-quepaxa-raft-handoff
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

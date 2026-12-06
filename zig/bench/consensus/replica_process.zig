@@ -19,6 +19,8 @@ const Mode = enum {
     recover,
     @"follow-create",
     @"follow-recover",
+    @"raft-install",
+    @"raft-recover",
     @"ordered-create",
     @"ordered-recover",
     join,
@@ -37,7 +39,7 @@ const Mode = enum {
     }
 };
 
-const Cut = enum(u8) { none, vote, decision, projection, document, retry_document, applied, inherited, activation };
+const Cut = enum(u8) { none, raft_manifest, raft_image, vote, decision, projection, document, retry_document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
@@ -56,6 +58,8 @@ const Fault = struct {
     fn visit(self: *Fault, point: Cut) !void {
         if (point == .none or self.armed.load(.acquire) != point) return;
         try std.Io.File.stdout().writeStreamingAll(self.io, switch (point) {
+            .raft_manifest => "cut raft_manifest\n",
+            .raft_image => "cut raft_image\n",
             .vote => "cut vote\n",
             .decision => "cut decision\n",
             .projection => "cut projection\n",
@@ -73,9 +77,12 @@ const Fault = struct {
 const CrashWal = struct {
     inner: antfly.wal.WAL,
     fault: *Fault,
+    synced_manifest_pending: bool = false,
 
     pub fn appendAt(self: *CrashWal, lsn: u64, data: []const u8) !u64 {
-        return self.inner.appendAt(lsn, data);
+        const index = try self.inner.appendAt(lsn, data);
+        self.synced_manifest_pending = std.mem.startsWith(u8, data, "QPL4");
+        return index;
     }
     pub fn appendSynced(self: *CrashWal, data: []const u8) !u64 {
         const lsn = try self.inner.appendSynced(data);
@@ -85,6 +92,10 @@ const CrashWal = struct {
     }
     pub fn sync(self: *CrashWal, force: bool) !void {
         try self.inner.sync(force);
+        if (self.synced_manifest_pending) {
+            self.synced_manifest_pending = false;
+            try self.fault.visit(.raft_manifest);
+        }
     }
     pub fn lastLsn(self: *CrashWal) u64 {
         return self.inner.lastLsn();
@@ -119,7 +130,7 @@ const Sink = struct {
 };
 
 fn cursor(raw: *anyopaque, id: u64) !u64 {
-    const store: *antfly.data.RaftApplyStore = @ptrCast(@alignCast(raw));
+    const store: *antfly.data.ApplyStore = @ptrCast(@alignCast(raw));
     return if (try store.latestBatch(id)) |batch| batch.commit_index else 0;
 }
 
@@ -127,7 +138,7 @@ const Control = struct {
     documents: ?*doc.Documents = null,
     peer: *Peer,
     sink: *Sink,
-    store: *antfly.data.RaftApplyStore,
+    store: *antfly.data.ApplyStore,
     rng: std.Random.DefaultPrng,
     service_key: []const u8,
 
@@ -349,9 +360,22 @@ pub fn main(init: std.process.Init) !void {
     const documents_enabled = mode.documents();
     const join = mode == .join or mode == .@"document-join" or mode == .@"document-join-retained";
     const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
-    const voters = if (join or installed) successor else members;
+    const migrated = mode == .@"raft-install" or mode == .@"raft-recover";
+    const voters = if (join or installed or migrated) successor else members;
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
+    defer store.deinit();
     const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
-    var log = if (join) blk: {
+    var log = if (migrated) blk: {
+        const package = try @import("handoff_fixture.zig").read(init.io, a, args.next() orelse return error.MissingPackage);
+        defer package.deinit();
+        if (package.value.plan.group != group or !std.mem.eql(u64, package.value.plan.target_voters, &voters)) return error.WrongSuccessor;
+        const snapshot = try std.Io.Dir.cwd().readFileAlloc(init.io, args.next() orelse return error.MissingSnapshot, a, .limited(64 * 1024 * 1024));
+        defer a.free(snapshot);
+        var authorized: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&authorized, args.next() orelse return error.MissingHandoffAuthorization);
+        if (args.next()) |point| fault.armed.store(std.meta.stringToEnum(Cut, point) orelse return error.UnknownCut, .release);
+        break :blk try store.openQuePaxaFromRaft(Log, a, &wal, voters[node], package.value.plan, package.value.seals, .{ .plan_digest = authorized, .verification_root = try @import("handoff_fixture.zig").rootKey(init.environ_map) }, snapshot, if (mode == .@"raft-install") .install else .recover);
+    } else if (join) blk: {
         const donor = try std.fmt.parseInt(u64, args.next() orelse return error.MissingDonor, 10);
         const uri = args.next() orelse return error.MissingDonor;
         const boundary = std.meta.stringToEnum(Cut, args.next() orelse return error.UnknownCut) orelse return error.UnknownCut;
@@ -364,8 +388,7 @@ pub fn main(init: std.process.Init) !void {
         else => try Log.recover(a, &wal, cfg),
     };
     defer log.deinit();
-    var store = try antfly.data.RaftApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
-    defer store.deinit();
+    if (migrated) try fault.visit(.raft_image);
     var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
     var sink = Sink{ .machine = .{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = cursor }, .fault = &fault };
     var documents: doc.Documents = undefined;
@@ -428,7 +451,7 @@ pub fn main(init: std.process.Init) !void {
     if (endpoints.next() != null) return error.InvalidEndpoints;
     for (urls, 0..) |uri, i| peer.config.endpoints[i] = uri;
     var follower = transport.QuePaxaFollower(Peer, Sink){ .peer = &peer, .sink = &sink, .idle_ms = 10, .entry_budget = 32 };
-    if (mode == .@"follow-create" or mode == .@"follow-recover") try follower.start();
+    if (migrated or mode == .@"follow-create" or mode == .@"follow-recover") try follower.start();
     defer follower.stop();
     var seed: u64 = undefined;
     try init.io.randomSecure(std.mem.asBytes(&seed));

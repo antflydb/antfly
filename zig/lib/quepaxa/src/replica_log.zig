@@ -38,9 +38,17 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             application: u64 = 0,
             ordered_membership: bool = false,
             parent: ?qp.membership.Anchor = null,
+            /// A separately verified application snapshot supplies the prefix
+            /// in a migrated, fixed configuration. Its hash binds the entire
+            /// source handoff including the exact application snapshot digest.
+            snapshot_base: ?qp.membership.Anchor = null,
 
             fn local(self: Config) !u8 {
                 if (self.group == 0 or self.epoch == 0) return error.InvalidConfiguration;
+                if (self.snapshot_base) |base| {
+                    if (base.index == 0 or base.index == std.math.maxInt(u64) or self.epoch != 1 or self.application == 0 or
+                        self.ordered_membership or self.parent != null) return error.InvalidConfiguration;
+                }
                 if (self.ordered_membership) {
                     if ((self.parent == null) != (self.epoch == 1)) return error.InvalidConfiguration;
                     if (self.parent) |p| if (p.index == 0) return error.InvalidConfiguration;
@@ -57,7 +65,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const Manifest = [76 + 8 * voters]u8;
 
             fn manifest(self: Config, frame: *Manifest) []const u8 {
-                @memcpy(frame[0..4], if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
+                @memcpy(frame[0..4], if (self.snapshot_base != null) "QPL4" else if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
                 std.mem.writeInt(u64, frame[4..12], self.node, .little);
                 std.mem.writeInt(u64, frame[12..20], self.group, .little);
                 std.mem.writeInt(u64, frame[20..28], self.epoch, .little);
@@ -65,8 +73,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const end = 28 + 8 * voters;
                 if (!self.ordered_membership and self.application == 0) return frame[0..end];
                 std.mem.writeInt(u64, frame[end..][0..8], self.application, .little);
-                if (!self.ordered_membership) return frame[0 .. end + 8];
-                const anchor = self.parent orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
+                if (!self.ordered_membership and self.snapshot_base == null) return frame[0 .. end + 8];
+                const anchor = self.snapshot_base orelse self.parent orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
                 std.mem.writeInt(u64, frame[end + 8 ..][0..8], anchor.index, .little);
                 frame[end + 16 ..][0..32].* = anchor.hash;
                 return frame;
@@ -89,7 +97,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 var buffer: Manifest = undefined;
                 const manifest_bytes = self.manifest(&buffer);
                 var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&shared);
-                mac.update(if (self.ordered_membership) "QuePaxa ordered membership peer key v1" else "QuePaxa application peer key v1");
+                mac.update(if (self.snapshot_base != null) "QuePaxa migrated snapshot peer key v1" else if (self.ordered_membership) "QuePaxa ordered membership peer key v1" else "QuePaxa application peer key v1");
                 // All members share the group, epoch, voter order and format.
                 // The local node field in the on-disk manifest is different.
                 mac.update(manifest_bytes[12..]);
@@ -148,7 +156,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         activated: bool = true,
 
         fn init(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
-            return .{ .activated = config.parent == null, .local = try config.local(), .config = config, .store = .{ .a = a, .wal = wal, .node = config.node } };
+            const base = config.snapshot_base orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
+            return .{ .activated = config.parent == null, .committed = base.index, .highest_observed = base.index, .prefix_hash = base.hash, .local = try config.local(), .config = config, .store = .{ .a = a, .wal = wal, .node = config.node } };
         }
         pub fn create(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
             if (config.parent != null) return error.ParentHistoryRequired;
@@ -303,6 +312,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn checkFrontier(self: *const Self, index: u64) !void {
+            if (self.config.snapshot_base) |base| if (index <= base.index) return error.HistoricalSlot;
             if (!self.config.ordered_membership) return;
             if (!self.activated) return error.IncompleteHandoff;
             if (self.sealed) |cut| if (index > cut) return error.ConfigurationSealed;
@@ -404,7 +414,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 // epoch can expose buffered decisions beyond this index.
                 const original_epoch = if (self.committed == index) epoch else self.config.epoch;
                 self.prefix_hash = qp.membership.extend(self.prefix_hash, original_epoch, next_value);
-                if (self.committed % hash_stride == 0) self.prefix_anchors.appendAssumeCapacity(self.prefix_hash);
+                if ((self.committed - self.baseIndex()) % hash_stride == 0) self.prefix_anchors.appendAssumeCapacity(self.prefix_hash);
             }
         }
 
@@ -427,6 +437,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn decision(self: *const Self, id: qp.SlotId) !?u256 {
             try self.checkReady();
             try self.checkSlot(id);
+            if (id.index <= self.baseIndex()) return error.HistoricalSlot;
             if (self.config.parent) |p| if (id.index <= p.index) return error.HistoricalSlot;
             return self.decisions.get(id.index);
         }
@@ -447,6 +458,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// the same slot. Duplicate and conflicting retries only advance it.
         pub fn next(self: *Self, a: std.mem.Allocator, after: u64) !?Entry {
             try self.checkReady();
+            if (after < self.baseIndex()) return error.SnapshotRequired;
             if (after > self.committed) return error.AppliedIndexAheadOfLog;
             if (after == self.committed) return null;
             const index = after + 1;
@@ -491,15 +503,22 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             return true;
         }
 
+        fn baseIndex(self: *const Self) u64 {
+            return if (self.config.snapshot_base) |base| base.index else 0;
+        }
+
         /// Check an application checkpoint against this replica's contiguous
         /// history, including the original epochs of transferred entries.
         pub fn prefixHash(self: *const Self, index: u64) ![32]u8 {
             try self.checkReady();
             if (index > self.committed) return error.AppliedIndexAheadOfLog;
             if (index == self.committed) return self.prefix_hash;
-            const blocks: usize = @intCast(index / hash_stride);
-            var hash: [32]u8 = if (blocks == 0) @splat(0) else self.prefix_anchors.items[blocks - 1];
-            var i: u64 = index - index % hash_stride;
+            if (index < self.baseIndex()) return error.SnapshotRequired;
+            const distance = index - self.baseIndex();
+            const blocks: usize = @intCast(distance / hash_stride);
+            const initial: [32]u8 = if (self.config.snapshot_base) |base| base.hash else @splat(0);
+            var hash = if (blocks == 0) initial else self.prefix_anchors.items[blocks - 1];
+            var i = index - distance % hash_stride;
             while (i < index) {
                 i += 1;
                 hash = qp.membership.extend(hash, self.originalEpoch(i), self.decisions.get(i).?);
