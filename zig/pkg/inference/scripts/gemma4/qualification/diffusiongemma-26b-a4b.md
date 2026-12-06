@@ -25,6 +25,8 @@ In separate Nsight Systems runs, the two changes together reduced GPU kernel lau
 
 Five alternating fresh-process pairs with direct reads and both arithmetic changes preserved all 512 native IDs. Antfly took a median 66.317 s fresh, 11.897 s loaded and 58.301 s to first commit. The pinned fork took 20.298, 9.838 and 14.712 s. Native fresh time ranged from 31.837 to 72.446 s. Peak process RSS reached roughly 50 GB native and 4.9 GB in the fork. The receipts include Linux storage reads and pre-run memory pressure for each pair. [All five pairs](diffusiongemma-gb10-direct-combined-five-pairs.csv)
 
+On the short Paris request, five alternating direct-loader pairs produced the frozen five native IDs in two passes. Native / pinned medians were 48.981 / 10.538 s fresh, 1.223 / 1.049 s loaded and 45.998 / 9.588 s to first commit. The median fresh-minus-loaded interval was 47.488 / 9.486 s. [Short-request receipts](diffusiongemma-gb10-direct-paris-five-pairs.csv)
+
 The v12 ordinary CLI completed the same request twice in 445.217 and 444.902 s fresh, taking 437.307 and 437.528 s after load. Both runs took 36 passes, emitted two blocks and matched the frozen reference-mode continuation at 31 of 512 positions. Those results prompted a change to the public text entry point. On SM121 it now checks BF16 checkpoint geometry, device support and memory admission before selecting resident experts and device sampling. The new public path requires its own numerical and timing receipts. [Ordinary CLI controls](diffusiongemma-gb10-v12-ordinary-text.json)
 
 ## Reference refinements
