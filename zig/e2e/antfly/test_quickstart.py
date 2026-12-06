@@ -2688,3 +2688,102 @@ def test_embeddinggemma2_quickstart_foreground_and_repull_during_backfill(
     )
     assert image_query["responses"][0]["hits"]["hits"], image_query
     cli("table", "list", "--output", "json")
+
+
+@pytest.mark.parametrize("shards", [1, 3])
+def test_grouped_reranker_uses_matched_passage_and_preserves_missing_inputs(
+    backup_api, openai_embedder, inference_reranker, shards
+):
+    table = f"group_rerank_{time.time_ns()}"
+    backup_api.create_table(table, num_shards=shards)
+    backup_api.create_index(
+        table,
+        "body_vectors",
+        {
+            "name": "body_vectors",
+            "type": "embeddings",
+            "field": "body",
+            "dimension": 3,
+            "embedder": {
+                "provider": "openai",
+                "model": "text-embedding-3-small",
+                "url": openai_embedder,
+            },
+            "chunker": {
+                "provider": "antfly",
+                "model": "fixed",
+                "store_chunks": True,
+                "text": {"target_tokens": 4, "overlap_tokens": 0},
+            },
+        },
+    )
+    backup_api.batch_write(
+        table,
+        inserts={
+            "0/a": {"title": "receipt", "body": "common alpha " * 8, "text": "beta"},
+            "8/b": {"body": "common passage " * 8, "summary": "alpha"},
+            "z/c": {"body": "common beta " * 8, "summary": "beta", "text": "alpha"},
+        },
+        sync_level="full_index",
+    )
+    base = {
+        "full_text_search": {"match": {"field": "title", "text": "receipt"}},
+        "semantic_search": "common",
+        "indexes": ["body_vectors"],
+        "merge_config": {"strategy": "rrf"},
+        "fields": ["title"],
+        "hierarchy": {
+            "group_by": {"level": "source", "matches": {"fields": ["text"], "limit": 1}}
+        },
+        "profile": True,
+        "limit": 3,
+    }
+
+    def query(field=None, **controls):
+        body = {**base, **controls}
+        if field:
+            body["reranker"] = {
+                "provider": "antfly",
+                "model": "test-reranker",
+                "url": inference_reranker,
+                "field": field,
+                "candidate_count": 3,
+            }
+        return backup_api.query_table(table, body)["responses"][0]
+
+    def ready():
+        hits = query()["hits"]["hits"]
+        return (
+            hits
+            if len(hits) == 3
+            and all(h.get("hierarchy", {}).get("matches") for h in hits)
+            else None
+        )
+
+    fused = wait_until(ready, timeout_s=30, interval_s=0.25)
+    assert fused is not None, query()
+    passages = query("text")
+    assert passages["profile"]["reranker"]["documents_reranked"] == 3
+    hits = passages["hits"]["hits"]
+    assert [h["_id"] for h in hits] == ["z/c", "0/a", "8/b"]
+    assert [h["_score"] for h in hits] == pytest.approx([0.95, 0.6, 0.1])
+    for hit, word in zip(hits, ["beta", "alpha", "passage"], strict=True):
+        assert word in hit["hierarchy"]["matches"][0]["_source"]["text"]
+        assert hit["_source"] == ({"title": "receipt"} if hit["_id"] == "0/a" else {})
+
+    summaries = query("summary")
+    assert summaries["profile"]["reranker"]["documents_reranked"] == 2
+    hits = summaries["hits"]["hits"]
+    missing = next(i for i, hit in enumerate(fused) if hit["_id"] == "0/a")
+    assert hits[missing]["_id"] == "0/a"
+    assert hits[missing]["_score"] == fused[missing]["_score"]
+    assert [h["_id"] for h in hits if h["_id"] != "0/a"] == ["z/c", "8/b"]
+    assert query("summary", offset=1, limit=1)["hits"]["hits"] == hits[1:2]
+    pruned = query("summary", pruner={"min_score_ratio": 0.9})
+    assert [h["_id"] for h in pruned["hits"]["hits"]] == ["z/c"]
+
+    empty = query("absent")
+    assert empty["profile"]["reranker"]["documents_reranked"] == 0
+    assert [(h["_id"], h["_score"]) for h in empty["hits"]["hits"]] == [
+        (h["_id"], h["_score"]) for h in fused
+    ]
