@@ -478,6 +478,18 @@ unsafe extern "C" {
     ) -> antfly_error_code;
     pub fn antfly_db_close(db: *mut antfly_db);
 
+    pub fn antfly_lite_create_with_keyring(
+        path: *const c_char,
+        file_keyring: *const c_char,
+        options: *const antfly_open_options,
+        out_db: *mut *mut antfly_db,
+    ) -> antfly_error_code;
+    pub fn antfly_lite_open_with_keyring(
+        path: *const c_char,
+        file_keyring: *const c_char,
+        options: *const antfly_open_options,
+        out_db: *mut *mut antfly_db,
+    ) -> antfly_error_code;
     pub fn antfly_lite_open(path: *const c_char, out_db: *mut *mut antfly_db) -> antfly_error_code;
     pub fn antfly_lite_create(
         path: *const c_char,

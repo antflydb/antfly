@@ -259,6 +259,7 @@ pub fn s3ConfigForConnection(
         },
     );
     errdefer cfg.deinit(alloc);
+    try cfg.setSseKmsKeyId(alloc, external.sse_kms_key_id);
     if (static) return cfg;
 
     const source: aws.CredentialSource = switch (external.credentials.source) {
@@ -440,7 +441,10 @@ pub const RemoteBackupStore = struct {
             );
         };
         cfg.io = network_io;
-        s3.* = try object_storage.S3.Client.init(alloc, cfg);
+        s3.* = object_storage.S3.Client.init(alloc, cfg) catch |err| {
+            cfg.deinit(alloc);
+            return err;
+        };
         errdefer {
             var client = s3.client();
             client.deinit();
@@ -1888,9 +1892,11 @@ pub fn createManifest(
     errdefer alloc.free(owned_sql_names);
     const unlogged = if (table.sql_persistence) |native| native.kind == .unlogged else false;
     const schema_only = unlogged and format == .native;
+    const native_vector_store = format == .native and !schema_only and table.storage.dense_embeddings == .vector_store;
     const manifest: TableBackupManifest = .{
         .sql_native_indexes_json = owned_sql_names,
-        .format_version = if (unlogged) 3 else format_version,
+        .format_version = if (native_vector_store) 4 else if (unlogged) 3 else format_version,
+        .native_dense_embeddings = if (native_vector_store) .vector_store else null,
         .content_policy = if (schema_only) .schema_only else .complete,
         .persistence_kind = if (unlogged) .unlogged else null,
         .format = format,
@@ -2141,6 +2147,12 @@ pub fn validatePublishedTableManifest(
 }
 
 pub fn validateTableContentPolicy(manifest: *const TableBackupManifest) !void {
+    if (manifest.native_dense_embeddings != null or manifest.format_version == 4) {
+        if (manifest.format_version != 4 or manifest.native_dense_embeddings != .vector_store or manifest.format != .native or
+            manifest.content_policy != .complete or manifest.persistence_kind != null or manifest.artifact_integrity_mode != .declared or manifest.shards.len != 1)
+            return error.UnsupportedBackupFormat;
+        return;
+    }
     if (manifest.persistence_kind == null) {
         if (manifest.format_version != format_version or manifest.content_policy != .complete) return error.UnsupportedBackupFormat;
         return;
@@ -2653,7 +2665,8 @@ pub fn localArtifactStatsEqual(
 
 pub fn createTableRequestFromManifest(alloc: std.mem.Allocator, manifest: *const TableBackupManifest) !tables_api.CreateTableRequest {
     if (manifest.read_schema_json.len > 0) return error.UnsupportedBackupMigrationState;
-    var request: tables_api.CreateTableRequest = .{ .storage = .{ .dense_embeddings = .primary_lsm } };
+    try validateTableContentPolicy(manifest);
+    var request: tables_api.CreateTableRequest = .{ .storage = .{ .dense_embeddings = manifest.native_dense_embeddings orelse .primary_lsm } };
     errdefer request.deinit(alloc);
     // Restore policy/consumers but never source-owned privacy checkpoints.
     // The request takes ownership before any validation that may fail.
@@ -3313,6 +3326,7 @@ pub fn cloneTableBackupManifest(alloc: std.mem.Allocator, manifest: TableBackupM
         .sql_native_indexes_json = owned_sql_names,
         .sql_column_identities_json = owned_columns,
         .format_version = manifest.format_version,
+        .native_dense_embeddings = manifest.native_dense_embeddings,
         .format = manifest.format,
         .artifact_integrity_mode = manifest.artifact_integrity_mode,
         .content_policy = manifest.content_policy,
@@ -4098,6 +4112,28 @@ pub fn shardAdmissionNamespace(table_id: u64, shard: ShardSnapshot) @import("../
         .shard_id = if (shard.doc_identity_shard_id != 0) shard.doc_identity_shard_id else shard.group_id,
         .range_id = if (shard.doc_identity_range_id != 0) shard.doc_identity_range_id else if (shard.range_id != 0) shard.range_id else shard.group_id,
     };
+}
+
+test "native dense vector storage authority survives capture clone and restore admission" {
+    const a = std.testing.allocator;
+    const source: metadata_table_manager.TableRecord = .{ .table_id = 9, .name = "docs", .schema_json = "{}", .indexes_json = "{}", .storage = .{ .dense_embeddings = .vector_store } };
+    const shard: ShardSnapshot = .{ .group_id = 8, .start_key = "", .snapshot_path = "daily/groups/8", .artifact_size_bytes = 12, .artifact_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" };
+    var original = try createManifest(a, "daily", .native, &source, &.{shard});
+    defer original.deinit(a);
+    const encoded = try std.json.Stringify.valueAlloc(a, original, .{});
+    defer a.free(encoded);
+    var restored = try parseTableBackupManifest(a, encoded, "daily");
+    defer restored.deinit(a);
+    var request = try createTableRequestFromManifest(a, &restored);
+    defer request.deinit(a);
+    try std.testing.expectEqual(.vector_store, request.storage.?.dense_embeddings);
+    try std.testing.expectEqual(@as(u32, 4), restored.format_version);
+    restored.format_version = 2;
+    try std.testing.expectError(error.UnsupportedBackupFormat, validateTableContentPolicy(&restored));
+    restored.native_dense_embeddings = null;
+    var historical = try createTableRequestFromManifest(a, &restored);
+    defer historical.deinit(a);
+    try std.testing.expectEqual(.primary_lsm, historical.storage.?.dense_embeddings);
 }
 
 test "external lake restore retains index rebuild obligations without retired publication authority" {

@@ -25,6 +25,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Crc32 = @import("antfly_hash").Crc32;
 const platform_sync = @import("antfly_platform").sync;
+const artifact_spool = @import("artifact_spool.zig");
 const docstore = @import("docstore.zig");
 const native = @import("native.zig");
 const storage_io = @import("../lsm_backend/storage_io.zig");
@@ -80,6 +81,12 @@ pub const Store = struct {
         .rename_is_atomic = true,
     };
 
+    const encrypted_vtable = blk: {
+        var methods = vtable;
+        methods.map_immutable_artifact = null;
+        break :blk methods;
+    };
+
     pub fn init(allocator: Allocator, docs: *docstore.Store) Store {
         return initWithNamespace(allocator, docs, "");
     }
@@ -94,13 +101,14 @@ pub const Store = struct {
 
     fn privateScratchDirectory(raw: *anyopaque) ?[]const u8 {
         const self: *Store = @ptrCast(@alignCast(raw));
+        if (self.docs.file.page_cipher != null) return null;
         return std.fs.path.dirname(self.docs.file.path) orelse ".";
     }
 
     pub fn storage(self: *Store) StorageIo {
         return .{
             .ptr = self,
-            .vtable = &vtable,
+            .vtable = if (self.docs.file.page_cipher != null) &encrypted_vtable else &vtable,
         };
     }
 };
@@ -518,11 +526,12 @@ fn rootIdentityAlloc(
 /// Staging never reserves the document writer slot or pins a file generation;
 /// finish imports it into the current generation under the publication mutex.
 const NativeAtomicWriteSink = struct {
-    const buffer_size = 64 * 1024;
+    const buffer_size = artifact_spool.block_size;
     allocator: Allocator,
     storage: *Store,
     path: []u8,
     file: ?std.Io.File = null,
+    spool: ?*artifact_spool.Spool = null,
     fd_permit: ?storage_io.ProcessNativeFdPermit = null,
     tmp_path: ?[]u8 = null,
     persisted: usize = 0,
@@ -545,15 +554,23 @@ const NativeAtomicWriteSink = struct {
         .set_cache_intent = setCacheIntent,
     };
 
+    const encrypted_vtable = blk: {
+        var methods = vtable;
+        methods.finish_mapped = null;
+        break :blk methods;
+    };
+
     fn create(allocator: Allocator, storage: *Store, path: []const u8) !AtomicWriteSink {
         const self = try allocator.create(NativeAtomicWriteSink);
         errdefer allocator.destroy(self);
         self.* = .{ .allocator = allocator, .storage = storage, .path = try allocator.dupe(u8, path) };
-        return .{ .ptr = self, .vtable = &vtable };
+        return .{ .ptr = self, .vtable = if (storage.docs.file.page_cipher != null) &encrypted_vtable else &vtable };
     }
 
     pub fn deinit(self: *NativeAtomicWriteSink) void {
         const io = self.storage.docs.file.runtime();
+        if (self.spool) |spool| spool.destroy(self.allocator);
+        if (self.storage.docs.file.page_cipher != null) std.crypto.secureZero(u8, &self.buffer);
         if (self.file) |file| file.close(io);
         if (self.fd_permit) |*permit| permit.release();
         if (self.tmp_path) |path| {
@@ -569,7 +586,8 @@ const NativeAtomicWriteSink = struct {
         self.allocator.destroy(self);
     }
 
-    fn reserveArtifact(self: *NativeAtomicWriteSink, bytes: usize) !void {
+    fn reserveArtifact(self: *NativeAtomicWriteSink, length: usize) !void {
+        const bytes = if (self.storage.docs.file.page_cipher != null) artifact_spool.wireLength(length) else length;
         if (self.artifact_lease) |lease| {
             try self.storage.docs.growArtifactBytes(lease, bytes);
         } else {
@@ -593,6 +611,7 @@ const NativeAtomicWriteSink = struct {
         errdefer self.allocator.free(path);
         var fd_permit = try storage_io.ProcessNativeFdPermit.acquire(io);
         errdefer fd_permit.release();
+        if (self.storage.docs.file.page_cipher != null) self.spool = try artifact_spool.Spool.create(self.allocator, io);
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         self.file = file;
         self.fd_permit = fd_permit;
@@ -610,10 +629,12 @@ const NativeAtomicWriteSink = struct {
     fn flush(self: *NativeAtomicWriteSink) !void {
         if (self.buffered == 0) return;
         const file = try self.ensureFile();
-        try file.writePositionalAll(self.storage.docs.file.runtime(), self.buffer[0..self.buffered], self.persisted);
+        if (self.spool) |spool| {
+            try spool.writeBlock(file, self.storage.docs.file.runtime(), self.persisted, self.buffer[0..self.buffered]);
+        } else try file.writePositionalAll(self.storage.docs.file.runtime(), self.buffer[0..self.buffered], self.persisted);
         self.persisted += self.buffered;
         self.buffered = 0;
-        self.artifact_lease.?.noteMaterialized(self.persisted);
+        self.artifact_lease.?.noteMaterialized(if (self.spool != null) artifact_spool.wireLength(self.persisted) else self.persisted);
     }
 
     fn len(ptr: *anyopaque) usize {
@@ -661,11 +682,25 @@ const NativeAtomicWriteSink = struct {
             if (zig017_return_error) |err| self.failure = err;
         }
         const on_disk = if (offset < self.persisted) @min(bytes.len, self.persisted - offset) else 0;
-        if (on_disk > 0) (self.file.?.writePositionalAll(self.storage.docs.file.runtime(), bytes[0..on_disk], offset) catch |zig017_err| {
+        if (on_disk > 0) (self.patchPersisted(bytes[0..on_disk], offset) catch |zig017_err| {
             zig017_return_error = zig017_err;
             return zig017_err;
         });
         if (on_disk < bytes.len) @memcpy(self.buffer[offset + on_disk - self.persisted ..][0 .. bytes.len - on_disk], bytes[on_disk..]);
+    }
+
+    fn patchPersisted(self: *NativeAtomicWriteSink, data: []const u8, offset: usize) !void {
+        const io = self.storage.docs.file.runtime();
+        if (self.spool) |spool| return spool.patch(self.file.?, io, self.persisted, offset, data);
+        try self.file.?.writePositionalAll(io, data, offset);
+    }
+
+    pub fn readPositionalAll(self: *NativeAtomicWriteSink, io: std.Io, out: []u8, offset: u64) !usize {
+        if (self.spool) |spool| {
+            try spool.read(self.file.?, io, self.persisted, @intCast(offset), out);
+            return out.len;
+        }
+        return self.file.?.readPositionalAll(io, out, offset);
     }
 
     fn crc32Prefix(ptr: *anyopaque, len_prefix: usize) !u32 {
@@ -689,7 +724,7 @@ const NativeAtomicWriteSink = struct {
         const end = offset + range_len;
         while (pos < @min(end, self.persisted)) {
             const n = @min(scratch.len, @min(end, self.persisted) - pos);
-            if ((self.file.?.readPositionalAll(self.storage.docs.file.runtime(), scratch[0..n], pos) catch |zig017_err| {
+            if ((self.readPositionalAll(self.storage.docs.file.runtime(), scratch[0..n], pos) catch |zig017_err| {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             }) != n)
@@ -754,8 +789,9 @@ const NativeAtomicWriteSink = struct {
 
     fn publish(ptr: *anyopaque, destination: *native.NativeFile) !void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
-        if (self.file) |file| {
-            try destination.putIndexCatalogRecordFromFile(self.path, file, self.persisted, self.write_options);
+        if (self.file != null) {
+            if (self.spool) |spool| spool.cached_start = null;
+            try destination.putIndexCatalogRecordFromReader(self.path, self, self.persisted, self.write_options);
         } else {
             try destination.putIndexCatalogRecordWithOptions(self.path, self.buffer[0..self.buffered], self.write_options);
         }
@@ -1458,6 +1494,64 @@ test "lite native staged atomic writes discard failed imports and poisoned sourc
     const value = try storage.readFileAlloc(alloc, "/stable", bytes.len);
     defer alloc.free(value);
     try std.testing.expectEqualSlices(u8, &bytes, value);
+    try std.testing.expect((try docs.checkWithCancel(null)).valid);
+}
+
+test "lite encrypted index spills patch and verify blocks before publication" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "index.aflite");
+    defer a.free(path);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keyring", .data = "{\"active\":\"index\",\"keys\":[{\"id\":\"index\",\"key\":\"abababababababababababababababababababababababababababababababab\"}]}" });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    var docs = try docstore.Store.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+    defer docs.close();
+    var indexes = Store.init(a, &docs);
+    const storage = indexes.storage();
+    const block = artifact_spool.block_size;
+    const bytes = try a.alloc(u8, block * 2 + 17);
+    defer a.free(bytes);
+    @memset(bytes, 's');
+    const marker = "sensitive index payload";
+    @memcpy(bytes[7..][0..marker.len], marker);
+    for ([_]bool{ false, true }) |damage| {
+        var sink = try storage.beginAtomicWrite(a, "/index-run");
+        var owned = true;
+        defer if (owned) sink.abort();
+        try sink.appendSlice(bytes);
+        try sink.writeAt(block - 3, "changed");
+        @memcpy(bytes[block - 3 ..][0..7], "changed");
+        try sink.writeAt(block * 2 - 2, "patch");
+        @memcpy(bytes[block * 2 - 2 ..][0..5], "patch");
+        try std.testing.expectEqual(Crc32.hash(bytes), try sink.crc32Prefix(bytes.len));
+        const impl: *NativeAtomicWriteSink = @ptrCast(@alignCast(sink.ptr));
+        const fd = impl.file.?;
+        const wire_len = artifact_spool.wireLength(2 * block);
+        try std.testing.expectEqual(wire_len, (try fd.stat(io)).size);
+        const wire = try a.alloc(u8, @intCast(wire_len));
+        defer a.free(wire);
+        try std.testing.expectEqual(wire.len, try fd.readPositionalAll(io, wire, 0));
+        try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+        try std.testing.expectError(error.MappedArtifactUnsupported, sink.finishMapped());
+        try std.testing.expect(storage.privateScratchDirectory(".") == null);
+        if (damage) {
+            try sink.writeAt(block + 10, "unpublished");
+            wire[0] ^= 1;
+            try fd.writePositionalAll(io, wire[0..1], 0);
+        }
+        owned = false;
+        if (damage) {
+            try std.testing.expectError(error.AuthenticationFailed, sink.finish());
+        } else try sink.finish();
+        const published = try storage.readFileAlloc(a, "/index-run", bytes.len);
+        defer a.free(published);
+        try std.testing.expectEqualSlices(u8, bytes, published);
+    }
+    try std.testing.expectError(error.MappedArtifactUnsupported, storage.mapImmutableArtifact(a, "/index-run"));
     try std.testing.expect((try docs.checkWithCancel(null)).valid);
 }
 

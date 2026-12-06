@@ -105,6 +105,8 @@ const (
 // --inference-kv-budget-mb/--inference-scratch-budget-mb/
 // --process-memory-budget-mb flags.
 type OpenOptions struct {
+	// FileKeyring supplies the wrapping keys for an encrypted Lite database.
+	FileKeyring string
 	// ModelsDir selects models used by database enrichments. Empty uses default.
 	ModelsDir string
 	// InferenceConnectionsJSON is an operator-owned map of managed inference connections.
@@ -489,7 +491,18 @@ func openWithOptions(path string, opts OpenOptions, create bool) (*DB, error) {
 
 	var handle *C.antfly_db
 	var code C.antfly_error_code
-	if create {
+	if opts.FileKeyring != "" {
+		if strings.IndexByte(opts.FileKeyring, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
+			return nil, fmt.Errorf("invalid encrypted Lite database or keyring path")
+		}
+		ring := C.CString(opts.FileKeyring)
+		defer C.free(unsafe.Pointer(ring))
+		if create {
+			code = C.antfly_lite_create_with_keyring(cPath, ring, &cOpts, &handle)
+		} else {
+			code = C.antfly_lite_open_with_keyring(cPath, ring, &cOpts, &handle)
+		}
+	} else if create {
 		code = C.antfly_db_create_with_options(cPath, &cOpts, &handle)
 	} else {
 		code = C.antfly_db_open_with_options(cPath, &cOpts, &handle)

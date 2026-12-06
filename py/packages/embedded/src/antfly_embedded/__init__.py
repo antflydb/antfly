@@ -216,6 +216,7 @@ class OpenOptions:
     scratch_budget_mb: int = 0
     process_memory_budget_mb: int = 0
     busy_timeout: float | int | timedelta | None = None
+    file_keyring: str | os.PathLike[str] | None = None
 
 
 def _new_database(handle: _ctypes.c_void_p) -> Database:
@@ -328,8 +329,18 @@ def _open_with_options(path: str | os.PathLike[str], opts: OpenOptions, create: 
 
     c_path = _ffi.path_to_bytes(path)
     handle = _ctypes.c_void_p()
-    fn = lib.antfly_db_create_with_options if create else lib.antfly_db_open_with_options
-    code = fn(c_path, _ctypes.byref(c_opts), _ctypes.byref(handle))
+    if opts.file_keyring is None:
+        fn = lib.antfly_db_create_with_options if create else lib.antfly_db_open_with_options
+        code = fn(c_path, _ctypes.byref(c_opts), _ctypes.byref(handle))
+    else:
+        ring = _ffi.path_to_bytes(opts.file_keyring)
+        if not ring or b"\0" in ring or b"\0" in c_path:
+            raise errors.InvalidArgumentError(message="invalid encrypted Lite database or keyring path")
+        symbol = "antfly_lite_create_with_keyring" if create else "antfly_lite_open_with_keyring"
+        fn = getattr(lib, symbol, None)
+        if fn is None:
+            raise errors.UnsupportedError(message="loaded libantfly lacks encrypted Lite support")
+        code = fn(c_path, ring, _ctypes.byref(c_opts), _ctypes.byref(handle))
     errors.raise_for_code(code)
     return _new_database(handle)
 
@@ -341,6 +352,7 @@ def create(
     mode: OpenMode = OpenMode.WRITER,
     profile: Profile = Profile.NATIVE,
     no_sync: bool = False,
+    file_keyring: str | os.PathLike[str] | None = None,
     busy_timeout: float | int | timedelta | None = None,
     local_runtime: bool = False,
     remote_provider: bool = False,
@@ -362,6 +374,7 @@ def create(
         mode=mode,
         profile=profile,
         no_sync=no_sync,
+        file_keyring=file_keyring,
         busy_timeout=busy_timeout,
         remote_provider_configured=remote_provider,
         local_runtime_configured=local_runtime,
@@ -385,6 +398,7 @@ def open(
     mode: OpenMode = OpenMode.WRITER,
     profile: Profile = Profile.NATIVE,
     no_sync: bool = False,
+    file_keyring: str | os.PathLike[str] | None = None,
     busy_timeout: float | int | timedelta | None = None,
     local_runtime: bool = False,
     remote_provider: bool = False,
@@ -406,6 +420,7 @@ def open(
         mode=mode,
         profile=profile,
         no_sync=no_sync,
+        file_keyring=file_keyring,
         busy_timeout=busy_timeout,
         remote_provider_configured=remote_provider,
         local_runtime_configured=local_runtime,
@@ -422,34 +437,30 @@ def open(
     return open_with_options(path, opts)
 
 
-def open_readonly(path: str | os.PathLike[str]) -> Database:
+def open_readonly(path: str | os.PathLike[str], *, file_keyring: str | os.PathLike[str] | None = None) -> Database:
     """Open an existing Antfly Lite database file read-only."""
-    return open_with_options(path, OpenOptions(mode=OpenMode.READONLY, profile=Profile.NATIVE))
+    return open_with_options(
+        path, OpenOptions(mode=OpenMode.READONLY, profile=Profile.NATIVE, file_keyring=file_keyring)
+    )
 
 
-def open_status_only(path: str | os.PathLike[str]) -> Database:
+def open_status_only(path: str | os.PathLike[str], *, file_keyring: str | os.PathLike[str] | None = None) -> Database:
     """Open enough of an Antfly Lite database to read status."""
-    return open_with_options(path, OpenOptions(mode=OpenMode.STATUS_ONLY, profile=Profile.NATIVE))
+    return open_with_options(
+        path, OpenOptions(mode=OpenMode.STATUS_ONLY, profile=Profile.NATIVE, file_keyring=file_keyring)
+    )
 
 
-def open_hosted(path: str | os.PathLike[str]) -> Database:
+def open_hosted(path: str | os.PathLike[str], *, file_keyring: str | os.PathLike[str] | None = None) -> Database:
     """Open an existing Antfly Lite database in hosted/manual maintenance
     mode. In this profile callers drive pending work explicitly with
     run_until_idle()."""
-    _ffi.validate_abi()
-    lib = _ffi.get_lib()
-    handle = _ctypes.c_void_p()
-    errors.raise_for_code(lib.antfly_lite_open_hosted(_ffi.path_to_bytes(path), _ctypes.byref(handle)))
-    return _new_database(handle)
+    return open(path, profile=Profile.HOSTED, file_keyring=file_keyring)
 
 
-def create_hosted(path: str | os.PathLike[str]) -> Database:
+def create_hosted(path: str | os.PathLike[str], *, file_keyring: str | os.PathLike[str] | None = None) -> Database:
     """Create a new Antfly Lite database in hosted/manual maintenance mode."""
-    _ffi.validate_abi()
-    lib = _ffi.get_lib()
-    handle = _ctypes.c_void_p()
-    errors.raise_for_code(lib.antfly_lite_create_hosted(_ffi.path_to_bytes(path), _ctypes.byref(handle)))
-    return _new_database(handle)
+    return create(path, profile=Profile.HOSTED, file_keyring=file_keyring)
 
 
 def check_file(path: str | os.PathLike[str], *, raw: bool = False):

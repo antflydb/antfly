@@ -229,6 +229,33 @@ The compiler admits a bounded, explicit subset of PostgreSQL. Anything outside i
 
 Tables resolve as `table`, `namespace.table`, or `database.namespace.table`. The full boundary, including what is deliberately excluded, is in [COMPILER_SUPPORT.md](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly-embedded/src/sql/COMPILER_SUPPORT.md).
 
+### Encrypt an individual SQL value
+
+Use a bound passphrase to encrypt a value that the application will store in a
+`bytea` column. Each encryption draws fresh randomness. A caller who can read
+the ciphertext needs the passphrase to recover the value. The database process
+receives both arguments, so use TLS for remote connections and keep driver
+parameter tracing disabled when handling secrets.
+
+| Function | Returns |
+| --- | --- |
+| `pgp_sym_encrypt(text, text)` | `bytea` |
+| `pgp_sym_encrypt_bytea(bytea, text)` | `bytea` |
+| `pgp_sym_decrypt(bytea, text)` | `text` |
+| `pgp_sym_decrypt_bytea(bytea, text)` | `bytea` |
+
+For example, execute `SELECT pgp_sym_encrypt($1::text, $2::text)` with the
+message and passphrase as parameters. To read the result, bind the returned
+bytes and the same passphrase to `SELECT pgp_sym_decrypt($1::bytea, $2::text)`.
+Use the binary overloads for arbitrary bytes. A SQL NULL in either argument
+produces NULL. A wrong passphrase or damaged ciphertext produces an error.
+
+These built-in functions support PostgreSQL pgcrypto's default uncompressed
+symmetric OpenPGP profile with AES-128, an iterated salted SHA-1 key derivation
+and an integrity-protected data packet. The supported signatures take two
+arguments. The application owns passphrase distribution and rotation. Volume
+and backup encryption cover separate copies of the data. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/18/pgcrypto.html)
+
 ### Typed SQL from TypeScript and Rust
 
 `@antfly/sdk/kysely` wires Kysely to the pgwire listener with Antfly's catalog for introspection, exact `BIGINT` and `NUMERIC` handling, type generation, and migrations guarded by a persistent lock:

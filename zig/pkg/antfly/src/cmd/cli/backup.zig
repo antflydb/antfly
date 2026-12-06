@@ -24,6 +24,9 @@ const portable_backup = antfly.portable_backup;
 const backup_bundle_io = antfly.backup_bundle_io;
 const backups_api = antfly.public_api.backups;
 const fs_paths = antfly.common.fs_paths;
+const encrypted = @import("antfly_local_sources").common_backup_files;
+const publishTemporaryFileNoReplace = encrypted.publishTemporaryFileNoReplace;
+const deleteFile = encrypted.deleteFile;
 
 const default_restore_wait_timeout_ms: u64 = 30 * 60 * 1000;
 const restore_poll_interval_ms: u64 = 1000;
@@ -74,6 +77,7 @@ const BackupArgs = struct {
     url: ?[]const u8 = null,
     output: ?[]const u8 = null,
     bundle_out: ?[]const u8 = null,
+    keyring: ?[]const u8 = null,
     export_existing: bool = false,
     connection: ?[]const u8 = null,
     location_explicit: bool = false,
@@ -84,24 +88,75 @@ const BackupArgs = struct {
 };
 
 const InspectArgs = struct {
+    file_keyring: ?[]const u8 = null,
     help: bool = false,
     input_path: ?[]const u8 = null,
+    keyring: ?[]const u8 = null,
+    staging_dir: ?[]const u8 = null,
     destination_capabilities: ?[]const u8 = null,
     max_input_bytes: u64 = 64 * 1024 * 1024 * 1024,
     max_expanded_bytes: u64 = 128 * 1024 * 1024 * 1024,
 };
 
+pub const EncryptionCommand = enum { encrypt, rewrap, rekey };
+
+pub fn runArchiveEncryption(command: EncryptionCommand, allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    var input: ?[]const u8 = null;
+    var output: ?[]const u8 = null;
+    var keyring: ?[]const u8 = null;
+    var new_keyring: ?[]const u8 = null;
+    while (args.next()) |arg| {
+        if (cli.isHelpArg(arg)) {
+            if (command != .encrypt) cli.output.notice("usage: antfly backup {s} --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW\n", .{@tagName(command)}) else cli.output.notice("usage: antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE\n", .{});
+            return;
+        }
+        const dest = if (std.mem.eql(u8, arg, "--input")) &input else if (std.mem.eql(u8, arg, "--out")) &output else if (std.mem.eql(u8, arg, "--keyring")) &keyring else if (command != .encrypt and std.mem.eql(u8, arg, "--new-keyring")) &new_keyring else return error.UnknownArgument;
+        if (dest.* != null) return error.DuplicateArgument;
+        dest.* = try nextRequired(args);
+    }
+    const source = input orelse return error.MissingArgument;
+    const destination = output orelse return error.MissingArgument;
+    const recovery = keyring orelse return error.BackupKeyRequired;
+    switch (command) {
+        .encrypt => try encrypted.encrypt(allocator, io, source, destination, recovery),
+        inline .rewrap, .rekey => |action| try @field(encrypted, @tagName(action))(allocator, io, source, destination, recovery, new_keyring orelse return error.BackupKeyRequired),
+    }
+    try cli.output.acknowledge("backup");
+}
+
 /// Offline inspection has no server client, restore target or admission side effects.
 pub fn runInspect(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     const opts = parseInspectArgs(args) catch cli.argumentError("invalid backup inspect arguments; use antfly backup inspect --help", .{});
     if (opts.help) {
-        cli.output.notice("usage: antfly backup inspect --input FILE [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]\nEmits a JSON report; command success does not imply restore compatibility.\n", .{});
+        cli.output.notice("usage: antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]\nEmits a JSON report; command success does not imply restore compatibility.\n", .{});
         return;
     }
     validateInspectArgs(opts) catch cli.argumentError("backup inspect requires --input FILE and positive size limits", .{});
     const capabilities = if (opts.destination_capabilities) |path| try cli.readFileAlloc(io, allocator, path, 1024 * 1024) else null;
     defer if (capabilities) |bytes| allocator.free(bytes);
-    const json = try lite_restore_staging.inspectInputJsonAlloc(allocator, opts.input_path.?, capabilities, opts.max_input_bytes, opts.max_expanded_bytes);
+    const json = blk: {
+        const input = encrypted.prepare(allocator, io, opts.input_path.?, opts.keyring, opts.staging_dir orelse ".", opts.max_input_bytes, opts.max_expanded_bytes) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            var report: @import("antfly_local_sources").storage_lite_backup_preflight.Report = .{
+                .allocator = allocator,
+                .analysis_complete = false,
+                .failure_code = switch (err) {
+                    error.BackupKeyRequired => "backup_key_required",
+                    error.Unavailable => "backup_key_unavailable",
+                    error.CorruptInput, error.InvalidEncryptedBackup, error.EndOfStream => "encrypted_input_invalid",
+                    error.UnsupportedBackupEncryption => "unsupported_backup_encryption",
+                    error.BackupInputLimitExceeded, error.BackupExpansionLimitExceeded, error.BackupManifestTooLarge => "limit_exceeded",
+                    error.SourceFileChanged => "source_changed",
+                    error.Canceled => "cancelled",
+                    else => "input_uninspectable",
+                },
+            };
+            defer report.deinit();
+            break :blk try report.jsonAlloc(capabilities);
+        };
+        defer input.deinit(allocator, io);
+        break :blk try lite_restore_staging.inspectInputWithKeysJsonAlloc(allocator, input.path, capabilities, opts.max_input_bytes, opts.max_expanded_bytes, opts.file_keyring, opts.staging_dir orelse input.directory);
+    };
     defer allocator.free(json);
     // The inspection report is a portable JSON artifact. Presentation policy
     // must not summarize, envelope, fingerprint or truncate its inventory.
@@ -113,6 +168,15 @@ fn parseInspectArgs(args: *std.process.Args.Iterator) !InspectArgs {
     while (args.next()) |arg| {
         if (cli.isHelpArg(arg) or std.mem.eql(u8, arg, "help")) {
             out.help = true;
+        } else if (std.mem.eql(u8, arg, "--file-keyring")) {
+            if (out.file_keyring != null) return error.DuplicateArgument;
+            out.file_keyring = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--keyring")) {
+            if (out.keyring != null) return error.DuplicateArgument;
+            out.keyring = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--staging-dir")) {
+            if (out.staging_dir != null) return error.DuplicateArgument;
+            out.staging_dir = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
             if (out.input_path != null) return error.DuplicateArgument;
             out.input_path = try nextRequired(args);
@@ -142,6 +206,8 @@ const RestoreArgs = struct {
     restore_mode: ?[]const u8 = null,
     url: ?[]const u8 = null,
     input_path: ?[]const u8 = null,
+    keyring: ?[]const u8 = null,
+    staging_dir: ?[]const u8 = null,
     connection: ?[]const u8 = null,
     idempotency_key: ?[]const u8 = null,
     wait: bool = false,
@@ -177,7 +243,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
     };
 
     if (opts.export_existing) {
-        try writeBundleFromLocalBackup(allocator, io, opts.location, opts.backup_id.?, opts.bundle_out.?);
+        try writeBundleFromLocalBackup(allocator, io, opts.location, opts.backup_id.?, opts.bundle_out.?, opts.keyring);
         try cli.output.acknowledge("backup");
         return;
     }
@@ -214,7 +280,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
         const bid = opts.backup_id orelse cli.argumentError("--backup-id is required", .{});
         if (opts.bundle_out) |output_path| {
             try ensureExportPathAvailable(io, output_path);
-            if (std.mem.eql(u8, selected_format, "portable")) {
+            if (opts.keyring == null and std.mem.eql(u8, selected_format, "portable")) {
                 const companion_path = try std.fmt.allocPrint(allocator, "{s}.manifest.json", .{output_path});
                 defer allocator.free(companion_path);
                 try ensureExportPathAvailable(io, companion_path);
@@ -222,7 +288,7 @@ pub fn runBackup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clien
         }
         try client.backupTable(tbl, .{ .backup_id = bid, .location = opts.location, .connection = connection, .format = selected_format });
         if (opts.bundle_out) |output_path|
-            try writeBundleFromLocalBackup(allocator, io, opts.location, bid, output_path);
+            try writeBundleFromLocalBackup(allocator, io, opts.location, bid, output_path, opts.keyring);
         try cli.output.acknowledge("backup");
         if (!cli.isAgent()) cli.output.notice("Backup command successful.\n", .{});
         return;
@@ -288,6 +354,7 @@ fn writeBundleFromLocalBackup(
     location_uri: []const u8,
     backup_id: []const u8,
     output_path: []const u8,
+    keyring_path: ?[]const u8,
 ) !void {
     try ensureExportPathAvailable(io, output_path);
     const backup_root = try backups_api.parseFileLocation(location_uri);
@@ -306,7 +373,13 @@ fn writeBundleFromLocalBackup(
         if (manifest.shards.len != 1) return error.UnsupportedMultiRangeTable;
         const source_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ backup_root, manifest.shards[0].snapshot_path });
         defer allocator.free(source_path);
-        try publishPortableBackup(allocator, io, source_path, output_path, &manifest);
+        if (keyring_path) |keyring| {
+            if (std.fs.path.dirname(output_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
+            try encrypted.encryptArchive(allocator, io, source_path, output_path, keyring, source_manifest_bytes, .{
+                .size = manifest.shards[0].artifact_size_bytes,
+                .sha256 = manifest.shards[0].artifact_sha256,
+            });
+        } else try publishPortableBackup(allocator, io, source_path, output_path, &manifest);
         return;
     }
 
@@ -332,33 +405,27 @@ fn writeBundleFromLocalBackup(
     var manifest_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(source_manifest_bytes, &manifest_digest, .{});
 
-    if (std.fs.path.dirname(output_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
-    var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
-    const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
-    const temporary_path = try std.fmt.allocPrint(allocator, "{s}.partial-{s}", .{ output_path, &nonce_hex });
-    defer allocator.free(temporary_path);
-    var temporary_exists = true;
-    defer if (temporary_exists) deleteFile(io, temporary_path) catch {};
-    var file = try fs_paths.createFilePortable(io, temporary_path, .{ .truncate = true, .exclusive = true });
-    var file_open = true;
-    defer if (file_open) file.close(io);
+    var staged = try encrypted.StagedOutput.create(allocator, io, output_path);
+    defer staged.deinit(allocator, io);
     var writer_buffer: [256 * 1024]u8 = undefined;
-    var writer = file.writer(io, &writer_buffer);
+    var writer = staged.file.writer(io, &writer_buffer);
+    var ring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path orelse "" };
+    var sealer = if (keyring_path != null)
+        try @import("antfly_local_sources").storage_encrypted_backup.Sealer.init(allocator, io, ring.provider(), "", &writer.interface)
+    else
+        null;
+    defer if (sealer) |*cipher| cipher.deinit(allocator);
     try backup_bundle_io.packNativePathsToWriter(
         allocator,
         io,
         backup_root,
         selected.items,
-        &writer.interface,
+        if (sealer) |*cipher| &cipher.interface else &writer.interface,
         .{ .backup_id = backup_id, .table_name = manifest.table_name, .verified_trees = verified_trees, .verified_manifest = .{ .path = metadata_path, .sha256 = manifest_digest } },
     );
+    if (sealer) |*cipher| try cipher.finish();
     try writer.end();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    try publishTemporaryFileNoReplace(io, temporary_path, output_path);
-    temporary_exists = false;
+    try staged.publish(io);
 }
 
 fn publishPortableBackup(
@@ -424,27 +491,6 @@ fn publishPortableBackup(
     try publishTemporaryFileNoReplace(io, temporary_path, output_path);
 }
 
-/// Atomically publishes a fully synced temporary file without ever replacing
-/// an existing user artifact. Linking is the commit point: it is one metadata
-/// operation, fails if `output_path` already exists, and keeps the completed
-/// inode reachable if cleanup of the temporary name is interrupted.
-fn publishTemporaryFileNoReplace(io: std.Io, temporary_path: []const u8, output_path: []const u8) !void {
-    std.Io.Dir.hardLink(.cwd(), temporary_path, .cwd(), output_path, io, .{}) catch |err| switch (err) {
-        error.PathAlreadyExists => return error.PathAlreadyExists,
-        else => return err,
-    };
-    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
-    try deleteFile(io, temporary_path);
-    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
-}
-
-fn deleteFile(io: std.Io, path: []const u8) !void {
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.deleteFileAbsolute(io, path)
-    else
-        try std.Io.Dir.cwd().deleteFile(io, path);
-}
-
 pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {
     const opts = parseRestoreArgs(args) catch cli.argumentError("invalid restore arguments", .{});
     if (opts.help) {
@@ -466,7 +512,9 @@ pub fn runRestore(allocator: std.mem.Allocator, io: std.Io, client: *antfly_clie
         const tbl = opts.table_name orelse cli.argumentError("--table is required with --input", .{});
         const location = try restoreInputLocationAlloc(allocator, input, opts);
         defer allocator.free(location);
-        var plan = try prepareInputRestorePlan(allocator, input, tbl, opts.backup_id, location, connection);
+        const prepared = try encrypted.prepare(allocator, io, input, opts.keyring, opts.staging_dir orelse ".", encrypted.default_input_limit, encrypted.default_input_limit);
+        defer prepared.deinit(allocator, io);
+        var plan = try prepareInputRestorePlan(allocator, prepared.path, tbl, opts.backup_id, location, connection, opts.staging_dir orelse prepared.directory);
         defer plan.deinit(allocator);
         var resp = try client.restoreTableWithOptions(plan.tableName(), plan.request, .{ .idempotency_key = opts.idempotency_key });
         defer resp.deinit();
@@ -537,8 +585,9 @@ pub fn prepareInputRestorePlan(
     backup_id: ?[]const u8,
     location: []const u8,
     connection: []const u8,
+    staging_dir: ?[]const u8,
 ) !InputRestorePlan {
-    const staged = lite_restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id orelse "", location) catch |err| {
+    const staged = lite_restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id orelse "", location, staging_dir) catch |err| {
         if (err == error.UnsupportedBackupMigrationState) {
             std.log.err("the backup contains an active schema migration; finish the migration on the source server and take a new backup", .{});
         } else if (err == error.UnsupportedEmbeddedLiteIndex) {
@@ -584,6 +633,9 @@ fn parseBackupArgs(args: *std.process.Args.Iterator) !BackupArgs {
         } else if (std.mem.eql(u8, arg, "--output") or std.mem.eql(u8, arg, "-o")) {
             if (out.output != null) return error.DuplicateArgument;
             out.output = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--keyring")) {
+            if (out.keyring != null) return error.DuplicateArgument;
+            out.keyring = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--out")) {
             out.bundle_out = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--export-existing")) {
@@ -620,6 +672,12 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
             out.connection = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--mode")) {
             out.restore_mode = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--keyring")) {
+            if (out.keyring != null) return error.DuplicateArgument;
+            out.keyring = try nextRequired(args);
+        } else if (std.mem.eql(u8, arg, "--staging-dir")) {
+            if (out.staging_dir != null) return error.DuplicateArgument;
+            out.staging_dir = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "-i")) {
             out.input_path = try nextRequired(args);
         } else if (std.mem.eql(u8, arg, "--url")) {
@@ -640,6 +698,8 @@ fn parseRestoreArgs(args: *std.process.Args.Iterator) !RestoreArgs {
 }
 
 fn validateBackupArgs(opts: BackupArgs) !void {
+    if (opts.keyring != null and opts.bundle_out == null) return error.UnsupportedBundleOutput;
+    if (opts.bundle_out) |path| if (std.mem.endsWith(u8, path, ".afe") and opts.keyring == null) return error.BackupKeyRequired;
     if (!opts.location_explicit) return error.BackupLocationRequired;
     if (opts.export_existing) {
         if (opts.backup_id == null or opts.bundle_out == null or opts.table_name != null or
@@ -672,6 +732,7 @@ fn validateBackupCursor(cursor: []const u8) !void {
 }
 
 fn validateRestoreArgs(opts: RestoreArgs) !void {
+    if (opts.input_path == null and (opts.keyring != null or opts.staging_dir != null)) return error.RestoreInputRequired;
     if (opts.table_name != null and opts.tables_str != null) return error.ConflictingTableSelection;
     if (opts.input_path) |input| {
         if (opts.tables_str != null or opts.table_name == null) return error.InvalidRestoreInputTarget;
@@ -682,7 +743,7 @@ fn validateRestoreArgs(opts: RestoreArgs) !void {
 }
 
 fn isPortableRestoreInputPath(path: []const u8) bool {
-    return std.mem.endsWith(u8, path, ".aflite") or std.mem.endsWith(u8, path, ".afb") or std.mem.endsWith(u8, path, ".afb2");
+    return std.mem.endsWith(u8, path, ".afe") or std.mem.endsWith(u8, path, ".aflite") or std.mem.endsWith(u8, path, ".afb") or std.mem.endsWith(u8, path, ".afb2");
 }
 
 fn restoreInputLocationAlloc(allocator: std.mem.Allocator, input_path: []const u8, opts: RestoreArgs) ![]u8 {
@@ -714,11 +775,14 @@ fn tableListFatal(err: anyerror) noreturn {
 
 pub const usage =
     \\usage:
-    \\  antfly backup --table <name> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--out <backup.afb>] [--url <url>]
+    \\  antfly backup --table <name> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--out <backup.afb|backup.afe> [--keyring FILE]] [--url <url>]
     \\  antfly backup --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--format native|portable] [--url <url>]
     \\  antfly backup --list --connection <id> --location <uri> [--limit <1-1000>] [--cursor <cursor>] [--output json] [--url <url>]
     \\
-    \\  antfly backup inspect --input FILE [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
+    \\  antfly backup encrypt --input FILE.afb --out FILE.afe --keyring FILE
+    \\  antfly backup rewrap --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
+    \\  antfly backup rekey --input FILE.afe --out NEW.afe --keyring OLD --new-keyring NEW
+    \\  antfly backup inspect --input FILE [--file-keyring FILE] [--keyring FILE] [--staging-dir DIR] [--destination-capabilities FILE] [--max-input-bytes N] [--max-expanded-bytes N]
     \\
     \\notes:
     \\  Network backups are written by the server through the named connection.
@@ -729,7 +793,7 @@ pub const usage =
     \\  file:// paths are absolute and must be inside the connection root.
     \\  Table and cluster backups default to the portable format.
     \\  Backup listing returns one page and includes next_cursor when more results remain.
-    \\  Portable exports also write <archive>.manifest.json. Keep both files together.
+    \\  Plaintext portable exports also write <archive>.manifest.json. Keep both files together.
     \\  Resume local export: antfly backup --export-existing --backup-id <id> --location <file-uri> --out <path>
     \\  Use `antfly lite backup <db.aflite> --out <backup.afb>` for a local portable AFB2 artifact.
     \\
@@ -743,7 +807,7 @@ pub const restore_usage =
     \\usage:
     \\  antfly restore --table <name> --backup-id <id> --connection <id> --location <uri> [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\  antfly restore --tables <a,b> --backup-id <id> --connection <id> --location <uri> [--mode <mode>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
-    \\  antfly restore --input <db.aflite|backup.afb|backup.afb2> --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
+    \\  antfly restore --input <db.aflite|backup.afb|backup.afb2|backup.afe> [--keyring FILE] [--staging-dir DIR] --table <name> --connection <id> --location <shared-uri> [--backup-id <id>] [--idempotency-key <key>] [--wait] [--wait-timeout <seconds>] [--url <url>]
     \\
     \\notes:
     \\  `--input` auto-detects AFB1 portable, AFB2 portable, or AFB2 native.
@@ -804,6 +868,7 @@ test "backup cli accepts native AFB2 output from a shared local repository" {
     const opts = try parseBackupArgs(&iter);
     try validateBackupArgs(opts);
     try std.testing.expectEqualStrings("docs.afb", opts.bundle_out.?);
+    try std.testing.expect(opts.keyring == null);
 }
 
 test "network backup requires explicit location" {

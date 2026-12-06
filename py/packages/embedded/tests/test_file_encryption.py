@@ -1,0 +1,172 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import json
+import multiprocessing
+import os
+import secrets
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+import antfly_embedded as af
+from antfly_embedded import dbapi
+
+
+def write_ring(path):
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
+        stream.write(json.dumps({"active": "key", "keys": [{"id": "key", "key": secrets.token_hex(32)}]}))
+    return path
+
+
+def test_encrypted_owner_authenticates_each_open(require_native, tmp_path):
+    path = tmp_path / "source.aflite"
+    ring = write_ring(tmp_path / "source.json")
+    wrong = write_ring(tmp_path / "wrong.json")
+    snapshot = tmp_path / "snapshot.aflite"
+    marker = "protected-patient-value-1557"
+    with af.create(path, file_keyring=ring) as db:
+        with pytest.raises(af.errors.InvalidArgumentError, match="LiteFileKeyRequired"):
+            af.open(path)
+        with pytest.raises(af.errors.InvalidArgumentError, match="InvalidLiteFileCredentials"):
+            af.open(path, file_keyring=wrong)
+        with af.open(path, file_keyring=ring) as peer:
+            saved = ring.with_suffix(".offline")
+            ring.rename(saved)
+            db.batch_json({"inserts": {"patient": {"name": marker}}})
+            assert peer.lookup("patient")["name"] == marker
+            db.sql("CREATE TABLE patients (id BIGINT PRIMARY KEY, name TEXT)")
+            db.sql("INSERT INTO patients (_id,id,name) VALUES ('one',1,'protected-patient-value-1557')")
+            assert peer.sql("SELECT name FROM patients")["rows"] == [[marker]]
+            assert db.check()["valid"]
+            db.copy_stable_snapshot(str(snapshot))
+            backup = db.backup()
+            assert marker.encode() in backup
+    saved.rename(ring)
+    for file in (path, snapshot):
+        assert marker.encode() not in file.read_bytes()
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, antfly_embedded as af\n"
+                "with af.open(sys.argv[1], mode=af.OpenMode.READONLY, file_keyring=sys.argv[2]) as db:\n"
+                "    assert db.lookup('patient')['name'] == sys.argv[3]\n"
+                "    assert db.sql('SELECT name FROM patients')['rows'] == [[sys.argv[3]]]",
+                str(file),
+                str(ring),
+                marker,
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+            check=True,
+            timeout=90,
+        )
+    with pytest.raises(af.errors.InvalidArgumentError, match="LiteFileKeyRequired"):
+        af.restore(path, backup, replace=True)
+    with af.open(path, file_keyring=ring) as db:
+        assert db.lookup("patient")["name"] == marker
+    restored = tmp_path / "restored.aflite"
+    with af.create(restored, file_keyring=wrong) as dest:
+        dest.import_backup(backup)
+        assert dest.lookup("patient")["name"] == marker
+    with af.open(restored, file_keyring=wrong) as dest:
+        assert dest.sql("SELECT name FROM patients")["rows"] == [[marker]]
+    assert marker.encode() not in restored.read_bytes()
+    with closing(dbapi.connect(restored, file_keyring=wrong)) as conn, closing(conn.cursor()) as cursor:
+        cursor.execute("SELECT name FROM patients")
+        assert cursor.fetchone() == (marker,)
+
+
+def test_encrypted_writer_handoff(require_native, tmp_path):
+    path = tmp_path / "handoff.aflite"
+    ring = write_ring(tmp_path / "keys.json")
+    with af.create(path, file_keyring=ring, busy_timeout=10) as writer:
+        writer.batch_json({"inserts": {"parent": {"version": 1}}})
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import sys
+import antfly_embedded as af
+with af.open(sys.argv[1], file_keyring=sys.argv[2], busy_timeout=10) as peer:
+    assert peer.lookup("parent") == {"version": 1}
+    peer.batch_json({"inserts": {"peer": {"version": 2}}})
+""",
+                str(path),
+                str(ring),
+            ],
+            env={**os.environ, "PYTHONPATH": str(Path(af.__file__).resolve().parents[1])},
+            check=True,
+            timeout=90,
+        )
+        assert writer.lookup("peer") == {"version": 2}
+        writer.batch_json({"inserts": {"parent": {"version": 3}}})
+    with af.open_readonly(path, file_keyring=ring) as reader:
+        assert reader.lookup("parent") == {"version": 3}
+        assert reader.lookup("peer") == {"version": 2}
+
+
+def _append_indexed_documents(path, ring, worker, ready):
+    with af.open(path, file_keyring=ring, busy_timeout=10) as db:
+        ready.wait(timeout=30)
+        for sequence in range(384):
+            db.batch_json({"inserts": {f"{worker}-{sequence}": {"text": "v" * 1024, "sequence": sequence}}})
+
+
+def test_concurrent_indexed_encrypted_writers(require_native, tmp_path):
+    path = tmp_path / "indexed.aflite"
+    ring = write_ring(tmp_path / "keys.json")
+    with af.create(path, file_keyring=ring) as db:
+        db.batch_json({"inserts": {f"seed-{i}": {"text": "s" * 4096} for i in range(16)}})
+        db.batch_json({"deletes": [f"seed-{i}" for i in range(1, 16, 2)]})
+        db.compact()
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Barrier(2)
+    writers = [ctx.Process(target=_append_indexed_documents, args=(path, ring, worker, ready)) for worker in range(2)]
+    try:
+        for writer in writers:
+            writer.start()
+        for writer in writers:
+            writer.join(timeout=60)
+            assert writer.exitcode == 0
+    finally:
+        for writer in writers:
+            if writer.is_alive():
+                writer.kill()
+                writer.join()
+    with af.open_readonly(path, file_keyring=ring) as reader:
+        assert reader.check()["valid"]
+        for worker in range(2):
+            for sequence in range(384):
+                assert reader.lookup(f"{worker}-{sequence}") == {"text": "v" * 1024, "sequence": sequence}
+
+
+def test_keyring_requires_synchronous_lite_storage(require_native, tmp_path):
+    ring = write_ring(tmp_path / "keys.json")
+    path = tmp_path / "plain.aflite"
+    with af.create(path):
+        with pytest.raises(af.errors.InvalidArgumentError, match="UnexpectedFileKeyring"):
+            af.open(path, file_keyring=ring)
+    for name, options in (("nosync.aflite", {"no_sync": True}), ("directory", {"storage": af.Storage.DIRECTORY})):
+        dest = tmp_path / name
+        with pytest.raises(af.errors.InvalidArgumentError):
+            af.create(dest, file_keyring=ring, **options)
+        assert not dest.exists()

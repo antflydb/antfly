@@ -1,0 +1,163 @@
+# Encryption at rest in Antfly
+
+**Design and implementation status.** Use encrypted volumes and backup destinations as the production baseline. The delivery order is portable encrypted backups, transparent encryption for document and relational tables, and opt-in protection for individual columns and document fields. A table owner should be able to select a table once and have the policy cover every durable copy Antfly creates.
+
+The choice depends on who may read the data. Volume encryption protects an offline disk. Portable backup encryption protects an archive after someone copies it out of the backup account. Table encryption lets an authorized engine query the data normally. Field encryption can give a role permission to read the rest of a row while withholding a sensitive value. An administrator who controls a running process can observe plaintext that process decrypts. Applications that must exclude the database operator need to encrypt those values before sending them to Antfly.
+
+## Implementation coverage
+
+| Scope | Evidence on the implementation branch | Qualification still needed |
+| --- | --- | --- |
+| Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Exercise distributed nodes, failover volumes and retained cloud backups. |
+| S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
+| Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Restore uses private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
+| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Enable pipelined group commits for encrypted files and qualify shared background maintenance. Qualify multiprocess workloads on Linux and with sustained writer contention. |
+| Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
+| Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
+| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Directory and distributed storage rely on deployment encryption. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
+| Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
+| Key lifecycle | Encrypted backups support an independent offline recovery keyring. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Add KMS-backed native file keys, online wrapping-key rotation without copying the file, resumable migrations, reader capability gates and retirement evidence for retained copies. |
+
+A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
+data per document, encoded as base64 in JSON. Four alternating trials per
+format produced the following results. File sizes include companion files.
+Concurrent compilation was active on the host, and peak RSS includes the
+entire CLI process. [Benchmark and command](BACKUPS.md#encrypted-afb-exports)
+
+| Lite export format | Archive bytes | Median export | Median restore | Highest export RSS | Highest restore RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AFB | 22,464,739 | 1.82 s | 22.03 s | 362.4 MiB | 434.8 MiB |
+| AFE | 22,466,887 | 1.39 s | 22.95 s | 342.4 MiB | 411.2 MiB |
+
+### Native Lite writer recovery
+
+A native Zig application using short writer leases passes its file-key provider
+to `fairWriterLockWithProvider` or `tryFairWriterLockWithProvider`. It opens
+the file with the same provider and `externally_locked = true`, and holds the
+lease through commit. When a writer dies, its successor authenticates the
+checkpoint and resumes the encrypted redo log. A warm writer also authenticates
+new redo from a separate process when it takes the lease back.
+
+Recovery treats the last acknowledged commit as a hard boundary. Damage
+inside that boundary stops recovery. Beyond it, recovery can keep consecutive
+authenticated records and cut an incomplete append at the first invalid
+record. It syncs the retained bytes and their new authenticated frontier
+before advancing the shared durability watermark. The native crash tests run
+the writer in a child process, change a record while preserving its checksum,
+and verify the recovered documents and the next write. Embedded connections authenticate their own opens before sharing a writer. [Native recovery and tests](pkg/antfly-embedded/src/storage/lite/native.zig)
+
+### Indexed writer qualification
+
+A reader can finish replaying an old journal after another process has folded
+those pages into the database. Lite remembers the highest physical checkpoint
+it has observed for the open file and discards page images from records at or
+below that checkpoint. This prevents a late replay from restoring a retired
+page to the writer's pending pages.
+
+On macOS arm64, a regression with two independent writers, the default text
+index and synchronous encrypted commits reopened the database read-only,
+validated its allocator and read all 768 inserted documents. Three eight-second
+encrypted benchmark runs with two writers and three 15-second plaintext runs
+with four writers also passed cold verification. Longer runs on other
+platforms remain open. [Client regression](../py/packages/embedded/tests/test_file_encryption.py) · [Contention benchmark](../scripts/bench/lite_contention.py)
+
+### Cost of rotating a native Lite file
+
+On macOS arm64, the debug CLI copied two encrypted databases. Each command ran
+three times against the same source, rotating the order of the commands. The
+times include process startup and publication. A separate process then opened
+each copy with its expected keyring and checked three documents against the
+original fixture. Other builds were active on the host.
+
+| Fixture (rows × raw bytes) | Source bytes | Operation | Output bytes | Median time | Highest process RSS |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 128 × 4 KiB | 4,182,016 | Snapshot | 4,182,016 | 0.13 s | 95.4 MiB |
+| 128 × 4 KiB | 4,182,016 | Rewrap | 4,182,016 | 0.13 s | 95.5 MiB |
+| 128 × 4 KiB | 4,182,016 | Rekey | 4,055,040 | 0.33 s | 99.7 MiB |
+| 512 × 32 KiB | 82,006,016 | Snapshot | 81,330,176 | 5.43 s | 164.4 MiB |
+| 512 × 32 KiB | 82,006,016 | Rewrap | 81,330,176 | 6.62 s | 164.4 MiB |
+| 512 × 32 KiB | 82,006,016 | Rekey | 81,330,176 | 6.34 s | 164.4 MiB |
+
+To reproduce the larger fixture, run the following from the repository root.
+Use `--rows 128 --value-bytes 4096` for the smaller fixture. The work directory
+holds private keyrings and plaintext fixture inputs during the run.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --rotation \
+  --binary zig/zig-out/bin/antfly --work-dir zig/.zig-cache \
+  --rows 512 --value-bytes 32768 --repeats 3
+```
+
+## Volumes and backups today
+
+- **Local and distributed storage.** Provision encrypted volumes on every metadata and data node. Include the primary data directory, secondary indexes and vector stores, write-ahead logs (WAL), Raft logs and snapshots, and any separate volumes used for spills, compaction or backup staging. Apply the same policy to replacement nodes and persistent volumes allocated during failover. The local JSON secret store also relies on filesystem permissions and deployment encryption. [Storage architecture](../docs/architecture.mdx) · [Secrets](../docs/reference/secrets.md)
+- **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. For protection that travels with the file, supply a file keyring to the Lite CLI or embedded client, or implement a native Zig key provider. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
+- **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
+- **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For a retained AFB that must stay confidential after download, use `antfly backup encrypt` while the plaintext archive is still on trusted storage. Track any surviving plaintext copies through their retention period.
+
+### Use independent Lite database and backup keys
+
+Place each keyring on a protected volume readable by its operator. The examples assume three provisioned keyrings and an encrypted scratch directory. The first two commands create an encrypted Lite database and export it as an encrypted portable archive. The recovery operator can restore the archive into a new database using the archive keyring and a fresh destination keyring.
+
+```sh
+antfly lite --file-keyring db-keys.json init patients.aflite
+antfly lite --file-keyring db-keys.json backup patients.aflite --out patients.afe --keyring backup-keys.json
+antfly lite --file-keyring recovery-db-keys.json restore patients.afe --out recovered.aflite --keyring backup-keys.json --staging-dir /encrypted/recovery
+```
+
+To inspect the closed database, run `antfly backup inspect --input patients.aflite --file-keyring db-keys.json --staging-dir /encrypted/recovery`. Without the file keyring, inspection reports `file_key_required` and leaves the inventory incomplete.
+
+The packaged CLI at `5bd86ccf7a` passed a cold restore with these three credentials on macOS. After removing the writer key and original database, a separate process recovered the document from the archive. After removing the archive and archive key, another process opened the new database with its recovery file keyring. [CLI recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
+
+A physical `lite snapshot` preserves the source file key. A portable restore to a new destination creates a fresh file key. When replacing an encrypted destination from a portable backup, supply the destination's keyring. The restore authenticates the destination and preserves its file key. Changing the keyring's active wrapping key affects new databases.
+
+To rotate an encrypted native database into a new physical file, use the current database keyring to read the source and the new keyring to protect the output. The commands below produce separate outputs.
+
+```sh
+antfly lite --file-keyring db-keys.json rewrap patients.aflite --out rewrapped.aflite --new-keyring next-keys.json
+antfly lite --file-keyring db-keys.json rekey patients.aflite --out rekeyed.aflite --new-keyring next-keys.json
+```
+
+Both commands publish a new file containing a consistent snapshot. Rewrap keeps the file ID and data key. It can copy existing encrypted pages directly and verifies the redo prefix before copying it. If the snapshot requires reconstruction from redo, it materializes the pinned state under the same key. Rekey copies live documents, catalog records and indexes into a compact generation encrypted from its first data write with a fresh key and file ID. Budget disk space for the source and the new output. Verify the output with `antfly lite --file-keyring next-keys.json check FILE` before switching consumers. Other physical copies still require their own rotation, and writes committed after the captured snapshot belong to the source.
+
+A portable `.afb` export contains plaintext. Restoring an `.afe` uses private plaintext scratch in the selected staging directory (the working directory by default). Promoting an encrypted Lite database stages an ordinary portable backup for the server. Put both the promotion scratch (`--staging-dir`, defaulting to the encrypted source file's directory when a file keyring is supplied) and the shared backup destination on encrypted storage. [Backup formats and keys](BACKUPS.md#encrypted-afb-exports)
+
+## Proposed native protection
+
+| Selection | What Antfly would persist | Query and recovery behavior |
+| --- | --- | --- |
+| Backup or portable Lite database | An authenticated, versioned encrypted archive or file with a wrapped data key | A copied file requires an authorized key to inspect its contents or restore it. A backup can use a recovery key independent of the live cluster. |
+| Document or relational table | Encrypted documents or rows and all owned indexes, enrichment artifacts, history and temporary copies | An authorized engine decrypts internally. Existing filters, joins, constraints, full-text search and vector search retain their semantics. |
+| Relational column or document field | A typed value protected with randomized authenticated encryption | Managed decryption requires a separate grant. The rest of the row or document remains usable. Apply the same rules to SQL, document APIs, changefeeds, exports and background jobs. |
+| Index or enrichment artifact | Encryption inherited from its inputs, with an optional separate key for a different owner or retention period | The owner can select an index or artifact independently. Changing its storage key must preserve the access restrictions of every source. |
+
+A table may share a WAL, Raft log, or storage file with other tables. A per-table guarantee therefore requires encrypting sensitive payloads before they enter a shared plaintext log or placing those records in storage protected by the appropriate key. Cover primary keys that contain user data, secondary keys, old versions and replay records. Document any identifiers, sizes or access patterns that remain visible. Inventory each engine separately before advertising coverage. [Local storage](STORAGE.md) · [Lite](LITE.md) · [Serverless storage](SERVERLESS.md)
+
+### Protected fields and derived data
+
+Suppose `patients.notes` requires a decrypt grant. A user who can search for “diabetes” and see matching patient IDs learns something about those notes. Encrypting the index files on disk still permits that disclosure through the search API. A snippet can reveal the original text directly.
+
+Exclude protected fields from indexing, enrichment and external model calls by default. An owner who authorizes a use must specify which producer can read the plaintext and which principals may query or retrieve the output. Carry the policy through chunks, embeddings, graph edges, snippets, caches and indexes built from multiple artifact streams. Enforce it before returning matches, counts or highlights. A rebuild or alias swap must enforce the same policy as the original index. [Artifact-backed indexes](../docs/guides/artifact-indexes.mdx)
+
+Randomized ciphertext does not support ordinary equality, range, sort or vector operations on the original value. An optional keyed equality index could support exact lookup of a normalized email address. Use a separate lookup key and explicitly disclose equality and frequency leakage. Range queries, uniqueness checks, foreign keys and joins over protected values each need an explicit supported policy. Reject unsupported definitions before accepting writes. For nested documents, define path and array semantics across whole-document writes, patches and bulk imports so a different write path cannot bypass protection.
+
+### PostgreSQL compatibility
+
+PostgreSQL exposes value-level encryption through functions such as `pgp_sym_encrypt(text, password)`, which returns `bytea`, and `pgp_sym_decrypt(bytea, password)`, which returns text. The caller supplies the passphrase and chooses when to decrypt. Both the passphrase and plaintext reach the server. PostgreSQL also documents filesystem and block-device encryption for data partitions. [PostgreSQL pgcrypto](https://www.postgresql.org/docs/current/pgcrypto.html) · [PostgreSQL encryption options](https://www.postgresql.org/docs/current/encryption-options.html)
+
+Keep two explicit interfaces. Offer PostgreSQL function names only for a documented subset with compatible argument types, return types, options and OpenPGP ciphertext. Test PostgreSQL-to-Antfly and Antfly-to-PostgreSQL decryption, including binary values, wrong passphrases and damaged input. Expose Antfly-managed keys and decrypt grants through a separate policy interface shared by SQL and document clients. Keep passphrases, keys and decrypted values out of query logs, traces and error messages.
+
+## Keys, rotation and recovery
+
+Use a reviewed authenticated-encryption implementation with a data-encryption key for each independently protected scope. Wrap data keys with a key-encryption key held by a key management service (KMS) or an explicit offline recovery provider. Persist the wrapped key, algorithm and format versions, and key reference with the ciphertext. Keep unwrapped keys out of database files and backups. Database signing keys authenticate statements and TLS keys protect connections. Provision independent keys for stored data.
+
+Authenticate the identity and position of encrypted records or archive chunks so that moving ciphertext between scopes, reordering chunks or truncating an archive is detected. Design nonce allocation to survive crashes, replica promotion and restoration of older snapshots. An earlier valid snapshot can still authenticate under the same file key. Detecting rollback requires a trusted checkpoint retained independently of the file. Rotating a wrapping key can rewrap existing data keys. Replacing a compromised data key requires rewriting the affected ciphertext. Retain historical key versions needed by surviving backups and test their recovery before retiring a key.
+
+For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
+
+## Delivery and acceptance
+
+1. **Deployment baseline.** Verify volume and bucket policies on a fresh installation and a replacement node. Restore a retained backup using the recovery identity after key rotation.
+2. **Portable backups.** Copy an encrypted backup outside its original storage account. Restore it with the authorized recovery key. Repeat with a missing key, a wrong key, modified chunks and a truncated archive. Each failure must leave the target unpublished.
+3. **Transparent tables.** Start with one storage engine and publish its coverage. Write a known value, force WAL replay, compaction, index rebuild, snapshot and restore, and check each durable representation for exposed content. Exercise queries and constraints after restart, then measure write throughput, search latency and restore time against an unencrypted baseline.
+4. **Selective fields and compatibility.** Test the same protected value through SQL and document reads, patches, bulk writes and exports. Exercise queries and derived artifacts under roles with different grants. Qualify any PostgreSQL-compatible functions against PostgreSQL itself before exposing them under those names.

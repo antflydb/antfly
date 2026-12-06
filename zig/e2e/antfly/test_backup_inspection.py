@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 import requests
@@ -188,3 +189,198 @@ def test_inspect_postgres_source_requires_exact_future_ingestion_evidence(tmp_pa
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def test_encrypted_backup_recovery_after_wrapping_key_rotation(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "pkg/antfly-embedded/src/storage/testdata/v02-server/portable.afb"
+    )
+    original = tmp_path / "original.afe"
+    rotated = tmp_path / "rotated.afe"
+    damaged = tmp_path / "damaged.afe"
+
+    def recovery_key(name):
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "active": name,
+                    "keys": [{"id": name, "key": os.urandom(32).hex()}],
+                }
+            )
+        )
+        path.chmod(0o600)
+        return path
+
+    def backup(*args, check=True):
+        return subprocess.run(
+            [binary, "backup", *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            check=check,
+            timeout=30,
+        )
+
+    def inspect(path, *args):
+        return json.loads(backup("inspect", "--input", path, *args).stdout)
+
+    old = recovery_key("old")
+    new = recovery_key("new")
+    baseline = inspect(fixture)
+    assert baseline["completeness"]["scan_complete"]
+    backup("encrypt", "--input", fixture, "--out", original, "--keyring", old)
+    assert inspect(original)["completeness"]["failure_code"] == "backup_key_required"
+    backup(
+        "rewrap",
+        "--input",
+        original,
+        "--out",
+        rotated,
+        "--keyring",
+        old,
+        "--new-keyring",
+        new,
+    )
+    assert (
+        inspect(rotated, "--keyring", old)["completeness"]["failure_code"]
+        == "backup_key_unavailable"
+    )
+    rekeyed = tmp_path / "rekeyed.afe"
+    backup(
+        "rekey",
+        "--input",
+        original,
+        "--out",
+        rekeyed,
+        "--keyring",
+        old,
+        "--new-keyring",
+        new,
+    )
+
+    def frames(path):
+        raw = path.read_bytes()
+        envelope_len = int.from_bytes(raw[26:30], "little")
+        return raw[10:26], raw[30 + envelope_len :]
+
+    assert frames(original) == frames(rotated)
+    assert all(
+        before != after
+        for before, after in zip(frames(original), frames(rekeyed), strict=True)
+    )
+    assert (
+        inspect(rekeyed, "--keyring", old)["completeness"]["failure_code"]
+        == "backup_key_unavailable"
+    )
+    assert inspect(rekeyed, "--keyring", new, "--staging-dir", tmp_path) == baseline
+    old.unlink()
+    assert inspect(rotated, "--keyring", new, "--staging-dir", tmp_path) == baseline
+
+    blob = bytearray(rotated.read_bytes())
+    blob[-1] ^= 0x40
+    damaged.write_bytes(blob)
+    invalid = inspect(damaged, "--keyring", new)
+    assert invalid["completeness"]["failure_code"] == "encrypted_input_invalid"
+    assert not invalid["completeness"]["scan_complete"]
+    unpublished = tmp_path / "unpublished.afe"
+    assert (
+        backup(
+            "rewrap",
+            "--input",
+            damaged,
+            "--out",
+            unpublished,
+            "--keyring",
+            new,
+            "--new-keyring",
+            new,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert not unpublished.exists()
+    assert (
+        backup(
+            "rekey",
+            "--input",
+            damaged,
+            "--out",
+            unpublished,
+            "--keyring",
+            new,
+            "--new-keyring",
+            new,
+            check=False,
+        ).returncode
+        != 0
+    )
+    assert not unpublished.exists()
+    assert not list(tmp_path.glob(".antfly-restore-*"))
+    assert not list(tmp_path.glob("*.partial-*"))
+
+
+def test_lite_encrypted_export_restore_and_import(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+
+    def lite(*args, check=True):
+        return subprocess.run(
+            [binary, "lite", *map(str, args)],
+            cwd=tmp_path,
+            capture_output=True,
+            check=check,
+            timeout=30,
+        )
+
+    key = tmp_path / "key.json"
+    key.write_text(
+        json.dumps(
+            {"active": "lite", "keys": [{"id": "lite", "key": os.urandom(32).hex()}]}
+        )
+    )
+    key.chmod(0o600)
+    source = tmp_path / "source.aflite"
+    archive = tmp_path / "backup.afe"
+    batch = tmp_path / "batch.json"
+    query = tmp_path / "query.json"
+    value = "private-document-marker-459"
+    batch.write_text(json.dumps({"inserts": {"doc": {"message": value}}}))
+    query.write_text(json.dumps({"full_text_search": {"match_all": {}}}))
+    lite("init", source)
+    lite("batch", source, "--file", batch)
+    lite("run-until-idle", source)
+    result = lite("backup", source, "--out", archive, "--keyring", key)
+    assert json.loads(result.stdout)["format"] == "afe"
+    assert value.encode() not in archive.read_bytes()
+    assert (
+        lite(
+            "backup", source, "--out", archive, "--keyring", key, check=False
+        ).returncode
+        != 0
+    )
+    source.unlink()
+    restored = tmp_path / "restored.aflite"
+    imported = tmp_path / "imported.aflite"
+    lite("restore", archive, "--out", restored, "--keyring", key)
+    lite("init", imported)
+    lite("import", imported, "--from", archive, "--keyring", key)
+    for db in (restored, imported):
+        result = json.loads(lite("query", db, "--file", query).stdout)
+        assert result["responses"][0]["hits"]["hits"][0]["_id"] == "doc"
+    damaged = tmp_path / "bad.afe"
+    damaged.write_bytes(archive.read_bytes()[:-1])
+    before = hashlib.sha256(restored.read_bytes()).digest()
+    result = lite(
+        "restore",
+        damaged,
+        "--out",
+        restored,
+        "--replace",
+        "--keyring",
+        key,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert hashlib.sha256(restored.read_bytes()).digest() == before
+    assert not list(tmp_path.glob(".antfly-restore-*"))

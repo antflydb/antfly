@@ -472,7 +472,9 @@ class ContentionReportTests(unittest.TestCase):
             check=lambda: {"valid": True},
             stats=lambda: {},
         )
-        library = SimpleNamespace(open=lambda *args, **kwargs: nullcontext(database))
+        library = SimpleNamespace(
+            open_readonly=lambda *args, **kwargs: nullcontext(database)
+        )
         with patch.object(bench, "sdk", return_value=library):
             with self.assertRaisesRegex(RuntimeError, "worker-0-0"):
                 bench.verify(

@@ -125,6 +125,8 @@ pub struct OpenOptions {
     /// storage is created by opening a missing path; [`crate::Database::create`]
     /// only creates `.aflite` files.
     pub storage: Storage,
+    /// Wrapping-key file for an encrypted Lite database.
+    pub file_keyring: Option<std::path::PathBuf>,
     pub mode: OpenMode,
     pub profile: Profile,
     pub no_sync: bool,
@@ -149,6 +151,11 @@ impl OpenOptions {
     /// cleanup, automatic inference budgets).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn file_keyring(mut self, path: impl AsRef<std::path::Path>) -> Self {
+        self.file_keyring = Some(path.as_ref().to_path_buf());
+        self
     }
 
     pub fn models_dir(mut self, directory: impl AsRef<std::path::Path>) -> Self {

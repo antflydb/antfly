@@ -35,7 +35,9 @@ pub fn create(context: *const bridge.CreateContext) callconv(.c) c_int {
     const location = context.location_ptr[0..context.location_len];
     state.* = .{
         .allocator = allocator,
-        .staged = restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id, location) catch |err| switch (err) {
+        .staged = restore_staging.stageInputRestoreBackupWithOptions(allocator, input_path, table_name, backup_id, location, .{
+            .staging_dir = if (context.staging_dir_ptr) |ptr| ptr[0..context.staging_dir_len] else null,
+        }) catch |err| switch (err) {
             error.OutOfMemory => return bridge.Status.out_of_memory,
             error.InvalidArguments => return bridge.Status.invalid_arguments,
             error.UnsupportedEmbeddedLiteIndex => return bridge.Status.unsupported_index,
@@ -71,7 +73,12 @@ pub fn inspect(context: *const bridge.InspectContext) callconv(.c) c_int {
     context.result_ptr.* = null;
     context.result_len.* = 0;
     const destination = if (context.destination_ptr) |ptr| ptr[0..context.destination_len] else null;
-    const json = @import("backup_inspection.zig").inspectInputJsonAlloc(std.heap.c_allocator, context.input_ptr[0..context.input_len], destination, .{ .max_input_bytes = context.max_input_bytes, .max_expanded_bytes = context.max_expanded_bytes }) catch |err| return if (err == error.OutOfMemory) bridge.Status.out_of_memory else bridge.Status.invalid_arguments;
+    const json = @import("backup_inspection.zig").inspectInputJsonAlloc(std.heap.c_allocator, context.input_ptr[0..context.input_len], destination, .{
+        .max_input_bytes = context.max_input_bytes,
+        .max_expanded_bytes = context.max_expanded_bytes,
+        .file_keyring = if (context.file_keyring_ptr) |ptr| ptr[0..context.file_keyring_len] else null,
+        .staging_dir = if (context.staging_dir_ptr) |ptr| ptr[0..context.staging_dir_len] else null,
+    }) catch |err| return if (err == error.OutOfMemory) bridge.Status.out_of_memory else bridge.Status.invalid_arguments;
     context.result_ptr.* = json.ptr;
     context.result_len.* = json.len;
     return bridge.Status.ok;

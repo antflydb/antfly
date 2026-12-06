@@ -29,6 +29,7 @@ pub const Connection = struct {
     open_mode: db_mod.OpenOptions.OpenMode,
 
     pub const Options = struct {
+        file_key_provider: ?backend.native.FileKeyProvider = null,
         fsync: bool = true,
         writer_lock_marker: []const u8 = "",
         reclamation: backend.ReclamationOptions = .{},
@@ -56,6 +57,7 @@ pub const Connection = struct {
 
     fn openWithOptionsOnce(allocator: Allocator, path: []const u8, open_mode: db_mod.OpenOptions.OpenMode, opts: Options) !Connection {
         var lite_backend = try backend.Handle.open(allocator, path, .{
+            .file_key_provider = opts.file_key_provider,
             .reclamation = opts.reclamation,
             .read_only = openModeRequiresReadOnlyBackends(open_mode),
             .no_sync = !opts.fsync,
@@ -84,7 +86,15 @@ pub const Connection = struct {
     }
 
     pub fn createWithOptions(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options) !Connection {
+        return createGeneration(allocator, path, exclusive, opts, null);
+    }
+
+    /// A portable restore into an existing encrypted target inherits the target
+    /// file key and its current envelope when building the unpublished image.
+    pub fn createGeneration(allocator: Allocator, path: []const u8, exclusive: bool, opts: Options, generation_key: ?*const backend.native.GenerationKey) !Connection {
         var lite_backend = try backend.Handle.createWithOptions(allocator, path, .{
+            .file_key_provider = if (generation_key == null) opts.file_key_provider else null,
+            .generation_key = generation_key,
             .reclamation = opts.reclamation,
             .exclusive = exclusive,
             .no_sync = !opts.fsync,

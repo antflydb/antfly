@@ -36,6 +36,8 @@ pub const Digest = [64]u8;
 pub const Verdict = enum { compatible, blocked, unknown };
 pub const Kind = enum { embedded, source_local, source_external, source_expiring, archive_retrieval, page_retrieval, connection, replication_source, model, producer_model, dynamic_loader, source_unresolved };
 pub const Options = struct {
+    file_keyring: ?[]const u8 = null,
+    staging_dir: ?[]const u8 = null,
     max_input_bytes: u64 = 64 * 1024 * 1024 * 1024,
     max_expanded_bytes: u64 = 128 * 1024 * 1024 * 1024,
     max_definitions: usize = 4096,
@@ -91,6 +93,7 @@ pub const Report = struct {
     allocator: Allocator,
     format: []const u8 = "unknown",
     format_version: u32 = 0,
+    encrypted_lite: bool = false,
     source_sha256: ?Digest = null,
     source_bytes: u64 = 0,
     catalog_source: ?[]const u8 = null,

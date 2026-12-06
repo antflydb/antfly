@@ -329,7 +329,15 @@ impl Database {
         }
 
         let mut handle: *mut antfly_db = std::ptr::null_mut();
-        let code = if create {
+        let code = if let Some(keyring) = &options.file_keyring {
+            let ring = path_to_cstring(keyring)?;
+            let open = if create {
+                sys::antfly_lite_create_with_keyring
+            } else {
+                sys::antfly_lite_open_with_keyring
+            };
+            unsafe { open(c_path.as_ptr(), ring.as_ptr(), &c_opts, &mut handle) }
+        } else if create {
             unsafe { sys::antfly_db_create_with_options(c_path.as_ptr(), &c_opts, &mut handle) }
         } else {
             unsafe { sys::antfly_db_open_with_options(c_path.as_ptr(), &c_opts, &mut handle) }

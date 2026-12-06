@@ -150,6 +150,9 @@ pub fn describe(err: anyerror) Diagnostic {
             std.debug.print("SQL catalog conflict cause={s}\n", .{@errorName(err)});
     }
     return switch (err) {
+        error.InvalidPgpMessage, error.UnsupportedPgpProfile => .{ .code = "39000", .message = "Wrong key, corrupt data, or unsupported OpenPGP message." },
+        error.PgpBinaryData, error.InvalidPgpText => .{ .code = "39000", .message = "The encrypted value cannot be returned as text." },
+        error.PgpValueTooLarge => .{ .code = "54000", .message = "The encrypted value exceeds the SQL value limit." },
         error.InvalidSqlRelationPersistence => .{ .code = "22023", .message = "The relation persistence binding is invalid.", .retryable = false },
         error.SqlRelationOwnerChanged => .{ .code = "40001", .message = "The native relation owner changed during this operation.", .hint = "Refresh the table binding and check the previous request outcome before retrying.", .retryable = true },
         error.SqlTemporaryRelationNotOwned => .{ .code = "42501", .message = "The temporary relation requires its owning SQL connection.", .hint = "Open or use the connection that owns this temporary relation.", .retryable = false },
@@ -289,7 +292,7 @@ pub fn describe(err: anyerror) Diagnostic {
         error.TemporalOutOfRange => .{ .code = "22008", .message = "The temporal value is outside the supported range." },
         error.InvalidTemporalBinary => .{ .code = "22P03", .message = "The temporal binary representation is invalid." },
         error.InvalidTemporalText => .{ .code = "22007", .message = "The temporal input is invalid." },
-        error.SqlEntropyUnavailable => .{ .code = "55000", .message = "Secure entropy is unavailable for this execution.", .hint = "Execute UUID generation through an I/O-capable invocation." },
+        error.SqlEntropyUnavailable => .{ .code = "55000", .message = "Secure entropy is unavailable for this execution.", .hint = "Execute this function through an I/O-capable invocation." },
         error.SqlArrayAggregateNull => .{ .code = "22004", .message = "Cannot accumulate null arrays." },
         error.SqlArrayAggregateEmpty => .{ .code = "2202E", .message = "Cannot accumulate empty arrays." },
         error.SqlArrayAggregateDimensions => .{ .code = "2202E", .message = "Cannot accumulate arrays of different dimensionality." },

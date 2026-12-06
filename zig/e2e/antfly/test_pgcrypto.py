@@ -1,0 +1,144 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Qualify Antfly's supported pgcrypto overloads against a private PostgreSQL instance."""
+
+import os
+import secrets
+import shutil
+from pathlib import Path
+
+import conftest as harness
+import pytest
+
+
+def assert_no_cleartext(root, markers):
+    overlap = max(map(len, markers)) - 1
+    for path in root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            tail = b""
+            while block := stream.read(256 * 1024):
+                window = tail + block
+                assert all(marker not in window for marker in markers), path
+                tail = window[-overlap:]
+
+
+@pytest.mark.postgres_integration
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgcrypto_symmetric_values_through_pgwire(monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    if not (
+        os.environ.get("ANTFLY_PG_BIN")
+        or shutil.which("initdb")
+        or Path("/opt/homebrew/opt/postgresql@18/bin/initdb").exists()
+    ):
+        pytest.skip("PostgreSQL 18+ is required for the pgcrypto oracle")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts"))
+    from generate_sql_postgres_reference import postgres
+
+    binary = harness.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
+    )
+    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    success = False
+    connection = {
+        "host": "127.0.0.1",
+        "port": server.pgwire_port,
+        "dbname": "default",
+        "user": "admin",
+        "password": harness.AUTH_BOOTSTRAP_PASSWORD,
+        "sslmode": "disable",
+        "autocommit": True,
+    }
+    try:
+        with (
+            postgres() as reference,
+            psycopg.connect(**connection) as antfly,
+        ):
+            reference.execute("CREATE EXTENSION pgcrypto")
+            password = secrets.token_hex(20)
+            text = "雪-" + secrets.token_hex(20)
+            for data in (text, "", b"\x00\xff\x80\r\n", bytes(range(256)) * 100):
+                is_text = isinstance(data, str)
+                suffix = "" if is_text else "_bytea"
+                kind = "text" if is_text else "bytea"
+                encrypt = f"SELECT pgp_sym_encrypt{suffix}(%s::{kind}, %s::text)"
+                decrypt = f"SELECT pgp_sym_decrypt{suffix}(%s::bytea, %s::text)"
+                for src, dst in ((antfly, reference), (reference, antfly)):
+                    message = src.execute(encrypt, (data, password)).fetchone()[0]
+                    assert isinstance(message, bytes)
+                    assert (
+                        dst.execute(decrypt, (message, password)).fetchone()[0] == data
+                    )
+                damaged = message[:-1] + bytes([message[-1] ^ 128])
+                for invalid, pw in ((damaged, password), (message, "wrong")):
+                    with pytest.raises(psycopg.Error) as failure:
+                        antfly.execute(decrypt, (invalid, pw))
+                    assert failure.value.sqlstate == "39000"
+                    assert password not in str(failure.value)
+                    assert text not in str(failure.value)
+            antfly.execute("CREATE TABLE vault (id BIGINT PRIMARY KEY, secret bytea)")
+            antfly.execute(
+                "INSERT INTO vault (id, secret) VALUES (1, pgp_sym_encrypt(%s, %s))",
+                (text, password),
+            )
+            stored = antfly.execute("SELECT secret FROM vault WHERE id = 1").fetchone()[
+                0
+            ]
+            assert (
+                reference.execute(
+                    "SELECT pgp_sym_decrypt(%s, %s)", (stored, password)
+                ).fetchone()[0]
+                == text
+            )
+            assert (
+                antfly.execute(
+                    "SELECT pgp_sym_decrypt(secret, %s) FROM vault WHERE id = 1",
+                    (password,),
+                ).fetchone()[0]
+                == text
+            )
+            first, second = antfly.execute(
+                "SELECT pgp_sym_encrypt(%s, %s), pgp_sym_encrypt(%s, %s)",
+                (text, password, text, password),
+            ).fetchone()
+            assert first != second
+            # The raw SQL text itself contains both markers on this error
+            # path; parameter redaction alone would leave them in query logs.
+            literal = psycopg.sql.SQL(
+                "SELECT pgp_sym_decrypt(pgp_sym_encrypt({}, {}), 'wrong')"
+            ).format(psycopg.sql.Literal(text), psycopg.sql.Literal(password))
+            with pytest.raises(psycopg.Error) as failure:
+                antfly.execute(literal)
+            assert failure.value.sqlstate == "39000"
+            assert password not in str(failure.value)
+            assert text not in str(failure.value)
+            assert password not in server.log_path.read_text(errors="replace")
+            assert text not in server.log_path.read_text(errors="replace")
+        server.pause()
+        assert_no_cleartext(
+            server.root, (password.encode(), text.split("-", 1)[1].encode())
+        )
+        server.restart()
+        with psycopg.connect(**connection) as reopened:
+            assert reopened.execute(
+                "SELECT secret, pgp_sym_decrypt(secret, %s) FROM vault WHERE id = 1",
+                (password,),
+            ).fetchone() == (stored, text)
+        success = True
+    finally:
+        server.stop(test_failed=not success)

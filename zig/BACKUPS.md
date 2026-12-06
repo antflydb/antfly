@@ -171,6 +171,11 @@ activation or renewal from briefly looking like a complete namespace.
   partial.
 - Native and portable are manifest values, never inferred from file extension
   or CLI flags during restore.
+- A native table manifest uses version 4 when the primary snapshot stores
+  dense payloads in the local vector store. Restore creates the destination
+  with that storage setting and checks the staged primary before publication.
+  Readers of versions 2 and 3 expect the primary LSM to own dense payloads.
+  A portable backup can move logical rows between storage layouts.
 - The AFB2 root manifest is sealed source identity. Import validates it before
   copying any artifact and never rewrites it for a renamed restore. Native
   staging instead derives a target-scoped restore envelope: the target table
@@ -178,10 +183,62 @@ activation or renewal from briefly looking like a complete namespace.
   compatibility facts remain identical. The ordinary table-restore path then
   consumes that envelope, so restoring `source_docs` as `restored_docs` has the
   same atomic publication and identity checks as a repository restore.
-- Compression and encryption are declared capabilities, not hints. Current
-  writers emit uncompressed, unencrypted payloads and current restore paths
-  fail closed on any other declaration until the corresponding streaming
-  codec/key-provider implementation is installed.
+- AFB2 repository payloads declare their compression and encryption. Writers
+  currently emit plain payloads. Restore rejects unsupported declarations.
+  A file export can wrap the completed logical bundle in the following
+  authenticated stream while packing it.
+
+### Encrypted AFB exports
+
+Version 1 starts with eight bytes `ANTFLYE\n`, a little-endian u16 version
+and a random 16-byte archive ID. A little-endian u32 gives the byte length
+of an AFSE envelope. Its plaintext is a fresh 32-byte archive key. The AFSE
+identity uses scope `antfly/backup-stream-key/v1`, the lowercase hexadecimal
+archive ID as its key name, and revision 1. The offline keyring's wrapping
+key ID is visible to the recovery reader.
+
+Each frame consists of a little-endian u32 ciphertext length, a 16-byte
+XChaCha20-Poly1305 tag and that many ciphertext bytes. Associated data is the
+26-byte immutable prefix through the archive ID. Each 24-byte nonce starts
+with the little-endian u64 frame ordinal followed by 16 zero bytes. Frame 0
+holds the optional portable companion manifest (zero bytes when absent,
+16 MiB maximum). Subsequent frames hold up to 256 KiB each. A zero-length
+authenticated frame ends the archive and must coincide with physical EOF.
+File size, frame lengths and the key ID are observable. Archive contents and
+the companion manifest require the archive key.
+
+Readers authenticate into private scratch before handing the AFB and companion
+to the existing validator. `backup rewrap` verifies and copies the original
+frames and wraps their archive key under the new recovery key. `backup rekey`
+generates a new archive ID and data key, authenticates each source frame, and
+streams the recovered bytes into the new ciphertext. Both operations publish
+the destination after the authenticated end frame and physical EOF. They use
+an exclusive temporary file, file sync and a no-replace link at the destination.
+See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
+
+To compare Lite export and restore costs, run the benchmark from the repository
+root with an existing directory on the volume being measured. It builds one
+synthetic Lite database, alternates plaintext and encrypted trials, and checks
+generated document values after each restore. Its JSON output records wall
+time, per-process peak RSS and total archive bytes, including sidecars.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --binary zig/zig-out/bin/antfly \
+  --work-dir /mnt/encrypted/bench --rows 512 --value-bytes 32768 --repeats 4
+```
+
+For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
+
+To exercise cold recovery on macOS, build the Antfly binary and run this from
+the `zig/` directory. The test mounts disposable AES-256 encrypted APFS
+images for the standalone source, retained export, recovery key and replacement
+node. It removes the writer key and source repository before restoring the
+original document on the replacement node.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+  uv run --project e2e/antfly pytest e2e/antfly/test_encrypted_volume_recovery.py
+```
 
 Remote repositories stay unpacked for deduplication, range access, and
 incremental capture. The repository backend contract has streamed file upload

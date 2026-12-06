@@ -1105,6 +1105,12 @@ components:
         protocol: { type: string, enum: [s3] }
         endpoint: { type: string, description: S3-compatible endpoint override. }
         region: { type: string }
+        sse_kms_key_id:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          pattern: '^[!-~]+$'
+          description: KMS key to request for all object writes through this connection. Use HTTPS and a full key ARN for cross-account writes.
         addressing_style:
           type: string
           enum: [path, virtual_hosted]

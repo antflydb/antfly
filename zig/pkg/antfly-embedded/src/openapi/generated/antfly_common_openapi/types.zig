@@ -2448,6 +2448,8 @@ pub const S3ExternalIoConfig = struct {
     /// S3-compatible endpoint override.
     endpoint: ?[]const u8 = null,
     region: ?[]const u8 = null,
+    /// KMS key to request for all object writes through this connection. Use HTTPS and a full key ARN for cross-account writes.
+    sse_kms_key_id: ?[]const u8 = null,
     addressing_style: ?[]const u8 = null,
     bucket_provisioning: ?[]const u8 = null,
     buckets: []const []const u8,
@@ -2460,6 +2462,7 @@ pub const S3ExternalIoConfig = struct {
         .{ "protocol", "protocol", false },
         .{ "endpoint", "endpoint", true },
         .{ "region", "region", true },
+        .{ "sse_kms_key_id", "sse_kms_key_id", true },
         .{ "addressing_style", "addressing_style", true },
         .{ "bucket_provisioning", "bucket_provisioning", true },
         .{ "buckets", "buckets", false },
@@ -2486,6 +2489,10 @@ pub const S3ExternalIoConfig = struct {
         }
         if (self.region) |value| {
             try jw.objectField("region");
+            try jw.write(value);
+        }
+        if (self.sse_kms_key_id) |value| {
+            try jw.objectField("sse_kms_key_id");
             try jw.write(value);
         }
         if (self.addressing_style) |value| {

@@ -1,0 +1,223 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const fs_paths = @import("antfly_runtime_fs").fs_paths;
+const codec = @import("../storage/encrypted_backup.zig");
+const backup_codec = @import("../storage/backup_codec.zig");
+const Keyring = @import("secret_keyring.zig").Keyring;
+const Allocator = std.mem.Allocator;
+const Dir = std.Io.Dir;
+
+pub const default_input_limit = 64 * 1024 * 1024 * 1024;
+
+fn randomName(alloc: Allocator, io: std.Io, base: []const u8, label: []const u8) ![]u8 {
+    var random: [16]u8 = undefined;
+    try io.randomSecure(&random);
+    return std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ base, label, std.fmt.bytesToHex(random, .lower) });
+}
+
+pub fn encrypt(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8) !void {
+    const cwd = Dir.cwd();
+    const companion_path = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{input});
+    defer alloc.free(companion_path);
+    const manifest: ?[]u8 = cwd.readFileAlloc(io, companion_path, alloc, .limited(codec.max_manifest_bytes)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    defer if (manifest) |bytes| {
+        std.crypto.secureZero(u8, bytes);
+        alloc.free(bytes);
+    };
+    if (manifest) |bytes| if (bytes.len == 0) return error.InvalidBackupManifest;
+    try encryptArchive(alloc, io, input, output, keyring_path, manifest orelse "", null);
+}
+
+pub const Integrity = struct { size: u64, sha256: []const u8 };
+
+pub fn encryptArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, manifest: []const u8, expected: ?Integrity) !void {
+    try writeArchive(alloc, io, input, output, keyring_path, .{ .encrypt = .{ .manifest = manifest, .expected = expected } });
+}
+
+pub fn rewrap(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
+    try writeArchive(alloc, io, input, output, old_keyring, .{ .rewrap = new_keyring });
+}
+
+pub fn rekey(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, old_keyring: []const u8, new_keyring: []const u8) !void {
+    try writeArchive(alloc, io, input, output, old_keyring, .{ .rekey = new_keyring });
+}
+
+const Operation = union(enum) {
+    encrypt: struct { manifest: []const u8, expected: ?Integrity },
+    rewrap: []const u8,
+    rekey: []const u8,
+};
+
+fn writeArchive(alloc: Allocator, io: std.Io, input: []const u8, output: []const u8, keyring_path: []const u8, operation: Operation) !void {
+    const cwd = Dir.cwd();
+    var source = try cwd.openFile(io, input, .{});
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return error.InvalidBackupRequest;
+    if (stat.size > default_input_limit) return error.BackupInputLimitExceeded;
+    var read_buf: [8192]u8 = undefined;
+    var reader = source.reader(io, &read_buf);
+    if (operation == .encrypt) {
+        if (!backup_codec.isAfbFormat(try reader.interface.peek(8))) return error.InvalidMagic;
+        if (operation.encrypt.expected) |identity| if (identity.size != stat.size) return error.BackupArtifactIntegrityMismatch;
+    }
+    var staged = try StagedOutput.create(alloc, io, output);
+    defer staged.deinit(alloc, io);
+    var write_buf: [8192]u8 = undefined;
+    var writer = staged.file.writer(io, &write_buf);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = keyring_path };
+    var limit_buf: [8192]u8 = undefined;
+    var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
+    var extra: [1]u8 = undefined;
+    switch (operation) {
+        inline .rewrap, .rekey => |new_path, action| {
+            var new: Keyring = .{ .alloc = alloc, .io = io, .path = new_path };
+            try @field(codec, @tagName(action))(alloc, io, ring.provider(), new.provider(), &limited.interface, &writer.interface, default_input_limit);
+        },
+        .encrypt => |options| if (options.expected) |identity| {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var hash_buffer: [8192]u8 = undefined;
+            var hashed = limited.interface.hashed(&hash, &hash_buffer);
+            try codec.seal(alloc, io, ring.provider(), options.manifest, &hashed.reader, &writer.interface);
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), identity.sha256)) return error.BackupArtifactIntegrityMismatch;
+        } else try codec.seal(alloc, io, ring.provider(), options.manifest, &limited.interface, &writer.interface),
+    }
+    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    try writer.end();
+    try staged.publish(io);
+}
+
+pub const StagedOutput = struct {
+    path: []const u8,
+    destination: []const u8,
+    file: std.Io.File,
+    state: enum { writing, closed, published } = .writing,
+
+    pub fn create(alloc: Allocator, io: std.Io, destination: []const u8) !StagedOutput {
+        if (std.fs.path.dirname(destination)) |parent| try fs_paths.createDirPathPortable(io, parent);
+        const path = try randomName(alloc, io, destination, ".partial-");
+        errdefer alloc.free(path);
+        const file = try Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        return .{ .path = path, .destination = destination, .file = file };
+    }
+
+    pub fn publish(self: *StagedOutput, io: std.Io) !void {
+        try self.file.sync(io);
+        self.file.close(io);
+        self.state = .closed;
+        try publishTemporaryFileNoReplace(io, self.path, self.destination);
+        self.state = .published;
+    }
+
+    pub fn deinit(self: *StagedOutput, alloc: Allocator, io: std.Io) void {
+        if (self.state == .writing) self.file.close(io);
+        if (self.state != .published) deleteFile(io, self.path) catch {};
+        alloc.free(self.path);
+        self.* = undefined;
+    }
+};
+
+pub const Input = struct {
+    path: []const u8,
+    directory: ?[]const u8 = null,
+
+    pub fn deinit(self: Input, alloc: Allocator, io: std.Io) void {
+        if (self.directory) |dir| {
+            Dir.cwd().deleteTree(io, dir) catch |err| std.log.err("cannot remove decrypted backup staging directory {s}: {s}", .{ dir, @errorName(err) });
+            alloc.free(self.path);
+            alloc.free(dir);
+        }
+    }
+};
+
+/// Decrypt only into an operator-controlled directory on a protected volume.
+/// No inspector or restore job gets the staged path until the terminal frame
+/// and physical EOF have authenticated, including when the archive is empty.
+pub fn prepare(alloc: Allocator, io: std.Io, input: []const u8, keyring_path: ?[]const u8, staging_dir: []const u8, max_input: u64, max_expanded: u64) !Input {
+    const cwd = Dir.cwd();
+    var source = try cwd.openFile(io, input, .{});
+    defer source.close(io);
+    const stat = try source.stat(io);
+    if (stat.kind != .file) return error.InvalidBackupRequest;
+    if (stat.size > max_input) return error.BackupInputLimitExceeded;
+    var prefix: [codec.magic.len]u8 = undefined;
+    const size = try source.readPositionalAll(io, &prefix, 0);
+    if (size != prefix.len or !std.mem.eql(u8, &prefix, codec.magic)) {
+        if (keyring_path != null or std.mem.endsWith(u8, input, ".afe")) return error.InvalidEncryptedBackup;
+        return .{ .path = input };
+    }
+    const key_path = keyring_path orelse return error.BackupKeyRequired;
+    const base = try std.fs.path.join(alloc, &.{ staging_dir, ".antfly-restore-" });
+    defer alloc.free(base);
+    const tmp = try randomName(alloc, io, base, "");
+    errdefer alloc.free(tmp);
+    try cwd.createDir(io, tmp, .fromMode(0o700));
+    errdefer cwd.deleteTree(io, tmp) catch |err| std.log.err("cannot remove decrypted backup staging directory {s}: {s}", .{ tmp, @errorName(err) });
+    const basename = std.fs.path.basename(input);
+    const stem = if (std.mem.endsWith(u8, basename, ".afe")) basename[0 .. basename.len - 4] else basename;
+    const path = try std.fmt.allocPrint(alloc, "{s}/{s}.afb", .{ tmp, stem });
+    errdefer alloc.free(path);
+    var file = try cwd.createFile(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    var rb: [8192]u8 = undefined;
+    var wb: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &wb);
+    var reader = source.reader(io, &rb);
+    var limit_buf: [8192]u8 = undefined;
+    var limited = reader.interface.limited(.limited64(stat.size), &limit_buf);
+    var extra: [1]u8 = undefined;
+    var writer = file.writer(io, &wb);
+    var ring: Keyring = .{ .alloc = alloc, .io = io, .path = key_path };
+    var manifest = try codec.open(alloc, ring.provider(), &limited.interface, &writer.interface, max_expanded);
+    defer manifest.deinit(alloc);
+    if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
+    try writer.end();
+    if (manifest.bytes.len != 0) {
+        const companion = try std.fmt.allocPrint(alloc, "{s}.manifest.json", .{path});
+        defer alloc.free(companion);
+        var sidecar = try cwd.createFile(io, companion, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer sidecar.close(io);
+        try sidecar.writePositionalAll(io, manifest.bytes, 0);
+    }
+    return .{ .path = path, .directory = tmp };
+}
+
+/// Atomically publishes a fully synced temporary file without ever replacing
+/// an existing user artifact. Linking is the commit point: it is one metadata
+/// operation, fails if `output_path` already exists, and keeps the completed
+/// inode reachable if cleanup of the temporary name is interrupted.
+pub fn publishTemporaryFileNoReplace(io: std.Io, temporary_path: []const u8, output_path: []const u8) !void {
+    std.Io.Dir.hardLink(.cwd(), temporary_path, .cwd(), output_path, io, .{}) catch |err| switch (err) {
+        error.PathAlreadyExists => return error.PathAlreadyExists,
+        else => return err,
+    };
+    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
+    try deleteFile(io, temporary_path);
+    try fs_paths.syncDirPortable(io, std.fs.path.dirname(output_path) orelse ".");
+}
+
+pub fn deleteFile(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.isAbsolute(path))
+        try std.Io.Dir.deleteFileAbsolute(io, path)
+    else
+        try std.Io.Dir.cwd().deleteFile(io, path);
+}

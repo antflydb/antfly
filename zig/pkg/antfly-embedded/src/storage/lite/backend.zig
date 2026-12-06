@@ -74,6 +74,8 @@ pub const EngineSelection = enum {
 };
 
 pub const OpenOptions = struct {
+    file_key_provider: ?native.FileKeyProvider = null,
+    mounted_file_key: ?*const native.FileKey = null,
     redo_recovery_base: ?native.RedoRecoveryCursor = null,
     externally_locked: bool = false,
     reclamation: docstore.reclamation.Options = .{},
@@ -89,6 +91,8 @@ pub const OpenOptions = struct {
 };
 
 pub const CreateOptions = struct {
+    file_key_provider: ?native.FileKeyProvider = null,
+    generation_key: ?*const native.GenerationKey = null,
     externally_locked: bool = false,
     reclamation: docstore.reclamation.Options = .{},
     exclusive: bool = false,
@@ -220,6 +224,7 @@ pub const Handle = struct {
             .native_single_file => EngineKind.native_single_file,
         };
 
+        if (engine == .bridge_lsm_container and (opts.file_key_provider != null or opts.mounted_file_key != null)) return error.UnsupportedOperation;
         return switch (engine) {
             .bridge_lsm_container => if (opts.io != null) error.BorrowedIoUnsupported else try openBridgeLsmContainer(allocator, path, opts),
             .native_single_file => try openNativeSingleFile(allocator, path, opts),
@@ -240,7 +245,9 @@ pub const Handle = struct {
     /// the file's writer lock remains the final single-writer authority.
     pub fn openOrCreate(allocator: Allocator, path: []const u8, opts: OpenOptions) !Handle {
         return open(allocator, path, opts) catch |err| switch (err) {
-            error.FileNotFound => createWithOptions(allocator, path, .{
+            error.FileNotFound => if (opts.mounted_file_key != null) error.FileNotFound else createWithOptions(allocator, path, .{
+                .file_key_provider = opts.file_key_provider,
+                .externally_locked = opts.externally_locked,
                 .reclamation = opts.reclamation,
                 .exclusive = true,
                 .no_sync = opts.no_sync,
@@ -809,10 +816,18 @@ pub const Handle = struct {
     }
 
     pub fn copyStableSnapshot(self: *Handle, dest_path: []const u8, replace: bool) !StableSnapshotReport {
+        return self.copyStableSnapshotWithProvider(dest_path, replace, null);
+    }
+
+    pub fn copyStableSnapshotWithProvider(self: *Handle, dest_path: []const u8, replace: bool, provider: ?native.FileKeyProvider) !StableSnapshotReport {
+        return self.copyStableSnapshotWithKeys(dest_path, replace, .{ .existing_file_provider = provider });
+    }
+
+    pub fn copyStableSnapshotWithKeys(self: *Handle, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !StableSnapshotReport {
         if (!isAflitePath(dest_path)) return error.InvalidArgument;
         return switch (self.engine) {
             .bridge_lsm_container => error.UnsupportedLiteSnapshot,
-            .native_single_file => try nativeStableSnapshot(self, dest_path, replace),
+            .native_single_file => try self.native_docstore.?.copyStableSnapshotWithKeys(dest_path, replace, keys),
         };
     }
 };
@@ -847,6 +862,8 @@ fn openNativeSingleFile(allocator: Allocator, path: []const u8, opts: OpenOption
     };
 
     const initial_store = try docstore.Store.openWithOptions(allocator, path, .{
+        .file_key_provider = opts.file_key_provider,
+        .mounted_file_key = opts.mounted_file_key,
         .externally_locked = opts.externally_locked,
         .require_versioned_text = true,
         .reclamation = opts.reclamation,
@@ -874,6 +891,8 @@ fn createNativeSingleFile(allocator: Allocator, path: []const u8, opts: CreateOp
     };
 
     const initial_store = try docstore.Store.createWithOptions(allocator, path, .{
+        .file_key_provider = opts.file_key_provider,
+        .generation_key = opts.generation_key,
         .externally_locked = opts.externally_locked,
         .require_versioned_text = true,
         .reclamation = opts.reclamation,
@@ -1029,11 +1048,6 @@ fn nativeVacuumReport(handle: *Handle, cancel: ?*const maintenance.CancelToken) 
         .live_file_count = report.live_file_count,
         .live_bytes = report.live_bytes,
     };
-}
-
-fn nativeStableSnapshot(handle: *Handle, dest_path: []const u8, replace: bool) !StableSnapshotReport {
-    const store = handle.native_docstore.?;
-    return try store.copyStableSnapshot(dest_path, replace);
 }
 
 fn testPath(allocator: Allocator, tmp: std.testing.TmpDir, name: []const u8) ![]u8 {

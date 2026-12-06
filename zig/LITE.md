@@ -250,6 +250,20 @@ antfly lite compact app.aflite
 antfly lite vacuum app.aflite
 ```
 
+For a portable archive that can leave the source volume, pass a mounted
+recovery keyring. Lite streams the encrypted export directly to a new file.
+
+```sh
+antfly lite backup app.aflite --out retained.afe --keyring /run/keys/backup.json
+antfly lite restore retained.afe --out recovered.aflite \
+  --keyring /run/keys/backup.json --staging-dir /secure/work
+```
+
+The restored database uses the normal native Lite format. Place it and the
+private staging directory on encrypted volumes. `lite import` accepts the
+same recovery options and applies its existing target replacement rules.
+See [backup key rotation and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
+
 A Lite database is provisioned with the default `full_text_index_v0`
 full-text index on creation, matching the server's table-create behavior,
 regardless of which surface creates it -- the CLI (`antfly lite init` /

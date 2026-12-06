@@ -263,3 +263,24 @@ fn independent_writable_connections_observe_commits_and_close_independently() {
         second.close().unwrap();
     });
 }
+
+#[test]
+fn encrypted_lite_requires_credentials_for_each_connection() {
+    run_with_stack(|| {
+        let dir = tmp_dir("encrypted");
+        let path = dir.join("db.aflite");
+        let ring = dir.join("ring.json");
+        let fixture = format!(
+            r#"{{"active":"k","keys":[{{"id":"k","key":"{}"}}]}}"#,
+            "ab".repeat(32)
+        );
+        std::fs::write(&ring, fixture).unwrap();
+        let keyed = OpenOptions::new().file_keyring(&ring);
+        let db = Database::create(&path, &keyed).unwrap();
+        assert!(Database::open(&path, &OpenOptions::new()).is_err());
+        let peer = Database::open(&path, &keyed).unwrap();
+        drop(peer);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
