@@ -191,9 +191,7 @@ pub const Model = struct {
     /// `max_chunk_seconds` is split into equal chunks transcribed in turn.
     pub fn transcribePcm(self: *Model, samples: []const f32, max_chunk_seconds: u32) !Result {
         const rate: usize = self.config.sampling_rate;
-        const max_chunk = @max(@as(usize, max_chunk_seconds) * rate, rate);
-        const chunks = @max(1, (samples.len + max_chunk - 1) / max_chunk);
-        const chunk_len = (samples.len + chunks - 1) / chunks;
+        const chunk_len = features_mod.chunkLength(self.config, samples.len, max_chunk_seconds);
         var cb = self.compute.computeBackend();
         var text: std.ArrayListUnmanaged(u8) = .empty;
         errdefer text.deinit(self.allocator);
@@ -202,7 +200,7 @@ pub const Model = struct {
         var start: usize = 0;
         while (start < samples.len) : (start += chunk_len) {
             const piece = samples[start..@min(samples.len, start + chunk_len)];
-            if (piece.len < 2 * self.config.hop_length) continue;
+            if (piece.len < features_mod.minChunkSamples(self.config)) continue;
             const feature_start = platform.time.monotonicNs();
             var features = try features_mod.compute(self.allocator, self.config, piece);
             defer features.deinit(self.allocator);

@@ -47,6 +47,22 @@ pub fn validFrames(config: parakeet.Config, samples: usize) usize {
     return samples / config.hop_length;
 }
 
+/// Length of the equal chunks, each at most `max_seconds` (and at least one
+/// second), that long audio is split into before transcription. Encoder
+/// memory grows with chunk length: quadratically in attention and linearly
+/// in the subsampling convolutions.
+pub fn chunkLength(config: parakeet.Config, total_samples: usize, max_seconds: u32) usize {
+    const rate: usize = config.sampling_rate;
+    const max_chunk = @max(@as(usize, max_seconds) * rate, rate);
+    const chunks = @max(1, (total_samples + max_chunk - 1) / max_chunk);
+    return @max(1, (total_samples + chunks - 1) / chunks);
+}
+
+/// Chunks shorter than this are skipped: they hold no feature frame.
+pub fn minChunkSamples(config: parakeet.Config) usize {
+    return 2 * @as(usize, config.hop_length);
+}
+
 pub fn compute(allocator: std.mem.Allocator, config: parakeet.Config, samples: []const f32) !Features {
     const n_fft: usize = config.n_fft;
     const hop: usize = config.hop_length;
@@ -134,4 +150,12 @@ test "parakeet features normalize each mel bin over valid frames" {
         try std.testing.expectApproxEqAbs(@as(f64, 0), mean / 100.0, 1e-4);
     }
     try std.testing.expectError(error.AudioTooShort, compute(a, config, samples[0..200]));
+}
+
+test "chunks split long audio into equal pieces" {
+    const config = parakeet.Config{ .sampling_rate = 16000, .hop_length = 160 };
+    try std.testing.expectEqual(@as(usize, 16000 * 20), chunkLength(config, 16000 * 20, 30));
+    // 70 s with a 30 s limit is three 23.3 s chunks.
+    try std.testing.expectEqual(@as(usize, (16000 * 70 + 2) / 3), chunkLength(config, 16000 * 70, 30));
+    try std.testing.expectEqual(@as(usize, 16000), chunkLength(config, 16000 * 3, 0));
 }

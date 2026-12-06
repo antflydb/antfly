@@ -127,6 +127,10 @@ pub fn unload(handle: u32) void {
     slots[handle - 1] = null;
 }
 
+/// Audio longer than this is transcribed in equal chunks, bounding encoder
+/// activation memory within the wasm32 address space.
+pub const max_chunk_seconds: u32 = 20;
+
 /// Transcribe mono PCM. Writes UTF-8 text to `out` and returns its length.
 pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, sample_rate: u32, out: []u8) !u32 {
     const model = try get(handle);
@@ -134,24 +138,34 @@ pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, s
     const config = model.config;
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, config.sampling_rate);
     defer allocator.free(samples);
-    var features = try features_mod.compute(allocator, config, samples);
-    defer features.deinit(allocator);
     var cb = model.compute.computeBackend();
-    var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames);
-    defer transcript.deinit(allocator);
-    const ids = try allocator.alloc(u32, transcript.tokens.len);
-    defer allocator.free(ids);
-    for (ids, transcript.tokens) |*id, token| id.* = token.id;
-    const text = try model.vocab.decode(allocator, ids);
-    defer allocator.free(text);
-    model.last = .{
-        .encoder_frames = @floatFromInt(transcript.timing.encoder_frames),
-        .tokens = @floatFromInt(transcript.tokens.len),
-        .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)),
-    };
-    if (out.len < text.len) return error.OutputBufferTooSmall;
-    @memcpy(out[0..text.len], text);
-    return @intCast(text.len);
+    var text: std.ArrayListUnmanaged(u8) = .empty;
+    defer text.deinit(allocator);
+    var stats = Stats{ .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)) };
+    const chunk_len = features_mod.chunkLength(config, samples.len, max_chunk_seconds);
+    var start: usize = 0;
+    while (start < samples.len) : (start += chunk_len) {
+        const piece = samples[start..@min(samples.len, start + chunk_len)];
+        if (piece.len < features_mod.minChunkSamples(config)) continue;
+        var features = try features_mod.compute(allocator, config, piece);
+        defer features.deinit(allocator);
+        var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames);
+        defer transcript.deinit(allocator);
+        const ids = try allocator.alloc(u32, transcript.tokens.len);
+        defer allocator.free(ids);
+        for (ids, transcript.tokens) |*id, token| id.* = token.id;
+        const piece_text = try model.vocab.decode(allocator, ids);
+        defer allocator.free(piece_text);
+        stats.encoder_frames += @floatFromInt(transcript.timing.encoder_frames);
+        stats.tokens += @floatFromInt(transcript.tokens.len);
+        if (piece_text.len == 0) continue;
+        if (text.items.len > 0) try text.append(allocator, ' ');
+        try text.appendSlice(allocator, piece_text);
+    }
+    model.last = stats;
+    if (out.len < text.items.len) return error.OutputBufferTooSmall;
+    @memcpy(out[0..text.items.len], text.items);
+    return @intCast(text.items.len);
 }
 
 pub fn lastStats(handle: u32, out: []f64) !u32 {
