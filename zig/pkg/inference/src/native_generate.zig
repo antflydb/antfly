@@ -697,7 +697,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             opts.a4b_residency_mode == .resident and opts.pipeline_stage == null and
             opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
             draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
-            ((prompt_tokens <= 32 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
+            ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
                 (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
             gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
             platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
