@@ -408,12 +408,10 @@ envelope. Materialized SELECT and mutation RETURNING results use the same typed
 sink as blocking SQL operators. The result owner keeps cells alive until the
 protocol releases the result. HTTP SQL continues to request public JSON results.
 
-Private retained-read paging negotiates `application/vnd.antfly.sql-page.v2`
-through Accept. New peers exchange bounded native column blocks, preserving
+Private retained-read clients send `Accept: application/vnd.antfly.sql-page.v2`
+to select native paging on v0.3.x owners. Peers exchange bounded native column blocks, preserving
 array bounds, exact NUMERIC, missing fields, SQL NULL, JSON null, schema epochs,
-sequence numbers, and primary digests. Control messages and authentication are
-unchanged. An older owner can ignore Accept and return its existing JSON page;
-an older coordinator receives that legacy page shape from a new owner. SQL
+sequence numbers, and primary digests. Control messages use JSON. SQL
 requires a retained-read provider; a TableReadSource that implements only public
 NDJSON scans must add the native read capability before serving SQL. Public
 HTTP scan support alone cannot provide statement snapshot semantics.
@@ -426,9 +424,8 @@ stream can outlive its opening request.
 Retained pages keep decoded column blocks behind cell accessors. Coordinated
 merging leases source pages instead of deep-copying their payloads; output pages
 can survive cursor closure. Field mappings are compiled once per source layout.
-Peers negotiate ARP2/NCB2 for compact array payloads. ARP1/NCB1 is unchanged for
-old clients; a new client accepts the existing JSON response when an old owner
-ignores its v2 Accept header. Internal temporary spill records use compact
+ARP2 pages carry NCB2 blocks for compact array payloads. Internal temporary
+spill records use compact
 arrays too, borrowing only leased/page-owned input bytes.
 
 Primitive and text SQL arrays retain canonical storage bytes, with

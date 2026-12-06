@@ -1861,8 +1861,8 @@ qualification remain deferred.
 ### Advisory SQL statistics and native page/expression ownership
 
 SQL planning reads only statistics already owned by the captured publication or
-scan cursor. Parquet footer null/distinct counts persist in inventory v19, with
-backward reads of supported older inventories. A bounded metadata pass exposes
+scan cursor. Inventory v19 introduced Parquet footer null and distinct counts.
+v0.4 reads these counts from the v20 inventory. A bounded metadata pass exposes
 key domains, observed constant-group frequencies and row-width estimates; no planner
 operation opens a source footer or enumerates a lazy inventory. Costing accounts
 for equality fanout, NULLs, uniqueness, skew, retained build size and spill I/O.

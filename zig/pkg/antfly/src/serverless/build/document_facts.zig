@@ -201,28 +201,22 @@ pub const Fact = struct {
         return decodeBase(bytes, false);
     }
     fn decodeBase(bytes: []const u8, leaf: bool) !Fact {
-        const legacy_pack = bytes.len == 120;
-        if (bytes.len != 80 and bytes.len != 120 and bytes.len != 136 and bytes.len != 144 and bytes.len != 184) return error.InvalidDocumentFact;
+        if (bytes.len != 80 and bytes.len != 136 and bytes.len != 144 and bytes.len != 184) return error.InvalidDocumentFact;
         if (bytes[72] > 7 or bytes[73] > 31) return error.InvalidDocumentFact;
-        const has_pack = legacy_pack or bytes.len == 184;
-        if (legacy_pack) {
-            if (bytes[74] != 1 or !std.mem.allEqual(u8, bytes[75..80], 0)) return error.InvalidDocumentFact;
-        } else {
-            if (bytes[74] > 1 or bytes[75] > 1 or bytes[76] > 1 or bytes[77] != @as(u8, if (has_pack) 1 else 0) or !std.mem.allEqual(u8, bytes[78..80], 0)) return error.InvalidDocumentFact;
-            if (bytes[75] == 1 and bytes.len < 136) return error.InvalidDocumentFact;
-            if (bytes.len >= 136 and bytes[75] == 0 and !std.mem.allEqual(u8, bytes[80..136], 0)) return error.InvalidDocumentFact;
-            if (bytes[76] == 1 and bytes.len < 144) return error.InvalidDocumentFact;
-            if (bytes.len >= 144 and bytes[76] == 0 and !std.mem.allEqual(u8, bytes[136..144], 0)) return error.InvalidDocumentFact;
-        }
+        const has_pack = bytes.len == 184;
+        if (bytes[74] > 1 or bytes[75] > 1 or bytes[76] > 1 or bytes[77] != @intFromBool(has_pack) or !std.mem.allEqual(u8, bytes[78..80], 0)) return error.InvalidDocumentFact;
+        if (bytes[75] == 1 and bytes.len < 136) return error.InvalidDocumentFact;
+        if (bytes.len >= 136 and bytes[75] == 0 and !std.mem.allEqual(u8, bytes[80..136], 0)) return error.InvalidDocumentFact;
+        if (bytes[76] == 1 and bytes.len < 144) return error.InvalidDocumentFact;
+        if (bytes.len >= 144 and bytes[76] == 0 and !std.mem.allEqual(u8, bytes[136..144], 0)) return error.InvalidDocumentFact;
         const body_len = std.mem.readInt(u64, bytes[48..56], .little);
-        const offset: usize = if (legacy_pack) 80 else 144;
-        const pack: ?BodyPack = if (has_pack) .{ .digest = bytes[offset..][0..32].*, .bytes = std.mem.readInt(u32, bytes[offset + 32 ..][0..4], .little), .offset = std.mem.readInt(u32, bytes[offset + 36 ..][0..4], .little) } else null;
+        const pack: ?BodyPack = if (has_pack) .{ .digest = bytes[144..176].*, .bytes = std.mem.readInt(u32, bytes[176..180], .little), .offset = std.mem.readInt(u32, bytes[180..184], .little) } else null;
         if (pack) |value| if (value.bytes > (if (leaf) @as(u32, tree.max_page_bytes) else @as(u32, max_body_pack_bytes)) or value.offset < 16 or value.offset > value.bytes or body_len < body_header_bytes or body_len > value.bytes - value.offset) return error.InvalidDocumentFact;
         return .{
-            .source_input_bytes = if (!legacy_pack and bytes[76] == 1) std.mem.readInt(u64, bytes[136..144], .little) else null,
+            .source_input_bytes = if (bytes[76] == 1) std.mem.readInt(u64, bytes[136..144], .little) else null,
             .body = .{ .digest = bytes[0..32].*, .attempt = bytes[32..48].*, .bytes = body_len, .pack = pack },
-            .body_has_dependencies = !legacy_pack and bytes[74] == 1,
-            .media_audit = if (!legacy_pack and bytes[75] == 1) .{ .digest = bytes[80..112].*, .attempt = bytes[112..128].*, .bytes = std.mem.readInt(u64, bytes[128..136], .little) } else null,
+            .body_has_dependencies = bytes[74] == 1,
+            .media_audit = if (bytes[75] == 1) .{ .digest = bytes[80..112].*, .attempt = bytes[112..128].*, .bytes = std.mem.readInt(u64, bytes[128..136], .little) } else null,
             .last_lsn = std.mem.readInt(u64, bytes[56..64], .little),
             .last_timestamp_ns = std.mem.readInt(u64, bytes[64..72], .little),
             .present = @intCast(bytes[72]),
@@ -241,7 +235,7 @@ pub fn inlineBody(bytes: []const u8) ?[]const u8 {
     const canonical = std.mem.eql(u8, bytes[0..8], canonical_magic);
     if (!canonical and !std.mem.eql(u8, bytes[0..8], inline_magic)) return null;
     const base = std.mem.readInt(u32, bytes[8..12], .little);
-    if (base != 80 and base != 120 and base != 136 and base != 144 and base != 184) return null;
+    if (base != 80 and base != 136 and base != 144 and base != 184) return null;
     const length = std.mem.readInt(u32, bytes[12..16], .little);
     const header: usize = if (canonical) body_header_bytes else 0;
     if (length > max_inline_body_bytes or bytes.len != @max(185, 16 + base + header + length)) return null;
@@ -311,6 +305,7 @@ pub const Root = struct {
     pub const encoded_bytes = 576;
     pub const packed_header_bytes = 832;
     pub const max_encoded_bytes = packed_header_bytes + named_extension_bytes + 4096;
+    pub const min_metadata_version = 10;
     pub const metadata_version = 12;
     pub const packed_metadata_version = 13;
     pub const inline_leaf_metadata_version = 14;
@@ -407,24 +402,26 @@ pub const Root = struct {
         return out;
     }
     pub fn decode(bytes: []const u8) !Root {
-        const leaf_format = bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "AFDFACTE");
-        const packed_format = leaf_format or (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "AFDFACTD"));
+        if (bytes.len < encoded_bytes or bytes.len > max_encoded_bytes or !std.mem.eql(u8, bytes[0..7], "AFDFACT")) return error.InvalidDocumentFactsRoot;
+        const format = bytes[7];
+        if (format < 'A' or format > 'E') return error.InvalidDocumentFactsRoot;
+        const packed_format = format >= 'D';
         const header_size: usize = if (packed_format) packed_header_bytes else encoded_bytes;
-        const legacy = bytes.len == 512 and (std.mem.eql(u8, bytes[0..8], "AFDFACT3") or std.mem.eql(u8, bytes[0..8], "AFDFACT4"));
-        if (!legacy and (bytes.len < header_size or bytes.len > max_encoded_bytes or (!std.mem.eql(u8, bytes[0..8], "AFDFACT4") and !std.mem.eql(u8, bytes[0..8], "AFDFACT5") and !std.mem.eql(u8, bytes[0..8], "AFDFACT6") and !std.mem.eql(u8, bytes[0..8], "AFDFACT7") and !std.mem.eql(u8, bytes[0..8], "AFDFACT8") and !std.mem.eql(u8, bytes[0..8], "AFDFACT9") and !std.mem.eql(u8, bytes[0..8], "AFDFACTA") and !std.mem.eql(u8, bytes[0..8], "AFDFACTB") and !std.mem.eql(u8, bytes[0..8], "AFDFACTC") and !std.mem.eql(u8, bytes[0..8], "AFDFACTD") and !leaf_format))) return error.InvalidDocumentFactsRoot;
+        if (bytes.len < header_size) return error.InvalidDocumentFactsRoot;
         const directory_len: usize = if (packed_format) std.mem.readInt(u32, bytes[816..820], .little) else 0;
         // A named extension follows the base header (unambiguous: unpacked
         // headers have exact sizes and packed ones record their directory).
-        const named = !legacy and bytes.len == header_size + named_extension_bytes + directory_len;
-        if (!legacy and (directory_len > 4096 or (bytes.len != header_size + directory_len and !named))) return error.InvalidDocumentFactsRoot;
-        if (bytes[8] > (if (legacy) @as(u8, 31) else 63) or !std.mem.allEqual(u8, bytes[9..16], 0) or
-            !std.mem.allEqual(u8, bytes[if (legacy) @as(usize, 472) else @as(usize, 536)..if (legacy) @as(usize, 512) else encoded_bytes], 0)) return error.InvalidDocumentFactsRoot;
+        if (directory_len > 4096) return error.InvalidDocumentFactsRoot;
+        const named = bytes.len == header_size + named_extension_bytes + directory_len;
+        if (bytes.len != header_size + directory_len and !named) return error.InvalidDocumentFactsRoot;
+        if (bytes[8] > 63 or !std.mem.allEqual(u8, bytes[9..16], 0) or
+            !std.mem.allEqual(u8, bytes[536..encoded_bytes], 0)) return error.InvalidDocumentFactsRoot;
         if (packed_format and !std.mem.allEqual(u8, bytes[820..packed_header_bytes], 0)) return error.InvalidDocumentFactsRoot;
         var root = Root{
-            .inline_leaf_format = leaf_format,
-            .inline_records = leaf_format or std.mem.eql(u8, bytes[0..8], "AFDFACTB") or std.mem.eql(u8, bytes[0..8], "AFDFACTC") or std.mem.eql(u8, bytes[0..8], "AFDFACTD"),
-            .canonical_records = leaf_format or std.mem.eql(u8, bytes[0..8], "AFDFACTC") or std.mem.eql(u8, bytes[0..8], "AFDFACTD"),
-            .packed_records = packed_format or std.mem.eql(u8, bytes[0..8], "AFDFACTD"),
+            .inline_leaf_format = format == 'E',
+            .inline_records = format >= 'B',
+            .canonical_records = format >= 'C',
+            .packed_records = packed_format,
             .domain = bytes[16..48].*,
             .policy_fingerprint = bytes[48..80].*,
             .wal_end_lsn = std.mem.readInt(u64, bytes[80..88], .little),
@@ -434,7 +431,7 @@ pub const Root = struct {
             count.* = std.mem.readInt(u64, bytes[96 + i * 8 ..][0..8], .little);
             if (count.* > root.document_count) return error.InvalidDocumentFactsRoot;
         }
-        for (0..if (legacy) @as(usize, 5) else 6) |i| {
+        for (0..6) |i| {
             const slot = bytes[152 + i * 64 ..][0..64];
             const count = if (i == 0 or i == 5) root.document_count else root.counts[2 + i];
             if (bytes[8] & (@as(u8, 1) << @intCast(i)) == 0) {
@@ -461,7 +458,7 @@ pub const Root = struct {
         const directory_start = header_size + (if (named) named_extension_bytes else @as(usize, 0));
         if (directory_len != 0) {
             const page = root.page orelse return error.InvalidDocumentFactsRoot;
-            if ((!leaf_format and page.height == 0) or page.bytes != directory_len) return error.InvalidDocumentFactsRoot;
+            if ((!root.inline_leaf_format and page.height == 0) or page.bytes != directory_len) return error.InvalidDocumentFactsRoot;
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(bytes[directory_start..], &digest, .{});
             if (!std.mem.eql(u8, &digest, &page.digest)) return error.ArtifactIntegrityMismatch;
@@ -1121,9 +1118,13 @@ pub fn readStoredBodyAlloc(alloc: Allocator, pages: *page_store.PageStore, ref: 
 /// Validate immutable identity and format without fetching the root body.
 /// An overlay-only lookup may skip base I/O, never its declared source checks.
 pub fn validateRootSource(source: refs.ArtifactRef) !artifacts.UploadScope {
-    if (source.kind != .document_facts or !(((source.metadata_version == Root.packed_metadata_version or source.metadata_version == Root.inline_leaf_metadata_version) and source.byte_len >= Root.packed_header_bytes and source.byte_len <= Root.max_encoded_bytes) or ((source.metadata_version == 3 or source.metadata_version == 4) and source.byte_len == 512) or ((source.metadata_version == 4 or source.metadata_version == 5 or source.metadata_version == 6 or source.metadata_version == 7 or source.metadata_version == 8 or source.metadata_version == 9 or (source.metadata_version == 10 or source.metadata_version == 11 or source.metadata_version == Root.metadata_version)) and source.byte_len == Root.encoded_bytes) or
-        ((source.metadata_version == 10 or source.metadata_version == 11 or source.metadata_version == Root.metadata_version) and source.byte_len == Root.encoded_bytes + Root.named_extension_bytes)))
-        return error.InvalidDocumentFactsRoot;
+    if (source.kind != .document_facts) return error.InvalidDocumentFactsRoot;
+    const valid_length = switch (source.metadata_version) {
+        Root.min_metadata_version...Root.metadata_version => source.byte_len == Root.encoded_bytes or source.byte_len == Root.encoded_bytes + Root.named_extension_bytes,
+        Root.packed_metadata_version, Root.inline_leaf_metadata_version => source.byte_len >= Root.packed_header_bytes and source.byte_len <= Root.max_encoded_bytes,
+        else => false,
+    };
+    if (!valid_length) return error.InvalidDocumentFactsRoot;
     try artifacts.validateSha256ArtifactIdentity(source.artifact_id, source.checksum);
     return (try artifacts.uploadScopeFromArtifactId(source.artifact_id)) orelse return error.InvalidDocumentFactsRoot;
 }
@@ -1139,13 +1140,6 @@ pub fn loadRoot(alloc: Allocator, pages: *page_store.PageStore, source: refs.Art
     defer alloc.free(bytes);
     try artifacts.validatePayloadSha256WithCancellation(bytes, source.checksum, pages.cancellation);
     const magic = switch (source.metadata_version) {
-        3 => "AFDFACT3",
-        4 => "AFDFACT4",
-        5 => "AFDFACT5",
-        6 => "AFDFACT6",
-        7 => "AFDFACT7",
-        8 => "AFDFACT8",
-        9 => "AFDFACT9",
         10 => "AFDFACTA",
         11 => "AFDFACTB",
         12 => "AFDFACTC",
@@ -1333,20 +1327,6 @@ test "serverless document facts update only touched paths and maintain exact sou
     try std.testing.expectEqual(@as(u64, 2), root.document_count);
     try std.testing.expectEqual([7]u64{ 2, 0, 2, 2, 2, 0, 0 }, root.counts);
     try std.testing.expect(root.eql(try Root.decode(&root.encode())));
-    var v4 = root.encode();
-    @memcpy(v4[0..8], "AFDFACT4");
-    try std.testing.expect(root.eql(try Root.decode(&v4)));
-    // Released v3 roots keep their five original trees readable. Migration
-    // rebuilds the separate v4 audit tree from the immutable document facts.
-    var legacy = root.encode()[0..512].*;
-    @memcpy(legacy[0..8], "AFDFACT3");
-    legacy[8] &= 31;
-    @memset(legacy[472..], 0);
-    const decoded_legacy = try Root.decode(&legacy);
-    try std.testing.expectEqual(root.page, decoded_legacy.page);
-    try std.testing.expectEqual(root.pending_pages, decoded_legacy.pending_pages);
-    try std.testing.expectEqual(@as(?tree.Ref, null), decoded_legacy.audit_page);
-    try std.testing.expectEqual(@as(u64, 2), decoded_legacy.document_count);
     var changed = fact;
     changed.present = 2;
     changed.pending = 12;
@@ -1689,10 +1669,6 @@ test "serverless document facts decode legacy records and fence witness extensio
     bytes = fact.encode();
     bytes[75] = 2;
     try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(&bytes));
-    const root = Root{ .domain = @splat(1), .policy_fingerprint = @splat(2) };
-    var encoded = root.encode();
-    @memcpy(encoded[0..8], "AFDFACT7");
-    try std.testing.expectEqualDeep(root, try Root.decode(&encoded));
 }
 
 test "serverless document facts retain admitted source costs and migrate version 8 records" {
@@ -1705,10 +1681,6 @@ test "serverless document facts retain admitted source costs and migrate version
     try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(bytes[0..136]));
     bytes[76] = 0;
     try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(&bytes));
-    const root = Root{ .domain = @splat(1), .policy_fingerprint = @splat(2) };
-    var encoded = root.encode();
-    @memcpy(encoded[0..8], "AFDFACT8");
-    try std.testing.expectEqualDeep(root, try Root.decode(&encoded));
 }
 
 test "serverless document facts v10 packs authenticate ranges and preserve legacy roots" {
@@ -1755,7 +1727,52 @@ test "serverless document facts v10 packs authenticate ranges and preserve legac
     try std.testing.expect(retained.contains(&try output[0].identity(pages.domain)));
 }
 
-test "serverless merged facts preserve packed bodies media audit provenance and legacy encodings" {
+test "serverless document facts retained v10 root protects shared data during reclamation" {
+    const a = std.testing.allocator;
+    var memory = @import("objectstore").MemoryClient.init(a);
+    defer memory.deinit();
+    var impl = try @import("../artifacts/object_store.zig").ObjectStore.initWithClient(a, memory.client(), "artifacts", "tenant");
+    var store = impl.artifactStore();
+    defer store.deinit();
+    var reads: u64 = 16 * 1024 * 1024;
+    var writes: u64 = reads;
+    var pages = page_store.PageStore{ .domain = page_store.PageStore.namespaceDomain("retention"), .attempt = @splat(1), .artifacts = &store, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
+    const contents = "{\"text\":\"one\"}";
+    const body = try putBody(a, &pages, contents);
+    const first: Fact = .{ .body = body, .last_lsn = 1, .last_timestamp_ns = 1 };
+    const empty: Root = .{ .domain = pages.domain, .policy_fingerprint = @splat(1) };
+    var plan = try planAlloc(a, pages.store(), empty, &.{.{ .id = "a", .value = first }}, 1);
+    defer plan.deinit();
+    const root = try plan.publish(pages.store(), empty);
+    const ref = try publishRoot(a, &pages, root);
+    defer a.free(ref.artifact_id);
+    defer a.free(ref.checksum);
+    try std.testing.expectEqual(@as(u16, 10), ref.metadata_version);
+    var retained = std.StringHashMapUnmanaged(void).empty;
+    defer {
+        var keys = retained.keyIterator();
+        while (keys.next()) |key| a.free(key.*);
+        retained.deinit(a);
+    }
+    // A retained manifest can still name the old root when a newer manifest
+    // covering the same pages expires. Mark through the old root first.
+    var next = root;
+    next.wal_end_lsn += 1;
+    const expired = try publishRoot(a, &pages, next);
+    defer a.free(expired.artifact_id);
+    defer a.free(expired.checksum);
+    try std.testing.expect(!std.mem.eql(u8, ref.artifact_id, expired.artifact_id));
+    try retainRoot(a, &pages, ref, &retained);
+    try std.testing.expect(retained.contains(ref.artifact_id));
+    try std.testing.expect(retained.contains(&try body.identity(pages.domain)));
+    try std.testing.expectEqual(@as(usize, 1), try reclaimRoot(a, &pages, expired, &retained));
+    try std.testing.expect(root.eql(try loadRoot(a, &pages, ref)));
+    const surviving = try readBodyAlloc(a, &pages, body);
+    defer a.free(surviving);
+    try std.testing.expectEqualStrings(contents, surviving);
+}
+
+test "serverless document facts preserve v0.3 record encodings and reject retired body packs" {
     const a = std.testing.allocator;
     const original = Fact{ .body = .{ .digest = @splat(1), .attempt = @splat(2), .bytes = 32, .pack = .{ .digest = @splat(3), .bytes = 128, .offset = 16 } }, .body_has_dependencies = true, .media_audit = .{ .digest = @splat(4), .attempt = @splat(5), .bytes = 16 }, .source_input_bytes = 1000, .last_lsn = 7, .last_timestamp_ns = 8, .present = 3, .pending = 4 };
     const encoded = try original.encodeAlloc(a);
@@ -1782,17 +1799,33 @@ test "serverless merged facts preserve packed bodies media audit provenance and 
     @memcpy(legacy[80..112], &original.body.pack.?.digest);
     std.mem.writeInt(u32, legacy[112..116], 128, .little);
     std.mem.writeInt(u32, legacy[116..120], 16, .little);
-    var expected = plain;
-    expected.body = original.body;
-    expected.body_has_dependencies = false;
-    try std.testing.expectEqual(expected, try Fact.decode(&legacy));
+    try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(&legacy));
+    var wrapped: [185]u8 = @splat(0);
+    @memcpy(wrapped[0..8], inline_magic);
+    std.mem.writeInt(u32, wrapped[8..12], legacy.len, .little);
+    @memcpy(wrapped[16..][0..legacy.len], &legacy);
+    try std.testing.expect(inlineBody(&wrapped) == null);
+    try std.testing.expectError(error.InvalidDocumentFact, Fact.decode(&wrapped));
+}
+
+test "serverless document facts reject roots predating v0.3.x" {
     const empty = Root{ .domain = @splat(1), .policy_fingerprint = @splat(2) };
-    const current = empty.encode();
-    for ([_][]const u8{ "AFDFACT3", "AFDFACT4" }) |magic| {
-        var root = current[0..512].*;
-        @memcpy(root[0..8], magic);
-        try std.testing.expect(empty.eql(try Root.decode(&root)));
+    var bytes = empty.encode();
+    for ('3'..'9' + 1) |suffix| {
+        bytes[7] = @intCast(suffix);
+        for ([_]usize{ 512, Root.encoded_bytes }) |len| {
+            try std.testing.expectError(error.InvalidDocumentFactsRoot, Root.decode(bytes[0..len]));
+            try std.testing.expectError(error.InvalidDocumentFactsRoot, validateRootSource(.{
+                .kind = .document_facts,
+                .artifact_id = "",
+                .checksum = "",
+                .byte_len = len,
+                .metadata_version = @intCast(suffix - '0'),
+            }));
+        }
     }
+    bytes[7] = 'D';
+    try std.testing.expectError(error.InvalidDocumentFactsRoot, Root.decode(&bytes));
 }
 
 test "serverless document facts inline bodies encode bounded authenticated payloads without returning borrowed decoder memory" {

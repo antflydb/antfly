@@ -196,8 +196,12 @@ const CompactBindings = struct {
 /// Expand the bounded v2 wire directory once; every binding borrows the same
 /// immutable space/map descriptors.
 pub fn decode(a: A, encoded: []const u8) !Root {
-    var root = try std.json.parseFromSliceLeaky(Root, a, encoded, .{ .allocate = .alloc_always });
-    if (root.version != metadata_version or root.reused.len != 0 or root.index_bindings.len > local.metadata_lake_index_catalog.max_directory_artifacts or root.coordinate_spaces.len > root.index_bindings.len) return error.InvalidLogicalRowIdentity;
+    var root = std.json.parseFromSliceLeaky(Root, a, encoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.MissingField => return error.InvalidLogicalRowIdentity,
+        else => return err,
+    };
+    try root.validateFormat();
+    if (root.reused.len != 0 or root.index_bindings.len > local.metadata_lake_index_catalog.max_directory_artifacts or root.coordinate_spaces.len > root.index_bindings.len) return error.InvalidLogicalRowIdentity;
     const bindings = try a.alloc(ReusedIndex, root.index_bindings.len);
     var positions: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     defer positions.deinit(a);
@@ -220,7 +224,7 @@ pub const Root = struct {
     values_recipe: logical.Digest,
     /// Definition signature is independent of the row-value projection recipe.
     definition: ?logical.Digest = null,
-    values_format: u16 = 1,
+    values_format: u16,
     /// Fresh provider-qualified source cut and exact reused index closure.
     cut: logical.Digest,
     artifacts: logical.Digest = @splat(0),
@@ -240,17 +244,18 @@ pub const Root = struct {
         }
         try writer.write(.{ .version = self.version, .domain = self.domain, .namespace = self.namespace, .values_recipe = self.values_recipe, .values_format = self.values_format, .cut = self.cut, .artifacts = self.artifacts, .current = self.current, .indexes = self.indexes, .certificate = self.certificate, .coordinate_spaces = CompactSpaces{ .entries = self.reused }, .index_bindings = CompactBindings{ .entries = self.reused }, .native_space = self.native_space });
     }
+    fn validateFormat(self: Root) !void {
+        if (self.version != metadata_version or (self.values_format != @import("lake_row_fingerprints.zig").format and self.values_format != cohort_values_format)) return error.InvalidLogicalRowIdentity;
+    }
     pub fn validate(self: Root, a: A) !void {
-        if ((self.values_format != 1 and self.values_format != 2 and self.values_format != cohort_values_format) or self.version != metadata_version or std.mem.allEqual(u8, &self.domain, 0) or std.mem.allEqual(u8, &self.namespace, 0) or std.mem.allEqual(u8, &self.values_recipe, 0) or std.mem.allEqual(u8, &self.cut, 0)) return error.InvalidLogicalRowIdentity;
+        try self.validateFormat();
+        if (std.mem.allEqual(u8, &self.domain, 0) or std.mem.allEqual(u8, &self.namespace, 0) or std.mem.allEqual(u8, &self.values_recipe, 0) or std.mem.allEqual(u8, &self.cut, 0)) return error.InvalidLogicalRowIdentity;
         if (self.definition) |definition| if (self.version != 2 or std.mem.allEqual(u8, &definition, 0)) return error.InvalidLogicalRowIdentity;
         try self.current.validate();
         if ((self.values_format == cohort_values_format) != self.current.compact) return error.InvalidLogicalRowIdentity;
-        if ((self.reused.len != 0 and self.values_format < 2) or self.reused.len > local.metadata_lake_index_catalog.max_directory_artifacts) return error.InvalidLogicalRowIdentity;
+        if (self.reused.len > local.metadata_lake_index_catalog.max_directory_artifacts) return error.InvalidLogicalRowIdentity;
         if (self.indexes) |index| try self.validateIndexSpace(index);
-        if (self.native_space) |space| {
-            if (self.values_format < 2) return error.InvalidLogicalRowIdentity;
-            try self.validateIndexSpace(space);
-        }
+        if (self.native_space) |space| try self.validateIndexSpace(space);
         for (self.reused, 0..) |entry, i| {
             if (entry.name.len == 0) return error.InvalidLogicalRowIdentity;
             for (self.reused[0..i]) |prior| if (std.mem.eql(u8, prior.name, entry.name)) return error.InvalidLogicalRowIdentity;
@@ -453,111 +458,6 @@ pub fn locationKey(file: []const u8, group: u32, row: u64) [44]u8 {
     std.mem.writeInt(u64, result[36..44], row, .big);
     return result;
 }
-
-pub const Builder = struct {
-    a: A,
-    by_id: local.sql_spill.Sort,
-    by_location: local.sql_spill.Sort,
-    source_order: local.sql_spill.Sort,
-    file_digests: [][32]u8,
-    files: []const []const u8,
-    count: u64 = 0,
-    pub fn init(a: A, manager: *local.sql_spill.Manager, files: []const []const u8, workspace_bytes: usize, context: struct { source: []const u8, snapshot: []const u8, version: u8 = 2 }) !Builder {
-        if (files.len > std.math.maxInt(u32) or workspace_bytes < 4096) return error.InvalidLogicalRowIdentity;
-        for (files) |file| if (file.len == 0 or file.len > 4096) return error.InvalidLogicalRowIdentity;
-        if (context.version != 1 and context.version != 2) return error.InvalidLogicalRowIdentity;
-        const digests = try a.alloc([32]u8, files.len);
-        // Match native text's canonical source order across pack layouts:
-        // SHA-256(file ID), then physical group/row. This is independent of the
-        // public snapshot alias and does not make packing define score ties.
-        for (files, digests) |file, *digest| std.crypto.hash.sha2.Sha256.hash(file, digest, .{});
-        return .{ .a = a, .files = files, .file_digests = digests, .by_id = .init(a, manager, &.{.{}}, workspace_bytes / 3), .by_location = .init(a, manager, &.{.{}}, workspace_bytes / 3), .source_order = .init(a, manager, &.{.{}}, workspace_bytes / 3) };
-    }
-    pub fn deinit(self: *Builder) void {
-        self.by_id.deinit();
-        self.by_location.deinit();
-        self.source_order.deinit();
-        self.a.free(self.file_digests);
-    }
-    pub fn add(self: *Builder, state: logical.State, coordinate: Coordinate) !void {
-        try state.validate();
-        if (coordinate.file >= self.files.len or self.count == std.math.maxInt(u64)) return error.InvalidLogicalRowIdentity;
-        var order_key: [44]u8 = undefined;
-        order_key[0..32].* = self.file_digests[coordinate.file];
-        std.mem.writeInt(u32, order_key[32..36], coordinate.group, .big);
-        std.mem.writeInt(u64, order_key[36..44], coordinate.row, .big);
-        var forward: [80]u8 = undefined;
-        forward[0..32].* = state.id;
-        forward[32..48].* = coordinate.encode();
-        forward[48..80].* = state.values;
-        const key = locationKey(self.files[coordinate.file], coordinate.group, coordinate.row);
-        var reverse: [64]u8 = undefined;
-        reverse[0..32].* = state.id;
-        reverse[32..64].* = state.values;
-        try self.source_order.add(.{ .keys = &.{local.sql_scalar.Datum.fromJson(.{ .string = &order_key })}, .values = &.{local.sql_scalar.Datum.fromJson(.{ .string = &forward })}, .ordinal = self.count });
-        try self.by_location.add(.{ .keys = &.{local.sql_scalar.Datum.fromJson(.{ .string = &key })}, .values = &.{local.sql_scalar.Datum.fromJson(.{ .string = &reverse })}, .ordinal = self.count });
-        self.count += 1;
-    }
-    const Sorted = struct {
-        sort: *local.sql_spill.Sort,
-        scratch: std.heap.ArenaAllocator,
-        last: [44]u8 = undefined,
-        have_last: bool = false,
-        width: usize,
-        value_width: usize,
-        count: u64 = 0,
-        pub fn next(self: *Sorted) !?tree.Cursor.Record {
-            _ = self.scratch.reset(.retain_capacity);
-            const row = (try self.sort.next(self.scratch.allocator())) orelse return null;
-            if (row.keys.len != 1 or row.values.len != 1 or row.keys[0].value != .string or row.values[0].value != .string) return error.InvalidLogicalRowIdentity;
-            const key = row.keys[0].value.string;
-            const value = row.values[0].value.string;
-            if (key.len != self.width or value.len != self.value_width) return error.InvalidLogicalRowIdentity;
-            if (self.have_last and std.mem.order(u8, self.last[0..self.width], key) != .lt) {
-                if (self.width == 32 and std.mem.eql(u8, self.last[0..self.width], key)) return error.DuplicateLogicalRowKey;
-                return error.InvalidLogicalRowIdentity;
-            }
-            @memcpy(self.last[0..self.width], key);
-            self.have_last = true;
-            self.count += 1;
-            return .{ .key = key, .value = value };
-        }
-    };
-    pub fn finish(self: *Builder, pages: *pages_api.PageStore, source: []const u8, snapshot: []const u8, namespace: logical.Digest, values_recipe: logical.Digest, cut: logical.Digest) !Root {
-        const Files = struct {
-            values: []const []const u8,
-            index: u32 = 0,
-            key: [4]u8 = undefined,
-            pub fn next(current: *@This()) !?tree.Cursor.Record {
-                if (current.index == current.values.len) return null;
-                std.mem.writeInt(u32, &current.key, current.index, .big);
-                const value = current.values[current.index];
-                current.index += 1;
-                return .{ .key = &current.key, .value = value };
-            }
-        };
-        var files: Files = .{ .values = self.files };
-        const file_root = try tree.buildSortedWithOptions(self.a, pages.store(), &files, .{ .target_bytes = tree.bulk_target_page_bytes });
-        var ordered_rows: Sorted = .{ .sort = &self.source_order, .scratch = .init(self.a), .width = 44, .value_width = 80 };
-        defer ordered_rows.scratch.deinit();
-        while (try ordered_rows.next()) |record| {
-            var value: [56]u8 = undefined;
-            value[0..48].* = record.value[32..80].*;
-            std.mem.writeInt(u64, value[48..56], ordered_rows.count - 1, .big);
-            try self.by_id.add(.{ .keys = &.{local.sql_scalar.Datum.fromJson(.{ .string = record.value[0..32] })}, .values = &.{local.sql_scalar.Datum.fromJson(.{ .string = &value })}, .ordinal = ordered_rows.count - 1 });
-        }
-        var ids: Sorted = .{ .sort = &self.by_id, .scratch = .init(self.a), .width = 32, .value_width = 56 };
-        defer ids.scratch.deinit();
-        const id_root = try tree.buildSortedWithOptions(self.a, pages.store(), &ids, .{ .target_bytes = tree.bulk_target_page_bytes });
-        var locations: Sorted = .{ .sort = &self.by_location, .scratch = .init(self.a), .width = 44, .value_width = 64 };
-        defer locations.scratch.deinit();
-        const location_root = try tree.buildSortedWithOptions(self.a, pages.store(), &locations, .{ .target_bytes = tree.bulk_target_page_bytes });
-        if (ids.count != self.count or locations.count != self.count) return error.InvalidLogicalRowIdentity;
-        const root: Root = .{ .domain = pages.domain, .namespace = namespace, .values_recipe = values_recipe, .cut = cut, .current = .{ .source = source, .snapshot = snapshot, .rows = self.count, .file_count = @intCast(self.files.len), .files = file_root, .by_id = id_root, .by_location = location_root } };
-        try root.validate(self.a);
-        return root;
-    }
-};
 
 /// Proof construction is bounded and compares logical IDs and indexed values,
 /// independent of file names, physical ordering and source snapshot labels.
@@ -924,10 +824,13 @@ const TestRows = struct {
         return .{ .file = @intCast(ordinal % 3), .group = @intCast((ordinal / 3) % 2), .row = ordinal / 6 };
     }
     fn build(a: A, manager: *local.sql_spill.Manager, pages: *pages_api.PageStore, total: usize, rewrite: bool, changed: bool, snapshot: []const u8) !Root {
-        var builder = try Builder.init(a, manager, if (rewrite) &new_files else &old_files, 64 * 1024, .{ .source = "lake", .snapshot = snapshot });
+        const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, manager, pages, if (rewrite) &new_files else &old_files, null, null, &.{}, "lake", snapshot);
         defer builder.deinit();
+        // Exercise the external sort with this bounded fixture.
+        builder.pending.memory_bytes = 64 * 1024;
+        for (&builder.edits) |*edit| edit.sort.memory_bytes = 64 * 1024;
         for (0..total) |i| try builder.add(try state(i, changed and i == total / 2), coordinate(i, rewrite, total));
-        var root = try builder.finish(pages, "lake", snapshot, namespace.digest(), @splat(3), @splat(4));
+        var root = try builder.finish(namespace.digest(), @splat(3), @splat(4));
         root.artifacts = @splat(5);
         return root;
     }
@@ -990,6 +893,10 @@ test "external lake logical row maps spill verify value equivalence and flatten 
     try std.testing.expect(changed.indexes == null and changed.certificate == null);
     var deleted = try TestRows.build(ma, &manager, &pages, count - 1, true, false, "deleted");
     try std.testing.expect(!try proveReuse(ma, &pages, old, &deleted));
+    var retired = old;
+    retired.values_format = 1;
+    const retired_bytes = try std.json.Stringify.valueAlloc(oa, retired, .{});
+    try std.testing.expectError(error.InvalidLogicalRowIdentity, decode(oa, retired_bytes));
     var corrupt = next;
     corrupt.current.snapshot = "foreign-cut";
     try std.testing.expectError(error.InvalidLogicalRowIdentity, corrupt.validate(ma));
@@ -1052,11 +959,11 @@ test "external lake logical row maps reject duplicate logical IDs and duplicate 
     var writes: u64 = 4 * 1024 * 1024;
     var pages: pages_api.PageStore = .{ .domain = @splat(7), .attempt = store.upload_scope.?.attempt, .artifacts = &store, .remaining_read_bytes = &reads, .remaining_write_bytes = &writes };
     for ([_]bool{ false, true }) |same_id| {
-        var builder = try Builder.init(a, &manager, &TestRows.old_files, 4096, .{ .source = "lake", .snapshot = "snapshot" });
+        const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &pages, &TestRows.old_files, null, null, &.{}, "lake", "snapshot");
         defer builder.deinit();
         try builder.add(try TestRows.state(0, false), .{ .file = 0, .group = 0, .row = 0 });
         try builder.add(try TestRows.state(if (same_id) 0 else 1, false), .{ .file = 0, .group = 0, .row = if (same_id) 1 else 0 });
-        try std.testing.expectError(if (same_id) error.DuplicateLogicalRowKey else error.InvalidLogicalRowIdentity, builder.finish(&pages, "lake", "one", TestRows.namespace.digest(), @splat(3), @splat(4)));
+        try std.testing.expectError(if (same_id) error.DuplicateLogicalRowKey else error.InvalidLogicalRowIdentity, builder.finish(TestRows.namespace.digest(), @splat(3), @splat(4)));
     }
 }
 

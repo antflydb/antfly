@@ -920,6 +920,10 @@ pub const MetadataHttpClient = struct {
     /// apply the subsequent registration. Absent/upgrade-required routes are
     /// a safe legacy registration verdict; all other failures remain errors.
     pub fn storeRootReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
+        return (try self.storeRootActivatedVersion(base_uri)) != 0;
+    }
+
+    pub fn storeRootActivatedVersion(self: *MetadataHttpClient, base_uri: []const u8) !u16 {
         return self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version);
     }
 
@@ -927,20 +931,21 @@ pub const MetadataHttpClient = struct {
     /// route, so callers omit the public key rather than appending a command
     /// their followers cannot decode.
     pub fn storeRootSigningReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
-        return self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_signing_readiness, topology_protocol.store_root_signing_decoder_version);
+        return (try self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_signing_readiness, topology_protocol.store_root_signing_decoder_version)) != 0;
     }
 
     /// Absence is a safe rolling-upgrade verdict; transient/ambiguous failures
     /// are not permission to discard a capability already enrolled.
     pub fn schemaReaderReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
-        return self.storeDecoderReadiness(base_uri, routes.Routes.internal_schema_reader_readiness, topology_protocol.schema_reader_capability_version) catch |err| switch (err) {
+        const version = self.storeDecoderReadiness(base_uri, routes.Routes.internal_schema_reader_readiness, topology_protocol.schema_reader_capability_version) catch |err| return switch (err) {
             error.InvalidStoreRootReadinessResponse => error.InvalidSchemaReaderReadinessResponse,
             error.StoreRootReadinessUnavailable => error.SchemaReaderReadinessUnavailable,
             else => err,
         };
+        return version != 0;
     }
 
-    fn storeDecoderReadiness(self: *MetadataHttpClient, base_uri: []const u8, route: []const u8, required_version: u16) !bool {
+    fn storeDecoderReadiness(self: *MetadataHttpClient, base_uri: []const u8, route: []const u8, required_version: u16) !u16 {
         const uri = try join(self.alloc, base_uri, route);
         defer self.alloc.free(uri);
         var response = try self.executeWithRetry(.{
@@ -951,7 +956,7 @@ pub const MetadataHttpClient = struct {
             .timeout_ms = default_request_timeout_ms,
         });
         defer response.deinit(self.alloc);
-        if (response.status == 404 or response.status == 405 or response.status == 426) return false;
+        if (response.status == 404 or response.status == 405 or response.status == 426) return 0;
         if (response.status != 200) return error.StoreRootReadinessUnavailable;
         if (response.body.len > 1024) return error.InvalidStoreRootReadinessResponse;
         var parsed = parseJson(struct { activated_version: u16 }, self.alloc, response.body) catch
@@ -959,7 +964,7 @@ pub const MetadataHttpClient = struct {
         defer parsed.deinit();
         if (parsed.value.activated_version < required_version)
             return error.InvalidStoreRootReadinessResponse;
-        return true;
+        return parsed.value.activated_version;
     }
 
     pub fn requestNodeShutdown(
@@ -3284,6 +3289,9 @@ fn consumerTests() type {
                     try std.testing.expectEqual(case.result.?, try client.storeRootReadiness("http://127.0.0.1:9000"));
                 }
             }
+            var current = ResponseExecutor{ .status = 200, .body = "{\"activated_version\":100}" };
+            var version_client = MetadataHttpClient.init(std.testing.allocator, current.executor());
+            try std.testing.expectEqual(@as(u16, 100), try version_client.storeRootActivatedVersion("http://127.0.0.1:9000"));
             const signing_cases = [_]struct { status: u16, body: []const u8, result: ?bool, err: ?anyerror }{
                 .{ .status = 200, .body = "{\"activated_version\":18}", .result = true, .err = null },
                 .{ .status = 200, .body = "{\"activated_version\":17}", .result = null, .err = error.InvalidStoreRootReadinessResponse },

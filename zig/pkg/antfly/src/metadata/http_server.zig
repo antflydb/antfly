@@ -118,7 +118,17 @@ fn systemCatalogIdentityCall(comptime Service: type) *const fn (*anyopaque) anye
 }
 
 fn storeRootReadinessCall(comptime Service: type) *const fn (*anyopaque, operation.RequestContext) anyerror!metadata_api.StoreRootReadiness {
-    return storeDecoderReadinessCall(Service, @import("topology_protocol.zig").store_root_uuid_decoder_version);
+    return struct {
+        fn call(ptr: *anyopaque, request: operation.RequestContext) !metadata_api.StoreRootReadiness {
+            const protocol = @import("topology_protocol.zig");
+            // Reprobe the current store decoder even if an older activation
+            // still satisfies the UUID floor after the last member upgraded.
+            return storeDecoderReadinessCall(Service, protocol.privacy_version)(ptr, request) catch |err| switch (err) {
+                error.TableTopologyProtocolUpgradeRequired => storeDecoderReadinessCall(Service, protocol.store_root_uuid_decoder_version)(ptr, request),
+                else => err,
+            };
+        }
+    }.call;
 }
 
 fn schemaReaderReadinessCall(comptime Service: type) *const fn (*anyopaque, operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness {
@@ -172,6 +182,7 @@ test "store-root readiness returns only an exact durable v17 activation" {
         proof: service.TableTopologyProtocolReadiness,
         validated: bool = false,
         pub fn ensureTableTopologyProtocolReadyWithContext(self: *@This(), _: operation.RequestContext, required: u16) !service.TableTopologyProtocolReadiness {
+            if (required > self.proof.required_version) return error.TableTopologyProtocolUpgradeRequired;
             try std.testing.expectEqual(self.proof.required_version, required);
             return self.proof;
         }

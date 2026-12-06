@@ -2739,7 +2739,7 @@ test "serverless enrichment fails closed before a non-idempotent append" {
             .pipeline_version = lexical_sparse_enrichment_version,
         }),
     );
-    try std.testing.expectEqual(@as(?u64, null), try progress_store.getEnrichmentDocOffset("docs"));
+    try std.testing.expect((try progress_store.getEnrichmentStageProgress("docs", .lexical_sparse)) == null);
     try std.testing.expectEqual(@as(u64, 1), try wal_store.latestLsn("docs"));
 }
 
@@ -3657,8 +3657,7 @@ test "serverless sparse enricher advances progress in batches" {
     defer stage_progress.deinit(progress_store.allocator);
     try std.testing.expectEqual(build.version, stage_progress.head_version);
     try std.testing.expectEqual(@as(u64, 2), stage_progress.doc_offset);
-    // The atomic source-bound tuple is authoritative, including after reopen;
-    // the old independent unscoped offset is no longer a producer output.
+    // Reopening must preserve the cursor and its source generation together.
     var reopened_fs = try catalog_mod.FsProgressStore.init(alloc, std.mem.span(manifest_root));
     var reopened = reopened_fs.progressStore();
     defer reopened.deinit();

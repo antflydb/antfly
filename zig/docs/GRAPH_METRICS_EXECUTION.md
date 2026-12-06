@@ -61,13 +61,14 @@ an error, never an indication that enrichment is complete. A semantic policy
 change schedules a facts publication even while the new stage is incomplete;
 workers must not interpret an old index under a new pipeline version.
 
-The current facts root (`AFDFACT3`, metadata version 3, 512 bytes) owns the point
-index and four per-stage pending indexes ordered by `(WAL LSN, document ID)`.
+The v0.3.x facts roots (versions 10 through 14) reference the point index, the
+audit index and four per-stage pending indexes ordered by `(WAL LSN, document ID)`.
+Roots with named enrichments can also reference a named pending index.
 Each pending entry carries the same source-fenced fact as the point index, with
 its LSN authenticated against the ordering key. Publication updates these trees
 and their exact counters atomically; a changed pending document removes its old
-ordering key and enters at its new source LSN. Identical stage indexes can share
-immutable pages; retention traverses all five roots as a shared graph. Workers
+ordering key and enters at its new source LSN. Retention follows page references
+from every index and accounts for pages shared by identical stage indexes. Workers
 read only pending entries, not completed prefixes, flat compaction bases or
 latest-only mutation segments.
 
@@ -82,8 +83,7 @@ policy semantics change. Numeric offsets are diagnostic, not the resume
 authority. This design needs no historical snapshot owner or additional GC
 retention. Source read pins and publication/WAL fences protect every emitted
 full-body upsert.
-Serverless remains latest-format-only: older facts and cursor encodings are
-rejected rather than interpreted as the new queue ordering.
+The facts root reader rejects formats predating v0.3.x.
 Idempotency keys include the source HEAD, stage, pipeline version and document
 key digest, so retrying or wrapping the cursor cannot alias another document.
 
