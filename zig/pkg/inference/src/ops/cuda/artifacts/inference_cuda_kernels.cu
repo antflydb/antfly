@@ -18118,7 +18118,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void antfly_attention_bf16_bshd_
 }
 // tile-codegen:end attention.prefix.bf16.2 family
 
-// tile-codegen:begin reduce.rotary.pair_i32.bf16_source family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin reduce.rotary.pair_i32.bf16_source.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/rotary_program.cuh"
 extern "C" __global__ void termite_rotary_pair_i32_bf16_source(
     ANTFLY_CUDA_ROTARY_PAIR_I32_BF16_SOURCE_PARAMS) {
@@ -18135,7 +18135,23 @@ extern "C" __global__ void termite_rotary_pair_i32_bf16_source(
     qo[i] = __float2bfloat16_rn(__fmul_rn(qv, scale));
     ko[i] = __float2bfloat16_rn(kv);
 }
-// tile-codegen:end reduce.rotary.pair_i32.bf16_source family
+
+// tile-codegen:end reduce.rotary.pair_i32.bf16_source.0 family
+
+// tile-codegen:begin reduce.rotary.pair_i32.bf16_source.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void termite_rotary_table_products_bf16_f32(
+    float* output, const float* input, const float* cosine, const float* signed_sine,
+    unsigned count, unsigned heads, unsigned dim) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned head = i / dim, lane = i % dim, half = dim / 2;
+    const unsigned table = (head / heads) * dim + lane;
+    const bool upper = lane >= half;
+    const unsigned lo = head * dim + (upper ? lane - half : lane);
+    const float s = signed_sine[upper ? table : table + half];
+    output[i] = antfly_rotary_component<antfly_rotary_products::bf16_source>(input[lo], input[lo + half], cosine[table], s, upper);
+}
+// tile-codegen:end reduce.rotary.pair_i32.bf16_source.1 family
 
 // tile-codegen:begin pool.spatial.gemm.f32_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Physical geometry belongs to the source GEMM, independently of selected rows.
@@ -18193,6 +18209,28 @@ extern "C" __global__ void termite_pack_batched_bf16_matrices(
     antfly_source_pack_bf16(input_packed, input, rows, width, input_bf16, flags, low, high);
 }
 // tile-codegen:end tensor.layout.direct.45 family
+
+// tile-codegen:begin tensor.layout.direct.46 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void termite_gather_weighted_pairs8_bf16_f32(
+    float* output, const float* grouped, const uint2* routes,
+    unsigned count, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned row = i / width, column = i - row * width;
+    float sum;
+    #pragma unroll
+    for (unsigned rank = 0; rank < 4; ++rank) {
+        const uint2 a = routes[row * 8 + rank];
+        const uint2 b = routes[row * 8 + rank + 4];
+        const float x = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)a.x * width + column]));
+        const float y = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)b.x * width + column]));
+        const float pair = __fadd_rn(__fmul_rn(x, __uint_as_float(a.y)),
+                                    __fmul_rn(y, __uint_as_float(b.y)));
+        sum = rank == 0 ? pair : __fadd_rn(sum, pair);
+    }
+    output[i] = __bfloat162float(__float2bfloat16_rn(sum));
+}
+// tile-codegen:end tensor.layout.direct.46 family
 
 // tile-codegen:begin sampling.categorical family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_categorical_entropy_bf16_rows_256(

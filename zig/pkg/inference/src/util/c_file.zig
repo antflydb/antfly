@@ -618,6 +618,39 @@ pub fn readRegionFromFd(fd: std.posix.fd_t, buf: []u8, offset: u64) !void {
     if (total != buf.len) return error.IncompleteRead;
 }
 
+/// Read a large immutable file range directly into its final allocation.
+pub fn readRegionParallelFromFd(fd: std.posix.fd_t, destination: []u8, offset: u64) !void {
+    if (destination.len < 64 * 1024 * 1024) return readRegionFromFd(fd, destination, offset);
+    _ = try std.math.add(u64, offset, destination.len);
+    const Worker = struct {
+        fd: std.posix.fd_t,
+        bytes: []u8,
+        start: u64,
+        failure: ?anyerror = null,
+        thread: ?std.Thread = null,
+
+        fn read(self: *@This()) void {
+            readRegionFromFd(self.fd, self.bytes, self.start) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var workers: [8]Worker = undefined;
+    const span = std.mem.alignForward(usize, try std.math.divCeil(usize, destination.len, workers.len), 64 * 1024);
+    const count = try std.math.divCeil(usize, destination.len, span);
+    for (workers[0..count], 0..) |*worker, i| {
+        const start = i * span;
+        const tail = destination[start..];
+        worker.* = .{ .fd = fd, .bytes = tail[0..@min(span, tail.len)], .start = offset + start };
+        if (i + 1 < count) worker.thread = std.Thread.spawn(.{}, Worker.read, .{worker}) catch null;
+        if (worker.thread == null) worker.read();
+    }
+    // Complete every writer, including on short reads, before returning the
+    // buffer to its caller or allowing its error cleanup to release it.
+    for (workers[0..count]) |*worker| if (worker.thread) |thread| thread.join();
+    for (workers[0..count]) |worker| if (worker.failure) |err| return err;
+}
+
 pub const FileAdvice = enum { normal, sequential, random, will_need, dont_need, no_reuse };
 
 pub fn adviseFileRange(allocator: std.mem.Allocator, path: []const u8, offset: u64, len: usize, advice: FileAdvice) void {
@@ -1017,6 +1050,30 @@ test "mmapTempCopy maps unlinked temp data" {
 
     try std.testing.expectEqual(payload.len, region.data.len);
     try std.testing.expectEqualSlices(u8, payload, region.data[0..payload.len]);
+}
+
+test "parallel checkpoint reads preserve unaligned extents and join on short reads" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "bank", .{ .read = true });
+    defer file.close(io);
+
+    const count = 64 * 1024 * 1024 + 37;
+    const offset = 19;
+    const payload = try std.testing.allocator.alloc(u8, offset + count);
+    defer std.testing.allocator.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i ^ (i >> 13) ^ (i >> 21));
+    try file.writeStreamingAll(io, payload);
+    const output = try std.testing.allocator.alloc(u8, count + 2);
+    defer std.testing.allocator.free(output);
+    @memset(output, 0xA5);
+    try readRegionParallelFromFd(file.handle, output[1..][0..count], offset);
+    try std.testing.expectEqualSlices(u8, payload[offset..], output[1..][0..count]);
+    try std.testing.expectError(error.IncompleteRead, readRegionParallelFromFd(file.handle, output[1..][0..count], offset + 1));
+    try std.testing.expectEqual(@as(u8, 0xA5), output[0]);
+    try std.testing.expectEqual(@as(u8, 0xA5), output[count + 1]);
 }
 
 test "prefetchFile reads every byte with bounded workers" {

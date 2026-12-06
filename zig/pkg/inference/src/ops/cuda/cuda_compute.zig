@@ -12407,8 +12407,72 @@ pub const CudaCompute = struct {
         return root;
     }
 
+    /// Read directly into the final coherent allocation while the checkpoint is open.
+    pub fn tryReadManagedBf16Weight(self: *CudaCompute, fd: std.posix.fd_t, offset: u64, dimensions: []const i64) !?CT {
+        if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            !platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_MANAGED_EXPERT_READ") or
+            !self.supportsMappedBf16Banks() or self.ctx.driver.fns.cuMemAllocManaged == null) return null;
+        const count = try elementCountFromShape(dimensions);
+        const length = try checkedMul(count, @sizeOf(u16));
+        var managed = buffer_mod.DeviceBuffer.allocManagedWeight(&self.ctx, length) catch |err| switch (err) {
+            error.CudaMemoryLimitExceeded => return null,
+            else => return err,
+        };
+        errdefer managed.free(&self.ctx);
+        const destination: [*]u8 = @ptrFromInt(managed.ptr);
+        try c_file.readRegionParallelFromFd(fd, destination[0..length], offset);
+        const shape = try dupeShape(self.allocator, dimensions);
+        errdefer self.allocator.free(shape);
+        const tensor = try createTensorWithDType(self, managed, shape, count, .bf16);
+        self.noteDeviceBytes(length);
+        self.stats.device_alloc_calls += 1;
+        return tensor;
+    }
+
+    /// Fill bounded page-locked slots from the checkpoint while earlier slots
+    /// transfer to final device storage. An event protects each slot on reuse.
+    fn tryUploadFileThroughPinnedSlots(self: *CudaCompute, fd: std.posix.fd_t, file_offset: u64, destination: buffer_mod.DeviceBuffer) !bool {
+        if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            !platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_PINNED_FILE_UPLOAD")) return false;
+        const slot_bytes = 1024 * 1024;
+        const slot_count = 4;
+        if (destination.len < slot_bytes or self.ctx.driver.fns.cuMemFreeHost == null) return false;
+        _ = try std.math.add(u64, file_offset, destination.len);
+        var lease: ?run_memory.AdmissionLease = if (self.ctx.video_cache_budget.admission) |admission|
+            admission.controller.tryAcquire(.gpu, admission.limits, .{ .host_scratch_bytes = slot_bytes * slot_count }, admission.check_live_memory) catch return false
+        else
+            null;
+        defer if (lease) |*held| held.release();
+        var staging = buffer_mod.HostBuffer.alloc(&self.ctx, slot_bytes * slot_count) catch |err| switch (err) {
+            error.CudaSymbolMissing, error.CudaHostAllocationFailed => return false,
+            else => return err,
+        };
+        defer staging.freeChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+        var events: [slot_count]driver_mod.CUevent = @splat(null);
+        defer for (events) |event| {
+            if (event != null) self.ctx.destroyEvent(event);
+        };
+        for (&events) |*event| event.* = try self.ctx.createStreamEvent();
+        // A failed event record can follow a successful asynchronous copy.
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        var offset: usize = 0;
+        while (offset < destination.len) {
+            const slot = (offset / slot_bytes) % slot_count;
+            if (offset >= slot_bytes * slot_count) try self.ctx.driver.check(self.ctx.synchronizeEventResult(events[slot]));
+            const count = @min(slot_bytes, destination.len - offset);
+            const bytes = staging.bytes()[slot * slot_bytes ..][0..count];
+            try c_file.readRegionFromFd(fd, bytes, file_offset + offset);
+            try self.ctx.driver.check(self.ctx.driver.fns.cuMemcpyHtoDAsync(destination.ptr + offset, bytes.ptr, count, self.ctx.stream));
+            try self.ctx.driver.check(self.ctx.driver.fns.cuEventRecord(events[slot], self.ctx.stream));
+            self.stats.h2d_bytes += count;
+            offset += count;
+        }
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        return true;
+    }
+
     /// Keep an immutable BF16 weight bank on device across execution scopes.
-    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8) !CT {
+    pub fn uploadBf16Bank(self: *CudaCompute, bytes: []const u8, mapping: ?[]const u8, fd: ?std.posix.fd_t) !CT {
         if (bytes.len == 0 or bytes.len % @sizeOf(u16) != 0) return error.InvalidShape;
         if (self.mapped_bf16_funding) |funding| switch (funding) {
             .prepaid => |fallbacks| if (mapping) |full| {
@@ -12418,12 +12482,20 @@ pub const CudaCompute = struct {
             else => {},
         };
         const count = bytes.len / @sizeOf(u16);
+        if (fd) |file| if (mapping) |full| {
+            const offset = c_file.mappedSliceOffset(full, bytes) orelse return error.InvalidShape;
+            if (try self.tryReadManagedBf16Weight(file, offset, &.{@intCast(count)})) |tensor| return tensor;
+        };
         const shape = try dupeShape(self.allocator, &.{@intCast(count)});
         errdefer self.allocator.free(shape);
         var compact = try allocRetainedDeviceBuffer(self, bytes.len);
         errdefer discardUnpublishedDeviceBuffer(self, &compact);
         if (mapping) |full| {
-            if (c_file.mappedSliceOffset(full, bytes) == null) return error.InvalidShape;
+            const offset = c_file.mappedSliceOffset(full, bytes) orelse return error.InvalidShape;
+            if (fd) |file| {
+                if (try self.tryUploadFileThroughPinnedSlots(file, offset, try compact.borrowRange(0, bytes.len)))
+                    return createTensorWithDType(self, compact, shape, count, .bf16);
+            }
             c_file.MmapRegion.adviseBytesSequential(bytes);
             const populate = platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD");
             try copyMappedWeightChunks(self, compact, bytes, populate);
@@ -26128,6 +26200,54 @@ fn primitiveSoftmaxOp(ctx: *anyopaque, input_ct: CT, last_dim: u32, mode: enum {
     } else {
         try self.kernels.launchPrimitiveSoftmaxF32(&self.ctx, output.buffer, input.buffer, input.elem_count, last_dim, mode == .log_softmax);
     }
+    return output.intoTensor();
+}
+
+/// Rotate each head from compact per-position coefficients. Both products and
+/// the final sum publish BF16 independently, as in the source operators.
+pub fn rotaryTableProducts(cb: *const ops.ComputeBackend, input_ct: CT, cos_ct: CT, sin_ct: CT, rows: usize, heads: usize, dim: usize) !?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.kernels.rotary_table_products_bf16_f32 == null) return null;
+    const input = tensorFromCt(input_ct);
+    const cos = tensorFromCt(cos_ct);
+    const sin = tensorFromCt(sin_ct);
+    const chunks = try checkedMul(rows, heads);
+    for ([_]*const CudaTensor{ input, cos, sin }, [_]usize{ chunks, rows, rows }) |tensor, height| {
+        try ensureF32(tensor);
+        if (tensor.shape.len != 2 or tensor.shape[0] != height or tensor.shape[1] != dim) return error.InvalidShape;
+    }
+    const width = try checkedMul(heads, dim);
+    var output = try OwnedF32Output.alloc2(self, rows, width, try checkedMul(rows, width));
+    defer output.deinit();
+    try self.kernels.launchRotaryTableProducts(&self.ctx, output.buffer, input.buffer, cos.buffer, sin.buffer, rows, heads, dim);
+    return output.intoTensor();
+}
+
+/// Gather expert-sorted rows, weight by router rank, then publish the BF16
+/// sum using the same four pair reductions as the decomposed CUDA path.
+pub fn gatherWeightedPairs8(cb: *const ops.ComputeBackend, grouped_ct: CT, order: []const usize, weights: []const f32, rows: usize, width: usize) !?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    if (self.kernels.gather_weighted_pairs8_bf16_f32 == null) return null;
+    const count = try checkedMul(rows, width);
+    const slots = try checkedMul(rows, 8);
+    if (count == 0 or slots > std.math.maxInt(u32) or order.len != slots or weights.len != slots) return error.InvalidShape;
+    const grouped = tensorFromCt(grouped_ct);
+    try ensureF32(grouped);
+    if (grouped.shape.len != 2 or grouped.shape[0] != slots or grouped.shape[1] != width) return error.InvalidShape;
+    const pairs = try self.allocator.alloc([2]u32, slots);
+    defer self.allocator.free(pairs);
+    // order is the permutation produced by the stable expert bucket sort.
+    for (order, 0..) |route, slot| {
+        if (route >= slots) return error.InvalidShape;
+        pairs[route] = .{ @intCast(slot), @bitCast(weights[route]) };
+    }
+    const bytes = std.mem.sliceAsBytes(pairs);
+    var metadata = try allocOperationScratch(self, bytes.len);
+    defer releaseDeviceBuffer(self, &metadata);
+    var output = try OwnedF32Output.alloc2(self, rows, width, count);
+    defer output.deinit();
+    try copyFromHostTracked(self, metadata, bytes);
+    try self.kernels.launchGatherWeightedPairs8(&self.ctx, output.buffer, grouped.buffer, metadata, rows, width);
     return output.intoTensor();
 }
 
