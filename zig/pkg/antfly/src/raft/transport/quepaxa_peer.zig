@@ -88,14 +88,21 @@ pub fn Peer(comptime Log: type) type {
                         try self.log.catchUp(req.from, req.slot, c.value, c.request, c.bytes);
                         break :blk .ack;
                     },
-                    .fetch, .lookup => {
-                        const value = if (req.message == .fetch) req.message.fetch else (try self.log.decision(req.slot)) orelse break :blk .undecided;
+                    .read_probe => break :blk .{ .read_bound = try self.log.readUpperBound() },
+                    .fetch, .lookup, .candidate => {
+                        const decided = if (req.message == .fetch) null else try self.log.decision(req.slot);
+                        const value = switch (req.message) {
+                            .fetch => |value| value,
+                            .lookup => decided orelse break :blk .undecided,
+                            .candidate => decided orelse (try self.log.recordedValue(req.slot)) orelse break :blk .undecided,
+                            else => unreachable,
+                        };
                         owned = self.log.fetch(a, value) catch |err| switch (err) {
                             error.MissingPayload => if (req.message == .fetch) break :blk .missing else return err,
                             else => return err,
                         };
                         const c: Wire.Content = .{ .value = value, .request = owned.?.request, .bytes = owned.?.bytes() };
-                        break :blk if (req.message == .fetch) .{ .content = c } else .{ .learned = c };
+                        break :blk if (decided != null) .{ .learned = c } else .{ .content = c };
                     },
                     else => return error.UnexpectedPeerMessage,
                 }
@@ -299,6 +306,97 @@ pub fn Peer(comptime Log: type) type {
             defer self.mutex.unlock(self.io);
             try self.log.catchUp(self.log.config.members[from], slot, c.value, c.request, c.bytes);
             return true;
+        }
+
+        fn probe(self: *Self, voter: usize, nonce: [32]u8) anyerror!u64 {
+            var got = try self.call(voter, try self.log.slot(1), .{ .read_probe = nonce });
+            defer got.response.deinit(self.alloc);
+            return got.message.read_bound;
+        }
+
+        fn readQuorum(self: *Self) !u64 {
+            var nonce: [32]u8 = undefined;
+            try self.io.randomSecure(&nonce);
+            const Event = union(enum) { bound: anyerror!u64 };
+            var events: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &events);
+            defer sel.cancelDiscard();
+            for (0..n) |voter| {
+                if (voter != self.log.local) try sel.concurrent(.bound, probe, .{ self, voter, nonce });
+            }
+            var upper = try self.probe(self.log.local, nonce);
+            var replies: usize = 1;
+            for (1..n) |_| {
+                if (replies > n / 2) break;
+                const bound = (try sel.await()).bound catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
+                    else => continue,
+                };
+                upper = @max(upper, bound);
+                replies += 1;
+            }
+            if (replies <= n / 2) return error.QuorumUnavailable;
+            return upper;
+        }
+
+        fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, rounds: *usize) !void {
+            for (0..n) |offset| {
+                const voter = (@as(usize, self.log.local) + offset) % n;
+                var got = self.call(voter, slot, .candidate) catch |err| {
+                    if (voter == self.log.local or err == error.OutOfMemory or err == error.Canceled) return err;
+                    continue;
+                };
+                defer got.response.deinit(self.alloc);
+                if (got.message == .undecided) continue;
+                var proposal = blk: {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    if (got.message == .learned) {
+                        const c = got.message.learned;
+                        return self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
+                    }
+                    const c = got.message.content;
+                    try self.log.retain(c.value, c.request, c.bytes);
+                    break :blk try self.log.propose(slot.index, c.value);
+                };
+                while (rounds.* > 0) {
+                    rounds.* -= 1;
+                    if (try self.round(&proposal, random) == .decide) return;
+                }
+                return error.ProposalBudgetExhausted;
+            }
+            return error.ReadSlotUnavailable;
+        }
+
+        /// For this fixed group, a majority intersects the recorder quorum of
+        /// every decision preceding the read. Each fresh probe reports the
+        /// highest durable vote, even if its decision was never announced.
+        /// Open the application's consistent snapshot after this call. A
+        /// returned index is a lower bound for that read, never a lease.
+        pub fn readBarrier(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize) !u64 {
+            const upper = try self.readQuorum();
+            var entries = max_entries;
+            var rounds = max_rounds;
+            while (true) {
+                const next = blk: {
+                    try self.mutex.lock(self.io);
+                    defer self.mutex.unlock(self.io);
+                    _ = try self.log.readUpperBound();
+                    const cursor = try sink.appliedIndex(self.log.config.group);
+                    if (cursor > self.log.committed) return error.AppliedIndexAheadOfLog;
+                    if (cursor >= upper) return cursor;
+                    if (entries == 0) return error.ReadApplyBudgetExhausted;
+                    const slot = try self.log.slot(cursor + 1);
+                    if (cursor < self.log.committed) {
+                        if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
+                        if (try sink.appliedIndex(slot.group) != slot.index) return error.InvalidAppliedIndex;
+                        entries -= 1;
+                        continue;
+                    }
+                    break :blk slot;
+                };
+                try self.recoverReadSlot(next, random, &rounds);
+            }
         }
 
         pub fn applyOne(self: *Self, sink: anytype) !bool {

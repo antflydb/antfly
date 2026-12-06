@@ -31,7 +31,7 @@ pub fn Protocol(comptime voters: usize) type {
         pub const vote_frame_size = envelope_size + vote_payload_size;
         pub const record_with_content_overhead = envelope_size + 94;
         pub const Content = struct { value: u256, request: u128, bytes: []const u8 };
-        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided };
+        const Kind = enum(u8) { record = 1, vote, learn, fetch, content, lookup, learned, ack, missing, undecided, read_probe, read_bound, candidate };
         pub const Message = union(Kind) {
             record: struct { req: Q.Request, content: ?Content },
             vote: Q.Reply,
@@ -43,10 +43,13 @@ pub fn Protocol(comptime voters: usize) type {
             ack,
             missing,
             undecided,
+            read_probe: [32]u8,
+            read_bound: u64,
+            candidate,
 
             pub fn isRequest(self: Message) bool {
                 return switch (self) {
-                    .record, .learn, .fetch, .lookup => true,
+                    .record, .learn, .fetch, .lookup, .read_probe, .candidate => true,
                     else => false,
                 };
             }
@@ -75,7 +78,8 @@ pub fn Protocol(comptime voters: usize) type {
                 .record => |r| if (r.content) |c| try std.math.add(usize, 94, c.bytes.len) else 46,
                 .vote => vote_payload_size,
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
-                .fetch => 32,
+                .fetch, .read_probe => 32,
+                .read_bound => 8,
                 else => 0,
             };
             const total = try std.math.add(usize, envelope_size, payload_size);
@@ -103,6 +107,8 @@ pub fn Protocol(comptime voters: usize) type {
                 },
                 .learn, .learned, .content => |c| try content(&w, c),
                 .fetch => |value| try w.writeInt(u256, value, .big),
+                .read_probe => |nonce| try w.writeAll(&nonce),
+                .read_bound => |index| try w.writeInt(u64, index, .little),
                 else => {},
             }
             std.debug.assert(w.buffered().len == total - Mac.mac_length);
@@ -173,6 +179,9 @@ pub fn Protocol(comptime voters: usize) type {
                 .ack => .ack,
                 .missing => .missing,
                 .undecided => .undecided,
+                .read_probe => .{ .read_probe = (try r.take(32)).* },
+                .read_bound => .{ .read_bound = try r.int(u64) },
+                .candidate => .candidate,
             };
             if (r.bytes.len != 0 or (msg.isRequest() and !std.meta.eql(correlation, request_tag))) return error.InvalidFrame;
             return .{ .from = from, .to = to, .slot = slot, .correlation = correlation, .message = msg };
@@ -184,6 +193,8 @@ pub fn Protocol(comptime voters: usize) type {
             const valid = switch (req.message) {
                 .record => response.message == .vote or response.message == .missing,
                 .fetch => |v| response.message == .missing or (response.message == .content and response.message.content.value == v),
+                .read_probe => response.message == .read_bound,
+                .candidate => response.message == .learned or response.message == .content or response.message == .undecided,
                 .lookup => response.message == .learned or response.message == .undecided,
                 .learn => response.message == .ack,
                 else => false,
@@ -238,4 +249,26 @@ test "authenticated peer frames bind each vote to a slot, recipient and exact re
     try std.testing.expectError(error.UnexpectedPeerMessage, W.verifyResponse(request, try W.tag(encoded), wrong));
     encoded[encoded.len - Mac.mac_length - 1] ^= 1;
     try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, 4096, encoded));
+}
+
+test "read quorum replies are bound to the fresh challenge" {
+    const W = Protocol(3);
+    const key: [32]u8 = @splat(41);
+    var req: W.Frame = .{
+        .from = 18,
+        .to = 21,
+        .slot = .{ .group = 7, .configuration = 3, .index = 1 },
+        .message = .{ .read_probe = @splat(11) },
+    };
+    const old = try W.encode(std.testing.allocator, &key, 512, req);
+    defer std.testing.allocator.free(old);
+    const ack: W.Frame = .{ .from = 21, .to = 18, .slot = req.slot, .correlation = try W.tag(old), .message = .{ .read_bound = 9 } };
+    const response = try W.encode(std.testing.allocator, &key, 512, ack);
+    defer std.testing.allocator.free(response);
+    const decoded = try W.decode(&key, 512, response);
+    try W.verifyResponse(req, try W.tag(old), decoded);
+    req.message.read_probe[0] += 1;
+    const fresh = try W.encode(std.testing.allocator, &key, 512, req);
+    defer std.testing.allocator.free(fresh);
+    try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(req, try W.tag(fresh), decoded));
 }

@@ -314,19 +314,23 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     }));
     b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
 
-    const quepaxa_http_test = b.createModule(.{
-        .root_source_file = b.path("bench/consensus/http_replication_test.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    quepaxa_http_test.addImport("antfly", antfly_mod);
-    quepaxa_http_test.addImport("raft_engine", raft_engine_mod);
-    quepaxa_http_test.addImport("quepaxa", quepaxa_mod);
-    const run_quepaxa_http_test = b.addRunArtifact(b.addTest(.{
-        .root_module = quepaxa_http_test,
-        .filters = &.{"QuePaxa HTTP"},
-    }));
-    b.step("quepaxa-http-test", "Replicate QuePaxa commands over Antfly peer HTTP and apply to a shard").dependOn(&run_quepaxa_http_test.step);
+    const quepaxa_http = b.step("quepaxa-http-test", "Verify QuePaxa shard and metadata replication over peer HTTP");
+    inline for (.{
+        .{ "quepaxa-shard-http-test", "http_replication_test.zig", "Verify shard recovery and quorum reads" },
+        .{ "quepaxa-metadata-http-test", "metadata_replication_test.zig", "Verify metadata job handoff through cold recovery" },
+    }) |suite| {
+        const module = b.createModule(.{
+            .root_source_file = b.path("bench/consensus/" ++ suite[1]),
+            .target = target,
+            .optimize = optimize,
+        });
+        module.addImport("antfly", antfly_mod);
+        module.addImport("raft_engine", raft_engine_mod);
+        module.addImport("quepaxa", quepaxa_mod);
+        const run = b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"QuePaxa HTTP"} }));
+        b.step(suite[0], suite[2]).dependOn(&run.step);
+        quepaxa_http.dependOn(&run.step);
+    }
 
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),

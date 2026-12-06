@@ -24,6 +24,18 @@ Antfly's optional `POST /quepaxa/v1/peer` endpoint mounts one fixed-membership g
 
 `QuePaxaPeer` fans recorder requests out concurrently, installs decisions locally, and supports explicit announcement and pull-based catch-up. A caller can retry a bounded attempt with the same request ID. The host must drive dissemination, scheduling and client routing. `QuePaxaApply` feeds consecutive entries into Antfly's existing state-machine interface. Its cursor must reflect durable completion of every mounted apply delegate. The configuration number in a replayed entry is never an ownership token.
 
+## Reads
+
+For a fixed group, `QuePaxaPeer.readBarrier` obtains fresh responses from a majority. Each recorder reports the highest slot for which it has a durable vote or decision, including slots above a gap. WAL replay reconstructs this number before the recorder answers. A probe carries a random 256-bit challenge, and the response authenticates the exact request. The largest reported index covers every pre-read decision because each decision's voting majority intersects the read majority. A local commit index alone can lag an acknowledged write when its proposer crashes before announcement.
+
+The reader fills its prefix up to that index. It can learn an existing decision from a peer or re-propose a recorder's retained candidate at the original slot and wait for consensus. It applies entries in order and checks the state machine's durable cursor. Callers must open a fresh, consistent snapshot of the same local state machine after the barrier succeeds. Every subsequent linearizable read needs its own barrier. An isolated reader returns an error even with a current local cursor. An unfinished write can be completed during repair. The entry and round budgets limit work per call and a retry keeps durable progress.
+
+The [bounded TLA+ model](../../specs/tla/QuePaxaRead.tla) separates durable votes, decisions, learning, application and individual probe responses. TLC checked all 35,034 distinct states with three replicas and two slots. Reducing the read quorum to one produces a counterexample with an already-chosen prefix. The model assumes single-slot agreement, durable votes across restart and fresh authenticated probes. It checks read-prefix safety within those assumptions.
+
+## Work ownership
+
+The data runtime's context maintenance asks whether the local node leads a group before planning work. Its proposal path treats an absent Raft runtime as local operation. A distributed QuePaxa host needs an explicit group-owner source at both points. The metadata service also admits some commands against an expected Raft term. An equivalent QuePaxa fence must be checked in log order at the mutation destination so a delayed proposal loses authority after handoff. External effect destinations need the same protection or an idempotent operation identity. [Data runtime](../../pkg/antfly/src/data/runtime.zig) and [metadata service](../../pkg/antfly/src/metadata/service.zig).
+
 ## Replacement qualification
 
 | Deliverable | Evidence required to advance |
@@ -36,9 +48,11 @@ Antfly's optional `POST /quepaxa/v1/peer` endpoint mounts one fixed-membership g
 
 The three- and five-voter WAL tests retain eight decided slots, discard all process memory, and restart a surviving majority with the preferred proposer unavailable. The survivors recover the original bytes in reverse slot order. Rejoining replicas install and reopen the same prefix with matching duplicate and conflict outcomes. A separate VOPR scenario runs 32 seeds with competing recovery proposals, a second replica restart, reordered learning, application and rejoin. It checks acknowledged values and application outcomes at every transition and exactly replays each trace. Its vote transitions complete one recorder round trip at a time. The single-slot scenario separately exercises arbitrary packet ordering.
 
-The HTTP qualification uses three real loopback listeners and a separate Antfly WAL for each replica. It stops the preferred proposer after acknowledgment and before announcement. The two survivors recover that command and commit the next one. The test delivers decisions out of order, checks exact retries and conflicts, and requires a lone survivor to refuse a new commit. It reopens the third replica's WAL and shard projection between applications and checks the stored rows and cursor. Run this target where local TCP listeners are available.
+The HTTP qualification uses three real loopback listeners and a separate Antfly WAL for each replica. It stops the preferred proposer after acknowledgment and before announcement. The two survivors recover that command and commit the next one. The test delivers decisions out of order, checks exact retries and conflicts, and requires a lone survivor to refuse a new commit. It reopens the third replica's WAL and shard projection between applications and checks the stored rows and cursor. The read test recovers two unannounced writes with the preferred proposer offline and verifies the actual shard row. A separate register history records invocation and completion order for one writer and two readers on the surviving replicas. Run these tests where local TCP listeners are available.
 
-Production qualification still requires multi-group client routing, the native document and metadata apply paths, independent model checking, power-loss testing and deployment-scale measurements.
+The metadata case runs the existing binary job-state compare-and-set commands through the same peer transport and Antfly's durable metadata state machine. Two surviving replicas reopen their metadata stores and WALs after a handoff. Each consumes delayed commands that reference the first attempt, both during a later attempt and after that attempt publishes its result. The stored job result and checkpoint are verified at each slot. This uses the job row's existing content-hash precondition and distinct attempt values. General worker fencing needs a durable generation that cannot be reused, including after deletion or restore.
+
+Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, independent model checking of agreement and reconfiguration, power-loss testing and deployment-scale measurements.
 
 ## Verification
 
@@ -46,6 +60,7 @@ From `zig/`, run:
 
 ```sh
 zig build quepaxa-test quepaxa-wal-test quepaxa-http-test shard-consensus-bench -Doptimize=ReleaseSafe
+make tla-check-quepaxa-read
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

@@ -81,7 +81,7 @@ inference-e2e-models: ## Prefetch the curated inference E2E model set with `antf
 # TLA+ Verification Commands
 # ====================================================================================
 
-.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-trace-raft tla-trace-txn
+.PHONY: generate generated-check tls-compat-check openapi-generate openapi-check mcp-schema-fragments-generate mcp-schema-fragments-check snowball-generate snowball-check sql-grammar-generate sql-grammar-check cabi-header-generate cabi-header-check license-headers license-check tla-tools tla-check tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-read tla-trace-raft tla-trace-txn
 
 generate: engine-errors-generate openapi-generate snowball-generate sql-grammar-generate cabi-header-generate source-catalog-generate ## Regenerate checked-in generated sources.
 
@@ -150,7 +150,7 @@ license-check: ## Check first-party source files have license headers.
 tla-tools:
 	@bash ../scripts/tla-tools.sh
 
-tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm
+tla-check: tla-check-txn tla-check-split tla-check-snap tla-check-lsm tla-check-quepaxa-read
 
 tla-check-txn: tla-tools
 	@echo "==> Model checking transaction spec..."
@@ -179,6 +179,13 @@ tla-check-lsm: tla-tools
 	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
 	  -config specs/tla/AntflyLsmLifecycle.cfg specs/tla/AntflyLsmLifecycle.tla \
 	  -workers auto -deadlock
+
+tla-check-quepaxa-read: tla-tools
+	@mkdir -p .zig-cache/tlc
+	source ../scripts/tla-tools.sh && \
+	"$$TLA_JAVA" -XX:+UseParallelGC -cp "$$TLA2TOOLS" tlc2.TLC \
+	  -config specs/tla/QuePaxaRead.cfg specs/tla/QuePaxaRead.tla \
+	  -metadir .zig-cache/tlc/quepaxa-read -workers 2 -deadlock
 
 tla-trace-raft: tla-tools
 ifndef TRACE_FILES

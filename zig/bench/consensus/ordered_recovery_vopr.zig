@@ -54,10 +54,11 @@ const Step = packed struct(u32) {
 
 const Scenario = struct {
     pub const name: []const u8 = "quepaxa-ordered-recovery";
-    pub const version: u32 = 1;
+    pub const version: u32 = 2;
     pub const properties = &[_]vopr.property.Declaration{
         .named(.always, "quepaxa.acknowledged_content_and_applied_prefix"),
         .named(.reachable, "quepaxa.rejoined_and_applied"),
+        .named(.always, "quepaxa.read_quorum_covers_decisions"),
     };
 
     pub const World = struct {
@@ -241,6 +242,24 @@ const Scenario = struct {
                 if (try log.decision(try log.slot(i + 1))) |value| valid = valid and value == expected(i);
             }
         }
+        // The original client saw slots 1 and 2 before its proposer crashed.
+        // Any two currently responding recorders must cover that prefix, as
+        // well as every subsequent decision even when it is out of order.
+        var highest_decided: u64 = 2;
+        for (w.nodes) |*node| if (node.log) |*log| {
+            for (0..3) |i| if (try log.decision(try log.slot(i + 1)) != null) {
+                highest_decided = @max(highest_decided, i + 1);
+            };
+        };
+        var covered = true;
+        for (w.nodes, 0..) |*node, i| {
+            const left = if (node.log) |*log| try log.readUpperBound() else continue;
+            for (w.nodes[i + 1 ..]) |*other| {
+                const right = if (other.log) |*log| try log.readUpperBound() else continue;
+                covered = covered and @max(left, right) >= highest_decided;
+            }
+        }
+        try sink.check(a, properties[2].id, covered);
         try sink.check(a, properties[0].id, valid);
         try sink.check(a, properties[1].id, done(w));
     }

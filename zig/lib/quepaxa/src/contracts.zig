@@ -215,6 +215,7 @@ test "ordered log poisons ambiguous decisions and verifies payloads on read and 
         try std.testing.expectError(error.SyncFailure, log.receive(&p, 5, r));
         try std.testing.expectError(error.RecoveryRequired, log.receipt(128, Log.digest(128, "example")));
         try std.testing.expectError(error.RecoveryRequired, log.fetch(a, value));
+        try std.testing.expectError(error.RecoveryRequired, log.readUpperBound());
     }
     wal.fail_sync = false;
     var log = try Log.recover(a, &wal, cfg);
@@ -269,4 +270,30 @@ test "catch-up retains source identity and a lost apply ack does not repeat a mu
     try std.testing.expect(!try log.applyOne(a, &sink));
     try std.testing.expectEqual(@as(usize, 1), sink.mutations);
     try std.testing.expectEqual(@as(u64, 2), sink.cursor);
+}
+
+test "read upper bound recovers votes across holes independently of local decision and binding" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const cfg: Log.Config = .{ .node = 5, .group = 7, .epoch = 1, .members = .{ 5, 8, 9 } };
+    var wal = TestWal{ .allocator = a };
+    defer wal.deinit();
+    const value = Log.digest(8, "value");
+    {
+        var log = try Log.create(a, &wal, cfg);
+        defer log.deinit();
+        try log.retain(value, 8, "value");
+        _ = try log.propose(18, value);
+        var proposal = try log.propose(7, value);
+        try std.testing.expectEqual(@as(u64, 0), try log.readUpperBound());
+        var rng = std.Random.DefaultPrng.init(4);
+        _ = try log.record(try proposal.request(0, rng.random()));
+        try std.testing.expectEqual(@as(u64, 7), try log.readUpperBound());
+    }
+    var recovered = try Log.recover(a, &wal, cfg);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u64, 0), recovered.committed);
+    try std.testing.expectEqual(@as(u64, 7), try recovered.readUpperBound());
+    try std.testing.expectEqual(@as(?u256, value), try recovered.recordedValue(try recovered.slot(7)));
+    try std.testing.expectEqual(null, try recovered.recordedValue(try recovered.slot(18)));
 }

@@ -88,6 +88,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         decisions: std.AutoHashMapUnmanaged(u64, u256) = .{},
         first_requests: std.AutoHashMapUnmanaged(u128, u64) = .{},
         committed: u64 = 0,
+        highest_observed: u64 = 0,
 
         fn init(a: std.mem.Allocator, wal: *Wal, config: Config) !Self {
             return .{ .local = try config.local(), .config = config, .store = .{ .a = a, .wal = wal, .node = config.node } };
@@ -200,7 +201,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             try self.checkReady();
             try self.checkSlot(req.slot);
             if (!self.payloads.contains(req.proposal.value)) return error.MissingPayload;
-            return Core.Recorder.record(req.slot, req, &self.store);
+            const reply = try Core.Recorder.record(req.slot, req, &self.store);
+            self.highest_observed = @max(self.highest_observed, req.slot.index);
+            return reply;
         }
 
         /// Count a reply from an authenticated configured node. Persist a local
@@ -250,9 +253,26 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
         fn installDecision(self: *Self, index: u64, value: u256, request: u128) void {
             self.decisions.putAssumeCapacity(index, value);
+            self.highest_observed = @max(self.highest_observed, index);
             const first = self.first_requests.get(request) orelse index;
             self.first_requests.putAssumeCapacity(request, @min(first, index));
             while (self.committed != std.math.maxInt(u64) and self.decisions.contains(self.committed + 1)) self.committed += 1;
+        }
+
+        /// Upper bound on the index of every local durable vote or learned
+        /// decision, including entries above a gap. Recovery rebuilds it
+        /// before the replica can take part in a read quorum.
+        pub fn readUpperBound(self: *const Self) !u64 {
+            try self.checkReady();
+            return self.highest_observed;
+        }
+
+        /// A read repairing an unannounced slot may re-propose a value for
+        /// which a recorder holds bytes. Only consensus can decide that value.
+        pub fn recordedValue(self: *Self, id: qp.SlotId) !?u256 {
+            try self.checkSlot(id);
+            const summary = try self.store.load(id);
+            return if (summary.step != 0) summary.current.value else null;
         }
 
         pub fn decision(self: *const Self, id: qp.SlotId) !?u256 {
@@ -343,6 +363,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             } else {
                 const event = try self.store.replay(frame);
                 try self.checkSlot(event.slot);
+                if ((try self.store.load(event.slot)).step != 0) self.highest_observed = @max(self.highest_observed, event.slot.index);
                 if (!self.payloads.contains(event.value)) return error.MissingPayload;
             }
         }
