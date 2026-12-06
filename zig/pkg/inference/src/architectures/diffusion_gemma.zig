@@ -1029,10 +1029,9 @@ const RotaryTables = struct {
     }
 };
 
-// A pass has one backend and one source arithmetic policy. Keep the two most
-// common table geometries separate so a full-attention layer can reuse its
-// coefficients after the intervening sliding layers.
-const PassRotaryTables = struct {
+// Each cache belongs to one backend and source arithmetic policy. Sliding and full
+// attention retain their own table until the position range or geometry changes.
+pub const RotaryTableCache = struct {
     const Key = struct {
         rows: usize,
         offset: usize,
@@ -1045,7 +1044,7 @@ const PassRotaryTables = struct {
     const Entry = struct { key: Key, tables: RotaryTables };
     entries: [2]?Entry = .{ null, null },
 
-    fn get(self: *PassRotaryTables, cb: *const ops.ComputeBackend, weights: DecoderAttentionWeights, rows: usize, offset: usize) !RotaryTables {
+    fn get(self: *RotaryTableCache, cb: *const ops.ComputeBackend, weights: DecoderAttentionWeights, rows: usize, offset: usize) !RotaryTables {
         const key = Key{ .rows = rows, .offset = offset, .dim = weights.dim, .rotary_dim = weights.rotary_dim, .frequency_dim = weights.frequency_dim, .theta = weights.theta, .original_theta = weights.original_rope_theta };
         const entry = &self.entries[@intFromBool(weights.sliding_window == 0)];
         if (entry.*) |old| {
@@ -1057,13 +1056,14 @@ const PassRotaryTables = struct {
         return tables;
     }
 
-    fn deinit(self: *PassRotaryTables, cb: *const ops.ComputeBackend) void {
+    pub fn deinit(self: *RotaryTableCache, cb: *const ops.ComputeBackend) void {
         for (self.entries) |entry| if (entry) |e| e.tables.deinit(cb);
+        self.* = .{};
     }
 };
 
 pub const DecoderAttentionWeights = struct {
-    pass_rotary: ?*PassRotaryTables = null,
+    pass_rotary: ?*RotaryTableCache = null,
     allocator: std.mem.Allocator,
     q: CT,
     k: CT,
@@ -2428,7 +2428,7 @@ pub const TextModel = struct {
         defer self.allocator.free(next);
         @memset(next, .{});
         defer for (next) |*entry| entry.deinit(cb);
-        var rotary: PassRotaryTables = .{};
+        var rotary: RotaryTableCache = .{};
         defer rotary.deinit(cb);
         const reuse_rotary = cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REUSE_ROTARY_TABLES");
         for (self.layers, cache, next, 0..) |stored_layer, previous, *pending, i| {
@@ -2452,6 +2452,13 @@ pub const TextModel = struct {
     }
 
     pub fn refine(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, soft_embeddings: ?CT, control: ?*const Control) !CT {
+        var rotary: RotaryTableCache = .{};
+        defer rotary.deinit(cb);
+        const reuse_rotary = cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REUSE_ROTARY_TABLES");
+        return self.refineWithRotaryTables(cb, ids, cache, soft_embeddings, control, if (reuse_rotary) &rotary else null);
+    }
+
+    pub fn refineWithRotaryTables(self: TextModel, cb: *const ops.ComputeBackend, ids: []const i64, cache: []EncoderLayerCache, soft_embeddings: ?CT, control: ?*const Control, tables: ?*RotaryTableCache) !CT {
         if (ids.len != @import("../pipelines/block_diffusion.zig").canvas_length or cache.len != self.layers.len or cache.len == 0 or cache[0].positions == 0) return error.InvalidShape;
         const embeddings = try self.embed(cb, ids);
         defer cb.free(embeddings);
@@ -2459,12 +2466,9 @@ pub const TextModel = struct {
         defer cb.free(conditioned);
         var hidden = try roundBf16(cb, conditioned);
         defer cb.free(hidden);
-        var rotary: PassRotaryTables = .{};
-        defer rotary.deinit(cb);
-        const reuse_rotary = cb.kind() == .cuda and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REUSE_ROTARY_TABLES");
         for (self.layers, cache, 0..) |stored_layer, *entry, i| {
             var layer = stored_layer;
-            if (reuse_rotary) layer.attention.pass_rotary = &rotary;
+            layer.attention.pass_rotary = tables;
             if (entry.positions != cache[0].positions or entry.prefix == null) return error.InvalidCheckpoint;
             const output = try layer.forward(cb, hidden, entry, .decoder, control);
             cb.free(hidden);

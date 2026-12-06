@@ -277,7 +277,15 @@ fn cudaDeviceSamplingRequested() bool {
     return @import("../architectures/diffusion_gemma_arithmetic.zig").residentOption("ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING");
 }
 
+fn reuseBlockRotaryTables() bool {
+    return @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_BLOCK_ROTARY_TABLES");
+}
+
 pub fn reserveCudaReferenceWorkspace(estimate: *@import("../runtime/tier/memory.zig").Estimate, cfg: @import("../models/gpt.zig").Config) void {
+    if (reuseBlockRotaryTables()) {
+        // Both attention geometries retain a cosine and sine table while refining the block.
+        estimate.scratch_bytes +|= canvas_length *| @as(usize, cfg.maxHeadDim()) *| 4 *| @sizeOf(f32);
+    }
     if (cudaDeviceSamplingRequested()) {
         // Widened BF16 conditioning, row uniforms and three-word sample results.
         estimate.scratch_bytes +|= canvas_length *| (@as(usize, cfg.vocab_size) *| 4 +| 16);
@@ -383,6 +391,7 @@ pub const TextRequest = struct {
     has_signal: bool = false,
     device_sampling: bool = false,
     device_signal: ?ops.CT = null,
+    block_rotary: ?model.RotaryTableCache = null,
     sink: Sink,
 
     pub fn init(allocator: std.mem.Allocator, cb: *const ops.ComputeBackend, weights: *const model.TextModel, prompt: []const i64, seed: u64, sink: Sink) !TextRequest {
@@ -393,10 +402,11 @@ pub const TextRequest = struct {
         const use_device = @import("build_options").enable_cuda and cudaDeviceSamplingRequested() and
             @import("../ops/cuda/cuda_compute.zig").supportsCategoricalEntropyRows(cb);
         const signal = try allocator.alloc(u16, if (use_device) 0 else try std.math.mul(usize, canvas_length, weights.cfg.vocab_size));
-        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .sink = sink };
+        return .{ .allocator = allocator, .cb = cb, .weights = weights, .prompt = prompt, .cache = cache, .rng = std.Random.DefaultPrng.init(seed), .signal = signal, .device_sampling = use_device, .block_rotary = if (cb.kind() == .cuda and reuseBlockRotaryTables()) .{} else null, .sink = sink };
     }
 
     pub fn deinit(self: *TextRequest) void {
+        if (self.block_rotary) |*tables| tables.deinit(self.cb);
         for (self.cache) |*entry| entry.deinit(self.cb);
         self.allocator.free(self.cache);
         self.allocator.free(self.signal);
@@ -423,6 +433,7 @@ pub const TextRequest = struct {
     }
 
     pub fn encodeBlock(self: *TextRequest, canvas: *const Tokens) !void {
+        if (self.block_rotary) |*tables| tables.deinit(self.cb);
         var ids: [canvas_length]i64 = undefined;
         for (&ids, canvas) |*dst, id| dst.* = id;
         try self.weights.encode(self.cb, &ids, self.cache, self.sink.control);
@@ -447,6 +458,7 @@ pub const TextRequest = struct {
                 null;
             defer if (soft) |value| self.cb.free(value);
             self.clearDeviceSignal();
+            if (self.block_rotary) |*tables| break :logits try self.weights.refineWithRotaryTables(self.cb, &ids, self.cache, soft, self.sink.control, tables);
             break :logits try self.weights.refine(self.cb, &ids, self.cache, soft, self.sink.control);
         };
         var logits_live = true;
