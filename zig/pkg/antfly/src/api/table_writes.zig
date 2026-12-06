@@ -22071,33 +22071,24 @@ pub const ProvisionedTableWriteSource = struct {
         cancellation: db_mod.types.CancellationToken,
     ) !void {
         if (group.route_fence) |captured| if (captured.route.execution == .native_local) {
-            // The local fast path must consume the same owner-bound route as
-            // the distributed writer. Dropping it turns an authorized native
-            // write into an unbound physical-owner acquisition.
+            if (captured.route.group_id != group.group_id) return error.TopologyChanged;
             var fence = captured;
             fence.admission_cancellation = cancellation;
-            var grouped_request = req;
-            grouped_request.writes = group.writes.items;
-            grouped_request.deletes = group.deletes.items;
-            grouped_request.transforms = group.transforms.items;
-            if ((try batchGroupLocalRouted(self, alloc, group.group_id, table_name, grouped_request, fence)) == null)
+            // The caller holds both the table and group admissions. Re-entering
+            // table admission here would wait behind a queued structural writer.
+            const deadline = self.catalog.routeFenceDeadline(fence) orelse self.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
+            try fence.validate();
+            try cancellation.check();
+            try table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, deadline);
+            if ((try self.applyAdmittedNativeBatch(alloc, group.group_id, table_name, groupBatchRequest(group, req), fence)) == null)
                 return error.TableNotFound;
             return;
         };
-        if (comptime control_only_storage_sources) {
-            const local_source = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            if ((try local_source.batchGroupLocal(alloc, group.group_id, table_name, req)) == null) {
-                return error.TableNotFound;
-            }
-            return;
-        }
         if (self.local_write_source) |source_override| {
-            if ((try source_override.batchGroupLocal(alloc, group.group_id, table_name, req)) == null) {
-                return error.TableNotFound;
-            }
+            if ((try source_override.batchGroupLocal(alloc, group.group_id, table_name, groupBatchRequest(group, req))) == null) return error.TableNotFound;
             return;
         }
+        if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group.group_id);
         defer alloc.free(path);
         if (self.write_cache) |cache| {
@@ -22222,11 +22213,13 @@ pub const ProvisionedTableWriteSource = struct {
         lockAtomic(&self.local_db_mutex);
         self.invalidateReadCache(table_name);
         self.local_db_mutex.unlock();
+        var local_group_applied = false;
         errdefer {
             lockAtomic(&self.local_db_mutex);
-            defer self.local_db_mutex.unlock();
             self.invalidateReadCache(table_name);
             self.invalidateWriteCache(table_name);
+            self.local_db_mutex.unlock();
+            if (local_group_applied) self.notifyLocalChange(table_name, .data);
         }
         var grouped = std.ArrayListUnmanaged(GroupBatch).empty;
         defer {
@@ -22282,44 +22275,47 @@ pub const ProvisionedTableWriteSource = struct {
                     .timestamp_ns = req.timestamp_ns,
                     .sync_level = req.sync_level,
                 }, cancellation) catch |err| {
-                    if (accepted_groups == 0) return err;
-                    // The per-group error may be safe to retry in isolation,
-                    // but replaying the complete public batch could apply
-                    // non-idempotent transforms to an earlier accepted group
-                    // twice. Preserve the root cause in logs and expose one
-                    // non-retryable aggregate outcome to the caller.
-                    std.log.warn(
-                        "raft batch has partial write outcome table={s} accepted_groups={} failed_group_id={} err={s}",
-                        .{ table_name, accepted_groups, group.group_id, @errorName(err) },
-                    );
-                    return error.RaftBatchWritePartialOutcome;
+                    return groupBatchFailure(table_name, accepted_groups, group.group_id, err);
                 };
                 accepted_groups += 1;
             }
             return {};
         }
 
-        for (grouped.items) |group| {
-            if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
-                if (self.writeCoalescerActive(table_name, group.group_id)) {
-                    try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-                } else if (self.tryBeginGroupOperation(table_name, group.group_id)) {
-                    defer self.endGroupOperation(table_name, group.group_id);
-                    try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
-                } else {
-                    try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
-                }
-            } else {
-                try self.beginDecisionOperation(table_name, group.group_id, cancellation);
-                defer self.endGroupOperation(table_name, group.group_id);
-                try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
-            }
+        for (grouped.items, 0..) |group, accepted| {
+            self.applyProvisionedGroupBatch(alloc, table_name, group, req, cancellation) catch |err|
+                return groupBatchFailure(table_name, accepted, group.group_id, err);
+            local_group_applied = true;
         }
         lockAtomic(&self.local_db_mutex);
         self.markWriteCacheDirty(table_name);
         self.local_db_mutex.unlock();
         self.publishDirtyWriteCacheRuntimeStatusesBestEffort(alloc, table_name);
         self.notifyLocalChange(table_name, .data);
+    }
+
+    fn groupBatchFailure(table_name: []const u8, accepted: usize, group_id: u64, err: anyerror) anyerror {
+        if (accepted == 0) return err;
+        // An earlier group may already have applied a non-idempotent transform.
+        std.log.warn("batch has partial write outcome table={s} accepted_groups={} failed_group_id={} err={s}", .{ table_name, accepted, group_id, @errorName(err) });
+        return error.RaftBatchWritePartialOutcome;
+    }
+
+    fn applyProvisionedGroupBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group: GroupBatch, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !void {
+        if (cancellation.ptr == null and self.canCoalesceProvisionedGroupBatch(group, req)) {
+            if (self.writeCoalescerActive(table_name, group.group_id)) {
+                try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
+            } else if (self.tryBeginGroupOperation(table_name, group.group_id)) {
+                defer self.endGroupOperation(table_name, group.group_id);
+                try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
+            } else {
+                try self.enqueueProvisionedGroupBatchCoalesced(alloc, table_name, group, req);
+            }
+        } else {
+            try self.beginDecisionOperation(table_name, group.group_id, cancellation);
+            defer self.endGroupOperation(table_name, group.group_id);
+            try self.applyProvisionedGroupBatchLocked(alloc, table_name, group, req, cancellation);
+        }
     }
 
     fn beginRestoreLifecycle(ptr: *anyopaque, table_name: []const u8) !void {
@@ -23187,6 +23183,11 @@ pub const ProvisionedTableWriteSource = struct {
         const deadline = self.catalog.routeFenceDeadline(route) orelse self.catalog.budget(null).nowNs() +| 5 * std.time.ns_per_s;
         var admission = try self.acquireRoutedWriteAdmission(alloc, table_name, route, deadline, route.admission_cancellation);
         defer admission.deinit();
+        return self.applyAdmittedNativeBatch(alloc, group_id, table_name, req, route);
+    }
+
+    fn applyAdmittedNativeBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
+        try route.admission_cancellation.check();
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
         return native.batchGroupLocalRouted(alloc, group_id, table_name, req, route);
@@ -36085,6 +36086,42 @@ fn consumerTests() type {
             }));
             try std.testing.expectEqual(@as(usize, 1), capture.attempts);
             try std.testing.expectEqual(@as(usize, 0), capture.accepted);
+
+            const Local = struct {
+                stopped: std.atomic.Value(bool) = .init(false),
+                cancel_after_apply: bool = false,
+                applied: usize = 0,
+                changes: usize = 0,
+
+                fn onChange(ptr: *anyopaque, _: []const u8, kind: ProvisionedTableWriteSource.LocalChangeKind) void {
+                    const local: *@This() = @ptrCast(@alignCast(ptr));
+                    if (kind == .data) local.changes += 1;
+                }
+
+                fn apply(ptr: *anyopaque, _: std.mem.Allocator, id: u64, _: []const u8, req: db_mod.types.BatchRequest) !?void {
+                    const local: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(1, req.transforms.len);
+                    try std.testing.expectEqualStrings(if (id == 7001) "a" else "z", req.transforms[0].key);
+                    local.applied += 1;
+                    local.stopped.store(local.cancel_after_apply, .release);
+                    return {};
+                }
+            };
+            var local: Local = .{};
+            var local_source = ProvisionedTableWriteSource.init("unused", Catalog.iface());
+            defer local_source.deinit();
+            local_source.setLocalChangeHook(.{ .ptr = &local, .on_change = Local.onChange });
+            _ = local_source.withLocalWriteSource(.{ .ptr = &local, .vtable = &.{ .batch = undefined, .batch_group_local = Local.apply } });
+            const token = db_mod.types.CancellationToken.fromAtomic(&local.stopped);
+            const batch_req: db_mod.types.BatchRequest = .{ .transforms = &transforms, .sync_level = .write };
+            try std.testing.expect(try local_source.batchWithVisibilityCancellation(std.testing.allocator, "docs", batch_req, token) != null);
+            try std.testing.expectEqual(2, local.applied);
+            try std.testing.expectEqual(1, local.changes);
+            local.applied = 0;
+            local.cancel_after_apply = true;
+            try std.testing.expectError(error.RaftBatchWritePartialOutcome, local_source.batchWithVisibilityCancellation(std.testing.allocator, "docs", batch_req, token));
+            try std.testing.expectEqual(1, local.applied);
+            try std.testing.expectEqual(2, local.changes);
         }
 
         test "provisioned table write source structural mutation invalidates shared runtime status cache" {
