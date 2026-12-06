@@ -14,7 +14,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Directory and distributed storage rely on deployment encryption. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
+| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. The directory LSM has an internal opt-in encrypted WAL for primary records and changefeed frames. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
 | Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and fleet-wide reconciliation of retained copies before key retirement. |
 
@@ -324,14 +324,69 @@ Authenticate the identity and position of encrypted records or archive chunks so
 
 For upgrades, gate new formats on reader support across replicas, backup tools and restore targets. Record migration progress durably, support interrupted rewrites, and report coverage until preexisting runs, indexes and snapshots have been accounted for. Track retained plaintext backups separately. A missing key or unreadable format must fail closed before publishing a restored table or falling back to plaintext writes. Offline inspection should distinguish an encrypted input needing a key from a corrupt archive and report only metadata safe to disclose. [Backup inspection contract](../docs/reference/backup-preflight.md)
 
-Directory WAL recovery checks the format as soon as a record's six-byte
-version prefix or eight-byte header declaration is available. State replay,
-mixed changefeed replay and dedicated changefeed streams reject incompatible
-prefixes before classifying a tail for repair. A native writer-reopen test
-checks that an older reader leaves the acknowledged records and incompatible
-tail byte-for-byte intact. This reader behavior is a prerequisite for a new
-directory WAL format. Directory WAL payloads still depend on volume
-encryption. [WAL reader](pkg/antfly-embedded/src/storage/lsm_backend/wal.zig)
+### Directory WAL protection
+
+A directory LSM owner can pass a `WalProtection` to its open options. The
+owner derives a WAL subkey from its table data key and a stable 128-bit store
+ID. It must use a distinct ID for each physical store, retain that ID through
+reopen and keep the key object alive until the backend closes. The WAL writer
+uses the resident subkey for each batch. Key-provider work belongs at open
+and rotation.
+
+State and changefeed records use XChaCha20-Poly1305. Each append generates a
+fresh nonce, including a retry at a previously used offset. The authenticated
+header binds the store, stream, segment, offset and record type. Recovery
+authenticates the length and sequence before using either, then authenticates
+the body in place before applying a mutation or invoking a changefeed consumer.
+A complete damaged record stops recovery. A torn final record can be removed
+from the active segment without rewriting the surviving records in plaintext.
+
+The root retains a key verifier across checkpoints and WAL resets. Its current
+segment index also binds the key and uses a distinct on-disk size that earlier
+readers reject. The compatibility checks also preserve incomplete records once
+their six-byte version prefix or eight-byte header declaration identifies an
+incompatible format. A writer refuses to enable this format over an existing legacy
+WAL. Existing deployments need a coordinated migration and a compatible reader
+fleet. Key selection is currently available through the embedded LSM options.
+Provisioning distinct store identities for splits, restores and distributed
+replicas remains part of table policy work. Sorted runs, Raft, index artifacts,
+scratch and other directory data still require encrypted volumes. [Directory WAL](pkg/antfly-embedded/src/storage/lsm_backend/wal.zig)
+· [Record format](pkg/antfly-embedded/src/storage/lsm_backend/wal_cipher.zig)
+
+The database regression writes the same sensitive field to a document table
+and a relational table through the batch API. It checks the primary WAL for
+the row key and value, closes the database, verifies that an unkeyed reopen
+fails and reads the original value with the table key. The native backend
+test also abandons a writer immediately after commit and verifies its next
+open recovers that commit. [Database regression](pkg/antfly-embedded/src/storage/db/db.zig)
+· [Backend regression](pkg/antfly-embedded/src/storage/lsm_backend.zig)
+
+The protected changefeed publishes its segment number, next sequence and
+committed byte offset together in an authenticated replay index. Readers
+consume only the published extent. On retry the writer discards any bytes
+beyond that extent and reuses the unpublished position with a fresh nonce.
+A short committed segment is a recovery error.
+
+On macOS arm64, six paired ReleaseFast trials alternated which format ran
+first. Each run overwrote 1,024 hot keys eight times using 4 KiB values, 64 writes per batch and a sync on each
+commit. Both formats appended 128 WAL records. The legacy format wrote
+33,819,136 bytes and the protected format wrote 33,826,816 bytes, an increase
+of 60 bytes per batch. Median throughput for the overwrite phase was 79,744
+rows/s with the legacy WAL and 55,834 rows/s with protection. Median time in
+WAL append increased from 41.2 ms to 83.8 ms per trial. This comparison
+measures one local writer on the native filesystem.
+
+From `zig/`, build with `zig build lsm-write-bench -Doptimize=ReleaseFast`.
+Run the following command with and without `--wal-protected` and compare
+the `overwrite_hotset` result. The `native_direct` mode uses the production
+filesystem append and sync operations.
+
+```sh
+./zig-out/bin/lsm_write_bench --storage native_direct --mode default \
+  --workload-set hot_overwrite --samples 1 --keys 2048 --hot-keys 1024 \
+  --overwrite-rounds 8 --value-size 4096 --value-pattern keyed --batch-size 64 \
+  --flush-threshold 100000 --wal-sync-on-commit --wal-protected
+```
 
 ## Delivery and acceptance
 
