@@ -28,6 +28,33 @@ entire CLI process. [Benchmark and command](BACKUPS.md#encrypted-afb-exports)
 | AFB | 22,464,739 | 1.82 s | 22.03 s | 362.4 MiB | 434.8 MiB |
 | AFE | 22,466,887 | 1.39 s | 22.95 s | 342.4 MiB | 411.2 MiB |
 
+### Cost of rotating a native Lite file
+
+On macOS arm64, the debug CLI copied two encrypted databases. Each command ran
+three times against the same source, rotating the order of the commands. The
+times include process startup and publication. A separate process then opened
+each copy with its expected keyring and checked three documents against the
+original fixture. Other builds were active on the host.
+
+| Fixture (rows × raw bytes) | Source bytes | Operation | Output bytes | Median time | Highest process RSS |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 128 × 4 KiB | 4,182,016 | Snapshot | 4,182,016 | 0.13 s | 95.4 MiB |
+| 128 × 4 KiB | 4,182,016 | Rewrap | 4,182,016 | 0.13 s | 95.5 MiB |
+| 128 × 4 KiB | 4,182,016 | Rekey | 4,055,040 | 0.33 s | 99.7 MiB |
+| 512 × 32 KiB | 82,006,016 | Snapshot | 81,330,176 | 5.43 s | 164.4 MiB |
+| 512 × 32 KiB | 82,006,016 | Rewrap | 81,330,176 | 6.62 s | 164.4 MiB |
+| 512 × 32 KiB | 82,006,016 | Rekey | 81,330,176 | 6.34 s | 164.4 MiB |
+
+To reproduce the larger fixture, run the following from the repository root.
+Use `--rows 128 --value-bytes 4096` for the smaller fixture. The work directory
+holds private keyrings and plaintext fixture inputs during the run.
+
+```sh
+python3 scripts/bench/lite_backup_encryption.py --rotation \
+  --binary zig/zig-out/bin/antfly --work-dir zig/.zig-cache \
+  --rows 512 --value-bytes 32768 --repeats 3
+```
+
 ## Volumes and backups today
 
 - **Local and distributed storage.** Provision encrypted volumes on every metadata and data node. Include the primary data directory, secondary indexes and vector stores, write-ahead logs (WAL), Raft logs and snapshots, and any separate volumes used for spills, compaction or backup staging. Apply the same policy to replacement nodes and persistent volumes allocated during failover. The local JSON secret store also relies on filesystem permissions and deployment encryption. [Storage architecture](../docs/architecture.mdx) · [Secrets](../docs/reference/secrets.md)
