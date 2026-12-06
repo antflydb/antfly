@@ -447,7 +447,9 @@ fn deviceAttentionDot(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, q: [3]i64
     defer x.deinit();
     var w = (try preparedTensor(cb, rhs)) orelse return null;
     defer w.deinit();
-    for ([_]MetalTensor{ x, w }, [_][3]i64{ q, k }) |tensor, shape| {
+    // For probability × V the left operand spans keys, including cached positions.
+    // Both products already fold consecutive query heads into the row dimension.
+    for ([_]MetalTensor{ x, w }, [_][3]i64{ grouped, k }) |tensor, shape| {
         var count: usize = 1;
         for (shape) |size| {
             if (size <= 0) return error.InvalidShape;
