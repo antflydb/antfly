@@ -476,6 +476,9 @@ pub const CohortProof = struct {
 };
 
 pub const ExportOptions = struct {
+    /// A whole-file Lite backup may use this single-table format only if the
+    /// pinned root has no other tables. Server table exports have their own scope.
+    require_single_embedded_table: bool = false,
     /// Observer only, not admission authority. The caller must bind this cut
     /// to the exact immutable source being exported. A missing pin must never
     /// fall back to a live export under an old cut. The output remains null on
@@ -537,6 +540,8 @@ pub fn exportPortableToWriterWithOptions(
     };
     var scan = try store.beginReadTxn();
     defer scan.abort();
+    if (options.require_single_embedded_table and try @import("lite/embedded_catalog.zig").hasNamedTables(alloc, &scan))
+        return error.UnsupportedEmbeddedLiteTables;
     try @import("db/artifact_reconcile_intent.zig").requireAbsent(&scan);
     const source_summary: ?[]SourceGenerationAdmissionSummaryEntry = if (options.source_generation_summary_output) |output|
         try sourceGenerationAdmissionSummaryTxnAlloc(output.alloc, &scan, options.cohort.?)

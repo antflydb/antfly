@@ -688,7 +688,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 84 adds the committed reprocess acceptance and its write option.
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
 /// Version 86 carries resumable progress across repair result layouts.
-pub const descriptor_version: u32 = 86;
+/// Version 87 carries the single-table check in portable export options.
+pub const descriptor_version: u32 = 87;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

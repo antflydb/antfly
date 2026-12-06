@@ -484,6 +484,7 @@ pub fn stageAfliteRestoreBackupWithOptions(
     while (true) : (attempt += 1) {
         var lite = try LiteDb.openWithOptions(allocator, path, .query_readonly, .{ .file_key_provider = options.file_key_provider });
         defer lite.close();
+        try lite.backend.requireEmbeddedCatalogOwnership();
 
         const scratch_dir = options.staging_dir orelse if (options.file_key_provider != null) std.fs.path.dirname(path) orelse "." else null;
         const scratch = try temporaryPreparationPathIn(allocator, io, "antfly-prepare-", ".afb", scratch_dir);
@@ -494,7 +495,7 @@ pub fn stageAfliteRestoreBackupWithOptions(
         var buffer: [64 * 1024]u8 = undefined;
         var writer = output.writer(io, &buffer);
         var limited = LimitedWriter.init(&writer.interface, options.max_prepared_bytes);
-        portable_backup.exportPortableToWriter(allocator, lite.db.core.store, &limited.interface) catch |err| {
+        portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, &limited.interface, .{ .require_single_embedded_table = true }) catch |err| {
             if (limited.exceeded) return error.BackupExpansionLimitExceeded;
             if (err == error.ReadSnapshotReclaimed and attempt < max_attempts) continue;
             return err;

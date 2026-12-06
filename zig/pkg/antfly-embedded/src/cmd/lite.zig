@@ -483,21 +483,29 @@ fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.I
         var keyring: Keyring = .{ .alloc = allocator, .io = io, .path = keyring_path };
         var sealer = try backup_encryption.Sealer.init(allocator, io, keyring.provider(), "", &writer.interface);
         defer sealer.deinit(allocator);
-        try portable_backup.exportPortableToWriter(allocator, lite.db.core.store, &sealer.interface);
+        try exportSingleTableArchive(allocator, &lite, &sealer.interface);
         try sealer.finish();
         try writer.end();
         try staged.publish(io);
         cli.writeStdout(io, "{\"format\":\"afe\",\"path\":");
     } else {
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(allocator);
-        try portable_backup.exportPortable(allocator, lite.db.core.store, &out);
-        try portable_backup.validatePortable(allocator, out.items);
-        try writeFileAtomically(allocator, io, out_path, out.items);
+        var out = std.Io.Writer.Allocating.init(allocator);
+        defer out.deinit();
+        try exportSingleTableArchive(allocator, &lite, &out.writer);
+        try portable_backup.validatePortable(allocator, out.written());
+        try writeFileAtomically(allocator, io, out_path, out.written());
         cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
     }
     try writeJsonString(allocator, io, out_path);
     cli.writeStdout(io, "}\n");
+}
+
+fn exportSingleTableArchive(allocator: Allocator, lite: *LiteDb, writer: *std.Io.Writer) !void {
+    portable_backup.exportPortableToWriterWithOptions(allocator, lite.db.core.store, writer, .{ .require_single_embedded_table = true }) catch |err| {
+        if (err == error.UnsupportedEmbeddedLiteTables)
+            std.debug.print("error: this Lite database contains named tables. Use 'antfly lite snapshot' to copy the complete database, or export all tables through the embedded database backup API.\n", .{});
+        return err;
+    };
 }
 
 fn ensureOfflinePortableBackupSupported(lite: *const LiteDb) !void {
@@ -2445,6 +2453,65 @@ test "lite snapshot rejects same existing aflite through different path spelling
     const json = try lookupJson(allocator, &reopened.db, "doc:self-snapshot", "");
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"self snapshot rejected\"") != null);
+}
+
+test "lite backup refuses to publish a partial database with named tables" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/named.aflite", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    const keyring = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/keys.json", .{tmp.sub_path}, 0);
+    defer a.free(keyring);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const incoming = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/incoming.afb", .{tmp.sub_path});
+    defer a.free(incoming);
+    {
+        var source = try LiteDb.create(a, path, true);
+        defer source.close();
+        var archive: std.ArrayList(u8) = .empty;
+        defer archive.deinit(a);
+        try portable_backup.exportPortable(a, source.db.core.store, &archive);
+        try tmp.dir.writeFile(io, .{ .sub_path = "incoming.afb", .data = archive.items });
+        // Keep the root empty; every user document lives in the named table.
+        const named = try source.backend.runtimeStoreForNamespace("embedded/tables/2");
+        const document_key = try @import("../storage/internal_keys.zig").documentKeyAlloc(a, "confidential");
+        defer a.free(document_key);
+        {
+            var rows = try named.beginWrite();
+            errdefer rows.abort();
+            try rows.put(document_key, "{\"value\":\"preserve\"}");
+            try rows.commit();
+        }
+        var write = try source.backend.native_runtime_store.?.beginWrite();
+        errdefer write.abort();
+        try write.put(@import("../storage/lite/embedded_catalog.zig").key,
+            \\{"next_id":3,"tables":[{"id":2,"name":"patients"}]}
+        );
+        try write.commit();
+        try std.testing.expect(!(try lite_restore_staging.isImportTargetEmpty(a, &source.db)));
+    }
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, importPortableIntoExistingLite(null, a, io, incoming, path));
+    try std.testing.expectError(error.UnsupportedEmbeddedLiteTables, lite_restore_staging.stageAfliteRestoreBackupWithOptions(
+        a,
+        path,
+        "destination",
+        "copy",
+        "file:///unused",
+        .{ .staging_dir = std.fs.path.dirname(path) },
+    ));
+    for ([_]bool{ false, true }) |encrypted| {
+        const suffix = if (encrypted) "afe" else "afb";
+        const output = try std.fmt.allocPrintSentinel(a, "{s}.{s}", .{ path, suffix }, 0);
+        defer a.free(output);
+        const argv = [_][*:0]const u8{ path.ptr, "--out", output.ptr, "--keyring", keyring.ptr };
+        var args = std.process.Args.Iterator.init(.{ .vector = argv[0..if (encrypted) @as(usize, 5) else 3] });
+        try std.testing.expectError(error.UnsupportedEmbeddedLiteTables, backup(a, io, &args));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, output, .{}));
+    }
 }
 
 test "lite offline portable backup rejects standalone-adopted artifacts" {

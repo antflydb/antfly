@@ -49893,6 +49893,7 @@ pub const DB = struct {
         var read = try self.core.store.beginReadTxn();
         defer read.abort();
         try @import("artifact_reconcile_intent.zig").requireAbsent(&read);
+        if (try @import("../lite/embedded_catalog.zig").hasNamedTables(alloc, &read)) return false;
         if (self.core.schema != null) return false;
         // Every Lite database is now provisioned with the default full-text
         // index at creation, matching the server's table-create behavior, so

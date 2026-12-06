@@ -32,3 +32,16 @@ pub fn validate(catalog: Catalog) !void {
         }
     }
 }
+
+/// A whole-file operation must examine the catalog in the root snapshot
+/// it will export or replace, even when the root itself has no rows.
+pub fn hasNamedTables(alloc: std.mem.Allocator, txn: *@import("../docstore.zig").DocStore.Txn) !bool {
+    const raw = txn.get(key) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    const parsed = try std.json.parseFromSlice(Catalog, alloc, raw, .{});
+    defer parsed.deinit();
+    try validate(parsed.value);
+    return parsed.value.tables.len != 0;
+}

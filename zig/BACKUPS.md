@@ -214,6 +214,26 @@ generates a new archive ID and data key, authenticates each source frame, and
 streams the recovered bytes into the new ciphertext. Both operations publish
 the destination after the authenticated end frame and physical EOF. They use
 an exclusive temporary file, file sync and a no-replace link at the destination.
+
+For a retained AFE, `antfly backup verify --input FILE.afe --keyring FILE`
+authenticates the complete ciphertext in one read without staging plaintext.
+Its JSON binds the wrapping key ID and stream ID to the ciphertext SHA-256.
+
+The Lite CLI's portable archive contains one table. `antfly lite backup` checks
+the embedded table catalog in the same snapshot it exports and rejects a
+database with named tables. The same check applies when preparing a Lite file
+for promotion or server restore into a single destination table.
+Importing into a file with named tables requires
+explicit replacement, even if its root table is empty. For a complete physical
+copy, use `antfly lite snapshot`. The copy retains the source file's encryption
+key. For a logical multi-table backup, use the embedded database backup API.
+It can stream a full or table-scoped archive directly to an independent
+wrapping key. Restore that archive through the embedded import API.
+[Embedded backup and recovery](CAPI.md)
+
+On macOS arm64, cold reads recovered a named document table and a SQL relation from
+each of an encrypted physical snapshot, a rewrapped copy and a rekeyed copy.
+
 See [offline inspection and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
 
 To compare Lite export and restore costs, run the benchmark from the repository
