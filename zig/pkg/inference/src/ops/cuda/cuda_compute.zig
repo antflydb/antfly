@@ -12390,6 +12390,9 @@ pub const CudaCompute = struct {
         const storage = try self.allocator.create(readonly_bank.Bank);
         defer if (!published) self.allocator.destroy(storage);
         storage.* = (try readonly_bank.Bank.open(fd, offset, bytes.len, funding, &self.ctx.device_allocations, &@import("allocation_budget.zig").process_device_allocations)) orelse return null;
+        if (platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_TOUCH_MAPPED_EXPERT_PAGES")) {
+            touchBytesForPageCache(storage.mapping);
+        }
         root.* = .{
             .buffer = .{ .ptr = @intFromPtr(storage.data.ptr), .len = bytes.len, .borrowed = true },
             .mapped_readonly_bank = storage,
@@ -12420,7 +12423,8 @@ pub const CudaCompute = struct {
         if (mapping) |full| {
             if (c_file.mappedSliceOffset(full, bytes) == null) return error.InvalidShape;
             c_file.MmapRegion.adviseBytesSequential(bytes);
-            try copyMappedWeightChunks(self, compact, bytes);
+            const populate = platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD");
+            try copyMappedWeightChunks(self, compact, bytes, populate);
         } else {
             try copyFromHostTracked(self, compact, bytes);
             try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -15421,14 +15425,17 @@ fn copyMappedWeightFromHostTracked(self: *CudaCompute, device: buffer_mod.Device
     const proven_mapping = if (mapping) |full| c_file.mappedSliceOffset(full, bytes) != null else false;
     if (self.capability_profile != .gemma4 or !self.gemma4_chunked_upload or !proven_mapping or bytes.len <= mapped_weight_upload_chunk_bytes)
         return copyFromHostTracked(self, device, bytes);
-    return copyMappedWeightChunks(self, device, bytes);
+    return copyMappedWeightChunks(self, device, bytes, false);
 }
 
-fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8) !void {
+fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8, populate: bool) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const count = @min(mapped_weight_upload_chunk_bytes, bytes.len - offset);
         const slice = bytes[offset..][0..count];
+        // Populate only the admitted transfer window. Its CPU pages become
+        // reclaimable as soon as the stream finishes this copy.
+        if (populate) (c_file.MmapRegion.SequentialRead{ .bytes = slice }).populateForRead();
         const view = buffer_mod.DeviceBuffer{ .ptr = device.ptr + offset, .len = count, .borrowed = true };
         try copyFromHostTracked(self, view, slice);
         try synchronizeAndDrainDeferredDeviceFrees(self);

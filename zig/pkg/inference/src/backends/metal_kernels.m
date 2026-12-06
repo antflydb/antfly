@@ -35504,6 +35504,11 @@ static bool termite_metal_a4b_simd4_rms_norm_rows_preferred(
             "TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
             "TERMITE_METAL_DISABLE_A4B_PARALLEL_RMS_NORM");
     }
+    // The qualified long-prompt profile can exercise the same SIMD reduction
+    // on wide prefill rows. Keep the changed FP32 summation order opt-in.
+    if (enabled == 1 && runtime->grouped_flash_prefill && hidden_size == 2816u &&
+        rows > 32u && rows <= 896u &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_SIMD"))) return true;
     return enabled == 1 && rows >= 1u && rows <= 32u && hidden_size >= 128u && (hidden_size % 4u) == 0u;
 }
 
