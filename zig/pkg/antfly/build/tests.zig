@@ -1304,6 +1304,15 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         auth.addImport("antfly_platform", platform_mod);
         module.addImport("usermgr_storage", auth);
     }
+    const mounted_batch_tests = @import("linked_tests.zig").add(b, .{
+        .name = "raft-mounted-batch-writer",
+        .root_module = data_consumer_module,
+        .filters = &.{"Raft mounted batch writer reports"},
+        .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
+    });
+    const mounted_batch_run = mounted_batch_tests.run(b);
+    mounted_batch_run.addArg("--require-no-skips");
+    b.step("raft-mounted-batch-writer-test", "Verify write receipts through the native Raft data server").dependOn(&mounted_batch_run.step);
     const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run exact artifact publication queue and job lifecycle regressions");
     for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const u8{ "publication queue", "data runtime ordered artifact upload handoff" }) |module, filter| {
         const tests = b.addTest(.{
@@ -10185,7 +10194,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         // onward) shares one clone of antfly_test_mod, full_cluster_vopr_consumer_mod;
         // registering any one of its compiles here links the storage-kernel,
         // enrichment-compute, and inference provider archives onto that whole family.
-        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
+        .linked_consumer_tests = std.mem.concat(b.allocator, *std.Build.Step.Compile, &.{ api_tests_addTests_result.linked_consumer_tests, data_tests_addTests_result.linked_consumer_tests, &.{ mounted_batch_tests.executable, lite_cmd_tests, provisioned_query_visibility_tests.consumer.executable, graph_metric_remote_wire_tests.consumer.executable, lib_standalone_runtime_tests, native_schema_submission_tests.executable, standalone_restore_tests, system_catalog_standalone_tests, vopr_cli, vopr_runtime_regression_tests } }) catch @panic("OOM"),
     };
 }
 

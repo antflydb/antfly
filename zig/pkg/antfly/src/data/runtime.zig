@@ -416,7 +416,17 @@ fn reportSeedsMember(alloc: std.mem.Allocator, receiver: antfly.db.types.SeedRep
     receiver.report(receiver.ptr, encoded);
 }
 
+const replicated_write = @import("../common/replicated_write.zig");
+
+const LocalWriteObservation = struct {
+    accepted_index: u64 = 0,
+    term: u64 = 0,
+    replica_epoch: u64 = 0,
+    result: ?replicated_write.CommandResult = null,
+};
+
 const DataRaftBatchRoute = struct {
+    local_write: ?*LocalWriteObservation = null,
     admission_deadline_ns: ?u64 = null,
     /// Local structural commands must not be forwarded into a successor term.
     required_local_term: ?u64 = null,
@@ -1667,6 +1677,14 @@ pub const RaftTableApplyStateMachine = struct {
         succeeded,
         failed: ExpectedApplyFailure,
         unknown,
+
+        fn commandResult(self: @This(), index: u64) !replicated_write.CommandResult {
+            return switch (self) {
+                .succeeded => .{ .applied_index = index },
+                .failed => |failure| .{ .applied_index = index, .rejection = failure.toError() },
+                .pending, .unknown => error.RaftBatchWriteOutcomeUnknown,
+            };
+        }
     };
 
     const ApplyOutcomeWaiter = struct {
@@ -17841,6 +17859,79 @@ pub const DataServer = struct {
         return {};
     }
 
+    /// Group-bound writer for ordinary encoded table batches. Native storage
+    /// owners, protocol barriers, and visibility waits retain their own
+    /// admission paths. This mount always enters the local table admission
+    /// path before the Raft host can observe the bytes.
+    pub const BatchGroupWriter = struct {
+        server: *DataServer,
+        group: u64,
+        table: []const u8,
+        route: DataRaftBatchRoute,
+
+        pub fn write(self: *@This(), comptime guarantee: replicated_write.Guarantee, command: replicated_write.Command) !replicated_write.Receipt(guarantee) {
+            const server = self.server;
+            var batch = try data_raft_batch.decode(server.alloc, command.bytes);
+            defer batch.deinit(server.alloc);
+            if (!std.mem.eql(u8, batch.table_name, self.table) or batch.storage_owner_descriptor != null or batch.protocol_barrier_version != null)
+                return error.InvalidReplicatedBatch;
+            var request = batch.batch.req;
+            switch (request.sync_level) {
+                .propose, .write => {},
+                else => return error.UnsupportedWriteGuarantee,
+            }
+            request.sync_level = if (guarantee == .accepted or guarantee == .committed) .propose else .write;
+            var observation: LocalWriteObservation = .{};
+            var route = self.route;
+            if (route.write_route_fence) |fence| if (fence.route.group_id != self.group) return error.InvalidReplicatedBatch;
+            route.allow_remote_forward = false;
+            route.fail_on_remote_leader = true;
+            route.campaign_allowed = false;
+            route.local_write = &observation;
+            const deadline = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), server.dataRaftMonotonicNs() +| data_raft_batch_leader_wait_ns);
+            route.admission_deadline_ns = deadline;
+            server.proposeRaftBatchGroup(server.alloc, self.group, self.table, request, route) catch |err| {
+                const applied = observation.result orelse return err;
+                if ((applied.rejection orelse return err) != err) return err;
+            };
+            if (observation.accepted_index == 0) return error.RaftBatchWriteOutcomeUnknown;
+            return switch (guarantee) {
+                .accepted => .{ .accepted_index = observation.accepted_index },
+                .committed => try self.waitCommitted(observation, route, deadline),
+                .applied => .{ .applied_index = (observation.result orelse return error.RaftBatchWriteOutcomeUnknown).applied_index },
+                .result => observation.result orelse error.RaftBatchWriteOutcomeUnknown,
+            };
+        }
+
+        fn waitCommitted(self: *@This(), observation: LocalWriteObservation, route: DataRaftBatchRoute, deadline: u64) !replicated_write.CommittedCommand {
+            const server = self.server;
+            while (true) {
+                try ensureDataRaftBatchRouteActive(route);
+                if (route.visibility_cancellation.isCancelled()) return error.Canceled;
+                if (server.dataRaftMonotonicNs() >= deadline) return error.RaftBatchWriteOutcomeUnknown;
+                if (server.data_raft_mutex.tryLock()) {
+                    defer server.data_raft_mutex.unlock();
+                    const service = server.data_raft orelse return error.RaftBatchWriteOutcomeUnknown;
+                    const host = service.host.http_host.host;
+                    const status = host.raftStatus(self.group) orelse return error.RaftBatchWriteOutcomeUnknown;
+                    if (!host.isLocalLeader(self.group) or status.hard.current_term != observation.term or
+                        host.runtime_host.group_incarnations.get(self.group) != observation.replica_epoch)
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    const index = observation.accepted_index;
+                    // A single voter can advance its in-memory commit before
+                    // Ready persistence. Require local durable Raft evidence.
+                    if (status.applied_index >= index) return .{ .committed_index = index };
+                    if (service.host.owned_wal_replica_provider) |provider| {
+                        if (provider.stateForGroup(self.group)) |state| {
+                            if (try state.confirmsCommit(index, observation.term)) return .{ .committed_index = index };
+                        }
+                    }
+                }
+                try server.sleepDataRaftRetry(@min(std.time.ns_per_ms, deadline -| server.dataRaftMonotonicNs()));
+            }
+        }
+    };
+
     fn proposeRaftBatchGroup(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -19647,6 +19738,7 @@ pub const DataServer = struct {
         while (true) : (attempts += 1) {
             var seeds: SeedPreparationAttempt = .{ .allowed = can_prepare and attempts < max_seed_preparations };
             const remaining_ns = if (deadline_ns) |deadline| deadline -| self.dataRaftMonotonicNs() else leader_wait_ns;
+            if (route.local_write) |observed| observed.* = .{};
             return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
                 const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
                 if (unavailable) can_prepare = false;
@@ -20269,26 +20361,16 @@ pub const DataServer = struct {
                             break :blk try data_raft_batch.encodeWithStorageOwnerDescriptor(alloc, table_name, proposal_req, descriptor);
                         } else try data_raft_batch.encode(alloc, table_name, proposal_req);
                         defer alloc.free(encoded);
-                        var accepted_index: ?u64 = null;
-                        raft.host.http_host.proposeWithReceipt(group_id, encoded, &accepted_index) catch |err| {
-                            if (accepted_index) |index| {
-                                // Once the entry has an index, replication
-                                // dispatch failures cannot turn this into a
-                                // rejected request. Continue through the normal
-                                // confirmation path; background Raft rounds will
-                                // retry peer delivery.
-                                std.log.warn("data raft proposal accepted before dispatch failure group_id={} index={} err={s}", .{
-                                    group_id,
-                                    index,
-                                    @errorName(err),
-                                });
-                                target_index = index;
-                            } else {
-                                return err;
-                            }
+                        const receipt = raft.host.http_host.host.proposeAccepted(group_id, encoded) catch |err| switch (err) {
+                            error.ProposalNotAccepted => return error.RaftBatchWriteOutcomeUnknown,
+                            else => return err,
                         };
-                        target_index = target_index orelse accepted_index orelse
-                            return error.RaftBatchWriteOutcomeUnknown;
+                        target_index = receipt.accepted_index;
+                        if (route.local_write) |observed| observed.* = .{
+                            .accepted_index = receipt.accepted_index,
+                            .term = proposal_term,
+                            .replica_epoch = raft.host.http_host.host.runtime_host.group_incarnations.get(group_id) orelse return error.RaftBatchWriteOutcomeUnknown,
+                        };
                         if (route.local_proposal) |observed| {
                             observed.index = target_index.?;
                             observed.term = proposal_term;
@@ -20400,14 +20482,12 @@ pub const DataServer = struct {
                         return error.RaftBatchWriteOutcomeUnknown;
                     };
                     outcome_waiter_token = null;
-                    switch (outcome) {
-                        .succeeded => {},
-                        .failed => |failure| return failure.toError(),
-                        .pending, .unknown => {
-                            std.log.warn("data raft batch outcome unconfirmed group_id={} index={} outcome={s}", .{ group_id, index, @tagName(outcome) });
-                            return error.RaftBatchWriteOutcomeUnknown;
-                        },
-                    }
+                    const result = outcome.commandResult(index) catch |err| {
+                        std.log.warn("data raft batch outcome unconfirmed group_id={} index={} outcome={s}", .{ group_id, index, @tagName(outcome) });
+                        return err;
+                    };
+                    if (route.local_write) |observed| observed.result = result;
+                    _ = try result.requireSuccess();
                     self.reachDataRequestLifecycle(.{
                         .phase = .apply_confirmed,
                         .sql_lock_command = if (proposal_req.sql_lock) |*command| command else null,
@@ -49442,6 +49522,76 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), probe.recovered);
             try std.testing.expect((probe.accepted_index orelse return error.TestUnexpectedResult) > 0);
             try std.testing.expectEqual(@as(usize, 0), metadata.calls);
+        }
+
+        test "Raft mounted batch writer reports accepted committed applied and rejected shard commands" {
+            const a = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/replicated-writes", .{tmp.sub_path});
+            defer a.free(root);
+            var server = try DataServer.initFromMetadataApiUrl(a, .{
+                .replica_root_dir = root,
+                .store_registration = .{ .node_id = 1, .store_id = 1, .api_url = "http://127.0.0.1:1" },
+            }, "http://127.0.0.1:2");
+            defer server.deinit();
+            var tables = [_]antfly.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .placement_role = "data" }};
+            var ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .group_id = 77, .table_id = 7, .start_key = "", .end_key = null }};
+            var stores = [_]antfly.metadata.table_manager.StoreRecord{.{ .store_id = 1, .node_id = 1, .role = "data", .live = true, .health_class = "healthy", .api_url = "http://127.0.0.1:1", .raft_url = "http://127.0.0.1:2" }};
+            var placements = [_]antfly.raft.PlacementIntent{.{ .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 1 }, .store_id = 1, .peer_node_ids = &.{1} }};
+            var snapshot = antfly.metadata_api.AdminSnapshot{
+                .status = .{ .metadata_group_id = 9, .metadata_epoch = 17, .metrics = .{} },
+                .tables = &tables,
+                .ranges = &ranges,
+                .stores = &stores,
+                .placement_intents = &placements,
+                .split_transitions = &.{},
+                .merge_transitions = &.{},
+            };
+            const Catalog = struct {
+                fn snapshotFor(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    const value: *antfly.metadata_api.AdminSnapshot = @ptrCast(@alignCast(ptr));
+                    return value.*;
+                }
+                fn release(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+                const Routing = antfly.public_api.table_catalog.TestAdminRoutingAdapter(snapshotFor, release);
+            };
+            const catalog: antfly.public_api.table_catalog.CatalogSource = .{ .ptr = &snapshot, .vtable = &.{
+                .admin_snapshot = Catalog.snapshotFor,
+                .free_admin_snapshot = Catalog.release,
+                .routing_snapshot = Catalog.Routing.routingSnapshot,
+                .linearizable_routing_snapshot = Catalog.Routing.routingSnapshot,
+                .free_routing_snapshot = Catalog.Routing.freeRoutingSnapshot,
+            } };
+            server.write_source.catalog = catalog;
+            const apply = server.data_raft_apply orelse return error.MissingDataRaft;
+            apply.write_source.catalog = catalog;
+            _ = try server.ensureKernelOwnerSource();
+            try server.syncDataRaftFromSnapshot(&snapshot, .linearizable);
+            try std.testing.expect(server.localDataRaftLeaderReady(77));
+            var driver = antfly.raft.ManagedProgressDriver.init(std.testing.io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
+            try driver.start();
+            defer driver.deinit();
+            var mount = DataServer.BatchGroupWriter{ .server = &server, .group = 77, .table = "docs", .route = .{ .discovery = .cached } };
+            const writer = replicated_write.GroupWriter.bind(&mount);
+            const bytes = try data_raft_batch.encode(a, "docs", .{ .writes = &.{.{ .key = "example", .value = "{}" }} });
+            defer a.free(bytes);
+            const accepted = try writer.write(.accepted, .{ .request_id = 1, .bytes = bytes });
+            const committed = try writer.write(.committed, .{ .request_id = 2, .bytes = bytes });
+            const applied = try writer.write(.applied, .{ .request_id = 3, .bytes = bytes });
+            const result = try writer.write(.result, .{ .request_id = 4, .bytes = bytes });
+            try std.testing.expect(accepted.accepted_index < committed.committed_index and committed.committed_index < applied.applied_index and applied.applied_index < result.applied_index);
+            try std.testing.expectEqual(result.applied_index, try result.requireSuccess());
+            const missing = try data_raft_batch.encode(a, "docs", .{ .transaction = .{ .prepare = .{ .txn_id = @splat(7), .topology_epoch = 1 } } });
+            defer a.free(missing);
+            const rejected = try writer.write(.result, .{ .request_id = 5, .bytes = missing });
+            try std.testing.expectError(error.TxnNotFound, rejected.requireSuccess());
+            try std.testing.expect(rejected.applied_index > result.applied_index);
+            const processed = try writer.write(.applied, .{ .request_id = 6, .bytes = missing });
+            try std.testing.expect(processed.applied_index > rejected.applied_index);
+            const foreign = try data_raft_batch.encode(a, "other", .{});
+            defer a.free(foreign);
+            try std.testing.expectError(error.InvalidReplicatedBatch, writer.write(.accepted, .{ .request_id = 7, .bytes = foreign }));
         }
 
         test "local raft admission leaves global metadata refresh to control" {

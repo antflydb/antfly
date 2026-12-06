@@ -416,7 +416,18 @@ test "QuePaxa HTTP application checkpoint verifies the recovered history and fen
         defer checkpoint.deinit();
         try std.testing.expectError(error.ApplicationAlreadyOpen, Cursor.open(io, dir, p.log, destination, .recover));
         try std.testing.expectError(error.WrongApplicationCheckpoint, checkpoint.appliedIndex(group_id + 1));
-        try std.testing.expectEqual(@as(u64, 1), try p.submitApplied(6, "first", rng.random(), 32, &checkpoint, 1));
+        const writes = antfly.common.replicated_write;
+        var mount = Group.Writer(Cursor){ .peer = p, .sink = &checkpoint, .max_rounds = 32, .max_entries = 0 };
+        const writer = writes.GroupWriter.bind(&mount);
+        const first: writes.Command = .{ .request_id = 6, .bytes = "first" };
+        try std.testing.expectError(error.ApplicationResultsUnavailable, writer.write(.result, first));
+        try std.testing.expectEqual(0, p.log.committed);
+        try std.testing.expectEqual(1, (try writer.write(.accepted, first)).accepted_index);
+        try std.testing.expectEqual(1, (try writer.write(.committed, first)).committed_index);
+        try std.testing.expectEqual(0, try checkpoint.appliedIndex(group_id));
+        try std.testing.expectError(error.ApplyBudgetExhausted, writer.write(.applied, first));
+        mount.max_entries = 1;
+        try std.testing.expectEqual(1, (try writer.write(.applied, first)).applied_index);
         try std.testing.expectEqual(@as(u64, 2), try p.submit(7, "second", rng.random(), 32));
 
         try std.testing.expectError(error.ReadApplyBudgetExhausted, p.readSnapshot(&checkpoint, rng.random(), 0, 32, &capture));
@@ -503,7 +514,15 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         var sink = try Cursor.openWithResults(io, dir, p.log, dst, .recover, observer);
         defer sink.deinit();
         try std.testing.expectError(error.ApplicationResultPending, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(2)));
-        try std.testing.expectError(error.IntentConflict, p.submitResult(2, "reject", rng.random(), 32, &sink, 1));
+        const writes = antfly.common.replicated_write;
+        var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 1 };
+        const writer = writes.GroupWriter.bind(&mount);
+        const rejected: writes.Command = .{ .request_id = 2, .bytes = "reject" };
+        try std.testing.expectEqual(2, (try writer.write(.applied, rejected)).applied_index);
+        const result = try writer.write(.result, rejected);
+        try std.testing.expectEqual(2, result.applied_index);
+        try std.testing.expectEqual(@as(?anyerror, error.IntentConflict), result.rejection);
+        try std.testing.expectError(error.IntentConflict, result.requireSuccess());
         try std.testing.expectEqual(2, watch.applications);
         try std.testing.expectError(error.WrongApplicationHistory, sink.checkResult(group_id, 2, Log.digest(2, "reject"), try p.log.prefixHash(1)));
         try std.testing.expectError(error.WrongApplicationResult, sink.checkResult(group_id, 2, Log.digest(1, "success"), try p.log.prefixHash(2)));
@@ -520,7 +539,8 @@ test "QuePaxa HTTP typed outcome recovers an unpublished result and refuses dama
         try std.testing.expectEqual(@as(u64, 3), try p.submitResult(3, "later", rng.random(), 32, &sink, 1));
         try std.testing.expectEqual(3, watch.applications);
         try file.writePositionalAll(io, "bad", 0);
-        try std.testing.expectError(error.InvalidApplicationResult, p.submitResult(1, "success", rng.random(), 32, &sink, 0));
+        var mount = Group.Writer(Cursor){ .peer = p, .sink = &sink, .max_rounds = 32, .max_entries = 0 };
+        try std.testing.expectError(error.InvalidApplicationResult, antfly.common.replicated_write.GroupWriter.bind(&mount).write(.result, .{ .request_id = 1, .bytes = "success" }));
         try std.testing.expectError(error.IntentConflict, p.submitResult(2, "reject", rng.random(), 32, &sink, 0));
     }
     try file.setLength(io, end);

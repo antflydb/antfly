@@ -340,6 +340,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     replica_process.addImport("antfly", antfly_mod);
     replica_process.addImport("raft_engine", raft_engine_mod);
     replica_process.addImport("quepaxa", quepaxa_mod);
+    options.antfly_imports.build_info.link(replica_process);
     const replica_exe = b.addExecutable(.{ .name = "quepaxa-test-replica", .root_module = replica_process });
     const crash_test = b.addSystemCommand(&.{"python3"});
     crash_test.addFileArg(b.path("bench/consensus/process_recovery.py"));
@@ -356,7 +357,15 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     raft_replica_module.addImport("antfly", antfly_mod);
     raft_replica_module.addImport("raft_engine", raft_engine_mod);
     raft_replica_module.addImport("local", antfly_mod.import_table.get("antfly_local_sources").?);
+    options.antfly_imports.build_info.link(raft_replica_module);
     const raft_replica = b.addExecutable(.{ .name = "raft-bench-replica", .root_module = raft_replica_module });
+    const write_receipts = b.addSystemCommand(&.{"python3"});
+    write_receipts.addFileArg(b.path("bench/consensus/write_receipts.py"));
+    write_receipts.addArtifactArg(raft_replica);
+    write_receipts.addArtifactArg(replica_exe);
+    write_receipts.setCwd(b.path("."));
+    write_receipts.has_side_effects = true;
+    b.step("shard-consensus-write-receipts-test", "Qualify group write guarantees across quorum loss and cold recovery").dependOn(&write_receipts.step);
     const cold_handoff = b.addSystemCommand(&.{"python3"});
     cold_handoff.addFileArg(b.path("bench/consensus/raft_handoff.py"));
     cold_handoff.addArtifactArg(raft_replica);

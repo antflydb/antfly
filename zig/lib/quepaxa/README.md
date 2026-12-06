@@ -62,9 +62,24 @@ The [typed result model](../../specs/tla/QuePaxaResult.tla) follows two conflict
 
 The [bounded TLA+ model](../../specs/tla/QuePaxaRead.tla) separates durable votes, decisions, learning, application and individual probe responses. TLC checked all 35,034 distinct states with three replicas and two slots. Reducing the read quorum to one produces a counterexample with an already-chosen prefix. The model assumes single-slot agreement, durable votes across restart and fresh authenticated probes. It checks read-prefix safety within those assumptions.
 
+## Replicated writes
+
+A caller binds a `GroupWriter` to a mounted group and requests a minimum guarantee for each command. The receipt type follows the requested guarantee. [Write contract](../../pkg/antfly/src/common/replicated_write.zig)
+
+| Guarantee | Successful receipt | Evidence |
+| --- | --- | --- |
+| `accepted` | `accepted_index` | Raft assigned a local proposal index. QuePaxa waits until the command wins a slot because a competing proposer can take its attempted slot. |
+| `committed` | `committed_index` | The command reached a quorum. Its effects may still be pending locally. |
+| `applied` | `applied_index` | The local application completed the command, including a deterministic rejection. |
+| `result` | `applied_index` and optional `rejection` | The application identified the outcome of this exact command. `requireSuccess()` propagates its rejection. Missing evidence, storage failure and an unsupported result capability return errors. |
+
+The Raft table mount runs ordinary batches through the data server's admission and term-correlated apply waiter. Its commit wait checks the original group instance and term, and requires a completed Ready or a quorum-committed entry at the matching durable WAL position. The QuePaxa mount consumes application command bytes and checks result receipts against the request digest and history hash. The surrounding host must supply the table's deterministic admission and encoding. Raft table callers retain their existing retry policy. QuePaxa can recover the result of an identical request ID and bytes. An error after submission can leave the outcome unknown. [Raft data path](../../pkg/antfly/src/data/runtime.zig) and [QuePaxa group](../../pkg/antfly/src/raft/transport/quepaxa_peer.zig)
+
+From `zig/`, run `zig build raft-mounted-batch-writer-test quepaxa-shard-http-test shard-consensus-write-receipts-test` to exercise native command results, delayed apply, quorum loss and cold recovery.
+
 ## Work ownership
 
-Both engines deliver ordered commands to Antfly's existing state machine. The data and metadata namespaces each expose `ApplyStore` and `ApplyStoreConfig`, with the previous Raft-prefixed spellings available to callers. A shared proposal interface must distinguish local acceptance (Raft's `proposeWithReceipt`), quorum commitment, local durable application and the applied command's result. Reads can use Antfly's `ReadSafetyBarrier` contract.
+Both engines deliver ordered commands to Antfly's existing state machine. The data and metadata namespaces each expose `ApplyStore` and `ApplyStoreConfig`, with the previous Raft-prefixed spellings available to callers. Reads can use Antfly's `ReadSafetyBarrier` contract.
 
 Research and retrieval jobs capture a `GroupWorkAuthority` token when claiming an attempt. Every result chunk and the final job row carry that original token to the publication destination. The token binds the consensus engine, group ID, metadata incarnation, node and assignment. Raft compares the term and identity under its proposal lock. QuePaxa compares the committed owner and identity at the prefix on which it conditions the next slot. Restoring a rolled-back history requires provisioning a fresh incarnation before workers resume. [Worker claims and publication](../../pkg/antfly/src/api/research_jobs.zig)
 

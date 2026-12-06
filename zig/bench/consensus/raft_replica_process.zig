@@ -60,6 +60,27 @@ const Node = struct {
     fn applied(self: *@This()) !u64 {
         return if (try self.store.latestBatch(group)) |batch| batch.commit_index else 0;
     }
+    // The control loop holds mutex on entry. A progress wake reacquires it
+    // before observing the original leader term, WAL and projection together.
+    pub fn write(self: *@This(), comptime guarantee: antfly.common.replicated_write.Guarantee, command_bytes: antfly.common.replicated_write.Command) !antfly.common.replicated_write.Receipt(guarantee) {
+        if (guarantee == .result) return error.ApplicationResultsUnavailable;
+        const host = self.host.http_host.host;
+        const status = host.raftStatus(group) orelse return error.UnknownGroup;
+        const term = status.hard.current_term;
+        const receipt = try host.proposeAccepted(group, command_bytes.bytes);
+        if (guarantee == .accepted) return receipt;
+        const index = receipt.accepted_index;
+        const deadline = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } }).toDeadline(self.io);
+        while (true) {
+            if (!host.isLocalLeader(group) or host.raftStatus(group).?.hard.current_term != term) return error.NotLeader;
+            const state = self.host.owned_wal_replica_provider.?.stateForGroup(group) orelse return error.UnknownGroup;
+            if (guarantee == .committed) {
+                if (try state.confirmsCommit(index, term))
+                    return .{ .committed_index = index };
+            } else if (try self.applied() >= index) return .{ .applied_index = index };
+            try self.changed.waitTimeout(self.io, &self.mutex, deadline);
+        }
+    }
     fn command(self: *@This(), line: []const u8, out: *std.Io.Writer) !void {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
@@ -93,21 +114,24 @@ const Node = struct {
             const state = self.host.owned_wal_replica_provider.?.stateForGroup(group).?;
             return out.print("{d} {d}\n", .{ index, try state.storage().term(index) });
         }
-        if (!std.mem.eql(u8, operation, "write")) return error.InvalidCommand;
-        _ = try std.fmt.parseInt(u128, args.next() orelse return error.InvalidCommand, 10);
-        _ = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
-        const bytes = args.rest();
-        if (!host.isLocalLeader(group)) return error.NotLeader;
-        const term = host.raftStatus(group).?.hard.current_term;
-        var receipt: ?u64 = null;
-        try host.proposeWithReceipt(group, bytes, &receipt);
-        const index = receipt orelse return error.MissingReceipt;
-        const deadline = (std.Io.Timeout{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } }).toDeadline(self.io);
-        while (true) {
-            if (!host.isLocalLeader(group) or host.raftStatus(group).?.hard.current_term != term) return error.NotLeader;
-            if (try self.applied() >= index) return out.print("ok {d}\n", .{index});
-            try self.changed.waitTimeout(self.io, &self.mutex, deadline);
-        }
+        const is_write = std.mem.eql(u8, operation, "write");
+        const is_commit = std.mem.eql(u8, operation, "commit");
+        const is_proposal = std.mem.eql(u8, operation, "propose");
+        const is_result = std.mem.eql(u8, operation, "result");
+        if (!is_write and !is_commit and !is_proposal and !is_result) return error.InvalidCommand;
+        const id = try std.fmt.parseInt(u128, args.next() orelse return error.InvalidCommand, 10);
+        if (is_write or is_result) _ = try std.fmt.parseInt(usize, args.next() orelse return error.InvalidCommand, 10);
+        const command_bytes: antfly.common.replicated_write.Command = .{ .request_id = id, .bytes = args.rest() };
+        const writer = antfly.common.replicated_write.GroupWriter.bind(self);
+        const index = if (is_write)
+            (try writer.write(.applied, command_bytes)).applied_index
+        else if (is_commit)
+            (try writer.write(.committed, command_bytes)).committed_index
+        else if (is_proposal)
+            (try writer.write(.accepted, command_bytes)).accepted_index
+        else
+            try (try writer.write(.result, command_bytes)).requireSuccess();
+        return out.print("ok {d}\n", .{index});
     }
 };
 

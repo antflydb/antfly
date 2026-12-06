@@ -18,6 +18,7 @@
 //! runs after releasing it, including when a peer calls back concurrently.
 const std = @import("std");
 const http = @import("http_common.zig");
+const replicated = @import("../../common/replicated_write.zig");
 const route = @import("routes.zig").Routes.quepaxa_peer;
 
 pub fn Peer(comptime Log: type) type {
@@ -324,6 +325,36 @@ pub fn Peer(comptime Log: type) type {
         /// may be retried using the same request ID and bytes.
         pub fn submit(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize) !u64 {
             return self.submitValue(request_id, bytes, random, step_budget, false);
+        }
+
+        /// Bind the mounted projection and per-call work limits. A proposer
+        /// can lose its attempted slot, so it returns an accepted index only
+        /// once the exact command has a decision. Application is independent.
+        pub fn Writer(comptime Sink: type) type {
+            return struct {
+                peer: *Self,
+                sink: *Sink,
+                max_rounds: usize,
+                max_entries: usize,
+
+                pub fn write(self: *@This(), comptime guarantee: replicated.Guarantee, command: replicated.Command) !replicated.Receipt(guarantee) {
+                    if (guarantee == .result) {
+                        if (comptime !@hasDecl(Sink, "commandResult")) return error.ApplicationResultsUnavailable;
+                        if (!self.sink.supportsCommandResults()) return error.ApplicationResultsUnavailable;
+                    }
+                    const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+                    const index = try self.peer.submit(command.request_id, command.bytes, entropy.interface(), self.max_rounds);
+                    switch (guarantee) {
+                        .accepted => return .{ .accepted_index = index },
+                        .committed => return .{ .committed_index = index },
+                        .applied, .result => try self.peer.applyThrough(index, self.sink, self.max_entries),
+                    }
+                    if (guarantee == .applied) return .{ .applied_index = index };
+                    try self.peer.mutex.lock(self.peer.io);
+                    defer self.peer.mutex.unlock(self.peer.io);
+                    return self.sink.commandResult(self.peer.log.config.group, index, Log.digest(command.request_id, command.bytes), try self.peer.log.prefixHash(index));
+                }
+            };
         }
 
         /// Decide the old epoch's final slot. A retry with the winning ordered

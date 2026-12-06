@@ -285,6 +285,14 @@ pub const WalReplicaState = struct {
         self.* = undefined;
     }
 
+    /// Query under the mounted Raft owner's lock after Ready publication.
+    /// A commit-only Ready can advance the store's commit cursor without
+    /// another fsync when all entries through that cursor are already durable.
+    pub fn confirmsCommit(self: *WalReplicaState, index: u64, term: u64) !bool {
+        if (index == 0 or index > self.durable_last_index or index > self.store.hard_state.commit_index) return false;
+        return try self.storage().term(index) == term;
+    }
+
     pub fn storage(self: *WalReplicaState) raft_engine.core.Storage {
         return .{
             .ptr = self,
@@ -2202,6 +2210,7 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
             .hard_state = .{ .current_term = 3, .voted_for = 1 },
             .entries = &.{ .{ .term = 3, .index = 1 }, .{ .term = 3, .index = 2 } },
         });
+        try std.testing.expect(!try state.confirmsCommit(1, 3));
         const before = state.wal.statsSnapshot();
         var diagnostics = storage_iface.ReadyPersistenceDiagnostics{};
         try state.groupStorage().persistReadyWithDiagnostics(193, .{
@@ -2210,6 +2219,9 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
         try std.testing.expect(diagnostics.skipped_no_durable_state);
         try std.testing.expectEqual(before.physical_commits, state.wal.statsSnapshot().physical_commits);
         try std.testing.expectEqual(@as(u64, 1), state.stats.commit_only_ready_calls);
+        try std.testing.expect(try state.confirmsCommit(1, 3));
+        try std.testing.expect(!try state.confirmsCommit(1, 2));
+        try std.testing.expect(!try state.confirmsCommit(2, 3));
         try state.setAppliedIndex(1);
         // A crash loses an un-applied commit observation, but not application
         // completion. Neither mutation invokes graceful shutdown/checkpoint.
@@ -2220,6 +2232,8 @@ test "wal replica state commit-only Ready avoids sync and recovers only proven c
     {
         var state = try WalReplicaState.init(std.testing.allocator, layout, cfg);
         defer state.deinit();
+        try std.testing.expect(try state.confirmsCommit(1, 3));
+        try std.testing.expect(!try state.confirmsCommit(2, 3));
         try std.testing.expectEqual(@as(u64, 1), state.appliedIndex());
         try std.testing.expectEqual(@as(u64, 1), state.store.hard_state.commit_index);
         try std.testing.expectEqual(@as(u64, 2), try state.storage().lastIndex());

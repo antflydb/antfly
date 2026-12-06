@@ -117,6 +117,15 @@ const Sink = struct {
         if (self.checkpoint) |cp| return cp.appliedIndex(id);
         return self.machine.appliedIndex(id);
     }
+    pub fn supportsCommandResults(self: *Sink) bool {
+        return if (self.checkpoint) |cp| cp.supportsCommandResults() else false;
+    }
+
+    pub fn commandResult(self: *Sink, id: u64, index: u64, value: u256, hash: [32]u8) !antfly.common.replicated_write.CommandResult {
+        const checkpoint = self.checkpoint orelse return error.ApplicationResultsUnavailable;
+        return checkpoint.commandResult(id, index, value, hash);
+    }
+
     pub fn checkResult(self: *Sink, id: u64, index: u64, value: u256, hash: [32]u8) !void {
         const checkpoint = self.checkpoint orelse return error.ApplicationResultsUnavailable;
         try checkpoint.checkResult(id, index, value, hash);
@@ -251,16 +260,20 @@ const Control = struct {
             self.sink.fault.armed.store(point, .release);
             return out.writeAll("armed\n");
         }
-        if (std.mem.eql(u8, op, "write") or std.mem.eql(u8, op, "commit")) {
+        if (std.mem.eql(u8, op, "write") or std.mem.eql(u8, op, "commit") or std.mem.eql(u8, op, "propose") or std.mem.eql(u8, op, "result")) {
             const id = try std.fmt.parseInt(u128, args.next() orelse return error.MissingRequest, 10);
-            const budget = if (std.mem.eql(u8, op, "write")) try std.fmt.parseInt(usize, args.next() orelse return error.MissingBudget, 10) else 0;
-            const bytes = args.rest();
+            const budget = if (std.mem.eql(u8, op, "write") or std.mem.eql(u8, op, "result")) try std.fmt.parseInt(usize, args.next() orelse return error.MissingBudget, 10) else 0;
+            var mount = Peer.Writer(Sink){ .peer = self.peer, .sink = self.sink, .max_rounds = 128, .max_entries = budget };
+            const writer = antfly.common.replicated_write.GroupWriter.bind(&mount);
+            const proposal: antfly.common.replicated_write.Command = .{ .request_id = id, .bytes = args.rest() };
             const index = if (std.mem.eql(u8, op, "commit"))
-                try self.peer.submit(id, bytes, self.rng.random(), 128)
-            else if (self.documents != null)
-                try self.peer.submitResult(id, bytes, self.rng.random(), 128, self.sink, budget)
+                (try writer.write(.committed, proposal)).committed_index
+            else if (std.mem.eql(u8, op, "propose"))
+                (try writer.write(.accepted, proposal)).accepted_index
+            else if (self.documents != null or std.mem.eql(u8, op, "result"))
+                try (try writer.write(.result, proposal)).requireSuccess()
             else
-                try self.peer.submitApplied(id, bytes, self.rng.random(), 128, self.sink, budget);
+                (try writer.write(.applied, proposal)).applied_index;
             return out.print("ok {d}\n", .{index});
         }
         if (std.mem.eql(u8, op, "seal")) {
@@ -330,10 +343,9 @@ const ParticipantIngress = struct {
         const bytes = try antfly.data.raft_batch.encode(alloc, table, req);
         defer alloc.free(bytes);
         const id = antfly.data.quepaxa_recovery.recoveryRequestId(group, bytes);
-        var seed: u64 = undefined;
-        try self.peer.io.randomSecure(std.mem.asBytes(&seed));
-        var rng = std.Random.DefaultPrng.init(seed);
-        _ = try self.peer.submitResult(id, bytes, rng.random(), 128, self.sink, 128);
+        var mount = Peer.Writer(Sink){ .peer = self.peer, .sink = self.sink, .max_rounds = 128, .max_entries = 128 };
+        const writer = antfly.common.replicated_write.GroupWriter.bind(&mount);
+        _ = try (try writer.write(.result, .{ .request_id = id, .bytes = bytes })).requireSuccess();
     }
 };
 

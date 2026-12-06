@@ -81,12 +81,15 @@ pub const Results = struct {
             !valid(frame) or !self.matches(index, frame)) return error.InvalidApplicationResult;
     }
 
-    pub fn check(self: Results, index: u64, value: u256, hash: [32]u8) !void {
+    pub fn outcome(self: Results, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
         var frame: Frame = undefined;
         try self.read(index, &frame);
         if (std.mem.readInt(u256, frame[28..60], .big) != value) return error.WrongApplicationResult;
         if (!std.mem.eql(u8, frame[60..92], &hash)) return error.WrongApplicationHistory;
-        if (frame[92] != 0) return self.observer.rejection(frame[93..][0..frame[92]]);
+        if (frame[92] == 0) return .{ .applied_index = index };
+        const rejection = self.observer.rejection(frame[93..][0..frame[92]]);
+        if (rejection == error.UnsupportedApplicationResult) return rejection;
+        return .{ .applied_index = index, .rejection = rejection };
     }
 
     // An intact record beyond the checkpoint proves that all outputs of

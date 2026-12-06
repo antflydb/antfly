@@ -1238,6 +1238,20 @@ pub const Host = struct {
         self.notifyProgress();
     }
 
+    /// Call under the same group owner lock used by Raft progress. A later
+    /// send failure leaves the accepted entry available to normal Ready work.
+    pub fn proposeAccepted(self: *Host, group_id: u64, data: []const u8) !@import("../common/replicated_write.zig").AcceptedProposal {
+        if (!self.isLocalLeader(group_id)) return error.NotLeader;
+        var index: ?u64 = null;
+        self.proposeWithReceipt(group_id, data, &index) catch |err| {
+            const accepted = index orelse return err;
+            self.notifyProgress();
+            std.log.warn("Raft proposal accepted before dispatch failure group={} index={} err={s}", .{ group_id, accepted, @errorName(err) });
+            return .{ .accepted_index = accepted };
+        };
+        return .{ .accepted_index = index orelse return error.ProposalNotAccepted };
+    }
+
     pub fn proposeBatchWithReceipt(
         self: *Host,
         group_id: u64,

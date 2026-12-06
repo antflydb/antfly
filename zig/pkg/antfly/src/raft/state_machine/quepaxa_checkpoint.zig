@@ -137,10 +137,18 @@ pub const CheckpointedApply = struct {
         self.hash = hash;
     }
 
-    pub fn checkResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !void {
+    pub fn supportsCommandResults(self: *const CheckpointedApply) bool {
+        return self.results != null;
+    }
+
+    pub fn commandResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !@import("../../common/replicated_write.zig").CommandResult {
         if (index > try self.appliedIndex(group)) return error.ApplicationResultPending;
         const results = self.results orelse return error.ApplicationResultsUnavailable;
-        try results.check(index, value, hash);
+        return results.outcome(index, value, hash);
+    }
+
+    pub fn checkResult(self: *const CheckpointedApply, group: u64, index: u64, value: u256, hash: [32]u8) !void {
+        _ = try (try self.commandResult(group, index, value, hash)).requireSuccess();
     }
 
     fn publish(self: *CheckpointedApply, index: u64, hash: [32]u8, replace: bool) !void {
