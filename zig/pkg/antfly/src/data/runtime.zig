@@ -38634,18 +38634,6 @@ fn storeCapabilitiesForMetadata(topology_version: u16) struct { relational: u16,
     };
 }
 
-test "store capabilities fit each released metadata decoder" {
-    for ([_][4]u16{
-        .{ 89, 2, 1, 2 },                                                                                                                                                                                                                                                                 .{ 91, 2, 1, 4 }, .{ 100, 2, 2, 4 },
-        .{ @import("../metadata/topology_protocol.zig").current_version, antfly.metadata.table_manager.relational_topology_protocol_version, antfly.metadata.table_manager.native_generation_restore_protocol_version, antfly.metadata.table_manager.artifact_sources_protocol_version },
-    }) |case| {
-        const advertised = storeCapabilitiesForMetadata(case[0]);
-        try std.testing.expectEqual(case[1], advertised.relational);
-        try std.testing.expectEqual(case[2], advertised.native_restore);
-        try std.testing.expectEqual(case[3], advertised.artifact_sources);
-    }
-}
-
 fn denseNativeCapabilityForRuntimeStatusVersion(activated_version: u16) u16 {
     if (!metadata_runtime_status_protocol.profileSatisfies(
         activated_version,
@@ -47560,6 +47548,18 @@ fn consumerTests() type {
             try std.testing.expect(!registeredSchemaReaderCapability(&.{record}, 1, 7).known());
             record.schema_reader = .{ .semantic_ceiling = 30 };
             try std.testing.expect(!registeredSchemaReaderCapability(&.{record}, 1, 7).known());
+        }
+
+        test "store capabilities fit each released metadata decoder" {
+            for ([_][4]u16{
+                .{ 89, 2, 1, 2 },                                                                                                                                                                                                                                                                 .{ 91, 2, 1, 4 }, .{ 100, 2, 2, 4 },
+                .{ @import("../metadata/topology_protocol.zig").current_version, antfly.metadata.table_manager.relational_topology_protocol_version, antfly.metadata.table_manager.native_generation_restore_protocol_version, antfly.metadata.table_manager.artifact_sources_protocol_version },
+            }) |case| {
+                const advertised = storeCapabilitiesForMetadata(case[0]);
+                try std.testing.expectEqual(case[1], advertised.relational);
+                try std.testing.expectEqual(case[2], advertised.native_restore);
+                try std.testing.expectEqual(case[3], advertised.artifact_sources);
+            }
         }
 
         test "data store registration waits for native generation capability acknowledgment" {

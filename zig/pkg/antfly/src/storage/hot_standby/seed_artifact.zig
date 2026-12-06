@@ -790,7 +790,8 @@ pub fn prune(alloc: Allocator, store: Store, request: PruneRequest) !PruneResult
         if (!std.mem.eql(u8, parsed.value.slot_name, request.slot_name)) continue;
         // Retention counts restorable generations. Leave unsupported objects untouched.
         if (!supportsArtifactVersion(parsed.value.format_version)) continue;
-        try candidates.append(alloc, .{
+        try candidates.ensureUnusedCapacity(alloc, 1);
+        candidates.appendAssumeCapacity(.{
             .generation = try alloc.dupe(u8, generation),
             .checkpoint_lsn = parsed.value.checkpoint_lsn,
         });

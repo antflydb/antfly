@@ -578,8 +578,20 @@ pub const Service = struct {
         fn validate(self: Adaptive, partitions: usize, maps: u32) !void {
             if (self.bytes.len != partitions or self.rows.len != partitions or self.right_bytes.len != partitions or
                 self.left_counts.len != partitions or self.right_counts.len != partitions or self.cursor > maps or
-                self.part > self.parts.len or (self.boundaries.len != 0 and !self.shared_tiles))
+                self.map > maps or self.part > self.parts.len)
                 return error.InvalidSqlExecutionState;
+            if (self.boundaries.len == 0) {
+                if (self.shared_tiles or self.parts.len != 0 or self.map != 0 or self.tile_buffers != null)
+                    return error.InvalidSqlExecutionState;
+                return;
+            }
+            if (!self.shared_tiles or self.cursor != maps or self.boundaries.len < 2 or
+                self.boundaries[0] != 0 or self.boundaries[self.boundaries.len - 1] != partitions)
+                return error.InvalidSqlExecutionState;
+            for (self.boundaries[1..], self.boundaries[0 .. self.boundaries.len - 1]) |end, begin|
+                if (end <= begin) return error.InvalidSqlExecutionState;
+            for (self.parts, 0..) |part, i|
+                if (part.partition >= partitions or (i != 0 and self.parts[i - 1].partition >= part.partition)) return error.InvalidSqlExecutionState;
         }
     };
     const Resolution = union(enum) { pending: state.Output, done: struct { reference: state.Output, index: physical.Index } };
@@ -1124,9 +1136,16 @@ test "distributed SQL resumes released adaptive checkpoint phases" {
     const counting = try std.json.parseFromSlice(Service.Adaptive, a, "{" ++ fields ++ ",\"shared_tiles\":false}", .{});
     defer counting.deinit();
     try counting.value.validate(1, 1);
-    const tiling = try std.json.parseFromSlice(Service.Adaptive, a, "{" ++ fields ++ ",\"boundaries\":[0,1],\"shared_tiles\":true}", .{});
+    const tiling = try std.json.parseFromSlice(Service.Adaptive, a, "{" ++ fields ++ ",\"cursor\":1,\"boundaries\":[0,1],\"shared_tiles\":true}", .{});
     defer tiling.deinit();
     try tiling.value.validate(1, 1);
+    var invalid = tiling.value;
+    var parts = [_]physical.Part{.{ .partition = 1 }};
+    invalid.parts = &parts;
+    try std.testing.expectError(error.InvalidSqlExecutionState, invalid.validate(1, 1));
+    invalid = tiling.value;
+    invalid.boundaries = &.{ 0, 0, 1 };
+    try std.testing.expectError(error.InvalidSqlExecutionState, invalid.validate(1, 1));
     var retired = tiling.value;
     retired.shared_tiles = false;
     try std.testing.expectError(error.InvalidSqlExecutionState, retired.validate(1, 1));

@@ -1536,7 +1536,7 @@ pub const IndexedObjectStore = struct {
             const parsed = try std.json.parseFromSlice(Head, a, result.body, .{});
             defer parsed.deinit();
             const head = parsed.value;
-            if (head.format < 2 or head.format > 8) return error.InvalidWal;
+            if (head.format < 2 or head.format > 8 or head.latest_lsn == std.math.maxInt(u64)) return error.InvalidWal;
             if (head.native_owner) |owner| if (std.mem.allEqual(u8, &owner, 0)) return error.InvalidWal;
             if (head.retention_pins) |pins| for (pins) |entry| {
                 if (entry) |pin| {
@@ -1553,7 +1553,7 @@ pub const IndexedObjectStore = struct {
                 self.bounded_roots = true;
             } else if (self.owner.managed_reads) return error.WalReaderContractMissing;
             try check(self);
-            if (head.write_epoch == 0 or head.physical_first_lsn == 0 or head.physical_first_lsn > head.first_lsn or head.physical_first_lsn > base_latest + 1 or head.first_lsn == 0 or head.latest_lsn == std.math.maxInt(u64) or
+            if (head.write_epoch == 0 or head.physical_first_lsn == 0 or head.physical_first_lsn > head.first_lsn or head.physical_first_lsn > base_latest + 1 or head.first_lsn == 0 or
                 head.first_lsn > head.latest_lsn + 1 or (base_latest >= head.physical_first_lsn and head.records == null)) return error.InvalidWal;
             if (head.format != 8 and (head.external_payloads == true) != (head.format == 7)) return error.InvalidWal;
             if (head.format < 4 and (head.document_index != null or head.read_parent != null or head.gc_documents != null)) return error.InvalidWal;
@@ -2624,6 +2624,9 @@ test "serverless indexed WAL reopens format 2 and rejects format 1" {
     written.deinit(a);
     try std.testing.expectEqual(@as(u64, 0), try wal.latestLsn("docs"));
     written = try client.putObject("db", key, "{\"format\":1}", .{});
+    written.deinit(a);
+    try std.testing.expectError(error.InvalidWal, wal.latestLsn("docs"));
+    written = try client.putObject("db", key, "{\"format\":2,\"latest_lsn\":18446744073709551615}", .{});
     written.deinit(a);
     try std.testing.expectError(error.InvalidWal, wal.latestLsn("docs"));
 }

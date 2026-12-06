@@ -3289,6 +3289,9 @@ fn consumerTests() type {
                     try std.testing.expectEqual(case.result.?, try client.storeRootReadiness("http://127.0.0.1:9000"));
                 }
             }
+            var current = ResponseExecutor{ .status = 200, .body = "{\"activated_version\":100}" };
+            var version_client = MetadataHttpClient.init(std.testing.allocator, current.executor());
+            try std.testing.expectEqual(@as(u16, 100), try version_client.storeRootActivatedVersion("http://127.0.0.1:9000"));
             const signing_cases = [_]struct { status: u16, body: []const u8, result: ?bool, err: ?anyerror }{
                 .{ .status = 200, .body = "{\"activated_version\":18}", .result = true, .err = null },
                 .{ .status = 200, .body = "{\"activated_version\":17}", .result = null, .err = error.InvalidStoreRootReadinessResponse },

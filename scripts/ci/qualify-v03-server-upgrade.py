@@ -747,6 +747,9 @@ def qualify_rpc(released, coordinator, worker, evidence):
                                 base64.b64decode(partial["value_base64"], validate=True)
                             )
                 assert values == [b"10"], values
+                # These projections are decoded strictly by the released worker.
+                swarm.data.request("GET", "/tables")
+                swarm.data.request("GET", "/tables/upgrade")
         finally:
             proxy.shutdown()
             thread.join()
