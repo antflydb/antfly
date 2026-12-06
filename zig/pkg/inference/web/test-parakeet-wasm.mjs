@@ -106,13 +106,12 @@ if (!json) console.log(`loaded ${model.tensorCount} tensors (${(model.weightByte
 
 for (const path of audio) {
   const { pcm, rate } = readWav(path);
-  const start = performance.now();
   const { text, stats } = transcribeParakeet(abi, model, pcm, rate);
-  const totalMs = performance.now() - start;
+  const totalMs = stats.elapsedMs;
   if (json) {
     console.log(JSON.stringify({ audio: path, weights: weightsName, text, audio_seconds: stats.audioSeconds, weight_bytes: model.weightBytes, load_ms: loadMs, total_ms: totalMs, rtf: totalMs / 1000 / stats.audioSeconds, ...stats }));
   } else {
-    console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} enc=${stats.encoderMs.toFixed(0)}ms dec=${stats.decodeMs.toFixed(0)}ms: ${text}`);
+    console.log(`${basename(path)} ${stats.audioSeconds.toFixed(1)}s rtf=${(totalMs / 1000 / stats.audioSeconds).toFixed(3)} frames=${stats.encoderFrames} tokens=${stats.tokens}: ${text}`);
   }
 }
 unloadParakeet(abi, model);

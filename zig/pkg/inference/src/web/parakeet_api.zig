@@ -42,12 +42,10 @@ pub const Model = struct {
     last: Stats = .{},
 };
 
-/// Timing and size of the last transcription, in the order returned by
-/// `parakeet_last_stats`.
+/// Size of the last transcription, in the order returned by
+/// `parakeet_last_stats`. The module has no host clock, so callers time
+/// `parakeet_transcribe` themselves.
 pub const Stats = struct {
-    features_ms: f64 = 0,
-    encoder_ms: f64 = 0,
-    decode_ms: f64 = 0,
     encoder_frames: f64 = 0,
     tokens: f64 = 0,
     audio_seconds: f64 = 0,
@@ -129,11 +127,8 @@ pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, s
     const config = model.config;
     const samples = try audio.copyOrResample(allocator, pcm, sample_rate, config.sampling_rate);
     defer allocator.free(samples);
-    const platform = @import("antfly_platform");
-    const features_start = platform.time.monotonicNs();
     var features = try features_mod.compute(allocator, config, samples);
     defer features.deinit(allocator);
-    const features_ns = platform.time.monotonicNs() -| features_start;
     var cb = model.compute.computeBackend();
     var transcript = try parakeet_arch.transcribeFeatures(&cb, allocator, config, features.data, features.frames);
     defer transcript.deinit(allocator);
@@ -143,9 +138,6 @@ pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, s
     const text = try model.vocab.decode(allocator, ids);
     defer allocator.free(text);
     model.last = .{
-        .features_ms = @as(f64, @floatFromInt(features_ns)) / 1e6,
-        .encoder_ms = @as(f64, @floatFromInt(transcript.timing.encoder_ns)) / 1e6,
-        .decode_ms = @as(f64, @floatFromInt(transcript.timing.decode_ns)) / 1e6,
         .encoder_frames = @floatFromInt(transcript.timing.encoder_frames),
         .tokens = @floatFromInt(transcript.tokens.len),
         .audio_seconds = @as(f64, @floatFromInt(samples.len)) / @as(f64, @floatFromInt(config.sampling_rate)),
@@ -158,7 +150,7 @@ pub fn transcribe(allocator: std.mem.Allocator, handle: u32, pcm: []const f32, s
 pub fn lastStats(handle: u32, out: []f64) !u32 {
     const model = try get(handle);
     const s = model.last;
-    const values = [_]f64{ s.features_ms, s.encoder_ms, s.decode_ms, s.encoder_frames, s.tokens, s.audio_seconds };
+    const values = [_]f64{ s.encoder_frames, s.tokens, s.audio_seconds };
     if (out.len < values.len) return error.OutputBufferTooSmall;
     @memcpy(out[0..values.len], &values);
     return values.len;

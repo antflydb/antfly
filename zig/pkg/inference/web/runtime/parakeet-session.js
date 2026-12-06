@@ -191,7 +191,8 @@ export async function loadParakeet({ abi, config, processor, tokenizer, weights,
   return { handle, format: isGguf ? 'gguf' : 'safetensors', weightBytes: total, tensorCount: tensors.length };
 }
 
-const STAT_NAMES = ['featuresMs', 'encoderMs', 'decodeMs', 'encoderFrames', 'tokens', 'audioSeconds'];
+// The module has no host clock; time calls on the JavaScript side.
+const STAT_NAMES = ['encoderFrames', 'tokens', 'audioSeconds'];
 
 /** Transcribe mono Float32 PCM. Returns `{ text, stats }`. */
 export function transcribeParakeet(abi, model, pcm, sampleRate) {
@@ -202,6 +203,7 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
   const capacity = Math.max(4096, Math.ceil(pcm.length / sampleRate) * 64);
   const outPtr = abi.alloc(capacity);
   const statsPtr = abi.alloc(8 * STAT_NAMES.length);
+  const start = performance.now();
   try {
     abi.writeArray(Float32Array, pcmPtr, pcm);
     const written = abi.offset(abi.invoke('parakeet_transcribe', [model.handle, pcmPtr, abi.size(pcm.length), sampleRate, outPtr, abi.size(capacity)]));
@@ -209,6 +211,7 @@ export function transcribeParakeet(abi, model, pcm, sampleRate) {
     abi.invoke('parakeet_last_stats', [model.handle, statsPtr, abi.size(STAT_NAMES.length)]);
     const values = abi.readCopy(Float64Array, statsPtr, STAT_NAMES.length);
     const stats = Object.fromEntries(STAT_NAMES.map((name, i) => [name, values[i]]));
+    stats.elapsedMs = performance.now() - start;
     return { text, stats };
   } finally {
     abi.free(statsPtr, 8 * STAT_NAMES.length);
