@@ -1,0 +1,41 @@
+{
+  "fork_revision": "1093adc",
+  "binary_sha256": "c13ce7a06c49a0a398e4769ee23f4a6cc6b3e944411052e56b191fffe0fb0ab1",
+  "host": "Glowworm",
+  "raw_prompt_byte_control": {
+    "case": "invoice",
+    "raw_rows_equal_reference_prompt_bytes": true
+  },
+  "cases": [
+    {
+      "case": "paris-tokens",
+      "answer": "<|channel>thought\n<channel|>Paris",
+      "correct": true,
+      "scope": "ordinary token input"
+    },
+    {
+      "case": "paris",
+      "answer": "<|channel>thought\n<channel|>Paris",
+      "correct": true,
+      "scope": "decoder-only, supplied prompt embeddings"
+    },
+    {
+      "case": "invoice",
+      "answer": "<|channel>thought\n<channel|>The invoice number is 12345.",
+      "correct": true,
+      "scope": "decoder-only, supplied prompt embeddings"
+    },
+    {
+      "case": "forward",
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "correct": true,
+      "scope": "decoder-only, supplied prompt embeddings"
+    },
+    {
+      "case": "reverse",
+      "answer": "<|channel>thought\n<channel|>The four colors in order are:\n\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "correct": true,
+      "scope": "decoder-only, supplied prompt embeddings"
+    }
+  ]
+}
