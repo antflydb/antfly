@@ -7399,7 +7399,7 @@ pub const HostedProvisionedTableReadSource = struct {
     }
 
     fn requireAlgebraicPartialsLocal(self: *HostedProvisionedTableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8) !query_api.QueryResponse {
-        if (self.local_read_source) |local| return (try local.algebraicPartialsGroupLocal(alloc, group_id, table_name, body)) orelse error.TableNotFound;
+        if (self.local_read_source) |local| return local.requireAlgebraicPartialsGroupLocal(alloc, group_id, table_name, body);
         if (comptime control_only_storage_sources) return error.UnsupportedQueryRequest;
         return (try collectProvisionedHostedLocalAlgebraicPartials(null, null, self.replica_root_dir, self.catalog, alloc, group_id, self.visibleRootGeneration(group_id), self.backend_runtime, table_name, body, false)) orelse error.TableNotFound;
     }
@@ -8456,6 +8456,7 @@ pub const HostedProvisionedTableReadSource = struct {
         const routes = (try table_router.resolveGroupRoutes(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids, routePolicyForConsistency(consistency))) orelse return null;
         defer deinitHostedShardRoutes(alloc, routes);
         for (group_ids, routes) |group_id, route| {
+            try checkQueryDeadline(req);
             switch (route) {
                 .local => {
                     const summary = (try (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).preflightQueryGroupLocal(alloc, group_id, table_name, req, consistency, max_work)) orelse return null;
@@ -8475,6 +8476,7 @@ pub const HostedProvisionedTableReadSource = struct {
                 },
             }
         }
+        try checkQueryDeadline(req);
         keep_summary = true;
         return first_summary;
     }
@@ -9161,9 +9163,9 @@ const TextStatsFanoutSlot = struct {
     fields: []const distributed_stats_mod.TextFieldStats = &.{},
     err: ?anyerror = null,
 
-    fn init() TextStatsFanoutSlot {
+    fn init(alloc: std.mem.Allocator) TextStatsFanoutSlot {
         return .{
-            .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
 
@@ -9178,9 +9180,9 @@ const SearchFanoutSlot = struct {
     result: ?db_mod.types.SearchResult = null,
     err: ?anyerror = null,
 
-    fn init() SearchFanoutSlot {
+    fn init(alloc: std.mem.Allocator) SearchFanoutSlot {
         return .{
-            .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
 
@@ -9195,9 +9197,9 @@ const PreflightFanoutSlot = struct {
     summary: ?db_mod.RuntimePreflightSummary = null,
     err: ?anyerror = null,
 
-    fn init() PreflightFanoutSlot {
+    fn init(alloc: std.mem.Allocator) PreflightFanoutSlot {
         return .{
-            .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+            .arena = std.heap.ArenaAllocator.init(alloc),
         };
     }
 
@@ -9210,7 +9212,7 @@ const PreflightFanoutSlot = struct {
 fn initTextStatsFanoutSlots(alloc: std.mem.Allocator, count: usize) ![]TextStatsFanoutSlot {
     const slots = try alloc.alloc(TextStatsFanoutSlot, count);
     errdefer alloc.free(slots);
-    for (slots) |*slot| slot.* = .init();
+    for (slots) |*slot| slot.* = .init(alloc);
     return slots;
 }
 
@@ -9222,7 +9224,7 @@ fn deinitTextStatsFanoutSlots(alloc: std.mem.Allocator, slots: []TextStatsFanout
 fn initSearchFanoutSlots(alloc: std.mem.Allocator, count: usize) ![]SearchFanoutSlot {
     const slots = try alloc.alloc(SearchFanoutSlot, count);
     errdefer alloc.free(slots);
-    for (slots) |*slot| slot.* = .init();
+    for (slots) |*slot| slot.* = .init(alloc);
     return slots;
 }
 
@@ -9234,13 +9236,79 @@ fn deinitSearchFanoutSlots(alloc: std.mem.Allocator, slots: []SearchFanoutSlot) 
 fn initPreflightFanoutSlots(alloc: std.mem.Allocator, count: usize) ![]PreflightFanoutSlot {
     const slots = try alloc.alloc(PreflightFanoutSlot, count);
     errdefer alloc.free(slots);
-    for (slots) |*slot| slot.* = .init();
+    for (slots) |*slot| slot.* = .init(alloc);
     return slots;
 }
 
 fn deinitPreflightFanoutSlots(alloc: std.mem.Allocator, slots: []PreflightFanoutSlot) void {
     for (slots) |*slot| slot.deinit();
     alloc.free(slots);
+}
+
+test "distributed fanout stops after cancellation and drains the current wave" {
+    const Fixture = struct {
+        io: std.Io,
+        ready: std.Io.Event = .unset,
+        calls: std.atomic.Value(usize) = .init(0),
+        active: std.atomic.Value(usize) = .init(0),
+
+        fn routes(_: *anyopaque, a: std.mem.Allocator, ids: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+            const result = try a.alloc(table_router.GroupRoute, ids.len);
+            @memset(result, .local);
+            return result;
+        }
+        fn stats(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8) !?query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            _ = self.active.fetchAdd(1, .monotonic);
+            defer _ = self.active.fetchSub(1, .monotonic);
+            self.ready.set(self.io);
+            try self.io.sleep(.fromSeconds(2), .awake);
+            return error.Timeout;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .limited(4) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fixture = Fixture{ .io = io };
+    var source = ProvisionedTableReadSource{ .replica_root_dir = "", .catalog = undefined, .read_safety_barrier = undefined, .local_read_source = .{ .ptr = &fixture, .vtable = &.{ .query = undefined, .lookup = undefined, .scan = undefined, .text_stats_group_local = Fixture.stats } } };
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } };
+    const router: table_router.HostedGroupRouter = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = undefined, .local_status = undefined, .node_base_uri = undefined, .resolve_group_routes = Fixture.routes } };
+    var hosted = HostedProvisionedTableReadSource.init("unused", catalog, raft_mod.read_gate.alreadyReadSafeBarrier(), router, undefined);
+    hosted.local_read_source = source.local_read_source;
+    const ids: []const u64 = &.{ 1, 2 };
+    inline for (.{ false, true }) |remote_coordinator| {
+        fixture.ready = .unset;
+        fixture.calls.store(0, .release);
+        var query = if (remote_coordinator)
+            try io.concurrent(collectHostedSearchRequestTextStatsParallel, .{ &hosted, std.testing.allocator, io, @as(usize, 1), ids, @as([]const u8, "docs"), @as([]const u8, "{}"), db_mod.types.SearchRequest{}, raft_mod.ReadConsistency.stale })
+        else
+            try io.concurrent(collectProvisionedSearchRequestTextStatsParallel, .{ &source, std.testing.allocator, io, @as(usize, 1), ids, @as([]const u8, "docs"), @as([]const u8, "{}"), db_mod.types.SearchRequest{} });
+        defer _ = query.cancel(io) catch {};
+        try fixture.ready.wait(io);
+        try std.testing.expectError(error.Canceled, query.cancel(io));
+        try std.testing.expectEqual(1, fixture.calls.load(.acquire));
+        try std.testing.expectEqual(0, fixture.active.load(.acquire));
+    }
+}
+
+test "distributed fanout scratch honors the caller quota and releases after refusal" {
+    const Quota = @import("antfly_platform").allocator.reclamation.Quota;
+    var caller = Quota.init(std.testing.allocator, 512 << 10);
+    defer caller.deinit();
+    var request_arena = std.heap.ArenaAllocator.init(caller.allocator());
+    defer request_arena.deinit();
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(request_arena.allocator());
+    const slots = try initSearchFanoutSlots(scratch.allocator(), 2);
+    {
+        defer deinitSearchFanoutSlots(scratch.allocator(), slots);
+        _ = try slots[0].arena.allocator().alloc(u8, 128 << 10);
+        try std.testing.expect(caller.live_bytes > 128 << 10);
+        try std.testing.expectError(error.OutOfMemory, slots[1].arena.allocator().alloc(u8, 512 << 10));
+        try std.testing.expect(caller.limit_exceeded);
+        try std.testing.expectEqual(0, caller.largest_backing_failure);
+    }
+    try std.testing.expectEqual(0, caller.live_bytes);
 }
 
 fn collectProvisionedSearchRequestTextStatsParallel(
@@ -9251,10 +9319,12 @@ fn collectProvisionedSearchRequestTextStatsParallel(
     group_ids: []const u64,
     table_name: []const u8,
     body: []const u8,
+    req: db_mod.types.SearchRequest,
 ) ![]const distributed_stats_mod.TextFieldStats {
     const start_ns = platform_time.monotonicNs();
-    const slots = try initTextStatsFanoutSlots(alloc, group_ids.len);
-    defer deinitTextStatsFanoutSlots(alloc, slots);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
+    const slots = try initTextStatsFanoutSlots(scratch.allocator(), group_ids.len);
+    defer deinitTextStatsFanoutSlots(scratch.allocator(), slots);
 
     const Fiber = struct {
         fn run(
@@ -9287,16 +9357,15 @@ fn collectProvisionedSearchRequestTextStatsParallel(
 
     var start: usize = 0;
     while (start < group_ids.len) : (start += width) {
+        try checkQueryDeadline(req);
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
             group.async(io, Fiber.run, .{ self, &slots[i], group_id, table_name, body });
         }
-        group.await(io) catch {};
-    }
-
-    for (slots) |slot| {
-        if (slot.err) |err| return err;
+        try group.await(io);
+        try checkQueryDeadline(req);
+        for (slots[start..end]) |slot| if (slot.err) |err| return err;
     }
 
     const shard_stats = try alloc.alloc([]const distributed_stats_mod.TextFieldStats, group_ids.len);
@@ -9337,8 +9406,9 @@ fn collectHostedSearchRequestTextStatsParallel(
     const routes = try resolveHostedShardRoutes(self, alloc, group_ids, consistency, .fromRequest(req));
     defer deinitHostedShardRoutes(alloc, routes);
 
-    const slots = try initTextStatsFanoutSlots(alloc, group_ids.len);
-    defer deinitTextStatsFanoutSlots(alloc, slots);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
+    const slots = try initTextStatsFanoutSlots(scratch.allocator(), group_ids.len);
+    defer deinitTextStatsFanoutSlots(scratch.allocator(), slots);
 
     const Fiber = struct {
         fn run(
@@ -9376,16 +9446,15 @@ fn collectHostedSearchRequestTextStatsParallel(
 
     var start: usize = 0;
     while (start < group_ids.len) : (start += width) {
+        try checkQueryDeadline(req);
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
             group.async(io, Fiber.run, .{ self, &slots[i], routes[i], group_id, table_name, body, req });
         }
-        group.await(io) catch {};
-    }
-
-    for (slots) |slot| {
-        if (slot.err) |err| return err;
+        try group.await(io);
+        try checkQueryDeadline(req);
+        for (slots[start..end]) |slot| if (slot.err) |err| return err;
     }
 
     const shard_stats = try alloc.alloc([]const distributed_stats_mod.TextFieldStats, group_ids.len);
@@ -9411,8 +9480,9 @@ fn queryProvisionedAcrossGroupsParallel(
 ) !db_mod.types.SearchResult {
     const start_ns = platform_time.monotonicNs();
     std.debug.assert(req.graph_queries.len == 0);
-    const slots = try initSearchFanoutSlots(alloc, group_ids.len);
-    defer deinitSearchFanoutSlots(alloc, slots);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
+    const slots = try initSearchFanoutSlots(scratch.allocator(), group_ids.len);
+    defer deinitSearchFanoutSlots(scratch.allocator(), slots);
 
     const Fiber = struct {
         fn run(
@@ -9450,13 +9520,15 @@ fn queryProvisionedAcrossGroupsParallel(
 
     var start: usize = 0;
     while (start < group_ids.len) : (start += width) {
+        try checkQueryDeadline(req);
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
             const required_generation = if (required_identity_generations) |generations| generations[i] else null;
             group.async(io, Fiber.run, .{ self, &slots[i], group_id, table_name, shard_req, consistency, required_generation });
         }
-        group.await(io) catch {};
+        try group.await(io);
+        try checkQueryDeadline(req);
         for (slots[start..end], start..end) |slot, i| {
             if (slot.err) |err| return err;
             const result = slot.result orelse return error.InvalidRemoteResponse;
@@ -9475,6 +9547,8 @@ fn queryProvisionedAcrossGroupsParallel(
     const coordinator_paging = distributedCoordinatorPaging(req);
     var merged = try mergeSearchResultsWithTableRuntimeSchema(alloc, self.catalog, table_name, req, shard_results, coordinator_paging.offset, coordinator_paging.limit);
     errdefer merged.deinit();
+    // Hydration allocates from the same budget and only reads the owned merge.
+    for (slots) |*slot| _ = slot.arena.reset(.free_all);
     try attachDistributedIdentityGenerations(alloc, &merged, group_ids, result_identity_generations);
     try hydrateDistributedDocumentWindow(self, alloc, req, table_name, consistency, group_ids, result_identity_generations, null, &merged);
     recordParallelFanout(.query, @intCast(platform_time.monotonicNs() - start_ns));
@@ -9499,8 +9573,9 @@ fn queryHostedAcrossGroupsParallel(
     const routes = try resolveHostedShardRoutes(self, alloc, group_ids, consistency, .fromRequest(req));
     defer deinitHostedShardRoutes(alloc, routes);
 
-    const slots = try initSearchFanoutSlots(alloc, group_ids.len);
-    defer deinitSearchFanoutSlots(alloc, slots);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
+    const slots = try initSearchFanoutSlots(scratch.allocator(), group_ids.len);
+    defer deinitSearchFanoutSlots(scratch.allocator(), slots);
 
     const Fiber = struct {
         fn run(
@@ -9547,13 +9622,15 @@ fn queryHostedAcrossGroupsParallel(
 
     var start: usize = 0;
     while (start < group_ids.len) : (start += width) {
+        try checkQueryDeadline(req);
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
             const required_generation = if (required_identity_generations) |generations| generations[i] else null;
             group.async(io, Fiber.run, .{ self, &slots[i], routes[i], group_id, table_name, shard_req, consistency, required_generation });
         }
-        group.await(io) catch {};
+        try group.await(io);
+        try checkQueryDeadline(req);
         for (slots[start..end], start..end) |slot, i| {
             if (slot.err) |err| return err;
             const result = slot.result orelse return error.InvalidRemoteResponse;
@@ -9572,6 +9649,8 @@ fn queryHostedAcrossGroupsParallel(
     const coordinator_paging = distributedCoordinatorPaging(req);
     var merged = try mergeSearchResultsWithTableRuntimeSchema(alloc, self.catalog, table_name, req, shard_results, coordinator_paging.offset, coordinator_paging.limit);
     errdefer merged.deinit();
+    // Hydration allocates from the same budget and only reads the owned merge.
+    for (slots) |*slot| _ = slot.arena.reset(.free_all);
     try attachDistributedIdentityGenerations(alloc, &merged, group_ids, result_identity_generations);
     try hydrateDistributedDocumentWindow(self, alloc, req, table_name, consistency, group_ids, result_identity_generations, routes, &merged);
     recordParallelFanout(.query, @intCast(platform_time.monotonicNs() - start_ns));
@@ -9867,7 +9946,7 @@ fn canDeferDistributedDocuments(req: db_mod.types.SearchRequest) bool {
 const HydrationOutputAllocator = struct {
     backing: std.mem.Allocator,
     io: std.Io,
-    mutex: std.Io.Mutex = .init,
+    mutex: *std.Io.Mutex,
     fn allocator(self: *@This()) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .resize = resize, .remap = remap, .free = free } };
     }
@@ -9982,7 +10061,10 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
             };
         }
     };
-    var synchronized_output: HydrationOutputAllocator = .{ .backing = alloc, .io = if (attached_io) |io| io.io() else undefined };
+    var allocation_mutex: std.Io.Mutex = .init;
+    var synchronized_output: HydrationOutputAllocator = .{ .backing = alloc, .io = if (attached_io) |io| io.io() else undefined, .mutex = &allocation_mutex };
+    var synchronized_scratch = synchronized_output;
+    synchronized_scratch.backing = @import("antfly_platform").allocator.reclaimingScratch(alloc);
     var merge_scratch = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(alloc));
     defer merge_scratch.deinit();
     var start: usize = 0;
@@ -10001,7 +10083,7 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
             // serially through the caller's allocator rather than multiplying
             // their peak by the fanout width or rejecting a formerly valid read.
             slot.budget = .initWithLimits(.{ .max_retained_state_bytes = 64 * 1024 * 1024 });
-            slot.tracked = .{ .backing = if (width > 1) std.heap.page_allocator else @import("antfly_platform").allocator.reclaimingScratch(alloc), .budget = if (width > 1) &slot.budget else null };
+            slot.tracked = .{ .backing = if (width > 1) synchronized_scratch.allocator() else @import("antfly_platform").allocator.reclaimingScratch(alloc), .budget = if (width > 1) &slot.budget else null };
             slot.arena = .init(slot.tracked.allocator());
             if (width <= 1) {
                 slot.output_allocator = alloc;
@@ -10031,7 +10113,7 @@ fn hydrateDistributedDocumentWindow(source: anytype, alloc: std.mem.Allocator, r
             var group: std.Io.Group = .init;
             const io = attached_io.?.io();
             for (slots[0..count]) |*slot| group.async(io, Slot.run, .{ slot, source, req, table_name, consistency, generations, routes });
-            group.await(io) catch {};
+            try group.await(io);
         } else for (slots[0..count]) |*slot| slot.run(source, req, table_name, consistency, generations, routes);
         // No partial page can reach egress: callers own the result errdefer.
         // First consume successful pages and retire their arenas. Retry cap
@@ -10319,8 +10401,9 @@ fn preflightProvisionedGroupsParallel(
     max_work: u32,
 ) !?db_mod.RuntimePreflightSummary {
     const start_ns = platform_time.monotonicNs();
-    const slots = try initPreflightFanoutSlots(alloc, group_ids.len);
-    defer deinitPreflightFanoutSlots(alloc, slots);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
+    const slots = try initPreflightFanoutSlots(scratch.allocator(), group_ids.len);
+    defer deinitPreflightFanoutSlots(scratch.allocator(), slots);
 
     const Fiber = struct {
         fn run(
@@ -10350,16 +10433,15 @@ fn preflightProvisionedGroupsParallel(
 
     var start: usize = 0;
     while (start < group_ids.len) : (start += width) {
+        try checkQueryDeadline(req);
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
             group.async(io, Fiber.run, .{ self, &slots[i], group_id, table_name, &req, consistency, max_work });
         }
-        group.await(io) catch {};
-    }
-
-    for (slots) |slot| {
-        if (slot.err) |err| return err;
+        try group.await(io);
+        try checkQueryDeadline(req);
+        for (slots[start..end]) |slot| if (slot.err) |err| return err;
     }
 
     var merged = try cloneRuntimePreflightSummary(alloc, slots[0].summary.?);
@@ -10386,8 +10468,9 @@ fn preflightHostedGroupsParallel(
     const routes = (try table_router.resolveGroupRoutes(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids, routePolicyForConsistency(consistency))) orelse return null;
     defer deinitHostedShardRoutes(alloc, routes);
 
-    const slots = try initPreflightFanoutSlots(alloc, group_ids.len);
-    defer deinitPreflightFanoutSlots(alloc, slots);
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
+    const slots = try initPreflightFanoutSlots(scratch.allocator(), group_ids.len);
+    defer deinitPreflightFanoutSlots(scratch.allocator(), slots);
 
     const Fiber = struct {
         fn run(
@@ -10432,16 +10515,15 @@ fn preflightHostedGroupsParallel(
 
     var start: usize = 0;
     while (start < group_ids.len) : (start += width) {
+        try checkQueryDeadline(req);
         const end = @min(start + width, group_ids.len);
         var group: std.Io.Group = .init;
         for (group_ids[start..end], start..end) |group_id, i| {
             group.async(io, Fiber.run, .{ self, &slots[i], routes[i], group_id, table_name, &req, consistency, max_work });
         }
-        group.await(io) catch {};
-    }
-
-    for (slots) |slot| {
-        if (slot.err) |err| return err;
+        try group.await(io);
+        try checkQueryDeadline(req);
+        for (slots[start..end]) |slot| if (slot.err) |err| return err;
     }
 
     var merged = try cloneRuntimePreflightSummary(alloc, slots[0].summary.?);
@@ -13570,8 +13652,9 @@ fn preflightProvisionedGroups(
 ) !?db_mod.RuntimePreflightSummary {
     try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
     var first_summary: ?db_mod.RuntimePreflightSummary = null;
-    errdefer if (first_summary) |*summary| summary.deinit(alloc);
+    defer if (first_summary) |*summary| summary.deinit(alloc);
     for (group_ids) |group_id| {
+        try checkQueryDeadline(req);
         const summary = (try self.groupLocalSource().preflightQueryGroupLocal(
             alloc,
             group_id,
@@ -13586,7 +13669,26 @@ fn preflightProvisionedGroups(
             try mergeRuntimePreflightSummary(alloc, &first_summary.?, summary);
         }
     }
-    return first_summary;
+    try checkQueryDeadline(req);
+    const result = first_summary;
+    first_summary = null;
+    return result;
+}
+
+test "distributed preflight releases the first summary when the next shard declines" {
+    const Fixture = struct {
+        fn preflight(_: *anyopaque, alloc: std.mem.Allocator, group: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, _: u32) !?db_mod.RuntimePreflightSummary {
+            if (group == 2) return null;
+            return try cloneRuntimePreflightSummary(alloc, .{ .result_refs = &.{"owned"} });
+        }
+    };
+    var source: ProvisionedTableReadSource = .{
+        .replica_root_dir = "",
+        .catalog = SingleGroupReadTestCatalog.iface(),
+        .read_safety_barrier = undefined,
+        .local_read_source = .{ .ptr = undefined, .vtable = &.{ .query = undefined, .lookup = undefined, .scan = undefined, .preflight_query_group_local = Fixture.preflight } },
+    };
+    try std.testing.expect(try preflightProvisionedGroups(&source, std.testing.allocator, &.{ 1, 2 }, "docs", .{}, .stale, 1) == null);
 }
 
 fn queryHostedLocal(
@@ -14597,6 +14699,7 @@ fn applyProvisionedQueryAggregations(
     const shard_generations = try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, result.*);
     defer alloc.free(shard_generations);
     if (try tryApplyProvisionedAlgebraicDistributedAggregations(self, alloc, group_ids, table_name, aggregation_req, meta, shard_generations)) return;
+    try checkQueryDeadline(aggregation_req);
 
     var text_analysis = try loadTableAggregationTextAnalysis(alloc, self.catalog, table_name, aggregationFullTextIndexName(aggregation_req));
     defer introducer_mod.freeTextAnalysisConfig(alloc, text_analysis);
@@ -14694,7 +14797,7 @@ fn tryApplyProvisionedAlgebraicDistributedAggregations(
     var primary_results = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, primary_count);
     defer if (primary_results.len > 0) alloc.free(primary_results);
     var primary_filled: usize = 0;
-    errdefer {
+    defer {
         for (primary_results[0..primary_filled]) |*result| result.deinit(alloc);
     }
     var pipeline_requests = try alloc.alloc(db_mod.aggregations.SearchAggregationRequest, pipeline_count);
@@ -14756,6 +14859,7 @@ fn collectProvisionedAlgebraicDistributedPartials(
     captured_first_db: ?*db_mod.DB,
     required_identity_generations: ?[]const ?u64,
 ) !?db_mod.algebraic.distributed.MergeSet {
+    try checkQueryDeadline(req);
     try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
     if (searchRequestHasResolvedDocFilter(req)) return null;
     try validateRequiredIdentityGenerations(group_ids.len, required_identity_generations);
@@ -14766,6 +14870,7 @@ fn collectProvisionedAlgebraicDistributedPartials(
     }
 
     for (group_ids, 0..) |group_id, group_index| {
+        try checkQueryDeadline(req);
         var group_req = req;
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[group_index].?;
         const body = try withNativeCutEnvelope(alloc, group_req, try encodeAlgebraicPartialsRequestWithProgramAtGeneration(alloc, group_req.index_name orelse selected_index_name, group_req.identity_read_generation, access_paths, &.{}, tensor_program));
@@ -14793,12 +14898,16 @@ fn collectProvisionedAlgebraicDistributedPartials(
         var parsed = try parseAlgebraicPartialsRequest(alloc, body);
         defer parsed.deinit(alloc);
         const shard_partials = collectAlgebraicPartialsFromDbForRequest(alloc, db, parsed) catch |err| switch (err) {
-            error.HllCardinalityUnavailable => return null,
+            error.HllCardinalityUnavailable, error.UnsupportedQueryRequest => {
+                try checkQueryDeadline(req);
+                return null;
+            },
             else => return err,
         };
         try db_mod.algebraic.distributed.appendOwnedPartials(alloc, &partials, shard_partials);
     }
 
+    try checkQueryDeadline(req);
     return try db_mod.algebraic.distributed.mergePartialsAlloc(alloc, partials.items);
 }
 
@@ -14839,6 +14948,7 @@ fn applyHostedProvisionedQueryAggregations(
     const shard_generations = try distributedIdentityGenerationsForGroupsAlloc(alloc, group_ids, result.*);
     defer alloc.free(shard_generations);
     if (try tryApplyHostedAlgebraicDistributedAggregations(self, alloc, group_ids, table_name, aggregation_req, meta, consistency, shard_generations)) return;
+    try checkQueryDeadline(aggregation_req);
 
     var text_analysis = try loadTableAggregationTextAnalysis(alloc, self.catalog, table_name, aggregationFullTextIndexName(aggregation_req));
     defer introducer_mod.freeTextAnalysisConfig(alloc, text_analysis);
@@ -14968,7 +15078,7 @@ fn tryApplyHostedAlgebraicDistributedAggregations(
 }
 
 fn applyHostedAlgebraicDistributedAggregationsWithPlanner(
-    self: *HostedProvisionedTableReadSource,
+    self: anytype,
     alloc: std.mem.Allocator,
     group_ids: []const u64,
     table_name: []const u8,
@@ -14991,7 +15101,7 @@ fn applyHostedAlgebraicDistributedAggregationsWithPlanner(
     var primary_results = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, primary_count);
     defer if (primary_results.len > 0) alloc.free(primary_results);
     var primary_filled: usize = 0;
-    errdefer {
+    defer {
         for (primary_results[0..primary_filled]) |*result| result.deinit(alloc);
     }
     var pipeline_requests = try alloc.alloc(db_mod.aggregations.SearchAggregationRequest, pipeline_count);
@@ -15863,7 +15973,7 @@ fn catalogAlgebraicConfigJsonAlloc(
 }
 
 fn collectHostedAlgebraicDistributedPartials(
-    self: *HostedProvisionedTableReadSource,
+    self: anytype,
     alloc: std.mem.Allocator,
     group_ids: []const u64,
     table_name: []const u8,
@@ -15874,6 +15984,7 @@ fn collectHostedAlgebraicDistributedPartials(
     consistency: raft_mod.ReadConsistency,
     required_identity_generations: ?[]const ?u64,
 ) !?db_mod.algebraic.distributed.MergeSet {
+    try checkQueryDeadline(req);
     try tableReadsValidateDocIdentityReadyForMultiGroup(alloc, self.catalog, table_name, group_ids.len);
     if (searchRequestHasResolvedDocFilter(req)) return null;
     try validateRequiredIdentityGenerations(group_ids.len, required_identity_generations);
@@ -15886,6 +15997,7 @@ fn collectHostedAlgebraicDistributedPartials(
     const routes = (try table_router.resolveGroupRoutes(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids, routePolicyForConsistency(consistency))) orelse return null;
     defer deinitHostedShardRoutes(alloc, routes);
     for (group_ids, 0..) |group_id, group_index| {
+        try checkQueryDeadline(req);
         var group_req = req;
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[group_index].?;
         const body = try withNativeCutEnvelope(alloc, group_req, try encodeAlgebraicPartialsRequestWithProgramAtGeneration(alloc, group_req.index_name orelse selected_index_name, group_req.identity_read_generation, access_paths, &.{}, tensor_program));
@@ -15893,12 +16005,18 @@ fn collectHostedAlgebraicDistributedPartials(
         const route = routes[group_index];
         const shard_partials = switch (route) {
             .local => blk: {
-                var response = self.requireAlgebraicPartialsLocal(alloc, group_id, table_name, body) catch return null;
+                var response = self.requireAlgebraicPartialsLocal(alloc, group_id, table_name, body) catch |err| {
+                    try checkPartialFallback(group_req, err);
+                    return null;
+                };
                 defer response.deinit(alloc);
                 break :blk try parseAlgebraicPartialsResponse(alloc, response.json);
             },
             .remote => |remote| blk: {
-                var response = (algebraicPartialsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, group_req) catch return null) orelse return null;
+                var response = (algebraicPartialsRemote(self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, body, group_req) catch |err| {
+                    try checkPartialFallback(group_req, err);
+                    return null;
+                }) orelse return null;
                 defer response.deinit(alloc);
                 break :blk try parseAlgebraicPartialsResponse(alloc, response.json);
             },
@@ -15906,7 +16024,25 @@ fn collectHostedAlgebraicDistributedPartials(
         try db_mod.algebraic.distributed.appendOwnedPartials(alloc, &partials, shard_partials);
     }
 
+    try checkQueryDeadline(req);
     return try db_mod.algebraic.distributed.mergePartialsAlloc(alloc, partials.items);
+}
+
+/// A shard can decline an optional plan. An expired request or an error
+/// materializing its response must reach the coordinator unchanged.
+fn checkPartialFallback(req: db_mod.types.SearchRequest, err: anyerror) !void {
+    try checkQueryDeadline(req);
+    switch (err) {
+        error.UnsupportedQueryRequest, error.HllCardinalityUnavailable => {},
+        else => return err,
+    }
+}
+
+test "distributed partial fallback preserves terminal errors" {
+    try checkPartialFallback(.{}, error.HllCardinalityUnavailable);
+    inline for (.{ error.OutOfMemory, error.Timeout, error.Cancelled, error.TopologyChanged }) |cause|
+        try std.testing.expectError(cause, checkPartialFallback(.{}, cause));
+    try std.testing.expectError(error.Timeout, checkPartialFallback(.{ .execution_deadline_ns = 0 }, error.UnsupportedQueryRequest));
 }
 
 fn queryNeedsDistributedTextStats(req: db_mod.types.SearchRequest) bool {
@@ -16774,6 +16910,7 @@ fn collectProvisionedSearchRequestTextStats(
             alloc.free(shard_stats);
         }
         for (group_ids, generations, 0..) |group_id, generation, i| {
+            try checkQueryDeadline(req);
             var group_req = req;
             group_req.identity_read_generation = generation.?;
             const body = try encodeQueryTextStatsRequest(alloc, group_req);
@@ -16788,6 +16925,7 @@ fn collectProvisionedSearchRequestTextStats(
             shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
             initialized += 1;
         }
+        try checkQueryDeadline(req);
         return try mergeDistributedTextStats(alloc, shard_stats[0..initialized]);
     }
     const body = try encodeQueryTextStatsRequest(alloc, req);
@@ -16796,7 +16934,7 @@ fn collectProvisionedSearchRequestTextStats(
     const plan = planFanout(.text_stats, self.io_impl, group_ids.len);
     recordFanoutPlan(.text_stats, plan);
     if (plan.parallel) {
-        return try collectProvisionedSearchRequestTextStatsParallel(self, alloc, self.io_impl.?.io(), plan.width, group_ids, table_name, body);
+        return try collectProvisionedSearchRequestTextStatsParallel(self, alloc, self.io_impl.?.io(), plan.width, group_ids, table_name, body, req);
     }
     if (plan.reason == .no_io) recordParallelFanoutFallback(.text_stats);
 
@@ -16808,12 +16946,14 @@ fn collectProvisionedSearchRequestTextStats(
     }
 
     for (group_ids, 0..) |group_id, i| {
+        try checkQueryDeadline(req);
         var response = (try self.groupLocalSource().textStatsGroupLocal(alloc, group_id, table_name, body)) orelse return error.TableNotFound;
         defer response.deinit(alloc);
         shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
         initialized += 1;
     }
 
+    try checkQueryDeadline(req);
     return try mergeDistributedTextStats(alloc, shard_stats[0..initialized]);
 }
 
@@ -16839,6 +16979,7 @@ fn collectHostedSearchRequestTextStats(
             alloc.free(shard_stats);
         }
         for (group_ids, generations, 0..) |group_id, generation, i| {
+            try checkQueryDeadline(req);
             var group_req = req;
             group_req.identity_read_generation = generation.?;
             const body = try encodeQueryTextStatsRequest(alloc, group_req);
@@ -16857,6 +16998,7 @@ fn collectHostedSearchRequestTextStats(
             shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
             initialized += 1;
         }
+        try checkQueryDeadline(req);
         return try mergeDistributedTextStats(alloc, shard_stats[0..initialized]);
     }
     const body = try encodeQueryTextStatsRequest(alloc, req);
@@ -16879,6 +17021,7 @@ fn collectHostedSearchRequestTextStats(
     }
 
     for (group_ids, 0..) |group_id, i| {
+        try checkQueryDeadline(req);
         const route = routes[i];
         var response = switch (route) {
             .local => (try self.groupLocalSource().textStatsGroupLocal(alloc, group_id, table_name, body)) orelse return error.TableNotFound,
@@ -16889,6 +17032,7 @@ fn collectHostedSearchRequestTextStats(
         initialized += 1;
     }
 
+    try checkQueryDeadline(req);
     return try mergeDistributedTextStats(alloc, shard_stats[0..initialized]);
 }
 
@@ -16920,6 +17064,7 @@ fn collectProvisionedAggregationTextStats(
         alloc.free(shard_stats);
     }
     for (group_ids, 0..) |group_id, i| {
+        try checkQueryDeadline(req);
         var group_req = req;
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[i].?;
         const body = try encodeExplicitTextStatsRequestForSearchRequest(alloc, field_requests, group_req);
@@ -16929,6 +17074,7 @@ fn collectProvisionedAggregationTextStats(
         shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
         initialized += 1;
     }
+    try checkQueryDeadline(req);
     return try mergeDistributedTextStats(alloc, shard_stats[0..initialized]);
 }
 
@@ -16960,6 +17106,7 @@ fn collectProvisionedAggregationBackgroundTextStats(
         alloc.free(shard_stats);
     }
     for (group_ids, 0..) |group_id, i| {
+        try checkQueryDeadline(req);
         var group_req = req;
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[i].?;
         const body = try encodeBackgroundTextStatsRequestForSearchRequest(alloc, field_requests, group_req);
@@ -16969,6 +17116,7 @@ fn collectProvisionedAggregationBackgroundTextStats(
         shard_stats[i] = try parseBackgroundTextStatsResponse(alloc, response.json);
         initialized += 1;
     }
+    try checkQueryDeadline(req);
     return try mergeDistributedBackgroundTextStats(alloc, shard_stats[0..initialized]);
 }
 
@@ -17003,6 +17151,7 @@ fn collectHostedAggregationTextStats(
     const routes = (try table_router.resolveGroupRoutes(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids, routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
     defer deinitHostedShardRoutes(alloc, routes);
     for (group_ids, 0..) |group_id, i| {
+        try checkQueryDeadline(req);
         var group_req = req;
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[i].?;
         const body = try encodeExplicitTextStatsRequestForSearchRequest(alloc, field_requests, group_req);
@@ -17016,6 +17165,7 @@ fn collectHostedAggregationTextStats(
         shard_stats[i] = try parseTextStatsResponse(alloc, response.json);
         initialized += 1;
     }
+    try checkQueryDeadline(req);
     return try mergeDistributedTextStats(alloc, shard_stats[0..initialized]);
 }
 
@@ -17050,6 +17200,7 @@ fn collectHostedAggregationBackgroundTextStats(
     const routes = (try table_router.resolveGroupRoutes(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids, routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
     defer deinitHostedShardRoutes(alloc, routes);
     for (group_ids, 0..) |group_id, i| {
+        try checkQueryDeadline(req);
         var group_req = req;
         if (required_identity_generations) |generations| group_req.identity_read_generation = generations[i].?;
         const body = try encodeBackgroundTextStatsRequestForSearchRequest(alloc, field_requests, group_req);
@@ -17063,6 +17214,7 @@ fn collectHostedAggregationBackgroundTextStats(
         shard_stats[i] = try parseBackgroundTextStatsResponse(alloc, response.json);
         initialized += 1;
     }
+    try checkQueryDeadline(req);
     return try mergeDistributedBackgroundTextStats(alloc, shard_stats[0..initialized]);
 }
 
@@ -29634,6 +29786,56 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(builtin.is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "hosted mixed algebraic fallback releases finished results and preserves terminal shard errors" {
+            const Fixture = struct {
+                catalog: table_catalog.CatalogSource = undefined,
+                router: table_router.HostedGroupRouter = undefined,
+                calls: usize = 0,
+                cause: anyerror = error.HllCardinalityUnavailable,
+                cancel_on_failure: bool = false,
+                stopped: std.atomic.Value(bool) = .init(false),
+
+                fn routes(_: *anyopaque, a: std.mem.Allocator, ids: []const u64, _: table_router.RoutePolicy, _: table_router.RouteBudget) !?[]table_router.GroupRoute {
+                    const result = try a.alloc(table_router.GroupRoute, ids.len);
+                    @memset(result, .local);
+                    return result;
+                }
+                fn internalExecutor(_: *@This()) http_common.RequestExecutor {
+                    unreachable;
+                }
+                fn requireAlgebraicPartialsLocal(self: *@This(), a: std.mem.Allocator, _: u64, _: []const u8, _: []const u8) !query_api.QueryResponse {
+                    self.calls += 1;
+                    if (self.calls == 1) return .{ .json = try a.dupe(u8, "{\"partials\":[]}") };
+                    self.stopped.store(self.cancel_on_failure, .release);
+                    return self.cause;
+                }
+            };
+            const a = std.testing.allocator;
+            var fixture: Fixture = .{};
+            fixture.catalog = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined } };
+            fixture.router = .{ .ptr = &fixture, .vtable = &.{ .local_node_id = undefined, .local_status = undefined, .node_base_uri = undefined, .resolve_group_routes = Fixture.routes } };
+            var index = try db_mod.algebraic.index.Index.open(a, "alg",
+                \\{"version":1,"table":"docs","group_fields":[{"name":"customer","path":"customer","type":"keyword"}],"materializations":[{"name":"count_by_customer","op":"count","group_by":["customer"]}]}
+            );
+            defer index.close();
+            const requests = [_]db_mod.aggregations.SearchAggregationRequest{
+                .{ .name = "by_customer", .type = "terms", .field = "customer" },
+                .{ .name = "customers", .type = "cardinality", .field = "customer", .cardinality_mode = .auto },
+            };
+            const req: db_mod.types.SearchRequest = .{ .cancellation = db_mod.types.CancellationToken.fromAtomic(&fixture.stopped) };
+            for ([_]?anyerror{ null, error.OutOfMemory, error.Cancelled }) |expected| {
+                fixture.calls = 0;
+                fixture.cause = if (expected != null and expected.? == error.OutOfMemory) error.OutOfMemory else error.HllCardinalityUnavailable;
+                fixture.cancel_on_failure = expected != null and expected.? == error.Cancelled;
+                var meta: query_api.QueryResponseMeta = .{};
+                defer meta.deinit(a);
+                const planned = applyHostedAlgebraicDistributedAggregationsWithPlanner(&fixture, a, &.{1}, "docs", req, "alg", &.{}, &requests, &meta, .stale, &index, null);
+                if (expected) |cause| try std.testing.expectError(cause, planned) else try std.testing.expect(!try planned);
+                try std.testing.expectEqual(2, fixture.calls);
+                try std.testing.expectEqual(0, meta.aggregation_results.len);
+            }
+        }
+
         test "generation handoff receipt local forwarding certifies the strict read index before admission" {
             const certify = ProvisionedTableReadSource.certifiedHandoffReceipt;
             const receipt: db_mod.types.LookupOptions = .{ .relational_topology_json = "{\"mode\":\"generation_handoff_install\"}" };
@@ -38170,7 +38372,7 @@ fn temporalAttemptDeclined(meta: *query_api.QueryResponseMeta) bool {
 
 fn temporalOwnerFallbackError(err: anyerror) bool {
     return switch (err) {
-        error.UnsupportedQueryRequest, error.InvalidQueryRequest, error.UnexpectedHttpStatus, error.QueryCandidateBudgetExceeded, error.AlgebraicResultBucketLimit => true,
+        error.UnsupportedQueryRequest, error.QueryCandidateBudgetExceeded, error.AlgebraicResultBucketLimit => true,
         else => false,
     };
 }
@@ -38181,7 +38383,7 @@ fn temporalOwnerErrorDeclined(meta: *query_api.QueryResponseMeta, err: anyerror)
     return false;
 }
 
-fn runTemporalOwnerWindow(self: anytype, slots: []TemporalOwnerSlot, group_ids: []const u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, generations: ?[]const ?u64, io: ?std.Io) void {
+fn runTemporalOwnerWindow(self: anytype, slots: []TemporalOwnerSlot, group_ids: []const u64, table_name: []const u8, req: db_mod.types.SearchRequest, consistency: raft_mod.ReadConsistency, generations: ?[]const ?u64, io: ?std.Io) !void {
     const Source = @TypeOf(self);
     const Fiber = struct {
         fn run(source: Source, slot: *TemporalOwnerSlot, group_id: u64, name: []const u8, request: db_mod.types.SearchRequest, read_consistency: raft_mod.ReadConsistency) void {
@@ -38202,7 +38404,7 @@ fn runTemporalOwnerWindow(self: anytype, slots: []TemporalOwnerSlot, group_ids: 
         if (generations) |items| group_req.identity_read_generation = items[i].?;
         if (io) |backend| group.async(backend, Fiber.run, .{ self, slot, group_ids[i], table_name, group_req, consistency }) else Fiber.run(self, slot, group_ids[i], table_name, group_req, consistency);
     }
-    if (io) |backend| group.await(backend) catch {};
+    if (io) |backend| try group.await(backend);
 }
 
 fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, group_ids: []const u64, table_name: []const u8, req: db_mod.types.SearchRequest, meta: *query_api.QueryResponseMeta, consistency: raft_mod.ReadConsistency, generations: ?[]const ?u64) !bool {
@@ -38229,6 +38431,7 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
     meta.aggregation_execution = @tagName(local_query_contract.TemporalDecline.scan_temporal_owner_unavailable);
     const shards = try a.alloc(local_query_contract.TemporalShard, group_ids.len);
     var transfer = local_query_contract.TemporalTransferBudget{};
+    var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
     const io_impl: ?FanoutIo = if (@hasField(@typeInfo(@TypeOf(self)).pointer.child, "io_impl")) self.io_impl else null;
     const fanout = planFanout(.query, io_impl, group_ids.len);
     // Keep at most one bounded fanout window of transport buffers alive. Parsed
@@ -38239,9 +38442,9 @@ fn tryApplyTemporalOwnerAggregations(self: anytype, alloc: std.mem.Allocator, gr
         const end = @min(start + fanout.width, group_ids.len);
         const slots = try alloc.alloc(TemporalOwnerSlot, end - start);
         defer alloc.free(slots);
-        for (slots) |*slot| slot.* = .{ .arena = .init(alloc) };
+        for (slots) |*slot| slot.* = .{ .arena = .init(scratch.allocator()) };
         defer for (slots) |*slot| slot.arena.deinit();
-        runTemporalOwnerWindow(self, slots, group_ids[start..end], table_name, req, consistency, if (generations) |items| items[start..end] else null, if (fanout.parallel) io_impl.?.io() else null);
+        try runTemporalOwnerWindow(self, slots, group_ids[start..end], table_name, req, consistency, if (generations) |items| items[start..end] else null, if (fanout.parallel) io_impl.?.io() else null);
         // Prefer cancellation/deadline errors over optimization declines.
         try local_query_contract.checkQueryDeadline(req);
         for (slots) |slot| if (slot.err) |err| {
@@ -38328,9 +38531,15 @@ test "time series temporal owner fanout bounds waves and joins failures" {
     defer threaded.deinit();
     const Fixture = struct {
         io: std.Io,
+        blocking: bool = false,
+        ready: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
         active: std.atomic.Value(u32) = .init(0),
         peak: std.atomic.Value(u32) = .init(0),
         calls: std.atomic.Value(u32) = .init(0),
+        fn window(self: *@This(), slot: *TemporalOwnerSlot) !void {
+            try runTemporalOwnerWindow(self, @as(*[1]TemporalOwnerSlot, slot), &.{1}, "readings", .{}, .stale, null, self.io);
+        }
         fn groupLocalSource(self: *@This()) *@This() {
             return self;
         }
@@ -38339,7 +38548,10 @@ test "time series temporal owner fanout bounds waves and joins failures" {
             defer _ = self.active.fetchSub(1, .acq_rel);
             _ = self.peak.fetchMax(live, .monotonic);
             _ = self.calls.fetchAdd(1, .monotonic);
-            try self.io.sleep(.fromMilliseconds(20), .awake);
+            if (self.blocking) {
+                self.ready.set(self.io);
+                try self.release.wait(self.io);
+            } else try self.io.sleep(.fromMilliseconds(20), .awake);
             if (owner == 3) return error.Timeout;
             return .{ .json = try std.fmt.allocPrint(alloc, "{d}", .{owner}) };
         }
@@ -38348,13 +38560,22 @@ test "time series temporal owner fanout bounds waves and joins failures" {
     var slots: [4]TemporalOwnerSlot = undefined;
     for (&slots) |*slot| slot.* = .{ .arena = .init(a) };
     defer for (&slots) |*slot| slot.arena.deinit();
-    runTemporalOwnerWindow(&fixture, &slots, &.{ 1, 2, 3, 4 }, "readings", .{}, .stale, null, threaded.io());
+    try runTemporalOwnerWindow(&fixture, &slots, &.{ 1, 2, 3, 4 }, "readings", .{}, .stale, null, threaded.io());
     try std.testing.expect(fixture.peak.load(.monotonic) > 1);
     try std.testing.expect(fixture.peak.load(.monotonic) <= 4);
     try std.testing.expectEqual(@as(u32, 0), fixture.active.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 4), fixture.calls.load(.monotonic));
     try std.testing.expectEqual(error.Timeout, slots[2].err.?);
-    try std.testing.expect(!temporalOwnerFallbackError(error.Timeout));
+    fixture.blocking = true;
+    var pending = try fixture.io.concurrent(Fixture.window, .{ &fixture, &slots[0] });
+    defer {
+        fixture.release.set(fixture.io);
+        _ = pending.cancel(fixture.io) catch {};
+    }
+    try fixture.ready.wait(fixture.io);
+    try std.testing.expectError(error.Canceled, pending.cancel(fixture.io));
+    try std.testing.expectEqual(@as(u32, 0), fixture.active.load(.acquire));
+    inline for (.{ error.Timeout, error.Canceled, error.OutOfMemory, error.UnexpectedHttpStatus, error.InvalidQueryRequest }) |err| try std.testing.expect(!temporalOwnerFallbackError(err));
     try std.testing.expect(temporalOwnerFallbackError(error.QueryCandidateBudgetExceeded));
     var meta = query_api.QueryResponseMeta{};
     try std.testing.expect(!temporalAttemptDeclined(&meta));

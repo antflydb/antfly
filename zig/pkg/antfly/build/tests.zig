@@ -6795,6 +6795,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "privacy standalone progress retains routing and join planning generations",
             "privacy standalone compact bindings refresh on policy publication and survive progress",
             "standalone metadata admission observes cancellation",
+            "standalone lifecycle read cancels",
             "standalone.runtime.test.system catalog",
             "catalog.domain.",
             "standalone runtime local generator accepts media url data uris",

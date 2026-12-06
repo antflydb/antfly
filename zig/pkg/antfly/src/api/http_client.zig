@@ -2393,7 +2393,16 @@ pub const ApiHttpClient = struct {
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
-            408 => return error.Timeout,
+            // Older servers used this diagnostic for both unsupported and invalid partial plans.
+            400 => return if (std.mem.eql(u8, resp.body, "invalid algebraic partials request")) error.UnsupportedQueryRequest else error.InvalidQueryRequest,
+            // The group handler returns this exact body for a missing table.
+            // A peer without the optional route returns its router-level 404.
+            404 => return if (std.mem.eql(u8, resp.body, "not found")) error.TableNotFound else error.UnsupportedQueryRequest,
+            405, 501 => return error.UnsupportedQueryRequest,
+            422 => return if (std.mem.eql(u8, resp.body, "query candidate budget exceeded")) error.QueryCandidateBudgetExceeded else error.InvalidQueryRequest,
+            408 => return if (std.mem.eql(u8, resp.body, "request canceled")) error.Canceled else error.Timeout,
+            504 => return error.Timeout,
+            500 => return if (std.mem.eql(u8, resp.body, "OutOfMemory")) error.OutOfMemory else error.UnexpectedHttpStatus,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
@@ -6604,6 +6613,22 @@ fn consumerTests() type {
                 try std.testing.expectError(failure, client.fetchGroupQuery(base_uri, 7, "docs", "{}"));
                 try std.testing.expectError(failure, client.fetchGroupQueryPreflight(base_uri, 7, "docs", "{}", 0));
                 try std.testing.expectError(failure, client.fetchGroupVectorWorker(base_uri, 7, "docs", "{}"));
+            }
+            inline for (.{
+                .{ 405, "method not allowed", error.UnsupportedQueryRequest },
+                .{ 400, "invalid algebraic partials request", error.UnsupportedQueryRequest },
+                .{ 400, "InvalidArgument", error.InvalidQueryRequest },
+                .{ 422, "query candidate budget exceeded", error.QueryCandidateBudgetExceeded },
+                .{ 404, "not found", error.TableNotFound },
+                .{ 404, "unknown endpoint", error.UnsupportedQueryRequest },
+                .{ 408, "request canceled", error.Canceled },
+                .{ 504, "request deadline exceeded", error.Timeout },
+                .{ 500, "OutOfMemory", error.OutOfMemory },
+                .{ 500, "internal server error", error.UnexpectedHttpStatus },
+            }) |case| {
+                executor.status = case[0];
+                executor.body = case[1];
+                try std.testing.expectError(case[2], client.fetchGroupAlgebraicPartials(base_uri, 7, "docs", "{}"));
             }
             executor.body = "inspection limit exceeded";
             executor.status = 413;

@@ -1525,8 +1525,8 @@ const GraphExpandFanoutSlot = struct {
     result: ?GraphExpandResponse = null,
     err: ?anyerror = null,
 
-    fn init() GraphExpandFanoutSlot {
-        return .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    fn init(alloc: std.mem.Allocator) GraphExpandFanoutSlot {
+        return .{ .arena = std.heap.ArenaAllocator.init(alloc) };
     }
 
     pub fn deinit(self: *GraphExpandFanoutSlot) void {
@@ -1540,8 +1540,8 @@ const GraphHydrateFanoutSlot = struct {
     result: ?GraphHydrateResponse = null,
     err: ?anyerror = null,
 
-    fn init() GraphHydrateFanoutSlot {
-        return .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    fn init(alloc: std.mem.Allocator) GraphHydrateFanoutSlot {
+        return .{ .arena = std.heap.ArenaAllocator.init(alloc) };
     }
 
     pub fn deinit(self: *GraphHydrateFanoutSlot) void {
@@ -1555,8 +1555,8 @@ const GraphEdgesFanoutSlot = struct {
     result: ?GraphEdgesResponse = null,
     err: ?anyerror = null,
 
-    fn init() GraphEdgesFanoutSlot {
-        return .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator) };
+    fn init(alloc: std.mem.Allocator) GraphEdgesFanoutSlot {
+        return .{ .arena = std.heap.ArenaAllocator.init(alloc) };
     }
 
     pub fn deinit(self: *GraphEdgesFanoutSlot) void {
@@ -4148,12 +4148,13 @@ const DistributedEdgeReader = struct {
 
         if (fanout_io) |io| {
             if (plan.parallel) {
+                var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(a);
                 const slots = try a.alloc(GraphEdgesFanoutSlot, plan.width);
                 defer {
                     for (slots) |*slot| slot.deinit();
                     a.free(slots);
                 }
-                for (slots) |*slot| slot.* = .init();
+                for (slots) |*slot| slot.* = .init(scratch.allocator());
 
                 const Fiber = struct {
                     fn run(
@@ -4212,7 +4213,7 @@ const DistributedEdgeReader = struct {
                             remaining_physical_rows,
                         });
                     }
-                    group.await(io) catch {};
+                    try group.await(io);
 
                     // Balanced shards complete concurrently within a fair share
                     // of the remaining request budget. A skewed shard retries
@@ -4272,7 +4273,7 @@ const DistributedEdgeReader = struct {
                     }
                     for (slots[0..wave_len]) |*slot| {
                         slot.deinit();
-                        slot.* = .init();
+                        slot.* = .init(scratch.allocator());
                     }
                 }
                 return SelectedGraphEdges.finish(a, &edges, &ownership);
@@ -6600,8 +6601,9 @@ fn executeDistributedTraverse(
                         break;
                     }
                 }
+                var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
                 const slots = try executeGraphExpandBatchesParallel(
-                    alloc,
+                    scratch.allocator(),
                     io,
                     graph_fanout_plan.width,
                     worker,
@@ -6618,7 +6620,7 @@ fn executeDistributedTraverse(
                     consistency,
                 );
                 recordGraphParallelFanout(.expand, @intCast(platform_time.monotonicNs() - fanout_start_ns));
-                defer deinitGraphExpandFanoutSlots(alloc, slots);
+                defer deinitGraphExpandFanoutSlots(scratch.allocator(), slots);
 
                 for (slots, batch_entries) |slot, batch_entry| {
                     const step_result = slot.result.?;
@@ -9086,7 +9088,7 @@ fn collectGraphExpandBatchEntries(
 fn initGraphExpandFanoutSlots(alloc: std.mem.Allocator, count: usize) ![]GraphExpandFanoutSlot {
     const slots = try alloc.alloc(GraphExpandFanoutSlot, count);
     errdefer alloc.free(slots);
-    for (slots) |*slot| slot.* = .init();
+    for (slots) |*slot| slot.* = .init(alloc);
     return slots;
 }
 
@@ -9179,11 +9181,12 @@ fn executeGraphExpandBatchesParallel(
                 consistency,
             });
         }
-        group.await(io) catch {};
+        try group.await(io);
+        try worker.ensureActive();
+        for (slots[start..end]) |slot| if (slot.err) |err| return err;
     }
 
     for (slots) |slot| {
-        if (slot.err) |err| return err;
         if (slot.result.?.scanned_rows > max_scanned_rows) return error.InvalidGraphExpandResponse;
     }
     return slots;
@@ -9600,12 +9603,13 @@ fn hydrateHitsForKeys(
             entry_index += 1;
         }
 
+        var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
         const slots = try alloc.alloc(GraphHydrateFanoutSlot, entries.len);
         defer {
             for (slots) |*slot| slot.deinit();
             alloc.free(slots);
         }
-        for (slots) |*slot| slot.* = .init();
+        for (slots) |*slot| slot.* = .init(scratch.allocator());
 
         const Fiber = struct {
             fn run(
@@ -9659,7 +9663,9 @@ fn hydrateHitsForKeys(
                 .group_count = end - start,
                 .cancellation = worker.cancellation,
             });
-            group.await(io) catch {};
+            try group.await(io);
+            try worker.ensureActive();
+            for (slots[start..end]) |slot| if (slot.err) |err| return err;
         }
         recordGraphParallelFanout(.hydrate, @intCast(platform_time.monotonicNs() - fanout_start_ns));
         for (slots) |slot| {

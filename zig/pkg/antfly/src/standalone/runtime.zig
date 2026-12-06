@@ -1157,6 +1157,7 @@ const LocalStandaloneMetadata = struct {
                 .sql_relation_boot = catalogSqlRelationBoot,
                 .graph_preparation_read = catalogGraphPreparationRead,
                 .admin_snapshot = catalogAdminSnapshot,
+                .admin_snapshot_with_budget = catalogAdminSnapshotWithBudget,
                 .catalog_identity = catalogIdentity,
                 .export_catalog = exportCatalog,
                 .free_admin_snapshot = catalogFreeAdminSnapshot,
@@ -1164,6 +1165,7 @@ const LocalStandaloneMetadata = struct {
                 .routing_snapshot = catalogRoutingSnapshot,
                 .linearizable_routing_snapshot = catalogRoutingSnapshot,
                 .table_routing_snapshot = catalogTableRoutingSnapshot,
+                .table_routing_snapshot_with_budget = catalogTableRoutingWithBudget,
                 .linearizable_table_routing_snapshot = catalogTableRoutingSnapshot,
                 .owner_readiness = catalogOwnerReadiness,
                 .decision_admission = catalogDecisionAdmission,
@@ -1569,9 +1571,14 @@ const LocalStandaloneMetadata = struct {
     fn getBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, id: u64, request: LifecycleRequest) !?[]u8 {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        try lockAtomicForRequest(&self.mutex, request);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).getBackupCohort(alloc, group_ids.main_metadata_group_id, id);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).getBackupCohort(alloc, group_ids.main_metadata_group_id, id);
+        };
+        errdefer if (value) |bytes| alloc.free(bytes);
+        try request.ensureActive();
+        return value;
     }
 
     const RestorePersistence = antfly.public_api.restore_jobs.ReplicatedPersistence;
@@ -1767,9 +1774,14 @@ const LocalStandaloneMetadata = struct {
     fn listBackupCohorts(ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: LifecycleRequest) ![]@import("antfly_local_sources").storage_docstore.OwnedKVPair {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).listBackupCohorts(alloc, group_ids.main_metadata_group_id, after, limit);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).listBackupCohorts(alloc, group_ids.main_metadata_group_id, after, limit);
+        };
+        errdefer @import("antfly_local_sources").storage_docstore.DocStore.freeResults(alloc, value);
+        try request.ensureActive();
+        return value;
     }
 
     fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: LifecycleRequest) !void {
@@ -1805,35 +1817,54 @@ const LocalStandaloneMetadata = struct {
     fn getRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: LifecycleRequest) !?[]u8 {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        var loaded = (try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStaging(alloc, group_ids.main_metadata_group_id, id)) orelse return null;
-        defer loaded.deinit();
-        return try std.json.Stringify.valueAlloc(alloc, loaded.value, .{});
+        var snapshot = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStaging(alloc, group_ids.main_metadata_group_id, id);
+        };
+        defer if (snapshot) |*loaded| loaded.deinit();
+        try request.ensureActive();
+        const loaded = snapshot orelse return null;
+        const bytes = try std.json.Stringify.valueAlloc(alloc, loaded.value, .{});
+        errdefer alloc.free(bytes);
+        try request.ensureActive();
+        return bytes;
     }
 
     fn getRestoreStagingProgress(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: LifecycleRequest) !?Staging.Progress {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingProgress(alloc, group_ids.main_metadata_group_id, id);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingProgress(alloc, group_ids.main_metadata_group_id, id);
+        };
+
+        try request.ensureActive();
+        return value;
     }
 
     fn getRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, input: Staging.AuthorityRequest, request: LifecycleRequest) !Staging.AuthorityResponse {
         try request.ensureActive();
         try input.validate();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        var result = try self.getRestoreStagingAuthorityLocked(alloc, input);
-        errdefer result.deinit(alloc);
-        // Cancellation may check the current metadata term, acquiring mutex.
-        // Never invoke a caller callback while holding that same mutex.
+        var captured = try self.getRestoreStagingAuthorityLocked(alloc, input, request);
+        defer captured.job.deinit();
+        errdefer captured.response.deinit(alloc);
         try request.ensureActive();
-        return result;
+        if (input.include_plan) captured.response.job_json = try std.json.Stringify.valueAlloc(alloc, captured.job.value, .{});
+        try captured.response.validate(input);
+        try request.ensureActive();
+        return captured.response;
     }
 
-    fn getRestoreStagingAuthorityLocked(self: *LocalStandaloneMetadata, alloc: std.mem.Allocator, input: Staging.AuthorityRequest) !Staging.AuthorityResponse {
-        lockAtomic(&self.mutex);
+    const RestoreAuthoritySnapshot = struct {
+        job: std.json.Parsed(Staging.Job),
+        response: Staging.AuthorityResponse,
+    };
+
+    fn getRestoreStagingAuthorityLocked(self: *LocalStandaloneMetadata, alloc: std.mem.Allocator, input: Staging.AuthorityRequest, request: LifecycleRequest) !RestoreAuthoritySnapshot {
+        try lockAtomicForRequest(&self.mutex, request);
         defer self.mutex.unlock();
         // Native metadata owns a single local placement projection. This is
         // a direct synchronized authority read, not a forwarded bearer proof.
@@ -1842,7 +1873,7 @@ const LocalStandaloneMetadata = struct {
         const group = input.owner_group orelse return error.RestoreStagingScopeChanged;
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
         var job = (try store.loadRestoreStaging(alloc, group_ids.main_metadata_group_id, input.plan_id)) orelse return error.RestoreStagingScopeChanged;
-        defer job.deinit();
+        errdefer job.deinit();
         var authorized = false;
         for (job.value.plan.external_fk_parents) |parent| for (parent.ranges) |range| {
             if (range.group_id != group) continue;
@@ -1865,22 +1896,25 @@ const LocalStandaloneMetadata = struct {
             .progress = try store.loadRestoreStagingProgress(alloc, group_ids.main_metadata_group_id, input.plan_id),
         };
         errdefer result.deinit(alloc);
-        if (input.include_plan) result.job_json = try std.json.Stringify.valueAlloc(alloc, job.value, .{});
         if (input.receipt) |receipt| if (try store.loadRestoreStagingReceipt(alloc, group_ids.main_metadata_group_id, input.plan_id, receipt.state, receipt.owner_group)) |bytes| {
             defer alloc.free(bytes);
             if (bytes.len != 32) return error.InvalidRestoreStaging;
             result.receipt = bytes[0..32].*;
         };
-        try result.validate(input);
-        return result;
+        return .{ .job = job, .response = result };
     }
 
     fn getRestoreStagingReceipt(ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, state: Staging.State, owner: u64, request: LifecycleRequest) !?[]u8 {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        lockAtomic(&self.mutex);
-        defer self.mutex.unlock();
-        return (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingReceipt(alloc, group_ids.main_metadata_group_id, id, state, owner);
+        const value = read: {
+            try lockAtomicForRequest(&self.mutex, request);
+            defer self.mutex.unlock();
+            break :read try (self.lifecycle_store orelse return error.UnsupportedOperation).loadRestoreStagingReceipt(alloc, group_ids.main_metadata_group_id, id, state, owner);
+        };
+        errdefer if (value) |bytes| alloc.free(bytes);
+        try request.ensureActive();
+        return value;
     }
 
     fn applyRestoreStaging(ptr: *anyopaque, alloc: std.mem.Allocator, bytes: []const u8, request: LifecycleRequest) ![]u8 {
@@ -2092,6 +2126,9 @@ const LocalStandaloneMetadata = struct {
 
     fn catalogAdminSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
         return catalogAdminSnapshotWithRequest(ptr, .{});
+    }
+    fn catalogAdminSnapshotWithBudget(ptr: *anyopaque, budget: antfly.public_api.table_catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
+        return catalogAdminSnapshotWithRequest(ptr, .{ .deadline_ns = budget.deadline_ns, .deadline_io = budget.io, .cancellation = budget.cancellation });
     }
     fn catalogAdminSnapshotWithRequest(ptr: *anyopaque, request: LifecycleRequest) !antfly.metadata_api.AdminSnapshot {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
@@ -2368,13 +2405,18 @@ const LocalStandaloneMetadata = struct {
     }
 
     fn catalogTableRoutingSnapshot(ptr: *anyopaque, table_name: []const u8, deadline_ns: ?u64) !antfly.metadata_api.CatalogRoutingSnapshot {
+        return catalogTableRoutingWithBudget(ptr, table_name, .{ .deadline_ns = deadline_ns }, true);
+    }
+
+    fn catalogTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, _: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
-        const budget = antfly.public_api.table_catalog.RoutingBudget{ .deadline_ns = deadline_ns };
+        var locked_budget = budget;
+        locked_budget.cancellation = .none;
         while (true) {
             try budget.checkpoint();
-            const generation = try acquireRoutingGeneration(ptr, .{ .deadline_ns = deadline_ns }, true);
+            const generation = try acquireRoutingGeneration(ptr, budget, true);
             defer generation.release();
-            if (!lockAtomicUntil(&self.mutex, deadline_ns)) return error.CatalogRoutingSnapshotTimeout;
+            try lockRoutingBudget(&self.mutex, budget);
             defer self.mutex.unlock();
             if (self.catalog_durability_failed) return error.MetadataMutationOutcomeUnknown;
             if (generation.indexed.snapshot.value.catalog_revision != self.epoch or self.routing_generation != generation) continue;
@@ -2403,11 +2445,12 @@ const LocalStandaloneMetadata = struct {
                 self.alloc.free(ranges);
             }
             for (refs, 0..) |range, i| {
-                try budget.checkpointIndex(i);
-                ranges[i] = try antfly.metadata.table_manager.cloneRoutingRange(self.alloc, range.*);
+                try locked_budget.checkpointIndex(i);
+                const current = self.manager.ranges.get(range.group_id) orelse return error.InvalidCatalogRecord;
+                ranges[i] = try antfly.metadata.table_manager.cloneRange(self.alloc, current);
                 copied_ranges += 1;
             }
-            try budget.checkpoint();
+            try locked_budget.checkpoint();
             return .{
                 .metadata_group_id = group_ids.main_metadata_group_id,
                 .catalog_revision = self.epoch,
@@ -19537,7 +19580,7 @@ test "system catalog standalone replacement invalidates same-revision routing an
     const replacement = try std.json.Stringify.valueAlloc(alloc, LocalStandaloneMetadata.PersistedCatalog{
         .epoch = epoch,
         .tables = &.{.{ .table_id = 77, .name = "replicated" }},
-        .ranges = &.{.{ .table_id = 77, .group_id = 7001, .start_key = "" }},
+        .ranges = &.{.{ .table_id = 77, .group_id = 7001, .start_key = "", .restore_backup_id = "retained-backup" }},
     }, .{});
     defer alloc.free(replacement);
     try metadata.loadCatalogBytes(replacement);
@@ -19554,6 +19597,7 @@ test "system catalog standalone replacement invalidates same-revision routing an
     var table_cut = try LocalStandaloneMetadata.catalogTableRoutingSnapshot(&metadata, "replicated", null);
     defer LocalStandaloneMetadata.catalogFreeRoutingSnapshot(&metadata, &table_cut);
     try std.testing.expectEqual(@as(usize, 1), table_cut.ranges.len);
+    try std.testing.expectEqualStrings("retained-backup", table_cut.ranges[0].restore_backup_id);
 }
 
 test "system catalog standalone imports main checkpoints and current logical seeds atomically" {
@@ -20773,6 +20817,25 @@ test "privacy standalone progress retains routing and join planning generations"
     }
     try std.testing.expectEqual(@as(?i64, 200), metadata.manager.privacy_work.dueTime(replacement.table_id));
     try std.testing.expectEqualStrings(replacement.indexes_json, metadata.findTableByNameLocked("private").?.indexes_json);
+}
+
+test "standalone lifecycle read cancels while waiting for the metadata lock" {
+    const Cancel = struct {
+        checks: usize = 0,
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            return self.checks == 3;
+        }
+    };
+    var owner: LocalStandaloneMetadata = undefined;
+    owner.mutex = .unlocked;
+    try std.testing.expect(owner.mutex.tryLock());
+    defer owner.mutex.unlock();
+    var cancel: Cancel = .{};
+    const request = LocalStandaloneMetadata.LifecycleRequest{ .cancellation = .{ .ptr = &cancel, .is_cancelled_fn = Cancel.canceled } };
+    try std.testing.expectError(error.Canceled, LocalStandaloneMetadata.getRestoreStagingProgress(&owner, std.testing.allocator, @splat(0), request));
+    try std.testing.expectEqual(3, cancel.checks);
 }
 
 test "standalone metadata admission observes cancellation while queued and after grant" {
