@@ -51,9 +51,7 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
                 const entry = try wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
                 defer a.free(entry.data);
                 if (entry.lsn != lsn) return error.WrongLogSequence;
-                const event = try self.decode(entry.data);
-                const image = self.images.get(event.slot) orelse Image{};
-                try self.images.put(a, event.slot, try apply(image, event));
+                _ = try self.replay(entry.data);
                 self.last_lsn = lsn;
             }
             return self;
@@ -102,7 +100,6 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
 
         fn append(self: *Self, image: Image, event: Event) !void {
             const next = try apply(image, event);
-            const expected = try std.math.add(u64, self.last_lsn, 1);
             if (!self.images.contains(event.slot)) try self.images.ensureUnusedCapacity(self.a, 1);
             var frame: Frame = undefined;
             @memcpy(frame[0..4], "QPX1");
@@ -117,11 +114,27 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             std.mem.writeInt(u32, frame[48..52], event.proposal.priority, .little);
             frame[52] = event.proposal.author;
             std.mem.writeInt(Value, frame[53..], event.proposal.value, .little);
-            errdefer self.poisoned = true;
-            if (try self.wal.append(&frame) != expected) return error.WrongLogSequence;
-            try self.wal.sync(true);
+            _ = try self.appendFrame(&frame);
             self.images.putAssumeCapacity(event.slot, next);
+        }
+
+        // The ordered log interleaves content, decisions, and these recorder
+        // transitions on one timeline and one ambiguous-I/O latch.
+        pub fn appendFrame(self: *Self, frame: []const u8) !u64 {
+            if (self.poisoned) return error.RecoveryRequired;
+            const expected = try std.math.add(u64, self.last_lsn, 1);
+            errdefer self.poisoned = true;
+            if (try self.wal.append(frame) != expected) return error.WrongLogSequence;
+            try self.wal.sync(true);
             self.last_lsn = expected;
+            return expected;
+        }
+
+        pub fn replay(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
+            const event = try self.decode(data);
+            const image = self.images.get(event.slot) orelse Image{};
+            try self.images.put(self.a, event.slot, try apply(image, event));
+            return .{ .slot = event.slot, .value = event.proposal.value };
         }
 
         fn decode(self: *Self, data: []const u8) !Event {

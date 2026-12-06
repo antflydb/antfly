@@ -480,3 +480,7 @@ test "survivors recover a fast decision after the proposer crashes before announ
     for (fault_at..fault_at + 500) |now| try group.drain(&links, now);
     for (group.slots[0][1..]) |survivor| try std.testing.expectEqual(@as(?u24, 17), survivor.learned);
 }
+
+test {
+    _ = @import("ordered_recovery_vopr.zig");
+}

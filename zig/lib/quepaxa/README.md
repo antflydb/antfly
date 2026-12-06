@@ -1,14 +1,22 @@
 # QuePaxa
 
-The goal is to replace Raft for Antfly's distributed metadata group and replicated data shards. The first library slice implements fixed-membership, single-slot agreement and recorder recovery. Antfly currently serves distributed traffic through Raft.
+The goal is to replace Raft for Antfly's distributed metadata group and replicated data shards. The library implements fixed-membership agreement, durable payload custody, and recovery of an ordered command log. Antfly currently serves distributed traffic through Raft.
 
 ## Single-slot contract
 
 `Slot(Value, voters)` implements the interval summary register and four-phase proposer from [Tennage et al., SOSP 2023, algorithms 3 and 4](https://bford.info/pub/os/quepaxa/quepaxa.pdf). The host supplies a stable ordered voter set for each configuration epoch. Voter zero has the first-round fast path. A different ordering requires a safely installed new configuration. The crash-fault model assumes authenticated, non-Byzantine peers. The host must check the authenticated sender against that configuration before passing its voter index to the core.
 
-The slot key contains the group, configuration epoch and log index. The host must route replies to the proposer that originated the request. The proposer counts each voter once per step, selects a majority, and reuses its per-recorder priority on retry. A preferred proposer's initial value must be durably bound before its first send. Reopening the slot recovers that value even if the retried client request differs. All recorders persist a changed summary before replying. The host owns payload availability, hedging, decision dissemination and application of a contiguous prefix.
+The slot key contains the group, configuration epoch and log index. The host must route replies to the proposer that originated the request. The proposer counts each voter once per step, selects a majority, and reuses its per-recorder priority on retry. A preferred proposer's initial value must be durably bound before its first send. Reopening the slot recovers that value even if the retried client request differs. All recorders persist a changed summary before replying. The ordered log supplies payload custody, decision persistence and contiguous-prefix delivery. The host schedules hedging, transports payloads and decisions, and connects the application state machine.
 
 `WalStore` adapts this contract to Antfly's ordered WAL under one serialized owner per replica. It uses a dedicated WAL starting at LSN 1, with stable replica identity and a fixed value-ID width and voter count. Each frame includes a format version, group, configuration and slot. The underlying WAL supplies frame integrity. The store synchronizes each append and stops serving after an ambiguous write or sync failure. Recovery checks every LSN before accepting requests. This first format replays the complete history into memory. Compaction and the format upgrade path must precede deployment.
+
+## Ordered log
+
+`ReplicaLog(voters, Wal)` stores the command bytes, recorder transitions and learned decisions in one dedicated replica WAL. Provision a fresh replica with `create` and use `recover` on restart. Its first record binds the group, configuration epoch, local node and ordered voter list. A different voter ordering fails recovery.
+
+Commands carry a client-supplied, group-scoped 128-bit request ID. The SHA-256 value covers that ID and the exact command bytes. `retain` verifies and persists content before a vote. A replica missing a payload returns `MissingPayload` so the host can fetch it from a peer. `receive` persists the local quorum decision before returning it. `catchUp` validates the sending member, slot identity and content before installing a remote decision.
+
+`receipt` reports the first index of an exact request only after all earlier slots have decisions. `applyOne` resumes at the application sink's durable index. Each entry records whether to execute, consume a duplicate, or reject reuse of a request ID with different content. The sink must atomically publish its state change, any cached client result, and the new applied index. The log stores payloads on disk and retains their locations, per-slot decisions and request history in memory.
 
 ## Replacement qualification
 
@@ -20,7 +28,9 @@ The slot key contains the group, configuration epoch and log index. The host mus
 | Host integration | Both metadata and data exercise real transport, storage, application and operational diagnostics. Run the existing split, merge, transaction, backup, restore and disaster-recovery suites against both engines. |
 | Migration and release | A per-group migration records the final Raft prefix and a durable handoff. Mixed versions fail closed. Restart at each cutover boundary and test recovery in both directions without two active writers. Compare p99, longest commit gap, throughput, bytes, fsync cost and resource use under the same workload. Change defaults only after this evidence and operational review. |
 
-The WAL recovery tests cover a dropped shutdown flush and five independent on-disk replica stores. The five-voter test recovers eight acknowledged slot values with the original proposer and one additional voter unavailable. The library currently recovers each slot independently. A production qualification also needs an independent protocol model, fault-injected power-loss testing and deployment-scale measurements.
+The three- and five-voter WAL tests retain eight decided slots, discard all process memory, and restart a surviving majority with the preferred proposer unavailable. The survivors recover the original bytes in reverse slot order. Rejoining replicas install and reopen the same prefix with matching duplicate and conflict outcomes. A separate VOPR scenario runs 32 seeds with competing recovery proposals, a second replica restart, reordered learning, application and rejoin. It checks acknowledged values and application outcomes at every transition and exactly replays each trace. Its vote transitions complete one recorder round trip at a time. The single-slot scenario separately exercises arbitrary packet ordering.
+
+Production qualification still requires real transport and client routing, atomic application to Antfly's data and metadata engines, independent model checking, power-loss testing and deployment-scale measurements.
 
 ## Verification
 

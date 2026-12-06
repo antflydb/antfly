@@ -44,68 +44,147 @@ test "QuePaxa recorder and fast proposal survive Antfly WAL reopen" {
     try std.testing.expectEqual(@as(u64, 4), wal.lastLsn());
 }
 
-test "QuePaxa acknowledged slots recover on three surviving replica WALs" {
-    const a = std.testing.allocator;
-    const Q = qp.Slot(u256, 5);
-    const Store = qp.WalStore(u256, 5, WAL);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var wals: [5]WAL = undefined;
-    var stores: [5]Store = undefined;
-    var initialized: usize = 0;
-    defer for (0..initialized) |node| {
-        stores[node].deinit();
-        wals[node].abandonAfterCrash();
-    };
-    for (0..5) |node| {
-        const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/replica-{d}", .{ tmp.sub_path, node }, 0);
-        defer a.free(path);
-        wals[node] = try WAL.open(path.ptr, .{ .backend = .lsm });
-        errdefer wals[node].abandonAfterCrash();
-        stores[node] = try Store.open(a, &wals[node], node + 1);
-        initialized += 1;
-    }
-    var rng = std.Random.DefaultPrng.init(109);
-    const slot_count = 8;
-    for (1..slot_count + 1) |index| {
-        const id: qp.SlotId = .{ .group = 10, .configuration = 1, .index = index };
-        var leader = try Q.Proposer.init(id, 0, index * 7, &stores[0]);
-        for (0..3) |node| {
-            const req = try leader.request(node, rng.random());
-            const reply = try Q.Recorder.record(id, req, &stores[node]);
-            const action = try leader.receive(node, reply);
-            if (node == 2) try std.testing.expectEqual(@as(u256, index * 7), action.decide);
+fn ReplicaFiles(comptime n: usize) type {
+    return struct {
+        const Self = @This();
+        const Log = qp.ReplicaLog(n, WAL);
+        const a = std.testing.allocator;
+        tmp: std.testing.TmpDir,
+        members: [n]u64 = undefined,
+        wals: [n]WAL = undefined,
+        logs: [n]?Log = @splat(null),
+
+        fn init() Self {
+            var self = Self{ .tmp = std.testing.tmpDir(.{}) };
+            for (&self.members, 0..) |*m, i| m.* = 1001 + i;
+            return self;
         }
-    }
-    // The client received its receipts. No decision announcements reached
-    // any peer. Discard every process image without running shutdown flushes.
-    for (0..5) |node| {
-        stores[node].deinit();
-        wals[node].abandonAfterCrash();
-    }
-    initialized = 0;
-    for (2..5) |node| {
-        const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/replica-{d}", .{ tmp.sub_path, node }, 0);
-        defer a.free(path);
-        // Pack the survivors starting at zero for cleanup. Preserve the
-        // durable replica identity and the original voter index on the wire.
-        const i = initialized;
-        wals[i] = try WAL.open(path.ptr, .{ .backend = .lsm });
-        errdefer wals[i].abandonAfterCrash();
-        stores[i] = try Store.open(a, &wals[i], node + 1);
-        initialized += 1;
-    }
-    for (1..slot_count + 1) |index| {
-        const id: qp.SlotId = .{ .group = 10, .configuration = 1, .index = index };
-        var backup = try Q.Proposer.init(id, 3, 0xf00d, &stores[1]);
-        for (0..32) |_| {
-            for (2..5) |node| {
-                const req = try backup.request(node, rng.random());
-                const reply = try Q.Recorder.record(id, req, &stores[node - 2]);
-                _ = try backup.receive(node, reply);
+        fn open(self: *Self, i: usize, fresh: bool) !void {
+            const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/replica-{d}", .{ self.tmp.sub_path, i }, 0);
+            defer a.free(path);
+            self.wals[i] = try WAL.open(path.ptr, .{ .backend = .lsm, .no_sync = false });
+            errdefer self.wals[i].abandonAfterCrash();
+            const cfg: Log.Config = .{ .node = self.members[i], .group = 10, .epoch = 1, .members = self.members };
+            self.logs[i] = if (fresh) try Log.create(a, &self.wals[i], cfg) else try Log.recover(a, &self.wals[i], cfg);
+        }
+        fn crash(self: *Self, i: usize) void {
+            if (self.logs[i]) |*log| {
+                log.deinit();
+                self.logs[i] = null;
+                self.wals[i].abandonAfterCrash();
             }
-            if (backup.decided != null) break;
         }
-        try std.testing.expectEqual(@as(?u256, index * 7), backup.decided);
+        fn deinit(self: *Self) void {
+            for (0..n) |i| self.crash(i);
+            self.tmp.cleanup();
+        }
+
+        fn copyPayload(self: *Self, to: usize, value: u256) !void {
+            for (&self.logs) |*maybe| {
+                const log = if (maybe.*) |*l| l else continue;
+                const payload = log.fetch(a, value) catch |err| switch (err) {
+                    error.MissingPayload => continue,
+                    else => return err,
+                };
+                defer payload.deinit(a);
+                return self.logs[to].?.retain(value, payload.request, payload.bytes());
+            }
+            return error.NoSurvivingPayload;
+        }
+
+        // Deliver a record to each live peer. A receiver that lacks the
+        // proposal's content must fetch from an actual surviving replica
+        // before contributing a quorum reply.
+        fn decide(self: *Self, proposer: usize, index: u64, value: u256, rng: std.Random) !u256 {
+            const log = &self.logs[proposer].?;
+            var p = try log.propose(index, value);
+            for (0..32) |_| {
+                for (&self.logs, 0..) |*maybe, i| {
+                    const peer = if (maybe.*) |*l| l else continue;
+                    const req = try p.request(i, rng);
+                    const reply = peer.record(req) catch |err| switch (err) {
+                        error.MissingPayload => blk: {
+                            try self.copyPayload(i, req.proposal.value);
+                            break :blk try peer.record(req);
+                        },
+                        else => return err,
+                    };
+                    const action = log.receive(&p, self.members[i], reply) catch |err| switch (err) {
+                        error.MissingPayload => blk: {
+                            try self.copyPayload(proposer, p.decided.?);
+                            break :blk try log.receive(&p, self.members[i], reply);
+                        },
+                        else => return err,
+                    };
+                    switch (action) {
+                        .wait => {},
+                        .broadcast => break,
+                        .decide => |outcome| return outcome,
+                    }
+                }
+            }
+            return error.NoQuorumDecision;
+        }
+    };
+}
+
+test "QuePaxa ordered command bytes survive lost announcements and minority loss on real WALs" {
+    inline for (.{ 3, 5 }) |n| {
+        const Cluster = ReplicaFiles(n);
+        const Log = Cluster.Log;
+        var cluster = Cluster.init();
+        defer cluster.deinit();
+        for (0..n) |i| try cluster.open(i, true);
+        var rng = std.Random.DefaultPrng.init(18);
+        const commands = [_][]const u8{ "increment", "append\x00bytes", "increment", "delete", "", "increment", "restore", "restore" };
+        const ids = [_]u128{ 100, 200, 100, 100, 201, 202, 203, 203 };
+        for (commands, ids, 1..) |cmd, id, index| {
+            const value = Log.digest(id, cmd);
+            try cluster.logs[0].?.retain(value, id, cmd);
+            try std.testing.expectEqual(value, try cluster.decide(0, index, value, rng.random()));
+        }
+        // Only the proposer learned decisions. The other quorum members
+        // retained recorder state and content. Drop all process memory.
+        for (0..n) |i| cluster.crash(i);
+        for (n / 2..n) |i| try cluster.open(i, false);
+        const backup = n - 1;
+        const candidate = Log.digest(42, "different");
+        try cluster.logs[backup].?.retain(candidate, 42, "different");
+        for (0..commands.len) |offset| {
+            const index = commands.len - offset;
+            const chosen = try cluster.decide(backup, index, candidate, rng.random());
+            try std.testing.expectEqual(Log.digest(ids[index - 1], commands[index - 1]), chosen);
+            if (index > 1) try std.testing.expectEqual(@as(u64, 0), cluster.logs[backup].?.committed);
+        }
+        // Rejoin all previously unavailable nodes and repair their missing
+        // decisions using only the recovered backup's contiguous prefix.
+        for (0..n / 2) |i| try cluster.open(i, false);
+        for (&cluster.logs) |*maybe| {
+            const dest = &maybe.*.?;
+            var after: u64 = 0;
+            while (try cluster.logs[backup].?.next(std.testing.allocator, after)) |entry| {
+                defer entry.content.deinit(std.testing.allocator);
+                try dest.catchUp(cluster.members[backup], entry.slot, entry.value, entry.content.request, entry.content.bytes());
+                after = entry.slot.index;
+            }
+        }
+        for (0..n) |i| {
+            cluster.crash(i);
+            try cluster.open(i, false);
+            const log = &cluster.logs[i].?;
+            try std.testing.expectEqual(@as(u64, commands.len), log.committed);
+            for (commands, 0..) |cmd, cursor| {
+                const entry = (try log.next(std.testing.allocator, cursor)).?;
+                defer entry.content.deinit(std.testing.allocator);
+                try std.testing.expectEqualStrings(cmd, entry.content.bytes());
+                try std.testing.expectEqual(ids[cursor], entry.content.request);
+                switch (cursor) {
+                    0, 1, 4, 5, 6 => try std.testing.expect(entry.disposition == .execute),
+                    2, 7 => try std.testing.expect(entry.disposition == .duplicate),
+                    3 => try std.testing.expect(entry.disposition == .request_conflict),
+                    else => unreachable,
+                }
+            }
+        }
     }
 }
