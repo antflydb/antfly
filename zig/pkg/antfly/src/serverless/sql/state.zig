@@ -74,7 +74,7 @@ fn sameWitness(left: ?Witness, right: ?Witness) bool {
 }
 pub const Status = enum { pending, running, succeeded, failed, cancelled };
 pub const Record = struct {
-    /// Absent only on pre-scope records; services validate their immutable plan.
+    /// Query services require the tenant recorded at submission.
     tenant: ?Digest = null,
     version: u8 = 2,
     plan: Digest,
@@ -291,9 +291,9 @@ pub const Store = struct {
     }
     fn validateRecord(self: Store, value: Record) !void {
         if (value.pending_after) |after| if (value.pending.len == 0 or after >= value.cursor) return error.InvalidSqlExecutionState;
-        if (self.tenant) |scope| if (value.tenant) |admitted| {
-            if (!std.meta.eql(scope, admitted)) return error.SqlExecutionUnauthorized;
-        };
+        if (self.tenant) |scope| {
+            if (!std.meta.eql(scope, value.tenant orelse return error.SqlExecutionUnauthorized)) return error.SqlExecutionUnauthorized;
+        }
         if (value.version != 2 or value.owner.len > 256 or (value.status == .succeeded and value.output == null)) return error.InvalidSqlExecutionState;
     }
     fn write(self: Store, a: A, path: []const u8, before: ?Loaded, value: Record) !void {

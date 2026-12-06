@@ -123,7 +123,6 @@ const values = [_]anyerror{
     error.InvalidDocumentSegmentOrder,
     error.InvalidEmbeddingInput,
     error.InvalidEmbeddingValue,
-    error.InvalidEnrichmentDocOffset,
     error.InvalidEnrichmentLimits,
     error.InvalidEnrichmentMemo,
     error.InvalidEnrichmentOperationId,

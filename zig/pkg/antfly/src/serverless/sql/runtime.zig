@@ -121,17 +121,9 @@ pub const Service = struct {
         result.context = self.context;
         return result;
     }
-    pub fn authorize(self: Service, a: A, query: state.Query, record: state.Record) !void {
+    pub fn authorize(self: Service, query: state.Query, record: state.Record) !void {
         if (!std.meta.eql(record.plan, query.id) or record.expires_ms != query.expires_ms) return error.InvalidSqlExecutionState;
-        if (record.tenant) |tenant| {
-            if (!std.meta.eql(tenant, self.tenant)) return error.SqlExecutionUnauthorized;
-        } else {
-            // Compatibility is limited to pre-scope jobs' immutable lifetime.
-            // Newly admitted jobs use only the compact record on polling paths.
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            _ = try self.loadPlan(arena.allocator(), query);
-        }
+        if (!std.meta.eql(record.tenant orelse return error.SqlExecutionUnauthorized, self.tenant)) return error.SqlExecutionUnauthorized;
     }
     fn requireQueryRole(self: Service) !void {
         if (self.role != .query_only and self.role != .combined) return error.SqlQueryRoleRequired;
@@ -185,10 +177,7 @@ pub const Service = struct {
         var client = self.state_store.client;
         client.allocator = a;
         var object = client.getObject(self.state_store.bucket, key, .{ .skip_metadata_probe = true, .max_response_bytes = 1024, .cancellation = local.serverless_external_source_mod.lake_catalog.types.contextCancellation(&self.context) }) catch |err| switch (err) {
-            // Original v2 submissions predate admission sidecars. Their plan
-            // enforces the exact limit when readable; all reads remain bounded
-            // by the global cap even if immutable metadata is unavailable.
-            error.NotFound, error.ObjectNotFound, error.FileNotFound => return state.max_task_attempts,
+            error.NotFound, error.ObjectNotFound, error.FileNotFound => return error.SqlTaskAdmissionUnavailable,
             else => return err,
         };
         defer object.deinit(a);
@@ -218,7 +207,7 @@ pub const Service = struct {
         defer self.a.free(key);
         var current = (try self.store().load(self.a, key)) orelse return error.SqlExecutionNotFound;
         defer current.deinit(self.a);
-        try self.authorize(self.a, query, current.value);
+        try self.authorize(query, current.value);
         return self.store().claim(self.a, key, self.owner, 60_000);
     }
     fn tasks(spec: plan.Plan, stage: u32) !u32 {
@@ -473,7 +462,7 @@ pub const Service = struct {
         const query_key = try self.store().key(a, ticket.query, null, 0);
         var query = (try self.store().load(a, query_key)) orelse return error.SqlExecutionNotFound;
         defer query.deinit(a);
-        try self.authorize(a, ticket.query, query.value);
+        try self.authorize(ticket.query, query.value);
         if (query.value.expires_ms <= self.clock.now()) return error.SqlQueryExpired;
         if (query.value.terminal() or query.value.cancel_requested) return;
         try watch.enter();
@@ -580,11 +569,18 @@ pub const Service = struct {
         parts: []physical.Part = &.{},
         part: u16 = 0,
         map: u32 = 0,
-        left_buffer: []const physical.Tile = &.{},
-        right_buffer: []const physical.Tile = &.{},
-        // New shared-pass format; legacy per-partition checkpoints resume below.
+        // Released checkpoints serialize both empty arrays, including during the counting pass.
+        left_buffer: [0]physical.Tile = .{},
+        right_buffer: [0]physical.Tile = .{},
         shared_tiles: bool = false,
         tile_buffers: ?state.Output = null,
+
+        fn validate(self: Adaptive, partitions: usize, maps: u32) !void {
+            if (self.bytes.len != partitions or self.rows.len != partitions or self.right_bytes.len != partitions or
+                self.left_counts.len != partitions or self.right_counts.len != partitions or self.cursor > maps or
+                self.part > self.parts.len or (self.boundaries.len != 0 and !self.shared_tiles))
+                return error.InvalidSqlExecutionState;
+        }
     };
     const Resolution = union(enum) { pending: state.Output, done: struct { reference: state.Output, index: physical.Index } };
     fn putMetadata(self: Service, a: A, query: state.Query, label: []const u8, bytes: []const u8, limit: usize) !state.Output {
@@ -674,12 +670,6 @@ pub const Service = struct {
             item.partitions = try a.dupe(exchange.Partition, item.partitions);
         }
         return result;
-    }
-    fn mapDirectory(self: Service, a: A, query: state.Query, id: u32) !exchange.Footer {
-        const ref = try self.loadAccepted(a, query, 0, id);
-        var objects = self.exchange_store;
-        objects.context = self.context;
-        return objects.footer(a, ref);
     }
     fn loadTile(self: Service, a: A, part: physical.Part, build: bool, ordinal: u32) !physical.Tile {
         const inline_tiles = if (build) part.right else part.left;
@@ -835,7 +825,7 @@ pub const Service = struct {
             break :blk .{ .bytes = bytes, .rows = rows, .right_bytes = right_bytes, .left_counts = left_counts, .right_counts = right_counts };
         };
         const count = try spec.stageTasks(0);
-        if (progress.bytes.len != spec.partitions or progress.rows.len != spec.partitions or progress.right_bytes.len != spec.partitions or progress.left_counts.len != spec.partitions or progress.right_counts.len != spec.partitions or progress.cursor > count) return error.InvalidSqlExecutionState;
+        try progress.validate(spec.partitions, count);
         if (progress.boundaries.len == 0) {
             const end = @min(count, progress.cursor + metadata_width);
             const metadata = try self.metadataWindow(a, query, 0, progress.cursor, end - progress.cursor, true);
@@ -881,32 +871,8 @@ pub const Service = struct {
                     else => return err,
                 };
             }
-        } else if (progress.shared_tiles and progress.part < progress.parts.len) {
-            try self.coalesceShared(a, spec, query, &progress, count);
         } else if (progress.part < progress.parts.len) {
-            const part = &progress.parts[progress.part];
-            const end = @min(count, progress.map + 16);
-            for (progress.map..end) |id| {
-                var arena = std.heap.ArenaAllocator.init(a);
-                defer arena.deinit();
-                const directory = try self.mapDirectory(arena.allocator(), query, @intCast(id));
-                const rows = directory.partitions[part.partition].rows;
-                if (rows == 0) continue;
-                const build = id < spec.right.splits;
-                const buffer = if (build) &progress.right_buffer else &progress.left_buffer;
-                const appended = try a.alloc(physical.Tile, buffer.len + 1);
-                @memcpy(appended[0..buffer.len], buffer.*);
-                appended[buffer.len] = .{ .map = @intCast(id), .rows = rows };
-                buffer.* = appended;
-                if (buffer.len == physical.page_tiles) try self.flushTiles(a, query, part, build, buffer);
-            }
-            progress.map = end;
-            if (end == count) {
-                try self.flushTiles(a, query, part, false, &progress.left_buffer);
-                try self.flushTiles(a, query, part, true, &progress.right_buffer);
-                progress.part += 1;
-                progress.map = 0;
-            }
+            try self.coalesceShared(a, spec, query, &progress, count);
         }
         if (progress.boundaries.len != 0 and progress.part == progress.parts.len) {
             const index: physical.Index = .{ .boundaries = progress.boundaries, .skew = progress.parts };
@@ -1056,7 +1022,7 @@ pub const Service = struct {
             defer self.a.free(key);
             var current = (try self.store().load(self.a, key)) orelse return error.SqlExecutionNotFound;
             defer current.deinit(self.a);
-            try self.authorize(self.a, query, current.value);
+            try self.authorize(query, current.value);
             if (current.value.terminal()) self.retire(query);
             if (current.value.status == .succeeded) return true;
             if (current.value.terminal()) return error.SqlExecutionFailed;
@@ -1087,7 +1053,7 @@ pub const Service = struct {
         defer self.a.free(key);
         var current = (try self.store().load(self.a, key)) orelse return error.SqlExecutionNotFound;
         defer current.deinit(self.a);
-        try self.authorize(self.a, query, current.value);
+        try self.authorize(query, current.value);
         if (current.value.terminal()) self.retire(query);
         if (current.value.status == .succeeded) return true;
         if (current.value.status == .failed or current.value.status == .cancelled) return error.SqlExecutionFailed;
@@ -1109,7 +1075,7 @@ pub const Service = struct {
         const key = try self.store().key(a, query, null, 0);
         var current = (try self.store().load(a, key)) orelse return error.SqlExecutionNotFound;
         defer current.deinit(a);
-        try self.authorize(a, query, current.value);
+        try self.authorize(query, current.value);
         try self.store().requestCancel(a, key);
         self.retire(query);
         self.notify(query);
@@ -1119,7 +1085,7 @@ pub const Service = struct {
         defer self.a.free(key);
         var current = (try self.store().load(self.a, key)) orelse return error.SqlExecutionNotFound;
         defer current.deinit(self.a);
-        try self.authorize(self.a, query, current.value);
+        try self.authorize(query, current.value);
         try self.store().terminate(self.a, key, claim, .cancelled, "Cancelled");
         self.retire(query);
     }
@@ -1128,7 +1094,7 @@ pub const Service = struct {
         defer a.free(key);
         var current = (try self.store().load(a, key)) orelse return error.SqlExecutionNotFound;
         defer current.deinit(a);
-        try self.authorize(a, query, current.value);
+        try self.authorize(query, current.value);
         if (current.value.terminal()) self.retire(query);
         if (current.value.expires_ms <= self.clock.now()) return error.SqlQueryExpired;
         if (current.value.status == .failed) {
@@ -1150,3 +1116,18 @@ pub const Service = struct {
         return value;
     }
 };
+
+test "distributed SQL resumes released adaptive checkpoint phases" {
+    const a = std.testing.allocator;
+    // The released writer included both empty buffers during counting and tiling.
+    const fields = "\"bytes\":[0],\"rows\":[0],\"right_bytes\":[0],\"left_counts\":[0],\"right_counts\":[0],\"left_buffer\":[],\"right_buffer\":[]";
+    const counting = try std.json.parseFromSlice(Service.Adaptive, a, "{" ++ fields ++ ",\"shared_tiles\":false}", .{});
+    defer counting.deinit();
+    try counting.value.validate(1, 1);
+    const tiling = try std.json.parseFromSlice(Service.Adaptive, a, "{" ++ fields ++ ",\"boundaries\":[0,1],\"shared_tiles\":true}", .{});
+    defer tiling.deinit();
+    try tiling.value.validate(1, 1);
+    var retired = tiling.value;
+    retired.shared_tiles = false;
+    try std.testing.expectError(error.InvalidSqlExecutionState, retired.validate(1, 1));
+}

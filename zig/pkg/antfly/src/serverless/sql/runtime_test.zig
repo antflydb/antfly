@@ -1125,6 +1125,7 @@ fn pagedLayout(maps: u32, partitions: u16, hot: bool, max_tasks: u32, budget_fai
     @memset(left_runs, &left_rows);
     const left_ref = try service.exchange_store.put(sa, query.id, query.expires_ms, left_runs, 2 * 1024 * 1024);
     var records = service.state_store;
+    records.tenant = service.tenant;
     records.now_ms = fixture.now;
     for (0..maps + 1) |id| {
         const key = try records.key(sa, query, 0, @intCast(id));
@@ -1223,6 +1224,7 @@ test "distributed SQL result manifests checkpoint bounded pages across coordinat
     var claim = (try service.acquire(query)).?;
     const key = try service.state_store.key(sa, query, null, 0);
     var records = service.state_store;
+    records.tenant = service.tenant;
     records.now_ms = fixture.now;
     const row = [_]local.sql_operators.Row{.{ .values = &.{Datum.json(.{ .integer = 42 })}, .keys = &.{}, .ordinal = 0 }};
     const output = try service.exchange_store.put(sa, query.id, query.expires_ms, &.{&row}, 4096);
@@ -1336,7 +1338,8 @@ test "distributed SQL recovery retires terminal hints and backs off idle sweeps"
     defer memory.deinit();
     var fixture: Fixture = .{};
     const service = fixture.service(a, memory.client(), "query-pod");
-    const store = service.state_store;
+    var store = service.state_store;
+    store.tenant = service.tenant;
     var client = memory.client();
     const query: state.Query = .{ .id = @splat('a'), .expires_ms = 1000000 };
     const key = try store.key(sa, query, null, 0);
@@ -1349,7 +1352,7 @@ test "distributed SQL recovery retires terminal hints and backs off idle sweeps"
     var listed = try client.listObjects("queries", .{ .prefix = "tenant/sql-query-expiry/" });
     defer listed.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), listed.entries.len);
-    // Recreate a legacy terminal marker; recovery must repair old leftovers.
+    // Recreate a marker left by an interrupted terminal cleanup.
     var legacy = try client.putObject("queries", marker, "{}", .{});
     legacy.deinit(a);
     const DispatchNone = struct {
@@ -1618,7 +1621,7 @@ test "distributed SQL control binds tenant scope before results or ownership cha
     const get_before = storage.operation_metrics.runtime.snapshot().calls[get];
     try std.testing.expectEqual(@as(u64, 2), (try service.pollResult(arena.allocator(), query)).?.rows);
     try std.testing.expectEqual(@as(u64, 2), storage.operation_metrics.runtime.snapshot().calls[get] - get_before);
-    // Pre-scope jobs remain readable only after validating their immutable plan.
+    // Clearing the recorded scope must deny both callers without reading the plan.
     const result_key = try service.state_store.key(arena.allocator(), query, null, 0);
     var legacy = (try service.state_store.load(a, result_key)).?;
     defer legacy.deinit(a);
@@ -1628,8 +1631,10 @@ test "distributed SQL control binds tenant scope before results or ownership cha
     var raw_client = memory.client();
     var written = try raw_client.compareAndPut(service.state_store.bucket, result_key, legacy_bytes, legacy.object.metadata.writeRevision(), .{});
     written.deinit(a);
+    const unscoped_reads = storage.operation_metrics.runtime.snapshot().calls[get];
     try std.testing.expectError(error.SqlExecutionUnauthorized, stranger.pollResult(arena.allocator(), query));
-    try std.testing.expectEqual(@as(u64, 2), (try service.pollResult(arena.allocator(), query)).?.rows);
+    try std.testing.expectError(error.SqlExecutionUnauthorized, service.pollResult(arena.allocator(), query));
+    try std.testing.expectEqual(@as(u64, 2), storage.operation_metrics.runtime.snapshot().calls[get] - unscoped_reads);
     var second_spec = spec;
     second_spec.expires_ms -= 1;
     const pending = try service.submit(second_spec);
@@ -2490,7 +2495,7 @@ test "distributed SQL layout failures obey the durable task attempt limit" {
 }
 
 test "distributed SQL plan read failures obey the durable task attempt limit" {
-    for ([_]enum { admitted, legacy, unavailable }{ .admitted, .legacy, .unavailable }) |mode| {
+    for ([_]enum { admitted, missing, unavailable }{ .admitted, .missing, .unavailable }) |mode| {
         const a = std.testing.allocator;
         var memory = storage.MemoryClient.init(a);
         defer memory.deinit();
@@ -2531,7 +2536,7 @@ test "distributed SQL plan read failures obey the durable task attempt limit" {
         const plan_key = try std.fmt.allocPrint(a, "{s}/sql-execution-v2/{d:0>20}/{s}/plan.json", .{ records.prefix, query.expires_ms, query.id });
         defer a.free(plan_key);
         Fault.sidecar_unavailable = mode == .unavailable;
-        if (mode == .legacy) {
+        if (mode == .missing) {
             const admission_key = try std.fmt.allocPrint(a, "{s}/sql-execution-v2/{d:0>20}/{s}/admission-v1.json", .{ records.prefix, query.expires_ms, query.id });
             defer a.free(admission_key);
             try client.deleteObject(service.state_store.bucket, admission_key, .{});
@@ -2545,10 +2550,14 @@ test "distributed SQL plan read failures obey the durable task attempt limit" {
         defer a.free(task_key);
         try records.create(a, task_key, query.id, query.expires_ms);
         const ticket: plan.Ticket = .{ .tenant = service.tenant, .query = query, .stage = 1, .task = 0 };
-        const attempts: u64 = if (mode == .legacy) state.max_task_attempts else 1;
-        for (0..attempts) |_| {
-            try std.testing.expectError(error.NetworkUnreachable, service.execute(ticket));
-            fixture.now += 91001;
+        try std.testing.expectError(error.NetworkUnreachable, service.execute(ticket));
+        fixture.now += 91001;
+        if (mode == .missing) {
+            for (0..3) |_| try std.testing.expectError(error.SqlTaskAdmissionUnavailable, service.execute(ticket));
+            var unchanged = (try records.load(a, task_key)).?;
+            defer unchanged.deinit(a);
+            try std.testing.expectEqual(@as(u64, 1), unchanged.value.epoch);
+            try records.publishAdmission(a, query, 1);
         }
         if (mode == .unavailable) {
             for (0..3) |_| try std.testing.expectError(error.NetworkUnreachable, service.execute(ticket));
@@ -2562,7 +2571,7 @@ test "distributed SQL plan read failures obey the durable task attempt limit" {
         var current = (try records.load(a, task_key)).?;
         defer current.deinit(a);
         try std.testing.expectEqual(state.Status.failed, current.value.status);
-        try std.testing.expectEqual(attempts + 1, current.value.epoch);
+        try std.testing.expectEqual(@as(u64, 2), current.value.epoch);
         try std.testing.expectEqualStrings("TaskRetryBudgetExceeded", current.value.failure.?);
     }
 }

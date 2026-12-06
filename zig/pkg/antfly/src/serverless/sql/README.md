@@ -323,8 +323,9 @@ Adaptive tile indexing makes one shared map pass for every hot partition. All
 partition tails live in an authenticated packed buffer object capped at 4 MiB;
 the coordinator CAS references it alongside the immutable page lists. Each turn
 either reads eight map directories or flushes at most eight tile pages, keeping
-storage operation counts linear in maps plus published pages. Older in-flight
-per-partition checkpoints retain their recovery path during rolling upgrades.
+storage operation counts linear in maps plus published pages. During a v0.3.x
+upgrade, the coordinator can resume either the initial counting pass or shared
+tile indexing from its checkpoint.
 
 Pending-task reconciliation persists the last examined task ID with the pending
 set and admission cursor in one fenced CAS. Reads overlap in native waves of
@@ -399,8 +400,8 @@ Workers read it only when retrying, so successful first attempts add no
 metadata reads. Hosted immutable caching includes this versioned object. Admission
 reads precede acquiring a retry lease, so unavailable metadata never consumes
 another execution attempt. Retry limits are checked before plan/layout reads,
-with an unconditional global cap of 16 attempts. Older queries without a sidecar
-retain this global cap and use their exact plan limit once the plan is readable.
+with an unconditional global cap of 16 attempts. A missing admission object
+blocks a retry until the recorded limit can be read.
 
 Mutable v2 records keep their released wire schema. The versioned admission
 object stores the retry limit. Claims, renewals and checkpoints preserve that

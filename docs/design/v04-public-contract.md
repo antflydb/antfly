@@ -12,6 +12,8 @@ These decisions apply to the v0.4 server, Lite public JSON API where supported, 
 - Stable v0.3.x serverless writers emitted tightly sized v2 flat text segments and base document-fact records of 80, 136, 144, or 184 bytes. Reject v1 text segments, padded v2 segments, and 120-byte packed fact records.
 - Read serverless coordination HEADs as decimal generation numbers, preserving coordination metadata and the whitespace fingerprint used by lease updates. Reject the pre-release JSON body. Distributed SQL reads retry limits from its admission object and rejects the pre-release inline field on mutable v2 records.
 - Serverless manifests use wire version 25. Remove `--manifest-write-version` and `ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION` from deployments before upgrading.
+- Serverless enrichment resumes from the per-stage `AFESCAN3` record written by v0.3.x. Its checkpoint includes the source head, cursor, and document offset in one compare-and-swap. Retire the independent enrichment offset and head accessors.
+- Distributed SQL resumes the counting and shared tiling phases written by v0.3.x. Retire per-partition tiling. Require the recorded tenant when authorizing a query and its admission object when retrying a task. Cloudflare recovery can authenticate the plan while submission is still creating the query record.
 
 ## Standby
 
