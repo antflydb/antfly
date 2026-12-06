@@ -11245,15 +11245,21 @@ static NSString *termite_metal_shader_source(void) {
            "    if (tid == 0u) inv_scale[0] = inv_rms;\n"
            "}\n"
 
-           "kernel void termite_apply_rms_norm_rows(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_apply_row_norm_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    if (gid >= p.rows) return;\n"
-           "    if (p.hidden_size == 0) return;\n"
-           "    uint row_base = gid * p.hidden_size;\n"
+           "kernel void termite_apply_rms_norm_rows(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_apply_row_norm_params &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {\n"
+           "    const bool cooperative = grid.y > 1u;\n"
+           "    const uint row = cooperative ? gid.y : gid.x;\n"
+           "    const uint lane = cooperative ? gid.x : 0u;\n"
+           "    if (row >= p.rows || p.hidden_size == 0u) return;\n"
+           "    const uint row_base = row * p.hidden_size;\n"
+           "    float inv_rms = 0.0f;\n"
+           "    if (lane == 0u) {\n"
            "    float mean_square = 0.0f;\n"
            "    for (uint i = 0; i < p.hidden_size; ++i) { float x = input[row_base + i]; mean_square += x * x; }\n"
            "    mean_square /= float(p.hidden_size);\n"
-           "    float inv_rms = rsqrt(mean_square + p.eps);\n"
-           "    for (uint i = 0; i < p.hidden_size; ++i) output[row_base + i] = input[row_base + i] * inv_rms * weight[i];\n"
+           "    inv_rms = rsqrt(mean_square + p.eps);\n"
+           "    }\n"
+           "    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n"
+           "    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) output[row_base + i] = input[row_base + i] * inv_rms * weight[i];\n"
            "}\n"
            "kernel void termite_apply_rms_norm_rows_reduce(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_apply_row_norm_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    if (row >= p.rows) return; termite_rms_norm_tree<false, false>(input, weight, input, output, shmem, row * p.hidden_size, p.hidden_size, p.eps, 1.0f, tid, tpg);\n"
@@ -35739,6 +35745,14 @@ static void termite_metal_dispatch_rms_norm_rows(
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_simd4_reduce_pipeline));
         [encoder setThreadgroupMemoryLength:32u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
+        return;
+    }
+    // One lane retains the scalar sum order. All lanes publish the wide row.
+    if (runtime->grouped_flash_prefill && hidden_size == 2816u && rows > 32u && rows <= 896u &&
+        runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u &&
+        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DISABLE_A4B_PREFILL_RMS_ORDERED"))) {
+        antfly_metal_set_compute_pipeline(encoder, runtime->rms_norm_rows_pipeline);
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(32, rows, 1), MTLSizeMake(32, 1, 1));
         return;
     }
     if (termite_metal_rms_norm_rows_reduce_preferred(runtime, rows, hidden_size)) {
