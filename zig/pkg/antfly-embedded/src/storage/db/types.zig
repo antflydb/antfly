@@ -2487,6 +2487,8 @@ pub const SearchRequest = struct {
     response_table_name: ?[]const u8 = null,
     /// Trusted coordinator response annotation. Never accepted from public JSON.
     response_live_read: bool = false,
+    /// A peer with the v0.3.0 strict query decoder requires the original reply shape.
+    omit_resolved_indexes: bool = false,
     /// Borrowed physical name of the queried table, set by the API read
     /// source together with `graph_index_complete_snapshot`. Graph executors
     /// canonicalize a `target_table` tag naming this table to the local
@@ -2681,6 +2683,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_projection_plan",
     "response_table_name",
     "response_live_read",
+    "omit_resolved_indexes",
     "prepared_read_table_id",
     "native_query_cut",
     // The public retained capability accompanies the authenticated physical cut.

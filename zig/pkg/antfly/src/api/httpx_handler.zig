@@ -5093,6 +5093,7 @@ pub const AntflyApiHandler = struct {
         request: *db_mod.types.SearchRequest,
     ) !?httpx.Response {
         const prepared = @import("prepared_query_routing.zig");
+        request.omit_resolved_indexes = !std.mem.eql(u8, ctx.header(@import("http_routes.zig").resolved_indexes_header) orelse "", "1");
         const applied = prepared.apply(ctx.allocator, table_name, ctx.header(prepared.header_name), ctx.header(metadata_api.catalog_route_fence_header), request) catch |err| return try textResponse(ctx, 400, @errorName(err));
         if (applied) return null;
         query_context.routeQuery(table_name, request) catch |err| {

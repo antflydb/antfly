@@ -133,7 +133,10 @@ NCB2 column blocks). Retained-read control replies use JSON. Algebraic
 partials carry binary values in `value_base64`. Coordinators advertise both
 encodings when talking to v0.3.x workers. Run
 `scripts/ci/qualify-v03-server-upgrade.py --rpc-only` with the release and
-candidate binaries to check both coordinator/worker combinations.
+candidate binaries to check both coordinator/worker combinations. Internal
+group query and vector-worker requests advertise support for `resolved_indexes`
+with `X-Antfly-Resolved-Indexes: 1`. Workers omit the field for the strict
+v0.3.0 decoder. Public queries continue to report their resolved index names.
 
 Inventory stream checkpoints resume from ASC5, including checkpoints with no
 execution revision. Worker output coverage uses AMO2, which includes diarization

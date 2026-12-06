@@ -2987,18 +2987,6 @@ pub const BoundTableReadSource = struct {
         consistency: raft_mod.ReadConsistency,
         requested_delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
-        return executeQuery(ptr, alloc, table_name, req, consistency, requested_delivery, false);
-    }
-
-    fn executeQuery(
-        ptr: *anyopaque,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        req: db_mod.types.SearchRequest,
-        consistency: raft_mod.ReadConsistency,
-        requested_delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
-        group_reply: bool,
-    ) !?query_api.QueryResponse {
         // Keep public continuation/graph wire semantics, while a dedicated
         // native graph consumer validates its own complete binding relation.
         const delivery = @import("antfly_local_sources").api_query_response.Delivery.forQuery(requested_delivery, req.native_query_cut != null, req.graph_queries.len != 0);
@@ -3057,7 +3045,6 @@ pub const BoundTableReadSource = struct {
         var response_req = req;
         response_req.identity_read_generation = execution.request.identity_read_generation;
         var meta: query_api.QueryResponseMeta = .{
-            .resolved_indexes = if (group_reply) &.{} else null,
             .took_ms = @intCast(@divTrunc(platform_time.monotonicNs() - start_ns, std.time.ns_per_ms)),
             .shard_count = 1,
             .dense_search = execution.dense_profile,
@@ -3177,7 +3164,7 @@ pub const BoundTableReadSource = struct {
         req: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
     ) !?query_api.QueryResponse {
-        return executeQuery(ptr, alloc, table_name, req, consistency, null, true);
+        return try query(ptr, alloc, table_name, req, consistency);
     }
 
     fn searchResultGroupLocal(
@@ -6440,8 +6427,6 @@ pub const ProvisionedTableReadSource = struct {
         defer result.deinit();
         const response_req = execution.request;
         var meta: query_api.QueryResponseMeta = .{
-            // The coordinator reports its resolved indexes on the public response.
-            .resolved_indexes = &.{},
             .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
             .shard_count = 1,
             .dense_search = execution.dense_profile,
@@ -8745,8 +8730,6 @@ pub const HostedProvisionedTableReadSource = struct {
         defer result.deinit();
         const response_req = execution.request;
         var meta: query_api.QueryResponseMeta = .{
-            // The coordinator reports its resolved indexes on the public response.
-            .resolved_indexes = &.{},
             .took_ms = @intCast(@divTrunc(self.monotonicNs() - start_ns, std.time.ns_per_ms)),
             .shard_count = 1,
             .dense_search = execution.dense_profile,
@@ -17534,6 +17517,7 @@ fn queryResponseRemote(
         req.native_query_cut = try cut.forGroup(group_id);
     };
     var client = http_client.ApiHttpClient.init(alloc, executor);
+    client.include_resolved_indexes = !req.omit_resolved_indexes;
     const prepared = try @import("prepared_query_routing.zig").encode(alloc, table_name, req);
     defer if (prepared) |value| alloc.free(value);
     client.prepared_query_routing = prepared;
