@@ -1,0 +1,9 @@
+arm,stage,layers_compared,first_divergent_layer,first_layer_differing_words,first_layer_affected_rows,first_layer_max_abs,first_logits_relative_l2
+upload,encoder,30,,0,0,0,0.000000
+upload,decoder,30,,0,0,0,0.000000
+mapped,encoder,30,21,881,1,0.015625,0.024936
+mapped,decoder,30,22,248964,256,0.5,0.024936
+mapped-blocking,encoder,30,0,4,1,0.00390625,0.166374
+mapped-blocking,decoder,30,1,116287,231,0.75,0.166374
+mapped-repeat,encoder,30,8,1167,1,0.25,0.093895
+mapped-repeat,decoder,30,9,290702,256,0.5,0.093895

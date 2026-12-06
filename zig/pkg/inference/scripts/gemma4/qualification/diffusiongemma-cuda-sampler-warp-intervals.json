@@ -1,0 +1,125 @@
+{
+  "fixture": "45-token LSM public prompt first logits",
+  "fixture_sha256": "626e2adf90383d8176e4e5043d37192ad3f172318bc2036674512f7f8c8aeda1",
+  "observed_rows": 256,
+  "vocabulary": 262144,
+  "old_fatbin_sha256": "bcefa6b5f350fcdfad8f9239709c60231b8e384f7d1e56dc5c05c1aacfbe684b",
+  "candidate_fatbin_sha256": "daf7d9befdca1687f99559d75dde3edf2eb634792963df4d5d187788306e66bd",
+  "resources": {
+    "prototype": {
+      "max_threads": 1024,
+      "static_shared_bytes": 6176,
+      "local_bytes": 0,
+      "registers": 40
+    },
+    "production": {
+      "max_threads": 1024,
+      "static_shared_bytes": 6176,
+      "local_bytes": 0,
+      "registers": 40
+    },
+    "coalesced_control": {
+      "max_threads": 1024,
+      "static_shared_bytes": 4176,
+      "local_bytes": 0,
+      "registers": 44
+    }
+  },
+  "temperatures": {
+    "0.4": {
+      "temperature": 0.4,
+      "conditioning_word_errors": 0,
+      "argmax_errors": 0,
+      "sample_errors": 0,
+      "entropy_bit_errors": 0,
+      "cuda_event_ms": {
+        "prototype": [
+          18.646228790283203,
+          17.510986328125,
+          17.476287841796875,
+          17.81720479329427,
+          18.006261189778645,
+          17.47009023030599,
+          18.243541717529297
+        ],
+        "production": [
+          11.902037302652994,
+          12.225877126057943,
+          11.548661549886068,
+          11.556597391764322,
+          11.57369613647461,
+          11.556779225667318,
+          11.900875091552734
+        ],
+        "coalesced_control": [
+          4.75108273824056,
+          4.615711847941081,
+          4.60972785949707,
+          4.785312016805013,
+          4.705653190612793,
+          4.628810564676921,
+          4.64357344309489
+        ]
+      },
+      "median_ms": {
+        "prototype": 17.81720479329427,
+        "production": 11.57369613647461,
+        "coalesced_control": 4.64357344309489
+      },
+      "coalesced_vs_canonical": {
+        "conditioning_word_errors": 0,
+        "argmax_errors": 0,
+        "sample_errors": 0,
+        "entropy_bit_errors": 0
+      }
+    },
+    "0.8": {
+      "temperature": 0.8,
+      "conditioning_word_errors": 0,
+      "argmax_errors": 0,
+      "sample_errors": 0,
+      "entropy_bit_errors": 0,
+      "cuda_event_ms": {
+        "prototype": [
+          17.887583414713543,
+          18.051231384277344,
+          18.059295654296875,
+          17.47384516398112,
+          18.30569585164388,
+          17.643765767415363,
+          18.000811258951824
+        ],
+        "production": [
+          12.253290812174479,
+          12.261248270670572,
+          11.56601587931315,
+          12.22213363647461,
+          11.887371063232422,
+          11.779584248860678,
+          11.66701889038086
+        ],
+        "coalesced_control": [
+          4.642688115437825,
+          4.659455935160319,
+          4.822154680887858,
+          4.705312093098958,
+          4.82091744740804,
+          4.689087867736816,
+          4.695018768310547
+        ]
+      },
+      "median_ms": {
+        "prototype": 18.000811258951824,
+        "production": 11.887371063232422,
+        "coalesced_control": 4.695018768310547
+      },
+      "coalesced_vs_canonical": {
+        "conditioning_word_errors": 0,
+        "argmax_errors": 0,
+        "sample_errors": 0,
+        "entropy_bit_errors": 0
+      }
+    }
+  },
+  "coalesced_module_sha256": "16aab2d25682ee3f6c8db78565fca60a8a43e40b1db45da5d72fccff8ec704fb"
+}
