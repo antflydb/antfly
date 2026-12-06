@@ -150,6 +150,12 @@ def llama_receipt(log, modality, expected_prompt_sha256=None):
             prompt_eval_ms=float(stages[3]),
             prompt_eval_tokens=int(stages[4]),
         )
+    batch_ms = [
+        int(value) for value in re.findall(r"mtmd batch encoding done in (\d+) ms", log)
+    ]
+    if batch_ms:
+        stage_timings["vision_encode_batches"] = len(batch_ms)
+        stage_timings["vision_encode_batch_total_ms"] = sum(batch_ms)
     if language := re.search(r"qualify language_sync_us=(\d+)", log):
         stage_timings["language_sync_us"] = int(language[1])
     first_chunk = llama_timestamp_us(log, "chunk=0 ")

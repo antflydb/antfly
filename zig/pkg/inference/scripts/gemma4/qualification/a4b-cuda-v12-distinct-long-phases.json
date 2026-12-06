@@ -8,6 +8,8 @@
       "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
       "first_sample_us": 31524,
       "decode_us": 7487716,
+      "vision_encode_batches": 24,
+      "vision_encode_batch_total_ms": 1281,
       "vision_prefill_us": 2871192
     },
     "engine": "llama",
@@ -57,6 +59,8 @@
       "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
       "first_sample_us": 30314,
       "decode_us": 7477035,
+      "vision_encode_batches": 24,
+      "vision_encode_batch_total_ms": 1273,
       "vision_prefill_us": 2826376
     },
     "engine": "llama",
@@ -106,6 +110,8 @@
       "prompt_sha256": "706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3",
       "first_sample_us": 30064,
       "decode_us": 7497185,
+      "vision_encode_batches": 24,
+      "vision_encode_batch_total_ms": 1297,
       "vision_prefill_us": 2885474
     },
     "engine": "llama",
