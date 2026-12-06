@@ -19,3 +19,7 @@ python3 scripts/ci/qualify-v03-server-upgrade.py \
 Use a separate evidence directory for each additional suite. Use `--standby-only` for standby WAL, seed publication, restore, activation and restart. Use `--schema-only` for TTL and schema history, `--managed-only --chunked` for chunk-backed embedding indexes, and `--swarm-only` for stopped Raft groups. The `--seed-only` and `--verify-only` options split fixture creation from candidate verification.
 
 Use `--cohere-only` to verify that an index written with a fixed Cohere input role reopens, uses the same role for semantic queries and serves its existing document vectors. After reopening, the fixture writes a new document, checks the materialized decision, and compares its specification hash with the one recorded by the release binary.
+
+Use `--lite-only` to qualify a v0.3.x Lite portable backup. The harness restores into a new candidate database, verifies a released document, updates it and checks it again after reopening. See the [Lite upgrade procedure](../guides/lite.mdx#upgrading-lite).
+
+Use `--rpc-only` to check both rolling upgrade orders against a released worker and coordinator. The harness restarts a two-shard table and checks retained SQL pages and algebraic partials on the wire. Scoped enrichment retries retain the binary ESR2 snapshot and cursor and ticket formats shipped in v0.3.x.

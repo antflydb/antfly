@@ -540,6 +540,7 @@ pub const ApiHttpClient = struct {
     internal_service: ?internal_service_auth.Config = null,
     /// Borrowed, scoped to one internal query/preflight client.
     prepared_query_routing: ?[]const u8 = null,
+    include_resolved_indexes: bool = true,
 
     /// Scoped user authority; native owner grants are minted only after the
     /// exact outgoing body exists. Neither keys nor borrowed request state
@@ -1998,6 +1999,7 @@ pub const ApiHttpClient = struct {
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
+            .headers = if (self.include_resolved_indexes) &.{.{ .name = routes.resolved_indexes_header, .value = "1" }} else &.{},
             .body = body,
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
@@ -2900,6 +2902,7 @@ pub const ApiHttpClient = struct {
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
+            .headers = if (self.include_resolved_indexes) &.{.{ .name = routes.resolved_indexes_header, .value = "1" }} else &.{},
             .body = body,
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,

@@ -31,19 +31,17 @@
 //! ```
 //! offset  bytes  field
 //! 0       4      magic ("ARDO")
-//! 4       2      format_version (2; version 1 records stop at offset 24)
-//! 6       2      header_len (32 for version 2, 24 for version 1; present
+//! 4       2      format_version (2)
+//! 6       2      header_len (32; present
 //!                for forward compatibility the same way
 //!                lsm_backend/wal.zig's own record header carries one)
 //! 8       4      payload_len
 //! 12      8      commit_sequence
 //! 20      4      crc32: version 2 covers payload_len, commit_sequence,
-//!                salt and the payload (`RecordHeader.checksum`); version 1
-//!                covers the payload only
+//!                salt and the payload (`RecordHeader.checksum`)
 //! 24      8      salt (version 2): chosen at random each time the log
 //!                restarts at its first byte, and repeated in every record
-//!                until the next restart, like SQLite's WAL salts. A
-//!                version 1 record's salt is 0.
+//!                until the next restart, like SQLite's WAL salts.
 //! 32      -      payload
 //! ```
 //!
@@ -84,10 +82,6 @@ pub const magic: u32 = 0x4f445241;
 pub const format_version: u16 = 2;
 
 pub const header_len: usize = 32;
-
-/// A version 1 header: the first 24 bytes, with no salt.
-pub const legacy_format_version: u16 = 1;
-pub const legacy_header_len: usize = 24;
 
 /// Two preallocated WAL extents. A checkpoint publishes the selected
 /// extent and the sequence that retired the previous one together.
@@ -356,9 +350,15 @@ pub const RecordHeader = struct {
     /// since a plain decode needs to be callable on untrusted bytes without
     /// deciding what to do about them.
     pub fn decode(bytes: *const [header_len]u8) RecordHeader {
-        var header = decodeLegacy(bytes[0..legacy_header_len]);
-        if (header.format_version != legacy_format_version) header.salt = std.mem.readInt(u64, bytes[24..32], .little);
-        return header;
+        return .{
+            .magic = std.mem.readInt(u32, bytes[0..4], .little),
+            .format_version = std.mem.readInt(u16, bytes[4..6], .little),
+            .header_len = std.mem.readInt(u16, bytes[6..8], .little),
+            .payload_len = std.mem.readInt(u32, bytes[8..12], .little),
+            .commit_sequence = std.mem.readInt(u64, bytes[12..20], .little),
+            .crc32 = std.mem.readInt(u32, bytes[20..24], .little),
+            .salt = std.mem.readInt(u64, bytes[24..32], .little),
+        };
     }
 
     /// The checksum this header's record must carry. Version 2 covers the
@@ -366,7 +366,6 @@ pub const RecordHeader = struct {
     /// record's salt or sequence fails it rather than reading as another
     /// run's record.
     pub fn checksum(self: RecordHeader, payload: []const u8) u32 {
-        if (self.format_version == legacy_format_version) return Crc32.hash(payload);
         var fields: [20]u8 = undefined;
         std.mem.writeInt(u32, fields[0..4], self.payload_len, .little);
         std.mem.writeInt(u64, fields[4..12], self.commit_sequence, .little);
@@ -382,26 +381,6 @@ pub const RecordHeader = struct {
         var header = self;
         header.crc32 = header.checksum(payload);
         return header;
-    }
-
-    fn decodeLegacy(bytes: *const [legacy_header_len]u8) RecordHeader {
-        return .{
-            .magic = std.mem.readInt(u32, bytes[0..4], .little),
-            .format_version = std.mem.readInt(u16, bytes[4..6], .little),
-            .header_len = std.mem.readInt(u16, bytes[6..8], .little),
-            .payload_len = std.mem.readInt(u32, bytes[8..12], .little),
-            .commit_sequence = std.mem.readInt(u64, bytes[12..20], .little),
-            .crc32 = std.mem.readInt(u32, bytes[20..24], .little),
-        };
-    }
-
-    /// The header's length when it is a well-formed header of a known
-    /// version, else null.
-    fn knownLength(self: RecordHeader) ?usize {
-        if (self.magic != magic) return null;
-        if (self.format_version == format_version and self.header_len == header_len) return header_len;
-        if (self.format_version == legacy_format_version and self.header_len == legacy_header_len) return legacy_header_len;
-        return null;
     }
 };
 
@@ -445,23 +424,21 @@ pub const Trailer = struct {
     }
 };
 
-/// Reads the header at `offset` (`available` bytes remain there). Version
-/// 1 headers are 24 bytes and carry salt 0.
+/// The frame at the current log offset.
 const ReadHeader = union(enum) {
     /// Fewer bytes than a header needs.
     short,
-    /// An all-zero header: the log's end (a version 1 end marker, or space
-    /// never written).
+    /// Unwritten or reset log space.
     zero,
     /// An end trailer.
     trailer: Trailer,
     /// Not a header of any known version.
     garbage,
-    record: struct { header: RecordHeader, len: usize },
+    record: RecordHeader,
 };
 
 fn readHeaderAt(file: File, io: Io, offset: u64, available: u64) !ReadHeader {
-    if (available < legacy_header_len) return .short;
+    if (available == 0) return .short;
     var buf: [header_len]u8 = @splat(0);
     const want: usize = @intCast(@min(available, header_len));
     const got = try file.readPositionalAll(io, buf[0..want], offset);
@@ -469,19 +446,17 @@ fn readHeaderAt(file: File, io: Io, offset: u64, available: u64) !ReadHeader {
 }
 
 fn decodeReadHeader(buf: *const [header_len]u8, got: usize) ReadHeader {
-    if (got < legacy_header_len) return .short;
-    if (isAllZero(buf[0..legacy_header_len])) return .zero;
-    if (std.mem.readInt(u32, buf[0..4], .little) == trailer_magic) {
-        if (got < header_len) return .short;
+    // A complete version prefix is enough to reject a retired frame, even
+    // when its shorter header ends at the physical end of the file.
+    if (got >= 8 and std.mem.readInt(u32, buf[0..4], .little) == magic and
+        std.mem.readInt(u16, buf[4..6], .little) != format_version) return .garbage;
+    if (got < header_len) return .short;
+    if (isAllZero(buf)) return .zero;
+    if (std.mem.readInt(u32, buf[0..4], .little) == trailer_magic)
         return if (Trailer.decode(buf)) |trailer| .{ .trailer = trailer } else .garbage;
-    }
-    var header = RecordHeader.decodeLegacy(buf[0..legacy_header_len]);
-    const len = header.knownLength() orelse return .garbage;
-    if (len == header_len) {
-        if (got < header_len) return .short;
-        header.salt = std.mem.readInt(u64, buf[24..32], .little);
-    }
-    return .{ .record = .{ .header = header, .len = len } };
+    const header = RecordHeader.decode(buf);
+    if (header.magic != magic or header.header_len != header_len) return .garbage;
+    return .{ .record = header };
 }
 
 pub const AppendError = error{
@@ -542,11 +517,11 @@ pub const Writer = struct {
 
     /// The salt every record of this run of the log carries: a fresh random
     /// one when the log restarts at its first byte, else the salt of the
-    /// record there (0 for a version 1 log), whose run this writer resumes.
+    /// record there, whose run this writer resumes.
     fn currentSalt(self: *Writer) error{ReadFailed}!u64 {
         if (self.salt) |salt| return salt;
         const salt: u64 = if (self.tail == 0) self.freshSalt() else switch (readHeaderAt(self.file, self.io, self.base_offset, self.capacity) catch return error.ReadFailed) {
-            .record => |first| first.header.salt,
+            .record => |first| first.salt,
             // A resumed log always starts with a record; without one,
             // nothing can share this run.
             .short, .zero, .trailer, .garbage => self.freshSalt(),
@@ -1004,10 +979,10 @@ fn replayBoundedWithWindow(
         const remaining = capacity - pos;
         var raw_header: [header_len]u8 = undefined;
         const want: usize = @intCast(@min(remaining, header_len));
-        const got = if (want < legacy_header_len) 0 else try window.read(file, io, raw_header[0..want], base_offset + pos, base_offset + capacity);
-        const header, const record_header_len = switch (decodeReadHeader(&raw_header, got)) {
+        const got = if (want == 0) 0 else try window.read(file, io, raw_header[0..want], base_offset + pos, base_offset + capacity);
+        const header = switch (decodeReadHeader(&raw_header, got)) {
             // Too little room left for any header: the region's end.
-            .short => return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = if (remaining < legacy_header_len) .end_of_region else .torn_tail },
+            .short => return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = if (remaining < header_len) .end_of_region else .torn_tail },
             // The append writes the payload and trailer before its
             // header. At a zero header those bytes cannot distinguish an
             // interrupted append from an erased record. The durable
@@ -1027,7 +1002,7 @@ fn replayBoundedWithWindow(
             // been folded (the only kind ever restarted) may be the middle
             // of a retired record: the end, as in point-in-time recovery.
             .garbage => return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = try unclearStop(file, io, base_offset, capacity, pos, restartable, run_salt, last_sequence) },
-            .record => |record| .{ record.header, record.len },
+            .record => |record| record,
         };
         // A retired record, or retired payload bytes that happen to read as
         // a header, never carries this run's salt (chosen after they were
@@ -1040,13 +1015,13 @@ fn replayBoundedWithWindow(
             // A retired run's record is whole under its own salt: the end.
             // Anything else here (a committed record with a damaged salt,
             // retired payload bytes that read as a header) is unclear.
-            const complete = try readRecordPayload(allocator, file, io, base_offset + pos, remaining, header, record_header_len, &payload_buf);
+            const complete = try readRecordPayload(allocator, file, io, base_offset + pos, remaining, header, &payload_buf);
             const retired = complete and header.checksum(payload_buf.items) == header.crc32;
             // The older writer could leave no trailer at the extent edge.
             // A checksum that matches only with this run's salt provides
             // evidence that its last record is damaged, not retired bytes.
-            if (complete and !retired and record_header_len == header_len and
-                remaining - record_header_len - header.payload_len < header_len and
+            if (complete and !retired and
+                remaining - header_len - header.payload_len < header_len and
                 header.commit_sequence > (last_sequence orelse 0))
             {
                 var corrected = header;
@@ -1066,7 +1041,7 @@ fn replayBoundedWithWindow(
         }
 
         const payload_len: u64 = header.payload_len;
-        if (record_header_len + payload_len > remaining) {
+        if (header_len + payload_len > remaining) {
             // This framing can be left by an interrupted header write.
             // Protected recovery independently verifies the promised end.
             return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .torn_tail };
@@ -1075,7 +1050,7 @@ fn replayBoundedWithWindow(
         payload_buf.clearRetainingCapacity();
         try payload_buf.resize(allocator, payload_len);
         if (payload_len != 0) {
-            const payload_got = try window.read(file, io, payload_buf.items, base_offset + pos + record_header_len, base_offset + capacity);
+            const payload_got = try window.read(file, io, payload_buf.items, base_offset + pos + header_len, base_offset + capacity);
             if (payload_got < payload_len) {
                 return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .torn_tail };
             }
@@ -1145,19 +1120,19 @@ fn replayBoundedWithWindow(
         }
 
         if (window.output) |output| {
-            try output.interface.writeAll(raw_header[0..record_header_len]);
+            try output.interface.writeAll(raw_header[0..header_len]);
             try output.interface.writeAll(payload_buf.items);
         }
 
         if (!superseded) {
             if (on_record) |cb| {
-                try cb(ctx, .{ .commit_sequence = header.commit_sequence, .payload = payload_buf.items, .offset = pos, .end_offset = pos + record_header_len + payload_len });
+                try cb(ctx, .{ .commit_sequence = header.commit_sequence, .payload = payload_buf.items, .offset = pos, .end_offset = pos + header_len + payload_len });
             }
             count += 1;
         }
 
         if (run_salt == null) run_salt = header.salt;
-        pos += record_header_len + payload_len;
+        pos += header_len + payload_len;
         last_sequence = header.commit_sequence;
         if (window.output != null and max_sequence == header.commit_sequence) {
             return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .durable_ceiling };
@@ -1171,26 +1146,26 @@ fn replayBoundedWithWindow(
 /// authority tell "another writer reset this log and appended" apart from
 /// "the old log is still here" without scanning it.
 pub fn firstRecordNewerThan(allocator: Allocator, file: File, io: Io, base_offset: u64, capacity: u64, floor: u64) !?u64 {
-    const header, const len = switch (try readHeaderAt(file, io, base_offset, capacity)) {
-        .record => |record| .{ record.header, record.len },
+    const header = switch (try readHeaderAt(file, io, base_offset, capacity)) {
+        .record => |record| record,
         .short, .zero, .trailer, .garbage => return null,
     };
     if (header.commit_sequence <= floor) return null;
-    if (len + @as(u64, header.payload_len) > capacity) return null;
+    if (header_len + @as(u64, header.payload_len) > capacity) return null;
     const payload = try allocator.alloc(u8, header.payload_len);
     defer allocator.free(payload);
-    if (try file.readPositionalAll(io, payload, base_offset + len) < payload.len) return null;
+    if (try file.readPositionalAll(io, payload, base_offset + header_len) < payload.len) return null;
     if (header.checksum(payload) != header.crc32) return null;
     return header.commit_sequence;
 }
 
 /// Reads a complete record payload at `offset`. Reuses `buf`.
-fn readRecordPayload(allocator: Allocator, file: File, io: Io, offset: u64, available: u64, header: RecordHeader, header_bytes: usize, buf: *std.ArrayList(u8)) !bool {
+fn readRecordPayload(allocator: Allocator, file: File, io: Io, offset: u64, available: u64, header: RecordHeader, buf: *std.ArrayList(u8)) !bool {
     const payload_len: u64 = header.payload_len;
-    if (header_bytes + payload_len > available) return false;
+    if (header_len + payload_len > available) return false;
     buf.clearRetainingCapacity();
     try buf.resize(allocator, payload_len);
-    return try file.readPositionalAll(io, buf.items, offset + header_bytes) == payload_len;
+    return try file.readPositionalAll(io, buf.items, offset + header_len) == payload_len;
 }
 
 /// How a scan stops at `pos` on bytes that are neither this run's next
@@ -1199,7 +1174,7 @@ fn readRecordPayload(allocator: Allocator, file: File, io: Io, offset: u64, avai
 /// The retired run's bytes were written before this run's salt was chosen,
 /// so any later header carrying it means the run continues past `pos`:
 /// damage, corrupt. With none, `pos` is the run's end. A log that was never
-/// restarted (or a version 1 run, salt 0) holds no retired bytes: corrupt.
+/// restarted holds no retired bytes: corrupt.
 fn unclearStop(file: File, io: Io, base_offset: u64, capacity: u64, pos: u64, restartable: bool, run_salt: ?u64, last_sequence: ?u64) !StopReason {
     const salt = run_salt orelse return .corrupt_record;
     if (!restartable or salt == 0 or pos == 0) return .corrupt_record;
@@ -1249,11 +1224,11 @@ fn laterRunHeader(file: File, io: Io, base_offset: u64, capacity: u64, from: u64
     return false;
 }
 
-/// The salt of the record at the log's start (0 for a version 1 record),
+/// The salt of the record at the log's start,
 /// or null when the log does not start with a record.
 pub fn firstRecordSalt(file: File, io: Io, base_offset: u64, capacity: u64) !?u64 {
     return switch (try readHeaderAt(file, io, base_offset, capacity)) {
-        .record => |record| record.header.salt,
+        .record => |record| record.salt,
         .short, .zero, .trailer, .garbage => null,
     };
 }
@@ -1564,35 +1539,6 @@ test "replay ends a reused log at a forged header inside a retired payload" {
     try testing.expectEqual(@as(u64, 1), outcome.valid_count);
     try testing.expectEqual(@as(?u64, 7), outcome.last_sequence);
     try testing.expectEqual(end, outcome.valid_bytes);
-    try testing.expectEqual(StopReason.end_of_region, outcome.stop_reason);
-}
-
-test "replay reads a version 1 log and its writer continues it" {
-    const io = testing.io;
-    const capacity: u64 = 4096;
-    var region = try makeTempRegion(io, capacity);
-    defer cleanupTempRegion(io, &region.file, region.path[0..region.path_len]);
-
-    var pos: u64 = 0;
-    for ([_][]const u8{ "one", "two" }, 1..) |payload, sequence| {
-        var buf: [header_len]u8 = undefined;
-        const legacy: RecordHeader = .{ .format_version = legacy_format_version, .header_len = legacy_header_len, .payload_len = @intCast(payload.len), .commit_sequence = sequence, .crc32 = Crc32.hash(payload) };
-        legacy.encode(&buf);
-        try region.file.writePositionalAll(io, buf[0..legacy_header_len], pos);
-        try region.file.writePositionalAll(io, payload, pos + legacy_header_len);
-        pos += legacy_header_len + payload.len;
-    }
-    const legacy_outcome = try replayBounded(testing.allocator, region.file, io, 0, capacity, null, null, null, null, null);
-    try testing.expectEqual(@as(u64, 2), legacy_outcome.valid_count);
-    try testing.expectEqual(pos, legacy_outcome.valid_bytes);
-
-    // Resuming a version 1 log continues its run: salt 0.
-    var writer = Writer.initAt(region.file, io, 0, capacity, pos, 2);
-    try writer.append(3, "three");
-    try testing.expectEqual(@as(?u64, 0), writer.salt);
-    const outcome = try replayBounded(testing.allocator, region.file, io, 0, capacity, null, null, null, null, null);
-    try testing.expectEqual(@as(u64, 3), outcome.valid_count);
-    try testing.expectEqual(@as(?u64, 3), outcome.last_sequence);
     try testing.expectEqual(StopReason.end_of_region, outcome.stop_reason);
 }
 
@@ -2163,12 +2109,16 @@ test "replay rejects an unsupported format version as corrupt, not benign" {
 
     var header_buf: [header_len]u8 = undefined;
     var bad = (RecordHeader{ .payload_len = 2, .commit_sequence = 2, .crc32 = 0, .salt = writer.salt.? }).sealed("hi");
-    bad.format_version = format_version + 1;
-    bad.encode(&header_buf);
-    try region.file.writePositionalAll(io, &header_buf, writer.tail);
-    try region.file.writePositionalAll(io, "hi", writer.tail + header_len);
+    for ([_]u16{ 1, format_version + 1 }) |unsupported| {
+        bad.format_version = unsupported;
+        bad.header_len = if (unsupported == 1) 24 else header_len;
+        bad.crc32 = if (unsupported == 1) Crc32.hash("hi") else bad.checksum("hi");
+        bad.encode(&header_buf);
+        try region.file.writePositionalAll(io, header_buf[0..bad.header_len], writer.tail);
+        try region.file.writePositionalAll(io, "hi", writer.tail + bad.header_len);
 
-    const outcome = try replay(testing.allocator, region.file, io, 0, capacity, null, null, null);
-    try testing.expectEqual(@as(u64, 1), outcome.valid_count);
-    try testing.expectEqual(StopReason.corrupt_record, outcome.stop_reason);
+        const outcome = try replay(testing.allocator, region.file, io, 0, capacity, null, null, null);
+        try testing.expectEqual(@as(u64, 1), outcome.valid_count);
+        try testing.expectEqual(StopReason.corrupt_record, outcome.stop_reason);
+    }
 }

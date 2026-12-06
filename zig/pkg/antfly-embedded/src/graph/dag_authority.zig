@@ -1743,30 +1743,6 @@ pub const Contributions = struct {
         return receipt;
     }
 
-    /// Stage the committed decision, effective manifests and accepted adjacency
-    /// in one write transaction. The transaction owns rollback on any error.
-    pub fn accept(alloc: A, txn: anytype, token: Token, versions: Digest, replacements: []const Replacement) !Receipt {
-        try requireCandidate(token, versions, replacements);
-        if (try Storage.readReceipt(txn, token.domain, token.attempt)) |_| {
-            return Storage.resolve(txn, token, .accepted);
-        }
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        // A durable commit decision must not be subject to a fresh admission
-        // deadline or to limits changed since the participant voted.
-        const state = try Storage.load(txn, token.domain);
-        try state.require(token);
-        if (!state.pending.?.validated) return error.GraphConstraintNotValidated;
-        var replay_budget: validation.Budget = .{
-            .limits = .{ .edges = std.math.maxInt(usize), .bytes = std.math.maxInt(usize), .requests = std.math.maxInt(usize) },
-            .clock = .{ .context = &arena, .now = replayTime },
-        };
-        const delta = try plan(arena.allocator(), txn, token.domain, replacements, .mutation, &replay_budget);
-        const receipt = try Storage.accept(alloc, txn, token, delta.adjacency, delta.membership);
-        try stageManifests(alloc, txn, token.domain, replacements);
-        return receipt;
-    }
-
     fn stageManifests(alloc: A, txn: anytype, id: Digest, replacements: []const Replacement) !void {
         for (replacements) |replacement| {
             const storage_key = try key(alloc, id, replacement);
@@ -1788,10 +1764,6 @@ pub const Contributions = struct {
         }
     }
 
-    fn replayTime(_: *anyopaque) u64 {
-        return 0;
-    }
-
     fn requireCandidate(token: Token, versions: Digest, replacements: []const Replacement) !void {
         const digest = candidate(versions, replacements);
         if (!std.mem.eql(u8, &digest, &token.attempt.candidate)) return error.GraphConstraintAttemptConflict;
@@ -1804,7 +1776,6 @@ pub const TransactionParticipant = struct {
     const validation = @import("dag_validation.zig");
     const A = std.mem.Allocator;
     const prefix = "\x00\x00__metadata__:dag-prepared:";
-    const legacy_magic = "DAGP\x01";
     const magic = "DAGP\x02";
     const max_packet_bytes = 64 * 1024 * 1024;
 
@@ -1975,18 +1946,13 @@ pub const TransactionParticipant = struct {
                 const owned_raw = try scratch.dupe(u8, raw);
                 var packet: Packet = .{ .remaining = owned_raw };
                 const header = try packet.take(magic.len);
-                const legacy = std.mem.eql(u8, header, legacy_magic);
-                if (!legacy and !std.mem.eql(u8, header, magic)) return error.InvalidDagAuthority;
+                if (!std.mem.eql(u8, header, magic)) return error.InvalidDagAuthority;
                 const versions = (try packet.take(32))[0..32].*;
                 const replacements = try packet.decode(scratch);
                 const vote_payload = owned_raw[magic.len .. owned_raw.len - packet.remaining.len];
-                if (retain_vote) try stageAcceptedVote(scratch, txn, token, vote_payload);
-                if (legacy) {
-                    if (packet.remaining.len != 0) return error.InvalidDagAuthority;
-                    break :blk try Contributions.accept(scratch, txn, token, versions, replacements);
-                }
                 const delta = try packet.decodeDelta(scratch);
                 try Contributions.requireCandidate(token, versions, replacements);
+                if (retain_vote) try stageAcceptedVote(scratch, txn, token, vote_payload);
                 const accepted = try Storage.accept(scratch, txn, token, delta.adjacency, delta.membership);
                 try Contributions.stageManifests(scratch, txn, token.domain, replacements);
                 break :blk accepted;
@@ -2316,7 +2282,6 @@ test "DAG contribution acceptance persists full manifests and fences owner swaps
         var budget: Contributions.validation.Budget = .{ .clock = .{ .now = Txn.now, .context = &txn } };
         var witness: Contributions.validation.Witness = .{};
         try TransactionParticipant.prepare(alloc, &txn, token, versions, replacements, &budget, &witness);
-        try std.testing.expectError(error.GraphConstraintAttemptConflict, Contributions.accept(alloc, &txn, token, @splat(9), replacements));
         if (revision == 0) {
             try Storage.takeover(&txn, id, epoch, epoch + 1);
             try std.testing.expectError(error.GraphConstraintOwnerChanged, TransactionParticipant.resolve(alloc, &txn, id, epoch, attempt, .accepted));
@@ -2326,6 +2291,9 @@ test "DAG contribution acceptance persists full manifests and fences owner swaps
             writable[0] ^= 1;
             try std.testing.expectError(error.InvalidDagAuthority, TransactionParticipant.resolve(alloc, &txn, id, epoch, attempt, .accepted));
             writable[0] ^= 1;
+            writable[TransactionParticipant.magic.len] ^= 1; // producer versions are bound to the reserved candidate
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, TransactionParticipant.resolve(alloc, &txn, id, epoch, attempt, .accepted));
+            writable[TransactionParticipant.magic.len] ^= 1;
             writable[writable.len - 1] ^= 1;
             try std.testing.expectError(error.GraphConstraintAttemptConflict, TransactionParticipant.resolve(alloc, &txn, id, epoch, attempt, .accepted));
             writable[writable.len - 1] ^= 1;
@@ -2337,8 +2305,13 @@ test "DAG contribution acceptance persists full manifests and fences owner swaps
             defer scratch.deinit();
             _ = try packet.decode(scratch.allocator());
             const legacy = try scratch.allocator().dupe(u8, persisted[0 .. persisted.len - packet.remaining.len]);
-            @memcpy(legacy[0..TransactionParticipant.legacy_magic.len], TransactionParticipant.legacy_magic);
+            @memcpy(legacy[0..TransactionParticipant.magic.len], "DAGP\x01");
+            const original = try scratch.allocator().dupe(u8, persisted);
             try txn.put(&TransactionParticipant.key(id), legacy);
+            try std.testing.expectError(error.InvalidDagAuthority, TransactionParticipant.resolveRetainingVote(alloc, &txn, id, epoch, attempt, .accepted));
+            try std.testing.expect((try Storage.readReceipt(&txn, id, attempt)) == null);
+            try std.testing.expect(!txn.rows.contains(&TransactionParticipant.acceptedKey(attempt.transaction, id)));
+            try txn.put(&TransactionParticipant.key(id), original);
         }
         const receipt = try TransactionParticipant.resolveRetainingVote(alloc, &txn, id, epoch, attempt, .accepted);
         {
@@ -2373,7 +2346,7 @@ test "DAG contribution acceptance persists full manifests and fences owner swaps
             const reverse_token = (try Storage.begin(&txn, id, epoch, 2, rejected)).reserved;
             try std.testing.expectError(error.GraphConstraintBusy, Storage.retire(&txn, id, epoch));
             try std.testing.expectError(error.GraphCycle, Contributions.prepare(alloc, &txn, reverse_token, versions, reverse, &budget, &witness));
-            try std.testing.expectError(error.GraphConstraintNotValidated, Contributions.accept(alloc, &txn, reverse_token, versions, reverse));
+            try std.testing.expectError(error.GraphConstraintNotValidated, TransactionParticipant.resolve(alloc, &txn, id, epoch, rejected, .accepted));
             _ = try TransactionParticipant.resolve(alloc, &txn, id, epoch, rejected, .semantic_rejection);
             try std.testing.expectError(error.GraphCycle, Storage.requireAccepted(&txn, id, 2, rejected));
             try std.testing.expectError(error.GraphConstraintRevisionChanged, Storage.requireAccepted(&txn, id, 1, rejected));

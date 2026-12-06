@@ -1708,10 +1708,10 @@ const RoutePinnedCatalog = struct {
 
     // Retain the base catalog's compact read/validation capability. Rebuilding
     // a bulk projection here loses sources that deliberately expose only the
-    // exact table route. Callers still compare the fresh result to their fence.
+    // exact table route. Related-table reads resolve their own namespace here.
+    // Fence validation still requires this request's pinned table.
     fn resolveRoute(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, query: table_catalog.RouteQuery, deadline_ns: ?u64) !table_catalog.RouteResult {
         const self = cast(ptr);
-        if (!std.mem.eql(u8, self.table_name, table_name)) return error.RouteIdentityNotPinned;
         if (self.base.vtable.resolve_route) |resolve|
             return try resolve(self.base.ptr, alloc, table_name, query, deadline_ns);
         return try table_catalog.resolveRoute(alloc, try self.base.routingSource(), table_name, query, deadline_ns);
@@ -2309,11 +2309,7 @@ const AlgebraicPartialResponseInput = struct {
     canonical_axis: []const u8,
     metric: []const u8 = "",
     law: []const u8,
-    // `value_base64` is the canonical binary-safe wire representation. Keep
-    // `value` optional so rolling upgrades can still read responses from an
-    // older peer.
-    value: ?[]const u8 = null,
-    value_base64: ?[]const u8 = null,
+    value_base64: []const u8,
 };
 
 const AlgebraicPartialsResponseInput = struct {
@@ -4310,7 +4306,9 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
         var wait_budget = self.catalog.budget(null);
-        wait_budget.deadline_ns = if (deadline_ns) |deadline| @min(deadline, wait_budget.nowNs() +| 5 * std.time.ns_per_s) else wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+        if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
+            wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
         while (true) {
             try wait_budget.checkpoint();
             if (cancellation) |token| try token.check();
@@ -16307,7 +16305,10 @@ fn parseAlgebraicPartialsResponse(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) ![]db_mod.algebraic.distributed.Partial {
-    var parsed = try std.json.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{});
+    var parsed = std.json.parseFromSlice(AlgebraicPartialsResponseInput, alloc, body, .{}) catch |err| switch (err) {
+        error.UnknownField, error.MissingField => return error.InvalidQueryRequest,
+        else => return err,
+    };
     defer parsed.deinit();
     const partials = try alloc.alloc(db_mod.algebraic.distributed.Partial, parsed.value.partials.len);
     var initialized: usize = 0;
@@ -16321,19 +16322,14 @@ fn parseAlgebraicPartialsResponse(
     }
     for (parsed.value.partials, 0..) |partial, i| {
         const law_id = std.meta.stringToEnum(db_mod.algebraic.law.Id, partial.law) orelse return error.InvalidQueryRequest;
-        if ((partial.value == null) == (partial.value_base64 == null)) return error.InvalidQueryRequest;
         const canonical_axis = try alloc.dupe(u8, partial.canonical_axis);
         errdefer alloc.free(canonical_axis);
         const metric = try alloc.dupe(u8, partial.metric);
         errdefer alloc.free(metric);
-        const value = if (partial.value_base64) |encoded| blk: {
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch return error.InvalidQueryRequest;
-            const decoded = try alloc.alloc(u8, decoded_len);
-            errdefer alloc.free(decoded);
-            std.base64.standard.Decoder.decode(decoded, encoded) catch return error.InvalidQueryRequest;
-            break :blk decoded;
-        } else try alloc.dupe(u8, partial.value.?);
+        const len = std.base64.standard.Decoder.calcSizeForSlice(partial.value_base64) catch return error.InvalidQueryRequest;
+        const value = try alloc.alloc(u8, len);
         errdefer alloc.free(value);
+        std.base64.standard.Decoder.decode(value, partial.value_base64) catch return error.InvalidQueryRequest;
         partials[i] = .{
             .canonical_axis = canonical_axis,
             .metric = metric,
@@ -17521,6 +17517,7 @@ fn queryResponseRemote(
         req.native_query_cut = try cut.forGroup(group_id);
     };
     var client = http_client.ApiHttpClient.init(alloc, executor);
+    client.include_resolved_indexes = !req.omit_resolved_indexes;
     const prepared = try @import("prepared_query_routing.zig").encode(alloc, table_name, req);
     defer if (prepared) |value| alloc.free(value);
     client.prepared_query_routing = prepared;
@@ -24318,6 +24315,10 @@ fn consumerTests() type {
                 8001,
             );
             try std.testing.expect(related_namespace.eql(.{ .table_id = 9, .shard_id = 8001, .range_id = 31 }));
+            try std.testing.expectError(
+                error.RouteIdentityNotPinned,
+                table_catalog.validateCatalogRouteFenceUntil(std.testing.allocator, pinned_source, "related", fence, null),
+            );
             try std.testing.expectEqual(@as(usize, 2), stale.admin_calls);
         }
 
@@ -27353,6 +27354,19 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidQueryRequest, parseTextStatsRequest(alloc, "docs", mismatched_envelope_generation));
         }
 
+        test "algebraic partial response base64 matches the released v0.3.8 sum" {
+            const a = std.testing.allocator;
+            const released = @embedFile("testdata/v038_algebraic_partials.json");
+            const partials = try parseAlgebraicPartialsResponse(a, released);
+            defer db_mod.algebraic.distributed.freePartials(a, partials);
+            try std.testing.expectEqual(@as(usize, 1), partials.len);
+            try std.testing.expectEqualStrings("all_sum", partials[0].metric);
+            try std.testing.expectEqualStrings("10", partials[0].value);
+            const encoded = try encodeAlgebraicPartialsResponse(a, partials);
+            defer a.free(encoded);
+            try std.testing.expectEqualSlices(u8, released, encoded);
+        }
+
         test "algebraic partial response base64 round trips binary values" {
             const alloc = std.testing.allocator;
             const raw = [_]u8{ 0, 1, 2, 127, 128, 255 };
@@ -27372,12 +27386,10 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), decoded.len);
             try std.testing.expectEqualSlices(u8, raw[0..], decoded[0].value);
 
-            const legacy = try parseAlgebraicPartialsResponse(
-                alloc,
+            for ([_][]const u8{
                 "{\"partials\":[{\"canonical_axis\":\"axis\",\"law\":\"count\",\"value\":\"1\"}]}",
-            );
-            defer db_mod.algebraic.distributed.freePartials(alloc, legacy);
-            try std.testing.expectEqualStrings("1", legacy[0].value);
+                "{\"partials\":[{\"canonical_axis\":\"axis\",\"law\":\"count\",\"value_base64\":\"?===\"}]}",
+            }) |invalid| try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsResponse(alloc, invalid));
         }
 
         test "algebraic partial request preserves planner-owned materialization tensor programs" {
@@ -27417,7 +27429,7 @@ fn consumerTests() type {
             parsed.tensor_access_paths[0].law_ids[0] = .count;
             try std.testing.expectError(error.InvalidQueryRequest, validateAlgebraicProgramPartialsProof(alloc, parsed.tensor_access_paths, &parsed.tensor_program.?));
             parsed.tensor_access_paths[0].law_ids[0] = .sum;
-            try std.testing.expectError(error.UnknownField, parseAlgebraicPartialsRequest(alloc, "{\"index_name\":\"alg\",\"materializations\":[\"sum_by_customer\"]}"));
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(alloc, "{\"index_name\":\"alg\",\"materializations\":[\"sum_by_customer\"]}"));
         }
 
         test "algebraic partial request rejects legacy cardinality bodies" {
@@ -27437,6 +27449,10 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
                 alloc,
                 "{\"index_name\":\"alg\",\"histogram_cardinality\":{\"aggregation_name\":\"x\",\"field\":\"amount\",\"kind\":\"numeric\",\"interval\":10,\"children\":[]}}",
+            ));
+            try std.testing.expectError(error.InvalidQueryRequest, parseAlgebraicPartialsRequest(
+                alloc,
+                "{\"tensor_access_paths\":[],\"tensor_exprs\":[],\"cardinality\":null}",
             ));
         }
 

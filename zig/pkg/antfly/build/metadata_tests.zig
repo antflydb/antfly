@@ -275,6 +275,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const store_root_signing_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "table listing omits control-only store and runtime capabilities",
             "store-root readiness returns only an exact durable v17 activation",
             "store registration preserves physical replica root identity",
             "store root readiness accepts only authenticated complete decoder proof",

@@ -4722,6 +4722,32 @@ test "graph cleanup owner replay afterimages survive internal batch round trip" 
     try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(alloc, "{\"_merge_artifacts\":[{\"key\":\"arbitrary\",\"value\":\"payload\"}]}"));
 }
 
+test "atomic owner batch with a local seed report encodes the same durable intent" {
+    const alloc = std.testing.allocator;
+    var req: db_types.BatchRequest = .{
+        .source_producer = .ordinary,
+        .reject_graph_transform_projections = true,
+        .writes = &.{.{ .key = "doc", .value = "{}" }},
+    };
+    const plain = try encodeOwnerBatchRequest(alloc, req);
+    defer alloc.free(plain);
+    var sentinel: u8 = 0;
+    req.seed_report = .{ .ptr = &sentinel, .report = struct {
+        fn report(_: *anyopaque, _: []const u8) void {
+            unreachable;
+        }
+    }.report };
+    const with_report = try encodeOwnerBatchRequest(alloc, req);
+    defer alloc.free(with_report);
+    try std.testing.expectEqualSlices(u8, plain, with_report);
+    var decoded = try parseOwnerBatchRequest(alloc, with_report);
+    defer decoded.deinit(alloc);
+    try std.testing.expect(decoded.req.seed_report == null);
+    try std.testing.expectEqualStrings("doc", decoded.req.writes[0].key);
+    req.activate_range_tracking = true;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeOwnerBatchRequest(alloc, req));
+}
+
 test "local owner conditional batch wire retains predicates without exposing remote authority" {
     const a = std.testing.allocator;
     const req: db_types.BatchRequest = .{

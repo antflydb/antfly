@@ -127,10 +127,6 @@ pub const AlgebraicPartialsRequestInput = struct {
     tensor_access_paths: ?[]const AlgebraicTensorAccessPathInput = null,
     tensor_exprs: ?[]const AlgebraicTensorExprInput = null,
     tensor_program: ?AlgebraicTensorProgramInput = null,
-    cardinality: ?std.json.Value = null,
-    terms_cardinality: ?std.json.Value = null,
-    range_cardinality: ?std.json.Value = null,
-    histogram_cardinality: ?std.json.Value = null,
 };
 
 pub const AlgebraicTensorAccessPathInput = query_contract.AlgebraicTensorAccessPathEnvelopeInput;
@@ -374,15 +370,13 @@ pub fn parseAlgebraicPartialsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !ParsedAlgebraicPartialsRequest {
-    var parsed = try std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{});
+    var parsed = std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{}) catch |err| switch (err) {
+        error.UnknownField => return error.InvalidQueryRequest,
+        else => return err,
+    };
     defer parsed.deinit();
     const exprs_value = parsed.value.tensor_exprs orelse &.{};
     const has_program = parsed.value.tensor_program != null;
-    const has_legacy_request = parsed.value.cardinality != null or
-        parsed.value.terms_cardinality != null or
-        parsed.value.range_cardinality != null or
-        parsed.value.histogram_cardinality != null;
-    if (has_legacy_request) return error.InvalidQueryRequest;
     if (exprs_value.len == 0 and !has_program) return error.InvalidQueryRequest;
     if (has_program and exprs_value.len > 0) return error.InvalidQueryRequest;
     const paths_value = parsed.value.tensor_access_paths orelse return error.InvalidQueryRequest;

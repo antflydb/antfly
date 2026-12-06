@@ -115,7 +115,7 @@ test('SQL discovery drains completed backlogs through durable alarms after evict
   const expires_ms=expiry+(i===1000?1:0),raw=JSON.stringify({tenant:locator.tenant,expires_ms,index:i}),id=createHash('sha256').update(raw).digest('hex'),stamp=String(expires_ms).padStart(20,'0');
   await bucket.put(`state/sql-query-expiry/${stamp}/${id}.json`,'{}');
   await bucket.put(`state/sql-execution-v2/${stamp}/${id}/plan.json`,raw);
-  await bucket.put(`state/sql-execution-v2/${stamp}/${id}/query.json`,JSON.stringify({version:2,plan:id,expires_ms,status:i===1000?'pending':['succeeded','failed','cancelled'][i%3]}));
+  await bucket.put(`state/sql-execution-v2/${stamp}/${id}/query.json`,JSON.stringify({version:2,plan:id,expires_ms,tenant:locator.tenant,status:i===1000?'pending':['succeeded','failed','cancelled'][i%3]}));
  }
  const control=()=>new SQLControl({storage},env,()=>{throw Error('unexpected kernel call');},{now:()=>now});
  await control().recover();
@@ -191,17 +191,19 @@ test('SQL discovery validates compact records and overlaps bounded reads without
   const expires_ms=1000000+i,id=createHash('sha256').update(String(i)).digest('hex'),stamp=String(expires_ms).padStart(20,'0');
   await bucket.put(`state/sql-query-expiry/${stamp}/${id}.json`,'{}');
   const record={version:2,plan:id,expires_ms,status:i<8?'pending':'running',tenant:i%2?locator.tenant:'a'.repeat(64)};
-  // Malformed scoped records must not silently fall back to a different plan.
+  // Missing or malformed scope prevents both dispatch and terminal cleanup.
+  if(i===11)delete record.tenant;
   if(i===12)record.plan='b'.repeat(64);
   if(i===13)record.expires_ms++;
-  if(i===14)record.tenant='bad';
+  if(i===14){record.tenant='bad';record.status='failed';}
   if(i===15)record.status='invalid';
   await bucket.put(`state/sql-execution-v2/${stamp}/${id}/query.json`,JSON.stringify(record));
  }
  const control=new SQLControl({storage},env,()=>{throw Error('unexpected kernel');},{now:()=>100});
- assert.deepEqual(await control.recover(),{recovered:12});
- assert.deepEqual(await control.recover(),{recovered:12});
- assert.equal(kicks.length,24);assert.equal(planReads,0);assert.equal(maximum,4);assert.equal(active,0);
+ assert.deepEqual(await control.recover(),{recovered:11});
+ assert.deepEqual(await control.recover(),{recovered:11});
+ assert.equal(kicks.length,22);assert.equal(planReads,0);assert.equal(maximum,4);assert.equal(active,0);
+ assert.equal((await bucket.list({prefix:"state/sql-query-expiry/"})).objects.length,16);
  for(const kick of kicks)assert.equal(kick.name,locatorName(kick.value));
 });
 
