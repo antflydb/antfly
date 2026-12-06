@@ -89,6 +89,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime health metrics include replay debt and provisioned warmup counters",
         "data runtime provisioned cache warmup",
         "data runtime kernel resource metrics",
+        "runtime status collection transfers row ownership on rejected publication",
+        "status group index preserves local membership",
         "data runtime status refresh uses control metadata to publish synthetic missing status",
         "data runtime local group status does not open roots owned by transitions",
         "data runtime local group status provider collects and caches group statuses",

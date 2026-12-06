@@ -923,10 +923,10 @@ pub const H2Connection = struct {
 
                 if (stream.data_event) |ev| ev.set(self.io);
                 if (frame.header.flags & FLAG_END_STREAM != 0) {
-                    // RFC 7540 §8.1.2.6: HEADERS with END_STREAM and a
-                    // non-zero content-length is a stream error.
+                    // Initial HEADERS end an empty body. Trailers end all DATA
+                    // received so far. A rejected body may already be discarded.
                     if (stream.content_length) |cl| {
-                        if (cl != 0) {
+                        if (!stream.bodyCapacityFailed() and cl != stream.total_data_received) {
                             stream.stream_error = error.ContentLengthMismatch;
                             stream.completed = true;
                             if (stream.data_event) |ev2| ev2.set(self.io);
@@ -973,8 +973,9 @@ pub const H2Connection = struct {
                 }
                 // The frame still consumes flow-control credit after body admission failed.
                 // Discard subsequent DATA while the handler sends the terminal response.
-                if (stream.stream_error) |err| {
-                    if (err == error.BodyBufferAllocationFailed) return;
+                if (self.is_server and stream.bodyCapacityFailed()) {
+                    if (frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
+                    return;
                 }
                 // RFC 7540 §5.1: DATA on half-closed-remote or closed is a stream error.
                 // Checked after recv window decrement so flow control stays consistent.
@@ -1022,6 +1023,7 @@ pub const H2Connection = struct {
                 if (budget) |shared| {
                     if (!shared.tryReserve(data_payload.len)) {
                         stream.stream_error = error.BodyCapacityExceeded;
+                        if (self.is_server and frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
                         stream.completed = true;
                         if (stream.data_event) |ev| ev.set(self.io);
                         stream.completion_event.set(self.io);
@@ -1032,6 +1034,7 @@ pub const H2Connection = struct {
                     if (budget) |shared| shared.release(data_payload.len);
                     if (!self.is_server) return err;
                     stream.stream_error = error.BodyBufferAllocationFailed;
+                    if (frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
                     stream.completed = true;
                     if (stream.data_event) |ev| ev.set(self.io);
                     stream.completion_event.set(self.io);
@@ -3744,6 +3747,7 @@ test "server body allocation refusal releases reservation and preserves sibling 
     try std.testing.expectEqual(@as(?anyerror, null), first.responseWriteError(true));
     try std.testing.expectEqual(@as(usize, 3), budget.stats().in_use);
     try Feed.data(&conn, 1, H2Connection.FLAG_END_STREAM, "end");
+    try std.testing.expect(first.end_stream_received);
     try std.testing.expectEqual(@as(usize, 3), first.data_buf.items.len);
     try Feed.data(&conn, 3, H2Connection.FLAG_END_STREAM, "abc");
     try std.testing.expect(sibling.completed and sibling.stream_error == null);

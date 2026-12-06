@@ -6085,6 +6085,43 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 9), logs.items[0].stats.doc_count);
         }
 
+        test "catalog read preserves newer publications and expires observed absences" {
+            const a = std.testing.allocator;
+            var cache = TableRuntimeSnapshotCache.init(a);
+            defer cache.deinit();
+            _ = try cache.capturePublicationToken("gone");
+            var observed = try cache.beginCatalogRead(a, null);
+            defer observed.deinit();
+            try cache.observeCatalogTable(&observed, "cold");
+            try std.testing.expect(observed.table_epochs.contains("cold"));
+
+            const token = try cache.capturePublicationToken("new");
+            _ = try cache.publishGroup(token, "new", .{ .group_id = 7, .stats = .{} });
+            try cache.observeCatalogTable(&observed, "new");
+
+            try std.testing.expect(!observed.table_epochs.contains("new"));
+
+            var result = try cache.publishRefresh(&observed, &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.removed_tables);
+            var preserved = (try cache.snapshot(a, "new")).?;
+            defer preserved.deinit(a);
+
+            var stale = try cache.beginCatalogRead(a, null);
+            defer stale.deinit();
+            cache.invalidateTable("new");
+            const new = try cache.capturePublicationToken("new");
+            _ = try cache.publishGroup(new, "new", .{ .group_id = 7, .stats = .{} });
+            try cache.observeCatalogTable(&stale, "possibly-recreated");
+            try std.testing.expect(!stale.table_epochs.contains("possibly-recreated"));
+            var deferred = try cache.publishRefresh(&stale, &.{});
+            defer deferred.deinit();
+            try std.testing.expect(deferred.removals_deferred);
+            var snapshot = (try cache.snapshot(a, "new")).?;
+            defer snapshot.deinit(a);
+            try std.testing.expectEqual(@as(u64, 7), snapshot.items[0].group_id);
+        }
+
         test "runtime status cache stable absence removal retires the old table epoch" {
             const alloc = std.testing.allocator;
             var cache = TableRuntimeSnapshotCache.init(alloc);
@@ -12348,41 +12385,4 @@ test "resolver curation status cloning preserves every namespace publication fen
     var again = try cloned.clone(a);
     defer again.deinit(a);
     try std.testing.expectEqual(@as(u64, 13), again.stats.resolver_replay.resolvers[0].namespace_curation_generation);
-}
-
-test "catalog read preserves newer publications and expires observed absences" {
-    const a = std.testing.allocator;
-    var cache = TableRuntimeSnapshotCache.init(a);
-    defer cache.deinit();
-    _ = try cache.capturePublicationToken("gone");
-    var observed = try cache.beginCatalogRead(a, null);
-    defer observed.deinit();
-    try cache.observeCatalogTable(&observed, "cold");
-    try std.testing.expect(observed.table_epochs.contains("cold"));
-
-    const token = try cache.capturePublicationToken("new");
-    _ = try cache.publishGroup(token, "new", .{ .group_id = 7, .stats = .{} });
-    try cache.observeCatalogTable(&observed, "new");
-
-    try std.testing.expect(!observed.table_epochs.contains("new"));
-
-    var result = try cache.publishRefresh(&observed, &.{});
-    defer result.deinit();
-    try std.testing.expectEqual(@as(usize, 1), result.removed_tables);
-    var preserved = (try cache.snapshot(a, "new")).?;
-    defer preserved.deinit(a);
-
-    var stale = try cache.beginCatalogRead(a, null);
-    defer stale.deinit();
-    cache.invalidateTable("new");
-    const new = try cache.capturePublicationToken("new");
-    _ = try cache.publishGroup(new, "new", .{ .group_id = 7, .stats = .{} });
-    try cache.observeCatalogTable(&stale, "possibly-recreated");
-    try std.testing.expect(!stale.table_epochs.contains("possibly-recreated"));
-    var deferred = try cache.publishRefresh(&stale, &.{});
-    defer deferred.deinit();
-    try std.testing.expect(deferred.removals_deferred);
-    var snapshot = (try cache.snapshot(a, "new")).?;
-    defer snapshot.deinit(a);
-    try std.testing.expectEqual(@as(u64, 7), snapshot.items[0].group_id);
 }

@@ -2278,9 +2278,11 @@ pub const Grouped = struct {
     /// Consume a certified prefix without allocating aggregate/output cells.
     /// The producer owns key traversal; logical row/page quotas still apply.
     pub fn skipPrefix(self: *Grouped, maximum: usize) !usize {
+        if (self.failed) return error.InvalidSqlBackendResponse;
         const source = self.finalized orelse return 0;
         const skip = source.skip orelse return 0;
         if (!source.ordered or maximum == 0) return 0;
+        errdefer self.failed = true;
         const count = try skip(source.ptr, maximum);
         if (count > maximum or count > source.count -| self.output_count) return error.InvalidSqlBackendResponse;
         try self.finalized_quota.admit(count, count < maximum);
@@ -3569,7 +3571,8 @@ pub const Grouped = struct {
     }
     pub fn exportPartialAt(self: *Grouped, external: *@import("spill_grouped.zig").Grouped, ordinal_base: u64) !void {
         if (self.failed) return error.InvalidSqlBackendResponse;
-        errdefer self.failed = true;
+        // Export borrows the source. The serial reducer may reuse it if the
+        // temporary spill destination cannot admit the exported rows.
         var scratch = std.heap.ArenaAllocator.init(self.backing);
         defer scratch.deinit();
         for (self.groups.items, 0..) |group, index| {
@@ -6900,6 +6903,11 @@ test "SQL finalized aggregate streams bypass hash retention and fence ownership 
         count: usize,
         position: usize = 0,
         closes: usize = 0,
+        fn skip(raw: *anyopaque, maximum: usize) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.position += maximum;
+            return error.OutOfMemory;
+        }
         fn close(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.closes += 1;
@@ -6943,6 +6951,16 @@ test "SQL finalized aggregate streams bypass hash retention and fence ownership 
         try std.testing.expectEqual(@as(u64, 0), group.hash_probes);
     }
     try std.testing.expectEqual(@as(usize, 1), source.closes);
+    {
+        const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer group.deinit();
+        var failing = Source{ .count = 2 };
+        try group.adoptFinalized(.{ .ptr = &failing, .count = 2, .ordered = true, .skip = Source.skip, .next = Source.next, .close = Source.close }, 1);
+        try std.testing.expectError(error.OutOfMemory, group.skipPrefix(1));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.skipPrefix(1));
+        try std.testing.expectEqual(@as(usize, 1), failing.position);
+    }
     source = .{ .count = 10 };
     {
         const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{ .groups = 10, .bytes = 16 * 1024 });
@@ -7340,6 +7358,7 @@ test "grouped partial output failure is terminal across readers" {
         var bounded = std.heap.FixedBufferAllocator.init(&empty);
         const result = if (typed) group.nextTypedPartialResult(bounded.allocator()) else group.nextPartialResult(bounded.allocator());
         try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.skipPrefix(1));
         try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextTypedPartialResult(a));
         try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextPartialResult(a));
         try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
@@ -7349,4 +7368,28 @@ test "grouped partial output failure is terminal across readers" {
         try std.testing.expectError(error.InvalidSqlBackendResponse, destination.mergeExact(group, 0));
         try std.testing.expect(!destination.failed);
     }
+}
+
+test "grouped export allocation failure preserves the source for serial reduction" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var marker: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = failing.allocator(), .io = std.testing.io, .context = &marker, .checkpoint = struct {
+        fn check(_: *anyopaque) !void {}
+    }.check };
+    defer manager.deinit();
+    const source = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+    defer source.deinit();
+    try source.add(&.{}, &.{Datum.json(.{ .integer = 7 })});
+    var external = try @import("spill_grouped.zig").Grouped.init(a, &manager, source.specs, 0, 64 * 1024);
+    defer external.deinit();
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, source.exportPartial(&external));
+    const destination = try Grouped.create(a, source.specs, .{});
+    defer destination.deinit();
+    try destination.mergeExact(source, 0);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const result = (try destination.nextResult(arena.allocator())).?;
+    try std.testing.expectEqual(@as(i64, 1), result.aggregates[0].value.integer);
 }

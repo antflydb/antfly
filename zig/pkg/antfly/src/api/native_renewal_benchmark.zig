@@ -57,9 +57,15 @@ const Trial = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         if (mutation != .renew) return;
         if (self.slow and table == 0) try self.io.sleep(.fromMilliseconds(40), .awake);
-        const now = clock.monotonicNs();
-        const previous = self.last[table].swap(now, .acq_rel);
-        if (previous != 0 and table != 0) self.recordGap(now - previous);
+        const last = &self.last[table];
+        const previous = last.load(.acquire);
+        if (previous != 0) {
+            const now = clock.monotonicNs();
+            // Each authority has one renewal worker. The measuring thread
+            // clears its timestamp at last release to close the interval.
+            if (last.cmpxchgStrong(previous, now, .acq_rel, .acquire) == null)
+                self.recordGap(now - previous);
+        }
         _ = self.renewals.fetchAdd(1, .monotonic);
     }
 
@@ -68,10 +74,10 @@ const Trial = struct {
         if (gap > 30 * ns_per_ms) _ = self.late.fetchAdd(1, .monotonic);
     }
 
-    fn sweep(self: *@This(), handles: []const *lease.Handle, comptime renew: anytype) void {
+    fn sweep(self: *@This(), handles: []const *lease.Handle, comptime renew: anytype) !void {
         while (true) {
-            self.io.sleep(.fromMilliseconds(10), .awake) catch return;
-            for (handles) |handle| renew(handle.owner) catch return;
+            try self.io.sleep(.fromMilliseconds(10), .awake);
+            for (handles) |handle| try renew(handle.owner);
         }
     }
 };
@@ -106,14 +112,15 @@ fn measure(io: Io, owners: usize, slow: bool, serial: bool, comptime renew: anyt
         opened += 1;
     }
     const Worker = struct {
-        fn run(tr: *Trial, active: []const *lease.Handle) void {
-            tr.sweep(active, renew);
+        fn run(tr: *Trial, active: []const *lease.Handle) !void {
+            try tr.sweep(active, renew);
         }
     };
     var service = if (serial) try io.concurrent(Worker.run, .{ &trial, handles[0..owners] }) else null;
-    defer if (service) |*job| job.cancel(io);
+    defer if (service) |*job| job.cancel(io) catch {};
     const start = clock.monotonicNs();
-    for (trial.last[0..owners]) |*last| last.store(start, .release);
+    const healthy = trial.last[@intFromBool(slow)..owners];
+    for (healthy) |*last| last.store(start, .release);
     var latency: [512]u64 = undefined;
     for (&latency, 0..) |*sample, i| {
         const began = clock.monotonicNs();
@@ -125,9 +132,15 @@ fn measure(io: Io, owners: usize, slow: bool, serial: bool, comptime renew: anyt
         sample.* = clock.monotonicNs() - began;
         if (i % 16 == 0) try io.sleep(.fromMilliseconds(4), .awake);
     }
-    for (trial.last[1..owners]) |*last| trial.recordGap(clock.monotonicNs() -| last.load(.acquire));
+    for (healthy) |*last| {
+        const previous = last.swap(0, .acq_rel);
+        trial.recordGap(clock.monotonicNs() - previous);
+    }
     // Park the serial service at last release. Join before freeing its handles.
-    if (service) |*job| job.cancel(io);
+    if (service) |*job| job.cancel(io) catch |err| switch (err) {
+        error.Canceled => {},
+        else => return err,
+    };
     service = null;
     for (handles[0..opened]) |handle| handle.deinit();
     opened = 0;
@@ -138,6 +151,7 @@ fn measure(io: Io, owners: usize, slow: bool, serial: bool, comptime renew: anyt
     pool.deinit(io);
     pool_live = false;
     const shutdown_us = (clock.monotonicNs() - stop) / 1000;
+    try std.testing.expect(trial.renewals.load(.monotonic) != 0);
     std.mem.sort(u64, &latency, {}, std.sort.asc(u64));
     std.debug.print("native owners={} serial={} slow={} idle_wakes={} borrow_p99_ns={} healthy_max_gap_us={} late={} renewals={} shutdown_us={}\n", .{ owners, serial, slow, idle, latency[latency.len * 99 / 100], trial.longest_gap.load(.monotonic) / 1000, trial.late.load(.monotonic), trial.renewals.load(.monotonic), shutdown_us });
 }

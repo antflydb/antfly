@@ -6713,7 +6713,8 @@ pub const DataServer = struct {
 
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             self.catalog_token.deinit();
-            if (self.snapshots.len > 0) alloc.free(self.snapshots);
+            for (self.snapshots) |*snapshot| snapshot.deinit(alloc);
+            alloc.free(self.snapshots);
             self.* = undefined;
         }
     };
@@ -31121,7 +31122,9 @@ pub const DataServer = struct {
                 return stats;
             };
             defer retry_result.deinit();
-            refresh_retry_pending = retry_result.hasRejectedTables() or retry_result.removals_deferred;
+            // A requested table can lose its last local group between reads.
+            // Only a complete catalog observation can retire its cached state.
+            refresh_retry_pending = retry_result.published_tables != retry_names.len;
         }
         // An exclusive startup catch-up owner may temporarily prevent a live
         // observation. Preserve that producer wake until a later pass can
@@ -50636,6 +50639,22 @@ fn consumerTests() type {
             try std.testing.expect(DataServer.runtimeStatusHasActiveBackgroundWork(status));
         }
 
+        test "runtime status collection transfers row ownership on rejected publication" {
+            const a = std.testing.allocator;
+            var cache = runtime_status.TableRuntimeSnapshotCache.init(a);
+            defer cache.deinit();
+            var collection: DataServer.RuntimeStatusRefreshCollection = .{
+                .catalog_token = try cache.beginCatalogRead(a, null),
+                .snapshots = &.{},
+            };
+            defer collection.deinit(a);
+            const rows = try a.alloc(runtime_status.TableRuntimeSnapshot, 2);
+            for (rows) |*row| row.* = .{ .table_name = try a.dupe(u8, "duplicate"), .statuses = .{ .items = &.{} } };
+            collection.snapshots = rows;
+            try std.testing.expectError(error.DuplicateRuntimeStatusTable, collection.publish(a, &cache));
+            try std.testing.expectEqual(@as(usize, 0), collection.snapshots.len);
+        }
+
         test "data runtime status refresh uses control metadata to publish synthetic missing status" {
             const alloc = std.testing.allocator;
 
@@ -50647,9 +50666,12 @@ fn consumerTests() type {
             const indexes_json = "{\"indexes\":[{\"name\":\"search_idx\",\"type\":\"full_text\",\"config\":{}}]}";
 
             const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
+                publish_during_read: ?*runtime_status.TableRuntimeSnapshotCache = null,
+                absent: bool = false,
+
+                fn iface(self: *@This()) antfly.public_api.http_server.StatusSource {
                     return .{
-                        .ptr = undefined,
+                        .ptr = self,
                         .vtable = &.{
                             .status = status,
                             .admin_snapshot = rejectDiagnosticSnapshot,
@@ -50667,7 +50689,16 @@ fn consumerTests() type {
                 }
 
                 fn cachedControlSnapshot(ptr: *anyopaque) !?antfly.metadata_api.AdminSnapshot {
-                    return try adminSnapshot(ptr);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    var snapshot = try adminSnapshot(ptr);
+                    if (self.absent) snapshot.tables = &.{};
+                    if (self.publish_during_read) |cache| {
+                        const token = try cache.capturePublicationToken("docs");
+                        _ = try cache.publishGroup(token, "docs", .{ .group_id = 77, .stats = .{} });
+                        self.publish_during_read = null;
+                        self.absent = true;
+                    }
+                    return snapshot;
                 }
 
                 fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
@@ -50730,6 +50761,7 @@ fn consumerTests() type {
                 fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
             };
 
+            var status_source: FakeStatus = .{};
             var server: DataServer = .{
                 .alloc = alloc,
                 .store_registration = .{
@@ -50748,7 +50780,7 @@ fn consumerTests() type {
                     replica_root_dir,
                     FakeCatalog.iface(),
                 ),
-                .status_source = FakeStatus.iface(),
+                .status_source = status_source.iface(),
                 .api_server_cfg = .{},
                 .query_async_limit = .limited(8),
                 .listener_cfg = undefined,
@@ -50771,6 +50803,19 @@ fn consumerTests() type {
             try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.stale, docs_cached.items[0].metadata.freshness);
             try std.testing.expectEqual(@as(usize, 1), docs_cached.items[0].stats.indexes.len);
             try std.testing.expectEqualStrings("search_idx", docs_cached.items[0].stats.indexes[0].name);
+
+            // A concurrent first publication rejects the full sweep's row.
+            // Its filtered retry sees the table disappear and must leave work
+            // for a complete sweep that has authority to remove it.
+            const cache = &server.provisioned_storage.runtime_status_cache;
+            cache.clear();
+            status_source.publish_during_read = cache;
+            _ = server.runRuntimeStatusRefreshWithBudget(8);
+            try std.testing.expect(server.runtime_status_dirty.load(.acquire));
+            var retained = (try cache.snapshot(alloc, "docs")).?;
+            defer retained.deinit(alloc);
+            _ = server.runRuntimeStatusRefreshWithBudget(8);
+            try std.testing.expect((try cache.snapshot(alloc, "docs")) == null);
         }
 
         test "data runtime status refresh budget preserves fresh cached group status for visible generation" {
@@ -71788,19 +71833,3 @@ const SourcePlanHttpFixture = struct {
         try @import("../api/source_destination_native_test.zig").verify(a2, origin_server, fence, original_owner);
     }
 };
-
-test "runtime status collection transfers row ownership on rejected publication" {
-    const a = std.testing.allocator;
-    var cache = runtime_status.TableRuntimeSnapshotCache.init(a);
-    defer cache.deinit();
-    var collection: DataServer.RuntimeStatusRefreshCollection = .{
-        .catalog_token = try cache.beginCatalogRead(a, null),
-        .snapshots = &.{},
-    };
-    defer collection.deinit(a);
-    const rows = try a.alloc(runtime_status.TableRuntimeSnapshot, 2);
-    for (rows) |*row| row.* = .{ .table_name = try a.dupe(u8, "duplicate"), .statuses = .{ .items = &.{} } };
-    collection.snapshots = rows;
-    try std.testing.expectError(error.DuplicateRuntimeStatusTable, collection.publish(a, &cache));
-    try std.testing.expectEqual(@as(usize, 0), collection.snapshots.len);
-}

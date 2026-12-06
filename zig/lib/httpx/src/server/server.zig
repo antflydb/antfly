@@ -910,7 +910,9 @@ pub const Context = struct {
                         const start = self.h2_stream.read_offset;
                         @memcpy(buf[0..n], self.h2_stream.data_buf.items[start..][0..n]);
                         self.h2_stream.read_offset += n;
-                        if (self.h2_stream.read_offset >= Stream.compact_threshold) {
+                        // Bound the bytes moved under the connection lock by
+                        // the bytes consumed since the previous compaction.
+                        if (self.h2_stream.read_offset >= Stream.compact_threshold and self.h2_stream.read_offset >= avail - n) {
                             self.h2_stream.compactDataBuf();
                         }
                         return n;
@@ -2804,18 +2806,7 @@ pub const Server = struct {
 
             const sid = maybe_sid orelse continue;
             last_activity = milliTimestamp(self.io);
-            const data_event = self.allocator.create(Io.Event) catch {
-                h2.write_mutex.lockUncancelable(h2.io);
-                h2.sendRstStream(sock, sid, .internal_error) catch {};
-                h2.stream_manager.removeStream(sid);
-                h2.write_mutex.unlock(h2.io);
-                continue;
-            };
-            data_event.* = .unset;
-            if (!self.claimH2StreamForHandler(&h2, sock, sid, data_event)) {
-                self.allocator.destroy(data_event);
-                continue;
-            }
+            const data_event = self.claimH2StreamForHandler(&h2, sock, sid) orelse continue;
             h2c_request_count += 1;
 
             // Reserve drain ownership before publishing the handler fiber. A
@@ -2939,19 +2930,7 @@ pub const Server = struct {
             // reset the timer — otherwise a client can hold a connection open
             // indefinitely by sending periodic PINGs without opening streams.
             last_activity = milliTimestamp(self.io);
-            const data_event = self.allocator.create(Io.Event) catch {
-                // Alloc failure: reject the stream to avoid a leak.
-                h2.write_mutex.lockUncancelable(h2.io);
-                h2.sendRstStream(sock, sid, .internal_error) catch {};
-                h2.stream_manager.removeStream(sid);
-                h2.write_mutex.unlock(h2.io);
-                continue;
-            };
-            data_event.* = .unset;
-            if (!self.claimH2StreamForHandler(&h2, sock, sid, data_event)) {
-                self.allocator.destroy(data_event);
-                continue;
-            }
+            const data_event = self.claimH2StreamForHandler(&h2, sock, sid) orelse continue;
             h2_request_count += 1;
 
             // The frame pump must remain the sole reader. If the bounded H2
@@ -3385,6 +3364,16 @@ pub const Server = struct {
         try h2.writeDataBlocking(writer, stream_id, body, true);
     }
 
+    // The frame pump cannot wait for peer credit while dispatching a stream.
+    fn sendH2AdmissionError(self: *Self, h2: *H2Connection, writer: anytype, stream: *Stream, code: u16) !void {
+        const credit = @min(stream.send_window, h2.stream_manager.connection_send_window);
+        if (credit >= @as(i32, @intCast(routeErrorBody(code).len))) return self.sendH2Error(h2, writer, stream.id, code);
+        var status_buf: [3]u8 = undefined;
+        const headers = try H2Connection.buildResponseHeaders(code, if (code == 429) &.{.{ .name = "retry-after", .value = "1" }} else &.{}, &status_buf, self.allocator);
+        defer self.allocator.free(headers);
+        try h2.sendHeaders(writer, stream.id, headers, true);
+    }
+
     /// Like `sendH2Error` but acquires the write mutex first.
     fn sendH2ErrorLocked(self: *Self, h2: *H2Connection, writer: anytype, stream_id: u31, code: u16) !void {
         h2.write_mutex.lockUncancelable(h2.io);
@@ -3412,33 +3401,33 @@ pub const Server = struct {
     /// Atomically claims a received H2 stream for one handler fiber. The
     /// frame pump and handler cleanup both mutate StreamManager, so map lookup,
     /// admission, reset, removal, and data_event publication share its mutex.
-    fn claimH2StreamForHandler(self: *Self, h2: *H2Connection, sock: anytype, stream_id: u31, data_event: *Io.Event) bool {
+    fn claimH2StreamForHandler(self: *Self, h2: *H2Connection, sock: anytype, stream_id: u31) ?*Io.Event {
         h2.write_mutex.lockUncancelable(h2.io);
         defer h2.write_mutex.unlock(h2.io);
 
-        const stream = h2.stream_manager.getStream(stream_id) orelse return false;
-        if (!stream.got_headers or stream.data_event != null) return false;
+        const stream = h2.stream_manager.getStream(stream_id) orelse return null;
+        if (!stream.got_headers or stream.data_event != null) return null;
         if (stream.stream_error) |err| {
             // DATA can arrive in the same receive-pump turn as HEADERS and
             // exceed admission limits before a handler fiber is claimed.
             // Preserve the application-visible overload response instead of
             // silently removing the stream.
             if (h2BodyAdmissionErrorStatus(err)) |status| {
-                self.sendH2Error(h2, sock, stream_id, status) catch {};
+                self.sendH2AdmissionError(h2, sock, stream, status) catch {};
                 if (!stream.end_stream_received) {
                     const reset_code: http.Http2ErrorCode = if (status == 429) .enhance_your_calm else .cancel;
                     h2.sendRstStream(sock, stream_id, reset_code) catch {};
                 }
             }
             h2.stream_manager.removeStream(stream_id);
-            return false;
+            return null;
         }
         if (self.shutdown_mode.load(.acquire) != 0 or
             h2.stream_manager.activeStreamCount() > h2.local_max_concurrent_streams)
         {
             h2.sendRstStream(sock, stream_id, .refused_stream) catch {};
             h2.stream_manager.removeStream(stream_id);
-            return false;
+            return null;
         }
         {
             var method: ?types.Method = null;
@@ -3456,18 +3445,24 @@ pub const Server = struct {
                         stream.max_data_size = limit;
                         if (stream.content_length) |content_length| {
                             if (content_length > limit) {
-                                self.sendH2Error(h2, sock, stream_id, 413) catch {};
+                                self.sendH2AdmissionError(h2, sock, stream, 413) catch {};
                                 if (!stream.end_stream_received) h2.sendRstStream(sock, stream_id, .cancel) catch {};
                                 h2.stream_manager.removeStream(stream_id);
-                                return false;
+                                return null;
                             }
                         }
                     }
                 }
             }
         }
+        const data_event = self.allocator.create(Io.Event) catch {
+            h2.sendRstStream(sock, stream_id, .internal_error) catch {};
+            h2.stream_manager.removeStream(stream_id);
+            return null;
+        };
+        data_event.* = .unset;
         stream.data_event = data_event;
-        return true;
+        return data_event;
     }
 
     /// Unwinds a stream which was claimed and counted but could not be
@@ -4096,11 +4091,12 @@ test "HTTP/2 pre-dispatch body admission errors retain client-visible status" {
 }
 
 test "HTTP/2 pre-dispatch body admission errors write status and close only the stream" {
-    try expectH2BodyAdmissionResponse(error.StreamDataOverflow, 413, "413");
-    try expectH2BodyAdmissionResponse(error.BodyBufferAllocationFailed, 503, "503");
+    try expectH2BodyAdmissionResponse(error.StreamDataOverflow, 413, "413", true);
+    try expectH2BodyAdmissionResponse(error.BodyBufferAllocationFailed, 503, "503", true);
+    try expectH2BodyAdmissionResponse(error.BodyBufferAllocationFailed, 503, "503", false);
 }
 
-fn expectH2BodyAdmissionResponse(failure: anyerror, code: u16, expected_status: []const u8) !void {
+fn expectH2BodyAdmissionResponse(failure: anyerror, code: u16, expected_status: []const u8, has_credit: bool) !void {
     const allocator = std.testing.allocator;
     var server = Server.init(allocator, std.testing.io);
     defer server.deinit();
@@ -4109,6 +4105,7 @@ fn expectH2BodyAdmissionResponse(failure: anyerror, code: u16, expected_status: 
     const stream = try h2.stream_manager.getOrCreateStream(1);
     try stream.open();
     stream.got_headers = true;
+    if (!has_credit) stream.send_window = 0;
     stream.stream_error = failure;
     stream.completed = true;
 
@@ -4122,8 +4119,7 @@ fn expectH2BodyAdmissionResponse(failure: anyerror, code: u16, expected_status: 
         }
     };
     var writer = TestWriter{ .list = &wire, .alloc = allocator };
-    var data_event = Io.Event.unset;
-    try std.testing.expect(!server.claimH2StreamForHandler(&h2, &writer, 1, &data_event));
+    try std.testing.expect(server.claimH2StreamForHandler(&h2, &writer, 1) == null);
     try std.testing.expect(h2.stream_manager.getStream(1) == null);
 
     try std.testing.expect(wire.items.len >= 18);
@@ -4140,6 +4136,11 @@ fn expectH2BodyAdmissionResponse(failure: anyerror, code: u16, expected_status: 
     try std.testing.expect(saw_status);
 
     const data_offset = 9 + headers_len;
+    if (!has_credit) {
+        try std.testing.expect(wire.items[4] & H2Connection.FLAG_END_STREAM != 0);
+        try std.testing.expectEqual(@backingInt(http.Http2FrameType.rst_stream), wire.items[data_offset + 3]);
+        return;
+    }
     const data_len: usize = std.mem.readInt(u24, wire.items[data_offset..][0..3], .big);
     try std.testing.expectEqual(@backingInt(http.Http2FrameType.data), wire.items[data_offset + 3]);
     try std.testing.expect(wire.items[data_offset + 4] & H2Connection.FLAG_END_STREAM != 0);
@@ -4395,6 +4396,27 @@ test "H2StreamReader reads pre-buffered data and returns EOF" {
     // Second read should return EOF.
     const n2 = try reader.read(&buf);
     try std.testing.expectEqual(@as(usize, 0), n2);
+}
+
+test "H2StreamReader bounds compaction while draining a buffered upload" {
+    const a = std.testing.allocator;
+    var stream = Stream.init(1);
+    defer stream.deinit(a);
+    const chunk = Stream.compact_threshold;
+    try stream.data_buf.resize(a, 4 * chunk);
+    for (stream.data_buf.items, 0..) |*byte, i| byte.* = @intCast(i / chunk);
+    stream.completed = true;
+    var event = Io.Event.unset;
+    var reader: Context.H2StreamReader = .{ .h2_stream = &stream, .io = std.testing.io, .data_event = &event };
+    const buf = try a.alloc(u8, chunk);
+    defer a.free(buf);
+    for (0..4) |i| {
+        try std.testing.expectEqual(chunk, try reader.read(buf));
+        try std.testing.expect(std.mem.allEqual(u8, buf, @intCast(i)));
+        if (i == 0) try std.testing.expectEqual(4 * chunk, stream.data_buf.items.len);
+        if (i == 1) try std.testing.expectEqual(2 * chunk, stream.data_buf.items.len);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try reader.read(buf));
 }
 
 test "H2StreamReader.readAll buffers entire body" {
@@ -5147,6 +5169,10 @@ test "H2StreamReader reports terminal stream errors instead of truncated EOF" {
     };
     var buf: [1]u8 = undefined;
     try std.testing.expectError(error.BodyCapacityExceeded, reader.read(&buf));
+    try s.data_buf.appendSlice(allocator, "partial");
+    s.stream_error = error.BodyBufferAllocationFailed;
+    try std.testing.expectError(error.BodyBufferAllocationFailed, reader.read(&buf));
+    try std.testing.expectEqual(@as(usize, 0), s.read_offset);
 }
 
 test "H2 body admission exhaustion writes retryable 429 before stream reset" {
@@ -6946,13 +6972,21 @@ test "HTTP2 explicit large stream ceiling applies before data and bounds cumulat
             }
         };
         var writer: Writer = .{ .bytes = &output, .allocator = allocator };
-        var event = Io.Event.unset;
-        const accepted = server.claimH2StreamForHandler(&h2, &writer, 1, &event);
-        try std.testing.expectEqual(!oversized_header, accepted);
+        const event = server.claimH2StreamForHandler(&h2, &writer, 1);
+        defer if (event) |owned| allocator.destroy(owned);
+        try std.testing.expectEqual(!oversized_header, event != null);
         if (oversized_header) {
             try std.testing.expect(h2.stream_manager.getStream(1) == null);
             try std.testing.expect(output.items.len > 0);
             continue;
+        }
+        {
+            var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+            server.allocator = failing.allocator();
+            defer server.allocator = allocator;
+            try std.testing.expect(server.claimH2StreamForHandler(&h2, &writer, 1) == null);
+            try std.testing.expect(!failing.has_induced_failure);
+            try std.testing.expectEqual(event, stream.data_event);
         }
         try std.testing.expectEqual(@as(?usize, 256), stream.max_data_size);
         const payload = @as([192]u8, @splat('a'));

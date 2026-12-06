@@ -48,13 +48,22 @@ const SQL = struct {
 const Foreground = struct {
     stop: std.atomic.Value(bool) = .init(false),
     started: std.Io.Event = .unset,
-    samples: std.ArrayList(u64) = .empty,
+    samples: []u64,
+    queries: usize = 0,
+
     fn run(self: *@This()) !void {
-        self.started.set(std.testing.io);
+        // Wake the controller on startup failure so it can join this worker.
+        errdefer self.started.set(std.testing.io);
+        var prng = std.Random.DefaultPrng.init(0);
         while (!self.stop.load(.acquire)) {
             const ns = clock.monotonicNs();
             try SQL.query();
-            try self.samples.append(a, clock.monotonicNs() - ns);
+            const elapsed = clock.monotonicNs() - ns;
+            self.queries += 1;
+            // Reservoir sampling bounds instrumentation memory on slow sweeps.
+            const slot = if (self.queries <= self.samples.len) self.queries - 1 else prng.random().uintLessThan(usize, self.queries);
+            if (slot < self.samples.len) self.samples[slot] = elapsed;
+            if (self.queries == 1) self.started.set(std.testing.io);
         }
     }
 };
@@ -141,8 +150,8 @@ fn measure(table_count: usize, mode: Mode) !void {
     const memory = quota.allocator();
     var cache = Cache.init(memory);
     defer cache.deinit();
-    var foreground: Foreground = .{};
-    defer foreground.samples.deinit(a);
+    var foreground: Foreground = .{ .samples = try a.alloc(u64, 16 * 1024) };
+    defer a.free(foreground.samples);
     var worker = try std.testing.io.concurrent(Foreground.run, .{&foreground});
     defer {
         foreground.stop.store(true, .release);
@@ -192,12 +201,13 @@ fn measure(table_count: usize, mode: Mode) !void {
     }
     foreground.stop.store(true, .release);
     try worker.await(std.testing.io);
-    const samples = foreground.samples.items;
+    const samples = foreground.samples[0..@min(foreground.queries, foreground.samples.len)];
     try std.testing.expect(samples.len != 0);
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
-    std.debug.print("status mode={s} tables={} cpu_us={} max_age_us={} max_sweep_us={} peak_temporary_bytes={} sql_n={} sql_p99_us={}\n", .{
-        @tagName(mode),      table_count,          cpu_ns / (measured_sweeps * 1000), max_age_ns / 1000,
-        max_sweep_ns / 1000, peak_temporary_bytes, samples.len,                       samples[samples.len * 99 / 100] / 1000,
+    std.debug.print("status mode={s} tables={} cpu_us={} max_age_us={} max_sweep_us={} peak_temporary_bytes={} sql_n={} sql_sample_n={} sql_p99_us={}\n", .{
+        @tagName(mode),                         table_count,          cpu_ns / (measured_sweeps * 1000), max_age_ns / 1000,
+        max_sweep_ns / 1000,                    peak_temporary_bytes, foreground.queries,                samples.len,
+        samples[samples.len * 99 / 100] / 1000,
     });
 }
 
