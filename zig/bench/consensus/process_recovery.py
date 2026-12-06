@@ -3,7 +3,6 @@
 
 import json
 import os
-from pathlib import Path
 import select
 import shutil
 import signal
@@ -11,10 +10,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
-
 
 SERVICE_KEY = os.urandom(32).hex()
 
@@ -25,11 +24,12 @@ def expect(actual, expected):
 
 
 class Replica:
-    def __init__(self, binary, root, node, group=162):
+    def __init__(self, binary, root, node, group=162, *, peer_timeout_ms=2000):
         self.binary = binary
         self.root = root / str(node)
         self.root.mkdir()
         self.group = group
+        self.peer_timeout_ms = peer_timeout_ms
         self.node = node
         self.process = None
         self.url = None
@@ -51,7 +51,11 @@ class Replica:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
-            env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
+            env={
+                **os.environ,
+                "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY,
+                "ANTFLY_TEST_PEER_TIMEOUT_MS": str(self.peer_timeout_ms),
+            },
         )
         self.buffer = b""
         ready = self.receive()
@@ -241,6 +245,44 @@ def exercise(binary, root):
     finally:
         for peer in nodes:
             peer.kill(verify=False)
+
+
+def exercise_stalled_voter(binary, root):
+    directory = root / "stalled"
+    directory.mkdir()
+    # A controller reply is due in 30 seconds. Each outstanding peer RPC
+    # could wait 120 seconds, so progress must precede that timeout.
+    nodes = [Replica(binary, directory, i, peer_timeout_ms=120_000) for i in range(3)]
+    a, b, c = nodes
+    try:
+        for node in nodes:
+            node.start()
+        endpoints = " ".join(n.url for n in nodes)
+        for node in nodes:
+            node.check(endpoints, "configured")
+        c.kill()
+        a.check("write 10 8 put:x=one", "ok 1")
+        b.state("read", 1, {"x": "one"})
+        a.check("write 11 8 put:x=two", "ok 2")
+        os.kill(a.process.pid, signal.SIGSTOP)
+        _, status = os.waitpid(a.process.pid, os.WUNTRACED)
+        expect(os.WIFSTOPPED(status), True)
+
+        c.start()
+        c.check(endpoints, "configured")
+        c.state("inspect", 0, {})
+        # C has neither entry. B learned the first and recorded the second.
+        # A stays suspended while the surviving pair repairs and takes writes.
+        c.state("read", 2, {"x": "two"})
+        c.check("write 11 0 put:x=two", "ok 2")
+        b.check("write 12 8 put:y=three", "ok 3")
+        final = {"x": "two", "y": "three"}
+        c.state("read", 3, final)
+        os.kill(a.process.pid, signal.SIGCONT)
+        a.state("read", 3, final)
+    finally:
+        for node in nodes:
+            node.kill(verify=False)
 
 
 def exercise_membership(binary, root):
@@ -661,7 +703,7 @@ def exercise_cross_shard(binary, directory):
             start("docs", a, c)
             start("ledger", y, z)
 
-            def advance_coordinator():
+            def advance_coordinator(number=number, docs_base=docs_base):
                 marker = json.dumps(
                     {
                         "table": "docs",
@@ -833,6 +875,7 @@ if __name__ == "__main__":
         binary = Path(sys.argv[1]).resolve()
         directory = Path(root).resolve()
         exercise(binary, directory)
+        exercise_stalled_voter(binary, directory)
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
         exercise_cross_shard(binary, directory)

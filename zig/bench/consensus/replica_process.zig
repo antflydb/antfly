@@ -342,8 +342,9 @@ pub fn main(init: std.process.Init) !void {
     var fault = Fault{ .io = init.io };
     var wal = CrashWal{ .inner = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm }), .fault = &fault };
     defer wal.inner.close();
+    const peer_timeout_ms = try std.fmt.parseInt(u32, init.environ_map.get("ANTFLY_TEST_PEER_TIMEOUT_MS") orelse "2000", 10);
     var http: transport.StdHttpExecutor = undefined;
-    try http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 });
+    try http.initInPlaceFallible(a, .{ .request_timeout_ms = peer_timeout_ms });
     defer http.deinit();
     const documents_enabled = mode.documents();
     const join = mode == .join or mode == .@"document-join" or mode == .@"document-join-retained";
@@ -389,7 +390,7 @@ pub fn main(init: std.process.Init) !void {
         .alloc = a,
         .log = &log,
         .transport = http.executor(),
-        .config = .{ .key = @splat(71), .endpoints = @splat(""), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
+        .config = .{ .key = @splat(71), .endpoints = @splat(""), .max_frame_bytes = 1 << 20, .request_timeout_ms = peer_timeout_ms },
     };
     var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = init.io };
     defer router.deinit();

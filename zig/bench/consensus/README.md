@@ -75,3 +75,14 @@ QuePaxa replicas can decide. The crash result is particularly sensitive to
 Raft election timing. A deployment comparison would need to include real
 request routing, payload fan-out, durable storage and recovery, and measure
 owner-dependent writes that cannot finish until their worker produces a result.
+
+## Cold-read repair on loopback
+
+On a three-process macOS cluster with separate WALs, voter C was offline when
+A and B recorded a single write. A was suspended with SIGSTOP before announcing
+the decision. C restarted and received a fresh read, with B as its only
+responsive peer. With a 2,000 ms peer timeout, median wall time across eight
+fresh clusters was 2,021 ms on `087c354050` and 17 ms with concurrent repair.
+This comparison measures the change to QuePaxa's repair path on one host.
+The process recovery suite exercises the same fault with a 120-second RPC
+timeout, a 30-second controller deadline, and subsequent writes and rejoin.

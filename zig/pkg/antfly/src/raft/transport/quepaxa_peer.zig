@@ -26,6 +26,7 @@ pub fn Peer(comptime Log: type) type {
     return struct {
         const Self = @This();
         const Received = struct {
+            voter: usize,
             response: http.HttpResponse,
             message: Wire.Message,
         };
@@ -163,7 +164,7 @@ pub fn Peer(comptime Log: type) type {
             if (response.status != 200) return error.PeerRequestFailed;
             const reply = try Wire.decode(&key, self.config.max_frame_bytes, response.body);
             try Wire.verifyResponse(frame, try Wire.tag(bytes), reply);
-            return .{ .response = response, .message = reply.message };
+            return .{ .voter = voter, .response = response, .message = reply.message };
         }
 
         fn localContent(self: *Self, value: u256) !Log.Content {
@@ -172,24 +173,39 @@ pub fn Peer(comptime Log: type) type {
             return self.log.fetch(self.alloc, value);
         }
 
-        // An adopted value's bytes may reside on another recorder. Fetch
-        // through authenticated membership and check the digest on admission.
-        fn ensureContent(self: *Self, slot: Log.SlotId, value: u256) !void {
-            for (0..n) |peer| {
-                if (peer == self.log.local) continue;
-                var got = self.call(peer, slot, .{ .fetch = value }) catch |err| switch (err) {
-                    error.Canceled, error.OutOfMemory => return err,
+        /// A cold replica knows a quorum has touched a slot, but it may not
+        /// know which voter still holds the bytes. Race authenticated replies
+        /// so a silent voter cannot hold up repair from a responsive one.
+        fn firstRemoteContent(self: *Self, slot: Log.SlotId, request: Wire.Message) !?Received {
+            std.debug.assert(request == .fetch or request == .candidate);
+            const Event = union(enum) { reply: anyerror!Received };
+            var events: [n]Event = undefined;
+            var sel = std.Io.Select(Event).init(self.io, &events);
+            defer while (sel.cancel()) |event| {
+                var unused = event.reply catch continue;
+                unused.response.deinit(self.alloc);
+            };
+            for (0..n) |voter| {
+                if (voter != self.log.local) try sel.concurrent(.reply, call, .{ self, voter, slot, request });
+            }
+            for (1..n) |_| {
+                var got = (try sel.await()).reply catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => return err,
                     else => continue,
                 };
-                defer got.response.deinit(self.alloc);
-                if (got.message == .missing) continue;
-                const c = got.message.content;
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
-                try self.log.retain(value, c.request, c.bytes);
-                return;
+                if (got.message == .content or got.message == .learned) return got;
+                got.response.deinit(self.alloc);
             }
-            return error.PayloadUnavailable;
+            return null;
+        }
+
+        fn ensureContent(self: *Self, slot: Log.SlotId, value: u256) !void {
+            var got = (try self.firstRemoteContent(slot, .{ .fetch = value })) orelse return error.PayloadUnavailable;
+            defer got.response.deinit(self.alloc);
+            const c = got.message.content;
+            try self.mutex.lock(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.log.retain(value, c.request, c.bytes);
         }
 
         pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
@@ -452,32 +468,28 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn recoverReadSlot(self: *Self, slot: Log.SlotId, random: std.Random, rounds: *usize) !void {
-            for (0..n) |offset| {
-                const voter = (@as(usize, self.log.local) + offset) % n;
-                var got = self.call(voter, slot, .candidate) catch |err| {
-                    if (voter == self.log.local or err == error.OutOfMemory or err == error.Canceled) return err;
-                    continue;
-                };
-                defer got.response.deinit(self.alloc);
-                if (got.message == .undecided) continue;
-                var proposal = blk: {
-                    try self.mutex.lock(self.io);
-                    defer self.mutex.unlock(self.io);
-                    if (got.message == .learned) {
-                        const c = got.message.learned;
-                        return self.log.catchUp(self.log.config.members[voter], slot, c.value, c.request, c.bytes);
-                    }
-                    const c = got.message.content;
-                    try self.log.retain(c.value, c.request, c.bytes);
-                    break :blk try self.log.propose(slot.index, c.value);
-                };
-                while (rounds.* > 0) {
-                    rounds.* -= 1;
-                    if (try self.round(&proposal, random) == .decide) return;
-                }
-                return error.ProposalBudgetExhausted;
+            var got = try self.call(self.log.local, slot, .candidate);
+            if (got.message == .undecided) {
+                got.response.deinit(self.alloc);
+                got = (try self.firstRemoteContent(slot, .candidate)) orelse return error.ReadSlotUnavailable;
             }
-            return error.ReadSlotUnavailable;
+            defer got.response.deinit(self.alloc);
+            var proposal = blk: {
+                try self.mutex.lock(self.io);
+                defer self.mutex.unlock(self.io);
+                if (got.message == .learned) {
+                    const c = got.message.learned;
+                    return self.log.catchUp(self.log.config.members[got.voter], slot, c.value, c.request, c.bytes);
+                }
+                const c = got.message.content;
+                try self.log.retain(c.value, c.request, c.bytes);
+                break :blk try self.log.propose(slot.index, c.value);
+            };
+            while (rounds.* > 0) {
+                rounds.* -= 1;
+                if (try self.round(&proposal, random) == .decide) return;
+            }
+            return error.ProposalBudgetExhausted;
         }
 
         /// For this fixed group, a majority intersects the recorder quorum of

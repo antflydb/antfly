@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// SPDX-License-Identifier: Apache-2.0
-
 //! Run Antfly's replicated transaction recovery policy on an applied shard.
 //! A pass may block on a participant, so it holds no consensus mutex during
 //! dispatch. Every coordinator mutation must still win the next authorized slot.
