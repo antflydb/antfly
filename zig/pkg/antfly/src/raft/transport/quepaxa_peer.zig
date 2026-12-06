@@ -49,7 +49,11 @@ pub fn Peer(comptime Log: type) type {
         transport_mutex: std.Io.Mutex = .init,
 
         pub fn executor(self: *Self) http.RequestExecutor {
-            return .{ .ptr = self, .vtable = &.{ .execute = execute } };
+            return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = supportsConcurrent } };
+        }
+
+        fn supportsConcurrent(_: *const anyopaque) bool {
+            return true;
         }
         fn execute(ptr: *anyopaque, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
             const self: *Self = @ptrCast(@alignCast(ptr));

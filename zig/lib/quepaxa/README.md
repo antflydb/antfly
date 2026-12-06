@@ -10,6 +10,8 @@ The slot key contains the group, configuration epoch and log index. The host mus
 
 `WalStore` adapts this contract to Antfly's ordered WAL under one serialized owner per replica. It uses a dedicated WAL starting at LSN 1, with stable replica identity and a fixed value-ID width and voter count. Each frame includes a format version, group, configuration and slot. The underlying WAL supplies frame integrity. The store synchronizes each append and stops serving after an ambiguous write or sync failure. Recovery checks every LSN before accepting requests. This first format replays the complete history into memory. Compaction and the format upgrade path must precede deployment.
 
+The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two competing proposers at three recorders through the fast decision at step 4 and the slow decision at step 6. It includes delayed and repeated requests, different quorums, catch-up to a higher step and every relative ordering of the backup's three priorities. TLC explored 615,600 distinct states and found agreement throughout. Changing `Need` to 1 or `FastAll` to `FALSE` lets the two proposers decide different values. This check covers one slot and the first decision round. Later rounds, proposer restarts and liveness require separate reasoning.
+
 ## Ordered log
 
 `ReplicaLog(voters, Wal)` stores the command bytes, recorder transitions and learned decisions in one dedicated replica WAL. Provision a fresh replica with `create` and use `recover` on restart. Its first record binds the group, configuration epoch, local node and ordered voter list. A different voter ordering fails recovery. Groups with application ID zero retain the original QPL1 manifest and peer authentication. An explicitly provisioned application writes a QPL2 manifest containing its protocol ID. Its peer key is derived from the shared key, group, epoch, ordered voter set and application ID. A mismatched replica fails WAL recovery or HTTP authentication before taking part in the group.
@@ -32,7 +34,7 @@ This protocol pauses new writes between the terminal decision and activation of 
 
 ## Peer transport and application
 
-Antfly's optional `POST /quepaxa/v1/peer` endpoint mounts one fixed-membership group. Each versioned frame authenticates both endpoints, the slot and its contents with HMAC-SHA256 under a dedicated group key. Responses bind to the MAC of the exact request. The key is shared by trusted crash-fault replicas. Transport confidentiality and key provisioning belong to the host.
+Antfly's `HttpHostDeps.quepaxa_peer` accepts a `QuePaxaRouter` executor. A single `POST /quepaxa/v1/peer` listener can serve multiple metadata or data groups and both epochs during a handoff. The router reads the group, epoch and recipient to locate a mounted replica. That replica authenticates the original bytes before processing them. Unmounting a replica closes its inbound route and waits for admitted peer calls to finish. Other mounted groups continue serving. Before closing the WAL, the host must also drain its local proposers, readers and apply workers. Each versioned frame authenticates both endpoints, the slot and its contents with HMAC-SHA256 under a dedicated group key. Responses bind to the MAC of the exact request. The key is shared by trusted crash-fault replicas. Transport confidentiality and key provisioning belong to the host.
 
 `QuePaxaPeer` fans recorder requests out concurrently, installs decisions locally, and supports explicit announcement and pull-based catch-up. A caller can retry a bounded attempt with the same request ID. The host must drive dissemination, scheduling and client routing. `QuePaxaApply` feeds consecutive entries into Antfly's existing state-machine interface. Its cursor must reflect durable completion of every mounted apply delegate. The configuration number in a replayed entry is never an ownership token.
 
@@ -80,7 +82,7 @@ The membership suite covers a three-to-five-to-three voter change, preserving bo
 
 The [bounded membership model](../../specs/tla/QuePaxaMembership.tla) assumes single-slot agreement and durable vote/learn state. TLC checked all 7,621 distinct states for a potential cut, a following slot, three voters per configuration, two candidate successors and an old-group read after successor activation. Disabling the predecessor check or the successor-identity check permits two writing quorums. Disabling import completion permits a voter to activate with a partial prefix. Ignoring the terminal decision during quorum read repair allows a stale old-group read.
 
-Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, independent model checking of the underlying agreement algorithm and broader reconfiguration histories, power-loss testing and deployment-scale measurements.
+Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, model checking across agreement rounds and proposer restarts, broader reconfiguration histories, power-loss testing and deployment-scale measurements.
 
 ## Verification
 
@@ -88,7 +90,7 @@ From `zig/`, run:
 
 ```sh
 zig build quepaxa-test quepaxa-wal-test quepaxa-http-test quepaxa-process-test shard-consensus-bench -Doptimize=ReleaseSafe
-make tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-membership
+make tla-check-quepaxa-round tla-check-quepaxa-read tla-check-quepaxa-owner tla-check-quepaxa-membership
 ```
 
 The library also builds independently with `zig build test` from this directory. The [comparison and methodology](../../bench/consensus/README.md) describe the seeded three-replica schedules and their timing assumptions.

@@ -38,7 +38,7 @@ test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly 
     const peers = &cluster.peers;
     try expectRejected(&cluster.http, cluster.endpoints[0], @splat(0), members[1], members[0], 403);
     try expectRejected(&cluster.http, cluster.endpoints[0], peers[1].config.key, 99, members[0], 403);
-    try expectRejected(&cluster.http, cluster.endpoints[0], peers[1].config.key, members[1], members[2], 409);
+    try expectRejected(&cluster.http, cluster.endpoints[0], peers[1].config.key, members[1], members[2], 404);
     var rng = std.Random.DefaultPrng.init(117);
     const first = "put:doc:a=one";
     const second = "put:doc:b=two";
@@ -237,4 +237,149 @@ test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old maj
     fresh.stop(0);
     try fresh.recover(0);
     try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
+}
+
+test "QuePaxa HTTP shared listeners isolate groups and serve both epochs during handoff" {
+    var old: Cluster = undefined;
+    try old.initGroups(group_id, 17, true, members, null);
+    defer old.deinit();
+    var other: Cluster = undefined;
+    try other.initOn(group_id + 1, 17, true, members, null, &old);
+    defer other.deinit();
+
+    var rng = std.Random.DefaultPrng.init(1771);
+    const random = rng.random();
+    try std.testing.expectEqual(@as(u64, 1), try old.peers[0].submit(51, "old", random, 32));
+    try std.testing.expectEqual(@as(u64, 1), try other.peers[0].submit(51, "independent", random, 32));
+    try std.testing.expectError(error.PeerAlreadyMounted, old.routers[0].mount(&other.peers[0]));
+    try expectRejected(&other.http, other.endpoints[0], other.configs[0].peerKey(other.peers[0].config.key), members[1], members[0], 403);
+
+    // Changing voter order retains every physical node across the cut, so
+    // the old and new epochs must be addressable on the same three sockets.
+    const successor = [3]u64{ members[1], members[2], members[0] };
+    try std.testing.expectEqual(@as(u64, 2), try old.peers[0].reconfigure(&successor, random, 32));
+    var fresh: Cluster = undefined;
+    try fresh.initOn(group_id, 17, true, successor, &old.peers[0], &old);
+    defer fresh.deinit();
+    try std.testing.expectEqual(@as(u64, 3), try fresh.peers[0].submit(52, "fresh", random, 32));
+    try std.testing.expectEqual(@as(u64, 1), try fresh.peers[1].submit(51, "old", random, 32));
+    try std.testing.expectError(error.ConfigurationSealed, old.peers[0].submit(53, "stale", random, 32));
+    const donor = old.source(&old.peers[0], members[1]);
+    try std.testing.expectEqual(@as(u64, 2), (try donor.handoffInfo(a)).anchor.index);
+
+    other.stop(1);
+    other.stop(2);
+    try std.testing.expectError(error.QuorumUnavailable, other.peers[0].submit(52, "isolated", random, 32));
+    try std.testing.expectEqual(@as(u64, 4), try fresh.peers[1].submit(53, "unaffected", random, 32));
+}
+
+test "QuePaxa HTTP host drains one mounted peer while other groups stay available" {
+    const Fake = struct {
+        const Self = @This();
+        const Descriptor = struct { config: struct { group: u64, epoch: u64 = 1, node: u64 = members[0] } };
+        log: *Descriptor,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        pub fn executor(self: *Self) transport.RequestExecutor {
+            return .{ .ptr = self, .vtable = &.{ .execute = execute, .supports_concurrent_requests = concurrent } };
+        }
+
+        fn concurrent(_: *const anyopaque) bool {
+            return true;
+        }
+
+        fn execute(ptr: *anyopaque, _: std.mem.Allocator, req: transport.http_common.HttpRequest) !transport.http_common.HttpResponse {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (req.header("hold") != null) {
+                self.entered.set(std.testing.io);
+                try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } });
+            }
+            return .{ .status = 204 };
+        }
+
+        fn status(endpoint: transport.RequestExecutor, req: transport.http_common.HttpRequest) !u16 {
+            var response = try endpoint.execute(a, req);
+            defer response.deinit(a);
+            return response.status;
+        }
+
+        fn remove(router: *fixture.Router, peer: *Self) !void {
+            return router.unmount(peer);
+        }
+    };
+    var first_desc = Fake.Descriptor{ .config = .{ .group = group_id } };
+    var other_desc = Fake.Descriptor{ .config = .{ .group = group_id + 1 } };
+    var first = Fake{ .log = &first_desc };
+    var second = Fake{ .log = &other_desc };
+    var router = fixture.Router{ .alloc = a, .io = std.testing.io };
+    defer router.deinit();
+    try router.mount(&first);
+    try router.mount(&second);
+    var impostor = Fake{ .log = &first_desc };
+    try std.testing.expectError(error.PeerNotMounted, router.unmount(&impostor));
+
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/snapshot", .{dir.sub_path});
+    defer a.free(root);
+    var host = try antfly.raft.HttpHost.init(a, .{
+        .host = .{ .local_node_id = members[0] },
+        .transport = .{ .snapshot = .{ .root_dir = root } },
+    }, .{ .quepaxa_peer = router.executor() });
+    defer host.deinit();
+    try host.start();
+    const base = try host.baseUri(a);
+    defer a.free(base);
+    const uri = try std.mem.concat(a, u8, &.{ base, transport.Routes.quepaxa_peer });
+    defer a.free(uri);
+    const health = try std.mem.concat(a, u8, &.{ base, "/raft/v1/health" });
+    defer a.free(health);
+    const wire = Log.PeerProtocol;
+    var lookup = wire.Frame{
+        .to = members[0],
+        .from = members[1],
+        .slot = .{ .group = group_id, .configuration = 1, .index = 1 },
+        .message = .lookup,
+    };
+    const frame = try wire.encode(a, &@splat(0), 1024, lookup);
+    defer a.free(frame);
+    lookup.slot.group = group_id + 1;
+    const other_frame = try wire.encode(a, &@splat(0), 1024, lookup);
+    defer a.free(other_frame);
+    const io = std.testing.io;
+    const call = host.server.executor();
+    const req = transport.http_common.HttpRequest{ .method = .POST, .uri = transport.Routes.quepaxa_peer, .body = frame };
+    var hold = req;
+    hold.headers = &.{.{ .name = "hold", .value = "1" }};
+    var active = try io.concurrent(Fake.status, .{ call, hold });
+    defer {
+        first.release.set(io);
+        _ = active.await(io) catch {};
+    }
+    try first.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var retiring = try io.concurrent(Fake.remove, .{ &router, &first });
+    defer {
+        first.release.set(io);
+        retiring.await(io) catch {};
+    }
+    // Observe the retirement through the same public entry point as senders.
+    // A finite deadline makes a missed wake-up or admission regression visible.
+    const start = std.Io.Clock.now(.awake, io);
+    while (try Fake.status(call, req) != 503) {
+        if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.DrainNotStarted;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectError(error.PeerAlreadyMounted, router.mount(&first));
+    try std.testing.expectError(error.PeerRetiring, router.unmount(&first));
+    try std.testing.expectEqual(@as(u16, 204), try Fake.status(host.request_executor, .{ .uri = uri, .method = .POST, .body = other_frame }));
+    try std.testing.expectEqual(@as(u16, 200), try Fake.status(host.request_executor, .{ .uri = health, .method = .GET }));
+    first.release.set(io);
+    try std.testing.expectEqual(@as(u16, 204), try active.await(io));
+    try retiring.await(io);
+    try std.testing.expectEqual(@as(u16, 404), try Fake.status(call, req));
+    try router.mount(&first);
+    try std.testing.expectEqual(@as(u16, 204), try Fake.status(call, req));
+    try std.testing.expectEqual(@as(u16, 400), try Fake.status(call, .{ .method = .POST, .uri = req.uri, .body = frame[0..35] }));
+    try std.testing.expectEqual(@as(u16, 405), try Fake.status(call, .{ .method = .GET, .uri = req.uri }));
 }

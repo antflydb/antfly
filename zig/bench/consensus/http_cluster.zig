@@ -7,6 +7,7 @@ const qp = @import("quepaxa");
 const Wal = antfly.wal.WAL;
 const transport = antfly.raft.transport;
 pub const Log = qp.ReplicaLog(3, Wal);
+pub const Router = transport.QuePaxaRouter(qp.wire);
 pub const Group = transport.QuePaxaPeer(Log);
 pub const members = [3]u64{ 11, 12, 13 };
 const a = std.testing.allocator;
@@ -21,6 +22,10 @@ pub const Cluster = struct {
     wal: [3]Wal = undefined,
     logs: [3]Log = undefined,
     peers: [3]Group = undefined,
+    routers: [3]Router = undefined,
+    shared_host: ?*Cluster = null,
+    host_indices: [3]usize = .{ 0, 1, 2 },
+    mounted: [3]bool = @splat(false),
     servers: [3]transport.HttpServer = undefined,
     listeners: [3]transport.StdHttpListener = undefined,
     endpoints: [3][]u8 = undefined,
@@ -38,7 +43,16 @@ pub const Cluster = struct {
     }
 
     pub fn initGroups(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Group) !void {
-        self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id };
+        return self.initOn(id, application, ordered, voters, parent, null);
+    }
+
+    fn router(self: *Cluster, i: usize) *Router {
+        return &(self.shared_host orelse self).routers[self.host_indices[i]];
+    }
+
+    pub fn initOn(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Group, shared_host: ?*Cluster) !void {
+        self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id, .shared_host = shared_host };
+        for (&self.routers) |*rt| rt.* = .{ .alloc = a, .io = std.testing.io };
         for (&self.configs, voters) |*cfg, node| cfg.* = .{ .node = node, .group = id, .epoch = 1, .members = voters, .application = application, .ordered_membership = ordered };
         self.http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 }) catch |err| {
             self.dir.cleanup();
@@ -54,8 +68,18 @@ pub const Cluster = struct {
                 .transport = self.http.executor(),
                 .config = .{ .key = @splat(71), .endpoints = @splat(""), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
             };
+            if (shared_host) |host| {
+                self.host_indices[i] = std.mem.indexOfScalar(u64, &host.configs[0].members, voters[i]) orelse return error.UnknownHost;
+            }
+            try self.router(i).mount(&self.peers[i]);
+            self.mounted[i] = true;
+            if (shared_host) |host| {
+                self.endpoints[i] = try a.dupe(u8, host.endpoints[self.host_indices[i]]);
+                self.started += 1;
+                continue;
+            }
             self.servers[i] = transport.HttpServer.init(a, .{}, raft.runtime.BinaryCodec.codec(), .{ .ptr = &self.peers[i], .vtable = &.{ .handle_peer_batch = rejectRaft } }, null, null);
-            self.servers[i].quepaxa_peer = self.peers[i].executor();
+            self.servers[i].quepaxa_peer = self.routers[i].executor();
             self.listeners[i] = transport.StdHttpListener.init(a, .{}, self.servers[i].executor());
             errdefer self.listeners[i].deinit();
             self.listeners[i].start() catch |err| switch (err) {
@@ -98,18 +122,24 @@ pub const Cluster = struct {
     }
 
     pub fn stop(self: *Cluster, i: usize) void {
-        self.listeners[i].deinit();
+        if (self.listening[i]) self.listeners[i].deinit();
         self.listening[i] = false;
+        self.router(i).unmount(&self.peers[i]) catch unreachable;
+        self.mounted[i] = false;
     }
 
     pub fn recover(self: *Cluster, i: usize) !void {
-        std.debug.assert(!self.listening[i]);
+        std.debug.assert(!self.listening[i] and !self.mounted[i]);
         self.close(i);
         try self.open(i, true, null);
     }
 
     pub fn deinit(self: *Cluster) void {
         for (0..self.started) |i| if (self.listening[i]) self.stop(i);
+        for (self.mounted, 0..) |mounted, i| {
+            if (mounted) self.router(i).unmount(&self.peers[i]) catch unreachable;
+            self.routers[i].deinit();
+        }
         for (0..self.started) |i| a.free(self.endpoints[i]);
         for (self.ready, 0..) |ready, i| if (ready) self.close(i);
         self.http.deinit();

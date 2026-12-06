@@ -305,6 +305,8 @@ pub const HttpHostDeps = struct {
     snapshot_store: ?transport.http_server.SnapshotStore = null,
     snapshot_resolver: ?transport.http_snapshot.SnapshotTargetResolver = null,
     request_executor: ?transport.RequestExecutor = null,
+    /// Borrowed inbound dispatcher. Its owner must outlive the host listener.
+    quepaxa_peer: ?transport.RequestExecutor = null,
     backend_runtime: ?*backend_runtime_mod.BackendRuntime = null,
     /// Cluster simulations may publish the transport server through a
     /// caller-owned `std.Io` listener. In that case constructing the native
@@ -1628,6 +1630,7 @@ pub const HttpHost = struct {
             if (deps.snapshot_store) |snapshot_store| snapshot_store else if (owned_snapshot_store) |snapshot_store| snapshot_store.store() else null,
             batch_handler.snapshotHandler(),
         );
+        server.quepaxa_peer = deps.quepaxa_peer;
 
         const listener = if (deps.listener_disabled) null else blk: {
             const owned = try alloc.create(transport.StdHttpListener);

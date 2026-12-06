@@ -20,13 +20,29 @@ const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
 pub const Tag = [Mac.mac_length]u8;
 pub const request_tag: Tag = @splat(0);
 
+pub const Route = struct { node: u64, group: u64, epoch: u64 };
+const magic = "QPN1";
+const envelope_size = 5 + 5 * 8 + 2 * Mac.mac_length;
+
+/// Unauthenticated dispatch hint. The selected replica still authenticates
+/// the original frame and validates its recipient, sender and slot.
+pub fn routeHint(bytes: []const u8) !Route {
+    if (bytes.len < envelope_size or !std.mem.eql(u8, bytes[0..4], magic)) return error.InvalidFrame;
+    const key = Route{
+        .node = std.mem.readInt(u64, bytes[13..21], .little),
+        .group = std.mem.readInt(u64, bytes[21..29], .little),
+        .epoch = std.mem.readInt(u64, bytes[29..37], .little),
+    };
+    if (key.node == 0 or key.group == 0 or key.epoch == 0) return error.InvalidFrame;
+    return key;
+}
+
 /// All integer fields have fixed widths. The authenticator covers the message
 /// kind, both endpoint identities, slot, request correlation and payload.
 /// HTTP retries may replay a request; every peer operation is idempotent.
 pub fn Protocol(comptime voters: usize) type {
     const Q = qp.Slot(u256, voters);
     return struct {
-        const envelope_size = 5 + 5 * 8 + 2 * Mac.mac_length;
         const vote_payload_size = 16 + 37 * 3;
         pub const vote_frame_size = envelope_size + vote_payload_size;
         pub const record_with_content_overhead = envelope_size + 94;
@@ -94,7 +110,7 @@ pub fn Protocol(comptime voters: usize) type {
             const buffer = try a.alloc(u8, total);
             errdefer a.free(buffer);
             var w = std.Io.Writer.fixed(buffer[0 .. total - Mac.mac_length]);
-            try w.writeAll("QPN1");
+            try w.writeAll(magic);
             try w.writeByte(@backingInt(frame.message));
             for ([_]u64{ frame.from, frame.to, frame.slot.group, frame.slot.configuration, frame.slot.index }) |v| try w.writeInt(u64, v, .little);
             try w.writeAll(&frame.correlation);
@@ -174,7 +190,7 @@ pub fn Protocol(comptime voters: usize) type {
             var expected: Tag = undefined;
             Mac.create(&expected, r.bytes, key);
             if (!std.crypto.timing_safe.eql(Tag, expected, provided)) return error.UnauthenticatedPeer;
-            if (!std.mem.eql(u8, try r.take(4), "QPN1")) return error.UnsupportedPeerProtocol;
+            if (!std.mem.eql(u8, try r.take(4), magic)) return error.UnsupportedPeerProtocol;
             const kind = std.enums.fromInt(Kind, try r.int(u8)) orelse return error.InvalidFrame;
             const from = try r.int(u64);
             const to = try r.int(u64);
@@ -302,4 +318,27 @@ test "read quorum replies are bound to the fresh challenge" {
     const fresh = try W.encode(std.testing.allocator, &key, 512, req);
     defer std.testing.allocator.free(fresh);
     try std.testing.expectError(error.MismatchedResponse, W.verifyResponse(req, try W.tag(fresh), decoded));
+}
+
+test "routing hints use authenticated wire identity across voter counts" {
+    const key: [32]u8 = @splat(3);
+    const id: Route = .{ .group = 0x100a000010, .epoch = 0x100000001, .node = 0x100050001 };
+    inline for (.{ 1, 3, 5 }) |count| {
+        const W = Protocol(count);
+        const bytes = try W.encode(std.testing.allocator, &key, 4096, .{
+            .from = 7,
+            .to = id.node,
+            .slot = .{ .group = id.group, .configuration = id.epoch, .index = 1 },
+            .message = .handoff_info,
+        });
+        defer std.testing.allocator.free(bytes);
+        for (0..bytes.len) |length| try std.testing.expectError(error.InvalidFrame, routeHint(bytes[0..length]));
+        try std.testing.expectEqual(id, try routeHint(bytes));
+        bytes[0] ^= 1;
+        try std.testing.expectError(error.InvalidFrame, routeHint(bytes));
+        bytes[0] ^= 1;
+        bytes[21] ^= 1;
+        try std.testing.expectEqual(id.group ^ 1, (try routeHint(bytes)).group);
+        try std.testing.expectError(error.UnauthenticatedPeer, W.decode(&key, 4096, bytes));
+    }
 }
