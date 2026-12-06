@@ -77,6 +77,14 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         .target = target,
         .optimize = optimize,
     });
+    const quepaxa_mod = b.addModule("quepaxa", .{
+        .root_source_file = b.path("lib/quepaxa/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const quepaxa_tests = b.addRunArtifact(b.addTest(.{ .root_module = quepaxa_mod }));
+    b.step("quepaxa-test", "Run QuePaxa protocol contracts").dependOn(&quepaxa_tests.step);
+    shard_comparison.addImport("quepaxa", quepaxa_mod);
     shard_comparison.addImport("raft_engine", raft_engine_mod);
     shard_comparison.addImport("vopr", options.vopr);
     const shard_comparison_tests = b.addTest(.{
@@ -85,6 +93,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     });
     const run_shard_comparison = b.addRunArtifact(shard_comparison_tests);
     run_shard_comparison.stdio = .inherit;
+    run_shard_comparison.step.dependOn(&quepaxa_tests.step);
     b.step("shard-consensus-bench", "Compare Raft and QuePaxa under deterministic shard faults")
         .dependOn(&run_shard_comparison.step);
 
@@ -292,6 +301,19 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     lsm_backend_bench_compare_step.dependOn(&b.addInstallArtifact(lsm_backend_bench_compare, .{}).step);
 
     const wal_bench_wal_mod = makeStorageBenchModule(b, wal_bench_root, optimize, native_bench_options, antfly_imports);
+    const quepaxa_wal_test = b.createModule(.{
+        .root_source_file = b.path("bench/consensus/wal_recovery_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    quepaxa_wal_test.addImport("wal", wal_bench_wal_mod);
+    quepaxa_wal_test.addImport("quepaxa", quepaxa_mod);
+    const run_quepaxa_wal_test = b.addRunArtifact(b.addTest(.{
+        .root_module = quepaxa_wal_test,
+        .filters = &.{"QuePaxa "},
+    }));
+    b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
+
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,

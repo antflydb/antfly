@@ -24,7 +24,7 @@ MemoryStorage, pre-vote and quorum checking. Default timing is a 100 ms tick,
 configuration uses a 20 ms tick, ten election ticks and one heartbeat tick.
 The client routes directly to the current live leader once elected.
 
-QuePaxa uses one interval summary register per replica per slot and the paper's
+The benchmark imports the [QuePaxa library](../../lib/quepaxa/README.md). QuePaxa uses one interval summary register per replica per slot and the paper's
 four-phase proposer with per-recorder random priorities and a preferred-proposer
 first-round fast path. Replicas use a fixed 0/12/24 ms hedging schedule. A
 decider sends its decision to its two peers. The experiment uses algorithms 3

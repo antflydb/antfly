@@ -3,7 +3,8 @@
 const std = @import("std");
 const raft = @import("raft_engine");
 const vopr = @import("vopr");
-const qp = @import("quepaxa.zig");
+const quepaxa = @import("quepaxa");
+const qp = quepaxa.Slot(u24, 3);
 
 const count = 96;
 const peers = [_]u64{ 1, 2, 3 };
@@ -184,8 +185,31 @@ const Raft = struct {
 
 const QMessage = union(enum) { record: qp.Request, reply: qp.Reply, learned: u24 };
 const Packet = struct { sequence: u64, slot: usize, from: usize, to: usize, due: u64, message: QMessage };
-const Slot = struct {
+fn slotId(index: usize) quepaxa.SlotId {
+    return .{ .group = 1, .configuration = 1, .index = index + 1 };
+}
+
+// Each simulated replica owns its own stable image for each slot.
+const StableSlot = struct {
     recorder: qp.Recorder = .{},
+    initial: ?u24 = null,
+
+    pub fn load(self: *@This(), _: quepaxa.SlotId) !qp.Recorder {
+        return self.recorder;
+    }
+
+    pub fn save(self: *@This(), _: quepaxa.SlotId, previous: qp.Recorder, req: qp.Request) !void {
+        if (!std.meta.eql(self.recorder, previous)) return error.StaleRecorder;
+        self.recorder = try previous.after(req);
+    }
+
+    pub fn bind(self: *@This(), _: quepaxa.SlotId, value: u24) !u24 {
+        if (self.initial == null) self.initial = value;
+        return self.initial.?;
+    }
+};
+const Slot = struct {
+    stable: StableSlot = .{},
     proposer: ?qp.Proposer = null,
     learned: ?u24 = null,
 };
@@ -212,7 +236,7 @@ const QuePaxa = struct {
     }
     fn broadcast(self: *QuePaxa, links: *Links, now: u64, slot: usize, from: usize) !void {
         for (0..3) |to| {
-            const req = self.slots[slot][from].proposer.?.request(from == 0, self.rng.random());
+            const req = try self.slots[slot][from].proposer.?.request(to, self.rng.random());
             try self.send(links, now, slot, from, to, .{ .record = req });
         }
     }
@@ -221,14 +245,14 @@ const QuePaxa = struct {
         if (links.down(now, p.to)) return;
         const slot = &self.slots[p.slot][p.to];
         switch (p.message) {
-            .record => |req| try self.send(links, now, p.slot, p.to, p.from, .{ .reply = slot.recorder.record(req) }),
+            .record => |req| try self.send(links, now, p.slot, p.to, p.from, .{ .reply = try qp.Recorder.record(slotId(p.slot), req, &slot.stable) }),
             .learned => |value| {
                 if (slot.learned) |old| if (old != value) return error.ConflictingDecision;
                 slot.learned = value;
             },
             .reply => |reply| {
                 if (slot.learned != null) return;
-                switch (slot.proposer.?.receive(p.from, reply)) {
+                switch (try slot.proposer.?.receive(p.from, reply)) {
                     .wait => {},
                     .broadcast => try self.broadcast(links, now, p.slot, p.to),
                     .decide => |value| {
@@ -258,7 +282,7 @@ const QuePaxa = struct {
             const index = shard.applied;
             const slot = &self.slots[index][node];
             if (slot.proposer == null and slot.learned == null and now >= self.started_at[index] + node * hedge) {
-                slot.proposer = .init(@intCast(node), @bitCast(work.commands[index]));
+                slot.proposer = try .init(slotId(index), @intCast(node), @bitCast(work.commands[index]), &slot.stable);
                 try self.broadcast(links, now, index, node);
             }
         }
@@ -304,7 +328,7 @@ fn agreementProbe(a: std.mem.Allocator, seed: u64) !void {
         for (0..3) |node| {
             const start = (seed >> @intCast(2 * node)) % 6;
             if (now != start) continue;
-            group.slots[0][node].proposer = .init(@intCast(node), @intCast(node + 1));
+            group.slots[0][node].proposer = try .init(slotId(0), @intCast(node), @intCast(node + 1), &group.slots[0][node].stable);
             try group.broadcast(&links, now, 0, node);
         }
         try group.drain(&links, now);
@@ -316,18 +340,6 @@ fn agreementProbe(a: std.mem.Allocator, seed: u64) !void {
         } else return;
     }
     return error.AgreementProbeStalled;
-}
-
-test "a duplicate recorder reply cannot form a quorum" {
-    var proposer = qp.Proposer.init(0, 42);
-    var a = qp.Recorder{};
-    var b = qp.Recorder{};
-    var rng = std.Random.DefaultPrng.init(7);
-    const req = proposer.request(true, rng.random());
-    const reply = a.record(req);
-    try std.testing.expect(proposer.receive(0, reply) == .wait);
-    try std.testing.expect(proposer.receive(0, reply) == .wait);
-    try std.testing.expectEqual(@as(u24, 42), proposer.receive(1, b.record(req)).decide);
 }
 
 test "shard consensus fault schedules and independent proposer agreement" {
@@ -369,7 +381,7 @@ const Agreement = struct {
         errdefer w.group.deinit();
         w.group.independent = true;
         for (0..3) |node| {
-            w.group.slots[0][node].proposer = .init(@intCast(node), @intCast(node + 1));
+            w.group.slots[0][node].proposer = try .init(slotId(0), @intCast(node), @intCast(node + 1), &w.group.slots[0][node].stable);
             try w.group.broadcast(&w.links, 0, 0, node);
         }
         return w;
@@ -444,7 +456,7 @@ test "survivors recover a fast decision after the proposer crashes before announ
     defer group.deinit();
     group.independent = true;
     var links = Links{ .fault = .healthy, .seed = 19 };
-    group.slots[0][0].proposer = .init(0, 17);
+    group.slots[0][0].proposer = try .init(slotId(0), 0, 17, &group.slots[0][0].stable);
     try group.broadcast(&links, 0, 0, 0);
     // Only one remote recorder has the proposal when the leader acknowledges.
     for (0..20) |now| {
@@ -462,7 +474,7 @@ test "survivors recover a fast decision after the proposer crashes before announ
     group.pending.clearRetainingCapacity();
     links.fault = .crash;
     for (1..3) |node| {
-        group.slots[0][node].proposer = .init(@intCast(node), @intCast(node));
+        group.slots[0][node].proposer = try .init(slotId(0), @intCast(node), @intCast(node), &group.slots[0][node].stable);
         try group.broadcast(&links, fault_at, 0, node);
     }
     for (fault_at..fault_at + 500) |now| try group.drain(&links, now);
