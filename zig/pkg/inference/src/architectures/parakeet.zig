@@ -176,11 +176,12 @@ pub fn relativePositions(allocator: std.mem.Allocator, t: usize, dim: usize) ![]
 
 /// Run the encoder over time-major log-mel features `[frames, n_mels]` and
 /// return the hidden states `[enc_frames, hidden]` resident on the backend.
-pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize) !CT {
+pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, sections: ?*Sections) !CT {
     const mels: usize = config.num_mel_bins;
     if (frames == 0 or features.len != frames * mels) return error.InvalidInputShape;
     const d: usize = config.hidden_size;
     var w = Weights{ .cb = cb };
+    var clock = Clock.init(cb, sections);
 
     // 1. Subsampling: treat features as a one-channel [frames, mels] image.
     const channels: usize = config.subsampling_conv_channels;
@@ -238,6 +239,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
         break :blk try scale(cb, projected, @sqrt(@as(f32, @floatFromInt(d))), t * d);
     };
     errdefer cb.free(x);
+    try clock.lap("subsampling_ns");
 
     // 2. Relative positions, shared by every layer.
     const positions_host = try relativePositions(allocator, t, d);
@@ -247,7 +249,7 @@ pub fn encoderForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, c
 
     // 3. Conformer blocks.
     for (0..config.num_hidden_layers) |layer| {
-        const next = try conformerBlock(cb, allocator, config, &w, layer, x, positions, t);
+        const next = try conformerBlock(cb, allocator, config, &w, layer, x, positions, t, &clock);
         cb.free(x);
         x = next;
     }
@@ -259,7 +261,7 @@ fn convOut(length: usize, kernel: usize, stride: usize, padding: usize) usize {
     return (length + 2 * padding - kernel) / stride + 1;
 }
 
-fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: CT, t: usize) !CT {
+fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, w: *Weights, layer: usize, input: CT, positions: CT, t: usize, clock: *Clock) !CT {
     const d: usize = config.hidden_size;
     const count = t * d;
 
@@ -267,6 +269,7 @@ fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
     defer cb.free(ff1);
     const x1 = try cb.add(input, ff1);
     defer cb.free(x1);
+    try clock.lap("feed_forward_ns");
 
     const attn_in = try w.layerNorm(x1, d, "encoder.layers.{d}.norm_self_att", .{layer});
     defer cb.free(attn_in);
@@ -274,6 +277,7 @@ fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
     defer cb.free(attn);
     const x2 = try cb.add(x1, attn);
     defer cb.free(x2);
+    try clock.lap("attention_ns");
 
     const conv_in = try w.layerNorm(x2, d, "encoder.layers.{d}.norm_conv", .{layer});
     defer cb.free(conv_in);
@@ -281,13 +285,18 @@ fn conformerBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
     defer cb.free(conv);
     const x3 = try cb.add(x2, conv);
     defer cb.free(x3);
+    try clock.lap("convolution_ns");
 
     const ff2 = try feedForward(cb, config, w, layer, 2, x3, t);
     defer cb.free(ff2);
     const x4 = try cb.add(x3, ff2);
     defer cb.free(x4);
+    try clock.lap("feed_forward_ns");
     _ = count;
-    return w.layerNorm(x4, d, "encoder.layers.{d}.norm_out", .{layer});
+    const out = try w.layerNorm(x4, d, "encoder.layers.{d}.norm_out", .{layer});
+    errdefer cb.free(out);
+    try clock.lap("norm_ns");
+    return out;
 }
 
 /// Half-step macaron FFN: `0.5 * W2(silu(W1(LN(x))))`.
@@ -454,9 +463,51 @@ pub const Token = struct {
 pub const Timing = struct {
     features_ns: u64 = 0,
     encoder_ns: u64 = 0,
+    sections: Sections = .{},
     decode_ns: u64 = 0,
     encoder_frames: usize = 0,
     decode_steps: usize = 0,
+};
+
+/// Encoder time by section, measured on the submitting thread after a
+/// backend synchronize, so it includes queued device work.
+pub const Sections = struct {
+    subsampling_ns: u64 = 0,
+    feed_forward_ns: u64 = 0,
+    attention_ns: u64 = 0,
+    convolution_ns: u64 = 0,
+    norm_ns: u64 = 0,
+
+    pub fn add(self: *Sections, other: Sections) void {
+        self.subsampling_ns += other.subsampling_ns;
+        self.feed_forward_ns += other.feed_forward_ns;
+        self.attention_ns += other.attention_ns;
+        self.convolution_ns += other.convolution_ns;
+        self.norm_ns += other.norm_ns;
+    }
+};
+
+const Clock = struct {
+    cb: *const ComputeBackend,
+    sections: ?*Sections,
+    last: u64,
+
+    fn init(cb: *const ComputeBackend, sections: ?*Sections) Clock {
+        return .{ .cb = cb, .sections = sections, .last = if (sections != null) now() else 0 };
+    }
+
+    fn now() u64 {
+        return @import("antfly_platform").time.monotonicNs();
+    }
+
+    /// Charge the time since the previous lap to `field`.
+    fn lap(self: *Clock, comptime field: []const u8) !void {
+        const sections = self.sections orelse return;
+        try self.cb.synchronize();
+        const t = now();
+        @field(sections, field) += t -| self.last;
+        self.last = t;
+    }
 };
 
 /// Seconds per encoder frame.
@@ -651,7 +702,7 @@ pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocato
     const platform = @import("antfly_platform");
     var timing = Timing{};
     const start = platform.time.monotonicNs();
-    const encoded = try encoderForward(cb, allocator, config, features, frames);
+    const encoded = try encoderForward(cb, allocator, config, features, frames, &timing.sections);
     defer cb.free(encoded);
     const t = config.encoderFrames(frames);
     try cb.synchronize();

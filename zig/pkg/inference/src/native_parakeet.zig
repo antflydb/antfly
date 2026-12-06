@@ -123,7 +123,9 @@ pub const Model = struct {
     compute: *native.NativeCompute,
     weight_bytes: usize,
 
-    pub fn load(allocator: std.mem.Allocator, model_dir: []const u8, weights_path: []const u8) !Model {
+    /// `io` lets the native kernels split work across threads; without it
+    /// every operation runs on the calling thread.
+    pub fn load(allocator: std.mem.Allocator, io: ?std.Io, model_dir: []const u8, weights_path: []const u8) !Model {
         const config = try loadConfig(allocator, model_dir);
         const tok_path = try std.fs.path.join(allocator, &.{ model_dir, "tokenizer.json" });
         defer allocator.free(tok_path);
@@ -162,7 +164,7 @@ pub const Model = struct {
 
         const compute = try allocator.create(native.NativeCompute);
         errdefer allocator.destroy(compute);
-        compute.* = native.NativeCompute.init(allocator, store, null);
+        compute.* = if (io) |handle| native.NativeCompute.initWithIo(allocator, store, null, handle) else native.NativeCompute.init(allocator, store, null);
         return .{ .allocator = allocator, .config = config, .vocab = vocab, .store = store, .compute = compute, .weight_bytes = weight_bytes };
     }
 
@@ -211,6 +213,7 @@ pub const Model = struct {
             timing.decode_ns += transcript.timing.decode_ns;
             timing.encoder_frames += transcript.timing.encoder_frames;
             timing.decode_steps += transcript.timing.decode_steps;
+            timing.sections.add(transcript.timing.sections);
             token_count += transcript.tokens.len;
             const ids = try self.allocator.alloc(u32, transcript.tokens.len);
             defer self.allocator.free(ids);
@@ -270,7 +273,7 @@ pub const CliOptions = struct {
 
 /// `transcribe <parakeet-dir> <audio>... [--precision f32|f16|q8_0|q4_0|q4_k] [--weights <file>]`.
 /// Prints one JSON line per input.
-pub fn transcribeMain(allocator: std.mem.Allocator, args: []const []const u8) !void {
+pub fn transcribeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) return error.InvalidArguments;
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
@@ -299,7 +302,7 @@ pub fn transcribeMain(allocator: std.mem.Allocator, args: []const []const u8) !v
     const weights = if (opts.weights) |path| try allocator.dupe(u8, path) else try weightsPath(allocator, opts.model_dir, opts.precision);
     defer allocator.free(weights);
     const load_start = platform.time.monotonicNs();
-    var model = try Model.load(allocator, opts.model_dir, weights);
+    var model = try Model.load(allocator, io, opts.model_dir, weights);
     defer model.deinit();
     const load_ms = @as(f64, @floatFromInt(platform.time.monotonicNs() -| load_start)) / 1e6;
 
@@ -337,6 +340,11 @@ fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8
             .total = total_ms,
             .encoder_frames = t.encoder_frames,
             .decode_steps = t.decode_steps,
+            .subsampling = ms(t.sections.subsampling_ns),
+            .feed_forward = ms(t.sections.feed_forward_ns),
+            .attention = ms(t.sections.attention_ns),
+            .convolution = ms(t.sections.convolution_ns),
+            .norm = ms(t.sections.norm_ns),
         },
         .rtf = total_ms / 1000.0 / result.audio_seconds,
     }, .{}, &buf.writer);
