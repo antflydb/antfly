@@ -1116,7 +1116,10 @@ def test_field_embeddings_ready_with_missing_source(
         interval_s=0.25,
     )
     assert ready is not None, backup_api.get_index(table, index)
+    assert ready["readiness"]["state"] == "ready"
+    assert ready["readiness"]["pending_reasons"] == []
     coverage = ready["source_coverage"]
+    assert coverage["policy"] == "partial"
     assert coverage["total"] == 3
     assert coverage["covered"] == 2
     assert coverage["skipped"] == 1
