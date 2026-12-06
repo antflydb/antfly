@@ -285,5 +285,73 @@
         "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
       }
     ]
+  },
+  "registered_and_pinned_controls": {
+    "method": "Three rotating trials against the same 1,015,021,568-byte BF16 bank. Read-only MAP_SHARED file registration used DEVICEMAP | READ_ONLY. The pinned and managed arms read eight disjoint stripes directly into final allocations, copied the whole device-visible bank and checked its SHA-256 against the checkpoint.",
+    "runs": [
+      {
+        "rep": 0,
+        "arm": "registered_file",
+        "error": "('cuMemHostRegister_v2', 801)"
+      },
+      {
+        "rep": 0,
+        "arm": "pinned_8",
+        "bytes": 1015021568,
+        "load_ms": 310.73160696029663,
+        "first_gpu_copy_ms": 17.40602993965149,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 0,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 80.66223287582397,
+        "first_gpu_copy_ms": 9.25446605682373,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "pinned_8",
+        "bytes": 1015021568,
+        "load_ms": 232.52278089523315,
+        "first_gpu_copy_ms": 17.231359004974365,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 68.3472330570221,
+        "first_gpu_copy_ms": 9.390881061553955,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 1,
+        "arm": "registered_file",
+        "error": "('cuMemHostRegister_v2', 801)"
+      },
+      {
+        "rep": 2,
+        "arm": "managed_8",
+        "bytes": 1015021568,
+        "load_ms": 70.41928100585938,
+        "first_gpu_copy_ms": 9.206337928771973,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      },
+      {
+        "rep": 2,
+        "arm": "registered_file",
+        "error": "('cuMemHostRegister_v2', 801)"
+      },
+      {
+        "rep": 2,
+        "arm": "pinned_8",
+        "bytes": 1015021568,
+        "load_ms": 235.66854906082153,
+        "first_gpu_copy_ms": 17.209759950637817,
+        "sha256": "336d103aa5836da2e151b2d7d46d7bc784135c045ef846778e252f84e8aca689"
+      }
+    ]
   }
 }

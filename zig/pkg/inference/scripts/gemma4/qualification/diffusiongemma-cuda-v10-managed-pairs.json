@@ -1,0 +1,264 @@
+{
+  "method": "Three alternating fresh-process pairs per output cap on Glowworm using the BF16 DiffusionGemma checkpoint. CUDA managed allocations were populated with sequential reads. Host memory pressure varied during these runs. Fresh includes process teardown. Loaded is the generation interval; first commit is measured from launch.",
+  "native_flags": {
+    "ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_MANAGED_EXPERT_READ": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_CACHE_LINEAR_WORKSPACE": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_COMPACT_PROJECTIONS": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE": "0",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_WIDE_EXPERT_GROUPS": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_FULL_CONDITIONING": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_RESIDENT_EXPERT_SOURCE": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_TRANSFERS": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_EXPERT_MIX": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_GROUP_EXPERT_ACTIVATION": "1",
+    "ANTFLY_DIFFUSIONGEMMA_CUDA_PACK_EXPERT_ROWS": "1"
+  },
+  "median_seconds": {
+    "long": {
+      "native": {
+        "fresh_s": 48.6061,
+        "loaded_s": 14.1717,
+        "first_commit_s": 38.355
+      },
+      "fork": {
+        "fresh_s": 19.125,
+        "loaded_s": 9.9641,
+        "first_commit_s": 13.4484
+      }
+    },
+    "short": {
+      "native": {
+        "fresh_s": 71.0337,
+        "loaded_s": 1.6983,
+        "first_commit_s": 65.3452
+      },
+      "fork": {
+        "fresh_s": 11.6244,
+        "loaded_s": 1.1458,
+        "first_commit_s": 10.656
+      }
+    }
+  },
+  "pairs": [
+    {
+      "case": "long",
+      "rep": 0,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 19.124979977030307,
+      "text_sha256": "36f83319f3c08cf3f8cc80dec16b0702ea254f8d2c9bc2811e127d480586f93c",
+      "loaded_s": 9.964061612961814,
+      "first_commit_s": 13.448430723045021,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512
+    },
+    {
+      "case": "long",
+      "rep": 0,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 82.69550090306439,
+      "text_sha256": "a19c54d1bb937fda4185e9e6dbb3e8a22257a0575cb3fc2fb37a70f0207702dd",
+      "loaded_s": 13.668710575,
+      "first_commit_s": 73.857045374,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512,
+      "native_frozen_ids": true,
+      "peak_rss": 50510782464,
+      "peak_cuda": 52223516144
+    },
+    {
+      "case": "long",
+      "rep": 1,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 17.897957016015425,
+      "text_sha256": "36f83319f3c08cf3f8cc80dec16b0702ea254f8d2c9bc2811e127d480586f93c",
+      "loaded_s": 9.7429764859844,
+      "first_commit_s": 12.231888146139681,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512
+    },
+    {
+      "case": "long",
+      "rep": 1,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 46.36107080592774,
+      "text_sha256": "a19c54d1bb937fda4185e9e6dbb3e8a22257a0575cb3fc2fb37a70f0207702dd",
+      "loaded_s": 14.231428134,
+      "first_commit_s": 35.587942717,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512,
+      "native_frozen_ids": true,
+      "peak_rss": 49665728512,
+      "peak_cuda": 52223516144
+    },
+    {
+      "case": "long",
+      "rep": 2,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 20.90054007899016,
+      "text_sha256": "36f83319f3c08cf3f8cc80dec16b0702ea254f8d2c9bc2811e127d480586f93c",
+      "loaded_s": 9.994966861093417,
+      "first_commit_s": 15.226084329886362,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512
+    },
+    {
+      "case": "long",
+      "rep": 2,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 48.606110997032374,
+      "text_sha256": "a19c54d1bb937fda4185e9e6dbb3e8a22257a0575cb3fc2fb37a70f0207702dd",
+      "loaded_s": 14.171722731,
+      "first_commit_s": 38.354982558,
+      "steps": 29,
+      "blocks": 2,
+      "output": 512,
+      "native_frozen_ids": true,
+      "peak_rss": 49653223424,
+      "peak_cuda": 52223516144
+    },
+    {
+      "case": "short",
+      "rep": 0,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 11.62438125605695,
+      "text_sha256": "eb7ae132c15dcb6df19486c43973154985d08d75ab83a184fe81b1523eba4486",
+      "loaded_s": 1.1457740720361471,
+      "first_commit_s": 10.656007629120722,
+      "steps": 2,
+      "blocks": 1,
+      "output": 5
+    },
+    {
+      "case": "short",
+      "rep": 0,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 49.30535851512104,
+      "text_sha256": "5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1",
+      "loaded_s": 1.653298865,
+      "first_commit_s": 46.320308069,
+      "steps": 2,
+      "blocks": 1,
+      "output": 5,
+      "native_frozen_ids": true,
+      "peak_rss": 47424299008,
+      "peak_cuda": 51898762992
+    },
+    {
+      "case": "short",
+      "rep": 1,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 11.606952460017055,
+      "text_sha256": "eb7ae132c15dcb6df19486c43973154985d08d75ab83a184fe81b1523eba4486",
+      "loaded_s": 0.9453735558781773,
+      "first_commit_s": 10.589140580035746,
+      "steps": 2,
+      "blocks": 1,
+      "output": 5
+    },
+    {
+      "case": "short",
+      "rep": 1,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 71.03366698999889,
+      "text_sha256": "5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1",
+      "loaded_s": 4.741482658,
+      "first_commit_s": 65.345191795,
+      "steps": 2,
+      "blocks": 1,
+      "output": 5,
+      "native_frozen_ids": true,
+      "peak_rss": 47318966272,
+      "peak_cuda": 51898762992
+    },
+    {
+      "case": "short",
+      "rep": 2,
+      "engine": "fork",
+      "pack": true,
+      "fresh_s": 70.27048686891794,
+      "text_sha256": "eb7ae132c15dcb6df19486c43973154985d08d75ab83a184fe81b1523eba4486",
+      "loaded_s": 1.4362850559409708,
+      "first_commit_s": 67.97796598798595,
+      "steps": 2,
+      "blocks": 1,
+      "output": 5
+    },
+    {
+      "case": "short",
+      "rep": 2,
+      "engine": "native",
+      "pack": true,
+      "fresh_s": 79.264441606123,
+      "text_sha256": "5dd272b4f316b776a7b8e3d0894b37e1e42be3d5d3b204b8a5836cc50597a6b1",
+      "loaded_s": 1.698255297,
+      "first_commit_s": 76.33295881,
+      "steps": 2,
+      "blocks": 1,
+      "output": 5,
+      "native_frozen_ids": true,
+      "peak_rss": 48947470336,
+      "peak_cuda": 51898762992
+    }
+  ],
+  "second_long_native_process_sample": {
+    "sampling_interval_s": 0.4,
+    "first_sample_after_first_pass": {
+      "elapsed": 29.637,
+      "state": "R",
+      "minor": 1125788,
+      "major": 3085,
+      "user_ticks": 1487,
+      "system_ticks": 1486,
+      "rss": 49661542400,
+      "read_syscall_bytes": 45800709262,
+      "storage_bytes": 179458048,
+      "wait": "0",
+      "passes": 1
+    },
+    "initial_sample": {
+      "elapsed": 0.0,
+      "state": "R",
+      "minor": 116383,
+      "major": 15,
+      "user_ticks": 49,
+      "system_ticks": 42,
+      "rss": 561160192,
+      "read_syscall_bytes": 153696,
+      "storage_bytes": 1495040,
+      "wait": "0",
+      "passes": 0
+    },
+    "last_sample": {
+      "elapsed": 45.264,
+      "state": "R",
+      "minor": 1142054,
+      "major": 9802,
+      "user_ticks": 2711,
+      "system_ticks": 1685,
+      "rss": 408809472,
+      "read_syscall_bytes": 45800711235,
+      "storage_bytes": 273928192,
+      "wait": "0",
+      "passes": 29
+    }
+  }
+}

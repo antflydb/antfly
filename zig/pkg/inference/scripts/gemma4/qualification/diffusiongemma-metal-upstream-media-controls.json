@@ -1305,5 +1305,86 @@
         "relative_l2": 0.0
       }
     ]
+  },
+  "wolfspider_built_native_projector": {
+    "test_device": "local Apple M4 Max",
+    "runtime_options": [
+      "ANTFLY_DIFFUSIONGEMMA_METAL_PADDED_VISION_ATTENTION=1",
+      "ANTFLY_DIFFUSIONGEMMA_METAL_VISION_SOURCE_RMS=1"
+    ],
+    "comparison": "All projected FP32 embedding bytes from original PNG or MP4 versus upstream MPS before decoder insertion.",
+    "inputs": [
+      {
+        "case": "invoice",
+        "words": 760320,
+        "different": 0,
+        "native_sha256": "2b81a8f000c3881d263967c11d266eac4306395441cbe4826567883461d5446d",
+        "expected_sha256": "2b81a8f000c3881d263967c11d266eac4306395441cbe4826567883461d5446d"
+      },
+      {
+        "case": "forward",
+        "words": 720896,
+        "different": 0,
+        "native_sha256": "ddf11916301dfad891ca5292f21827d06aaa463ab0367f366f92b33c48150465",
+        "expected_sha256": "ddf11916301dfad891ca5292f21827d06aaa463ab0367f366f92b33c48150465"
+      },
+      {
+        "case": "reverse",
+        "words": 720896,
+        "different": 0,
+        "native_sha256": "928cf9018cd00055a91e74417f1bcb2cf8fc8027df1be21657f05b6533a94dce",
+        "expected_sha256": "928cf9018cd00055a91e74417f1bcb2cf8fc8027df1be21657f05b6533a94dce"
+      }
+    ]
+  },
+  "resident_attention_graph_controls": {
+    "scope": "Isolated MPSGraph calls on local M4 Max. Four warmed alternating pairs per shape. Resident times include encoding and completion but exclude native Zig padding and allocation.",
+    "softmax": [
+      {
+        "heads": 16,
+        "rows": 256,
+        "physical": 301,
+        "words": 1232896,
+        "different": 0,
+        "median_ms": {
+          "staged": 1.2357084999999999,
+          "resident": 0.605083
+        }
+      },
+      {
+        "heads": 64,
+        "rows": 576,
+        "physical": 630,
+        "words": 23224320,
+        "different": 0,
+        "median_ms": {
+          "staged": 15.848728999999999,
+          "resident": 1.989167
+        }
+      },
+      {
+        "heads": 16,
+        "rows": 2430,
+        "physical": 2520,
+        "words": 97977600,
+        "different": 0,
+        "median_ms": {
+          "staged": 64.0019375,
+          "resident": 4.661728999999999
+        }
+      }
+    ],
+    "resident-products": {
+      "probabilities": 3697534656,
+      "probability_differences": 0,
+      "mixed": 218909952,
+      "mixed_differences": 0
+    },
+    "resident-softmax": {
+      "probabilities": 3697534656,
+      "probability_differences": 0,
+      "mixed": 218909952,
+      "mixed_differences": 0
+    }
   }
 }
