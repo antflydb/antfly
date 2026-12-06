@@ -580,6 +580,9 @@ pub const Service = struct {
                 self.left_counts.len != partitions or self.right_counts.len != partitions or self.cursor > maps or
                 self.map > maps or self.part > self.parts.len)
                 return error.InvalidSqlExecutionState;
+            // Each processed map contributes at most once per partition.
+            for (self.left_counts, self.right_counts) |left, right|
+                if (@as(u64, left) + right > self.cursor) return error.InvalidSqlExecutionState;
             if (self.boundaries.len == 0) {
                 if (self.shared_tiles or self.parts.len != 0 or self.map != 0 or self.tile_buffers != null)
                     return error.InvalidSqlExecutionState;
@@ -590,8 +593,20 @@ pub const Service = struct {
                 return error.InvalidSqlExecutionState;
             for (self.boundaries[1..], self.boundaries[0 .. self.boundaries.len - 1]) |end, begin|
                 if (end <= begin) return error.InvalidSqlExecutionState;
-            for (self.parts, 0..) |part, i|
+            if (self.part != 0 and (self.part != self.parts.len or self.map != maps or self.tile_buffers != null))
+                return error.InvalidSqlExecutionState;
+            for (self.parts, 0..) |part, i| {
                 if (part.partition >= partitions or (i != 0 and self.parts[i - 1].partition >= part.partition)) return error.InvalidSqlExecutionState;
+                inline for (.{ part.left_pages, part.right_pages }, .{ self.left_counts[part.partition], self.right_counts[part.partition] }) |pages, total| {
+                    var written: u32 = 0;
+                    for (pages, 0..) |page, page_index| {
+                        if (page.first != written or page.count == 0 or page.count > physical.page_tiles or
+                            (page.count < physical.page_tiles and (self.map != maps or page_index + 1 != pages.len)) or
+                            page.count > total - written) return error.InvalidSqlExecutionState;
+                        written += page.count;
+                    }
+                }
+            }
         }
     };
     const Resolution = union(enum) { pending: state.Output, done: struct { reference: state.Output, index: physical.Index } };
@@ -1146,6 +1161,21 @@ test "distributed SQL resumes released adaptive checkpoint phases" {
     invalid = tiling.value;
     invalid.boundaries = &.{ 0, 0, 1 };
     try std.testing.expectError(error.InvalidSqlExecutionState, invalid.validate(1, 1));
+    invalid = counting.value;
+    var invalid_counts = [_]u32{std.math.maxInt(u32)};
+    invalid.left_counts = &invalid_counts;
+    try std.testing.expectError(error.InvalidSqlExecutionState, invalid.validate(1, 1));
+    invalid = tiling.value;
+    const output: state.Output = .{ .key = "tiles", .hash = @splat(1), .bytes = 64 };
+    var pages = [_]physical.TilePage{.{ .first = std.math.maxInt(u32), .count = 1, .output = output }};
+    parts[0] = .{ .partition = 0, .left_pages = &pages };
+    invalid.parts = &parts;
+    try std.testing.expectError(error.InvalidSqlExecutionState, invalid.validate(1, 1));
+    invalid_counts[0] = 1;
+    invalid.left_counts = &invalid_counts;
+    invalid.map = 1;
+    pages[0].first = 0;
+    try invalid.validate(1, 1);
     var retired = tiling.value;
     retired.shared_tiles = false;
     try std.testing.expectError(error.InvalidSqlExecutionState, retired.validate(1, 1));
