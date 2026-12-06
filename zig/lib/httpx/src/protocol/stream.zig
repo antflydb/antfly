@@ -160,15 +160,20 @@ pub const Stream = struct {
         };
     }
 
+    pub fn bodyCapacityFailed(self: *const Self) bool {
+        const err = self.stream_error orelse return false;
+        return err == error.BodyCapacityExceeded or err == error.BodyBufferAllocationFailed;
+    }
+
     /// Returns an error that must prevent local writes. Request-body admission
     /// failures are inbound terminal errors, but a server must still be able
-    /// to send its explicit 413/429 response before resetting the remote half
+    /// to send its explicit 413/429/503 response before resetting the remote half
     /// of the stream. Client-side response overflow and peer/protocol errors
     /// remain hard write barriers.
     pub fn responseWriteError(self: *const Self, is_server: bool) ?anyerror {
         const err = self.stream_error orelse return null;
         return if (err == error.BodyCapacityExceeded or
-            (is_server and err == error.StreamDataOverflow)) null else err;
+            (is_server and (err == error.StreamDataOverflow or err == error.BodyBufferAllocationFailed))) null else err;
     }
 
     /// Transitions state after sending END_STREAM.

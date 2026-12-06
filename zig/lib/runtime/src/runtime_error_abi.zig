@@ -1318,6 +1318,7 @@ pub const Detail = enum(c_int) {
     graph_constraint_already_exists = 1226,
     transaction_prepare_aborted_graph_cycle = 1227,
     external_transaction_decision_changed = 1228,
+    body_buffer_allocation_failed = 1229,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2388,6 +2389,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.ResourceLimitExceeded => status(.unavailable, .resource_limit_exceeded),
         error.BodyTooLarge => status(.invalid_argument, .body_too_large),
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
+        error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -3732,6 +3734,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .resource_limit_exceeded => "ResourceLimitExceeded",
         .body_too_large => "BodyTooLarge",
         .body_capacity_exceeded => "BodyCapacityExceeded",
+        .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -4312,7 +4315,7 @@ pub fn errorFromStableName(name: []const u8) ?anyerror {
 }
 
 test "native normalization failures retain exact stable identities without accepting arbitrary names" {
-    for ([_]anyerror{ error.RelationalCheckViolation, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.InvalidBatchRequest, error.UniqueConstraintViolation, error.OutOfMemory, error.DeadlineExceeded }) |err| {
+    for ([_]anyerror{ error.RelationalCheckViolation, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.InvalidBatchRequest, error.UniqueConstraintViolation, error.OutOfMemory, error.BodyBufferAllocationFailed, error.DeadlineExceeded }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
         try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
     }

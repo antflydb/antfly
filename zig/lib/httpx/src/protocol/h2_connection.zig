@@ -923,10 +923,10 @@ pub const H2Connection = struct {
 
                 if (stream.data_event) |ev| ev.set(self.io);
                 if (frame.header.flags & FLAG_END_STREAM != 0) {
-                    // RFC 7540 §8.1.2.6: HEADERS with END_STREAM and a
-                    // non-zero content-length is a stream error.
+                    // Initial HEADERS end an empty body. Trailers end all DATA
+                    // received so far. A rejected body may already be discarded.
                     if (stream.content_length) |cl| {
-                        if (cl != 0) {
+                        if (!stream.bodyCapacityFailed() and cl != stream.total_data_received) {
                             stream.stream_error = error.ContentLengthMismatch;
                             stream.completed = true;
                             if (stream.data_event) |ev2| ev2.set(self.io);
@@ -970,6 +970,12 @@ pub const H2Connection = struct {
                     // is a connection error. Return the error so the caller
                     // can send GOAWAY(FLOW_CONTROL_ERROR).
                     try self.stream_manager.updateConnectionRecvWindow(-data_len);
+                }
+                // The frame still consumes flow-control credit after body admission failed.
+                // Discard subsequent DATA while the handler sends the terminal response.
+                if (self.is_server and stream.bodyCapacityFailed()) {
+                    if (frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
+                    return;
                 }
                 // RFC 7540 §5.1: DATA on half-closed-remote or closed is a stream error.
                 // Checked after recv window decrement so flow control stays consistent.
@@ -1017,6 +1023,7 @@ pub const H2Connection = struct {
                 if (budget) |shared| {
                     if (!shared.tryReserve(data_payload.len)) {
                         stream.stream_error = error.BodyCapacityExceeded;
+                        if (self.is_server and frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
                         stream.completed = true;
                         if (stream.data_event) |ev| ev.set(self.io);
                         stream.completion_event.set(self.io);
@@ -1025,7 +1032,13 @@ pub const H2Connection = struct {
                 }
                 stream.data_buf.appendSlice(self.allocator, data_payload) catch |err| {
                     if (budget) |shared| shared.release(data_payload.len);
-                    return err;
+                    if (!self.is_server) return err;
+                    stream.stream_error = error.BodyBufferAllocationFailed;
+                    if (frame.header.flags & FLAG_END_STREAM != 0) stream.receiveEndStream();
+                    stream.completed = true;
+                    if (stream.data_event) |ev| ev.set(self.io);
+                    stream.completion_event.set(self.io);
+                    return;
                 };
                 if (budget) |shared| {
                     stream.data_budget = shared;
@@ -1111,7 +1124,7 @@ pub const H2Connection = struct {
                         // A server handler already waiting on this body can
                         // translate aggregate ingress exhaustion into a 429
                         // response, then reset the still-open remote half.
-                        const is_body_capacity = if (stream.stream_error) |err| err == error.BodyCapacityExceeded else false;
+                        const is_body_capacity = stream.bodyCapacityFailed();
                         if (!(is_body_capacity and stream.data_event != null)) {
                             const code: Http2ErrorCode = if (is_body_capacity)
                                 .enhance_your_calm
@@ -1176,7 +1189,7 @@ pub const H2Connection = struct {
                 if (sf.header.frame_type == .data) {
                     if (self.stream_manager.getStream(sf.header.stream_id)) |stream| {
                         if (stream.stream_error != null) {
-                            const is_body_capacity = if (stream.stream_error) |err| err == error.BodyCapacityExceeded else false;
+                            const is_body_capacity = stream.bodyCapacityFailed();
                             if (!(is_body_capacity and stream.data_event != null)) {
                                 const code: Http2ErrorCode = if (is_body_capacity)
                                     .enhance_your_calm
@@ -3692,4 +3705,55 @@ test "late retired-stream HEADERS preserve shared HPACK state" {
     try std.testing.expectEqualStrings("x-retained-table", decoded[1].name);
     try std.testing.expectEqualStrings("shared-value", decoded[1].value);
     try std.testing.expect(second.completed);
+}
+
+test "server body allocation refusal releases reservation and preserves sibling DATA" {
+    const a = std.testing.allocator;
+    var conn = H2Connection.initServer(a, std.testing.io);
+    defer conn.deinit();
+    var budget = SharedBodyBudget.init(128);
+    conn.recv_data_budget = &budget;
+    const first = try conn.stream_manager.getOrCreateStream(1);
+    try first.open();
+    try first.data_buf.ensureTotalCapacityPrecise(a, 3);
+    const sibling = try conn.stream_manager.getOrCreateStream(3);
+    try sibling.open();
+    var wake: Io.Event = .unset;
+    first.data_event = &wake;
+    const initial_window = conn.stream_manager.connection_recv_window;
+    const Feed = struct {
+        fn data(server: *H2Connection, id: u31, flags: u8, payload: []const u8) !void {
+            var bytes: [9 + 96]u8 = undefined;
+            const header = Http2FrameHeader{ .length = @intCast(payload.len), .frame_type = .data, .flags = flags, .stream_id = id };
+            bytes[0..9].* = header.serialize();
+            @memcpy(bytes[9..][0..payload.len], payload);
+            var reader = TestReader{ .data = bytes[0 .. 9 + payload.len] };
+            var output = std.ArrayListUnmanaged(u8).empty;
+            defer output.deinit(std.testing.allocator);
+            _ = try server.processOneFrameLocked(&reader, testWriter(&output, std.testing.allocator));
+        }
+    };
+    try Feed.data(&conn, 1, 0, "abc");
+    const next: [96]u8 = @splat(1);
+    // Permit the frame allocation and refuse the subsequent mailbox growth.
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1, .resize_fail_index = 0 });
+    {
+        conn.allocator = failing.allocator();
+        defer conn.allocator = a;
+        try Feed.data(&conn, 1, 0, &next);
+    }
+    try std.testing.expectEqual(error.BodyBufferAllocationFailed, first.stream_error.?);
+    try std.testing.expect(first.completed and wake.isSet());
+    try std.testing.expectEqual(@as(?anyerror, null), first.responseWriteError(true));
+    try std.testing.expectEqual(@as(usize, 3), budget.stats().in_use);
+    try Feed.data(&conn, 1, H2Connection.FLAG_END_STREAM, "end");
+    try std.testing.expect(first.end_stream_received);
+    try std.testing.expectEqual(@as(usize, 3), first.data_buf.items.len);
+    try Feed.data(&conn, 3, H2Connection.FLAG_END_STREAM, "abc");
+    try std.testing.expect(sibling.completed and sibling.stream_error == null);
+    try std.testing.expectEqualSlices(u8, "abc", sibling.data_buf.items);
+    try std.testing.expectEqual(initial_window, conn.stream_manager.connection_recv_window);
+    conn.stream_manager.removeStream(1);
+    conn.stream_manager.removeStream(3);
+    try std.testing.expectEqual(@as(usize, 0), budget.stats().in_use);
 }

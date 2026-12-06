@@ -401,3 +401,7 @@ test "external lake native renewal honors cancellation delivered with the mutati
     try std.testing.expectError(error.Canceled, owner.renew());
     try std.testing.expectEqual(std.math.maxInt(u64), owner.authority_deadline.load(.acquire));
 }
+
+test "storage contention benchmark native reader renewal" {
+    try @import("native_renewal_benchmark.zig").run(Owner.renew);
+}

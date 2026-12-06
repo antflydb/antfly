@@ -40,6 +40,7 @@ pub const CallbackStatus = enum(c_int) {
     body_too_large,
     body_capacity_exceeded,
     end_of_stream,
+    body_buffer_allocation_failed,
 };
 
 pub const Bytes = extern struct {
