@@ -11,7 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+
+
+SERVICE_KEY = os.urandom(32).hex()
 
 
 def expect(actual, expected):
@@ -46,6 +51,7 @@ class Replica:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             bufsize=0,
+            env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
         )
         self.buffer = b""
         ready = self.receive()
@@ -490,11 +496,7 @@ def exercise_cross_shard(binary, directory):
         root = directory / f"transaction-{group}"
         root.mkdir()
         groups[table] = [Replica(binary, root, i, group) for i in range(3)]
-    routes = {
-        "table2:00000004:docs:162": "docs",
-        "table2:00000006:ledger:163": "ledger",
-    }
-    members = list(routes)
+    members = ["table2:00000004:docs:162", "table2:00000006:ledger:163"]
     a, b, c = groups["docs"]
     x, y, z = groups["ledger"]
 
@@ -524,39 +526,68 @@ def exercise_cross_shard(binary, directory):
             json.loads(snapshot["document"])["count"] if snapshot["document"] else None
         )
 
-    def recovery_commands(owner, number):
-        # Recovery consumes a fresh observation from the durable coordinator.
-        # Unknown, pending and noncoordinator records cannot authorize a send.
-        state = record(owner, number)
-        if not state["coordinator"] or state["status"] not in ("committed", "aborted"):
-            return []
-        actions = []
-        for participant in state["unresolved"]:
-            table = routes[participant]
-            resolve = command(
-                table,
-                10 * number + 4,
-                number,
-                "resolve",
-                status=state["status"],
-                commit_version=str(state["commit_version"]),
+    def worker_page(
+        owner,
+        target=None,
+        *,
+        after=None,
+        now=250,
+        killed_at_apply=False,
+        before_ack=None,
+        lose_ack=False,
+        colocated=False,
+    ):
+        request = f"recover 1 {now} 1 {after or '-'}"
+        if target:
+            request += " " + target.url
+            if colocated:
+                request += " colocated"
+        if killed_at_apply:
+            owner.send(request)
+            ready, _, _ = select.select(
+                [owner.process.stdout, target.process.stdout], [], [], 30
             )
-            ack = command(
-                "docs",
-                10 * number + 5,
-                number,
-                "acknowledge",
-                participant=participant,
-            )
-            actions.append((table, resolve, ack))
-        return actions
+            if owner.process.stdout in ready:
+                raise AssertionError(
+                    f"worker returned before the participant cut: {owner.receive()}"
+                )
+            if target.process.stdout not in ready:
+                raise TimeoutError(
+                    "participant did not reach the native apply boundary"
+                )
+            expect(target.receive(), "cut document")
+            target.kill()
+            line = owner.receive()
+        else:
+            line = owner.request(request, retry_writer=True)
+        if line == "participant applied":
+            if target is None:
+                raise AssertionError("unexpected remote delivery")
+            if before_ack:
+                before_ack()
+            line = owner.request("continue")
+            if lose_ack:
+                expect(line, "cut document")
+                owner.kill()
+                return None
+        progress = json.loads(line)
+        expect(progress["record_failures"], 0)
+        return progress
 
     try:
         for table, nodes in groups.items():
             start(table, *nodes)
         b.check(f"txn {1:032x}", "error TxnNotFound")
+        route = f"{x.url}/internal/v1/groups/163/tables/ledger/txn-resolve"
+        try:
+            with urlopen(Request(route, data=b"{}", method="POST"), timeout=3):
+                raise AssertionError("unsigned recovery request was accepted")
+        except HTTPError as error:
+            expect(error.code, 403)
+        b.check("recover 0 250 1", "error NotLeader")
+        b.check("recover 1 250 0", "error InvalidRecoveryPage")
         for number, decision in ((1, "committed"), (2, "aborted")):
-            docs_base, ledger_base = (number - 1) * 4, (number - 1) * 3
+            docs_base, ledger_base = (number - 1) * 5, (number - 1) * 3
             for table, peer, base, count in (
                 ("docs", a, docs_base, 10 * number),
                 ("ledger", x, ledger_base, 100 * number),
@@ -581,7 +612,15 @@ def exercise_cross_shard(binary, directory):
                     topology_epoch="1",
                 )
                 peer.check(prepare, f"ok {base + 2}")
-            expect(recovery_commands(b, number), [])
+            after = None
+            if number > 1:
+                first_page = worker_page(b)
+                expect(first_page["scanned"], 1)
+                after = first_page["after"]
+                expect(after, f"{number - 1:032x}")
+            pending = worker_page(b, after=after)
+            expect(pending["scanned"], 1)
+            expect(pending["successes"], 0)
             expect(record(y, number)["coordinator"], False)
             expect(row(y), None if number == 1 else 100)
             terminal = command(
@@ -597,6 +636,7 @@ def exercise_cross_shard(binary, directory):
             a.kill()
             c.kill()
             b.check(f"txn {number:032x}", "error QuorumUnavailable")
+            b.check("recover 1 250 1", "error QuorumUnavailable")
             start("docs", c)
             decision_record = record(b, number)
             expect(decision_record["status"], decision)
@@ -605,30 +645,59 @@ def exercise_cross_shard(binary, directory):
             if decision == "committed":
                 expect(version, 201)
             expect(record(y, number)["status"], "pending")
-            table, resolve, ack = recovery_commands(b, number)[0]
-            expect(table, "ledger")
-
-            # The participant has applied the decision, but the coordinator
-            # has received neither a reply nor an acknowledgement.
             y.kill()
             z.kill()
-            x.check(resolve, "error QuorumUnavailable")
+            failed = worker_page(b, x, after=after)
+            expect(failed["failures"], 1)
             expect(record(b, number)["unresolved"], [members[1]])
             start("ledger", y, z)
             x.check("arm document", "armed")
-            x.check(resolve, "cut document")
-            x.kill()
+            # Lose the receiver's reply after native application, then stop
+            # both groups before another worker can confirm delivery.
+            ambiguous = worker_page(b, x, after=after, killed_at_apply=True)
+            expect(ambiguous["failures"], 1)
             for peer in (b, c, y, z):
                 peer.kill()
             start("docs", a, c)
             start("ledger", y, z)
-            expect(recovery_commands(c, number), [(table, resolve, ack)])
-            y.check(resolve, f"ok {ledger_base + 3}")
+
+            def advance_coordinator():
+                marker = json.dumps(
+                    {
+                        "table": "docs",
+                        "batch": {
+                            "inserts": {"marker": {"n": number}},
+                            "sync_level": "write",
+                        },
+                    },
+                    separators=(",", ":"),
+                )
+                a.check(f"write {10 * number + 8} 16 {marker}", f"ok {docs_base + 4}")
+
+            # An unrelated chosen slot invalidates the worker's local ACK.
+            stale = worker_page(c, y, after=after, before_ack=advance_coordinator)
+            expect(stale["failures"], 1)
+            expect(record(c, number)["unresolved"], [members[1]])
             expect(record(y, number)["status"], decision)
-            expect(recovery_commands(y, number), [])
-            c.check(ack, f"ok {docs_base + 4}")
-            c.check(ack, f"ok {docs_base + 4}")
-            start("docs", b)
+            if number == 1:
+                # The coordinator durably applies its ACK, then dies before
+                # publishing the result. The next owner must see the retired debt.
+                c.check("arm document", "armed")
+                worker_page(c, z, after=after, lose_ack=True)
+                a.check("recover 1 250 1", "error QuorumUnavailable")
+                start("docs", b)
+                expect(worker_page(b, after=after)["successes"], 0)
+                start("docs", c)
+            else:
+                completed = worker_page(c, z, after=after)
+                expect(completed["failures"], 0)
+                expect(completed["successes"], 1)
+                start("docs", b)
+            expect(worker_page(c, after=after)["successes"], 0)
+            expect(
+                json.loads(c.request("read", retry_writer=True))["cursor"],
+                docs_base + 5,
+            )
             start("ledger", x)
             for peer in (a, b, c):
                 durable = record(peer, number)
@@ -638,10 +707,119 @@ def exercise_cross_shard(binary, directory):
                 expect(durable["unresolved"], [])
                 expect(row(peer), 10)
             for peer in (x, y, z):
+                expect(
+                    json.loads(peer.request("read", retry_writer=True))["cursor"],
+                    ledger_base + 3,
+                )
                 participant = record(peer, number)
                 expect(participant["status"], decision)
                 expect(participant["commit_version"], version)
                 expect(row(peer), 100)
+
+        # The native worker may presume abort only at the coordinator. A
+        # participant with the same expired local prepare must retain its vote.
+        number = 3
+        after = f"{number - 1:032x}"
+        expired = 5 * 60 * 1_000_000_000 + 1024
+        for table, peer, base in (("docs", a, 10), ("ledger", x, 6)):
+            begin = command(
+                table,
+                30,
+                number,
+                "begin",
+                participants=members,
+                begin_timestamp="103",
+                created_at_ns="103",
+                topology_epoch="1",
+            )
+            prepare = command(
+                table,
+                31,
+                number,
+                "prepare",
+                topology_epoch="1",
+                mutation={"inserts": {"counter": {"count": 999}}},
+            )
+            peer.check(begin, f"ok {base + 1}")
+            peer.check(prepare, f"ok {base + 2}")
+        expect(worker_page(x, after=after, now=expired)["successes"], 0)
+        expect(record(x, number)["status"], "pending")
+        expect(worker_page(b, after=after, now=expired)["successes"], 1)
+        expect(record(b, number)["status"], "aborted")
+        expect(record(b, number)["unresolved"], [members[1]])
+
+        expect(
+            worker_page(c, z, after=after, now=expired, colocated=True)["successes"], 1
+        )
+        expect(record(y, number)["status"], "aborted")
+        expect(record(c, number)["unresolved"], [])
+        collected = worker_page(b, after=after, now=2 * expired)
+        expect(collected["scanned"], 1)
+        for peer in (a, b, c):
+            peer.check(f"txn {number:032x}", "error TxnNotFound")
+            expect(row(peer), 10)
+        participant_gc = worker_page(y, after=after, now=2 * expired)
+        expect(participant_gc["scanned"], 1)
+        for peer in (x, y, z):
+            peer.check(f"txn {number:032x}", "error TxnNotFound")
+            expect(row(peer), 100)
+
+        # Inject incompatible terminal records through the low-level harness.
+        # A quorum can order the recovery RPC even though the state machine
+        # rejects it. That receipt must never discharge the coordinator's debt.
+        number = 4
+        after = f"{number - 1:032x}"
+        for table, peer, decision in (
+            ("docs", a, "committed"),
+            ("ledger", x, "aborted"),
+        ):
+            base = json.loads(peer.request("read", retry_writer=True))["cursor"]
+            begin = command(
+                table,
+                40,
+                number,
+                "begin",
+                participants=members,
+                begin_timestamp="104",
+                created_at_ns="104",
+                topology_epoch="1",
+            )
+            peer.check(begin, f"ok {base + 1}")
+            prepare = command(
+                table,
+                41,
+                number,
+                "prepare",
+                topology_epoch="1",
+                mutation={"inserts": {"counter": {"count": 444}}},
+            )
+            peer.check(prepare, f"ok {base + 2}")
+            resolve = command(
+                table,
+                42,
+                number,
+                "resolve",
+                status=decision,
+                commit_version="204" if decision == "committed" else "0",
+            )
+            peer.check(resolve, f"ok {base + 3}")
+            if table == "ledger":
+                remote_terminal_index = base + 3
+        rejected = worker_page(a, x, after=after)
+        expect((rejected["successes"], rejected["failures"]), (0, 1))
+        for nodes in groups.values():
+            for peer in nodes:
+                peer.kill()
+        start("docs", b, c)
+        start("ledger", y, z)
+        remote_cut = json.loads(y.request("read", retry_writer=True))["cursor"]
+        expect(remote_cut, remote_terminal_index + 1)
+        rejected = worker_page(c, z, after=after)
+        expect((rejected["successes"], rejected["failures"]), (0, 1))
+        expect(record(b, number)["unresolved"], [members[1]])
+        expect(record(y, number)["status"], "aborted")
+        expect(json.loads(z.request("read", retry_writer=True))["cursor"], remote_cut)
+        expect(row(z), 100)
     finally:
         for nodes in groups.values():
             for peer in nodes:

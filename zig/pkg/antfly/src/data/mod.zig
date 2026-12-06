@@ -15,6 +15,7 @@
 
 pub const storage = @import("storage/mod.zig");
 pub const runtime = @import("runtime.zig");
+pub const quepaxa_recovery = @import("quepaxa_recovery.zig");
 pub const raft_batch = @import("raft_batch.zig");
 pub const GroupLeadershipSource = runtime.GroupLeadershipSource;
 pub const GroupMembershipSource = runtime.GroupMembershipSource;

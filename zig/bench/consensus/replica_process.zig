@@ -6,6 +6,8 @@ const std = @import("std");
 const antfly = @import("antfly");
 const qp = @import("quepaxa");
 const transport = antfly.raft.transport;
+const txn = antfly.public_api.distributed_txn;
+const auth = antfly.public_api.internal_service_auth;
 const doc = @import("document_process.zig");
 const sm = antfly.raft.state_machine;
 const members = [3]u64{ 11, 12, 13 };
@@ -129,6 +131,7 @@ const Control = struct {
     sink: *Sink,
     store: *antfly.data.RaftApplyStore,
     rng: std.Random.DefaultPrng,
+    service_key: []const u8,
 
     const DocumentRead = struct {
         documents: *doc.Documents,
@@ -144,10 +147,80 @@ const Control = struct {
         }
     };
 
-    fn command(self: *Control, line: []const u8, out: *std.Io.Writer) !void {
+    // Static placement is test-owned. The hosted participant worker performs
+    // route selection, signing, serialization and HTTP outcome classification.
+    const RecoveryRoute = struct {
+        group: u64,
+        selected: bool,
+        colocated: bool,
+        endpoint: ?[]const u8,
+        transport: transport.http_common.RequestExecutor,
+        input: *std.Io.Reader,
+        out: *std.Io.Writer,
+
+        fn owns(ptr: *anyopaque, group: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.selected and self.group == group;
+        }
+        fn node(ptr: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.group;
+        }
+        fn localStatus(ptr: *anyopaque, group: u64) antfly.raft.HostedReplicaStatus {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return if (node(ptr) == group or (self.colocated and group == 163)) .active else .absent;
+        }
+        fn preferred(ptr: *anyopaque, group: u64) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.colocated and group == 163) return self.group;
+            return if (group == 162 or group == 163) group else null;
+        }
+        fn base(ptr: *anyopaque, alloc: std.mem.Allocator, dest: u64) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (dest == self.group and !self.colocated) return null;
+            return if (self.endpoint) |uri| try alloc.dupe(u8, uri) else null;
+        }
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: transport.HttpRequest) !transport.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var response = try self.transport.execute(alloc, req);
+            errdefer response.deinit(alloc);
+            if (response.status == 200) {
+                try self.out.writeAll("participant applied\n");
+                try self.out.flush();
+                const resume_word = try self.input.takeDelimiter('\n') orelse return error.EndOfStream;
+                if (!std.mem.eql(u8, resume_word, "continue")) return error.DeliveryUnconfirmed;
+            }
+            return response;
+        }
+    };
+
+    fn command(self: *Control, line: []const u8, input: *std.Io.Reader, out: *std.Io.Writer) !void {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
         const op = args.next() orelse return error.MissingCommand;
         const group = self.peer.log.config.group;
+        if (std.mem.eql(u8, op, "recover")) {
+            const docs = self.documents orelse return error.MissingDocuments;
+            const selected = try std.fmt.parseInt(u1, args.next() orelse return error.MissingOwner, 10);
+            const now = try std.fmt.parseInt(u64, args.next() orelse return error.MissingTime, 10);
+            const limit = try std.fmt.parseInt(usize, args.next() orelse return error.MissingLimit, 10);
+            const after_arg = args.next() orelse "-";
+            const after = if (std.mem.eql(u8, after_arg, "-")) null else try txn.parseTxnIdHex(after_arg);
+            // The post-delivery pause advances the control reader before a page finishes.
+            const endpoint = if (args.next()) |uri| try a.dupe(u8, uri) else null;
+            defer if (endpoint) |uri| a.free(uri);
+            const colocated = if (args.next()) |mode| std.mem.eql(u8, mode, "colocated") else false;
+            var route = RecoveryRoute{ .colocated = colocated, .selected = selected == 1, .group = group, .endpoint = endpoint, .transport = self.peer.transport, .input = input, .out = out };
+            var worker = txn.HostedParticipantWorker.init(docs.delegate.write_source.catalog, .{ .ptr = &route, .vtable = &.{ .local_node_id = RecoveryRoute.node, .local_status = RecoveryRoute.localStatus, .group_leader_node_id = RecoveryRoute.preferred, .node_base_uri = RecoveryRoute.base } }, docs.delegate.write_source.source(), .{ .ptr = &route, .vtable = &.{ .execute = RecoveryRoute.execute } });
+            worker.recovery_deadline_ns = worker.executor.monotonicNs() +| 10 * std.time.ns_per_s;
+            _ = worker.withInternalServiceAuth(self.service_key, "quepaxa-test");
+            const result = try antfly.data.quepaxa_recovery.runPage(a, self.peer, self.sink, &docs.delegate.write_source, docs.table, .{
+                .ownership = .{ .ptr = &route, .vtable = &.{ .is_local_leader = RecoveryRoute.owns } },
+                .participants = &worker,
+            }, self.rng.random(), .{ .now_ns = now, .limit = limit, .after = after });
+            const next = if (result.next_scan_after) |id| antfly.public_api.distributed_txn.encodeTxnIdHex(id) else null;
+            try std.json.Stringify.value(.{ .scanned = result.recovery.scanned_records, .successes = result.notification_successes, .failures = result.notification_failures, .record_failures = result.record_failures, .after = if (next) |*hex| @as([]const u8, hex) else null }, .{}, out);
+            return out.writeByte('\n');
+        }
         if (std.mem.eql(u8, op, "txn")) {
             const Capture = struct {
                 documents: *doc.Documents,
@@ -209,6 +282,47 @@ const Control = struct {
         const state = .{ .cursor = try self.sink.appliedIndex(group), .applications = self.sink.calls, .rows = rows };
         try std.json.Stringify.value(state, .{}, out);
         try out.writeByte('\n');
+    }
+};
+
+// Expose the standard internal resolution RPC alongside consensus traffic.
+// The fixture mounts only this route and enters the production typed resolver.
+const ParticipantIngress = struct {
+    peer_routes: transport.http_common.RequestExecutor,
+    peer: *Peer,
+    sink: *Sink,
+    table: ?[]const u8,
+    source: ?*antfly.public_api.ProvisionedTableWriteSource,
+    service_key: []const u8,
+
+    fn concurrent(_: *const anyopaque) bool {
+        return true;
+    }
+    fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: transport.HttpRequest) !transport.HttpResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const path = antfly.public_api.http_routes.Routes.matchGroupTxnResolve(req.uri) orelse return self.peer_routes.execute(alloc, req);
+        const source = self.source orelse return .{ .status = 404 };
+        if (req.method != .POST) return .{ .status = 405 };
+        const token = req.header(auth.header_name) orelse return .{ .status = 403 };
+        const now = std.Io.Clock.real.now(self.peer.io).nanoseconds;
+        auth.verifyToken(alloc, token, .{ .secret = self.service_key, .issuer = "quepaxa-test" }, @intCast(@divFloor(now, std.time.ns_per_s))) catch return .{ .status = 403 };
+        if (path.group_id != self.peer.log.config.group or !std.mem.eql(u8, path.table_name, self.table.?)) return .{ .status = 404 };
+        const input = txn.parseTxnResolveRequest(alloc, req.body) catch return .{ .status = 400 };
+        _ = (txn.resolveGroupLocalWithRequest(source.source(), alloc, path.group_id, path.table_name, input, .none) catch return .{ .status = 503 }) orelse return .{ .status = 404 };
+        return .{ .status = 200 };
+    }
+    fn submit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, req: antfly.db.types.BatchRequest) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (group != self.peer.log.config.group or !std.mem.eql(u8, table, self.table.?)) return error.UnknownGroup;
+        const mutation = req.transaction orelse return error.InvalidBatchRequest;
+        if (mutation != .resolve or mutation.resolve.status == .pending or req.sync_level != .write) return error.InvalidBatchRequest;
+        const bytes = try antfly.data.raft_batch.encode(alloc, table, req);
+        defer alloc.free(bytes);
+        const id = antfly.data.quepaxa_recovery.recoveryRequestId(group, bytes);
+        var seed: u64 = undefined;
+        try self.peer.io.randomSecure(std.mem.asBytes(&seed));
+        var rng = std.Random.DefaultPrng.init(seed);
+        _ = try self.peer.submitResult(id, bytes, rng.random(), 128, self.sink, 128);
     }
 };
 
@@ -280,7 +394,15 @@ pub fn main(init: std.process.Init) !void {
     var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = init.io };
     defer router.deinit();
     try router.mount(&peer);
-    var listener = transport.StdHttpListener.init(a, .{ .bind_port = port }, router.executor());
+    const service_key = init.environ_map.get("ANTFLY_TEST_RECOVERY_KEY") orelse return error.MissingServiceKey;
+    var recipient: antfly.public_api.ProvisionedTableWriteSource = undefined;
+    var ingress = ParticipantIngress{ .peer_routes = router.executor(), .peer = &peer, .sink = &sink, .table = if (documents_enabled) documents.table else null, .source = if (documents_enabled) &recipient else null, .service_key = service_key };
+    if (documents_enabled) {
+        recipient = .initWithBackendRuntime(root, documents.delegate.write_source.catalog, documents.delegate.write_source.backend_runtime);
+        _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
+    }
+    defer if (documents_enabled) recipient.deinit();
+    var listener = transport.StdHttpListener.init(a, .{ .bind_port = port }, .{ .ptr = &ingress, .vtable = &.{ .execute = ParticipantIngress.execute, .supports_concurrent_requests = ParticipantIngress.concurrent } });
     defer listener.deinit();
     try listener.start();
     const base = try listener.baseUri(a);
@@ -306,11 +428,11 @@ pub fn main(init: std.process.Init) !void {
     for (urls, 0..) |uri, i| peer.config.endpoints[i] = uri;
     var seed: u64 = undefined;
     try init.io.randomSecure(std.mem.asBytes(&seed));
-    var control = Control{ .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
+    var control = Control{ .service_key = service_key, .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {
-        control.command(line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        control.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         try out.flush();
     }
 }

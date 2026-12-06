@@ -125,7 +125,20 @@ pub fn recoverOnce(alloc: Allocator, store: anytype, config: Config) !types.Tran
     return stats;
 }
 
-const RunSummary = driver.RunSummary;
+pub const RunSummary = driver.RunSummary;
+
+/// One cursor page for a host that schedules recovery from a replicated log.
+/// The worker sends through the supplied replicated callbacks and retains
+/// debt whenever a destination cannot confirm durable application.
+pub fn recoverReplicatedPage(alloc: Allocator, db: anytype, config: Config, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !RunSummary {
+    if (!config.enabled or !config.replicated_metadata or limit == 0 or limit > config.max_records_per_run) return error.InvalidRecoveryPage;
+    try Policy.validate(config);
+    var lease = try db.admitTransactionRecovery();
+    defer if (lease) |*held| held.release();
+    var store = try initRuntimeStore(alloc, db.core.batchExecutionResources().store);
+    defer store.deinit();
+    return runRecoveryPageWithConfig(alloc, store.store, config, now_ns, after, limit);
+}
 
 fn runRecoveryWithConfig(
     alloc: Allocator,

@@ -64,6 +64,7 @@ pub const relational_contract = @import("relational_contract.zig");
 pub const table_contract = @import("table_contract.zig");
 pub const indexes = @import("indexes.zig");
 const openapi_contract = @import("openapi_contract.zig");
+pub const internal_service_auth = @import("internal_service_auth.zig");
 pub const http_routes = @import("http_routes.zig");
 pub const internal_batch_forwarding = @import("internal_batch_forwarding.zig");
 pub const raft_mutation_forwarding = @import("raft_mutation_forwarding.zig");
