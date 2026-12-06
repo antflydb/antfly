@@ -24,20 +24,21 @@ const DATA_OFFSET = 64;
 const pattern = Uint8Array.from({ length: 96 }, (_, i) => (i * 17 + 3) % 256);
 const workerSource = readFileSync(new URL('./inference-worker.js', import.meta.url), 'utf8');
 
-function workerBridge(payloadBytes = 22) {
+function workerBridge(payloadBytes = 22, responder) {
   const shared = new SharedArrayBuffer(DATA_OFFSET + payloadBytes);
   const control = new Int32Array(shared, 0, 16);
   const memory = { buffer: new ArrayBuffer(160) };
   new Uint8Array(memory.buffer).fill(0xee);
   const state = { messages: [], waits: 0, failOffset: null, uploaded: new Uint8Array(128) };
   const context = {
-    TextEncoder, TextDecoder,
+    TextEncoder, TextDecoder, performance,
     shared, memory,
     self: {
       postMessage(msg) {
         assert.equal(msg.type, 'gpu-sync');
         assert.equal(Atomics.load(control, 0), 0);
         state.messages.push({ ...msg });
+        if (responder) return responder.post(control, msg);
         let result = 0;
         if (msg.cmd === 'download') {
           if (msg.offsetBytes === state.failOffset) result = -1;
@@ -53,7 +54,9 @@ function workerBridge(payloadBytes = 22) {
     },
     Atomics: {
       store: Atomics.store,
+      load: Atomics.load,
       wait(view, index) {
+        if (responder) return responder.wait(view);
         assert.equal(Atomics.load(view, index), 1, 'a chunk must be acknowledged before its bytes are consumed');
         state.waits += 1;
         return 'not-equal';
@@ -69,6 +72,27 @@ function workerBridge(payloadBytes = 22) {
   `, context, { filename: 'inference-worker.js' });
   return { ...state, state, imports: context.imports, shared, control, bytes: new Uint8Array(memory.buffer) };
 }
+
+test('a late notification cannot return the previous GPU buffer id', () => {
+  let waits = 0;
+  const { imports } = workerBridge(0, {
+    post() {},
+    wait(control) {
+      if (++waits === 2) return 'ok'; // Previous notify, new reply not ready.
+      assert.ok(waits <= 3);
+      Atomics.store(control, 1, waits === 1 ? 41 : 42);
+      Atomics.store(control, 0, 1);
+      return waits === 1 ? 'not-equal' : 'ok';
+    },
+  });
+  assert.equal(imports.gpu_create_buffer(256), 41);
+  assert.equal(imports.gpu_create_buffer(256), 42);
+});
+
+test('a sync command with no reply still times out fatally', () => {
+  const { imports } = workerBridge(0, { post() {}, wait: () => 'timed-out' });
+  assert.throws(() => imports.gpu_create_buffer(256), e => e.fatal && /timed out/.test(e.message));
+});
 
 test('worker GPU transfers chunk by aligned actual SAB capacity and retain exact offsets', () => {
   const fixture = workerBridge(); // 22 usable bytes => 20-byte aligned chunks.
