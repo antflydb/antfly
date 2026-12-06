@@ -1,0 +1,263 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise the native AWS KMS wire protocol through an encrypted database."""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import ssl
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+import antfly_embedded as af
+
+REGION = "us-east-1"
+ARN_PREFIX = f"arn:aws:kms:{REGION}:123456789012:key/"
+WRITER = ARN_PREFIX + "10000000-aaaa-bbbb-cccc-000000000001"
+BACKUP = ARN_PREFIX + "20000000-aaaa-bbbb-cccc-000000000002"
+RECOVERY = ARN_PREFIX + "30000000-aaaa-bbbb-cccc-000000000003"
+
+
+def verify_signature(headers, body, credentials):
+    auth = headers["Authorization"].removeprefix("AWS4-HMAC-SHA256 ")
+    parts = dict(field.split("=", 1) for field in auth.split(", "))
+    access, date, region, service, terminal = parts["Credential"].split("/")
+    assert (region, service, terminal) == (REGION, "kms", "aws4_request")
+    secret, token = credentials[access]
+    assert headers["X-Amz-Security-Token"] == token
+    digest = hashlib.sha256(body).hexdigest()
+    assert headers.get("X-Amz-Content-Sha256", digest) == digest
+    signed = parts["SignedHeaders"]
+    required_headers = {
+        "content-type",
+        "host",
+        "x-amz-date",
+        "x-amz-security-token",
+        "x-amz-target",
+    }
+    if "X-Amz-Content-Sha256" in headers:
+        required_headers.add("x-amz-content-sha256")
+    assert required_headers.issubset(signed.split(";"))
+    assert headers["Content-Type"] == "application/x-amz-json-1.1"
+    block = "".join(f"{name}:{headers[name]}\n" for name in signed.split(";"))
+    request = f"POST\n/\n\n{block}\n{signed}\n{digest}".encode()
+    scope = "/".join((date, region, service, terminal))
+    to_sign = f"AWS4-HMAC-SHA256\n{headers['X-Amz-Date']}\n{scope}\n{hashlib.sha256(request).hexdigest()}".encode()
+    derived = ("AWS4" + secret).encode()
+    for step in (date, region, service, terminal):
+        derived = hmac.digest(derived, step.encode(), "sha256")
+    assert hmac.compare_digest(hmac.new(derived, to_sign, "sha256").hexdigest(), parts["Signature"])
+    return access
+
+
+@pytest.fixture
+def kms(tmp_path, monkeypatch):
+    # Trust a per-run loopback certificate and provision only synthetic credentials.
+    cert, private = tmp_path / "cert.pem", tmp_path / "server.key"
+    config = tmp_path / "tls.conf"
+    config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=server\n[dn]\n[server]\n"
+        "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\n"
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-config",
+            str(config),
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            str(private),
+            "-out",
+            str(cert),
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    secret, token = secrets.token_hex(32), secrets.token_hex(12)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fixture")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", secret)
+    monkeypatch.setenv("AWS_SESSION_TOKEN", token)
+    recovery_secret, recovery_token = secrets.token_hex(32), secrets.token_hex(12)
+    credentials = {"fixture": (secret, token), "recovery": (recovery_secret, recovery_token)}
+    recovery_env = {
+        **os.environ,
+        "AWS_ACCESS_KEY_ID": "recovery",
+        "AWS_SECRET_ACCESS_KEY": recovery_secret,
+        "AWS_SESSION_TOKEN": recovery_token,
+    }
+    wrapped, calls, failures, denied = {}, [], [], set()
+    reply_key, bindings = {}, {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            try:
+                assert self.path == "/"
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                assert self.headers.get_all("Host") == [f"127.0.0.1:{self.server.server_port}"]
+                access = verify_signature(self.headers, raw, credentials)
+                request = json.loads(raw)
+                operation = self.headers["X-Amz-Target"]
+                key_id = request["KeyId"]
+                assert key_id in (WRITER, BACKUP, RECOVERY)
+                assert request["EncryptionAlgorithm"] == "SYMMETRIC_DEFAULT"
+                context = request["EncryptionContext"]
+                assert set(context) == {"antfly-envelope-v1"}
+                assert len(bytes.fromhex(context["antfly-envelope-v1"])) == 32
+                calls.append((operation, key_id))
+                if key_id in denied or (access == "recovery" and key_id == WRITER):
+                    self.send_error(403)
+                    return
+                bindings.setdefault(key_id, set()).add(context["antfly-envelope-v1"])
+                response = {"KeyId": reply_key.get(key_id, key_id), "EncryptionAlgorithm": "SYMMETRIC_DEFAULT"}
+                if operation == "TrentService.Encrypt":
+                    plain = base64.b64decode(request["Plaintext"], validate=True)
+                    assert len(plain) == 32
+                    blob = base64.b64encode(secrets.token_bytes(160)).decode()
+                    wrapped[blob] = (key_id, context, request["Plaintext"])
+                    response["CiphertextBlob"] = blob
+                else:
+                    assert operation == "TrentService.Decrypt"
+                    original, binding, value = wrapped[request["CiphertextBlob"]]
+                    if original != key_id or context != binding:
+                        self.send_error(400)
+                        return
+                    response["Plaintext"] = value
+                payload = json.dumps(response).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-amz-json-1.1")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            except Exception as exc:
+                failures.append(type(exc).__name__)
+                self.send_error(500)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, private)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def ring(name, arn):
+            path = tmp_path / f"{name}.json"
+            options = {"endpoint": f"https://127.0.0.1:{server.server_port}", "ca_file": str(cert)}
+            path.write_text(json.dumps({"active": arn, "keys": [{"id": arn, "aws_kms": options}]}))
+            return path
+
+        try:
+            yield ring, calls, denied, reply_key, bindings, recovery_env
+        finally:
+            server.shutdown()
+            thread.join()
+        assert not failures
+
+
+def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):
+    ring, calls, denied, reply_key, bindings, recovery_env = kms
+    writer, backup, recovery = ring("writer", WRITER), ring("backup", BACKUP), ring("recovery", RECOVERY)
+    path, archive, destination = (tmp_path / name for name in ("original.aflite", "portable.afe", "recovered.aflite"))
+    marker = secrets.token_hex(2048)
+    with af.create(path, file_keyring=writer) as db:
+        opened = len(calls)
+        for i in range(24):
+            db.batch_json({"inserts": {str(i): {"value": marker}}})
+            assert db.lookup(str(i))["value"] == marker
+        assert len(calls) == opened
+        denied.add(BACKUP)
+        failed = tmp_path / "failed.afe"
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(failed, keyring=backup)
+        assert not failed.exists()
+        denied.remove(BACKUP)
+        before_export = len(calls)
+        db.backup_to_file(archive, keyring=backup)
+        assert archive.stat().st_size > 64 * 1024
+        assert calls[before_export:] == [("TrentService.Encrypt", BACKUP)]
+    assert ("TrentService.Encrypt", BACKUP) in calls
+    assert ("TrentService.Encrypt", WRITER) in calls
+    for file, offset, scope, arn in (
+        (path, 8, "antfly/lite-file-key/v1", WRITER),
+        (archive, 10, "antfly/backup-stream-key/v1", BACKUP),
+    ):
+        stored = file.read_bytes()
+        assert marker.encode() not in stored
+        object_id = stored[offset : offset + 16].hex()
+        framed = json.dumps(["antfly-wrapping-key-v1", scope, object_id, 1, arn], separators=(",", ":")).encode()
+        assert bindings[arn] == {hashlib.sha256(framed).hexdigest()}
+
+    before = len(calls)
+    invalid = tmp_path / "invalid.json"
+    config = json.loads(writer.read_text())
+    remote = config["keys"][0]["aws_kms"]
+    endpoint = remote["endpoint"]
+    for replacement in (endpoint.replace("https:", "http:"), endpoint + "/forward", endpoint + "?route=elsewhere"):
+        remote["endpoint"] = replacement
+        invalid.write_text(json.dumps(config))
+        with pytest.raises(af.errors.AntflyError):
+            af.open(path, file_keyring=invalid)
+    remote["endpoint"] = endpoint
+    del remote["ca_file"]
+    invalid.write_text(json.dumps(config))
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=invalid)
+    assert len(calls) == before
+    reply_key[WRITER] = BACKUP
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=writer)
+    reply_key.clear()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(name, recovery_env[name])
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=writer)
+    before = len(calls)
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=recovery)
+    assert len(calls) == before  # An ARN absent from the operator's keyring never reaches KMS.
+    path.unlink()
+    writer.unlink()
+    with af.create(destination, file_keyring=recovery) as db:
+        denied.add(BACKUP)
+        with pytest.raises(af.errors.AntflyError):
+            db.import_encrypted_file(archive, keyring=backup, staging_dir=tmp_path)
+        assert not list(tmp_path.glob(".antfly-restore-*"))
+        denied.remove(BACKUP)
+        before_restore = len(calls)
+        db.import_encrypted_file(archive, keyring=backup, staging_dir=tmp_path)
+        assert calls[before_restore:].count(("TrentService.Decrypt", BACKUP)) == 1
+    denied.add(BACKUP)
+    with af.open_readonly(destination, file_keyring=recovery) as db:
+        assert db.check()["valid"]
+        for i in range(24):
+            assert db.lookup(str(i)) == {"value": marker}

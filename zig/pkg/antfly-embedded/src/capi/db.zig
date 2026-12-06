@@ -4095,7 +4095,14 @@ fn liteWithKeyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: 
     if (ring_path.len == 0) return capi.mapError(error.InvalidArgument);
     var resolved: LiteResolvedOpenOptions = if (options != null) resolveOpenOptions(options) catch |err| return capi.mapError(err) else .{};
     if (resolved.storage_kind != .lite or resolved.no_sync) return capi.mapError(error.InvalidArgument);
-    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = std.heap.c_allocator, .io = handleLockIo(), .path = ring_path };
+    // Foreign-thread lock I/O cannot run the KMS deadline watchdog. Keep a
+    // network-capable executor alive until this handle has mounted its file key.
+    const lifetime = @import("io_lifetime.zig");
+    lifetime.acquire();
+    defer lifetime.release();
+    var key_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
+    defer key_io.deinit();
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = std.heap.c_allocator, .io = key_io.io(), .path = ring_path };
     resolved.file_key_provider = ring.provider();
     return openGenericHandle(db_path, resolved, create, out);
 }

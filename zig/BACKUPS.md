@@ -194,8 +194,9 @@ Version 1 starts with eight bytes `ANTFLYE\n`, a little-endian u16 version
 and a random 16-byte archive ID. A little-endian u32 gives the byte length
 of an AFSE envelope. Its plaintext is a fresh 32-byte archive key. The AFSE
 identity uses scope `antfly/backup-stream-key/v1`, the lowercase hexadecimal
-archive ID as its key name, and revision 1. The offline keyring's wrapping
-key ID is visible to the recovery reader.
+archive ID as its key name, and revision 1. The wrapping key ID is visible to the recovery reader. A mounted keyring can
+name an AWS KMS key for archive encryption, verification and rotation.
+[AWS KMS keyring](ENCRYPTION.md#using-an-aws-kms-wrapping-key)
 
 Each frame consists of a little-endian u32 ciphertext length, a 16-byte
 XChaCha20-Poly1305 tag and that many ciphertext bytes. Associated data is the

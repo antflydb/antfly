@@ -141,10 +141,60 @@ def keyring(path, key_id):
 
 @pytest.mark.e2e_resource("antfly_process")
 def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
+    keys = [
+        keyring(tmp_path / f"{name}.json", name)
+        for name in ("writer", "archive", "recovery")
+    ]
+    check_lite_cli_cold_recovery(tmp_path, *keys)
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_QUALIFY_AWS_KMS") != "1",
+    reason="requires three dedicated AWS KMS keys",
+)
+def test_aws_kms_lite_cli_cold_recovery(tmp_path):
+    keys = []
+    arns = set()
+    for name in ("writer", "archive", "recovery"):
+        arn = os.environ[f"ANTFLY_TEST_KMS_{name.upper()}_ARN"]
+        arns.add(arn)
+        path = tmp_path / f"{name}.json"
+        path.write_text(
+            json.dumps({"active": arn, "keys": [{"id": arn, "aws_kms": {}}]})
+        )
+        keys.append(path)
+    assert len(arns) == 3
+    profiles = [
+        os.environ[f"ANTFLY_TEST_KMS_{role}_PROFILE"] for role in ("WRITER", "RECOVERY")
+    ]
+    assert profiles[0] != profiles[1]
+    # Each child resolves the named profile. Ambient workload credentials
+    # would otherwise take precedence or allow a fallback to the host role.
+    base_env = os.environ.copy()
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    ):
+        base_env.pop(name, None)
+    writer_env, recovery_env = [
+        {**base_env, "AWS_PROFILE": profile, "AWS_EC2_METADATA_DISABLED": "true"}
+        for profile in profiles
+    ]
+    check_lite_cli_cold_recovery(
+        tmp_path, *keys, writer_env=writer_env, recovery_env=recovery_env
+    )
+
+
+def check_lite_cli_cold_recovery(
+    tmp_path, writer, archive_key, recovery, *, writer_env=None, recovery_env=None
+):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    writer = keyring(tmp_path / "writer.json", "writer")
-    archive_key = keyring(tmp_path / "archive.json", "archive")
-    recovery = keyring(tmp_path / "recovery.json", "recovery")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     db = tmp_path / "patients.aflite"
@@ -155,10 +205,13 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     batch = tmp_path / "batch.json"
     batch.write_text(json.dumps({"inserts": {"record": {"value": marker}}}))
 
-    def cli(*args, check=True):
+    phase_env = writer_env
+
+    def cli(*args, check=True, env=None):
         return subprocess.run(
             [binary, *map(str, args)],
             cwd=tmp_path,
+            env=phase_env if env is None else env,
             capture_output=True,
             timeout=90,
             check=check,
@@ -170,10 +223,17 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
     cli(*source, "snapshot", db, "--out", snapshot)
     cli(*source, "backup", db, "--out", archive, "--keyring", archive_key)
 
-    def verify_archive(path, keys):
+    def verify_archive(path, keys, env=None):
         report = json.loads(
             cli(
-                "--no-agent", "backup", "verify", "--input", path, "--keyring", keys
+                "--no-agent",
+                "backup",
+                "verify",
+                "--input",
+                path,
+                "--keyring",
+                keys,
+                env=env,
             ).stdout
         )
         assert report["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
@@ -182,7 +242,7 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
         return report
 
     before = verify_archive(archive, archive_key)
-    assert before["wrapping_key_id"] == "archive"
+    assert before["wrapping_key_id"] == json.loads(archive_key.read_text())["active"]
     for action in ("rewrap", "rekey"):
         output = tmp_path / f"{action}.afe"
         cli(
@@ -198,8 +258,8 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
             "--new-keyring",
             recovery,
         )
-        after = verify_archive(output, recovery)
-        assert after["wrapping_key_id"] == "recovery"
+        after = verify_archive(output, recovery, env=recovery_env)
+        assert after["wrapping_key_id"] == json.loads(recovery.read_text())["active"]
         assert (after["stream_id"] == before["stream_id"]) == (action == "rewrap")
         assert after["sha256"] != before["sha256"]
     damaged = tmp_path / "trailing.afe"
@@ -247,6 +307,13 @@ def test_lite_cli_cold_recovery_with_independent_keys(tmp_path):
         assert failed.returncode and not output.exists()
         cli(*source, mode, db, "--out", output, "--new-keyring", recovery)
         assert cli(*source, "status", output, check=False).returncode
+    if recovery_env is not None:
+        # The keyring and a valid physical snapshot are both still present.
+        # The recovery role must be denied decryption under the writer ARN.
+        assert cli(
+            *source, "status", snapshot, env=recovery_env, check=False
+        ).returncode
+        phase_env = recovery_env
     writer.unlink()
     db.unlink()
     batch.unlink()

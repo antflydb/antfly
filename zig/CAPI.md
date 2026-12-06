@@ -603,7 +603,9 @@ table boundaries once, then copies records from the mapped image into an
 unpublished generation. The destination retains its own file key.
 The embedded database archive and the single-table Lite CLI archive use
 different payload formats. Use the embedded import for a database archive.
-The offline `antfly backup verify` command authenticates either envelope.
+The `antfly backup verify` command authenticates either envelope. An AWS
+KMS keyring requires access to its KMS endpoint for verification.
+[AWS KMS keyring](ENCRYPTION.md#using-an-aws-kms-wrapping-key)
 
 ```python
 with af.open("source.aflite", file_keyring="writer.json") as source:

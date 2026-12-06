@@ -16,7 +16,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Directory and distributed storage rely on deployment encryption. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
-| Key lifecycle | Encrypted backups support an independent offline recovery keyring. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Add KMS-backed native file keys, online wrapping-key rotation without copying the file, resumable migrations, reader capability gates and retirement evidence for retained copies. |
+| Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and key retirement evidence for retained copies. |
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
@@ -168,6 +168,69 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 - **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. For protection that travels with the file, supply a file keyring to the Lite CLI or embedded client, or implement a native Zig key provider. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
 - **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
 - **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For a retained AFB that must stay confidential after download, use `antfly backup encrypt` while the plaintext archive is still on trusted storage. Track any surviving plaintext copies through their retention period.
+
+### Using an AWS KMS wrapping key
+
+The Lite file and portable archive keyring parameters accept a symmetric AWS
+KMS key ARN. For example, mount the following JSON as the writer's file
+keyring and give the archive writer a separate keyring for the recovery ARN.
+
+```json
+{
+  "active": "arn:aws:kms:us-east-1:123456789012:key/10000000-aaaa-bbbb-cccc-000000000001",
+  "keys": [
+    {
+      "id": "arn:aws:kms:us-east-1:123456789012:key/10000000-aaaa-bbbb-cccc-000000000001",
+      "aws_kms": {}
+    }
+  ]
+}
+```
+
+Antfly discovers credentials through its AWS credential chain and selects
+the regional HTTPS endpoint from the ARN. The keyring must list each ARN
+that the operator authorizes for recovery. Antfly sends a 32-byte envelope
+key to KMS on wrap and the KMS ciphertext blob on unwrap. It binds both
+requests to the same encryption context, a SHA-256 digest of the framed
+record scope, identity, revision and wrapping-key ID. A mounted Lite handle
+encrypts pages locally. A fresh handle authenticates its own open.
+
+Grant `kms:Encrypt` for wrapping and `kms:Decrypt` for unwrapping on the
+specific keys needed by each operation. To rotate, supply the new ARN in a
+new keyring to `rewrap` or `rekey` and verify that the recovery identity can
+open the resulting file. Retained originals still need the previous key.
+Archive verification with a KMS key requires KMS connectivity. For
+disconnected recovery, retain a separately verified copy wrapped to a local
+hex-key entry. Upgrade readers and recovery tools before
+adding an AWS KMS entry to their shared keyring.
+
+For a private KMS endpoint, set `aws_kms.endpoint` to its trusted HTTPS
+origin. Set `aws_kms.ca_file` to an absolute PEM trust-bundle path if the
+endpoint uses a private CA. Protect the integrity of the mounted keyring
+and trust bundle. The configured service receives plaintext envelope keys.
+
+In the local HTTPS fixture, 24 writes and their reads issued no KMS calls
+after open. A multi-frame database archive used one wrap for export and one
+unwrap for restore. The SDK restored after the fixture denied the original
+writer key. The packaged CLI verified and rotated both native and portable
+copies with three separate key ARNs. [SDK test](../py/packages/embedded/tests/test_kms_encryption.py)
+
+To exercise a deployment, set `ANTFLY_QUALIFY_AWS_KMS=1` and supply three
+dedicated ARNs in `ANTFLY_TEST_KMS_WRITER_ARN`, `ANTFLY_TEST_KMS_ARCHIVE_ARN`
+and `ANTFLY_TEST_KMS_RECOVERY_ARN`. Set `ANTFLY_TEST_KMS_WRITER_PROFILE`
+and `ANTFLY_TEST_KMS_RECOVERY_PROFILE` to distinct AWS credential profiles
+and point `ANTFLY_BIN` at the built binary. The writer creates, verifies and
+rotates copies using the three keys. The recovery identity must be able to
+decrypt the archive and encrypt and decrypt under the destination key. The
+drill also checks that this identity cannot open the original physical
+snapshot with the writer key.
+
+```sh
+uv run --project zig/e2e/antfly pytest -q \
+  zig/e2e/antfly/test_encrypted_volume_recovery.py::test_aws_kms_lite_cli_cold_recovery
+```
+
+[Encrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) · [Decrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html)
 
 ### Use independent Lite database and backup keys
 

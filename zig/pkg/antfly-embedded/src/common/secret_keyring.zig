@@ -20,11 +20,17 @@ const record = @import("secret_record.zig");
 const contract = @import("secret_contract.zig");
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 
+const kms = @import("antfly_credentials").kms;
 pub const Keyring = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-    const Config = struct { active: []const u8, keys: []const struct { id: []const u8, key: []const u8 } };
+    const Entry = struct {
+        id: []const u8,
+        key: ?[]const u8 = null,
+        aws_kms: ?kms.Options = null,
+    };
+    const Config = struct { active: []const u8, keys: []const Entry };
 
     pub fn validate(self: *Keyring) !void {
         var loaded = try self.load(null);
@@ -35,41 +41,49 @@ pub const Keyring = struct {
         return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
     }
     const Loaded = struct {
-        id: []u8,
-        key: record.DataKey,
-        pub fn deinit(self: *Loaded, alloc: std.mem.Allocator) void {
-            std.crypto.secureZero(u8, &self.key);
-            alloc.free(self.id);
+        raw: []u8,
+        parsed: std.json.Parsed(Config),
+        entry: Entry = undefined,
+
+        fn deinit(self: *Loaded, alloc: std.mem.Allocator) void {
+            for (self.parsed.value.keys) |item| if (item.key) |key| std.crypto.secureZero(u8, @constCast(key));
+            self.parsed.deinit();
+            std.crypto.secureZero(u8, self.raw);
+            alloc.free(self.raw);
         }
     };
     fn load(self: *Keyring, requested: ?[]const u8) !Loaded {
         const raw = std.Io.Dir.cwd().readFileAlloc(self.io, self.path, self.alloc, .limited(64 * 1024)) catch return error.Unavailable;
-        defer {
+        const parsed = std.json.parseFromSlice(Config, self.alloc, raw, .{ .allocate = .alloc_if_needed }) catch {
             std.crypto.secureZero(u8, raw);
             self.alloc.free(raw);
-        }
-        // Borrow JSON strings where possible; scrub decoded escapes as well.
-        var parsed = std.json.parseFromSlice(Config, self.alloc, raw, .{ .allocate = .alloc_if_needed }) catch return error.CorruptInput;
-        defer parsed.deinit();
-        defer for (parsed.value.keys) |item| std.crypto.secureZero(u8, @constCast(item.key));
+            return error.CorruptInput;
+        };
+        var loaded = Loaded{ .parsed = parsed, .raw = raw };
+        errdefer loaded.deinit(self.alloc);
         const id = requested orelse parsed.value.active;
         try contract.validateName(parsed.value.active);
-        var found: ?record.DataKey = null;
-        defer if (found) |*key| std.crypto.secureZero(u8, key);
+        var found = false;
         var has_active = false;
         for (parsed.value.keys, 0..) |item, i| {
             try contract.validateName(item.id);
             for (parsed.value.keys[0..i]) |previous| if (std.mem.eql(u8, previous.id, item.id)) return error.CorruptInput;
-            if (item.key.len != 64) return error.CorruptInput;
-            var key: record.DataKey = undefined;
-            defer std.crypto.secureZero(u8, &key);
-            _ = std.fmt.hexToBytes(&key, item.key) catch return error.CorruptInput;
+            if (item.key) |hex| {
+                if (item.aws_kms != null or hex.len != 64) return error.CorruptInput;
+                for (hex) |c| if (!std.ascii.isHex(c)) return error.CorruptInput;
+            } else if (item.aws_kms) |options| {
+                if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
+                kms.validate(item.id, options) catch return error.CorruptInput;
+            } else return error.CorruptInput;
             has_active = has_active or std.mem.eql(u8, item.id, parsed.value.active);
-            if (std.mem.eql(u8, id, item.id)) found = key;
+            if (std.mem.eql(u8, id, item.id)) {
+                loaded.entry = item;
+                found = true;
+            }
         }
         if (!has_active) return error.CorruptInput;
-        const key = found orelse return error.Unavailable;
-        return .{ .id = try self.alloc.dupe(u8, id), .key = key };
+        if (!found) return error.Unavailable;
+        return loaded;
     }
     fn aad(alloc: std.mem.Allocator, identity: record.Identity, id: []const u8) ![]u8 {
         // JSON array framing is unambiguous, including names containing delimiters.
@@ -79,24 +93,40 @@ pub const Keyring = struct {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
         var loaded = try self.load(null);
         defer loaded.deinit(self.alloc);
-        const associated = try aad(alloc, identity, loaded.id);
+        const associated = try aad(alloc, identity, loaded.entry.id);
         defer alloc.free(associated);
+        const owned_id = try alloc.dupe(u8, loaded.entry.id);
+        errdefer alloc.free(owned_id);
+        if (loaded.entry.aws_kms) |options| {
+            if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
+            return .{ .key_id = owned_id, .bytes = try kms.wrap(alloc, self.io, options, owned_id, associated, key) };
+        }
+        var local: record.DataKey = undefined;
+        defer std.crypto.secureZero(u8, &local);
+        _ = try std.fmt.hexToBytes(&local, loaded.entry.key.?);
         const out = try alloc.alloc(u8, 72);
         errdefer alloc.free(out);
         try self.io.randomSecure(out[0..24]);
         var tag: [16]u8 = undefined;
-        Aead.encrypt(out[24..56], &tag, key, associated, out[0..24].*, loaded.key);
+        Aead.encrypt(out[24..56], &tag, key, associated, out[0..24].*, local);
         @memcpy(out[56..72], &tag);
-        return .{ .key_id = try alloc.dupe(u8, loaded.id), .bytes = out };
+        return .{ .key_id = owned_id, .bytes = out };
     }
     fn unwrap(ptr: *anyopaque, identity: record.Identity, id: []const u8, bytes: []const u8, key: *record.DataKey) !void {
         const self: *Keyring = @ptrCast(@alignCast(ptr));
-        if (bytes.len != 72) return error.CorruptInput;
         var loaded = try self.load(id);
         defer loaded.deinit(self.alloc);
         const associated = try aad(self.alloc, identity, id);
         defer self.alloc.free(associated);
-        Aead.decrypt(key, bytes[24..56], bytes[56..72].*, associated, bytes[0..24].*, loaded.key) catch {
+        if (loaded.entry.aws_kms) |options| {
+            if (comptime @import("builtin").os.tag == .freestanding) return error.UnsupportedOperation;
+            return kms.unwrap(self.alloc, self.io, options, loaded.entry.id, associated, bytes, key);
+        }
+        if (bytes.len != 72) return error.CorruptInput;
+        var local: record.DataKey = undefined;
+        defer std.crypto.secureZero(u8, &local);
+        _ = try std.fmt.hexToBytes(&local, loaded.entry.key.?);
+        Aead.decrypt(key, bytes[24..56], bytes[56..72].*, associated, bytes[0..24].*, local) catch {
             std.crypto.secureZero(u8, key);
             return error.CorruptInput;
         };
