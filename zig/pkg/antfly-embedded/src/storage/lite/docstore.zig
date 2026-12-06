@@ -3086,6 +3086,7 @@ test "lite allocator v4 releasing the last old reader starts idle retirement" {
 
 pub const OpenOptions = struct {
     file_key_provider: ?native.FileKeyProvider = null,
+    mounted_file_key: ?*const native.FileKey = null,
     redo_recovery_base: ?native.RedoRecoveryCursor = null,
     externally_locked: bool = false,
     require_versioned_text: bool = false,
@@ -3798,6 +3799,7 @@ pub const Store = struct {
         const policy = try reclamation.Policy.init(opts.reclamation);
         const native_opts = native.OpenOptions{
             .file_key_provider = opts.file_key_provider,
+            .mounted_file_key = opts.mounted_file_key,
             .redo_recovery_base = opts.redo_recovery_base,
             .externally_locked = opts.externally_locked,
             .read_only = opts.read_only,

@@ -77,6 +77,31 @@ for `ANTFLY_STORAGE_KIND_LITE` only. Directory storage should use
 open-or-create behavior until the directory backend exposes an exclusive create
 primitive.
 
+### Encrypted Lite connections
+
+Call `antfly_lite_create_with_keyring` to create an encrypted database or
+`antfly_lite_open_with_keyring` to open one. Both take the database path,
+keyring path, options and output handle in that order. Pass NULL options for
+a default writer. Explicit options must select Lite and use synchronous storage.
+Every open authenticates the file header, including read-only and status opens.
+Compatible connections can then share the mounted data key. The process can
+continue reading and writing after the keyring goes offline. Close all handles
+to release the mounted key.
+
+| Client | File keyring option |
+| --- | --- |
+| Go | `OpenOptions.FileKeyring` or the `file_keyring` query parameter in a `database/sql` file URL |
+| Rust | `OpenOptions::file_keyring(path)` or `AntflyConnectOptions::file_keyring(path)` for SQLx |
+| Python | `af.create(path, file_keyring=ring)`, `af.open(path, file_keyring=ring)` or `dbapi.connect(path, file_keyring=ring)` |
+| Node | `createWithOptions(path, { fileKeyring })` or `openWithOptions(path, { fileKeyring })` |
+
+A physical snapshot taken through a handle uses the source file key.
+An embedded portable backup exports plaintext AFB. To import AFB under a
+different file key, create an encrypted destination and import through its
+handle. For a portable archive that stays encrypted in transit and storage,
+use the CLI's authenticated AFE export with an independent archive keyring.
+[Keyring configuration and recovery commands](ENCRYPTION.md#volumes-and-backups-today)
+
 ## Backup and Restore
 
 Portable `.afb` backups are storage-neutral:

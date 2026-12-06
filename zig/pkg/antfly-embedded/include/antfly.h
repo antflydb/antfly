@@ -344,6 +344,11 @@ void antfly_db_close(antfly_db *db);
  * opens an existing one and never creates a missing file or migrates a
  * pre-release layout.
  */
+/* Encrypted Lite files. The keyring path is borrowed only for this call.
+ * NULL options select the default Lite writer. Explicit options must select
+ * ANTFLY_STORAGE_KIND_LITE with synchronous storage. */
+antfly_error_code antfly_lite_open_with_keyring(const char *path, const char *file_keyring, const antfly_open_options *options, antfly_db **out_db);
+antfly_error_code antfly_lite_create_with_keyring(const char *path, const char *file_keyring, const antfly_open_options *options, antfly_db **out_db);
 antfly_error_code antfly_lite_open(const char *path, antfly_db **out_db);
 antfly_error_code antfly_lite_create(const char *path, antfly_db **out_db);
 antfly_error_code antfly_lite_open_hosted(const char *path, antfly_db **out_db);

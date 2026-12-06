@@ -938,8 +938,18 @@ async function openOrCreate(path: string, opts: OpenOptions, create: boolean): P
   const native = loadNative();
   const options = buildOpenOptionsStruct(native, opts);
   const outHandle: unknown[] = [null];
-  const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
-  const code = await callAsync(fn, path, options, outHandle);
+  let code: number;
+  if (opts.fileKeyring === undefined) {
+    const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
+    code = await callAsync(fn, path, options, outHandle);
+  } else {
+    const fn = create ? native.liteCreateWithKeyring : native.liteOpenWithKeyring;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted Lite support");
+    if (!opts.fileKeyring || opts.fileKeyring.includes("\0") || path.includes("\0")) {
+      throw new Error("Invalid encrypted Lite database or keyring path");
+    }
+    code = await callAsync(fn, path, opts.fileKeyring, options, outHandle);
+  }
   checkCode(code);
   return new Database(native, outHandle[0]);
 }

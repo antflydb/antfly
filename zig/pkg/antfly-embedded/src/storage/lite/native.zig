@@ -5271,12 +5271,14 @@ pub const SharedReadHandle = struct {
     }
 };
 
+pub const FileKey = redo_log.FileCipher;
 pub const FileKeyProvider = @import("../../common/secret_record.zig").KeyProvider;
 
 pub const OpenOptions = struct {
     /// Require an authenticated encrypted checkpoint file. The provider is
     /// used only during open.
     file_key_provider: ?FileKeyProvider = null,
+    mounted_file_key: ?*const FileKey = null,
     /// Recovery can resume here when the inode, physical fold, and
     /// sealed WAL generation agree.
     redo_recovery_base: ?RedoRecoveryCursor = null,
@@ -7834,14 +7836,14 @@ pub const NativeFile = struct {
     pub fn openWithOptions(allocator: Allocator, path: []const u8, opts: OpenOptions) !NativeFile {
         var io_impl = threaded_io_limits.initService(allocator);
         errdefer io_impl.deinit();
-        return try openWithRuntime(allocator, path, opts, io_impl, null, null, null);
+        return try openWithRuntime(allocator, path, opts, io_impl, null, null, opts.mounted_file_key);
     }
 
     /// Opens a Lite file using a caller-owned std.Io runtime. The runtime must
     /// outlive the returned file. No native thread or host-I/O escape is
     /// created by this path.
     pub fn openWithIo(allocator: Allocator, io: std.Io, path: []const u8, opts: OpenOptions) !NativeFile {
-        return try openWithRuntime(allocator, path, opts, undefined, io, null, null);
+        return try openWithRuntime(allocator, path, opts, undefined, io, null, opts.mounted_file_key);
     }
 
     /// The registry holds the store generation lock while selecting this
@@ -7854,7 +7856,7 @@ pub const NativeFile = struct {
     /// key. The new descriptor must authenticate its own header before it can
     /// use the key. Its lifetime is independent of the opening handle.
     pub fn openGenerationReader(self: *const NativeFile, allocator: Allocator, io: std.Io, opts: OpenOptions, shared: ?*SharedReadHandle) !NativeFile {
-        if (!opts.read_only or opts.file_key_provider != null) return error.InvalidTransactionState;
+        if (!opts.read_only or opts.file_key_provider != null or opts.mounted_file_key != null) return error.InvalidTransactionState;
         return openWithRuntime(allocator, if (shared) |reader| reader.path else self.path, opts, undefined, io, shared, self.page_cipher);
     }
 
@@ -7867,6 +7869,7 @@ pub const NativeFile = struct {
         shared_reader: ?*SharedReadHandle,
         mounted_key: ?*const redo_log.FileCipher,
     ) !NativeFile {
+        if (mounted_key != null and opts.file_key_provider != null) return error.InvalidArgument;
         var owned_io_impl = io_impl;
         const io = borrowed_io orelse owned_io_impl.io();
 
@@ -25867,8 +25870,17 @@ fn recoverCrashedWriterRedoPrefix(cipher: ?*const redo_log.FileCipher, allocator
     });
 }
 
-const FairLockRecoveryCtx = struct {
+pub const RecoveryCredential = union(enum) {
     provider: ?FileKeyProvider,
+    mounted: *const FileKey,
+
+    pub fn forMounted(key: ?*const FileKey) RecoveryCredential {
+        return if (key) |k| .{ .mounted = k } else .{ .provider = null };
+    }
+};
+
+const FairLockRecoveryCtx = struct {
+    credential: RecoveryCredential,
     allocator: Allocator,
     io: std.Io,
     wait_io: std.Io,
@@ -25886,7 +25898,14 @@ fn fairLockRecoverDeadWriter(ctx_ptr: ?*anyopaque) anyerror!void {
     // A writer admitted by the sidecar flock alone (no region slot) may be
     // writing right now; recovery must exclude it before touching the file.
     if (ctx.lease == null) ctx.lease = try plainWriterLockUntil(ctx.allocator, ctx.io, ctx.wait_io, ctx.path, ctx.deadline_ns);
-    try recoverCrashedWriterDataFile(ctx.provider, ctx.allocator, ctx.io, ctx.path, ctx.region, null, true);
+    switch (ctx.credential) {
+        .provider => |provider| try recoverCrashedWriterDataFile(provider, ctx.allocator, ctx.io, ctx.path, ctx.region, null, true),
+        .mounted => |key| {
+            const file = (try openDataFile(ctx.io, ctx.path, .writer, true)).file;
+            defer file.close(ctx.io);
+            try recoverWriterFile(key, ctx.allocator, ctx.io, file, ctx.region, null, true);
+        },
+    }
 }
 
 pub fn fairWriterLockWithIo(allocator: Allocator, io: std.Io, wait_io: std.Io, path: []const u8, deadline_ns: i96) !PathWriterLock {
@@ -25896,6 +25915,10 @@ pub fn fairWriterLockWithIo(allocator: Allocator, io: std.Io, wait_io: std.Io, p
 /// Recovery authenticates a dead holder's checkpoint before clearing its
 /// lease. Opening the database under the new lease verifies the durable WAL.
 pub fn fairWriterLockWithProvider(allocator: Allocator, io: std.Io, wait_io: std.Io, path: []const u8, deadline_ns: i96, provider: ?FileKeyProvider) !PathWriterLock {
+    return fairWriterLockWithCredential(allocator, io, wait_io, path, deadline_ns, .{ .provider = provider });
+}
+
+pub fn fairWriterLockWithCredential(allocator: Allocator, io: std.Io, wait_io: std.Io, path: []const u8, deadline_ns: i96, credential: RecoveryCredential) !PathWriterLock {
     const pid = antfly_platform.process.currentId() orelse 0;
     // A read-only or otherwise uncooperative filesystem, proven
     // corruption, or exhausted liveness slots fall back to the single
@@ -25921,7 +25944,7 @@ pub fn fairWriterLockWithProvider(allocator: Allocator, io: std.Io, wait_io: std
     // attempt forever. `recovery_ctx` must outlive this call (it does:
     // both live in this function's own frame, and `acquireWriterFairBounded`
     // never retains the pointer past its own return).
-    var recovery_ctx = FairLockRecoveryCtx{ .provider = provider, .allocator = allocator, .io = io, .wait_io = wait_io, .path = path, .deadline_ns = deadline_ns, .region = &region };
+    var recovery_ctx = FairLockRecoveryCtx{ .credential = credential, .allocator = allocator, .io = io, .wait_io = wait_io, .path = path, .deadline_ns = deadline_ns, .region = &region };
     errdefer if (recovery_ctx.lease) |*held| held.close();
     const contended = region.acquireWriterFairBounded(wait_io, pid, .{ .nanoseconds = deadline_ns }, .{ .ctx = &recovery_ctx, .run = fairLockRecoverDeadWriter }) catch |err| switch (err) {
         error.Timeout => return error.FileBusy,
@@ -25967,6 +25990,10 @@ pub fn tryFairWriterLockWithIo(allocator: Allocator, io: std.Io, path: []const u
 }
 
 pub fn tryFairWriterLockWithProvider(allocator: Allocator, io: std.Io, path: []const u8, provider: ?FileKeyProvider) !PathWriterLock {
+    return tryFairWriterLockWithCredential(allocator, io, path, .{ .provider = provider });
+}
+
+pub fn tryFairWriterLockWithCredential(allocator: Allocator, io: std.Io, path: []const u8, credential: RecoveryCredential) !PathWriterLock {
     const pid = antfly_platform.process.currentId() orelse 0;
     // One budget from entry through setup and any stale-writer recovery.
     const budget_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + stale_writer_recovery_budget_ns;
@@ -25983,7 +26010,7 @@ pub fn tryFairWriterLockWithProvider(allocator: Allocator, io: std.Io, path: []c
         const stale = region.staleWriterState();
         region.close();
         if (!stale) return error.WouldBlock;
-        return fairWriterLockWithProvider(allocator, io, io, path, budget_deadline_ns, provider) catch |err| switch (err) {
+        return fairWriterLockWithCredential(allocator, io, io, path, budget_deadline_ns, credential) catch |err| switch (err) {
             error.FileBusy => error.WouldBlock,
             else => err,
         };
@@ -26482,6 +26509,23 @@ fn verifyEncryptedRedoFrontier(allocator: Allocator, file: std.Io.File, io: std.
 
 pub fn isProtectedFile(prefix: []const u8) bool {
     return std.mem.startsWith(u8, prefix, ProtectedHeader.signature);
+}
+
+/// Authenticate each caller before it may share an already mounted database.
+pub fn authenticateOpenFile(allocator: Allocator, io: std.Io, file: std.Io.File, provider: ?FileKeyProvider) !?FileKey {
+    var raw: [header_size]u8 = undefined;
+    const prefix = raw[0..ProtectedHeader.signature.len];
+    const n = try file.readPositionalAll(io, prefix, 0);
+    if (!isProtectedFile(prefix[0..n])) {
+        if (provider != null) return error.UnexpectedFileKeyring;
+        return null;
+    }
+    const keys = provider orelse return error.LiteFileKeyRequired;
+    const rest = raw[prefix.len..];
+    if (try file.readPositionalAll(io, rest, prefix.len) != rest.len) return error.TruncatedNativeHeader;
+    var opened = try ProtectedHeader.unlock(allocator, keys, &raw);
+    defer opened.cipher.deinit();
+    return opened.cipher;
 }
 
 fn readReplacementHeader(io: std.Io, path: []const u8) !?[header_size]u8 {

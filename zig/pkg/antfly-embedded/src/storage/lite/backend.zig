@@ -75,6 +75,7 @@ pub const EngineSelection = enum {
 
 pub const OpenOptions = struct {
     file_key_provider: ?native.FileKeyProvider = null,
+    mounted_file_key: ?*const native.FileKey = null,
     redo_recovery_base: ?native.RedoRecoveryCursor = null,
     externally_locked: bool = false,
     reclamation: docstore.reclamation.Options = .{},
@@ -223,7 +224,7 @@ pub const Handle = struct {
             .native_single_file => EngineKind.native_single_file,
         };
 
-        if (engine == .bridge_lsm_container and opts.file_key_provider != null) return error.UnsupportedOperation;
+        if (engine == .bridge_lsm_container and (opts.file_key_provider != null or opts.mounted_file_key != null)) return error.UnsupportedOperation;
         return switch (engine) {
             .bridge_lsm_container => if (opts.io != null) error.BorrowedIoUnsupported else try openBridgeLsmContainer(allocator, path, opts),
             .native_single_file => try openNativeSingleFile(allocator, path, opts),
@@ -244,7 +245,7 @@ pub const Handle = struct {
     /// the file's writer lock remains the final single-writer authority.
     pub fn openOrCreate(allocator: Allocator, path: []const u8, opts: OpenOptions) !Handle {
         return open(allocator, path, opts) catch |err| switch (err) {
-            error.FileNotFound => createWithOptions(allocator, path, .{
+            error.FileNotFound => if (opts.mounted_file_key != null) error.FileNotFound else createWithOptions(allocator, path, .{
                 .file_key_provider = opts.file_key_provider,
                 .externally_locked = opts.externally_locked,
                 .reclamation = opts.reclamation,
@@ -862,6 +863,7 @@ fn openNativeSingleFile(allocator: Allocator, path: []const u8, opts: OpenOption
 
     const initial_store = try docstore.Store.openWithOptions(allocator, path, .{
         .file_key_provider = opts.file_key_provider,
+        .mounted_file_key = opts.mounted_file_key,
         .externally_locked = opts.externally_locked,
         .require_versioned_text = true,
         .reclamation = opts.reclamation,

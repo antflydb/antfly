@@ -256,6 +256,8 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_error_code_description", [_ERR], ctypes.c_char_p),
     ("antfly_open_options_init", [_OPTS_P], _ERR),
     ("antfly_threading_mode", [], ctypes.c_uint32),
+    ("antfly_lite_create_with_keyring", [ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
+    ("antfly_lite_open_with_keyring", [ctypes.c_char_p, ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_db_open_with_options", [ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_db_create_with_options", [ctypes.c_char_p, _OPTS_P, ctypes.POINTER(_VOID_P)], _ERR),
     ("antfly_lite_open_hosted", [ctypes.c_char_p, ctypes.POINTER(_VOID_P)], _ERR),
@@ -431,6 +433,8 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
 # loads; the methods that need them raise UnsupportedError.
 _OPTIONAL_FUNCTIONS = frozenset(
     {
+        "antfly_lite_create_with_keyring",
+        "antfly_lite_open_with_keyring",
         "antfly_db_graph_catalog_json",
         "antfly_db_cypher_json",
         "antfly_db_graph_write_status_json",

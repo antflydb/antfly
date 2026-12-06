@@ -3498,6 +3498,10 @@ pub const StorageKind = enum {
 };
 
 pub const LiteResolvedOpenOptions = struct {
+    // The provider is borrowed for initial admission only. Runtime generations
+    // authenticate their own descriptors using the owner's mounted file key.
+    file_key_provider: ?lite_backend.native.FileKeyProvider = null,
+    mounted_file_key: ?*const lite_backend.native.FileKey = null,
     redo_recovery_base: ?lite_backend.native.RedoRecoveryCursor = null,
     storage_kind: StorageKind = .lite,
     open_mode: db_mod.OpenOptions.OpenMode = .writer,
@@ -3690,7 +3694,13 @@ pub fn openLiteHandle(
     capi.clearLastError();
     const out = out_handle orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output pointer must not be null");
     out.* = null;
-    const handle = openLiteHandleAlloc(path, resolved, create) catch |err| return capi.mapError(err);
+    const handle = openLiteHandleAlloc(path, resolved, create) catch |err| {
+        if (resolved.file_key_provider != null) switch (err) {
+            error.Unavailable, error.CorruptInput => return capi.mapErrorContext(error.InvalidLiteFileCredentials, "could not authenticate the file and keyring"),
+            else => {},
+        };
+        return capi.mapError(err);
+    };
     out.* = publishHandle(handle) catch |err| return capi.mapError(err);
     return .ok;
 }
@@ -3790,6 +3800,7 @@ fn openLiteHandleOnOpenStack(
     errdefer if (!handle_owns_resources) if (owned_runtime) |*runtime| runtime.deinit();
     var backend = if (create)
         try lite_backend.Handle.createWithOptions(alloc, path, .{
+            .file_key_provider = resolved.file_key_provider,
             .externally_locked = resolved.externally_locked,
             .exclusive = true,
             .no_sync = resolved.no_sync,
@@ -3800,6 +3811,7 @@ fn openLiteHandleOnOpenStack(
         })
     else
         try lite_backend.Handle.open(alloc, path, .{
+            .mounted_file_key = resolved.mounted_file_key,
             .redo_recovery_base = resolved.redo_recovery_base,
             .externally_locked = resolved.externally_locked,
             .read_only = resolved.open_mode == .query_readonly or resolved.open_mode == .status_only,
@@ -4072,6 +4084,32 @@ pub fn antfly_db_create_with_options(path: ?[*:0]const u8, options: ?*const capi
     const path_slice = cStringSpan(path) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": path pointer must not be null");
     const resolved = resolveOpenOptions(options) catch |err| return capi.mapError(err);
     return openGenericHandle(path_slice, resolved, true, out);
+}
+
+fn liteWithKeyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, create: bool, out_handle: ?*?*anyopaque) capi.ErrorCode {
+    capi.clearLastError();
+    const out = out_handle orelse return capi.mapError(error.InvalidArgument);
+    out.* = null;
+    const db_path = cStringSpan(path) orelse return capi.mapError(error.InvalidArgument);
+    const ring_path = cStringSpan(file_keyring) orelse return capi.mapError(error.InvalidArgument);
+    if (ring_path.len == 0) return capi.mapError(error.InvalidArgument);
+    var resolved: LiteResolvedOpenOptions = if (options != null) resolveOpenOptions(options) catch |err| return capi.mapError(err) else .{};
+    if (resolved.storage_kind != .lite or resolved.no_sync) return capi.mapError(error.InvalidArgument);
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = std.heap.c_allocator, .io = handleLockIo(), .path = ring_path };
+    resolved.file_key_provider = ring.provider();
+    return openGenericHandle(db_path, resolved, create, out);
+}
+
+pub fn antfly_lite_open_with_keyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_lite_open_with_keyring), .{ .name = "antfly_lite_open_with_keyring" }), .{ path, file_keyring, options, out_handle });
+    return liteWithKeyring(path, file_keyring, options, false, out_handle);
+}
+
+pub fn antfly_lite_create_with_keyring(path: ?[*:0]const u8, file_keyring: ?[*:0]const u8, options: ?*const capi.OpenOptions, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_lite_create_with_keyring), .{ .name = "antfly_lite_create_with_keyring" }), .{ path, file_keyring, options, out_handle });
+    return liteWithKeyring(path, file_keyring, options, true, out_handle);
 }
 
 pub fn antfly_lite_open(path: ?[*:0]const u8, out_handle: ?*?*anyopaque) callconv(.c) capi.ErrorCode {
@@ -4701,6 +4739,9 @@ pub fn restorePortableSourceToLiteFile(
     defer dest_lock.close();
 
     if (!dest_exists and !replace and capiPathExists(io, dest_path)) return error.PathAlreadyExists;
+    // Authenticate the destination before writing any portable plaintext to
+    // scratch. A protected database can be restored via its mounted handle.
+    if (replace) _ = try antfly.lite.native.replacementGenerationKey(alloc, io, dest_path, null);
 
     const tmp_path = try std.fmt.allocPrint(alloc, "{s}.restore-tmp.aflite", .{dest_path});
     defer alloc.free(tmp_path);
@@ -12027,6 +12068,8 @@ comptime {
         "antfly_open_options_init",
         "antfly_db_open_with_options",
         "antfly_db_create_with_options",
+        "antfly_lite_open_with_keyring",
+        "antfly_lite_create_with_keyring",
         "antfly_lite_open",
         "antfly_lite_create",
         "antfly_lite_open_hosted",

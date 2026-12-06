@@ -21,7 +21,8 @@
  * directory_storage.json and backup_across_storage.json for the shared
  * cases this complements).
  */
-import { mkdtempSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
@@ -72,6 +73,36 @@ describeWithLibrary("restore into directory storage", () => {
       }
     } finally {
       await liteDb.close();
+    }
+  });
+});
+
+describeWithLibrary("encrypted Lite storage", () => {
+  it("requires a keyring for every connection to a mounted file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "antfly-encrypted-"));
+    const path = join(dir, "db.aflite");
+    const fileKeyring = join(dir, "ring.json");
+    try {
+      writeFileSync(
+        fileKeyring,
+        JSON.stringify({ active: "k", keys: [{ id: "k", key: randomBytes(32).toString("hex") }] }),
+        { mode: 0o600 }
+      );
+      const db = await createWithOptions(path, { fileKeyring });
+      try {
+        await expect(openWithOptions(path, {})).rejects.toThrow();
+        const reader = await openWithOptions(path, { fileKeyring });
+        try {
+          await db.batch([{ key: "doc", value: { title: "encrypted" } }], 1);
+          expect(await reader.lookup("doc")).toEqual({ title: "encrypted" });
+        } finally {
+          await reader.close();
+        }
+      } finally {
+        await db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

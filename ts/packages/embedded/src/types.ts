@@ -92,6 +92,8 @@ export interface TTLCleanupOptions {
  * fields. All fields are optional; unset numeric budgets mean "automatic".
  */
 export interface OpenOptions {
+  /** File containing the wrapping keys for this encrypted Lite database. */
+  fileKeyring?: string;
   /** Selects a .aflite file (the default) or a directory. Directory storage is created by opening a missing path; createWithOptions only creates .aflite files. */
   storage?: Storage;
   mode?: OpenMode;

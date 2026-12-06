@@ -190,6 +190,12 @@ export interface NativeLibrary {
   errorCodeDescription: KoffiFunc<(code: number) => string>;
   openOptionsInit: KoffiFunc<(options: object) => number>;
 
+  liteCreateWithKeyring?: KoffiFunc<
+    (path: string, fileKeyring: string, options: object, outHandle: unknown[]) => number
+  >;
+  liteOpenWithKeyring?: KoffiFunc<
+    (path: string, fileKeyring: string, options: object, outHandle: unknown[]) => number
+  >;
   dbOpenWithOptions: KoffiFunc<(path: string, options: object, outHandle: unknown[]) => number>;
   dbCreateWithOptions: KoffiFunc<(path: string, options: object, outHandle: unknown[]) => number>;
   liteOpenHosted: KoffiFunc<(path: string, outHandle: unknown[]) => number>;
@@ -496,6 +502,16 @@ function buildNative(): NativeLibrary {
   const handle = koffi.load(resolved.path);
 
   const f = handle.func.bind(handle);
+  let liteOpenWithKeyring: NativeLibrary["liteOpenWithKeyring"];
+  let liteCreateWithKeyring: NativeLibrary["liteCreateWithKeyring"];
+  try {
+    const args = ["str", "str", PAntflyOpenOptions, PAntflyDbOut];
+    liteOpenWithKeyring = f("antfly_lite_open_with_keyring", "uint32_t", args);
+    liteCreateWithKeyring = f("antfly_lite_create_with_keyring", "uint32_t", args);
+  } catch {
+    liteOpenWithKeyring = undefined;
+    liteCreateWithKeyring = undefined;
+  }
   let dbArtifactOriginCountsJson: NativeLibrary["dbArtifactOriginCountsJson"];
   try {
     dbArtifactOriginCountsJson = f("antfly_db_artifact_origin_counts_json", "uint32_t", [
@@ -554,6 +570,8 @@ function buildNative(): NativeLibrary {
       PAntflyOpenOptions,
       PAntflyDbOut,
     ]),
+    liteOpenWithKeyring,
+    liteCreateWithKeyring,
     liteOpenHosted: f("antfly_lite_open_hosted", "uint32_t", ["str", PAntflyDbOut]),
     liteCreateHosted: f("antfly_lite_create_hosted", "uint32_t", ["str", PAntflyDbOut]),
 

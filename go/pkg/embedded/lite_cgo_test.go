@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,7 +41,7 @@ func TestBundledCABIHeaderMatchesSourceTree(t *testing.T) {
 		t.Fatalf("read bundled C ABI header: %v", err)
 	}
 
-	sourcePath := filepath.Join("..", "..", "..", "zig", "pkg", "antfly", "include", "antfly.h")
+	sourcePath := filepath.Join("..", "..", "..", "zig", "pkg", "antfly-embedded", "include", "antfly.h")
 	source, err := os.ReadFile(sourcePath)
 	if os.IsNotExist(err) {
 		t.Skip("source-tree C ABI header is not present in this module checkout")
@@ -2896,4 +2897,29 @@ func TestResolverIdentityManagement(t *testing.T) {
 	if deleted, err := db.DropResolverIdentity("concepts"); err != nil || deleted {
 		t.Fatalf("repeat drop: %v %v", deleted, err)
 	}
+}
+
+func TestEncryptedLiteSQLConnection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db.aflite")
+	ring := filepath.Join(dir, "file keyring.json")
+	keys := fmt.Sprintf(`{"active":"k","keys":[{"id":"k","key":"%s"}]}`, strings.Repeat("ab", 32))
+	if err := os.WriteFile(ring, []byte(keys), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dsn := url.URL{Scheme: "file", Path: path, RawQuery: url.Values{"file_keyring": {ring}}.Encode()}
+	conn, err := (sqlDriver{}).Open(dsn.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if unkeyed, err := Open(path); err == nil {
+		unkeyed.Close()
+		t.Fatal("opened encrypted database without a keyring")
+	}
+	db, err := OpenWithOptions(path, OpenOptions{FileKeyring: ring})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
 }
