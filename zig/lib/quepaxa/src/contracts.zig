@@ -469,3 +469,32 @@ test "membership handoff resumes every WAL boundary and preserves two generation
         try std.testing.expectEqual(disposition, entry.disposition);
     }
 }
+
+test "a restarted preferred proposer preserves its fast decision across different majorities" {
+    const Core = qp.Slot(u64, 3);
+    const Replica = qp.WalStore(u64, 3, TestWal);
+    const a = std.testing.allocator;
+    var wals: [3]TestWal = @splat(.{ .allocator = a });
+    defer for (&wals) |*wal| wal.deinit();
+    var rng = std.Random.DefaultPrng.init(4);
+
+    // The proposer halts after the first fast quorum and never announces its
+    // choice. All three recorders and the preferred proposer reopen from WAL.
+    for ([_][2]usize{ .{ 0, 1 }, .{ 2, 1 } }, [_]u64{ 42, 43 }) |quorum, input| {
+        var replicas: [3]Replica = undefined;
+        var opened: usize = 0;
+        defer for (replicas[0..opened]) |*replica| replica.deinit();
+        for (&replicas, &wals, 1..) |*replica, *wal, node| {
+            replica.* = try Replica.open(a, wal, node);
+            opened += 1;
+        }
+        var proposer = try Core.Proposer.init(id, 0, input, &replicas[0]);
+        for (quorum, 0..) |voter, i| {
+            const request = try proposer.request(voter, rng.random());
+            const reply = try Core.Recorder.record(id, request, &replicas[voter]);
+            const action = try proposer.receive(voter, reply);
+            const expected: Core.Action = if (i == 0) .wait else .{ .decide = 42 };
+            try std.testing.expectEqualDeep(expected, action);
+        }
+    }
+}

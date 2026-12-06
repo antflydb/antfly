@@ -6,10 +6,12 @@
  recorder and may be separated by arbitrary other actions. Lagging proposers
  can jump to a newer recorder step. This scope ends after phase 2 of round 1.
  Requests from earlier steps may still reach a recorder after a decision.
- Proposers retain their state throughout this bounded round.
+ In a second set of starting states, a preferred proposer already decided
+ value 0 on a majority and crashed before announcing it. Both live proposers
+ are now offered value 1. Old step-4 requests may remain in flight.
 *)
 EXTENDS Naturals, FiniteSets
-CONSTANTS Need, FastAll
+CONSTANTS Need, FastAll, RememberBinding
 Voters == 1..3
 Proposers == 0..1
 ASSUME Need \in {1,2}
@@ -23,14 +25,19 @@ Value(v) == v % 2
 EmptyRec == [s |-> 0, first |-> 0, best |-> 0, prev |-> 0]
 Reply(r) == [s |-> r.s, first |-> r.first, prev |-> r.prev]
 Clear(s,v) == [s |-> s, v |-> v, seen |-> {}, reply |-> Reply(EmptyRec)]
-VARIABLES ranks, rec, prop, issued, decisions
-vars == <<ranks, rec, prop, issued, decisions>>
+VARIABLES recovered, ranks, rec, prop, issued, decisions
+vars == <<recovered, ranks, rec, prop, issued, decisions>>
 Init ==
     /\ ranks \in {<<1,1,1>>, <<1,1,2>>, <<1,2,2>>, <<1,2,3>>}
-    /\ rec = [j \in Voters |-> EmptyRec]
-    /\ prop = [i \in Proposers |-> Clear(4,IF i = 0 THEN 16 ELSE 19)]
+    /\ recovered \in BOOLEAN
+    /\ \E old \in SUBSET Voters :
+          /\ IF recovered THEN Cardinality(old) >= 2 ELSE old = {}
+          /\ rec = [j \in Voters |-> IF j \in old
+                    THEN [s |-> 4, first |-> 16, best |-> 16, prev |-> 0] ELSE EmptyRec]
+    /\ prop = [i \in Proposers |-> Clear(4,IF i = 1 THEN 19
+                   ELSE IF recovered /\ ~RememberBinding THEN 17 ELSE 16)]
     /\ issued = [i \in Proposers |-> [s \in 4..6 |-> IF s = 4 THEN prop[i].v ELSE 0]]
-    /\ decisions = {}
+    /\ decisions = IF recovered THEN {0} ELSE {}
 
 Request(i,j,s) ==
     IF s = 4 /\ i # 0
@@ -46,6 +53,12 @@ Record(r,s,v) ==
 Post(i,j,s) ==
     /\ issued[i][s] # 0
     /\ LET r == Record(rec[j],s,Request(i,j,s))
+       IN /\ r # rec[j] /\ rec' = [rec EXCEPT ![j] = r]
+    /\ UNCHANGED <<prop,issued,decisions>>
+
+PostBeforeCrash(j) ==
+    /\ recovered
+    /\ LET r == Record(rec[j],4,16)
        IN /\ r # rec[j] /\ rec' = [rec EXCEPT ![j] = r]
     /\ UNCHANGED <<prop,issued,decisions>>
 
@@ -77,9 +90,10 @@ Count(i,j,tie) ==
                /\ decisions' = IF decide THEN decisions \cup {Value(IF p.s = 4 THEN first ELSE p.v)}
                                ELSE decisions
 
-Next == /\ UNCHANGED ranks
-        /\ \E i \in Proposers, j \in Voters :
-             (\E s \in 4..6 : Post(i,j,s)) \/ (\E tie \in BOOLEAN : Count(i,j,tie))
+Next == /\ UNCHANGED <<recovered,ranks>>
+        /\ \/ \E j \in Voters : PostBeforeCrash(j)
+           \/ \E i \in Proposers, j \in Voters :
+                (\E s \in 4..6 : Post(i,j,s)) \/ (\E tie \in BOOLEAN : Count(i,j,tie))
 Spec == Init /\ [][Next]_vars
 Agreement == Cardinality(decisions) <= 1
 =============================================================================

@@ -10,7 +10,7 @@ The slot key contains the group, configuration epoch and log index. The host mus
 
 `WalStore` adapts this contract to Antfly's ordered WAL under one serialized owner per replica. It uses a dedicated WAL starting at LSN 1, with stable replica identity and a fixed value-ID width and voter count. Each frame includes a format version, group, configuration and slot. The underlying WAL supplies frame integrity. The store synchronizes each append and stops serving after an ambiguous write or sync failure. Recovery checks every LSN before accepting requests. This first format replays the complete history into memory. Compaction and the format upgrade path must precede deployment.
 
-The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two competing proposers at three recorders through the fast decision at step 4 and the slow decision at step 6. It includes delayed and repeated requests, different quorums, catch-up to a higher step and every relative ordering of the backup's three priorities. TLC explored 615,600 distinct states and found agreement throughout. Changing `Need` to 1 or `FastAll` to `FALSE` lets the two proposers decide different values. This check covers one slot and the first decision round. Later rounds, proposer restarts and liveness require separate reasoning.
+The [first-round agreement model](../../specs/tla/QuePaxaRound.tla) follows two competing proposers at three recorders through the fast decision at step 4 and the slow decision at step 6. It includes delayed and repeated requests, different quorums, catch-up to a higher step and every relative ordering of the backup's three priorities. A second set of initial states starts immediately after a fast quorum and a crash before announcement. The preferred proposer restarts with a different client value, and messages issued before the crash can still arrive. TLC explored 653,356 distinct states across both scenarios and found agreement throughout. Changing `Need` to 1, `FastAll` to `FALSE`, or `RememberBinding` to `FALSE` produced conflicting decisions. The Zig contract test replays the changed-quorum restart against three reopened WAL stores. Later rounds, arbitrary crash schedules and liveness require separate verification.
 
 ## Ordered log
 
@@ -82,7 +82,7 @@ The membership suite covers a three-to-five-to-three voter change, preserving bo
 
 The [bounded membership model](../../specs/tla/QuePaxaMembership.tla) assumes single-slot agreement and durable vote/learn state. TLC checked all 7,621 distinct states for a potential cut, a following slot, three voters per configuration, two candidate successors and an old-group read after successor activation. Disabling the predecessor check or the successor-identity check permits two writing quorums. Disabling import completion permits a voter to activate with a partial prefix. Ignoring the terminal decision during quorum read repair allows a stale old-group read.
 
-Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, model checking across agreement rounds and proposer restarts, broader reconfiguration histories, power-loss testing and deployment-scale measurements.
+Production qualification still requires multi-group client routing, native document application, metadata service admission and read routing, model checking across agreement rounds and arbitrary crash schedules, broader reconfiguration histories, power-loss testing and deployment-scale measurements.
 
 ## Verification
 
