@@ -69,7 +69,7 @@ pub const SelfConditioning = struct {
     pub fn forward(self: SelfConditioning, cb: *const ops.ComputeBackend, embeddings: CT, soft_embeddings: ?CT, rows: usize) !CT {
         if (rows == 0 or self.width == 0 or self.intermediate == 0) return error.InvalidShape;
         const signal = soft_embeddings orelse return self.postNorm(cb, embeddings);
-        const normalized = try publishBf16(cb, try arithmetic.rmsNorm(cb, signal, self.pre_norm, self.width, self.epsilon));
+        const normalized = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, signal, self.pre_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const projected = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, rows, self.width, self.intermediate);
         defer cb.free(projected);
@@ -90,6 +90,12 @@ fn roundBf16(cb: *const ops.ComputeBackend, input: CT) !CT {
 fn publishBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
     defer cb.free(owned);
     return roundBf16(cb, owned);
+}
+
+/// The CUDA source RMS kernel publishes widened BF16 values in its output.
+fn publishNormBf16(cb: *const ops.ComputeBackend, owned: CT) !CT {
+    if (arithmetic.cudaActive(cb) and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_REUSE_ROUNDED_NORM")) return owned;
+    return publishBf16(cb, owned);
 }
 
 fn linearPublishedBf16(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {
@@ -635,9 +641,7 @@ pub const RoutedExperts = struct {
     }
 
     fn normalizeMix(self: RoutedExperts, cb: *const ops.ComputeBackend, rounded: CT) !CT {
-        const post = try arithmetic.rmsNorm(cb, rounded, self.post_norm, self.down.rows, self.epsilon);
-        defer cb.free(post);
-        return roundBf16(cb, post);
+        return publishNormBf16(cb, try arithmetic.rmsNorm(cb, rounded, self.post_norm, self.down.rows, self.epsilon));
     }
 
     pub fn forward(self: RoutedExperts, cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, residual: CT, routes: ops.MoeRouteSelection, control: ?*const Control) !CT {
@@ -719,9 +723,7 @@ pub const RoutedExperts = struct {
         }
         const sum = try cb.fromFloat32Shape(result, &.{ @intCast(routes.rows), @intCast(width) });
         defer cb.free(sum);
-        const post = try arithmetic.rmsNorm(cb, sum, self.post_norm, width, self.epsilon);
-        defer cb.free(post);
-        return roundBf16(cb, post);
+        return publishNormBf16(cb, try arithmetic.rmsNorm(cb, sum, self.post_norm, width, self.epsilon));
     }
 };
 
@@ -902,9 +904,7 @@ pub const LayerFeedForward = struct {
     }
 
     pub fn attentionResidual(self: LayerFeedForward, cb: *const ops.ComputeBackend, input: CT, attention: CT) !CT {
-        const normalized = try arithmetic.rmsNorm(cb, attention, self.attention_norm, self.width, self.epsilon);
-        defer cb.free(normalized);
-        const rounded = try roundBf16(cb, normalized);
+        const rounded = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, attention, self.attention_norm, self.width, self.epsilon));
         defer cb.free(rounded);
         const sum = try cb.residualAdd(input, rounded);
         defer cb.free(sum);
@@ -914,9 +914,7 @@ pub const LayerFeedForward = struct {
     pub fn routerLogits(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
         const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
-        const normalized = (try arithmetic.rmsNormBare(cb, residual, self.width, self.epsilon)) orelse return error.UnsupportedBackendOp;
-        defer cb.free(normalized);
-        const norm_bf16 = try roundBf16(cb, normalized);
+        const norm_bf16 = try publishNormBf16(cb, (try arithmetic.rmsNormBare(cb, residual, self.width, self.epsilon)) orelse return error.UnsupportedBackendOp);
         defer cb.free(norm_bf16);
         const product = try cb.multiply(norm_bf16, self.router_scale);
         defer cb.free(product);
@@ -1002,18 +1000,18 @@ pub const LayerFeedForward = struct {
     pub fn sharedBranch(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT) !CT {
         const dims = (try cb.tensorShapeFixed(2, residual)) orelse return error.InvalidShape;
         if (dims[0] <= 0 or dims[1] != self.width) return error.InvalidShape;
-        const normalized = try publishBf16(cb, try arithmetic.rmsNorm(cb, residual, self.pre_norm, self.width, self.epsilon));
+        const normalized = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, residual, self.pre_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const dense = try gatedGeluProjection(cb, normalized, self.gate, self.up, self.down, @intCast(dims[0]), self.width, self.intermediate);
         defer cb.free(dense);
-        return publishBf16(cb, try arithmetic.rmsNorm(cb, dense, self.shared_post_norm, self.width, self.epsilon));
+        return publishNormBf16(cb, try arithmetic.rmsNorm(cb, dense, self.shared_post_norm, self.width, self.epsilon));
     }
 
     pub fn finish(self: LayerFeedForward, cb: *const ops.ComputeBackend, residual: CT, shared: CT, routed_post_norm: CT, side: Side) !CT {
         const branches = try publishBf16(cb, try cb.add(shared, routed_post_norm));
         defer cb.free(branches);
         const scale = if (side == .encoder) self.encoder_scale else self.decoder_scale;
-        const normalized = try publishBf16(cb, try arithmetic.rmsNorm(cb, branches, self.post_norm, self.width, self.epsilon));
+        const normalized = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, branches, self.post_norm, self.width, self.epsilon));
         defer cb.free(normalized);
         const sum = try publishBf16(cb, try cb.residualAdd(residual, normalized));
         defer cb.free(sum);
@@ -1166,7 +1164,7 @@ pub const DecoderAttentionWeights = struct {
         const width = heads * self.dim;
         const lanes = try cb.primReshape(input, &.{ @intCast(rows * heads), self.dim });
         defer cb.free(lanes);
-        const scaled = try publishBf16(cb, try arithmetic.rmsNorm(cb, lanes, norm, self.dim, self.epsilon));
+        const scaled = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, lanes, norm, self.dim, self.epsilon));
         defer cb.free(scaled);
         const tables = if (self.pass_rotary) |cache| try cache.get(cb, self, rows, offset) else try self.makeRotaryTables(cb, rows, offset);
         defer if (self.pass_rotary == null) tables.deinit(cb);
@@ -1250,7 +1248,7 @@ pub const DecoderAttentionWeights = struct {
         defer if (self.v != null) cb.free(v_raw);
         const v_heads = try cb.primReshape(v_raw, &.{ @intCast(rows * self.kv_heads), self.dim });
         defer cb.free(v_heads);
-        const v_norm = try publishBf16(cb, (try arithmetic.rmsNormBare(cb, v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp);
+        const v_norm = try publishNormBf16(cb, (try arithmetic.rmsNormBare(cb, v_heads, self.dim, self.epsilon)) orelse return error.UnsupportedBackendOp);
         defer cb.free(v_norm);
         const key = try headMajor(cb, k_rot, rows, self.kv_heads, self.dim);
         errdefer cb.free(key);
@@ -1383,9 +1381,7 @@ pub const Layer = struct {
 
     fn forwardWithVision(self: Layer, cb: *const ops.ComputeBackend, input: CT, cache: *EncoderLayerCache, side: LayerFeedForward.Side, control: ?*const Control, vision: VisionSpans) !CT {
         if (control) |c| try c.check();
-        const norm = try arithmetic.rmsNorm(cb, input, self.input_norm, self.ffn.width, self.ffn.epsilon);
-        defer cb.free(norm);
-        const hidden = try roundBf16(cb, norm);
+        const hidden = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, input, self.input_norm, self.ffn.width, self.ffn.epsilon));
         defer cb.free(hidden);
         if (side == .decoder) {
             const attention = try self.attention.forward(cb, hidden, cache.prefix, cache.positions);
@@ -2470,9 +2466,7 @@ pub const TextModel = struct {
             if (comptime @import("builtin").is_test) try captureRefinementLayer(cb, hidden, .decoder, i);
         }
         if (control) |c| try c.check();
-        const norm = try arithmetic.rmsNorm(cb, hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps);
-        defer cb.free(norm);
-        const rounded = try roundBf16(cb, norm);
+        const rounded = try publishNormBf16(cb, try arithmetic.rmsNorm(cb, hidden, self.final_norm, self.cfg.hidden_size, self.cfg.norm_eps));
         defer cb.free(rounded);
         // Each full-canvas F32 tensor is 256 MiB. Release each intermediate
         // after its last consumer so the backend can reuse the allocation.
