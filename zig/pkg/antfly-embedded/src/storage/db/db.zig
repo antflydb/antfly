@@ -89244,11 +89244,11 @@ test "db index catalog barrier disables published dense fast path" {
     try std.testing.expect(db.beginPublishedDenseSearch());
     db.endPublishedDenseSearch();
 
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() +| std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // A competing writer must not acquire ownership or clear the first
     // writer's closed bit.
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() +| std.time.ns_per_s));
     try std.testing.expect(!db.beginPublishedDenseSearch());
     // Native snapshot pinning holds this barrier too. Completion-only
     // publication must defer instead of retiring files under the capture.
@@ -89268,7 +89268,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
     defer db.close();
 
     try std.testing.expect(db.beginPublishedDenseSearch());
-    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() +| std.time.ns_per_ms));
     try std.testing.expect(!db.indexCatalogBarrierActive());
     try std.testing.expectEqual(@as(u32, 1), db.publishedDenseSearchCount());
     try std.testing.expect(db.beginPublishedDenseSearch());
@@ -89277,7 +89277,7 @@ test "db index catalog barrier and apply acquisition honor activation deadline" 
 
     db.core.lockApplyExclusive();
     defer db.core.unlockApplyExclusive();
-    try std.testing.expect(!db.lockApplyUntil(monotonicTimeNs() + std.time.ns_per_ms));
+    try std.testing.expect(!db.lockApplyUntil(db.repairPacingNowNs() +| std.time.ns_per_ms));
 }
 
 test "db index catalog barrier canceled acquisition preserves reader pins and releases structural ownership" {
@@ -135344,7 +135344,7 @@ test "db online vector publication leaves foreground and posting mutation admiss
     try db.runUntilIdle();
     try std.testing.expect(!db.nativeVectorProjectionMaintenanceNeeded());
     try std.testing.expectEqual(@as(u32, 0), db.publishedDenseSearchCount());
-    try std.testing.expect(db.beginIndexCatalogBarrierUntil(monotonicTimeNs() + std.time.ns_per_s));
+    try std.testing.expect(db.beginIndexCatalogBarrierUntil(db.repairPacingNowNs() +| std.time.ns_per_s));
     defer db.endIndexCatalogBarrier();
     // Structural retirement owns the catalog now. Optional publication must
     // yield before touching an index, rather than waiting under another fence.
