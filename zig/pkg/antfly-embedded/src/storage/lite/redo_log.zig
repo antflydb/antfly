@@ -1051,8 +1051,23 @@ fn readEncryptedPrefix(allocator: Allocator, file: File, io: Io, base_offset: u6
     return result;
 }
 
+/// Verify records after an independently authenticated durable frontier. A
+/// torn or unauthenticated candidate ends the unacknowledged suffix. I/O
+/// and allocation failures propagate, so recovery cannot mistake them for
+/// evidence that the log should be cut.
+pub fn replayEncryptedAppendedTail(allocator: Allocator, file: File, io: Io, offset: u64, length: u64, generation: u64, ceiling: u64, floor: u64, covered: u64, cipher: *const FileCipher) !ReplayOutcome {
+    _ = try std.math.add(u64, offset, length);
+    const scratch = try allocator.alloc(u8, @intCast(@min(length, 64 * 1024)));
+    defer allocator.free(scratch);
+    var window: ReplayReadWindow = .{
+        .scratch = scratch,
+        .encrypted = .{ .cipher = cipher, .frontier = .{ .generation = generation, .sequence = ceiling, .end_offset = length }, .unsealed = true },
+    };
+    return replayBoundedWithWindow(allocator, file, io, offset, length, floor, ceiling, covered, null, null, &window);
+}
+
 const ReplayReadWindow = struct {
-    encrypted: ?struct { cipher: *const FileCipher, frontier: Frontier } = null,
+    encrypted: ?struct { cipher: *const FileCipher, frontier: Frontier, unsealed: bool = false } = null,
     scratch: []u8 = &.{},
     start: u64 = 0,
     len: usize = 0,
@@ -1143,8 +1158,11 @@ fn replayBoundedWithWindow(
             .garbage => return .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = try unclearStop(file, io, base_offset, capacity, pos, restartable, run_salt, last_sequence) },
             .record => |record| .{ record.header, record.len },
         };
+        const rejected: ReplayOutcome = .{ .valid_count = count, .valid_bytes = pos, .last_sequence = last_sequence, .generation = run_salt, .stop_reason = .corrupt_record };
         if (window.encrypted) |enc| {
-            if (header.format_version != encrypted_version or header.salt != enc.frontier.generation or header.commit_sequence > enc.frontier.sequence) return error.InvalidEncryptedRedo;
+            if (header.format_version != encrypted_version or header.salt != enc.frontier.generation or header.commit_sequence > enc.frontier.sequence)
+                return if (enc.unsealed) rejected else error.InvalidEncryptedRedo;
+            if (enc.unsealed and header.commit_sequence <= start_after_sequence.?) return rejected;
         } else if (header.format_version == encrypted_version) return error.RedoEncryptionModeMismatch;
         // A retired record, or retired payload bytes that happen to read as
         // a header, never carries this run's salt (chosen after they were
@@ -1203,14 +1221,17 @@ fn replayBoundedWithWindow(
         }
 
         const logical = if (window.encrypted) |enc| opened: {
-            if (payload_buf.items.len < FileCipher.overhead) return error.InvalidEncryptedRedo;
+            if (payload_buf.items.len < FileCipher.overhead) return if (enc.unsealed) rejected else error.InvalidEncryptedRedo;
             const len = payload_buf.items.len - FileCipher.overhead;
             const plain = if (window.output != null) separate: {
                 try copy_plaintext.resize(allocator, len);
                 break :separate copy_plaintext.items;
             } else payload_buf.items[0..len];
             errdefer std.crypto.secureZero(u8, plain);
-            try enc.cipher.openAt(redo_domain, base_offset + pos, &header.encryptionBinding(), payload_buf.items, plain);
+            enc.cipher.openAt(redo_domain, base_offset + pos, &header.encryptionBinding(), payload_buf.items, plain) catch |err| {
+                if (enc.unsealed and err == error.AuthenticationFailed) return rejected;
+                return err;
+            };
             break :opened plain;
         } else payload_buf.items;
         defer if (window.encrypted != null) std.crypto.secureZero(u8, logical);

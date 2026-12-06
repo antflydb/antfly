@@ -11,7 +11,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Host volumes | On macOS, the standalone build at `ea7583fb95` restored a document on a replacement encrypted APFS volume after removal of the source volume, repository and writer key. All four combinations of portable or native backup and wrapping-key or data-key rotation passed. Missing and wrong keys, damaged ciphertext and truncation leave the destination table unpublished. [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py) | Exercise distributed nodes, failover volumes and retained cloud backups. |
 | S3 storage | Named connections can request SSE-KMS for single and multipart writes. The request tests check the signed headers and the serverless pool test exercises distinct keys for different storage lanes. A read-only operator check verifies attached EBS volume keys, bucket and object encryption, and a pinned S3 read under recovery credentials. [Configuration and verification](../docs/reference/s3-storage.md) | Run against the deployment's original and replacement nodes, buckets, replicas and IAM identities. |
 | Copied backups | Server and Lite file exports support the authenticated `.afe` format. `backup rewrap` changes the wrapping key and preserves frames. `backup rekey` rewrites frames under a fresh data key from the retained archive. The format tests unwrap the keys to verify both operations. Restore uses private plaintext scratch on the selected staging volume. [Backup format](BACKUPS.md#encrypted-afb-exports) | Repeat throughput, restore-time and memory measurements across database sizes and engines. |
-| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Complete shared writer-lease handoff, pipelined group commits and interrupted-cut recovery. Expose file keys in language bindings and qualify cross-process use. |
+| Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Enable pipelined group commits for encrypted files and qualify shared background maintenance. Expose file keys in the C ABI and language bindings and exercise their cross-process writer and reader paths. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | Document and relational tables rely on deployment encryption for their storage. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
@@ -27,6 +27,24 @@ entire CLI process. [Benchmark and command](BACKUPS.md#encrypted-afb-exports)
 | --- | ---: | ---: | ---: | ---: | ---: |
 | AFB | 22,464,739 | 1.82 s | 22.03 s | 362.4 MiB | 434.8 MiB |
 | AFE | 22,466,887 | 1.39 s | 22.95 s | 342.4 MiB | 411.2 MiB |
+
+### Native Lite writer recovery
+
+A native Zig application using short writer leases passes its file-key provider
+to `fairWriterLockWithProvider` or `tryFairWriterLockWithProvider`. It opens
+the file with the same provider and `externally_locked = true`, and holds the
+lease through commit. When a writer dies, its successor authenticates the
+checkpoint and resumes the encrypted redo log. A warm writer also authenticates
+new redo from a separate process when it takes the lease back.
+
+Recovery treats the last acknowledged commit as a hard boundary. Damage
+inside that boundary stops recovery. Beyond it, recovery can keep consecutive
+authenticated records and cut an incomplete append at the first invalid
+record. It syncs the retained bytes and their new authenticated frontier
+before advancing the shared durability watermark. The native crash tests run
+the writer in a child process, change a record while preserving its checksum,
+and verify the recovered documents and the next write. The general-purpose
+client bindings still need a file-key option. [Native recovery and tests](pkg/antfly-embedded/src/storage/lite/native.zig)
 
 ### Cost of rotating a native Lite file
 

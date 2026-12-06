@@ -7928,7 +7928,7 @@ pub const NativeFile = struct {
         } else try decodeHeader(&header_bytes);
         errdefer if (cipher) |key| key.deinit();
         if (cipher != null and header.redo_log_capacity != 0 and
-            ((!opts.read_only and (opts.externally_locked or opts.no_sync)) or !header.protected_redo or !header.sealed_redo_required)) return error.EncryptedLiteRedoOpenUnsupported;
+            ((!opts.read_only and opts.no_sync) or !header.protected_redo or !header.sealed_redo_required)) return error.EncryptedLiteRedoOpenUnsupported;
         const file_stat = try file.stat(io);
         if (!opts.read_only and file_stat.nlink > 1) return error.HardLinkedDatabase;
         const file_size = file_stat.size;
@@ -8714,6 +8714,29 @@ pub const NativeFile = struct {
         var prefix = state.sealed_sequence;
         if (region.hasSyncedFrontier(previous.frontier.sequence, previous.frontier.generation, previous.frontier.end_offset, policy == .full_fsync))
             prefix = @max(prefix, previous.frontier.sequence);
+        if (self.page_cipher) |key| {
+            // A shared-memory tail names the candidate bytes. Only the file
+            // key can authorize turning that range into a durable frontier.
+            const start = try encryptedTailStart(header, known, previous.frontier, tail);
+            const floor = @max(previous.frontier.sequence, known.redo_folded_through);
+            const offset = try std.math.add(u64, header.redoOffset(), start);
+            const length = tail.end_offset - start;
+            const outcome = try redo_log.replayEncryptedAppendedTail(self.allocator, self.file, io, offset, length, tail.salt, tail.sequence, floor, floor, key);
+            if (outcome.valid_count == 0 or outcome.valid_bytes != length or outcome.last_sequence != tail.sequence) {
+                // Slot-only commits can create sequence gaps. The in-memory
+                // tip includes unsealed appends. Only a physical checkpoint
+                // may vouch for a gap in the authenticated log.
+                if (known.commit_sequence <= floor) return error.InvalidEncryptedRedo;
+                const size = try self.file.length(io);
+                header.checkpoints = loadCheckpointSlots(key, self.file, io, header.page_size, size);
+                const active = try recoverActiveCheckpoint(key, self.file, io, header, size, false);
+                const disk = header.checkpoints[active.index];
+                if (disk.commit_sequence <= floor or disk.redo_folded_through != known.redo_folded_through or
+                    !std.meta.eql(disk.redo_rotation, known.redo_rotation)) return error.InvalidEncryptedRedo;
+                const verified = try redo_log.replayEncryptedAppendedTail(self.allocator, self.file, io, offset, length, tail.salt, tail.sequence, floor, disk.commit_sequence, key);
+                if (verified.valid_count == 0 or verified.valid_bytes != length or verified.last_sequence != tail.sequence) return error.InvalidEncryptedRedo;
+            }
+        }
         errdefer region.poisonSeal(prefix);
         if (builtin.is_test) if (self.test_fail_redo_sync) |err| {
             self.test_fail_redo_sync = null;
@@ -8756,7 +8779,6 @@ pub const NativeFile = struct {
     /// the recovery writer, validating the prefix under the seal lock. The
     /// ordinary seal path never acquires this lease or replays the WAL.
     fn finishInterruptedCut(self: *NativeFile, region: *shared_lock_region.Region) !SealProgress {
-        if (self.page_cipher != null) return error.EncryptedLitePipelinedSealUnsupported;
         const io = self.runtimeIo();
         const lease = acquireWriterLock(self.allocator, io, self.path) catch |err| switch (err) {
             error.WouldBlock, error.FileBusy => return .busy,
@@ -8766,7 +8788,7 @@ pub const NativeFile = struct {
         if (!region.cutPending()) return .sealed;
         const named = try storage_file_identity.nativePathIdentity(self.path);
         if (!std.meta.eql(self.dataIdentity(), @as(?inode_lock.FileIdentity, named))) return error.OutcomeUnknown;
-        try recoverWriterFile(self.allocator, io, self.file, region, self.durability_policy, false);
+        try recoverWriterFile(self.page_cipher, self.allocator, io, self.file, region, self.durability_policy, false);
         return .sealed;
     }
 
@@ -12068,10 +12090,9 @@ pub const NativeFile = struct {
         if (region == null and self.header.sealed_tail_required)
             try shared_lock_region.Region.checkRegionlessWriter(self.allocator, self.runtimeIo(), self.path, self.dataIdentity() orelse return error.InvalidTransactionState);
         if (region) |r| if (r.cutPending()) {
-            if (self.page_cipher != null) return error.EncryptedLitePipelinedSealUnsupported;
             // This writer already holds authority. Finish a predecessor's cut
             // before any cached cursor or fold reset can reuse its sequence.
-            try recoverWriterFile(self.allocator, self.runtimeIo(), self.file, r, self.durability_policy, false);
+            try recoverWriterFile(self.page_cipher, self.allocator, self.runtimeIo(), self.file, r, self.durability_policy, false);
         };
         // A fold that failed part way through erasing the old log: finish
         // erasing it and reset the writer to the log's start. The fold's
@@ -25613,25 +25634,46 @@ pub fn waitPathLockWithIo(allocator: Allocator, io: std.Io, path: []const u8, wr
 /// data file at all (only `.reader` does), so this cannot self-conflict
 /// with any lock a concurrent reader or this same process's own already-
 /// open `NativeFile` might hold.
-fn recoverCrashedWriterDataFile(allocator: Allocator, io: std.Io, path: []const u8, region: ?*shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy, defer_redo_replay: bool) !void {
+fn recoverCrashedWriterDataFile(provider: ?FileKeyProvider, allocator: Allocator, io: std.Io, path: []const u8, region: ?*shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy, defer_redo_replay: bool) !void {
     const opened = try openDataFile(io, path, .writer, true);
     const file = opened.file;
     defer file.close(io);
-    return recoverWriterFile(allocator, io, file, region, policy, defer_redo_replay);
+    if (provider) |key_provider| {
+        var raw: [header_size]u8 = undefined;
+        try readHeaderExactAt(file, io, &raw);
+        var opened_key = try ProtectedHeader.unlock(allocator, key_provider, &raw);
+        defer opened_key.cipher.deinit();
+        return recoverWriterCheckpointAndRedo(&opened_key.cipher, allocator, io, file, opened_key.header, region, policy, defer_redo_replay);
+    }
+    return recoverWriterFile(null, allocator, io, file, region, policy, defer_redo_replay);
 }
 
-fn recoverWriterFile(allocator: Allocator, io: std.Io, file: std.Io.File, region: ?*shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy, defer_redo_replay: bool) !void {
+fn recoverWriterFile(cipher: ?*const redo_log.FileCipher, allocator: Allocator, io: std.Io, file: std.Io.File, region: ?*shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy, defer_redo_replay: bool) !void {
     var header_bytes: [header_size]u8 = undefined;
     try readHeaderExactAt(file, io, &header_bytes);
-    var header = try decodeHeader(&header_bytes);
+    const header = if (cipher) |key| try ProtectedHeader.decodeWithKey(&header_bytes, key) else try decodeHeader(&header_bytes);
+    return recoverWriterCheckpointAndRedo(cipher, allocator, io, file, header, region, policy, defer_redo_replay);
+}
+
+fn recoverWriterCheckpointAndRedo(cipher: ?*const redo_log.FileCipher, allocator: Allocator, io: std.Io, file: std.Io.File, geometry: Header, region: ?*shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy, defer_redo_replay: bool) !void {
+    var header = geometry;
     const file_size = (try file.stat(io)).size;
-    header.checkpoints = loadCheckpointSlots(null, file, io, header.page_size, file_size);
-    const recovered = try recoverActiveCheckpoint(null, file, io, header, file_size, !header.protected_redo);
+    header.checkpoints = loadCheckpointSlots(cipher, file, io, header.page_size, file_size);
+    const recovered = try recoverActiveCheckpoint(cipher, file, io, header, file_size, !header.protected_redo);
     header.active_checkpoint = recovered.index;
-    // The successor keeps this flock and validates the WAL while
-    // rebuilding its own view. Admission only repairs the checkpoint.
-    if (defer_redo_replay) return;
-    if (region) |r| if (header.redo_log_capacity != 0) try recoverCrashedWriterRedoState(allocator, io, file, header, header.checkpoints[recovered.index], r, policy);
+    const r = region orelse return;
+    if (header.redo_log_capacity == 0) return;
+    if (defer_redo_replay) {
+        // A successor verifies its own WAL while retaining this lease. An
+        // interrupted encrypted seal must first settle its waiters under
+        // the barrier, before a new owner can reuse discarded sequences.
+        if (cipher == null) return;
+        if (!r.cutPending()) {
+            const tail = (try r.readAppendedTail()) orelse return;
+            if (tail.sequence <= r.sealState().sealed_sequence) return;
+        }
+    }
+    try recoverCrashedWriterRedoState(cipher, allocator, io, file, header, header.checkpoints[recovered.index], r, policy);
 }
 
 /// Rebuilds the redo watermark a crashed writer may have left stale or torn
@@ -25673,16 +25715,24 @@ fn publishSealedLogState(region: *shared_lock_region.Region, tail: shared_lock_r
     region.publishReadyLogStateForClaim(state, own_claim);
 }
 
+fn encryptedTailStart(header: Header, checkpoint: CheckpointSlot, sealed: redo_log.Frontier, tail: shared_lock_region.AppendedTail) !u64 {
+    const segment = if (checkpoint.redo_rotation) |rotation| rotation.active else 0;
+    if (tail.segment != segment or tail.salt == 0 or tail.end_offset > header.redo_log_capacity) return error.NativeRedoLogCorrupt;
+    if (sealed.sequence <= checkpoint.redo_folded_through) return 0;
+    if (sealed.segment != segment or sealed.generation != tail.salt or sealed.end_offset > tail.end_offset) return error.NativeRedoLogCorrupt;
+    return sealed.end_offset;
+}
+
 /// A dead lease holder may leave pipelined appends published but unsealed,
 /// its own or ones it adopted, with their writers still waiting. Seal what
 /// verifies past the frontier and cut the rest, under the seal lock.
-fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, caller_policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
+fn sealOrCutDeadWriterTail(cipher: ?*const redo_log.FileCipher, allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, caller_policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     // The caller verified the previous frontier under this same seal lock.
     const state = region.sealState();
     if (state.poisoned()) return error.OutcomeUnknown;
     const tail = (try region.readAppendedTail()) orelse return;
     const policy = if (tail.require_full_sync) .full_fsync else caller_policy;
-    const previous = (try NativeFile.readDurableFrontier(null, allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt;
+    const previous = (try NativeFile.readDurableFrontier(cipher, allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt;
     const sealed_through = @max(previous.frontier.sequence, checkpoint.redo_folded_through);
     if (tail.sequence <= @max(sealed_through, state.sealed_sequence)) {
         if (region.cutPending()) {
@@ -25691,9 +25741,14 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
         }
         return;
     }
-    const start = if (previous.frontier.sequence > checkpoint.redo_folded_through) previous.frontier.end_offset else 0;
+    const start = if (cipher != null)
+        try encryptedTailStart(header, checkpoint, previous.frontier, tail)
+    else if (previous.frontier.sequence > checkpoint.redo_folded_through) previous.frontier.end_offset else 0;
     if (tail.end_offset < start or tail.end_offset > header.redo_log_capacity) return error.NativeRedoLogCorrupt;
-    const outcome = try redo_log.replayBufferedPrefix(allocator, file, io, header.redoOffset() + start, tail.end_offset - start, sealed_through, tail.sequence, checkpoint.commit_sequence, null, null);
+    const outcome = if (cipher) |key|
+        try redo_log.replayEncryptedAppendedTail(allocator, file, io, try std.math.add(u64, header.redoOffset(), start), tail.end_offset - start, tail.salt, tail.sequence, sealed_through, checkpoint.commit_sequence, key)
+    else
+        try redo_log.replayBufferedPrefix(allocator, file, io, header.redoOffset() + start, tail.end_offset - start, sealed_through, tail.sequence, checkpoint.commit_sequence, null, null);
     if (outcome.valid_count != 0 and (outcome.generation != tail.salt or
         (previous.frontier.sequence > checkpoint.redo_folded_through and outcome.generation != previous.frontier.generation)))
     {
@@ -25725,7 +25780,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     errdefer region.poisonSeal(prefix);
     if (policy) |durability| try antfly_platform.filesystem.syncData(file.handle, durability) else try file.sync(io);
     prefix = @max(prefix, previous.frontier.sequence);
-    const publication = try NativeFile.redoFrontierSlots(null, header).writeNext(file, io, previous, .{
+    const publication = try NativeFile.redoFrontierSlots(cipher, header).writeNext(file, io, previous, .{
         .generation = outcome.generation orelse tail.salt,
         .sequence = valid_sequence,
         .end_offset = valid_end,
@@ -25740,7 +25795,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     region.noteSealed(valid_sequence);
 }
 
-fn recoverCrashedWriterRedoState(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
+fn recoverCrashedWriterRedoState(cipher: ?*const redo_log.FileCipher, allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     const has_tail = header.protected_redo and (try region.readAppendedTail()) != null;
     if (!has_tail and region.cutPending()) return error.RegionCorrupt;
     if (has_tail) try region.lockFrontierBarrier();
@@ -25748,17 +25803,20 @@ fn recoverCrashedWriterRedoState(allocator: Allocator, io: std.Io, file: std.Io.
     // A tail waiter can otherwise advance the frontier while its verified
     // prefix is being replayed, or observe a seal before prefix validation fails.
     if (has_tail and region.sealState().poisoned()) return error.OutcomeUnknown;
-    recoverCrashedWriterRedoPrefix(allocator, io, file, header, checkpoint, region, policy) catch |err| {
-        if (has_tail and err == error.NativeRedoLogCorrupt) region.poisonSeal(region.sealState().sealed_sequence);
+    recoverCrashedWriterRedoPrefix(cipher, allocator, io, file, header, checkpoint, region, policy) catch |err| {
+        if (has_tail) switch (err) {
+            error.NativeRedoLogCorrupt, error.InvalidEncryptedRedo, error.InvalidEncryptedRedoFrontier, error.ConflictingRedoFrontiers, error.AuthenticationFailed => region.poisonSeal(region.sealState().sealed_sequence),
+            else => {},
+        };
         return err;
     };
-    if (has_tail) try sealOrCutDeadWriterTail(allocator, io, file, header, checkpoint, region, policy);
+    if (has_tail) try sealOrCutDeadWriterTail(cipher, allocator, io, file, header, checkpoint, region, policy);
 }
 
-fn recoverCrashedWriterRedoPrefix(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
+fn recoverCrashedWriterRedoPrefix(cipher: ?*const redo_log.FileCipher, allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     const folded_through = checkpoint.redo_folded_through;
     const persisted = if (header.protected_redo)
-        (try NativeFile.readDurableFrontier(null, allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt
+        (try NativeFile.readDurableFrontier(cipher, allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt
     else
         null;
     const ceiling = if (persisted) |seal| @max(seal.frontier.sequence, checkpoint.commit_sequence) else null;
@@ -25767,7 +25825,10 @@ fn recoverCrashedWriterRedoPrefix(allocator: Allocator, io: std.Io, file: std.Io
         if (seal.frontier.end_offset == 0 or seal.frontier.end_offset > header.redo_log_capacity) return error.NativeRedoLogCorrupt;
         break :end seal.frontier.end_offset;
     } else header.redo_log_capacity;
-    const outcome = try redo_log.replayBufferedPrefix(allocator, file, io, header.redoOffset(), scan_end, folded_through, ceiling, checkpoint.commit_sequence, null, null);
+    const outcome = if (cipher) |key|
+        try verifyEncryptedRedoFrontier(allocator, file, io, header, checkpoint, key, (persisted orelse return error.NativeRedoLogCorrupt).frontier)
+    else
+        try redo_log.replayBufferedPrefix(allocator, file, io, header.redoOffset(), scan_end, folded_through, ceiling, checkpoint.commit_sequence, null, null);
     const published = region.readLogStateChecked();
     if (persisted) |seal| {
         if (seal.frontier.sequence > folded_through and
@@ -25807,6 +25868,7 @@ fn recoverCrashedWriterRedoPrefix(allocator: Allocator, io: std.Io, file: std.Io
 }
 
 const FairLockRecoveryCtx = struct {
+    provider: ?FileKeyProvider,
     allocator: Allocator,
     io: std.Io,
     wait_io: std.Io,
@@ -25824,10 +25886,16 @@ fn fairLockRecoverDeadWriter(ctx_ptr: ?*anyopaque) anyerror!void {
     // A writer admitted by the sidecar flock alone (no region slot) may be
     // writing right now; recovery must exclude it before touching the file.
     if (ctx.lease == null) ctx.lease = try plainWriterLockUntil(ctx.allocator, ctx.io, ctx.wait_io, ctx.path, ctx.deadline_ns);
-    try recoverCrashedWriterDataFile(ctx.allocator, ctx.io, ctx.path, ctx.region, null, true);
+    try recoverCrashedWriterDataFile(ctx.provider, ctx.allocator, ctx.io, ctx.path, ctx.region, null, true);
 }
 
 pub fn fairWriterLockWithIo(allocator: Allocator, io: std.Io, wait_io: std.Io, path: []const u8, deadline_ns: i96) !PathWriterLock {
+    return fairWriterLockWithProvider(allocator, io, wait_io, path, deadline_ns, null);
+}
+
+/// Recovery authenticates a dead holder's checkpoint before clearing its
+/// lease. Opening the database under the new lease verifies the durable WAL.
+pub fn fairWriterLockWithProvider(allocator: Allocator, io: std.Io, wait_io: std.Io, path: []const u8, deadline_ns: i96, provider: ?FileKeyProvider) !PathWriterLock {
     const pid = antfly_platform.process.currentId() orelse 0;
     // A read-only or otherwise uncooperative filesystem, proven
     // corruption, or exhausted liveness slots fall back to the single
@@ -25853,7 +25921,7 @@ pub fn fairWriterLockWithIo(allocator: Allocator, io: std.Io, wait_io: std.Io, p
     // attempt forever. `recovery_ctx` must outlive this call (it does:
     // both live in this function's own frame, and `acquireWriterFairBounded`
     // never retains the pointer past its own return).
-    var recovery_ctx = FairLockRecoveryCtx{ .allocator = allocator, .io = io, .wait_io = wait_io, .path = path, .deadline_ns = deadline_ns, .region = &region };
+    var recovery_ctx = FairLockRecoveryCtx{ .provider = provider, .allocator = allocator, .io = io, .wait_io = wait_io, .path = path, .deadline_ns = deadline_ns, .region = &region };
     errdefer if (recovery_ctx.lease) |*held| held.close();
     const contended = region.acquireWriterFairBounded(wait_io, pid, .{ .nanoseconds = deadline_ns }, .{ .ctx = &recovery_ctx, .run = fairLockRecoverDeadWriter }) catch |err| switch (err) {
         error.Timeout => return error.FileBusy,
@@ -25895,6 +25963,10 @@ pub fn fairWriterLockWithIo(allocator: Allocator, io: std.Io, wait_io: std.Io, p
 const stale_writer_recovery_budget_ns: i96 = 250 * std.time.ns_per_ms;
 
 pub fn tryFairWriterLockWithIo(allocator: Allocator, io: std.Io, path: []const u8) !PathWriterLock {
+    return tryFairWriterLockWithProvider(allocator, io, path, null);
+}
+
+pub fn tryFairWriterLockWithProvider(allocator: Allocator, io: std.Io, path: []const u8, provider: ?FileKeyProvider) !PathWriterLock {
     const pid = antfly_platform.process.currentId() orelse 0;
     // One budget from entry through setup and any stale-writer recovery.
     const budget_deadline_ns = std.Io.Clock.awake.now(io).nanoseconds + stale_writer_recovery_budget_ns;
@@ -25911,7 +25983,7 @@ pub fn tryFairWriterLockWithIo(allocator: Allocator, io: std.Io, path: []const u
         const stale = region.staleWriterState();
         region.close();
         if (!stale) return error.WouldBlock;
-        return fairWriterLockWithIo(allocator, io, io, path, budget_deadline_ns) catch |err| switch (err) {
+        return fairWriterLockWithProvider(allocator, io, io, path, budget_deadline_ns, provider) catch |err| switch (err) {
             error.FileBusy => error.WouldBlock,
             else => err,
         };
@@ -26394,14 +26466,18 @@ pub fn inspectWithProvider(allocator: Allocator, io: std.Io, path: []const u8, p
 fn inspectEncryptedRedo(allocator: Allocator, file: std.Io.File, io: std.Io, header: Header, cipher: *const redo_log.FileCipher) !u64 {
     if (!header.protected_redo or !header.sealed_redo_required) return error.InvalidEncryptedRedoFrontier;
     const publication = try NativeFile.readDurableFrontier(cipher, allocator, file, io, header) orelse return error.InvalidEncryptedRedoFrontier;
-    const frontier = publication.frontier;
     const slot = header.checkpoints[header.active_checkpoint];
-    if (frontier.end_offset > header.redo_log_capacity) return error.InvalidEncryptedRedoFrontier;
-    if (frontier.sequence <= slot.redo_folded_through) return slot.commit_sequence;
+    const outcome = try verifyEncryptedRedoFrontier(allocator, file, io, header, slot, cipher, publication.frontier);
+    return @max(outcome.last_sequence orelse 0, slot.commit_sequence);
+}
+
+fn verifyEncryptedRedoFrontier(allocator: Allocator, file: std.Io.File, io: std.Io, header: Header, slot: CheckpointSlot, cipher: *const redo_log.FileCipher, frontier: redo_log.Frontier) !redo_log.ReplayOutcome {
+    if (!header.protected_redo or !header.sealed_redo_required or frontier.combined or frontier.end_offset > header.redo_log_capacity) return error.InvalidEncryptedRedoFrontier;
+    if (frontier.sequence <= slot.redo_folded_through)
+        return .{ .valid_count = 0, .valid_bytes = 0, .last_sequence = slot.redo_folded_through, .generation = null, .stop_reason = .end_of_region };
     const segment = if (slot.redo_rotation) |rotation| rotation.active else 0;
     if (segment != frontier.segment) return error.InvalidEncryptedRedoFrontier;
-    _ = try redo_log.replayEncryptedPrefix(allocator, file, io, header.redoOffset(), header.redo_log_capacity, frontier, slot.redo_folded_through, slot.commit_sequence, cipher, null, null);
-    return @max(frontier.sequence, slot.commit_sequence);
+    return redo_log.replayEncryptedPrefix(allocator, file, io, header.redoOffset(), header.redo_log_capacity, frontier, slot.redo_folded_through, slot.commit_sequence, cipher, null, null);
 }
 
 pub fn isProtectedFile(prefix: []const u8) bool {
@@ -29271,14 +29347,25 @@ test "lite fair writer lock bounds every writer's wait under sustained contentio
 // via `recoverCrashedWriterDataFile`), clear the word, and acquire --
 // promptly, not only once its own deadline has fully expired.
 test "lite fair writer lock recovers promptly from a killed writer's stale lease" {
-    try exerciseDeadFairWriterRecovery(false);
+    try exerciseDeadFairWriterRecovery(false, false);
 }
 
 test "lite fair writer lock hands legacy WAL recovery to its successor" {
-    try exerciseDeadFairWriterRecovery(true);
+    try exerciseDeadFairWriterRecovery(true, false);
 }
 
-fn exerciseDeadFairWriterRecovery(legacy: bool) !void {
+test "lite encrypted dead writer hands off its lease and recovers the sealed database" {
+    try exerciseDeadFairWriterRecovery(false, true);
+}
+
+fn handoffTestKeyring(path: []const u8, encrypted: bool) !@import("../../common/secret_keyring.zig").Keyring {
+    if (encrypted) try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data =
+        \\{"active":"original","keys":[{"id":"original","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    return .{ .alloc = std.testing.allocator, .io = std.testing.io, .path = path };
+}
+
+fn exerciseDeadFairWriterRecovery(legacy: bool, encrypted: bool) !void {
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -29287,11 +29374,15 @@ fn exerciseDeadFairWriterRecovery(legacy: bool) !void {
     const path = try testPath(a, tmp, "dead-writer-recovery.aflite");
     defer a.free(path);
 
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, encrypted);
+    const provider = if (encrypted) ring.provider() else null;
     {
         var seed = if (legacy)
             try createSingleExtentRedoForTest(a, io, path, .{ .indexed_reclamation = true }, 64 * 1024)
         else
-            try NativeFile.createWithRedoLog(a, io, path, .{ .indexed_reclamation = true }, 64 * 1024);
+            try NativeFile.createWithRedoLog(a, io, path, .{ .indexed_reclamation = true, .file_key_provider = provider }, 64 * 1024);
         defer seed.close();
         try seed.beginTransaction();
         try seed.putDocument("doc", "seeded before the crash");
@@ -29346,8 +29437,11 @@ fn exerciseDeadFairWriterRecovery(legacy: bool) !void {
     var attempt: usize = 0;
     while (recovered_lease == null and attempt < 20) : (attempt += 1) {
         const attempt_deadline = std.Io.Clock.awake.now(io).nanoseconds + 200 * std.time.ns_per_ms;
-        recovered_lease = fairWriterLockWithIo(a, io, wait_io, path, attempt_deadline) catch |err| switch (err) {
-            error.FileBusy => null,
+        recovered_lease = (if (encrypted)
+            tryFairWriterLockWithProvider(a, io, path, provider)
+        else
+            fairWriterLockWithIo(a, io, wait_io, path, attempt_deadline)) catch |err| switch (err) {
+            error.FileBusy, error.WouldBlock => null,
             else => return err,
         };
     }
@@ -29362,14 +29456,14 @@ fn exerciseDeadFairWriterRecovery(legacy: bool) !void {
     try std.testing.expect(elapsed_ns < 4 * std.time.ns_per_s);
 
     {
-        var successor = try NativeFile.openWithIo(a, io, path, .{ .externally_locked = true });
+        var successor = try NativeFile.openWithIo(a, io, path, .{ .externally_locked = true, .file_key_provider = provider });
         defer successor.close();
         try expectRedoDocument(&successor, "doc", "seeded before the crash");
         try successor.beginTransaction();
         try successor.putDocument("new", "first commit after recovery");
         try successor.commitTransaction();
     }
-    const report = try inspect(a, io, path);
+    const report = try inspectWithProvider(a, io, path, provider);
     try std.testing.expect(report.valid);
 }
 
@@ -42287,7 +42381,7 @@ test "lite redo log dead-writer recovery rebuilds a torn watermark" {
     region.resetLogStateForTest();
     region.tearLogStateForTest();
     try std.testing.expect(region.readLogStateChecked() == null);
-    try recoverCrashedWriterDataFile(a, io, path, &region, null, false);
+    try recoverCrashedWriterDataFile(null, a, io, path, &region, null, false);
     const rebuilt = region.readLogStateChecked() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(expected.durable_sequence, rebuilt.durable_sequence);
     try std.testing.expectEqual(expected.durable_offset, rebuilt.durable_offset);
@@ -42424,7 +42518,7 @@ test "lite redo log dead-writer recovery keeps the published prefix past a torn 
     }
     var region = try shared_lock_region.Region.open(std.heap.page_allocator, io, path);
     defer region.close();
-    try recoverCrashedWriterDataFile(a, io, path, &region, null, false);
+    try recoverCrashedWriterDataFile(null, a, io, path, &region, null, false);
     try std.testing.expectEqual(tail, region.readLogStateChecked().?.durable_offset);
     {
         var writer = try NativeFile.openWithIo(a, io, path, .{});
@@ -42447,7 +42541,7 @@ test "lite redo log dead-writer recovery keeps the published prefix past a torn 
         const flipped: [8]u8 = @splat(0xFF);
         try data.writePositionalAll(io, &flipped, log_offset + redo_log.header_len + 8);
     }
-    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterDataFile(a, io, path, &region, null, false));
+    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterDataFile(null, a, io, path, &region, null, false));
 }
 
 // A torn publication may belong to a live writer descheduled mid-publish,
@@ -42570,7 +42664,7 @@ test "lite redo log dead-writer recovery refuses a log shorter than the publishe
     }
     var region = try shared_lock_region.Region.open(std.heap.page_allocator, io, path);
     defer region.close();
-    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterDataFile(a, io, path, &region, null, false));
+    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterDataFile(null, a, io, path, &region, null, false));
     const after = region.readLogStateChecked().?;
     try std.testing.expectEqual(published.durable_sequence, after.durable_sequence);
     try std.testing.expectEqual(published.durable_offset, after.durable_offset);
@@ -43743,8 +43837,8 @@ test "lite redo handoff replaces an unsealed deferred record despite a retained 
 }
 
 test "lite redo trusted handoff checks and applies a foreign suffix" {
-    try exerciseForeignRedoSuffix(false);
-    try exerciseForeignRedoSuffix(true);
+    try exerciseForeignRedoSuffix(false, false);
+    try exerciseForeignRedoSuffix(true, false);
 }
 
 /// Appends `key` under a lease as a pipelined commit and releases the lease
@@ -44175,7 +44269,7 @@ test "lite commit sealing: dead-writer recovery rejects damage before sealing a 
     // Recovery works from the physical checkpoint, just as a successor does.
     const slots = loadCheckpointSlots(writer.page_cipher, writer.file, io, writer.header.page_size, try writer.file.length(io));
     const cp = if (slots[0].commit_sequence >= slots[1].commit_sequence) slots[0] else slots[1];
-    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterRedoState(a, io, writer.file, writer.header, cp, region, null));
+    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterRedoState(writer.page_cipher, a, io, writer.file, writer.header, cp, region, null));
     try std.testing.expectEqual(frontier.sequence, (try sealedFrontierForTest(&writer)).sequence);
     try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(pending.sequence, pending.cut_generation));
 }
@@ -44517,7 +44611,12 @@ test "lite instances on one inode never hand out the same pages" {
     }
 }
 
-fn exerciseForeignRedoSuffix(damage: bool) !void {
+test "lite encrypted dead writer handoff authenticates a foreign process commit before resuming" {
+    try exerciseForeignRedoSuffix(false, true);
+    try exerciseForeignRedoSuffix(true, true);
+}
+
+fn exerciseForeignRedoSuffix(damage: bool, encrypted: bool) !void {
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -44525,7 +44624,11 @@ fn exerciseForeignRedoSuffix(damage: bool) !void {
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "redo-foreign-suffix.aflite");
     defer a.free(path);
-    var local = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+    const key_path = try testPath(a, tmp, "keyring");
+    defer a.free(key_path);
+    var ring = try handoffTestKeyring(key_path, encrypted);
+    const provider = if (encrypted) ring.provider() else null;
+    var local = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = provider }, 64 * 1024);
     defer local.close();
     try local.putDocument("first", "one");
     try local.putDocument("boundary", "two");
@@ -44536,7 +44639,7 @@ fn exerciseForeignRedoSuffix(damage: bool) !void {
 
     const child = std.c.fork();
     if (child == 0) {
-        var peer = NativeFile.openWithIo(a, io, path, .{}) catch std.c._exit(1);
+        var peer = NativeFile.openWithIo(a, io, path, .{ .file_key_provider = provider }) catch std.c._exit(1);
         const region = (peer.regionForInode() catch std.c._exit(1)) orelse std.c._exit(1);
         region.reclaimLivenessAfterFork() catch std.c._exit(1);
         peer.putDocument("foreign", "three") catch std.c._exit(1);
@@ -44553,7 +44656,7 @@ fn exerciseForeignRedoSuffix(damage: bool) !void {
     if (damage) {
         const zeros: [redo_log.header_len]u8 = @splat(0);
         try local.file.writePositionalAll(io, &zeros, base + tail);
-        try std.testing.expectError(error.NativeRedoLogCorrupt, local.beginTransaction());
+        try std.testing.expectError(if (encrypted) error.InvalidEncryptedRedo else error.NativeRedoLogCorrupt, local.beginTransaction());
     } else {
         try local.beginTransaction();
         try std.testing.expectEqual(foreign.end_offset, local.redo.?.writer.tail);
@@ -45532,6 +45635,142 @@ test "lite encrypted header authenticates native geometry before checkpoint reco
 
 test "lite encrypted native redo commits logical groups and verifies the cold durable cut" {
     for ([_]bool{ false, true }) |indexed| try testEncryptedNativeRedoRecovery(indexed);
+}
+
+const CrashFixtureDamage = enum { none, sealed, appended };
+
+fn stageEncryptedTailForTest(path: []const u8, provider: FileKeyProvider, damage: CrashFixtureDamage, acknowledged: u64) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // The child exits with the writer open so normal close cannot clean up.
+    var writer = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = provider });
+    const region = (try writer.regionForInode()).?;
+    try region.reclaimLivenessAfterFork();
+    writer.claimLifetimeWriterRegion(region);
+    try std.testing.expect(writer.lifetime_writer_claimed);
+    for ([_][]const u8{ "kept", "lost" }) |key| {
+        try writer.beginTransaction();
+        try writer.putDocument(key, key);
+        try writer.commitTransactionWithDurability(false, null);
+    }
+    const redo = &writer.redo.?;
+    try std.testing.expectEqual(acknowledged + 2, redo.writer.last_sequence.?);
+    try writer.publishAppendedTail(redo);
+    if (damage == .none) {
+        try std.testing.expectEqual(NativeFile.SealProgress.sealed, try writer.sealAppendedTail());
+        try std.testing.expectEqual(acknowledged + 2, (try sealedFrontierForTest(&writer)).sequence);
+        return;
+    }
+    const offset = writer.header.redoOffset() + if (damage == .sealed) @as(u64, 0) else redo.writer.last_record_start.?;
+    var raw: [redo_log.header_len]u8 = undefined;
+    try std.testing.expectEqual(raw.len, try writer.file.readPositionalAll(io, &raw, offset));
+    const header = redo_log.RecordHeader.decode(&raw);
+    const bytes = try a.alloc(u8, header.payload_len);
+    defer a.free(bytes);
+    try std.testing.expectEqual(bytes.len, try writer.file.readPositionalAll(io, bytes, offset + raw.len));
+    // A structurally valid record with a matching CRC must still authenticate.
+    bytes[bytes.len - 1] ^= 1;
+    header.sealed(bytes).encode(&raw);
+    try writer.file.writePositionalAll(io, bytes, offset + raw.len);
+    try writer.file.writePositionalAll(io, &raw, offset);
+    if (damage == .appended) {
+        try std.testing.expectError(error.InvalidEncryptedRedo, writer.sealAppendedTail());
+        try std.testing.expect(!region.sealState().poisoned());
+        try std.testing.expectEqual(acknowledged, (try sealedFrontierForTest(&writer)).sequence);
+        // Leave the cut interrupted with its old, longer tail published.
+        try region.lockFrontierBarrier();
+        defer region.unlockFrontierBarrier();
+        region.noteCut();
+    }
+}
+
+test "lite encrypted dead writer recovers authentic appended records and cuts a forged final record" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]CrashFixtureDamage{ .none, .sealed, .appended }) |damage| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "dead-writer.aflite");
+        defer a.free(path);
+        const key_path = try testPath(a, tmp, "keyring");
+        defer a.free(key_path);
+        var ring = try handoffTestKeyring(key_path, true);
+        const acknowledged = blk: {
+            var setup = try NativeFile.createWithRedoLog(a, io, path, .{ .file_key_provider = ring.provider(), .indexed_reclamation = true }, 128 * 1024);
+            defer setup.close();
+            try setup.beginTransaction();
+            try setup.putDocument("folded", "checkpoint");
+            try setup.commitTransaction();
+            try setup.checkpointRedoLog();
+            try std.testing.expectEqual(@as(u1, 1), setup.activeRedoSegment());
+            try setup.beginTransaction();
+            try setup.putDocument("sealed", "one");
+            try setup.commitTransaction();
+            break :blk (try sealedFrontierForTest(&setup)).sequence;
+        };
+        // A surviving waiter keeps the shared seal and cut state live.
+        var region = try shared_lock_region.Region.open(std.heap.page_allocator, io, path);
+        defer region.close();
+        const child = std.c.fork();
+        if (child == 0) {
+            stageEncryptedTailForTest(path, ring.provider(), damage, acknowledged) catch |err| {
+                std.debug.print("staging encrypted crash fixture failed: {s}\n", .{@errorName(err)});
+                std.c._exit(1);
+            };
+            // Exit without closing the writer or releasing its region.
+            std.c._exit(0);
+        }
+        try std.testing.expect(child > 0);
+        try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
+        {
+            // Inject failures under the same kernel flock that the fair
+            // admission callback holds while the dead holder is still marked.
+            var lease = try plainWriterLockUntil(a, io, io, path, std.Io.Clock.awake.now(io).nanoseconds + std.time.ns_per_s);
+            defer lease.close();
+            const disk = (try openDataFile(io, path, .writer, true)).file;
+            defer disk.close(io);
+            var raw: [header_size]u8 = undefined;
+            try readHeaderExactAt(disk, io, &raw);
+            var mounted = try ProtectedHeader.unlock(a, ring.provider(), &raw);
+            defer mounted.cipher.deinit();
+            const tail = (try region.readAppendedTail()).?;
+            try std.testing.expectEqual(acknowledged + 2, tail.sequence);
+            var wrong = mounted.cipher;
+            defer wrong.deinit();
+            wrong.key[0] ^= 1;
+            const state = region.sealState();
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            try std.testing.expectError(error.OutOfMemory, recoverWriterFile(&mounted.cipher, failing.allocator(), io, disk, &region, null, false));
+            try std.testing.expectEqual(state, region.sealState());
+            try std.testing.expectEqual(tail, (try region.readAppendedTail()).?);
+            try std.testing.expectError(error.AuthenticationFailed, recoverWriterFile(&wrong, a, io, disk, &region, null, false));
+            try std.testing.expectEqual(state, region.sealState());
+            try std.testing.expectEqual(tail, (try region.readAppendedTail()).?);
+        }
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+        const lease_result = fairWriterLockWithProvider(a, io, io, path, deadline, ring.provider());
+        if (damage == .sealed) {
+            try std.testing.expectError(error.AuthenticationFailed, lease_result);
+            try std.testing.expect(region.sealState().poisoned());
+            try std.testing.expectEqual(acknowledged + 2, (try region.readAppendedTail()).?.sequence);
+            continue;
+        }
+        var lease = try lease_result;
+        defer lease.close();
+        try std.testing.expectEqual(if (damage == .none) acknowledged + 2 else acknowledged + 1, region.sealState().sealed_sequence);
+        try std.testing.expect(!region.cutPending());
+        var recovered = try NativeFile.openWithIo(a, io, path, .{ .file_key_provider = ring.provider(), .externally_locked = true });
+        defer recovered.close();
+        try expectRedoDocument(&recovered, "sealed", "one");
+        try expectRedoDocument(&recovered, "kept", "kept");
+        try expectRedoDocument(&recovered, "lost", if (damage == .none) "lost" else null);
+        const sequence = recovered.durableSequence();
+        try recovered.beginTransaction();
+        try recovered.putDocument("lost", "replacement");
+        try recovered.commitTransaction();
+        try std.testing.expectEqual(sequence + 1, recovered.durableSequence());
+    }
 }
 
 fn testEncryptedNativeRedoRecovery(indexed: bool) !void {

@@ -3904,7 +3904,6 @@ pub const Store = struct {
         // of the budget, floored at 64 KiB so there is still a usable log
         // -- rather than the flat default; an unbounded (`0`) budget, the
         // common/production case, keeps the full default untouched.
-        if ((opts.file_key_provider != null or opts.generation_key != null) and use_redo_log and opts.externally_locked) return error.EncryptedLiteRedoOpenUnsupported;
         const redo_log_capacity_bytes = if (opts.no_sync)
             native.NativeFile.redoLogCapacityForBudget(opts.reclamation.max_storage_bytes)
         else
