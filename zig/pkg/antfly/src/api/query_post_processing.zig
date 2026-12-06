@@ -162,11 +162,14 @@ pub fn applyReranker(
     var documents = try RerankerDocuments.init(alloc, rerank_count);
     defer documents.deinit();
     const render_config = rerankerRenderConfig(runtime_cfg, req, io);
-    for (result.hits[0..rerank_count], 0..) |hit, i| {
+    const candidates = result.hits[0..rerank_count];
+    const slots = try alloc.alloc(usize, candidates.len);
+    defer alloc.free(slots);
+    for (candidates, 0..) |hit, i| {
         if ((i & 31) == 0) try inference_context.check();
-        try documents.render(i, doc_template, hit, render_config);
+        if (try documents.appendHit(req, cfg, doc_template, hit, render_config)) slots[documents.initialized - 1] = i;
     }
-    const content = try documents.content();
+    const content = documents.content();
 
     const dependencies: reranking_runtime.Options = .{
         .antfly_provider = runtime_cfg.antfly_provider,
@@ -183,7 +186,9 @@ pub fn applyReranker(
         },
         .execution_context = inference_context,
     };
-    const scores = if (runtime_cfg.reranker_runtime) |runtime|
+    const scores: anyerror![]f32 = if (content.texts.len == 0)
+        &.{}
+    else if (runtime_cfg.reranker_runtime) |runtime|
         runtime.rerankContentAdmitted(alloc, cfg, dependencies, req.reranker_query_text, content)
     else
         reranking_runtime.rerankContentWithOptions(
@@ -231,27 +236,51 @@ pub fn applyReranker(
     };
     defer alloc.free(owned_scores);
     try checkQueryDeadline(req);
-    if (owned_scores.len != rerank_count) return error.RerankUpstreamFailure;
+    if (owned_scores.len != documents.initialized) return error.RerankUpstreamFailure;
 
-    for (result.hits[0..rerank_count], 0..) |*hit, i| {
-        hit.score = owned_scores[i];
-    }
-    std.sort.pdq(db_mod.types.SearchHit, result.hits[0..rerank_count], {}, struct {
-        fn lessThan(_: void, a: db_mod.types.SearchHit, b: db_mod.types.SearchHit) bool {
-            const a_score = a.score orelse 0;
-            const b_score = b.score orelse 0;
-            if (a_score != b_score) return a_score > b_score;
-            return std.mem.order(u8, a.id, b.id) == .lt;
-        }
-    }.lessThan);
-
+    const candidate_count = orderRerankedHits(req, candidates, slots[0..owned_scores.len], owned_scores);
     meta.reranker = .{
         .provider = cfg.provider,
         .model = cfg.model,
         .documents_reranked = @intCast(owned_scores.len),
         .duration_ms = @intCast(@divTrunc(platform_time.monotonicNs() - rerank_start_ns, std.time.ns_per_ms)),
     };
-    return rerank_count;
+    return candidate_count;
+}
+
+fn orderRerankedHits(
+    req: db_mod.types.SearchRequest,
+    hits: []db_mod.types.SearchHit,
+    slots: []const usize,
+    scores: []const f32,
+) usize {
+    for (slots, scores) |slot, score| hits[slot].score = score;
+    // Sort through the scored slots so unscored hits retain their fused rank.
+    std.sort.pdqContext(0, slots.len, struct {
+        slots: []const usize,
+        hits: []db_mod.types.SearchHit,
+
+        pub fn lessThan(self: @This(), left: usize, right: usize) bool {
+            const a = self.hits[self.slots[left]];
+            const b = self.hits[self.slots[right]];
+            if (a.score.? != b.score.?) return a.score.? > b.score.?;
+            return std.mem.order(u8, a.id, b.id) == .lt;
+        }
+
+        pub fn swap(self: @This(), left: usize, right: usize) void {
+            std.mem.swap(db_mod.types.SearchHit, &self.hits[self.slots[left]], &self.hits[self.slots[right]]);
+        }
+    }{ .hits = hits, .slots = slots });
+
+    // Score-based pruning needs a contiguous window in the model's score
+    // domain. Unscored hits in the tail are freed by the usual paging step.
+    const pruner = req.pruner orelse return hits.len;
+    if (pruner.min_absolute_score == 0 and pruner.min_score_ratio == 0 and
+        pruner.std_dev_threshold == 0 and pruner.max_score_gap_percent == 0) return hits.len;
+    for (slots, 0..) |slot, i| {
+        if (i != slot) std.mem.swap(db_mod.types.SearchHit, &hits[i], &hits[slot]);
+    }
+    return slots.len;
 }
 
 const SearchHitPrunerAdapter = struct {
@@ -351,39 +380,58 @@ const RerankerDocuments = struct {
         self.* = undefined;
     }
 
-    /// Renders hit `index`. A hit without stored data, or one whose template
-    /// fails to render, becomes an empty document so one bad row cannot fail
-    /// the query; cancellation, deadline, and allocation failures propagate.
-    fn render(
+    fn appendHit(
         self: *RerankerDocuments,
-        index: usize,
+        req: db_mod.types.SearchRequest,
+        cfg: reranking_runtime.Config,
         doc_template: []const u8,
         hit: db_mod.types.SearchHit,
         config: template_remote.RenderConfig,
-    ) !void {
-        std.debug.assert(index == self.initialized);
-        const raw = hit.stored_data orelse {
-            self.texts[index] = try self.alloc.dupe(u8, "");
-            self.initialized += 1;
-            return;
-        };
+    ) !bool {
+        if (req.hierarchy_grouped_matches and cfg.template.len == 0 and hit.chunk_hits.len > 0) {
+            const best = hit.chunk_hits[0];
+            if (best.stored_data) |stored| {
+                var projected = try local.api_query_contract.projectHierarchyMemberSource(self.alloc, stored, best.artifact_ref, .{
+                    .fields = req.hierarchy_match_fields,
+                    .include_all_fields = req.hierarchy_match_include_all_fields,
+                });
+                defer db_mod.types.deinitJsonValue(self.alloc, &projected);
+                const raw = try std.json.Stringify.valueAlloc(self.alloc, projected, .{});
+                defer self.alloc.free(raw);
+                if (try self.render(doc_template, raw, config)) return true;
+            }
+        }
+        return self.render(doc_template, hit.stored_data orelse return false, config);
+    }
+
+    /// Append one provider input only when rendering produced text or media.
+    fn render(
+        self: *RerankerDocuments,
+        doc_template: []const u8,
+        raw: []const u8,
+        config: template_remote.RenderConfig,
+    ) !bool {
+        const index = self.initialized;
         const rendered = template_remote.renderJsonToTextWithConfig(self.alloc, doc_template, raw, config) catch |err| {
             if (isFatalRerankerRenderError(err)) return err;
-            self.texts[index] = try self.alloc.dupe(u8, "");
-            self.initialized += 1;
-            return;
+            return false;
         };
         if (!hasRenderedDirective(rendered)) {
+            if (std.mem.trim(u8, rendered, &std.ascii.whitespace).len == 0) {
+                self.alloc.free(rendered);
+                return false;
+            }
             self.texts[index] = rendered;
             self.initialized += 1;
-            return;
+            return true;
         }
         defer self.alloc.free(rendered);
         // Markers are present: split media from text and drop the error
         // directives a failed remote fetch leaves behind.
         const parts = try template_mod.textToParts(self.alloc, rendered);
+        errdefer template_mod.freeContentParts(self.alloc, parts);
         var joined: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer joined.deinit(self.alloc);
+        defer joined.deinit(self.alloc);
         var has_media = false;
         for (parts) |part| switch (part) {
             .text => |text| {
@@ -392,6 +440,10 @@ const RerankerDocuments = struct {
             },
             else => has_media = true,
         };
+        if (!has_media and std.mem.trim(u8, joined.items, &std.ascii.whitespace).len == 0) {
+            template_mod.freeContentParts(self.alloc, parts);
+            return false;
+        }
         self.texts[index] = try joined.toOwnedSlice(self.alloc);
         self.initialized += 1;
         if (has_media) {
@@ -399,16 +451,19 @@ const RerankerDocuments = struct {
         } else {
             template_mod.freeContentParts(self.alloc, parts);
         }
+        return true;
     }
 
-    fn content(self: *RerankerDocuments) !reranking_runtime.Documents {
-        std.debug.assert(self.initialized == self.texts.len);
+    fn content(self: *RerankerDocuments) reranking_runtime.Documents {
+        const texts = self.texts[0..self.initialized];
+        const owned_parts = self.owned_parts[0..self.initialized];
         var has_media = false;
-        for (self.owned_parts) |parts| if (parts != null) {
+        for (owned_parts) |parts| if (parts != null) {
             has_media = true;
         };
-        if (!has_media) return .{ .texts = self.texts };
-        for (self.parts_view, self.owned_parts, self.text_parts, self.texts) |*view, owned, *text_part, text| {
+        if (!has_media) return .{ .texts = texts };
+        const views = self.parts_view[0..self.initialized];
+        for (views, owned_parts, self.text_parts[0..self.initialized], texts) |*view, owned, *text_part, text| {
             if (owned) |parts| {
                 view.* = parts;
             } else {
@@ -416,7 +471,7 @@ const RerankerDocuments = struct {
                 view.* = @as(*const [1]template_mod.ContentPart, text_part);
             }
         }
-        return .{ .texts = self.texts, .parts = self.parts_view };
+        return .{ .texts = texts, .parts = views };
     }
 };
 
