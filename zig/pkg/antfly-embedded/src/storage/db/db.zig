@@ -101490,6 +101490,51 @@ test "db document extraction transcript segments time chunk artifacts" {
     try std.testing.expectEqual(@as(f64, 2500), last_end_ms);
 }
 
+test "db directory primary WAL protects document and relational values across reopen" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |relational| {
+        var directory = try TestDirectory.init("protected-primary-wal");
+        defer directory.cleanup();
+        const scope: [16]u8 = @splat(if (relational) 2 else 1);
+        const table_key: [32]u8 = @splat(0x4c);
+        var key = lsm_backend_mod.WalProtection.initForStore(std.testing.io, &table_key, scope);
+        defer key.deinit();
+        var primary = db_config.primary_lsm_options_default;
+        primary.wal_protection = &key;
+        primary.flush_threshold = 1 << 20;
+        const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
+        const marker = "private-primary-wal-value-8cb3";
+        {
+            var db = try DB.open(a, directory.path(), options);
+            defer db.close();
+            if (relational) {
+                const columns = [_]schema_mod.RelationalColumn{.{ .name = "value", .path = "value", .column_type = .string }};
+                try db.setSchema(.{ .version = 1, .storage_mode = .relational, .relational_columns = &columns });
+            }
+            try db.batch(.{ .writes = &.{.{ .key = "wal-secret-row", .value = "{\"value\":\"" ++ marker ++ "\"}" }} });
+            const backend = db.core.primary_store_owner.lsmBackend().?;
+            const path = try std.fs.path.join(a, &.{ backend.root_dir.?, "wal/00000000000000000001.log" });
+            defer a.free(path);
+            const raw = try backend.storage.?.readFileAlloc(a, path, 16 << 20);
+            defer a.free(raw);
+            try std.testing.expect(raw.len > 60);
+            try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, raw[4..6], .little));
+            try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+            try std.testing.expect(std.mem.indexOf(u8, raw, "wal-secret-row") == null);
+        }
+        var no_key = options;
+        no_key.primary_backend.lsm.wal_protection = null;
+        try std.testing.expectError(error.LsmWalKeyRequired, DB.open(a, directory.path(), no_key));
+        var reopened = try DB.open(a, directory.path(), options);
+        defer reopened.close();
+        const row = (try reopened.get(a, "wal-secret-row")) orelse return error.TestUnexpectedResult;
+        defer a.free(row);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(marker, parsed.value.object.get("value").?.string);
+    }
+}
+
 test "db document extraction keeps diarized speakers through reopen" {
     const alloc = std.testing.allocator;
 

@@ -40,6 +40,7 @@ const recovery_mod = @import("lsm_backend/recovery.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
 const cache_mod = @import("lsm_backend/cache.zig");
 const wal_mod = @import("lsm_backend/wal.zig");
+pub const WalProtection = wal_mod.Protection;
 const wal_trace = @import("write_amplification_trace.zig");
 const internal_keys = @import("internal_keys.zig");
 const resource_manager_mod = @import("resource_manager.zig");
@@ -484,6 +485,9 @@ pub const Options = struct {
     background_io_budget_bytes: u64 = 0,
     background_io_allow_oversized_single_job: bool = true,
     wal_enabled: bool = true,
+    /// Borrowed for this backend's lifetime. Each directory store requires
+    /// its own stable WAL scope, including when multiple stores share a DEK.
+    wal_protection: ?*const wal_mod.Protection = null,
     wal_sync_on_commit: bool = false,
     wal_segment_bytes: u64 = 64 * 1024 * 1024,
     wal_soft_limit_segments: u64 = 0,
@@ -1534,12 +1538,13 @@ pub const Backend = struct {
             allocator: Allocator,
             root_dir: []const u8,
             covered_through: u64,
+            protection: ?*const wal_mod.Protection,
         ) !void {
             // The operation updates both segment files and the checkpoint
             // index. Invalidate first so a partial failure cannot leave a
             // seemingly authoritative pre-retirement snapshot.
             self.invalidatePrimary();
-            try wal_mod.retireCoveredSegments(storage, allocator, root_dir, covered_through);
+            try wal_mod.retireCoveredSegmentsWithProtection(storage, allocator, root_dir, covered_through, protection);
         }
 
         fn reset(
@@ -1547,12 +1552,13 @@ pub const Backend = struct {
             storage: storage_io.Storage,
             allocator: Allocator,
             root_dir: []const u8,
+            protection: ?*const wal_mod.Protection,
             now_ns: u64,
         ) !void {
             // reset rewrites primary and replay indexes and removes segments.
             // Publish the known empty state only after every write succeeds.
             self.invalidateAll();
-            try wal_mod.reset(storage, allocator, root_dir);
+            try wal_mod.resetWithProtection(storage, allocator, root_dir, protection);
             self.installReset(now_ns);
         }
 
@@ -2071,6 +2077,11 @@ pub const Backend = struct {
             if (self.root_lock_state) |state| releaseProcessRootWriter(state);
             self.root_writer_registered = false;
         }
+    }
+
+    pub fn admitWalProtection(self: *Backend) !void {
+        if (self.options.wal_protection != null and !self.options.wal_enabled) return error.LsmWalDisabled;
+        try wal_mod.admitProtection(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, !self.options.backend.read_only and self.options.backend.create_if_missing);
     }
 
     pub fn prepareWalOperationLockFile(self: *Backend) !void {
@@ -4354,6 +4365,7 @@ pub const Backend = struct {
             self.allocator,
             self.root_dir.?,
             oldest_active - 1,
+            self.options.wal_protection,
         );
         // A deferred repair of a retired segment has nothing left to repair.
         if (self.wal_unrepaired_tail) |torn| if (torn.segment <= oldest_active - 1) {
@@ -6073,7 +6085,7 @@ pub const Backend = struct {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         const wal_enabled = self.options.wal_enabled and self.root_dir != null and !self.options.backend.read_only and state.entryCount() != 0;
 
-        const encoded_bytes: u64 = @intCast(wal_mod.encodedStateRecordLen(state));
+        const encoded_bytes: u64 = @intCast(wal_mod.encodedStateRecordLenWithProtection(state, self.options.wal_protection));
         if (wal_enabled) try self.prepareWalAppendForPressureLocked(encoded_bytes);
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         // Pressure relief can flush and unlock the backend. Pin/build the
@@ -6106,7 +6118,7 @@ pub const Backend = struct {
         defer wal_lock.release();
         if (self.wal_unrepaired_tail) |torn| {
             // Nothing may be appended after bytes an earlier failure left.
-            try wal_mod.repairSegmentTail(self.storage.?, self.allocator, self.root_dir.?, torn.segment, torn.valid_bytes);
+            try wal_mod.repairSegmentTailWithProtection(self.storage.?, self.allocator, self.root_dir.?, torn.segment, torn.valid_bytes, self.options.wal_protection);
             self.wal_unrepaired_tail = null;
             self.wal_retention.invalidateAll();
         }
@@ -6123,7 +6135,7 @@ pub const Backend = struct {
             self.root_dir.?,
             state,
             self.options.wal_sync_on_commit,
-            .{ .segment_bytes = self.options.wal_segment_bytes, .unrepaired_tail = &self.wal_unrepaired_tail, .proven_unwritten = &proven_unwritten },
+            .{ .protection = self.options.wal_protection, .segment_bytes = self.options.wal_segment_bytes, .unrepaired_tail = &self.wal_unrepaired_tail, .proven_unwritten = &proven_unwritten },
             self.writeStatsNowNs(),
         );
         self.noteMutableWalSegment(append_result.segment);
@@ -6176,13 +6188,14 @@ pub const Backend = struct {
                     .resource_manager = self.options.resource_manager,
                     .tracked_working_set_bytes = &self.tracked_recovery_working_set_bytes,
                     .retained_cap_bytes = self.options.recovery_scratch_retained_cap_bytes,
+                    .protection = self.options.wal_protection,
                 },
             );
             // Cut a torn tail before this writer appends anything after it;
             // otherwise the next recovery stops at the torn bytes and drops
             // every record written behind them.
             if (replayed.torn_tail) |torn| if (!self.options.backend.read_only) {
-                try wal_mod.repairSegmentTail(self.storage.?, self.allocator, self.root_dir.?, torn.segment, torn.valid_bytes);
+                try wal_mod.repairSegmentTailWithProtection(self.storage.?, self.allocator, self.root_dir.?, torn.segment, torn.valid_bytes, self.options.wal_protection);
                 self.wal_retention.invalidateAll();
             };
             break :blk replayed;
@@ -6295,6 +6308,7 @@ pub const Backend = struct {
             self.storage.?,
             self.allocator,
             self.root_dir.?,
+            self.options.wal_protection,
             self.writeStatsNowNs(),
         );
         // The reset removed every segment, torn bytes included. A deferred
@@ -11619,6 +11633,53 @@ fn implementationTests() type {
                 };
                 try std.testing.expectEqual(case.replayed, got != null);
             }
+        }
+
+        test "lsm wal protected native directory survives a crash, checkpoint and cold reopen" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const root = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+            var protection = wal_mod.Protection.initForStore(io, &(@as([32]u8, @splat(0xaa))), @splat(0xbc));
+            defer protection.deinit();
+            const options = Options{ .wal_protection = &protection, .flush_threshold = 1 << 20 };
+            const marker = "native-private-directory-wal-value";
+            {
+                var backend = try Backend.open(a, root, options);
+                defer backend.abandonAfterCrash();
+                var txn = try backend.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "protected-doc", marker);
+                try txn.commit();
+            }
+            const segment = "wal/00000000000000000001.log";
+            const bytes = try tmp.dir.readFileAlloc(io, segment, a, .limited(65536));
+            defer a.free(bytes);
+            try std.testing.expect(bytes.len > marker.len);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+            try std.testing.expect(std.mem.indexOf(u8, bytes, "protected-doc") == null);
+            try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, root, .{}));
+            protection.key[0] ^= 1;
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, options));
+            protection.key[0] ^= 1;
+            const preserved = try tmp.dir.readFileAlloc(io, segment, a, .limited(65536));
+            defer a.free(preserved);
+            try std.testing.expectEqualSlices(u8, bytes, preserved);
+            {
+                var backend = try Backend.open(a, root, options);
+                defer backend.close();
+                var read = try backend.beginRead();
+                defer read.abort();
+                try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
+            }
+            try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, root, .{}));
+            var cold = try Backend.open(a, root, options);
+            defer cold.close();
+            var read = try cold.beginRead();
+            defer read.abort();
+            try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
         }
 
         test "lsm wal writer reopen preserves an unsupported directory generation" {

@@ -128,6 +128,7 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
         try backend.prepareWalOperationLockFile();
     }
 
+    if (@hasDecl(BackendType, "admitWalProtection")) try backend.admitWalProtection();
     cleanupRecoveredRunFiles(BackendType, backend, "before_manifest", true);
 
     const loaded_manifest = blk: {
