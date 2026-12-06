@@ -186,16 +186,21 @@ const Reader = struct {
     }
 };
 const Image = struct { name: []const u8, id: u64, shard_id: u64, range_id: u64, entries: []const u8 };
-const Archive = struct {
+/// Borrows immutable entry spans from the input for the lifetime of the restore.
+pub const Archive = struct {
     arena: std.heap.ArenaAllocator,
     next_id: u64,
     images: []const Image,
-    fn deinit(self: *Archive) void {
+    pub fn deinit(self: *Archive) void {
         self.arena.deinit();
+    }
+    pub fn rootIdentity(self: *const Archive) h.db_mod.DocIdentityNamespace {
+        const root = self.images[0];
+        return .{ .table_id = root.id, .shard_id = root.shard_id, .range_id = root.range_id };
     }
 };
 
-fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
+pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     if (bytes.len < magic.len + 12 + 32 or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidBackupRequest;
     const payload = bytes[0 .. bytes.len - 32];
     var digest: [32]u8 = undefined;
@@ -238,13 +243,6 @@ fn parse(alloc: std.mem.Allocator, bytes: []const u8) !Archive {
     return .{ .arena = arena, .next_id = next_id, .images = images };
 }
 
-pub fn rootIdentity(alloc: std.mem.Allocator, bytes: []const u8) !h.db_mod.DocIdentityNamespace {
-    var archive = try parse(alloc, bytes);
-    defer archive.deinit();
-    const root = archive.images[0];
-    return .{ .table_id = root.id, .shard_id = root.shard_id, .range_id = root.range_id };
-}
-
 pub fn validate(alloc: std.mem.Allocator, bytes: []const u8) !void {
     var archive = try parse(alloc, bytes);
     defer archive.deinit();
@@ -252,9 +250,7 @@ pub fn validate(alloc: std.mem.Allocator, bytes: []const u8) !void {
 
 /// Populates all namespaces before the caller publishes the enclosing file or
 /// directory generation. The supplied root and backend remain caller-owned.
-pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, bytes: []const u8) !void {
-    var archive = try parse(alloc, bytes);
-    defer archive.deinit();
+pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: *const Archive) !void {
     for (archive.images, 0..) |image, ordinal| {
         const identity: @TypeOf(root.core.identity_namespace) = .{ .table_id = image.id, .shard_id = image.shard_id, .range_id = image.range_id };
         var reader = Reader{ .bytes = image.entries };
@@ -288,14 +284,14 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
     try root.sync(true);
 }
 
-pub fn importLite(handle: *h.Handle, bytes: []const u8) !void {
+pub fn importLite(handle: *h.Handle, archive: *const Archive) !void {
     const Populate = struct {
-        fn run(backup: []const u8, alloc: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
+        fn run(backup: *const Archive, alloc: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
             try populate(alloc, &prepared.db, &prepared.backend, prepared.db.core.path, backup);
         }
     };
     const backend = if (handle.owned_lite_backend) |*selected| selected else return error.InvalidArgument;
-    try lite_restore.importPreparedIntoLiteDb(handle.alloc, &handle.db, backend, try rootIdentity(handle.alloc, bytes), bytes, Populate.run);
+    try lite_restore.importPreparedIntoLiteDb(handle.alloc, &handle.db, backend, archive.rootIdentity(), archive, Populate.run);
     handle.embedded_catalog_loaded = false;
 }
 

@@ -598,7 +598,9 @@ An optional `tables` array includes the default table and the named selections.
 Import the result with `antfly_db_import_encrypted_file` on an empty mounted
 database. Supply a scratch directory on a protected volume for the private
 plaintext image. The importer authenticates the full archive before applying
-its normal database import checks. The destination retains its own file key.
+its normal database import checks. It verifies the inner digest and indexes the
+table boundaries once, then copies records from the mapped image into an
+unpublished generation. The destination retains its own file key.
 The embedded database archive and the single-table Lite CLI archive use
 different payload formats. Use the embedded import for a database archive.
 The offline `antfly backup verify` command authenticates either envelope.

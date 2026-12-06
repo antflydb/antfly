@@ -4401,11 +4401,12 @@ fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
         HandleRegistry.leave(slot);
         return capi.recordError(.busy, @src().fn_name ++ ": close table handles before importing a backup");
     }
-    @import("database_backup.zig").validate(handle.alloc, backup.bytes()) catch |err| return capi.mapError(err);
+    var archive = @import("database_backup.zig").parse(handle.alloc, backup.bytes()) catch |err| return capi.mapError(err);
+    defer archive.deinit();
     @import("sql_ddl.zig").invalidate(handle);
     handle.sql_commit_recovery_needed = true;
     if (handle.owned_lite_backend != null) {
-        @import("database_backup.zig").importLite(handle, backup.bytes()) catch |err| return capi.mapError(err);
+        @import("database_backup.zig").importLite(handle, &archive) catch |err| return capi.mapError(err);
     } else {
         if (!(handle.db.isPortableImportTargetEmpty(handle.alloc) catch |err| return capi.mapError(err))) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": backup import requires an empty destination database");
         const path = handle.embedded_path orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": operation requires a file-backed Lite database");
@@ -4416,7 +4417,7 @@ fn importDatabaseImage(handle: *Handle, backup: capi.Slice) capi.ErrorCode {
         // whichever generation the durable publication selected.
         handle.db.close();
         handle.db_live = false;
-        const restored = restorePortableBackupToDirectory(handle.alloc, io_impl.io(), path, backup.bytes(), true);
+        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, &archive, true);
         var opts = handle.embedded_open_options;
         opts.backend_runtime = null;
         opts.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
@@ -4696,12 +4697,7 @@ pub fn restorePortableBackupToLiteFile(
     if (!lite_backend.isAflitePath(dest_path)) return error.InvalidArgument;
     if (backup.len == 0) return error.InvalidArgument;
 
-    const Populate = struct {
-        pub fn run(context: []const u8, alloc_inner: Allocator, db: *db_mod.DB, backend: *lite_backend.Handle, _: std.Io) !void {
-            try @import("database_backup.zig").populate(alloc_inner, db, backend, db.core.path, context);
-        }
-    };
-    try restorePortableSourceToLiteFile(alloc, io, backend_runtime, dest_path, replace, backup, Populate.run, cancel);
+    try restorePortableSourceToLiteFile(alloc, io, backend_runtime, dest_path, replace, backup, null, cancel);
 }
 
 /// Restores a portable backup into a directory database at `dest_path`.
@@ -4726,6 +4722,16 @@ pub fn restorePortableBackupToDirectory(
     replace: bool,
 ) !void {
     if (backup.len == 0) return error.InvalidArgument;
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, backup, replace);
+}
+
+fn restoreDatabaseArchiveToDirectory(
+    alloc: Allocator,
+    io: std.Io,
+    dest_path: []const u8,
+    source: anytype,
+    replace: bool,
+) !void {
     const live_path = std.mem.trimEnd(u8, dest_path, "/");
     if (live_path.len == 0) return error.InvalidArgument;
     var transition = try db_mod.generation_lifecycle.beginProcessExclusiveWithIo(live_path, io);
@@ -4735,12 +4741,18 @@ pub fn restorePortableBackupToDirectory(
     try transition.reconcilePublished();
     if (capiPathExists(io, live_path) and !replace) return error.PathAlreadyExists;
 
+    // A mounted import validates before closing the target. A path restore
+    // validates here after checking admission. Both borrow one catalog.
+    const parse_here = @TypeOf(source) == []const u8;
+    var parsed = if (parse_here) try @import("database_backup.zig").parse(alloc, source) else {};
+    defer if (parse_here) parsed.deinit();
+    const archive = if (parse_here) &parsed else source;
     var staged = try transition.beginStaging();
     defer staged.deinit();
     {
-        var db = try db_mod.DB.open(alloc, staged.path(), .{ .staged_generation = &staged, .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, backup) });
+        var db = try db_mod.DB.open(alloc, staged.path(), .{ .staged_generation = &staged, .identity_namespace = archive.rootIdentity() });
         defer db.close();
-        try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), backup);
+        try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), archive);
     }
     switch (try staged.publish()) {
         .durable => {},
@@ -4813,10 +4825,12 @@ pub fn restorePortableSourceToLiteFile(
         });
         defer backend.deinit();
 
+        var archive = try @import("database_backup.zig").parse(alloc, context);
+        defer archive.deinit();
         var opts = db_mod.OpenOptions{
             .open_mode = .writer,
             .backend_runtime = backend_runtime,
-            .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, context),
+            .identity_namespace = archive.rootIdentity(),
             .prefer_existing_identity_namespace = false,
         };
         // A caller-supplied std.Io runtime may be cooperative (VoprIo) rather
@@ -4828,7 +4842,11 @@ pub fn restorePortableSourceToLiteFile(
 
         var db = try db_mod.DB.open(alloc, tmp_path, opts);
         defer db.close();
-        try populate(context, alloc, &db, &backend, io);
+        if (comptime @TypeOf(populate) == @TypeOf(null)) {
+            try @import("database_backup.zig").populate(alloc, &db, &backend, db.core.path, &archive);
+        } else {
+            try populate(context, alloc, &db, &backend, io);
+        }
     }
 
     if (cancel) |token| try token.check();
