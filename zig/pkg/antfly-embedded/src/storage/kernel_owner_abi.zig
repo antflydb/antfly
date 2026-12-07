@@ -2263,6 +2263,12 @@ pub extern fn antfly_metadata_apply_store_build_snapshot(
     request: *const MetadataApplyGroupRequest,
     out_snapshot: *OwnedBytes,
 ) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_install_quepaxa_snapshot(
+    store: ?*anyopaque,
+    request: *const MetadataApplySnapshotRequest,
+    prior: ?*const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_install_snapshot(
     store: ?*anyopaque,
     request: *const MetadataApplySnapshotRequest,

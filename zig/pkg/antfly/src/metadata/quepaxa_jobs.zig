@@ -32,6 +32,47 @@ pub const history_application_id = std.mem.readInt(u64, "AFMJOBS3", .big);
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 const owner_key = "quepaxa/job-owner-v1";
 
+// The native snapshot is followed by its authenticated cut. Appending this
+// fixed footer lets the exporter reuse the materialized snapshot allocation.
+const Snapshot = struct {
+    const magic = "AFMJSNP1";
+    const footer_size = 88;
+    index: u64,
+    prefix: [32]u8,
+    payload: []const u8,
+
+    fn tag(key: [32]u8, cut: []const u8, payload: []const u8) [32]u8 {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&key);
+        mac.update("Antfly QuePaxa metadata snapshot v1");
+        mac.update(cut);
+        mac.update(payload);
+        return mac.finalResult();
+    }
+
+    fn sealOwned(a: A, payload: []u8, group: u64, index: u64, prefix: [32]u8, key: [32]u8) ![]u8 {
+        errdefer a.free(payload);
+        const out = try a.realloc(payload, try std.math.add(usize, payload.len, footer_size));
+        const footer = out[payload.len..];
+        footer[0..8].* = magic.*;
+        std.mem.writeInt(u64, footer[8..16], group, .big);
+        std.mem.writeInt(u64, footer[16..24], index, .big);
+        footer[24..56].* = prefix;
+        footer[56..88].* = tag(key, footer[0..56], out[0..payload.len]);
+        return out;
+    }
+
+    fn open(bytes: []const u8, group: u64, key: [32]u8) !Snapshot {
+        if (bytes.len <= footer_size) return error.InvalidMetadataSnapshot;
+        const payload = bytes[0 .. bytes.len - footer_size];
+        const cut = bytes[payload.len..];
+        if (!std.mem.eql(u8, cut[0..8], magic) or std.mem.readInt(u64, cut[8..16], .big) != group) return error.InvalidMetadataSnapshot;
+        if (!std.crypto.timing_safe.eql([32]u8, tag(key, cut[0..56], payload), cut[56..88].*)) return error.InvalidMetadataSnapshot;
+        const index = std.mem.readInt(u64, cut[16..24], .big);
+        if (index == 0) return error.InvalidMetadataSnapshot;
+        return .{ .index = index, .prefix = cut[24..56].*, .payload = payload };
+    }
+};
+
 pub const Owner = struct {
     node: u64,
     generation: u64,
@@ -100,6 +141,50 @@ pub fn Group(comptime Peer: type) type {
         fn buildSnapshot(raw: *anyopaque, a: A, group: u64) ![]u8 {
             const self: *Self = @ptrCast(@alignCast(raw));
             return self.store.snapshotBuilder().buildSnapshot(a, group);
+        }
+
+        /// Capture a durable, possibly lagging cut. The storage transaction
+        /// pins the exact applied rows before we release the consensus lock.
+        pub fn exportSnapshot(self: *Self, a: A) ![]u8 {
+            const cfg = self.peer.log.config;
+            if (cfg.application != history_application_id) return error.WrongJobApplication;
+            const cut = blk: {
+                try self.peer.mutex.lock(self.peer.io);
+                defer self.peer.mutex.unlock(self.peer.io);
+                const index = try self.appliedIndex(cfg.group);
+                if (index == 0) return error.MissingMetadataSnapshot;
+                const prefix = try self.peer.log.prefixHash(index);
+                const source = try self.store.snapshotBuilder().prepareSnapshot(cfg.group, index) orelse return error.MissingMetadataSnapshot;
+                break :blk .{ .index = index, .prefix = prefix, .source = source };
+            };
+            defer cut.source.deinit();
+            const result = try cut.source.materialize(a);
+            const payload = switch (result) {
+                .bytes => |bytes| bytes,
+                .artifact => |artifact| blk: {
+                    defer artifact.deinit();
+                    break :blk try artifact.readAll(a);
+                },
+            };
+            return Snapshot.sealOwned(a, payload, cfg.group, cut.index, cut.prefix, cfg.peerKey(self.peer.config.key));
+        }
+
+        /// Restore application state against an independently recovered local
+        /// log. Normal quorum barriers still run before subsequent work.
+        pub fn installSnapshot(self: *Self, bytes: []const u8) !void {
+            const cfg = self.peer.log.config;
+            if (cfg.application != history_application_id) return error.WrongJobApplication;
+            const snapshot = try Snapshot.open(bytes, cfg.group, cfg.peerKey(self.peer.config.key));
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            const prior = blk: {
+                try self.peer.mutex.lock(self.peer.io);
+                defer self.peer.mutex.unlock(self.peer.io);
+                if (!std.meta.eql(snapshot.prefix, try self.peer.log.prefixHash(snapshot.index))) return error.WrongApplicationHistory;
+                const applied = try self.appliedIndex(cfg.group);
+                break :blk if (applied == 0) null else try self.peer.log.prefixHash(applied);
+            };
+            try self.store.installQuePaxaSnapshot(self.peer.alloc, cfg.group, snapshot.index, snapshot.payload, prior, snapshot.prefix);
         }
 
         fn readPrefix(self: *Self) !u64 {

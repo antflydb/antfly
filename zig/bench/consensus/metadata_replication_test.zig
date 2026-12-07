@@ -312,6 +312,8 @@ test "QuePaxa HTTP metadata equal generations in different incarnations reject a
     // Even before a worker acquires a token, reject a cross-wired projection.
     try std.testing.expectError(error.WrongApplicationHistory, Group.init(&old.peers[0], &fresh_store));
     try std.testing.expectError(error.WrongApplicationHistory, Group.init(&fresh.peers[0], &old_store));
+    const foreign_snapshot = try one.exportSnapshot(work);
+    try std.testing.expectError(error.WrongApplicationHistory, two.installSnapshot(foreign_snapshot));
     const original = try one.workAuthority().acquire();
     const replacement = try two.workAuthority().acquire();
     const key = "documents/agents:research:same";
@@ -402,4 +404,88 @@ test "QuePaxa HTTP metadata legacy and history checkpoints require matching appl
     try std.testing.expectEqual(null, try fresh_store.getJobState(a, group, key));
     const authority = fresh.workAuthority();
     try std.testing.expect(try authority.publish(try authority.acquire(), key, null, value));
+}
+
+test "QuePaxa HTTP metadata snapshot restores an authenticated cut and fences its superseded worker" {
+    const jobs = antfly.metadata.quepaxa_jobs;
+    const Group = jobs.Group(@import("http_cluster.zig").Group);
+    const id = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(id, jobs.history_application_id);
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const donor_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/donor", .{cluster.dir.sub_path});
+    const successor_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/successor", .{cluster.dir.sub_path});
+    const restored_path = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/restored", .{cluster.dir.sub_path});
+    var donor_store = try MetadataStore.init(a, .{ .root_dir = donor_path });
+    defer donor_store.deinit();
+    var donor = try Group.init(&cluster.peers[0], &donor_store);
+    try donor.provisionIncarnation("00000000000000000000000000000001".*);
+    _ = try donor.claim(0);
+    const worker = try donor.workAuthority().acquire();
+    const key = "documents/agents:research:restore";
+    const queued = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const done = "{\"owner\":\"alice\",\"state\":\"succeeded\"}";
+    try std.testing.expect(try donor.workAuthority().publish(worker, key, null, queued));
+    const cut = (try donor_store.latestCheckpoint(id)).?;
+    const snapshot = try donor.exportSnapshot(a);
+    defer a.free(snapshot);
+    for (1..cut.commit_index + 1) |index| try cluster.peers[0].announce(2, index);
+
+    cluster.stop(0);
+    var next_store = try MetadataStore.init(a, .{ .root_dir = successor_path });
+    defer next_store.deinit();
+    var next = try Group.init(&cluster.peers[1], &next_store);
+    const handoff = try next.claim(worker.generation);
+    const digest = antfly.metadata.job_state.digest(queued);
+    try std.testing.expect(try next.workAuthority().publish(try next.workAuthority().acquire(), key, &digest, done));
+    {
+        var store = try MetadataStore.init(a, .{ .root_dir = restored_path });
+        defer store.deinit();
+        var receiver = try Group.init(&cluster.peers[0], &store);
+        for ([_]usize{ 0, snapshot.len - 33, snapshot.len - 1 }) |offset| {
+            snapshot[offset] ^= 1;
+            try std.testing.expectError(error.InvalidMetadataSnapshot, receiver.installSnapshot(snapshot));
+            snapshot[offset] ^= 1;
+        }
+        try std.testing.expectEqual(null, try store.latestCheckpoint(id));
+        try receiver.installSnapshot(snapshot);
+        try receiver.installSnapshot(snapshot);
+        const restored = (try store.latestCheckpoint(id)).?;
+        try std.testing.expectEqual(.snapshot, restored.input_kind);
+        try std.testing.expectEqual(cut.commit_index, restored.commit_index);
+        try std.testing.expectEqual(cut.quepaxa_prefix.?, restored.quepaxa_prefix.?);
+        try std.testing.expectEqualStrings(queued, (try store.getJobState(tmp, id, key)).?);
+        try std.testing.expectEqual(1, try store.getJobOwnerCount(tmp, id, "alice"));
+    }
+    try cluster.recover(0);
+    var store = try MetadataStore.init(a, .{ .root_dir = restored_path });
+    defer store.deinit();
+    var receiver = try Group.init(&cluster.peers[0], &store);
+    // The restored voter is the paused worker's own node. Its on-disk row
+    // and assignment still match. Publication itself must discover the cut.
+    try std.testing.expectEqual(worker.node, receiver.peer.log.config.node);
+    try std.testing.expectError(error.NotLeader, receiver.workAuthority().publish(worker, key, &digest, done));
+    try std.testing.expectEqual(handoff, (try receiver.owner()).?);
+    const mine = try receiver.claim(handoff.generation);
+    try std.testing.expectEqual(worker.node, mine.node);
+    try std.testing.expect(mine.generation > handoff.generation);
+    try std.testing.expectError(error.NotLeader, receiver.workAuthority().publish(worker, key, &digest, done));
+    // Replaying the installation receipt after the WAL suffix applied must
+    // leave the current row, owner quota and worker generation in place.
+    try receiver.installSnapshot(snapshot);
+    try std.testing.expectEqual(mine, (try receiver.owner()).?);
+    try std.testing.expectEqualStrings(done, (try receiver.persistence().get(tmp, key)).?);
+    try std.testing.expectEqual(0, try store.getJobOwnerCount(tmp, id, "alice"));
+
+    // Advance an existing, lagging projection, then refuse a different older
+    // snapshot even though it is authentic and its WAL prefix still exists.
+    const latest = try receiver.exportSnapshot(a);
+    defer a.free(latest);
+    try donor.installSnapshot(latest);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, donor.installSnapshot(snapshot));
+    try std.testing.expectEqual(mine, (try donor.owner()).?);
+    try std.testing.expectEqualStrings(done, (try donor.persistence().get(tmp, key)).?);
 }

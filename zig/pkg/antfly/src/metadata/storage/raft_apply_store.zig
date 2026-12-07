@@ -5664,6 +5664,12 @@ fn encodeMetadataCheckpoint(value: AppliedMetadataCheckpoint) [checkpoint_encode
     return bytes;
 }
 
+fn encodeBoundMetadataCheckpoint(checkpoint: AppliedMetadataCheckpoint) [checkpoint_encoded_len + 32]u8 {
+    var bytes = encodeMetadataCheckpoint(checkpoint) ++ checkpoint.quepaxa_prefix.?;
+    bytes[16] = if (checkpoint.input_kind == .snapshot) 3 else 2;
+    return bytes;
+}
+
 test "initial child root receipt requires enrollment current reporter and exact live placement" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -13373,7 +13379,11 @@ fn decodeMetadataCheckpoint(bytes: []const u8) !AppliedMetadataCheckpoint {
     if (bytes.len < checkpoint_encoded_len) return error.InvalidMetadataApplyBatch;
     const prefix: ?[32]u8 = switch (bytes[16]) {
         1 => if (bytes.len == checkpoint_encoded_len) null else return error.InvalidMetadataApplyBatch,
-        2 => if (bytes.len == checkpoint_encoded_len + 32 and bytes[17] == 0) bytes[checkpoint_encoded_len..][0..32].* else return error.InvalidMetadataApplyBatch,
+        2, 3 => blk: {
+            const expected_kind: @FieldType(AppliedMetadataCheckpoint, "input_kind") = if (bytes[16] == 2) .committed_entries else .snapshot;
+            if (bytes.len != checkpoint_encoded_len + 32 or bytes[17] != @backingInt(expected_kind)) return error.InvalidMetadataApplyBatch;
+            break :blk bytes[checkpoint_encoded_len..][0..32].*;
+        },
         else => return error.InvalidMetadataApplyBatch,
     };
     return .{ .commit_index = index, .input_kind = switch (bytes[17]) {
@@ -37934,7 +37944,26 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
     ) !void {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
-        const install_cut = try MetadataSnapshotInstallCut.of(commit_index, encoded);
+        try self.installMetadataSnapshot(alloc, group_id, commit_index, encoded, null);
+    }
+
+    const SnapshotHistory = struct { prior: ?[32]u8, next: [32]u8 };
+
+    /// The host has authenticated the snapshot and checked its prefix against
+    /// the local WAL. Fence a concurrent projection change in the owner too.
+    pub fn installQuePaxaSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, bytes: []const u8, prior: ?[32]u8, next: [32]u8) !void {
+        return self.installMetadataSnapshot(alloc, group_id, index, bytes, .{ .prior = prior, .next = next });
+    }
+
+    fn installMetadataSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, commit_index: u64, encoded: []const u8, history: ?SnapshotHistory) !void {
+        var install_cut = try MetadataSnapshotInstallCut.of(commit_index, encoded);
+        if (history) |h| {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("Antfly QuePaxa metadata snapshot receipt v1");
+            hash.update(&h.next);
+            hash.update(&install_cut.digest);
+            hash.final(&install_cut.digest);
+        }
         const io = self.io_impl.io();
         {
             // An exact retry needs two point reads, no decoding, source scan,
@@ -37943,7 +37972,7 @@ pub const RaftApplyStore = struct {
             defer self.apply_mutex.unlock(io);
             var read = try self.store.beginReadTxn();
             defer read.abort();
-            if (try snapshotInstallAlreadyAppliedTxn(&read, group_id, install_cut)) return;
+            if (try snapshotInstallAlreadyAppliedTxn(&read, group_id, install_cut, history)) return;
         }
         const rows = try decodeMetadataSnapshotAlloc(alloc, encoded);
         defer freeMetadataSnapshotRows(alloc, rows);
@@ -37982,7 +38011,8 @@ pub const RaftApplyStore = struct {
             break :blk try relationSourceCutTxn(alloc, &read, group_id, incoming_source);
         };
 
-        const checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .snapshot, encoded);
+        var checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .snapshot, encoded);
+        if (history) |h| checkpoint.quepaxa_prefix = h.next;
         self.apply_mutex.lockUncancelable(io);
         defer self.apply_mutex.unlock(io);
         try self.checkpoints.ensureUnusedCapacity(self.alloc, 1);
@@ -37992,7 +38022,7 @@ pub const RaftApplyStore = struct {
             var read_txn = try self.store.beginReadTxn();
             defer read_txn.abort();
             // Preparation ran off-lock. Another install/apply may have won.
-            if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut)) return;
+            if (try snapshotInstallAlreadyAppliedTxn(&read_txn, group_id, install_cut, history)) return;
             if (try stagingGet(&read_txn, source_key)) |bytes| {
                 const revision = incoming_source orelse return error.InvalidMetadataSnapshot;
                 if (revision < try relation_reconciliation.sourceRevision(bytes)) return error.InvalidMetadataSnapshot;
@@ -38038,7 +38068,6 @@ pub const RaftApplyStore = struct {
         };
         defer freeMetadataSnapshotRows(alloc, derived_existing);
 
-        const watermark = encodeMetadataCheckpoint(checkpoint);
         var watermark_key_buf: [128]u8 = undefined;
         const watermark_key = try keyForGroup(&watermark_key_buf, group_id);
 
@@ -38059,7 +38088,9 @@ pub const RaftApplyStore = struct {
                 };
             }
             for (rows) |row| try txn.put(row.key, row.value);
-            try txn.put(watermark_key, &watermark);
+            if (history != null) {
+                try txn.put(watermark_key, &encodeBoundMetadataCheckpoint(checkpoint));
+            } else try txn.put(watermark_key, &encodeMetadataCheckpoint(checkpoint));
             try txn.put(receipt_key, &receipt);
             _ = try self.ensureDerivedCatalogIndexesTxn(&txn, group_id);
             try self.commitUntrackedRelationTxn(&txn);
@@ -38402,12 +38433,9 @@ pub const RaftApplyStore = struct {
         var outcome_guard = ApplyOutcomeGuard.init(&self.active_outcome, &outcome);
         defer outcome_guard.deinit();
 
-        const header = encodeMetadataCheckpoint(checkpoint);
-        if (history) |h| {
-            var encoded = header ++ h.next;
-            encoded[16] = 2;
-            try txn.put(key, &encoded);
-        } else try txn.put(key, &header);
+        if (history != null) {
+            try txn.put(key, &encodeBoundMetadataCheckpoint(checkpoint));
+        } else try txn.put(key, &encodeMetadataCheckpoint(checkpoint));
         var proof_neutral = false;
         var authored_rejection: ?anyerror = null;
         {
@@ -38511,9 +38539,11 @@ pub const RaftApplyStore = struct {
         return std.fmt.bufPrint(buf, "\x00\x00__metadata__:metadata_snapshot_install:{d}", .{group_id});
     }
 
-    fn snapshotInstallAlreadyAppliedTxn(txn: *docstore.DocStore.Txn, group: u64, expected: MetadataSnapshotInstallCut) !bool {
-        const applied = try durableAppliedIndexTxn(txn, group);
+    fn snapshotInstallAlreadyAppliedTxn(txn: *docstore.DocStore.Txn, group: u64, expected: MetadataSnapshotInstallCut, history: ?SnapshotHistory) !bool {
         var buf: [128]u8 = undefined;
+        const previous = if (try stagingGet(txn, try keyForGroup(&buf, group))) |bytes| try decodeMetadataCheckpoint(bytes) else null;
+        const applied = if (previous) |cp| cp.commit_index else 0;
+        if (previous) |cp| if ((history != null) != (cp.quepaxa_prefix != null)) return error.WrongApplicationHistory;
         if (try stagingGet(txn, try snapshotInstallKeyForGroup(&buf, group))) |bytes| {
             const prior = try MetadataSnapshotInstallCut.decode(bytes);
             if (prior.index > applied) return error.InvalidMetadataSnapshot;
@@ -38525,6 +38555,7 @@ pub const RaftApplyStore = struct {
         // Never roll back a later committed prefix. An equal index without an
         // installation receipt cannot authenticate a different snapshot cut.
         if (applied >= expected.index) return error.InvalidMetadataSnapshot;
+        if (history) |h| if (!std.meta.eql(h.prior, if (previous) |cp| cp.quepaxa_prefix else null)) return error.WrongApplicationHistory;
         return false;
     }
 

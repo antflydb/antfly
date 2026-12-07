@@ -121,6 +121,8 @@ test "QuePaxa metadata history survives a linked owner restart" {
     defer a.free(command);
     const batch = try sm.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .data = command }});
     defer a.free(batch);
+    const destination = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/restored-jobs", .{dir.sub_path});
+    defer a.free(destination);
     const prefix = @import("metadata/job_state.zig").digest(batch);
     for (0..2) |pass| {
         var store = try Store.init(a, .{ .root_dir = root });
@@ -136,6 +138,18 @@ test "QuePaxa metadata history survives a linked owner restart" {
         const persisted = (try store.getJobState(a, group, key)).?;
         defer a.free(persisted);
         try std.testing.expectEqualStrings(row, persisted);
+        var restored = try Store.init(a, .{ .root_dir = destination });
+        defer restored.deinit();
+        const snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+        defer a.free(snapshot);
+        try restored.installQuePaxaSnapshot(a, group, 1, snapshot, null, prefix);
+        const cut = (try restored.latestCheckpoint(group)).?;
+        try std.testing.expectEqual(.snapshot, cut.input_kind);
+        try std.testing.expectEqual(prefix, cut.quepaxa_prefix.?);
+        try std.testing.expectError(error.WrongApplicationHistory, restored.snapshotBuilder().installSnapshot(a, group, 1, snapshot));
+        const restored_row = (try restored.getJobState(a, group, key)).?;
+        defer a.free(restored_row);
+        try std.testing.expectEqualStrings(row, restored_row);
     }
 }
 

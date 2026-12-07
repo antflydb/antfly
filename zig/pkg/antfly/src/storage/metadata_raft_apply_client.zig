@@ -167,6 +167,14 @@ pub const RaftApplyStore = struct {
         return try alloc.dupe(u8, response.slice());
     }
 
+    pub fn installQuePaxaSnapshot(self: *RaftApplyStore, _: std.mem.Allocator, group: u64, index: u64, bytes: []const u8, prior: ?[32]u8, next: [32]u8) !void {
+        try statusToError(abi.antfly_metadata_apply_store_install_quepaxa_snapshot(self.handle, &.{
+            .group_id = group,
+            .commit_index = index,
+            .snapshot = .fromSlice(bytes),
+        }, if (prior) |*p| p else null, &next));
+    }
+
     fn installSnapshot(
         ptr: *anyopaque,
         _: std.mem.Allocator,

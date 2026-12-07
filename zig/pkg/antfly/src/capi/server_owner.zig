@@ -1962,6 +1962,18 @@ pub fn metadataApplyStoreBuildSnapshot(
     return .ok;
 }
 
+pub fn metadataApplyStoreInstallQuePaxaSnapshot(
+    store_ptr: ?*anyopaque,
+    request: *const kernel_owner_abi.MetadataApplySnapshotRequest,
+    prior: ?*const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) kernel_owner_abi.Status {
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const handle = asMetadataApplyStore(store_ptr) orelse return .invalid_argument;
+    handle.store.installQuePaxaSnapshot(handle.alloc, request.group_id, request.commit_index, request.snapshot.slice(), if (prior) |p| p.* else null, next.*) catch |err| return storageOwnerStatusFromError(err);
+    return .ok;
+}
+
 pub fn metadataApplyStoreInstallSnapshot(
     store_ptr: ?*anyopaque,
     request: *const kernel_owner_abi.MetadataApplySnapshotRequest,
