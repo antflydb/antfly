@@ -242,7 +242,14 @@ def query_one(client):
 
 
 def run_open_loop(
-    workers, clients, queries, interval_ms, capacity, pressure=None, offering=None
+    workers,
+    clients,
+    queries,
+    interval_ms,
+    capacity,
+    pressure=None,
+    offering=None,
+    execute=query_one,
 ):
     """Offer queries independently of replies. One worker owns each connection."""
     pending = deque()
@@ -273,7 +280,7 @@ def run_open_loop(
             if pressure is not None:
                 pressure.start_query()
             try:
-                query_one(client)
+                execute(client)
             except psycopg.Error as exc:
                 if exc.sqlstate not in {"53300", "57014"}:
                     raise
@@ -426,37 +433,39 @@ def complete_under_pressure(workers, held, peer, active, args):
         }
 
 
+def principal_clients(server, stack, user, count):
+    response = requests.post(
+        server.url + "/auth/v1/users/" + user,
+        auth=("admin", harness.AUTH_BOOTSTRAP_PASSWORD),
+        json={"password": "density-test-only", "initial_policies": []},
+        timeout=10,
+    )
+    response.raise_for_status()
+    return [
+        stack.enter_context(
+            psycopg.connect(
+                host=server.host,
+                port=server.pgwire_port,
+                dbname="default",
+                user=user,
+                password="density-test-only",
+                autocommit=True,
+                sslmode="disable",
+                connect_timeout=5,
+            )
+        )
+        for _ in range(count)
+    ]
+
+
 def measure_two_tenants(server, args):
     """A holds all slots and fills the queue before B starts offering queries."""
     with ExitStack() as stack:
-
-        def clients(user, count):
-            response = requests.post(
-                server.url + "/auth/v1/users/" + user,
-                auth=("admin", harness.AUTH_BOOTSTRAP_PASSWORD),
-                json={"password": "density-test-only", "initial_policies": []},
-                timeout=10,
-            )
-            response.raise_for_status()
-            return [
-                stack.enter_context(
-                    psycopg.connect(
-                        host=server.host,
-                        port=server.pgwire_port,
-                        dbname="default",
-                        user=user,
-                        password="density-test-only",
-                        autocommit=True,
-                        sslmode="disable",
-                        connect_timeout=5,
-                    )
-                )
-                for _ in range(count)
-            ]
-
-        tenant_a = clients("density_a", args.slots + args.active)
+        tenant_a = principal_clients(
+            server, stack, "density_a", args.slots + args.active
+        )
         owners, waiters = tenant_a[: args.slots], tenant_a[args.slots :]
-        (tenant_b,) = clients("density_b", 1)
+        (tenant_b,) = principal_clients(server, stack, "density_b", 1)
         query_one(tenant_b)
         with ThreadPoolExecutor(len(waiters) + 2) as workers:
 
