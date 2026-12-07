@@ -24898,6 +24898,10 @@ pub const RaftApplyStore = struct {
     /// storage generation. Only an encrypted primary in initial placement is
     /// eligible until migration and relocation can transfer field ownership.
     fn applyManagedTableFileTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
+        return self.checkManagedTableFileTxn(txn, group_id, bytes, false);
+    }
+
+    fn checkManagedTableFileTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8, observe: bool) !void {
         _ = try self.requireTopologyActivationTxn(txn, group_id, topology_protocol.managed_table_file_version);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -24915,6 +24919,11 @@ pub const RaftApplyStore = struct {
             !std.mem.eql(u8, &store.replica_root_public_key, &plan.identity.public_key)) return error.StoreRootEnrollmentChanged;
         const registration = (try stagingGet(txn, try store_root_enrollment.key(&buf, group_id, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
         const table_id = plan.group.namespace.table_id;
+        if (try stagingGet(txn, try managed_birth.keyForTable(&buf, group_id, table_id))) |stored| {
+            var birth = try managed_birth.checked(a, stored);
+            defer birth.deinit();
+            try birth.value.requireReplicaPolicy(a, group_id, plan.group.metadata_incarnation, table_id, plan.primary_policy, plan.policy_id, plan.policy_digest);
+        }
         const table = (try self.getTableTxn(a, txn, group_id, table_id)) orelse return error.StoreRootEnrollmentChanged;
         const primary = table.storage.primary_key_policy_id orelse return error.StoreRootEnrollmentChanged;
         if (!std.mem.eql(u8, &primary.bytes, &plan.primary_policy) or table.storage.engine != .local or table.storage_migration != null or table.routing_storage_binding != null or
@@ -24939,6 +24948,11 @@ pub const RaftApplyStore = struct {
             if (runtime.group_id != range.group_id or runtime.table_id != table_id or runtime.store_id != store.store_id or runtime.node_id != store.node_id) return error.StoreRootEnrollmentChanged;
             current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
         }
+        if (observe and command == .acknowledge) {
+            const installed = try managed_file.requireInstalled(a, txn, plan, current, registration);
+            if (!std.meta.eql(installed, command.acknowledge.installed)) return error.MetadataMutationOutcomeUnknown;
+            return;
+        }
         try managed_file.apply(a, txn, command, current, registration);
     }
 
@@ -24956,13 +24970,11 @@ pub const RaftApplyStore = struct {
         defer txn.abort();
         const plan = command.plan();
         if (plan.group.metadata_group_id != group_id) return error.StoreRootEnrollmentChanged;
-        if (control == .observe) {
+        if (control == .observe and command == .reserve) {
             const entry = (try managed_file.read(a, &txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
             defer entry.deinit();
-            if (command == .acknowledge and (entry.value.installed == null or !std.meta.eql(entry.value.installed.?, command.acknowledge.installed)))
-                return error.MetadataMutationOutcomeUnknown;
         }
-        try self.applyManagedTableFileTxn(&txn, group_id, bytes);
+        try self.checkManagedTableFileTxn(&txn, group_id, bytes, control == .observe);
         return std.json.Stringify.valueAlloc(a, managed_file.Status{ .file_id = plan.expected.file_id, .phase = if (command == .acknowledge) .installed else .reserved }, .{});
     }
 
@@ -62734,10 +62746,23 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
                 @import("../schema_reader_wire.zig").requiresSqlSubscriptionApplyState(row.value)))
             required_version = @max(required_version, topology_protocol.sql_subscription_apply_version);
         if (std.mem.startsWith(u8, row.key, managed_file_prefix)) {
-            const identity = managed_file.validateStored(alloc, group_id, row.key, row.value) catch |err| switch (err) {
+            const plan = managed_file.validateStored(alloc, group_id, row.key, row.value) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidMetadataSnapshot,
             };
+            const identity = plan.identity;
+            const table_id = plan.group.namespace.table_id;
+            if (values.get(try managed_birth.keyForTable(&buf, group_id, table_id))) |raw_pending| {
+                var pending = managed_birth.checked(alloc, raw_pending) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidMetadataSnapshot,
+                };
+                defer pending.deinit();
+                pending.value.requireReplicaPolicy(alloc, group_id, identity.metadata_incarnation, table_id, plan.primary_policy, plan.policy_id, plan.policy_digest) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return error.InvalidMetadataSnapshot,
+                };
+            }
             const raw_cluster = values.get(try metadataIncarnationKeyForGroup(&buf, group_id)) orelse return error.InvalidMetadataSnapshot;
             const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
             if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidMetadataSnapshot;
@@ -67790,6 +67815,11 @@ test "managed table file journal fences metadata voters, encrypted placements, s
         try values.put(scratch, address, row.value);
     }
     try validateSchemaReaderSnapshotCut(a, group, &rows, &values, null);
+    var pending_buf: [128]u8 = undefined;
+    const pending_key = try managed_birth.keyForTable(&pending_buf, group, plan.group.namespace.table_id);
+    try values.put(scratch, pending_key, "{}");
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+    _ = values.remove(pending_key);
     _ = values.remove(addrs[1]);
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
     try values.put(scratch, addrs[1], rows[1].value);

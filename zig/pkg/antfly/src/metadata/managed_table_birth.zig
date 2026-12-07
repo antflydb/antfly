@@ -84,6 +84,15 @@ pub const Pending = struct {
         _ = try self.definition.validate(a);
     }
 
+    /// Each physical enrollment must use the exact policy and primary
+    /// wrapping authority recorded before the hidden relation was allocated.
+    pub fn requireReplicaPolicy(self: Pending, a: A, group: u64, cluster: incarnation.MetadataClusterIncarnation, table: u64, primary: [16]u8, policy_id: [16]u8, digest: [32]u8) !void {
+        if (self.group != group or !std.mem.eql(u8, &self.cluster, &cluster) or
+            self.definition.policy.table_id != table or !std.mem.eql(u8, &self.primary_policy, &primary) or
+            !std.mem.eql(u8, &self.definition.policy.id, &policy_id) or
+            !std.crypto.timing_safe.eql([32]u8, try self.definition.digest(a), digest)) return error.StoreRootEnrollmentChanged;
+    }
+
     pub fn owner(self: Pending, a: A) !names.Owner {
         return .{ .table_id = self.definition.policy.table_id, .schema_version = 1, .schema_digest = try self.definition.digest(a), .publication_id = self.definition.policy.id, .kind = .table, .phase = .reserved };
     }
@@ -179,6 +188,11 @@ test "managed table birth binds hidden owner to catalog identity and policy epoc
     const owner = try pending.owner(a);
     try std.testing.expectEqual(names.Phase.reserved, owner.phase);
     try std.testing.expectEqual(request.policy_id, owner.publication_id);
+    try pending.requireReplicaPolicy(a, pending.group, pending.cluster, owner.table_id, pending.primary_policy, owner.publication_id, owner.schema_digest);
+    var wrong_digest = owner.schema_digest;
+    wrong_digest[0] ^= 1;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, pending.requireReplicaPolicy(a, pending.group, pending.cluster, owner.table_id, pending.primary_policy, owner.publication_id, wrong_digest));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, pending.requireReplicaPolicy(a, pending.group, pending.cluster, owner.table_id, @splat(9), owner.publication_id, owner.schema_digest));
     try std.testing.expectEqual(@as(u64, 9), pending.definition.policy.catalog_epoch);
     try std.testing.expectEqualStrings("table:41", pending.definition.policy.proof_binding.?.physical_name);
     const bytes = try std.json.Stringify.valueAlloc(a, pending, .{});

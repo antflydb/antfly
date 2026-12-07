@@ -3103,6 +3103,14 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.fkInitialRetirementTicketPageJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .prepare_managed_table_reservation => |input| {
+                    const value = handle.store.prepareManagedTableReservation(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .managed_table_reservation_control => |input| {
+                    handle.store.managedTableReservationControl(group_id, input.bytes, input.observe) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, true);
+                },
                 .managed_table_file => |input| {
                     const value = handle.store.managedTableFileControlJson(a, group_id, input) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
@@ -10482,4 +10490,61 @@ pub fn storageOwnerPipelineMetricsJson(context: ?*anyopaque, version: u32, out_j
     const bytes = std.json.Stringify.valueAlloc(std.heap.c_allocator, snapshot, .{}) catch |err| return kernel_error_identity.statusFromError(err);
     out_json.* = .{ .ptr = bytes.ptr, .len = bytes.len };
     return .ok;
+}
+
+test "managed table reservation crosses the storage owner JSON projection" {
+    const a = std.testing.allocator;
+    const contract = @import("../metadata/storage/raft_apply_contract.zig");
+    const topology = @import("../metadata/topology_protocol.zig");
+    const birth = @import("../metadata/managed_table_birth.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/managed-table-projection", .{tmp.sub_path});
+    defer a.free(path);
+    var handle: ?*anyopaque = null;
+    try std.testing.expectEqual(.ok, metadataApplyStoreOpen(&.{ .root_dir = .fromSlice(path) }, &handle));
+    defer metadataApplyStoreClose(handle);
+    const store = &asMetadataApplyStore(handle).?.store;
+    const group: u64 = 1;
+    const cluster: [32]u8 = @splat('7');
+    try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
+    const activation = try std.json.Stringify.valueAlloc(a, topology.Activation{
+        .version = topology.managed_table_birth_version,
+        .incarnation = cluster,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    defer a.free(activation);
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
+
+    const request: contract.CatalogProjectionRequest = .{ .prepare_managed_table_reservation = .{
+        .namespace_id = 2,
+        .logical_name = "reports",
+        .issuer = "ops",
+        .policy_id = @splat(5),
+        .primary_policy = @splat(6),
+        .schema_json =
+        \\{"storage_mode":"protected_document","managed_encryption":{"field":"notes","read_role":"reader","write_role":"author","decrypt_role":"clinical"}}
+        ,
+    } };
+    const json = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(json);
+    var result: kernel_owner_abi.OwnedBytes = .{};
+    try std.testing.expectEqual(.ok, metadataApplyStoreProjection(handle, &.{ .kind = .system_catalog, .group_id = group, .key = .fromSlice(json) }, &result));
+    defer std.heap.c_allocator.free(@constCast(result.slice()));
+    const response = try std.json.parseFromSlice([]const u8, a, result.slice(), .{});
+    defer response.deinit();
+    const pending = try birth.checked(a, response.value);
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(u64, 3), pending.value.catalog_id);
+    try store.applyStandaloneCommand(group, .{ .reserve_managed_table = response.value });
+
+    const observe = try std.json.Stringify.valueAlloc(a, contract.CatalogProjectionRequest{
+        .managed_table_reservation_control = .{ .bytes = response.value, .observe = true },
+    }, .{});
+    defer a.free(observe);
+    var status: kernel_owner_abi.OwnedBytes = .{};
+    try std.testing.expectEqual(.ok, metadataApplyStoreProjection(handle, &.{ .kind = .system_catalog, .group_id = group, .key = .fromSlice(observe) }, &status));
+    defer std.heap.c_allocator.free(@constCast(status.slice()));
+    try std.testing.expectEqualStrings("true", status.slice());
 }

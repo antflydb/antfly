@@ -141,7 +141,7 @@ pub const Entry = struct { plan: Plan, installed: ?Acknowledgment };
 
 /// Restore validates the row address, exact reserved owner and any retained
 /// installed signature without relying on a live store or its key providers.
-pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !enrollment.Identity {
+pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !Plan {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidMetadataSnapshot;
     const parsed = try std.json.parseFromSlice(Entry, a, bytes, .{});
     defer parsed.deinit();
@@ -155,7 +155,7 @@ pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, byt
         try entry.plan.expected.confirm(entry.plan.expected.owner_binding, ack.file);
         try ack.root.verify(ack.file.installedDigest());
     }
-    return entry.plan.identity;
+    return entry.plan;
 }
 
 pub fn read(a: std.mem.Allocator, txn: anytype, plan: Plan) !?std.json.Parsed(Entry) {
@@ -168,6 +168,17 @@ pub fn read(a: std.mem.Allocator, txn: anytype, plan: Plan) !?std.json.Parsed(En
     errdefer entry.deinit();
     if (!std.meta.eql(entry.value.plan, plan)) return error.StoreRootEnrollmentChanged;
     return entry;
+}
+
+/// Obtain the verified installed proof for an exact reservation and live
+/// placement without modifying the journal.
+pub fn requireInstalled(a: std.mem.Allocator, txn: anytype, plan: Plan, current: Placement, observed_registration: []const u8) !Acknowledgment {
+    try plan.requirePlacement(current, a, observed_registration);
+    const entry = (try read(a, txn, plan)) orelse return error.MetadataMutationOutcomeUnknown;
+    defer entry.deinit();
+    const installed = entry.value.installed orelse return error.MetadataMutationOutcomeUnknown;
+    _ = try installed.verify(a, current, observed_registration, plan.policy_id, plan.policy_digest, plan.expected);
+    return installed;
 }
 
 /// Called within the metadata write transaction that resolved current placement
@@ -263,6 +274,7 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const pending = (try read(a, &txn, plan)).?;
         defer pending.deinit();
         try std.testing.expect(pending.value.installed == null);
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, requireInstalled(a, &txn, plan, placement, observed));
         try std.testing.expectError(error.InvalidGenerationPublication, apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = forged } }, placement, observed));
         try apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed);
         try apply(a, &txn, .{ .acknowledge = .{ .plan = plan, .installed = ack } }, placement, observed);
@@ -276,6 +288,10 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const restored = (try read(a, &txn, plan)).?;
         defer restored.deinit();
         try std.testing.expect(std.meta.eql(ack, restored.value.installed.?));
+        try std.testing.expect(std.meta.eql(ack, try requireInstalled(a, &txn, plan, placement, observed)));
+        var stale = placement;
+        stale.reporter_incarnation += 1;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, requireInstalled(a, &txn, plan, stale, observed));
     }
     try tmp.dir.deleteFile(io, "fields.json");
     try std.testing.expectError(error.Unavailable, Acknowledgment.fromOwner(a, .{ .document = table }, secret, placement, observed, policy.id, digest, expected, owner_root));
