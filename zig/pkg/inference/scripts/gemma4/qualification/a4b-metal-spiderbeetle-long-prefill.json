@@ -45,5 +45,18 @@
       {"prefill_chunk_rows": 128, "prefill_ms": 58465, "decode_ms": 6967, "fresh_s": 66.307518, "output_ids_sha256_le_i32": "6de0e45f3ebf99216c0f015fc1164936dda519917995056f372bfc411075b784", "token_18": 236764},
       {"prefill_chunk_rows": 512, "prefill_ms": 46718, "decode_ms": 5993, "fresh_s": 53.456323, "output_ids_sha256_le_i32": "f1ad3d257fb8fca65e24bb3c2b3aaf87b2db2d6e1bc84d1300b1ec26aaec837c", "token_18": 48835}
     ]
+  },
+  "streamed_decode_stack_sample": {
+    "output_tokens": 64,
+    "prefill_chunk_rows": 512,
+    "scope": "A dedicated instrumented run with the same package, prompt and budgets. Its 64 generated IDs matched the 512-row sustained run. The stack window was inside decode. The completion wait can include earlier GPU work in the submitted frame.",
+    "prefill_ms": 48288,
+    "decode_ms": 16783,
+    "sample_start_s": 52.151322,
+    "sample_end_s": 55.821630,
+    "main_thread_samples": 1103,
+    "samples_under_expert_route_selection": 913,
+    "samples_under_route_selection_command_completion_wait": 896,
+    "stack_sample_sha256": "b975f060308e2d3f380528c1a402d90466168f4621f56efcb3088045fd0a14c9"
   }
 }
