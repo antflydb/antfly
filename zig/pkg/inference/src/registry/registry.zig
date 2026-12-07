@@ -36,6 +36,9 @@ const managed_receipt = @import("managed_receipt.zig");
 const c_file = @import("../util/c_file.zig");
 pub const pull_diagnostics = @import("pull_diagnostics.zig");
 pub const download = @import("download.zig");
+pub const blob_store = @import("blob_store.zig");
+pub const model_store = @import("model_store.zig");
+pub const install_layout = @import("install_layout.zig");
 pub const qwen3vl_catalog = @import("qwen3vl_catalog.zig");
 pub const qwen3_embedding_catalog = @import("qwen3_embedding_catalog.zig");
 pub const embedding_gemma2_catalog = @import("embedding_gemma2_catalog.zig");
@@ -289,26 +292,73 @@ pub fn modelVariantIsSafe(variant: []const u8) bool {
     return true;
 }
 
-/// Return the stable install directory for a Hub reference. Explicit variants
-/// get separate leaf directories so two quantizations/formats can coexist and
-/// can never be mistaken for one another. The legacy path remains the natural
-/// home for the variant-less `auto` selection.
+/// Return the install directory for a Hub reference:
+/// `<models>/<owner>/<name>/<install>` (see install_layout.zig). Every
+/// selection is its own installation, so formats, quantizations and revisions
+/// coexist and are never mistaken for one another; the variant-less `auto`
+/// selection is `default`.
 pub fn modelInstallDirAlloc(
     allocator: std.mem.Allocator,
     models_dir: []const u8,
     ref: ModelRef,
 ) ![]u8 {
-    if (std.mem.eql(u8, ref.variant, "auto")) {
-        return std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ models_dir, ref.owner, ref.name });
+    return install_layout.installDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
+}
+
+/// Location earlier releases used for `ref`: `<owner>/<name>` for `auto` and
+/// `<owner>/<name>--antfly-<hash>` otherwise. Still resolved until migrated.
+pub fn legacyModelInstallDirAlloc(
+    allocator: std.mem.Allocator,
+    models_dir: []const u8,
+    ref: ModelRef,
+) ![]u8 {
+    return install_layout.legacyInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
+}
+
+/// The directory a pull of `ref` installs into. A hand-placed model directly
+/// at `<owner>/<name>` cannot become a container, so pulls there keep the
+/// legacy locations. A primary name already held by a different variant (only
+/// possible on a case-insensitive filesystem) uses the digest-qualified name.
+pub fn pullInstallDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: []const u8, ref: ModelRef) ![]u8 {
+    const repo = try install_layout.repoDirAlloc(allocator, models_dir, ref.owner, ref.name);
+    defer allocator.free(repo);
+    if (install_layout.hasFlatContent(io, repo)) return legacyModelInstallDirAlloc(allocator, models_dir, ref);
+    const primary = try modelInstallDirAlloc(allocator, models_dir, ref);
+    if (download.managedDownloadState(allocator, io, primary) != .complete or installMatches(allocator, io, primary, ref)) return primary;
+    allocator.free(primary);
+    return install_layout.alternateInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
+}
+
+/// Locate an existing installation of `ref`, in the container or at its
+/// legacy location. Returns null when it is not installed.
+pub fn installedModelDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: []const u8, ref: ModelRef) !?[]u8 {
+    const candidates = [_]*const fn (std.mem.Allocator, []const u8, ModelRef) anyerror![]u8{
+        modelInstallDirAlloc,
+        alternateInstallDirForRef,
+        legacyModelInstallDirAlloc,
+    };
+    for (candidates) |candidate| {
+        const path = try candidate(allocator, models_dir, ref);
+        const matches = switch (download.managedDownloadState(allocator, io, path)) {
+            .complete => installMatches(allocator, io, path, ref),
+            .unmanaged => isModelDir(io, path),
+            .incomplete => false,
+        };
+        if (matches) return path;
+        allocator.free(path);
     }
-    var variant_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(ref.variant, &variant_digest, .{});
-    const variant_hex = std.fmt.bytesToHex(variant_digest, .lower);
-    return std.fmt.allocPrint(
-        allocator,
-        "{s}/{s}/{s}--antfly-{s}",
-        .{ models_dir, ref.owner, ref.name, variant_hex[0..16] },
-    );
+    return null;
+}
+
+/// A completed installation at `path` was pulled for `ref`.
+fn installMatches(allocator: std.mem.Allocator, io: Io, path: []const u8, ref: ModelRef) bool {
+    if (download.managedDownloadMatchesSource(allocator, io, path, ref.owner, ref.name, ref.variant)) return true;
+    // Version-1 receipts carry no source; only auto installs predate variants.
+    return std.mem.eql(u8, ref.variant, "auto") and !download.managedDownloadHasSource(allocator, io, path);
+}
+
+fn alternateInstallDirForRef(allocator: std.mem.Allocator, models_dir: []const u8, ref: ModelRef) ![]u8 {
+    return install_layout.alternateInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
 }
 
 /// Return the stable Hub request name recorded by a validated managed-model
@@ -519,11 +569,45 @@ pub const ModelRegistry = struct {
                 if (model_entry_kind != .directory and model_entry_kind != .sym_link) continue;
                 const model_path = try std.fs.path.join(self.allocator, &.{ entry_path, model_entry.name });
                 defer self.allocator.free(model_path);
-                if (!isModelDir(io, model_path)) continue;
                 const model_name = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ entry.name, model_entry.name });
                 defer self.allocator.free(model_name);
+                if (install_layout.isInstallContainer(io, model_path)) {
+                    try self.discoverContainer(io, entries, seen, model_path, model_name, kind_mode, control);
+                    continue;
+                }
+                if (!isModelDir(io, model_path)) continue;
                 try self.appendDiscoveredModel(io, entries, seen, model_path, model_name, kind_mode, null);
             }
+        }
+    }
+
+    /// Installations inside a repository container (`<owner>/<name>/<install>`).
+    /// Only managed installations live here; their receipts supply identity.
+    fn discoverContainer(
+        self: *ModelRegistry,
+        io: Io,
+        entries: *std.ArrayListUnmanaged(ModelEntry),
+        seen: *std.StringHashMapUnmanaged(void),
+        repo_path: []const u8,
+        repo_name: []const u8,
+        kind_mode: DiscoverKindMode,
+        control: ExecutionControl,
+    ) !void {
+        var repo_dir = Dir.cwd().openDir(io, repo_path, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return,
+            else => return err,
+        };
+        defer repo_dir.close(io);
+        var iter = repo_dir.iterate();
+        while (try iter.next(io)) |install| {
+            try control.check();
+            if (install.name.len == 0 or install.name[0] == '.' or install.kind != .directory) continue;
+            const install_path = try std.fs.path.join(self.allocator, &.{ repo_path, install.name });
+            defer self.allocator.free(install_path);
+            if (download.managedDownloadState(self.allocator, io, install_path) == .unmanaged or !isModelDir(io, install_path)) continue;
+            const install_name = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ repo_name, install.name });
+            defer self.allocator.free(install_name);
+            try self.appendDiscoveredModel(io, entries, seen, install_path, install_name, kind_mode, null);
         }
     }
 
@@ -658,7 +742,19 @@ pub const ModelRegistry = struct {
         const resolved_models_dir = try resolveModelsDirForWriteAlloc(self.allocator, io, self.models_dir);
         defer self.allocator.free(resolved_models_dir);
 
-        const dest = try modelInstallDirAlloc(self.allocator, resolved_models_dir, ref);
+        // Every installation under this models directory shares one
+        // content-addressed store, so identical artifacts across models and
+        // variants are downloaded and stored once.
+        const blob_store_dir = try blob_store.storeDirAlloc(self.allocator, resolved_models_dir);
+        defer self.allocator.free(blob_store_dir);
+        var store_config = hub_config;
+        if (store_config.blob_store_dir == null) store_config.blob_store_dir = blob_store_dir;
+
+        // Move earlier releases' installations of this repository into its
+        // container first. Migration renames under the publication protocol,
+        // so a re-pull of a legacy installation reuses its verified files.
+        _ = try model_store.migrateLegacy(self.allocator, io, resolved_models_dir, ref.owner, ref.name);
+        const dest = try pullInstallDirAlloc(self.allocator, io, resolved_models_dir, ref);
         defer self.allocator.free(dest);
         const dest_parent = std.fs.path.dirname(dest) orelse resolved_models_dir;
         try std.Io.Dir.cwd().createDirPath(io, dest_parent);
@@ -683,23 +779,23 @@ pub const ModelRegistry = struct {
                 break :blk try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
                     .artifacts = &bundle.artifacts(),
                     .generated = &.{.{ .path = download.bundle_descriptor_filename, .bytes = descriptor }},
-                }, hub_config, progress_sink);
+                }, store_config, progress_sink);
             } else if (qwen3vl_catalog.findGenerationSafetensorsBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
                 try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
                     .artifacts = &bundle.artifacts(),
                     .generated = &.{.{ .path = download.bundle_descriptor_filename, .bytes = qwen3vl_catalog.generation_safetensors_bundle_manifest }},
-                }, hub_config, progress_sink)
+                }, store_config, progress_sink)
             else if (qwen3vl_catalog.isRerankerBundleRef(ref.owner, ref.name, ref.variant))
                 try download.installedPinnedBundleMatches(self.allocator, io, dest, .{
                     .artifacts = &qwen3vl_catalog.rerankerArtifacts(),
                     .generated = &.{.{ .path = download.bundle_descriptor_filename, .bytes = qwen3vl_catalog.reranker_bundle_manifest }},
-                }, hub_config, progress_sink)
+                }, store_config, progress_sink)
             else if (qwen3_embedding_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
-                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, hub_config, progress_sink)
+                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, store_config, progress_sink)
             else if (embedding_gemma2_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
-                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, hub_config, progress_sink)
+                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, store_config, progress_sink)
             else if (qwen3_reranker_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle|
-                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, hub_config, progress_sink)
+                try download.installedPinnedBundleMatches(self.allocator, io, dest, .{ .artifacts = bundle.artifacts() }, store_config, progress_sink)
             else
                 false;
             if (cached) {
@@ -733,7 +829,7 @@ pub const ModelRegistry = struct {
                 ref.variant,
                 bundle,
                 transaction.staging,
-                hub_config,
+                store_config,
                 progress_sink,
             );
         } else if (qwen3vl_catalog.findGenerationSafetensorsBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
@@ -745,7 +841,7 @@ pub const ModelRegistry = struct {
                 ref.variant,
                 bundle,
                 transaction.staging,
-                hub_config,
+                store_config,
                 progress_sink,
             );
         } else if (qwen3vl_catalog.isRerankerBundleRef(ref.owner, ref.name, ref.variant)) {
@@ -756,7 +852,7 @@ pub const ModelRegistry = struct {
                 ref.name,
                 ref.variant,
                 transaction.staging,
-                hub_config,
+                store_config,
                 progress_sink,
             );
         } else if (qwen3_embedding_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
@@ -768,7 +864,7 @@ pub const ModelRegistry = struct {
                 ref.variant,
                 bundle,
                 transaction.staging,
-                hub_config,
+                store_config,
                 progress_sink,
             );
         } else if (embedding_gemma2_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
@@ -780,7 +876,7 @@ pub const ModelRegistry = struct {
                 ref.variant,
                 bundle,
                 transaction.staging,
-                hub_config,
+                store_config,
                 progress_sink,
             );
         } else if (qwen3_reranker_catalog.findBundleForHubRef(ref.owner, ref.name, ref.variant)) |bundle| {
@@ -792,7 +888,7 @@ pub const ModelRegistry = struct {
                 ref.variant,
                 bundle,
                 transaction.staging,
-                hub_config,
+                store_config,
                 progress_sink,
             );
         } else {
@@ -803,7 +899,7 @@ pub const ModelRegistry = struct {
                 ref.name,
                 ref.variant,
                 transaction.staging,
-                hub_config,
+                store_config,
                 projector_selection,
                 progress_sink,
             );
@@ -815,7 +911,7 @@ pub const ModelRegistry = struct {
             try download.writeManagedArtifactAndUpdatePlan(self.allocator, io, transaction.staging, "model_manifest.json", lightonocr3.manifest_json);
         }
         try self.writePulledModelManifest(io, transaction.staging, tasks_csv, capabilities_csv);
-        try download.validateManagedDownloadLimits(self.allocator, io, transaction.staging, hub_config);
+        try download.validateManagedDownloadLimits(self.allocator, io, transaction.staging, store_config);
         try download.completeManagedDownload(self.allocator, io, transaction.staging);
 
         // Gemma4 QAT gguf checkpoints ship a sibling MTP assistant repo that
@@ -836,7 +932,7 @@ pub const ModelRegistry = struct {
                 break :blk isModelDir(io, companion_dest);
             };
             if (!companion_installed) {
-                self.pullWithProgress(io, companion_ref, hub_config, null, null, projector_selection, caller_sink) catch |err| {
+                self.pullWithProgress(io, companion_ref, store_config, null, null, projector_selection, caller_sink) catch |err| {
                     std.log.warn(
                         "optional Gemma4 MTP assistant pull failed for {s}: {s}",
                         .{ companion_ref, @errorName(err) },
@@ -2264,6 +2360,9 @@ fn isModelDir(io: Io, path: []const u8) bool {
         if (entry_kind == .file and std.mem.endsWith(u8, entry.name, ".gguf"))
             return publicationStable(allocator, io, path);
     }
+    // A repository container holds installations, not model content, even
+    // when one installation is named like a model subdirectory (`onnx`).
+    if (install_layout.isInstallContainer(io, path)) return false;
     // Check for onnx/ subdirectory
     const onnx_path = std.fs.path.join(allocator, &.{ path, "onnx" }) catch return false;
     defer allocator.free(onnx_path);
@@ -2933,17 +3032,7 @@ test "synthesized pulled manifest does not infer sparse from path name alone" {
 }
 
 fn isManagedVariantInstallLeaf(requested_name: []const u8, candidate: []const u8) bool {
-    const marker = "--antfly-";
-    if (!std.mem.startsWith(u8, candidate, requested_name) or
-        candidate.len != requested_name.len + marker.len + 16 or
-        !std.mem.eql(u8, candidate[requested_name.len..][0..marker.len], marker))
-    {
-        return false;
-    }
-    for (candidate[candidate.len - 16 ..]) |char| {
-        if (!std.ascii.isDigit(char) and !(char >= 'a' and char <= 'f')) return false;
-    }
-    return true;
+    return install_layout.isLegacyVariantLeaf(requested_name, candidate);
 }
 
 /// Resolve a legacy model name by variant suffix.
@@ -3066,8 +3155,66 @@ test "explicit model variants use distinct stable install directories" {
     defer allocator.free(auto);
 
     try std.testing.expect(!std.mem.eql(u8, q4, q8));
-    try std.testing.expect(std.mem.startsWith(u8, q4, "/models/owner/model--antfly-"));
-    try std.testing.expectEqualStrings("/models/owner/model", auto);
+    // One container per repository; readable installation names inside it.
+    const colon = if (@import("builtin").os.tag == .windows) "%3A" else ":";
+    try std.testing.expectEqualStrings("/models/owner/model/gguf" ++ colon ++ "Q4_K_M", q4);
+    try std.testing.expectEqualStrings("/models/owner/model/default", auto);
+
+    // Pre-container locations remain resolvable until migrated.
+    const legacy_q4 = try legacyModelInstallDirAlloc(allocator, "/models", try ModelRef.parse("owner/model:gguf:Q4_K_M"));
+    defer allocator.free(legacy_q4);
+    try std.testing.expect(std.mem.startsWith(u8, legacy_q4, "/models/owner/model--antfly-"));
+}
+
+test "discovery and selection resolve installations inside repository containers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const models = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "models" });
+    defer a.free(models);
+    for ([_]struct { dir: []const u8, variant: []const u8 }{
+        .{ .dir = "models/owner/model/default", .variant = "auto" },
+        .{ .dir = "models/owner/model/onnx", .variant = "onnx" },
+    }) |install| {
+        try tmp.dir.createDirPath(io, install.dir);
+        var path_buf: [256]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/model.onnx", .{install.dir}), .data = "onnx" });
+        var receipt_buf: [512]u8 = undefined;
+        const receipt = try std.fmt.bufPrint(&receipt_buf,
+            \\{{"version":2,"source":{{"owner":"owner","name":"model","variant":"{s}"}},"artifacts":[{{"path":"model.onnx","size":4}}]}}
+        , .{install.variant});
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&path_buf, "{s}/" ++ managed_receipt.complete_filename, .{install.dir}), .data = receipt });
+    }
+
+    var reg = ModelRegistry.init(a, models);
+    defer reg.deinit();
+    const found = try reg.discoverInstallations(io);
+    defer {
+        for (found) |entry| {
+            a.free(entry.name);
+            a.free(entry.path);
+        }
+        a.free(found);
+    }
+    // Both installations are models; the container named like model content is not.
+    try std.testing.expectEqual(@as(usize, 2), found.len);
+
+    // The bare repository selector belongs to the default installation; the
+    // explicit variant keeps its qualified selector.
+    const bare = (try resolveInstalledModelSelector(a, io, models, "owner/model", null)).?;
+    defer a.free(bare);
+    try std.testing.expect(std.mem.endsWith(u8, bare, "owner/model/default"));
+    const qualified = (try resolveInstalledModelSelector(a, io, models, "owner/model:onnx", null)).?;
+    defer a.free(qualified);
+    try std.testing.expect(std.mem.endsWith(u8, qualified, "owner/model/onnx"));
+
+    const container = try std.fs.path.join(a, &.{ models, "owner/model" });
+    defer a.free(container);
+    try std.testing.expect(!isModelDir(io, container));
+    const installed = (try installedModelDirAlloc(a, io, models, try ModelRef.parse("owner/model:onnx"))).?;
+    defer a.free(installed);
+    try std.testing.expect(std.mem.endsWith(u8, installed, "owner/model/onnx"));
 }
 
 test "resolveVariant ignores opaque managed variant install hashes" {

@@ -1,0 +1,423 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Content-addressed blob store shared by every managed model installation.
+//!
+//! Verified artifacts are cloned into `<models_dir>/.antfly-blobs/sha256/
+//! <aa>/<digest>`. A later pull of any model or variant whose artifact has the
+//! same SHA-256 clones the blob into its staging tree instead of downloading
+//! it again, and a finished download that duplicates an existing blob is
+//! replaced by a clone of that blob so the bytes are stored once.
+//!
+//! Clones, not hard links. A copy-on-write clone (APFS `clonefile`, Btrfs/XFS
+//! `FICLONE`) shares data blocks but gets its own inode and metadata. Loaded
+//! runtimes fingerprint artifacts by inode, size, mtime and ctime; a shared
+//! hard-link inode would let one installation's pull, prune or removal change
+//! another installation's ctime and force spurious reloads or snapshot
+//! conflicts. Clones keep every installation's identity independent, and a
+//! write to one clone can never reach another.
+//!
+//! Filesystems without clones (ext4, tmpfs, cross-device stores) never get a
+//! store copy, because a full copy would double disk use. Pulls there behave
+//! exactly as before: every operation here is best effort and never fails the
+//! caller's pull.
+//!
+//! Garbage collection is receipt-driven: a blob is unreferenced when no
+//! published managed receipt under the models directory names its digest.
+//! Deleting a blob only releases blocks no installation still shares.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// Hidden from model discovery, which skips dot-prefixed entries.
+pub const dir_name = ".antfly-blobs";
+const digest_hex_len = 64;
+const temp_suffix = ".antfly-blob-tmp";
+
+pub fn storeDirAlloc(allocator: std.mem.Allocator, models_dir: []const u8) ![]u8 {
+    return std.fs.path.join(allocator, &.{ models_dir, dir_name });
+}
+
+pub fn isDigest(hex: []const u8) bool {
+    if (hex.len != digest_hex_len) return false;
+    for (hex) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+    return true;
+}
+
+pub fn blobPathAlloc(allocator: std.mem.Allocator, store_dir: []const u8, sha256_hex: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/sha256/{s}/{s}", .{ store_dir, sha256_hex[0..2], sha256_hex });
+}
+
+fn fileSha256Matches(io: std.Io, path: []const u8, expected_hex: []const u8) !bool {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return false,
+    };
+    defer file.close(io);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = file.readStreaming(io, &.{buf[0..]}) catch |err| switch (err) {
+            error.EndOfStream => 0,
+            error.Canceled => return err,
+            else => return false,
+        };
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+    }
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    return std.ascii.eqlIgnoreCase(&actual, expected_hex);
+}
+
+const Darwin = struct {
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+};
+
+/// FICLONE: _IOW(0x94, 9, int).
+const linux_ficlone: u32 = 0x40049409;
+
+/// Create `dst` (which must not exist) as a copy-on-write clone of `src`.
+/// Returns false when the platform or filesystem cannot clone.
+fn cloneNew(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []const u8) !bool {
+    switch (builtin.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => {
+            if (!builtin.link_libc) return false;
+            const src_z = try allocator.dupeSentinel(u8, src, 0);
+            defer allocator.free(src_z);
+            const dst_z = try allocator.dupeSentinel(u8, dst, 0);
+            defer allocator.free(dst_z);
+            while (true) switch (std.posix.errno(Darwin.clonefile(src_z.ptr, dst_z.ptr, Darwin.CLONE_NOFOLLOW))) {
+                .SUCCESS => return true,
+                .INTR => continue,
+                else => return false,
+            };
+        },
+        .linux => {
+            const cwd = std.Io.Dir.cwd();
+            var source = cwd.openFile(io, src, .{}) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return false,
+            };
+            defer source.close(io);
+            var dest = cwd.createFile(io, dst, .{ .exclusive = true }) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => return false,
+            };
+            const rc = std.os.linux.ioctl(dest.handle, linux_ficlone, @as(usize, @intCast(source.handle)));
+            dest.close(io);
+            if (std.os.linux.errno(rc) != .SUCCESS) {
+                cwd.deleteFile(io, dst) catch {};
+                return false;
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Atomically replace (or create) `dst` with a clone of `src`: clone to a
+/// sibling temporary name, then rename over the destination so readers never
+/// see it missing. Returns false when cloning is unavailable.
+fn cloneOver(allocator: std.mem.Allocator, io: std.Io, src: []const u8, dst: []const u8) !bool {
+    const cwd = std.Io.Dir.cwd();
+    const temp = try std.fmt.allocPrint(allocator, "{s}{s}", .{ dst, temp_suffix });
+    defer allocator.free(temp);
+    cwd.deleteFile(io, temp) catch {};
+    if (!try cloneNew(allocator, io, src, temp)) return false;
+    std.Io.Dir.rename(cwd, temp, cwd, dst, io) catch |err| {
+        cwd.deleteFile(io, temp) catch {};
+        return switch (err) {
+            error.Canceled => err,
+            else => false,
+        };
+    };
+    return true;
+}
+
+/// Clone a verified blob into `dest_path` instead of downloading it. Returns
+/// true when `dest_path` now holds the expected bytes. A blob that fails
+/// verification is removed so it cannot be reused.
+pub fn reuse(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    store_dir: []const u8,
+    sha256_hex: []const u8,
+    dest_path: []const u8,
+) !bool {
+    if (!isDigest(sha256_hex)) return false;
+    const blob = try blobPathAlloc(allocator, store_dir, sha256_hex);
+    defer allocator.free(blob);
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, blob, .{}) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return false,
+    };
+    // Re-verify rather than trust the name: a damaged blob must never be
+    // published into a model, and hashing is far cheaper than a download.
+    if (!try fileSha256Matches(io, blob, sha256_hex)) {
+        cwd.deleteFile(io, blob) catch {};
+        return false;
+    }
+    if (std.fs.path.dirname(dest_path)) |parent| cwd.createDirPath(io, parent) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return false,
+    };
+    return cloneOver(allocator, io, blob, dest_path);
+}
+
+/// Record a verified artifact in the store, and when an identical blob was
+/// already stored, replace `path` with a clone of it so both installations
+/// share the same blocks. Never fails the caller's pull.
+pub fn adopt(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    store_dir: []const u8,
+    sha256_hex: []const u8,
+    path: []const u8,
+) !void {
+    if (!isDigest(sha256_hex)) return;
+    const blob = try blobPathAlloc(allocator, store_dir, sha256_hex);
+    defer allocator.free(blob);
+    const cwd = std.Io.Dir.cwd();
+    cwd.createDirPath(io, std.fs.path.dirname(blob).?) catch |err| switch (err) {
+        error.Canceled => return err,
+        else => return,
+    };
+
+    const blob_present = blk: {
+        cwd.access(io, blob, .{}) catch |err| switch (err) {
+            error.Canceled => return err,
+            else => break :blk false,
+        };
+        break :blk true;
+    };
+    if (!blob_present) {
+        // First copy of these bytes: the store shares the installation's
+        // blocks. Unsupported filesystems simply keep no store copy.
+        _ = try cloneOver(allocator, io, path, blob);
+        return;
+    }
+    // A blob already exists. Share its blocks only if it still holds the
+    // verified bytes; a damaged blob is replaced by this verified file.
+    if (try fileSha256Matches(io, blob, sha256_hex)) {
+        _ = try cloneOver(allocator, io, blob, path);
+    } else {
+        _ = try cloneOver(allocator, io, path, blob);
+    }
+}
+
+pub const PruneStats = struct {
+    blobs_removed: u64 = 0,
+    bytes_removed: u64 = 0,
+    blobs_kept: u64 = 0,
+    bytes_kept: u64 = 0,
+};
+
+/// Remove blobs whose digest is not in `referenced` (the SHA-256 digests named
+/// by published receipts). With `dry_run`, only report. Byte counts are the
+/// logical blob sizes; space actually released excludes blocks still shared
+/// with installations.
+pub fn prune(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    models_dir: []const u8,
+    referenced: *const std.StringHashMapUnmanaged(void),
+    dry_run: bool,
+) !PruneStats {
+    var stats: PruneStats = .{};
+    const root = try std.fmt.allocPrint(allocator, "{s}/{s}/sha256", .{ models_dir, dir_name });
+    defer allocator.free(root);
+    var top = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return stats,
+        else => return err,
+    };
+    defer top.close(io);
+    var shards = top.iterate();
+    while (try shards.next(io)) |shard| {
+        if (shard.kind != .directory) continue;
+        var dir = top.openDir(io, shard.name, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        var entries = dir.iterate();
+        while (try entries.next(io)) |entry| {
+            // Leftover temporaries from an interrupted clone.
+            if (std.mem.endsWith(u8, entry.name, temp_suffix)) {
+                if (!dry_run) dir.deleteFile(io, entry.name) catch {};
+                continue;
+            }
+            if (entry.kind != .file) continue;
+            const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            if (isDigest(entry.name) and referenced.contains(entry.name)) {
+                stats.blobs_kept += 1;
+                stats.bytes_kept += stat.size;
+                continue;
+            }
+            stats.blobs_removed += 1;
+            stats.bytes_removed += stat.size;
+            if (!dry_run) dir.deleteFile(io, entry.name) catch {};
+        }
+    }
+    return stats;
+}
+
+fn testRoot(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    return std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+}
+
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Store tests need a cloning filesystem (APFS, Btrfs, XFS).
+fn requireClones(allocator: std.mem.Allocator, io: std.Io, tmp: *std.testing.TmpDir, root: []const u8) !void {
+    try tmp.dir.writeFile(io, .{ .sub_path = "probe", .data = "probe" });
+    const src = try std.fs.path.join(allocator, &.{ root, "probe" });
+    defer allocator.free(src);
+    const dst = try std.fs.path.join(allocator, &.{ root, "probe.clone" });
+    defer allocator.free(dst);
+    if (!try cloneNew(allocator, io, src, dst)) return error.SkipZigTest;
+}
+
+test "blob store clones identical artifacts without sharing inodes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testRoot(a, &tmp);
+    defer a.free(root);
+    try requireClones(a, io, &tmp, root);
+    const store = try storeDirAlloc(a, root);
+    defer a.free(store);
+
+    const payload = "identical weights";
+    const digest = sha256Hex(payload);
+    try tmp.dir.createDirPath(io, "first");
+    try tmp.dir.createDirPath(io, "second");
+    try tmp.dir.writeFile(io, .{ .sub_path = "first/model.gguf", .data = payload });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second/model.gguf", .data = payload });
+    const first = try std.fs.path.join(a, &.{ root, "first/model.gguf" });
+    defer a.free(first);
+    const second = try std.fs.path.join(a, &.{ root, "second/model.gguf" });
+    defer a.free(second);
+
+    const first_before = try tmp.dir.statFile(io, "first/model.gguf", .{});
+    try adopt(a, io, store, &digest, first);
+    try adopt(a, io, store, &digest, second);
+
+    const blob = try blobPathAlloc(a, store, &digest);
+    defer a.free(blob);
+    const blob_stat = try std.Io.Dir.cwd().statFile(io, blob, .{});
+    const s1 = try tmp.dir.statFile(io, "first/model.gguf", .{});
+    const s2 = try tmp.dir.statFile(io, "second/model.gguf", .{});
+    // Every installation keeps an independent identity: storing a blob never
+    // touches the source inode's metadata.
+    try std.testing.expect(s1.inode != s2.inode and s1.inode != blob_stat.inode);
+    try std.testing.expectEqual(first_before.inode, s1.inode);
+    try std.testing.expect(std.meta.eql(first_before.ctime, s1.ctime));
+    try std.testing.expectEqual(@as(@TypeOf(s1.nlink), 1), s1.nlink);
+    const got = try tmp.dir.readFileAlloc(io, "second/model.gguf", a, .limited(1024));
+    defer a.free(got);
+    try std.testing.expectEqualStrings(payload, got);
+}
+
+test "blob store reuse clones a verified blob and rejects a damaged one" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testRoot(a, &tmp);
+    defer a.free(root);
+    try requireClones(a, io, &tmp, root);
+    const store = try storeDirAlloc(a, root);
+    defer a.free(store);
+
+    const payload = "tokenizer bytes";
+    const digest = sha256Hex(payload);
+    try tmp.dir.createDirPath(io, "seed");
+    try tmp.dir.writeFile(io, .{ .sub_path = "seed/tokenizer.json", .data = payload });
+    const seed = try std.fs.path.join(a, &.{ root, "seed/tokenizer.json" });
+    defer a.free(seed);
+    try adopt(a, io, store, &digest, seed);
+
+    const staged = try std.fs.path.join(a, &.{ root, "staging/nested/tokenizer.json" });
+    defer a.free(staged);
+    try std.testing.expect(try reuse(a, io, store, &digest, staged));
+    const got = try tmp.dir.readFileAlloc(io, "staging/nested/tokenizer.json", a, .limited(1024));
+    defer a.free(got);
+    try std.testing.expectEqualStrings(payload, got);
+
+    // A blob whose bytes no longer match its name is discarded, not reused.
+    const blob = try blobPathAlloc(a, store, &digest);
+    defer a.free(blob);
+    try std.Io.Dir.cwd().deleteFile(io, blob);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blob, .data = "corrupted" });
+    const other = try std.fs.path.join(a, &.{ root, "other/tokenizer.json" });
+    defer a.free(other);
+    try std.testing.expect(!try reuse(a, io, store, &digest, other));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, blob, .{}));
+}
+
+test "blob store reuse reports a missing blob without touching the destination" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testRoot(a, &tmp);
+    defer a.free(root);
+    const store = try storeDirAlloc(a, root);
+    defer a.free(store);
+    const digest = sha256Hex("absent");
+    const dest = try std.fs.path.join(a, &.{ root, "m/model.gguf" });
+    defer a.free(dest);
+    try std.testing.expect(!try reuse(a, io, store, &digest, dest));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, dest, .{}));
+    // Malformed digests are never used as store paths.
+    try std.testing.expect(!try reuse(a, io, store, "../../etc/passwd", dest));
+}
+
+test "blob store prune removes only blobs no receipt references" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testRoot(a, &tmp);
+    defer a.free(root);
+    const store = try storeDirAlloc(a, root);
+    defer a.free(store);
+
+    const kept_digest = sha256Hex("kept");
+    const gone_digest = sha256Hex("gone");
+    for ([_]struct { digest: [64]u8, bytes: []const u8 }{ .{ .digest = kept_digest, .bytes = "kept" }, .{ .digest = gone_digest, .bytes = "gone" } }) |blob| {
+        const path = try blobPathAlloc(a, store, &blob.digest);
+        defer a.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = blob.bytes });
+    }
+    var referenced: std.StringHashMapUnmanaged(void) = .empty;
+    defer referenced.deinit(a);
+    try referenced.put(a, &kept_digest, {});
+
+    const dry = try prune(a, io, root, &referenced, true);
+    try std.testing.expectEqual(@as(u64, 1), dry.blobs_removed);
+    const done = try prune(a, io, root, &referenced, false);
+    try std.testing.expectEqual(@as(u64, 1), done.blobs_removed);
+    try std.testing.expectEqual(@as(u64, 1), done.blobs_kept);
+    const again = try prune(a, io, root, &referenced, false);
+    try std.testing.expectEqual(@as(u64, 0), again.blobs_removed);
+}

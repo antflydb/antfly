@@ -433,12 +433,54 @@ def inference_command() -> list[str]:
     )
 
 
-def _model_path(spec: ModelSpec) -> Path:
+_INSTALL_NAME_PLAIN = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-+=,@"
+)
+_MAX_INSTALL_NAME_LEN = 160
+
+
+def install_name(variant: str) -> str:
+    """Mirror install_layout.installNameAlloc: the installation directory name
+    for a variant inside its repository container."""
+    if variant == "auto":
+        return "default"
+    raw = variant.encode()
+    out: list[str] = []
+    for index, byte in enumerate(raw):
+        char = chr(byte)
+        plain = (
+            char in _INSTALL_NAME_PLAIN
+            or (char == "." and index > 0)
+            or (char == ":" and os.name != "nt")
+        )
+        if variant == "default" and index == 0:
+            plain = False
+        out.append(char if plain else f"%{byte:02X}")
+    name = "".join(out) or "%00"
+    if len(name) > _MAX_INSTALL_NAME_LEN:
+        name = name[:_MAX_INSTALL_NAME_LEN]
+        while "%" in name[-2:]:
+            name = name[:-1]
+        name += "~" + hashlib.sha256(raw).hexdigest()[:16]
+    return name
+
+
+def _legacy_model_path(spec: ModelSpec) -> Path:
     legacy_path = models_dir() / spec.repo
     if spec.variant == "auto":
         return legacy_path
     variant_hash = hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
     return legacy_path.with_name(f"{legacy_path.name}--antfly-{variant_hash}")
+
+
+def _model_path(spec: ModelSpec) -> Path:
+    """Installation directory: <models>/<owner>/<name>/<install>, or the
+    pre-container location when the model has not been pulled since."""
+    current = models_dir() / spec.repo / install_name(spec.variant)
+    if current.exists():
+        return current
+    legacy = _legacy_model_path(spec)
+    return legacy if legacy.exists() else current
 
 
 def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
@@ -625,11 +667,22 @@ def _find_local_model(name: str, task_hint: str | None = None) -> LocalModel | N
 
     root = models_dir()
     legacy_path = root / name
-    candidates: list[Path] = [legacy_path]
-    # Explicit variants are installed beside the legacy path so multiple
-    # formats/quantizations can coexist. Bare names retain compatibility by
-    # selecting a completed variant deterministically when no legacy install
-    # exists; callers that know the variant use `_model_path` instead.
+    # Installations live in the repository container: the default selection
+    # first, then other variants deterministically. Pre-container installs
+    # (`<repo>` and `<repo>--antfly-<hash>`) remain until the next pull
+    # migrates them; callers that know the variant use `_model_path` instead.
+    candidates: list[Path] = [legacy_path / "default"]
+    try:
+        candidates.extend(
+            sorted(
+                child
+                for child in legacy_path.iterdir()
+                if child.is_dir() and not child.name.startswith(".")
+            )
+        )
+    except OSError:
+        pass
+    candidates.append(legacy_path)
     try:
         candidates.extend(
             sorted(legacy_path.parent.glob(f"{legacy_path.name}--antfly-*"))
@@ -770,7 +823,11 @@ def _listed_name_for_model_path(
 ) -> str | None:
     relative = model_path.relative_to(root)
     parts = list(relative.parts)
-    parts[-1] = parts[-1].split("--antfly-", 1)[0]
+    if len(parts) == 3:
+        # <owner>/<name>/<install>: listed under the repository name.
+        parts = parts[:2]
+    else:
+        parts[-1] = parts[-1].split("--antfly-", 1)[0]
     return listed_model_name(available_models, PurePosixPath(*parts).as_posix())
 
 
