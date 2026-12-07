@@ -13,12 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Cold recovery with independent keys and opt-in encrypted macOS volumes."""
+"""Cold recovery with independent keys and opt-in encrypted host volumes."""
 
 import hashlib
 import json
 import os
-import plistlib
 import secrets
 import shutil
 import subprocess
@@ -35,91 +34,9 @@ from conftest import (
     StandaloneAntflyServer,
     resolve_binary_path,
 )
+from encrypted_volumes import encrypted_disk, encrypted_image, volume_skip_reason
 
-
-@contextmanager
-def encrypted_disk(name):
-    # Keep mountpoints out of pytest's recursive tmp_path cleanup. A failed
-    # detach leaves the image and mount available for operator inspection.
-    root = Path(tempfile.mkdtemp(prefix="antfly-af-", dir="/private/tmp"))
-    mount = root / name
-    image = root / "disk.sparseimage"
-    mount.mkdir()
-    secret = secrets.token_hex(32).encode() + b"\0"
-
-    def disk(*args, password=None):
-        return subprocess.run(
-            ["hdiutil", *map(str, args)],
-            input=password,
-            capture_output=True,
-            timeout=90,
-            check=True,
-        ).stdout
-
-    try:
-        disk(
-            "create",
-            "-quiet",
-            "-type",
-            "SPARSE",
-            "-size",
-            "4g",
-            "-fs",
-            "APFS",
-            "-encryption",
-            "AES-256",
-            "-volname",
-            name,
-            "-stdinpass",
-            image,
-            password=secret,
-        )
-        assert plistlib.loads(disk("isencrypted", "-plist", image))["encrypted"]
-
-        def attach():
-            disk(
-                "attach",
-                "-plist",
-                "-nobrowse",
-                "-noautoopen",
-                "-mountpoint",
-                mount,
-                "-stdinpass",
-                image,
-                password=secret,
-            )
-            assert mount.is_mount()
-
-        @contextmanager
-        def offline():
-            disk("detach", mount)
-            try:
-                assert not mount.is_mount()
-                assert not any(mount.iterdir())
-                yield
-                assert not any(mount.iterdir()), (
-                    "writes reached the unmounted directory"
-                )
-            finally:
-                attach()
-
-        attach()
-        try:
-            yield mount, offline
-        finally:
-            if mount.is_mount():
-                disk("detach", mount)
-    finally:
-        if not mount.is_mount():
-            mount.rmdir()
-            image.unlink(missing_ok=True)
-            root.rmdir()
-
-
-@contextmanager
-def encrypted_image(name):
-    with encrypted_disk(name) as (mount, _):
-        yield mount
+_volume_skip = volume_skip_reason()
 
 
 @contextmanager
@@ -662,11 +579,7 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    sys.platform != "darwin"
-    or os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
-    reason="requires opt-in to mounting disposable encrypted APFS images",
-)
+@pytest.mark.skipif(_volume_skip is not None, reason=_volume_skip or "")
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 @pytest.mark.parametrize("rotation", ["rewrap", "rekey"])
 def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotation):
@@ -785,11 +698,7 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    sys.platform != "darwin"
-    or os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1",
-    reason="requires opt-in to mounting disposable encrypted APFS images",
-)
+@pytest.mark.skipif(_volume_skip is not None, reason=_volume_skip or "")
 def test_distributed_recovery_with_offline_leader_volume(monkeypatch):
     import test_backup_restore as backups
     from helpers import wait_until

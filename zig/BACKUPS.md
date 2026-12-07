@@ -310,11 +310,13 @@ drills together on macOS arm64.
 
 For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
 
-To exercise cold recovery on macOS, build the Antfly binary and run this from
-the `zig/` directory. The test mounts disposable AES-256 encrypted APFS
-images for the standalone source, retained export, recovery key and replacement
-node. It removes the writer key and source repository before restoring the
-original document on the replacement node.
+To exercise cold recovery, build the Antfly binary and run this from the
+`zig/` directory. The test mounts disposable APFS images on macOS or LUKS2
+images with ext4 on Linux for the standalone source, retained export,
+recovery key and replacement node. It removes the writer key and source
+repository before restoring the original document on the replacement node.
+The Linux run requires an isolated host with loop and device-mapper access.
+[Volume requirements and qualification results](ENCRYPTION.md#exercise-failover-with-an-encrypted-data-volume-offline)
 
 ```sh
 ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \

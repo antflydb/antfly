@@ -219,9 +219,16 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 
 ### Exercise failover with an encrypted data volume offline
 
-On macOS, run the recovery drill from the repository root with the built CLI
-and the Python end-to-end test environment. It uses temporary AES-256 encrypted
-APFS disk images and loopback addresses.
+Run the recovery drill from the repository root with the built CLI and Python
+end-to-end test environment. macOS uses disposable AES-256 encrypted APFS
+images. Linux uses LUKS2 on private sparse files under `/tmp`, with ext4 inside
+each encrypted mapping. Use a disposable Linux host with `cryptsetup`,
+`mkfs.ext4`, `mount`, `umount`, `CAP_SYS_ADMIN`, access to loop devices and
+device mapper, and `/sys/dev/block` available. Each volume uses a fresh random
+key. The fixture verifies that a wrong key is refused and that the mapped
+device is backed by its own file before it formats ext4. On a busy unmount
+it retains the backing file for inspection. Both drills use loopback network
+addresses.
 
 ```sh
 ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
@@ -237,7 +244,10 @@ independent recovery key. The final check destroys the source volumes before
 restoring to a fresh six-process cluster. It verifies all three documents
 through each replacement data endpoint, including the value committed while
 the disk was offline. The macOS arm64 run passed in 69 seconds with the
-Raft bootstrap fix in `70d72bb3c5`.
+Raft bootstrap fix in `70d72bb3c5`. Fixture tests also exercised a live APFS
+detach and reopen after writing a sentinel. Injected failures covered the
+Linux setup and cleanup paths, wrong-key result handling, and rejection of
+unrelated mappings. The LUKS2 recovery drills still need a live Linux run.
 
 ### Using an AWS KMS wrapping key
 
