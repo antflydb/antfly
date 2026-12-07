@@ -21,6 +21,17 @@ const Storage = @import("storage_io.zig").Storage;
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 
 pub const magic = "AFWLCK01";
+pub const directory_magic = "AFDRCK01";
+
+pub fn version(prefix: []const u8) u32 {
+    if (std.mem.startsWith(u8, prefix, directory_magic)) return 3;
+    if (std.mem.startsWith(u8, prefix, magic)) return 2;
+    return 1;
+}
+
+fn expectedMagic(scope: *const Protection) []const u8 {
+    return if (scope.runs != null) directory_magic else magic;
+}
 pub const max_manifest_bytes = 128 * 1024 * 1024;
 const nonce_end = magic.len + Aead.nonce_length;
 const header_len = nonce_end + 32;
@@ -28,6 +39,7 @@ const overhead = header_len + Aead.tag_length;
 const header_domain = "antfly/directory-wal/standalone-checkpoint-header/v1";
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
+    if (scope.runs) |*runs| return scope.controlTag("antfly/directory/standalone-checkpoint-key/v1", &runs.key);
     return scope.controlTag("antfly/directory-wal/standalone-checkpoint-key/v1", "");
 }
 
@@ -35,7 +47,7 @@ pub fn seal(allocator: std.mem.Allocator, scope: *const Protection, plain: []con
     if (plain.len > max_manifest_bytes - overhead) return error.FileTooBig;
     const bytes = try allocator.alloc(u8, overhead + plain.len);
     errdefer allocator.free(bytes);
-    @memcpy(bytes[0..magic.len], magic);
+    @memcpy(bytes[0..magic.len], expectedMagic(scope));
     const nonce = bytes[magic.len..][0..Aead.nonce_length];
     try scope.io.randomSecure(nonce);
     bytes[nonce_end..header_len].* = scope.controlTag(header_domain, bytes[0..nonce_end]);
@@ -47,7 +59,8 @@ pub fn seal(allocator: std.mem.Allocator, scope: *const Protection, plain: []con
 
 pub fn open(allocator: std.mem.Allocator, protection: ?*const Protection, bytes: []const u8) ![]u8 {
     const scope = protection orelse return error.LsmWalKeyRequired;
-    if (bytes.len < overhead or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidManifest;
+    if (bytes.len < overhead or version(bytes) == 1) return error.InvalidManifest;
+    if (!std.mem.startsWith(u8, bytes, expectedMagic(scope))) return error.LsmProtectionModeMismatch;
     const plain = try allocator.alloc(u8, bytes.len - overhead);
     errdefer allocator.free(plain);
     try decrypt(scope, bytes, plain);
@@ -70,7 +83,7 @@ pub fn verifyIfPresent(storage: Storage, allocator: std.mem.Allocator, root: []c
         error.FileNotFound, error.NotDir => return false,
         else => return err,
     };
-    if (!std.mem.startsWith(u8, prefix[0..n], magic)) {
+    if (version(prefix[0..n]) == 1) {
         if (verify_body and protection != null) {
             // Never enroll a new WAL over a damaged or future checkpoint.
             // An absent manifest is valid for a brand new database.
@@ -89,6 +102,7 @@ pub fn verifyIfPresent(storage: Storage, allocator: std.mem.Allocator, root: []c
         return false;
     }
     const scope = protection orelse return error.LsmWalKeyRequired;
+    if (!std.mem.startsWith(u8, &prefix, expectedMagic(scope))) return error.LsmProtectionModeMismatch;
     if (n != header_len) return error.InvalidManifest;
     const expected = scope.controlTag(header_domain, prefix[0..nonce_end]);
     if (!std.crypto.timing_safe.eql([32]u8, expected, prefix[nonce_end..].*)) return error.AuthenticationFailed;

@@ -180,6 +180,10 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
                 );
                 return err;
             };
+            if (@import("run_reads.zig").view(backend)) |reads| {
+                var file = try repository_mod.ProtectedRunFile.openPath(backend.storage.?, allocator, path, run.id, reads.protection);
+                file.deinit();
+            }
             repository_mod.validateManifestRunPhysicalSize(run.size_bytes, physical_size) catch |err| {
                 std.log.warn(
                     "lsm backend open rejected mismatched manifest run root={s} run_id={} path={s} manifest_bytes={} physical_bytes={} err={}",
@@ -415,6 +419,7 @@ fn cleanup(comptime BackendType: type, backend: *BackendType, finalize_deferred:
     if (@hasDecl(BackendType, "releaseRootLockState")) {
         backend.releaseRootLockState();
     }
+    if (@hasField(BackendType, "protected_run_reads")) if (backend.protected_run_reads) |view| backend.allocator.destroy(view);
     if (@hasField(BackendType, "storage_owner") and
         (!@hasField(BackendType, "native_storage_owner_transferred") or !backend.native_storage_owner_transferred))
     {

@@ -273,12 +273,14 @@ pub const PrimaryStoreOwner = union(enum) {
         self.* = .none;
     }
 
-    pub fn prepareSplitRightToDir(self: *PrimaryStoreOwner, split_key: []const u8, dest_dir: []const u8) !bool {
+    pub fn prepareSplitRightToDir(self: *PrimaryStoreOwner, split_key: []const u8, dest_dir: []const u8, protection: ?*const lsm_backend_mod.WalProtection) !bool {
         return switch (self.*) {
             .none, .mem => false,
             .lsm => |owner| blk: {
                 if (owner.split_options) |split_opts| {
-                    _ = try owner.handle.backend.prepareSplitRightToDir(split_key, dest_dir, split_opts);
+                    var child_opts = split_opts;
+                    child_opts.wal_protection = protection;
+                    _ = try owner.handle.backend.prepareSplitRightToDir(split_key, dest_dir, child_opts);
                     break :blk true;
                 }
                 break :blk false;

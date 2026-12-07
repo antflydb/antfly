@@ -59,6 +59,7 @@ const Config = struct {
     lsm_io_runtime: antfly.lsm_backend.IoRuntime = .threaded,
     wal_sync_on_commit: bool = false,
     wal_protected: bool = false,
+    directory_protected: bool = false,
     io: std.Io = std.Options.debug_io,
     readers: usize = 0,
     storage_mode: StorageSelection = .host,
@@ -418,12 +419,12 @@ const Scenario = struct {
 
         var scope_id: [16]u8 = undefined;
         try cfg.io.randomSecure(&scope_id);
-        const wal_key = if (cfg.wal_protected) key: {
+        const wal_key = if (cfg.wal_protected or cfg.directory_protected) key: {
             var table_key: [32]u8 = undefined;
             defer std.crypto.secureZero(u8, &table_key);
             try cfg.io.randomSecure(&table_key);
             const key = try allocator.create(antfly.lsm_backend.WalProtection);
-            key.* = .initForStore(cfg.io, &table_key, scope_id);
+            key.* = if (cfg.directory_protected) .initForDirectory(cfg.io, &table_key, scope_id) else .initForStore(cfg.io, &table_key, scope_id);
             break :key key;
         } else null;
         errdefer if (wal_key) |key| {
@@ -563,7 +564,7 @@ pub fn main(init: std.process.Init) !void {
     const out = &stdout_writer.interface;
 
     try out.print(
-        "lsm write bench samples={d} keys={d} hot_keys={d} overwrite_rounds={d} value_size={d} value_pattern={s} batch_size={d} update_stride={d} delete_stride={d} flush_threshold={d} flush_threshold_bytes={d} compact_threshold_runs={d} l0_soft_limit_runs={d} l0_hard_limit_runs={d} l0_soft_limit_bytes={d} l0_hard_limit_bytes={d} level_target_runs_base={d} level_target_runs_multiplier={d} level_target_bytes_base={d} level_target_bytes_multiplier={d} max_run_file_bytes={d} max_compaction_input_bytes={d} max_compaction_input_allow_oversized_single_job={} background_io_budget_bytes={d} background_io_allow_oversized_single_job={} wal_sync_on_commit={} wal_protected={} readers={d} storage={s} mode={s} workload_set={s}\n",
+        "lsm write bench samples={d} keys={d} hot_keys={d} overwrite_rounds={d} value_size={d} value_pattern={s} batch_size={d} update_stride={d} delete_stride={d} flush_threshold={d} flush_threshold_bytes={d} compact_threshold_runs={d} l0_soft_limit_runs={d} l0_hard_limit_runs={d} l0_soft_limit_bytes={d} l0_hard_limit_bytes={d} level_target_runs_base={d} level_target_runs_multiplier={d} level_target_bytes_base={d} level_target_bytes_multiplier={d} max_run_file_bytes={d} max_compaction_input_bytes={d} max_compaction_input_allow_oversized_single_job={} background_io_budget_bytes={d} background_io_allow_oversized_single_job={} wal_sync_on_commit={} wal_protected={} directory_protected={} readers={d} storage={s} mode={s} workload_set={s}\n",
         .{
             cfg.samples,
             cfg.keys,
@@ -591,7 +592,8 @@ pub fn main(init: std.process.Init) !void {
             cfg.background_io_budget_bytes,
             cfg.background_io_allow_oversized_single_job,
             cfg.wal_sync_on_commit,
-            cfg.wal_protected,
+            cfg.wal_protected or cfg.directory_protected,
+            cfg.directory_protected,
             cfg.readers,
             @tagName(cfg.storage_mode),
             @tagName(cfg.mode),
@@ -1388,6 +1390,8 @@ fn parseArgs(alloc: Allocator, proc_args: std.process.Args) !Config {
         } else if (std.mem.eql(u8, arg, "--lsm-io")) {
             const value = args.next() orelse return error.InvalidArgument;
             cfg.lsm_io_runtime = std.meta.stringToEnum(antfly.lsm_backend.IoRuntime, value) orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--directory-protected")) {
+            cfg.directory_protected = true;
         } else if (std.mem.eql(u8, arg, "--wal-protected")) {
             cfg.wal_protected = true;
         } else if (std.mem.eql(u8, arg, "--wal-sync-on-commit")) {

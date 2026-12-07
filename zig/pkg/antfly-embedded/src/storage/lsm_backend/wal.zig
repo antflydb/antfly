@@ -233,7 +233,14 @@ pub fn admitProtection(storage: storage_io.Storage, allocator: Allocator, root_d
     _ = try admitForOpen(storage, allocator, root_dir, protection, if (create) .create else .read);
 }
 
-pub const OpenMode = enum { read, write_existing, create };
+pub const OpenMode = enum {
+    read,
+    write_existing,
+    create,
+    /// Check whether creation/enrollment would succeed without creating any
+    /// control files. The writer repeats admission under its own root lock.
+    check_create,
+};
 
 pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir: []const u8, protection: ?*const Protection, mode: OpenMode) !enum { journal, standalone } {
     const marker_path = try std.fs.path.join(allocator, &.{ root_dir, "wal.protection" });
@@ -244,18 +251,34 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
     };
     if (marker_size) |size| {
         const key = protection orelse return error.LsmWalKeyRequired;
-        if (size != 32) return error.CorruptLsmWalIndex;
-        var tag: [32]u8 = undefined;
-        try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
-        // Segment zero cannot identify a current segment. Its MAC commits
-        // this root to the key even if the rotating current index disappears.
-        if (!std.crypto.timing_safe.eql([32]u8, tag, key.indexTag(0, 0))) return error.AuthenticationFailed;
+        if (key.runs != null) {
+            if (size != 64) return error.LsmProtectionModeMismatch;
+            var tag: [64]u8 = undefined;
+            try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
+            if (!std.crypto.timing_safe.eql([64]u8, tag, key.runMarker())) return error.AuthenticationFailed;
+        } else {
+            if (size == 64) return error.LsmProtectionModeMismatch;
+            if (size != 32) return error.CorruptLsmWalIndex;
+            var tag: [32]u8 = undefined;
+            try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
+            // Segment zero cannot identify a current segment. Its MAC commits
+            // this root to the key even if the rotating current index disappears.
+            if (!std.crypto.timing_safe.eql([32]u8, tag, key.indexTag(0, 0))) return error.AuthenticationFailed;
+        }
     }
     const current = readCurrentSegmentIfPresent(storage, allocator, root_dir) catch |err| switch (err) {
         error.FileNotFound => {
             const restored_cut = try @import("wal_checkpoint.zig").verifyIfPresent(storage, allocator, root_dir, protection, mode != .read);
             const key = protection orelse return .journal;
-            if (mode != .create and !restored_cut) return error.LsmWalProtectionMissing;
+            if (mode != .create and mode != .check_create and !restored_cut) return error.LsmWalProtectionMissing;
+            if (key.runs != null and !restored_cut and marker_size == null) {
+                const manifest = try std.fs.path.join(allocator, &.{ root_dir, "manifest.bin" });
+                defer allocator.free(manifest);
+                if (storage.fileSize(manifest)) |_| return error.LsmRunMigrationRequired else |e| if (e != error.FileNotFound) return e;
+                const runs = try std.fs.path.join(allocator, &.{ root_dir, "runs" });
+                defer allocator.free(runs);
+                if (!try emptyForEnrollment(storage, allocator, runs, false)) return error.LsmRunMigrationRequired;
+            }
             const legacy = try legacyPathAlloc(allocator, root_dir);
             defer allocator.free(legacy);
             const legacy_size: ?u64 = storage.fileSize(legacy) catch |e| switch (e) {
@@ -271,9 +294,10 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
                 if (marker_size != null) return error.LsmWalProtectionMissing;
                 return .standalone;
             }
+            if (mode == .check_create) return if (restored_cut) .standalone else .journal;
             try storage.createDirPath(dir);
             try storage.syncParentAbsolute(dir);
-            if (marker_size == null) try replaceFileAtomically(storage, allocator, marker_path, &key.indexTag(0, 0));
+            if (marker_size == null) try replaceFileAtomically(storage, allocator, marker_path, if (key.runs != null) &key.runMarker() else &key.indexTag(0, 0));
             try writeBoundCurrentSegment(storage, allocator, root_dir, 1, 0, key);
             return .journal;
         },
@@ -3157,6 +3181,39 @@ test "lsm wal protected key gate survives reset and detects missing controls" {
     try reset(storage, a, legacy);
     try std.testing.expectError(error.LsmWalMigrationRequired, admitProtection(storage, a, legacy, &key, true));
     try std.testing.expectError(error.FileNotFound, storage.fileSize(legacy ++ "/wal.protection"));
+}
+
+test "directory encryption refuses truncated controls and enrollment over existing runs" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/directory-protection";
+    try storage.createDirPath(root);
+    var directory = Protection.initForDirectory(std.testing.io, &@splat(31), @splat(19));
+    defer directory.deinit();
+    var wal_only = Protection.initForStore(std.testing.io, &@splat(31), @splat(19));
+    defer wal_only.deinit();
+    try admitProtection(storage, a, root, &directory, true);
+    const marker = directory.runMarker();
+    for ([_][]const u8{ marker[0..32], marker[32..] }) |half| {
+        try storage.writeFileAbsolute(root ++ "/wal.protection", half);
+        try std.testing.expectError(error.AuthenticationFailed, admitProtection(storage, a, root, &wal_only, true));
+        try std.testing.expectError(error.LsmProtectionModeMismatch, admitProtection(storage, a, root, &directory, true));
+    }
+    try storage.writeFileAbsolute(root ++ "/wal.protection", &wal_only.indexTag(0, 0));
+    try std.testing.expectError(error.AuthenticationFailed, admitProtection(storage, a, root, &wal_only, true));
+    try storage.deleteFileAbsolute(root ++ "/wal.protection");
+    try std.testing.expectError(error.LsmWalProtectionMissing, admitProtection(storage, a, root, &directory, true));
+    try storage.writeFileAbsolute(root ++ "/wal.protection", &marker);
+    try admitProtection(storage, a, root, &directory, false);
+
+    const legacy = "/unprotected-runs";
+    try storage.createDirPath(legacy ++ "/runs");
+    try storage.writeFileAbsolute(legacy ++ "/runs/1.tbl", "retained run");
+    try std.testing.expectError(error.LsmRunMigrationRequired, admitProtection(storage, a, legacy, &directory, true));
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(legacy ++ "/wal.protection"));
+    try std.testing.expectEqual(@as(u64, 12), try storage.fileSize(legacy ++ "/runs/1.tbl"));
 }
 
 test "lsm wal protected mixed and dedicated changefeeds span read windows and reject a torn closed segment" {

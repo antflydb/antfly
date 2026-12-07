@@ -313,7 +313,7 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
     };
     const primary_path = try std.fmt.allocPrint(alloc, "{s}/primary-lsm", .{root});
     defer alloc.free(primary_path);
-    const primary_owner = if (artifact_version == 2) db.core.primary_store_owner.lsmBackend() else null;
+    const primary_owner = if (artifact_version >= 2) db.core.primary_store_owner.lsmBackend() else null;
     var backend = try @import("../lsm_backend.zig").Backend.open(alloc, primary_path, .{
         .backend = .{ .read_only = true },
         .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io),

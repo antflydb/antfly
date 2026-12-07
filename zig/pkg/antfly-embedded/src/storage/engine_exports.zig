@@ -1162,6 +1162,10 @@ fn split(self: *DB, curr_range: types.ByteRange, split_key: []const u8, dest_dir
     return .{ .value = self.split(curr_range, split_key, dest_dir1, dest_dir2, prepare_only) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn splitWithOptions(self: *DB, curr_range: types.ByteRange, split_key: []const u8, dest_dir1: []const u8, dest_dir2: []const u8, options: DB.SplitOptions) engine.Outcome(void) {
+    return .{ .value = self.splitWithOptions(curr_range, split_key, dest_dir1, dest_dir2, options) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn drainSnapshotMaintenance(self: *DB, deadline_ns: u64) engine.Outcome(void) {
     return .{ .value = self.drainSnapshotMaintenance(deadline_ns) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

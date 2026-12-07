@@ -335,6 +335,7 @@ pub const VTable = struct {
     replaceSplitBootstrap: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, writes: []const types.BatchWrite, base_delta_sequence: u64, marker: @import("db/range_state.zig").SplitBootstrapMarker) Outcome(bool),
     completeSplitBootstrap: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, base_delta_sequence: u64, marker: @import("db/range_state.zig").SplitBootstrapMarker) Outcome(bool),
     split: *const fn (self: *DB, curr_range: types.ByteRange, split_key: []const u8, dest_dir1: []const u8, dest_dir2: []const u8, prepare_only: bool) Outcome(void),
+    splitWithOptions: *const fn (self: *DB, curr_range: types.ByteRange, split_key: []const u8, dest_dir1: []const u8, dest_dir2: []const u8, options: DB.SplitOptions) Outcome(void),
     drainSnapshotMaintenance: *const fn (self: *DB, deadline_ns: u64) Outcome(void),
     sealBackupCohort: *const fn (self: *DB, id: []const u8, expected: @import("db/relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) Outcome(@import("db/native_backup_seal_contract.zig").Handle),
     exportBackupCohort: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, id: []const u8, cancellation: types.CancellationToken) Outcome(u64),
@@ -689,7 +690,8 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 85 includes durable retry diagnostics and extraction receipt publication fencing.
 /// Version 86 carries resumable progress across repair result layouts.
 /// Version 87 carries the single-table check in portable export options.
-pub const descriptor_version: u32 = 87;
+/// Version 88 adds per-operation protection for the split destination.
+pub const descriptor_version: u32 = 88;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,

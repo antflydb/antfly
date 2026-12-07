@@ -40,6 +40,7 @@ const recovery_mod = @import("lsm_backend/recovery.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
 const cache_mod = @import("lsm_backend/cache.zig");
 const wal_mod = @import("lsm_backend/wal.zig");
+const run_reads = @import("lsm_backend/run_reads.zig");
 pub const WalProtection = wal_mod.Protection;
 const wal_trace = @import("write_amplification_trace.zig");
 const internal_keys = @import("internal_keys.zig");
@@ -1633,6 +1634,7 @@ pub const Backend = struct {
     };
 
     allocator: Allocator,
+    protected_run_reads: ?*run_reads.View = null,
     /// Opt-in gate shared by every graph-store view of this backend. Durable
     /// roots already enforce a single open writer across processes/handles.
     serialized_write_mutex: std.atomic.Mutex = .unlocked,
@@ -2081,6 +2083,20 @@ pub const Backend = struct {
 
     pub fn admitWalProtection(self: *Backend) !void {
         if (self.options.wal_protection != null and !self.options.wal_enabled) return error.LsmWalDisabled;
+        if (self.options.wal_protection) |scope| if (scope.runs) |*runs| {
+            const physical = self.storage.?;
+            if (!physical.vtable.direct_immutable_mapping or physical.vtable.map_fresh_immutable_artifact == null)
+                return error.MappedArtifactUnsupported;
+            const view = self.protected_run_reads orelse try self.allocator.create(run_reads.View);
+            view.* = .{ .allocator = self.allocator, .physical = physical, .protection = runs };
+            self.protected_run_reads = view;
+            var generation: [8]u8 = undefined;
+            std.mem.writeInt(u64, &generation, self.options.root_generation, .little);
+            const store_tag = scope.controlTag("antfly/directory/run-cache-generation/v1", &generation);
+            var digest: [32]u8 = undefined;
+            std.crypto.auth.hmac.sha2.HmacSha256.create(&digest, &store_tag, &runs.key);
+            self.root_generation = std.mem.readInt(u64, digest[0..8], .little);
+        };
         const mode: wal_mod.OpenMode = if (self.options.backend.read_only) .read else if (self.options.backend.create_if_missing) .create else .write_existing;
         _ = try wal_mod.admitForOpen(self.storage.?, self.allocator, self.root_dir.?, self.options.wal_protection, mode);
     }
@@ -2285,7 +2301,7 @@ pub const Backend = struct {
         run_sizes: []u64,
 
         pub fn artifactVersion(self: *const NativeCheckpoint) u32 {
-            return if (std.mem.startsWith(u8, self.manifest_bytes, @import("lsm_backend/wal_checkpoint.zig").magic)) 2 else 1;
+            return @import("lsm_backend/wal_checkpoint.zig").version(self.manifest_bytes);
         }
 
         /// Bind the empty WAL of a restored fork to its own store identity.
@@ -2296,6 +2312,10 @@ pub const Backend = struct {
             const plain = try checkpoint.open(self.allocator, source, self.manifest_bytes);
             defer self.allocator.free(plain);
             defer std.crypto.secureZero(u8, plain);
+            if (source.runs != null or destination.runs != null) {
+                if (source.runs == null or destination.runs == null or !std.crypto.timing_safe.eql([32]u8, source.runs.?.key, destination.runs.?.key))
+                    return error.LsmRunRekeyRequired;
+            }
             const replacement = try checkpoint.seal(self.allocator, destination, plain);
             self.allocator.free(self.manifest_bytes);
             self.manifest_bytes = replacement;
@@ -4686,59 +4706,69 @@ pub const Backend = struct {
         return bytes;
     }
 
+    pub fn validateSplitProtection(self: *const Backend, child: ?*const WalProtection) !void {
+        if (self.options.wal_protection) |source_scope| {
+            const child_scope = child orelse return error.LsmDirectoryProtectionRequired;
+            if (source_scope.runs != null and child_scope.runs == null) return error.LsmDirectoryProtectionRequired;
+            if (std.mem.eql(u8, &source_scope.scope_id, &child_scope.scope_id)) return error.LsmSplitRequiresDistinctStore;
+        }
+    }
+
     pub fn prepareSplitRightToDir(self: *Backend, split_key: []const u8, dest_dir: []const u8, options: Options) !bool {
         if (self.root_dir == null) return false;
         if (self.options.backend.read_only) return error.ReadOnly;
 
+        if (options.backend.read_only) return error.ReadOnly;
+        try self.validateSplitProtection(options.wal_protection);
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
 
-        try self.flushMutable();
+        try self.flushCheckpointCutLocked();
 
         var dest_options = options;
         dest_options.background_executor = null;
         var dest = try Backend.open(self.allocator, dest_dir, dest_options);
-        defer dest.close();
+        // A descriptor sync failure can leave either complete generation on
+        // disk. Release this private handle without another publication until
+        // recovery has established which generation won.
+        defer if (dest.manifest_recovery_required) dest.abandonAfterCrash() else dest.close();
+        const dest_locked = runtime_mod.lockBackend(Backend, &dest);
+        defer runtime_mod.unlockBackend(Backend, &dest, dest_locked);
 
-        try clearRunsAndFiles(&dest);
+        // An earlier prepare may have been followed by ordinary child writes.
+        // Cover those writes under the old manifest and durably empty its WAL
+        // before changing the run set. A restart on either side of the switch
+        // must never replay the old child's rows over the replacement.
+        try dest.flushCheckpointCutLocked();
+        try dest.persistManifestLocked();
+        if (!dest.manifestCoversCurrentRuns()) return error.RecoveryRequired;
+        try dest.resetWalAfterManifestCheckpoint();
 
         // Imported runs retain their logical L0 publication sequence. Reserve
         // the source's sequence space before allocating child runs so later
         // child flushes (including metadata tombstones) sort ahead of them.
         dest.next_run_id = @max(dest.next_run_id, self.next_run_id);
 
-        var wrote_any = false;
+        var outputs: std.ArrayListUnmanaged(Run) = .empty;
+        defer compaction_mod.discardOutputRuns(Backend, &dest, &outputs);
         // L0 precedence is encoded by run ID. Assign replacement IDs oldest
         // first so the child keeps the source's newest-write-wins ordering.
         var source_index = self.runs.count();
         while (source_index > 0) {
             source_index -= 1;
             const run = self.runs.at(source_index);
-            switch (classifyRun(run.*, split_key)) {
-                .left => {},
-                .right => {
-                    const source_runs = [_]*Run{run};
-                    var child_runs = try compaction_mod.makePersistedRunsFromSelectedRuns(Backend, &dest, &source_runs, run.level);
-                    defer compaction_mod.discardOutputRuns(Backend, &dest, &child_runs);
-                    compaction_mod.setL0Sequence(child_runs.items, compaction_mod.l0Sequence(run.*));
-                    try compaction_mod.appendBackendRuns(&dest, &child_runs);
-                    wrote_any = true;
-                },
-                .overlap => {
-                    const run_state = try self.resolveRunState(run);
-                    var split = try run_state.splitAtKey(self.allocator, split_key);
-                    defer split.deinit(self.allocator);
-                    if (split.right.entries.items.len == 0) continue;
-                    var child_runs = try compaction_mod.makePersistedRunsFromStateBorrowedAtLevel(Backend, &dest, &split.right, run.level);
-                    defer compaction_mod.discardOutputRuns(Backend, &dest, &child_runs);
-                    compaction_mod.setL0Sequence(child_runs.items, compaction_mod.l0Sequence(run.*));
-                    try compaction_mod.appendBackendRuns(&dest, &child_runs);
-                    wrote_any = true;
-                },
-            }
+            const side = classifyRun(run.*, split_key);
+            if (side == .left) continue;
+            var child_runs = try compaction_mod.copySplitRun(&dest, run_reads.storage(self).?, run, if (side == .overlap) .{ .right = split_key } else null);
+            defer compaction_mod.discardOutputRuns(Backend, &dest, &child_runs);
+            if (child_runs.items.len == 0) continue;
+            compaction_mod.setL0Sequence(child_runs.items, compaction_mod.l0Sequence(run.*));
+            try outputs.appendSlice(dest.allocator, child_runs.items);
+            child_runs.clearRetainingCapacity();
         }
 
-        try dest.persistManifest();
+        const wrote_any = outputs.items.len != 0;
+        try installSplitChild(&dest, &outputs);
         return wrote_any;
     }
 
@@ -4749,7 +4779,7 @@ pub const Backend = struct {
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
 
-        try self.flushMutable();
+        try self.flushCheckpointCutLocked();
 
         const allocator = self.allocator;
         // Join the publication lane before borrowing or detaching run ownership.
@@ -4804,13 +4834,11 @@ pub const Backend = struct {
                     changed = true;
                 },
                 .overlap => {
-                    const run_state = try self.resolveRunStateWithAllocator(run, allocator);
-                    var split = try run_state.splitAtKey(allocator, split_key);
-                    defer split.deinit(allocator);
-                    if (split.left.entries.items.len == 0) {
+                    var replacements = try compaction_mod.copySplitRun(self, run_reads.storage(self).?, run, .{ .left = split_key });
+                    if (replacements.items.len == 0) {
+                        replacements.deinit(allocator);
                         actions[i] = .drop;
                     } else {
-                        const replacements = try compaction_mod.makePersistedRunsFromStateBorrowedAtLevel(Backend, self, &split.left, run.level);
                         compaction_mod.setL0Sequence(replacements.items, compaction_mod.l0Sequence(run.*));
                         actions[i] = .{ .replace = replacements };
                     }
@@ -5500,7 +5528,7 @@ pub const Backend = struct {
 
     fn getFromRunForPoint(self: *Backend, run: *Run, namespace: backend_types.Namespace, key: []const u8) !?[]const u8 {
         if (!runMayContain(run.*, namespace, key)) return null;
-        if (!lsm_table_file.maybeContains(try run.ensureBloomFilterWithOptionalStorage(self.allocator, self.storage), namespace.name, key)) {
+        if (!lsm_table_file.maybeContains(try run.ensureBloomFilterWithOptionalStorage(self.allocator, run_reads.storage(self)), namespace.name, key)) {
             return null;
         }
         const state = try self.resolveRunState(run);
@@ -6525,7 +6553,7 @@ pub const Backend = struct {
                 return self.getCachedRunStateByIndex(run.cached_state_index.?);
             }
         }
-        if (self.storage) |storage| return try run.ensureStateWithStorage(allocator, storage);
+        if (run_reads.storage(self)) |storage| return try run.ensureStateWithStorage(allocator, storage);
         return try run.ensureState(allocator);
     }
 
@@ -7255,7 +7283,7 @@ pub const Backend = struct {
                 try cache.beginLoad(path, run_id, generation, .run_state);
                 defer cache.finishLoad(path, run_id, generation, .run_state);
                 if (cache.retainRunState(path, run_id, generation)) |retained| break retained;
-                const loaded = try repository_mod.loadRunStateAllocWithStorage(self.storage.?, cache.valueAllocator(), path);
+                const loaded = try repository_mod.loadRunStateAllocWithStorage(run_reads.storage(self).?, cache.valueAllocator(), path);
                 break try cache.putRunState(path, run_id, generation, loaded);
             };
             errdefer handle.release();
@@ -7267,7 +7295,7 @@ pub const Backend = struct {
             return self.run_state_cache.items.len - 1;
         }
 
-        const loaded = try repository_mod.loadRunStateAllocWithStorage(self.storage.?, self.allocator, path);
+        const loaded = try repository_mod.loadRunStateAllocWithStorage(run_reads.storage(self).?, self.allocator, path);
         errdefer {
             var state = loaded;
             state.deinit(self.allocator);
@@ -7305,7 +7333,7 @@ pub const Backend = struct {
         const loaded = try self.allocator.create(lsm_table_file.TableIndex);
         errdefer self.allocator.destroy(loaded);
         const start_ns = self.readStatsNowNs();
-        const loaded_index = repository_mod.loadRunTableIndexAllocWithStorage(self.storage.?, self.allocator, path);
+        const loaded_index = repository_mod.loadRunTableIndexAllocWithStorage(run_reads.storage(self).?, self.allocator, path);
         self.recordTableIndexLoad(self.readStatsElapsedNs(start_ns));
         loaded.* = try loaded_index;
         errdefer loaded.deinit(self.allocator);
@@ -7333,7 +7361,7 @@ pub const Backend = struct {
                 defer cache.finishLoad(path, run_id, generation, .run_table_raw);
                 if (cache.retainRunTableRaw(path, run_id, generation)) |retained| break retained;
                 const max_read_bytes = repository_mod.maxRunFileReadBytes();
-                const raw = self.storage.?.readFileAlloc(cache.valueAllocator(), path, max_read_bytes) catch |err| {
+                const raw = run_reads.storage(self).?.readFileAlloc(cache.valueAllocator(), path, max_read_bytes) catch |err| {
                     logStreamTooLongForPath(self.storage.?, path, max_read_bytes, "Backend.getCachedRunTableIndex.raw", err);
                     return err;
                 };
@@ -7383,7 +7411,7 @@ pub const Backend = struct {
             return self.run_table_cache.items.len - 1;
         }
 
-        var loaded = try repository_mod.loadRunTableBorrowedAllocWithStorage(self.storage.?, self.allocator, path);
+        var loaded = try repository_mod.loadRunTableBorrowedAllocWithStorage(run_reads.storage(self).?, self.allocator, path);
         errdefer loaded.deinit(self.allocator);
         try self.run_table_cache.append(self.allocator, .{
             .run_id = run_id,
@@ -7565,7 +7593,7 @@ pub const Backend = struct {
     /// Lease exactly the immutable artifact roots, not the whole checkpoint.
     /// A bounded LRU avoids unbounded catalog leases and descriptor residency.
     pub fn readRunRangeAlloc(self: *Backend, a: Allocator, path: []const u8, offset: u64, len: usize) ![]u8 {
-        const storage = self.storage.?;
+        const storage = run_reads.storage(self).?;
         if (storage.vtable.open_leased_immutable_source == null) return storage.readFileRangeAlloc(a, path, offset, len);
         const lease = try self.retainRunSource(path);
         defer lease.release();
@@ -7599,7 +7627,7 @@ pub const Backend = struct {
     fn openRunSource(self: *Backend, flight: *SourceOpen) !*RunSourceLease {
         const lease = try self.allocator.create(RunSourceLease);
         errdefer self.allocator.destroy(lease);
-        var source = try self.storage.?.openLeasedImmutableSource(self.allocator, flight.path);
+        var source = try run_reads.storage(self).?.openLeasedImmutableSource(self.allocator, flight.path);
         errdefer source.close();
         lease.* = .{ .allocator = self.allocator, .source = source };
         // Protect the initial read before opting into expiry. Retirement can
@@ -9700,34 +9728,66 @@ const SplitSide = enum {
 };
 
 fn classifyRun(run: Run, split_key: []const u8) SplitSide {
+    // File bounds sort by namespace first. Across namespaces the endpoint
+    // keys alone cannot classify the whole run against a key-only split.
+    if (state_mod.compareNamespace(.{ .name = run.smallest_namespace_name }, .{ .name = run.largest_namespace_name }) != .eq) return .overlap;
     if (std.mem.order(u8, run.largest_key, split_key) == .lt) return .left;
     if (std.mem.order(u8, run.smallest_key, split_key) != .lt) return .right;
     return .overlap;
 }
 
-fn clearRunsAndFiles(backend: *Backend) !void {
-    var cursor = backend.runs.cursor();
-    while (cursor.next()) |run| {
-        if (run.path) |path| repository_mod.deleteFileAbsoluteWithStorage(backend.storage.?, path) catch {};
+/// Install the complete image on a private, WAL-checkpointed child handle.
+/// Every allocation needed to transfer file ownership precedes publication.
+fn installSplitChild(dest: *Backend, outputs: *std.ArrayListUnmanaged(Run)) !void {
+    const allocator = dest.allocator;
+    var turn = try dest.beginManifestTurn();
+    defer turn.deinit();
+    if (dest.manifest_recovery_required) return error.RecoveryRequired;
+
+    var replacement = dest.runs.emptyLike();
+    defer replacement.deinit(allocator);
+    const directory = try RunDirectory.create(allocator);
+    var directory_owned = true;
+    defer if (directory_owned) directory.destroy(allocator);
+    for (outputs.items) |run| {
+        try replacement.stage(allocator, run);
+        try directory.put(dest, run);
     }
-    backend.invalidateReadVersion();
-    backend.runs.deinit(backend.allocator);
-    backend.invalidateMutableReadSnapshot();
-    backend.mutable.deinit(backend.allocator);
-    backend.mutable = .{};
-    backend.mutable_wal_range = .{};
-    for (backend.immutable_memtables.items) |state| backend.destroyImmutableMemtable(state);
-    backend.immutable_memtables.clearRetainingCapacity();
-    backend.immutable_wal_ranges.clearRetainingCapacity();
-    backend.immutable_head = 0;
-    backend.active_immutable_logical_bytes = 0;
-    backend.unpublished_wal_logical_bytes = 0;
-    backend.unpublished_wal_max_batch_logical_bytes = 0;
-    backend.drainRetiredImmutableMemtables();
-    backend.drainRetiredMutableSnapshots();
-    backend.next_run_id = 1;
-    try backend.persistManifest();
-    try backend.resetWalAfterManifestCheckpoint();
+
+    var retired_paths: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (retired_paths.items) |path| allocator.free(path);
+        retired_paths.deinit(allocator);
+    }
+    try retired_paths.ensureTotalCapacity(allocator, dest.runs.count());
+    var previous = dest.runs.cursor();
+    while (previous.next()) |run| {
+        if (run.path) |path| retired_paths.appendAssumeCapacity(try allocator.dupe(u8, path));
+    }
+    try dest.obsolete_paths.ensureUnusedCapacity(allocator, retired_paths.items.len);
+
+    // A failed descriptor sync can already have made this image visible.
+    // Hand its outputs to recovery before that I/O. On error the next mount
+    // keeps exactly the referenced files and removes unpublished outputs.
+    for (outputs.items) |*run| {
+        replacement.adopt(run);
+        replacement.find(run).?.commitOutput();
+        if (run.owner) |owner| owner.release(allocator);
+    }
+    outputs.clearRetainingCapacity();
+    for (retired_paths.items) |path| dest.queueObsoleteFilePathAssumeCapacity(path);
+    retired_paths.clearRetainingCapacity();
+    std.mem.swap(RunStore, &dest.runs, &replacement);
+    dest.invalidateReadVersion();
+    dest.publishRunDirectory(directory);
+    directory_owned = false;
+
+    _ = dest.writeRunSetManifestSnapshotInTurnLocked(dest.root_dir.?, &.{}, dest.writeStatsNowNs(), true, turn.waited) catch |err| {
+        dest.manifest_recovery_required = true;
+        return err;
+    };
+    dest.manifest_dirty = false;
+    dest.obsolete_manifest_dirty = false;
 }
 
 fn identityNamespace(namespace: backend_types.Namespace) !backend_types.Namespace {
@@ -11704,6 +11764,252 @@ fn implementationTests() type {
             var read = try cold.beginRead();
             defer read.abort();
             try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
+        }
+
+        test "directory encryption flushes compacts restores and reopens live sorted runs" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            const source = try std.fs.path.join(a, &.{ root, "live" });
+            defer a.free(source);
+            const dest = try std.fs.path.join(a, &.{ root, "restore" });
+            defer a.free(dest);
+            var scope = WalProtection.initForDirectory(io, &@splat(5), @splat(6));
+            defer scope.deinit();
+            var wal_only = WalProtection.initForStore(io, &@splat(5), @splat(6));
+            defer wal_only.deinit();
+            var cache = Cache.init(a, DefaultCacheSizeBytes);
+            defer cache.deinit();
+            const options: Options = .{ .wal_protection = &scope, .cache = &cache, .flush_threshold = 1, .compact_threshold_runs = 2, .foreground_soft_compaction = false, .table_block_compression = .none };
+            const marker = "value-never-written-clear-in-a-sorted-run";
+            var original_generation: u64 = undefined;
+            {
+                var db = try Backend.open(a, source, options);
+                defer db.close();
+                original_generation = db.root_generation;
+                try db.ingestSortedTableEntries(&.{.{ .key = "bulk-private-row", .value = marker }});
+                for (0..6) |i| {
+                    var buf: [24]u8 = undefined;
+                    const key = try std.fmt.bufPrint(&buf, "private-row-{d}", .{i});
+                    var txn = try db.beginWrite();
+                    defer txn.abort();
+                    try txn.put(.{}, key, marker);
+                    try txn.put(.{}, "updated", key);
+                    if (i == 5) try txn.delete(.{}, "private-row-1");
+                    try txn.commit();
+                }
+                try db.finalizeDeferredStorageWork();
+                try std.testing.expect(db.runs.count() >= 2);
+                for (0..2) |pass| {
+                    for ((try db.runs.testItems(a))) |run| {
+                        const raw = try db.storage.?.readFileAlloc(a, run.path.?, 1 << 20);
+                        defer a.free(raw);
+                        try std.testing.expectEqual(run.size_bytes, raw.len);
+                        try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+                        try std.testing.expect(std.mem.indexOf(u8, raw, "private-row") == null);
+                        var file = try repository_mod.ProtectedRunFile.open(db.storage.?, a, source, run.id, &scope.runs.?);
+                        defer file.deinit();
+                        var index = try file.loadIndex(a);
+                        defer index.deinit(a);
+                        try std.testing.expectEqual(run.entry_count, index.entryCount());
+                    }
+                    if (pass == 0) {
+                        for (0..256) |_| {
+                            _ = try db.runMaintenanceStep();
+                            if (db.compaction_stats.compactions > 0) break;
+                        }
+                        try std.testing.expect(db.compaction_stats.compactions > 0);
+                    }
+                }
+                var cut = try db.pinNativeCheckpoint();
+                defer cut.deinit();
+                try std.testing.expectEqual(@as(u32, 3), cut.artifactVersion());
+                try std.testing.expectError(error.LsmRunRekeyRequired, cut.rebindRestoredWal(&scope, &wal_only));
+                _ = try cut.materialize(io, dest, .none);
+            }
+            for ([_][]const u8{ source, dest, source }) |path| {
+                try std.testing.expectError(error.LsmWalKeyRequired, Backend.open(a, path, .{}));
+                try std.testing.expectError(error.LsmProtectionModeMismatch, Backend.open(a, path, .{ .wal_protection = &wal_only }));
+                var cold = try Backend.open(a, path, options);
+                defer cold.close();
+                try std.testing.expectEqual(original_generation, cold.root_generation);
+                var txn = try cold.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings(marker, try txn.get(.{}, "bulk-private-row"));
+                const keys = [_][]const u8{ "private-row-0", "private-row-1", "private-row-4", "updated" };
+                var values: [keys.len]?[]const u8 = undefined;
+                try txn.getManySorted(.{}, &keys, &values);
+                try std.testing.expectEqualStrings(marker, values[0].?);
+                try std.testing.expectEqual(@as(?[]const u8, null), values[1]);
+                try std.testing.expectEqualStrings(marker, values[2].?);
+                try std.testing.expectEqualStrings("private-row-5", values[3].?);
+                try std.testing.expectEqualStrings(marker, try txn.get(.{}, "private-row-0"));
+                try std.testing.expectEqualStrings("private-row-5", try txn.get(.{}, "updated"));
+                try std.testing.expectError(error.NotFound, txn.get(.{}, "private-row-1"));
+                var cursor = try txn.openCursor(.{});
+                defer cursor.close();
+                var entry = try cursor.seekAtOrAfter("private-row-1");
+                for ([_][]const u8{ "private-row-2", "private-row-3", "private-row-4", "private-row-5" }) |expected| {
+                    try std.testing.expectEqualStrings(expected, entry.?.key);
+                    try std.testing.expectEqualStrings(marker, entry.?.value);
+                    entry = try cursor.next();
+                }
+                try std.testing.expectEqualStrings("updated", entry.?.key);
+            }
+            // A populated plaintext cache cannot authorize a different run key,
+            // even with a matching WAL key and public store identifier.
+            var wrong = scope;
+            defer wrong.deinit();
+            wrong.runs.?.key[0] ^= 1;
+            var wrong_opts = options;
+            wrong_opts.wal_protection = &wrong;
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, source, wrong_opts));
+            try tmp.dir.rename("live", tmp.dir, "previous", io);
+            {
+                var replacement = try Backend.open(a, source, wrong_opts);
+                defer replacement.close();
+                try std.testing.expect(original_generation != replacement.root_generation);
+                var write = try replacement.beginWrite();
+                defer write.abort();
+                try write.put(.{}, "private-row-0", "new store value");
+                try write.commit();
+                try replacement.finalizeDeferredStorageWork();
+            }
+            {
+                var reopened = try Backend.open(a, source, wrong_opts);
+                defer reopened.close();
+                var txn = try reopened.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("new store value", try txn.get(.{}, "private-row-0"));
+            }
+        }
+
+        test "directory encryption split streams runs across independent store keys" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            const left = try std.fs.path.join(a, &.{ root, "left" });
+            defer a.free(left);
+            const right = try std.fs.path.join(a, &.{ root, "right" });
+            defer a.free(right);
+            var parent_key = WalProtection.initForDirectory(io, &@splat(1), @splat(1));
+            defer parent_key.deinit();
+            var child_key = WalProtection.initForDirectory(io, &@splat(1), @splat(2));
+            defer child_key.deinit();
+            const parent_opts: Options = .{ .wal_protection = &parent_key, .flush_threshold = 10_000, .table_block_compression = .none };
+            var child_opts = parent_opts;
+            child_opts.wal_protection = &child_key;
+            {
+                var parent = try Backend.open(a, left, parent_opts);
+                defer parent.close();
+                const batches = [_][]const []const u8{ &.{"right-only"}, &.{ "a", "right-overlap" } };
+                for (batches) |keys| {
+                    var txn = try parent.beginWrite();
+                    defer txn.abort();
+                    for (keys) |key| try txn.put(.{}, key, "split-private-value");
+                    try txn.commit();
+                    try parent.finalizeDeferredStorageWork();
+                }
+                // A split must include commits that ordinary background flush
+                // admission cannot publish under the current I/O budget.
+                parent.options.background_io_budget_bytes = 1;
+                parent.options.background_io_allow_oversized_single_job = false;
+                var pending = try parent.beginWrite();
+                defer pending.abort();
+                try pending.put(.{}, "right-pending", "split-private-value");
+                try pending.commit();
+                try std.testing.expectError(error.LsmDirectoryProtectionRequired, parent.prepareSplitRightToDir("m", right, .{}));
+                try std.testing.expectError(error.LsmSplitRequiresDistinctStore, parent.prepareSplitRightToDir("m", right, parent_opts));
+                try std.testing.expect(try parent.prepareSplitRightToDir("a", right, child_opts));
+                try std.testing.expect(try parent.prepareSplitRightToDir("m", right, child_opts));
+                try std.testing.expect(try parent.rewriteLeftInPlace("m"));
+            }
+            for ([_][]const u8{ left, right }, 0..) |path, side| {
+                var owner = try Backend.open(a, path, if (side == 0) parent_opts else child_opts);
+                defer owner.close();
+                var read = try owner.beginRead();
+                defer read.abort();
+                for ([_][]const u8{ "right-only", "a", "right-overlap", "right-pending" }) |key| {
+                    if ((std.mem.order(u8, key, "m") == .lt) == (side == 0)) {
+                        try std.testing.expectEqualStrings("split-private-value", try read.get(.{}, key));
+                    } else try std.testing.expectError(error.NotFound, read.get(.{}, key));
+                }
+                for (try owner.runs.testItems(a)) |run| {
+                    const wrong = if (side == 0) &child_key else &parent_key;
+                    try std.testing.expectError(error.AuthenticationFailed, repository_mod.ProtectedRunFile.open(owner.storage.?, a, path, run.id, &wrong.runs.?));
+                }
+            }
+        }
+
+        test "directory encryption split preserves old child when a later source run fails authentication" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            const source = try std.fs.path.join(a, &.{ root, "source" });
+            defer a.free(source);
+            const child = try std.fs.path.join(a, &.{ root, "child" });
+            defer a.free(child);
+            var parent_key = WalProtection.initForDirectory(io, &@splat(7), @splat(11));
+            defer parent_key.deinit();
+            var child_key = WalProtection.initForDirectory(io, &@splat(7), @splat(12));
+            defer child_key.deinit();
+            const source_opts: Options = .{ .wal_protection = &parent_key, .flush_threshold = 10_000, .foreground_soft_compaction = false };
+            var child_opts = source_opts;
+            child_opts.wal_protection = &child_key;
+            {
+                var previous = try Backend.open(a, child, child_opts);
+                defer previous.abandonAfterCrash();
+                var write = try previous.beginWrite();
+                defer write.abort();
+                try write.put(.{}, "previous", "committed through the old WAL");
+                try write.commit();
+                try std.testing.expectEqual(@as(usize, 0), previous.runs.count());
+            }
+
+            var parent = try Backend.open(a, source, source_opts);
+            defer parent.close();
+            for ([_][]const u8{ "right-first", "right-second" }) |key| {
+                var write = try parent.beginWrite();
+                defer write.abort();
+                try write.put(.{}, key, key);
+                try write.commit();
+                try parent.finalizeDeferredStorageWork();
+            }
+            try std.testing.expectEqual(@as(usize, 2), parent.runs.count());
+            // Copy visits the oldest L0 first. Damage the newest file only, so
+            // the first complete replacement SST already exists at failure.
+            const file = try std.Io.Dir.cwd().openFile(io, parent.runs.at(0).path.?, .{ .mode = .read_write });
+            defer file.close(io);
+            var saved: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &saved, 0));
+            try file.writePositionalAll(io, &.{saved[0] ^ 1}, 0);
+            try std.testing.expectError(error.AuthenticationFailed, parent.prepareSplitRightToDir("m", child, child_opts));
+            {
+                var previous = try Backend.open(a, child, child_opts);
+                defer previous.close();
+                var read = try previous.beginRead();
+                defer read.abort();
+                try std.testing.expectEqualStrings("committed through the old WAL", try read.get(.{}, "previous"));
+                try std.testing.expectError(error.NotFound, read.get(.{}, "right-first"));
+            }
+            try file.writePositionalAll(io, &saved, 0);
+            try std.testing.expect(try parent.prepareSplitRightToDir("m", child, child_opts));
+            var replaced = try Backend.open(a, child, child_opts);
+            defer replaced.close();
+            var read = try replaced.beginRead();
+            defer read.abort();
+            try std.testing.expectError(error.NotFound, read.get(.{}, "previous"));
+            for ([_][]const u8{ "right-first", "right-second" }) |key|
+                try std.testing.expectEqualStrings(key, try read.get(.{}, key));
         }
 
         test "lsm wal protected standalone checkpoint restores a scoped writer and a read-only cut" {

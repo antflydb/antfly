@@ -14,7 +14,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. The directory LSM has an internal opt-in encrypted WAL for primary records and changefeed frames. The native repository can also publish and read encrypted sorted runs through explicit calls. | Protect table-owned primary data, WAL, Raft, history, indexes, artifacts and temporary storage across engines. |
+| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. An embedded native directory store can encrypt primary WAL records, changefeed frames and immutable runs during flush, ingest, compaction and split. Its native checkpoint carries the required protection mode. | Provision table keys through the catalog and cover live manifest metadata, Raft, history, secondary indexes, artifacts and scratch across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
 | Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and fleet-wide reconciliation of retained copies before key retirement. |
 
@@ -349,8 +349,9 @@ incompatible format. A writer refuses to enable this format over an existing leg
 WAL. Existing deployments need a coordinated migration and a compatible reader
 fleet. Key selection is currently available through the embedded LSM options.
 Provisioning distinct store identities for splits, restores and distributed
-replicas remains part of table policy work. Sorted runs, Raft, index artifacts,
-scratch and other directory data still require encrypted volumes. [Directory WAL](pkg/antfly-embedded/src/storage/lsm_backend/wal.zig)
+replicas remains part of table policy work. WAL-only stores still need encrypted
+volumes for sorted runs. Both modes rely on encrypted volumes for live manifest
+metadata, Raft, secondary artifacts and scratch. [Directory WAL](pkg/antfly-embedded/src/storage/lsm_backend/wal.zig)
 · [Record format](pkg/antfly-embedded/src/storage/lsm_backend/wal_cipher.zig)
 
 The database regression writes the same sensitive field to a document table
@@ -374,19 +375,20 @@ nonce. Copying the checkpoint or sealing it with hard links retains the same
 manifest bytes. Opening the cut requires the original table key and store ID.
 A read-only open authenticates the manifest and checks that the cut has no
 mutable log. The first writable open authenticates the manifest before it
-creates the restored WAL's key verifier and segment index. Protected native
-backup inventories declare primary artifact version 2. Ordinary physical
-checkpoints retain version 1. Restore checks the declared version against
+creates the restored WAL's key verifier and segment index. The native backup inventory declares primary artifact version 1 for ordinary
+checkpoints, version 2 for WAL-only protection and version 3 for WAL and
+sorted-run protection. Each protected version has a distinct manifest header. Restore checks the declared version against
 the installed manifest header before opening the primary.
 [Native backup inventory](pkg/antfly-embedded/src/storage/db/native_backup.zig)
 
 For a replacement of the same store, the checkpoint carries its existing WAL
-scope. For a fork, the owner can call `NativeCheckpoint.rebindRestoredWal`
-on the pin before transport, supplying both source and destination scopes.
-The operation authenticates the original manifest and seals it for the new
-writer. It does not rewrite run files. These checkpoint rules apply to WAL
-protection. Run contents, live manifest metadata and other files in a native
-backup still need encrypted storage. The catalog must provision a new scope
+scope. For a WAL-only fork, the owner can call
+`NativeCheckpoint.rebindRestoredWal` on the pin before transport, supplying
+both source and destination scopes. It authenticates the original manifest
+and seals it for the new writer. A version 3 cut requires its original store
+and run keys. Rebinding it to another scope returns `LsmRunRekeyRequired`.
+Forking these checkpoints requires a run rewrite. Files outside the protected
+primary still require encrypted storage. The catalog must provision a new scope
 for each independently writable replica. An authenticated complete older cut
 can still be replayed without an independently trusted generation record.
 [Checkpoint format](pkg/antfly-embedded/src/storage/lsm_backend/wal_checkpoint.zig)
@@ -429,12 +431,26 @@ filesystem append and sync operations.
 
 ### Immutable directory run files
 
-The directory repository can write a protected sorted run with
-`StreamingRunFileWriter.initWithProtection` and open it with
-`ProtectedRunFile.open`. Selection is currently per repository call. A live
-directory database still requires encrypted volumes. Its normal flush,
-compaction, catalog and snapshot paths need a common policy before an operator
-can select table encryption.
+An embedded caller selects `WalProtection.initForDirectory(io, table_key,
+store_id)` for a new native directory primary and passes it through the LSM
+`wal_protection` option for its lifetime. This requires a filesystem provider
+that can pin a fresh immutable mapping. The store derives separate keys for
+WAL and immutable runs. Its authenticated mode marker and WAL index fence
+writers opened with a missing key or a weaker mode. Enrollment refuses an
+existing unprotected run directory or live manifest. Existing stores require
+a verified migration. `initForStore` continues to open the WAL-only format.
+
+Normal flushes, sorted ingestion and compaction stream directly into protected
+files, including intermediate merge outputs. Each merge cursor pins its
+ciphertext generation, authenticates the index and decrypts the windows it
+uses. Point and batch reads use the same logical table layout. Cache identity
+includes the protection scope. A split reads under the parent's key and
+streams right-side records under a distinct child store identity, retaining
+the newest value and any deletion marker. Embedded callers supply the child
+scope in `DB.splitWithOptions` through `destination_protection` and use it
+to reopen the child. A same-store native checkpoint copies or hard-links ciphertext
+runs and seals the exported manifest. Catalog-driven table selection and
+distributed replica provisioning remain open.
 
 The writer compresses the table before encryption. Keys, values, namespace
 names, Bloom filters and the routing index inside the file all receive the same
@@ -465,6 +481,16 @@ Five repository tests passed on macOS and Linux arm64. They include
 independent OpenSSL fixtures for both suites and a reader that holds its old
 generation while a separate storage instance replaces the file.
 
+The native macOS arm64 integration tests exercised sorted ingestion, flush,
+compaction, cached batch reads and scans, and native restores of both document
+and relational records. A split test corrupted a later source run after the
+first output could be written. The previous child still returned a committed
+write recovered from its WAL, and a retry after repair installed the complete
+replacement. Separate tests checked the mode marker after truncation and
+the shared cache after replacing a store at the same path with a new run key.
+[Backend integration tests](pkg/antfly-embedded/src/storage/lsm_backend.zig)
+· [Database tests](pkg/antfly-embedded/src/storage/db/db.zig)
+
 Each ReleaseFast benchmark ran six paired trials with 8,192 rows, 2 KiB
 values and compression disabled. The protected file occupied 17,185,760 bytes
 versus 17,118,816 bytes for the ordinary run, an increase of 0.39%. Both
@@ -484,6 +510,38 @@ with the following command.
 zig build lite-native-test -Doptimize=ReleaseFast \
   '-Dtest-filter=storage contention benchmark protected sorted runs'
 ```
+
+A native macOS arm64 ReleaseFast run compared the three modes through the
+LSM write API, with other builds active on the host. Six trials per mode
+alternated order. Each overwrite phase wrote 4,096 keyed 1 KiB values in
+64-row synced batches, flushed 16 times and completed four compactions.
+Medians include foreground work and finalization. The last column counts
+bytes published by compaction during that phase.
+
+| Primary protection | Overwrites per second | Compaction output bytes |
+| --- | ---: | ---: |
+| Ordinary | 40,058 | 8,684,132 |
+| WAL only | 38,535 | 8,684,132 |
+| WAL and runs | 29,982 | 8,718,356 |
+
+From `zig/`, build the write benchmark as above. Repeat the following with
+each protection mode (omit the final flag for ordinary storage, or substitute
+`--wal-protected` for WAL only).
+
+```sh
+./zig-out/bin/lsm_write_bench --storage native_direct --mode default \
+  --workload-set hot_overwrite --samples 1 --keys 2048 --hot-keys 1024 \
+  --overwrite-rounds 4 --value-size 1024 --value-pattern keyed --batch-size 64 \
+  --flush-threshold 128 --flush-threshold-bytes 262144 --compact-threshold-runs 2 \
+  --hot-maintenance-steps 40 --wal-sync-on-commit --directory-protected
+```
+
+Adding `--readers 2` runs two point readers over the hot keys while the
+writer updates them. Across another six trials per mode, all 3,797,254
+lookups succeeded. The median trial's p99 landed in the same histogram
+bucket (upper bound 4,095 ns) in each mode. The workload repeatedly visits
+1,024 keys and measures warm reads, including the transaction open and close.
+Cold reads and larger working sets still need qualification.
 
 ## Delivery and acceptance
 

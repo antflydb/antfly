@@ -483,7 +483,7 @@ pub fn loadManifestWithProtection(
     };
     var raw_manifest_owned = true;
     errdefer if (raw_manifest_owned) allocator.free(raw_manifest);
-    if (std.mem.startsWith(u8, raw_manifest, wal_checkpoint.magic)) {
+    if (wal_checkpoint.version(raw_manifest) != 1) {
         const plain = try wal_checkpoint.open(allocator, protection, raw_manifest);
         allocator.free(raw_manifest);
         raw_manifest = plain;
@@ -666,9 +666,25 @@ pub fn persistRunFileWithStorageAccountedOptions(
     cache_intent: storage_io.AtomicWriteCacheIntent,
     max_file_bytes: usize,
 ) ![]u8 {
+    return persistRunFileWithProtection(storage, allocator, root_dir, run, bloom_config, compression_policy, prefix_extractor, resource_manager, cache_intent, max_file_bytes, null);
+}
+
+pub fn persistRunFileWithProtection(
+    storage: storage_io.Storage,
+    allocator: Allocator,
+    root_dir: []const u8,
+    run: *Run,
+    bloom_config: bloom.Config,
+    compression_policy: lsm_table_file.CompressionPolicy,
+    prefix_extractor: lsm_table_file.PrefixExtractor,
+    resource_manager: ?*resource_manager_mod.ResourceManager,
+    cache_intent: storage_io.AtomicWriteCacheIntent,
+    max_file_bytes: usize,
+    protection: ?*const RunProtection,
+) ![]u8 {
     const state = run.state orelse return error.RunStateUnavailable;
     var writer: StreamingRunFileWriter = undefined;
-    try writer.initInPlace(
+    try writer.initWithProtection(
         storage,
         allocator,
         root_dir,
@@ -680,6 +696,7 @@ pub fn persistRunFileWithStorageAccountedOptions(
         prefix_extractor,
         resource_manager,
         cache_intent,
+        protection,
     );
     var writer_active = true;
     errdefer if (writer_active) writer.deinit();
@@ -1626,6 +1643,57 @@ pub fn loadRunTableBorrowedAllocWithStorage(
     return try lsm_table_file.decodeBorrowedOwnedAlloc(allocator, raw_table);
 }
 
+/// Holds the authenticated generation from footer discovery through index
+/// decoding. Compaction can transfer the same reader to its data cursor.
+/// Providers with window-scoped descriptors continue to resolve immutable run
+/// paths through their usual bounded I/O operations.
+pub const RunIndexReader = struct {
+    storage: storage_io.Storage,
+    allocator: Allocator,
+    path: []const u8,
+    file: ?storage_io.PinnedWindowedFile,
+
+    pub fn open(storage: storage_io.Storage, allocator: Allocator, path: []const u8) !RunIndexReader {
+        return .{ .storage = storage, .allocator = allocator, .path = path, .file = try storage.openPinnedWindowedFile(allocator, path) };
+    }
+
+    pub fn deinit(self: *RunIndexReader) void {
+        if (self.file) |*file| file.reader.deinit();
+        self.* = undefined;
+    }
+
+    pub fn loadFooter(self: *RunIndexReader) !lsm_table_file.Footer {
+        if (self.file) |*file| {
+            var trailer: [lsm_table_file.footer_len]u8 = undefined;
+            if (file.length < trailer.len) return error.InvalidTableFile;
+            try file.reader.readRangeInto(file.length - trailer.len, &trailer);
+            return decodeRunFooter(file.length, &trailer);
+        }
+        return loadRunFooterWithStorage(self.storage, self.allocator, self.path);
+    }
+
+    pub fn loadIndex(self: *RunIndexReader, comptime Index: type, footer: lsm_table_file.Footer) !Index {
+        const metadata = if (self.file) |*file|
+            try file.reader.readRangeAlloc(self.allocator, footer.metadata_offset, footer.metadata_len)
+        else
+            try self.storage.readFileRangeAlloc(self.allocator, self.path, footer.metadata_offset, footer.metadata_len);
+        defer self.allocator.free(metadata);
+        return switch (Index) {
+            lsm_table_file.TableIndex => lsm_table_file.decodeIndexFromFooterAlloc(self.allocator, footer, metadata),
+            lsm_table_file.SequentialTableIndex => lsm_table_file.decodeSequentialIndexFromFooterAlloc(self.allocator, footer, metadata),
+            else => @compileError("unsupported run index"),
+        };
+    }
+
+    pub fn takeDataReader(self: *RunIndexReader) !storage_io.ColdSequentialReader {
+        if (self.file) |file| {
+            self.file = null;
+            return file.reader;
+        }
+        return self.storage.beginWindowedColdRead(self.allocator, self.path);
+    }
+};
+
 pub fn loadRunTableIndexAllocWithStorage(
     storage: storage_io.Storage,
     allocator: Allocator,
@@ -1635,10 +1703,9 @@ pub fn loadRunTableIndexAllocWithStorage(
     // obsoleted and reclaimed it after this reader loaded the manifest;
     // propagate the transient error so callers can retry against a fresh
     // manifest instead of misreporting a format mismatch.
-    const footer = try loadRunFooterWithStorage(storage, allocator, path);
-    const metadata_bytes = try storage.readFileRangeAlloc(allocator, path, footer.metadata_offset, footer.metadata_len);
-    defer allocator.free(metadata_bytes);
-    return try lsm_table_file.decodeIndexFromFooterAlloc(allocator, footer, metadata_bytes);
+    var reader = try RunIndexReader.open(storage, allocator, path);
+    defer reader.deinit();
+    return reader.loadIndex(lsm_table_file.TableIndex, try reader.loadFooter());
 }
 
 pub fn loadRunSequentialTableIndexAllocWithStorage(
@@ -1646,10 +1713,9 @@ pub fn loadRunSequentialTableIndexAllocWithStorage(
     allocator: Allocator,
     path: []const u8,
 ) !lsm_table_file.SequentialTableIndex {
-    const footer = try loadRunFooterWithStorage(storage, allocator, path);
-    const metadata_bytes = try storage.readFileRangeAlloc(allocator, path, footer.metadata_offset, footer.metadata_len);
-    defer allocator.free(metadata_bytes);
-    return try lsm_table_file.decodeSequentialIndexFromFooterAlloc(allocator, footer, metadata_bytes);
+    var reader = try RunIndexReader.open(storage, allocator, path);
+    defer reader.deinit();
+    return reader.loadIndex(lsm_table_file.SequentialTableIndex, try reader.loadFooter());
 }
 
 pub fn loadRunFooterWithStorage(
@@ -1694,6 +1760,10 @@ pub const ProtectedRunFile = struct {
     pub fn open(storage: storage_io.Storage, allocator: Allocator, root: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
         const path = try runPath(allocator, root, id);
         defer allocator.free(path);
+        return openPath(storage, allocator, path, id, protection);
+    }
+
+    pub fn openPath(storage: storage_io.Storage, allocator: Allocator, path: []const u8, id: u64, protection: *const RunProtection) !ProtectedRunFile {
         if (!storage.vtable.direct_immutable_mapping) return error.MappedArtifactUnsupported;
         // Resolve the current name even when a different process published it.
         // Existing readers retain their own inode and publication key.
@@ -1711,6 +1781,14 @@ pub const ProtectedRunFile = struct {
 
     pub fn readInto(self: *const ProtectedRunFile, offset: u64, out: []u8) !void {
         return self.reader.readInto(offset, out);
+    }
+
+    pub fn readAlloc(self: *const ProtectedRunFile, a: Allocator, offset: u64, len: usize) ![]u8 {
+        if (offset > self.reader.length or len > self.reader.length - offset) return error.EndOfStream;
+        const bytes = try a.alloc(u8, len);
+        errdefer a.free(bytes);
+        try self.readInto(offset, bytes);
+        return bytes;
     }
 
     pub fn loadIndex(self: *const ProtectedRunFile, allocator: Allocator) !lsm_table_file.TableIndex {
@@ -2615,15 +2693,17 @@ test "protected sorted run streams real table keys and values and pins its gener
     const secret = "patient-private-notes";
     const path = try runPath(a, root, 42);
     defer a.free(path);
-    var previous: ?ProtectedRunFile = null;
-    defer if (previous) |*old| old.deinit();
+    var view: @import("run_reads.zig").View = .{ .allocator = a, .physical = storage, .protection = &protection };
+    var pinned: ?RunIndexReader = null;
+    defer if (pinned) |*old| old.deinit();
+    var pinned_footer: lsm_table_file.Footer = undefined;
     for (0..2) |generation| {
         @memset(&value, @intCast('a' + generation));
         @memcpy(value[0..secret.len], secret);
         var writer: StreamingRunFileWriter = undefined;
-        try writer.initWithProtection(publisher.storage(), a, root, 42, 48, max_run_file_read_bytes, .{}, .none, .none, null, .cold_sequential, &protection);
+        try writer.initWithProtection(publisher.storage(), a, root, 42, 48 + generation, max_run_file_read_bytes, .{}, .none, .none, null, .cold_sequential, &protection);
         defer writer.deinit();
-        for (0..48) |i| {
+        for (0..48 + generation) |i| {
             var key_buf: [40]u8 = undefined;
             const key = try std.fmt.bufPrint(&key_buf, "patient-secret-key-{d:0>3}", .{i});
             try writer.appendEntry(.{ .namespace_name = "sensitive-namespace", .key = key, .value = &value });
@@ -2641,8 +2721,11 @@ test "protected sorted run streams real table keys and values and pins its gener
         defer wrong.deinit();
         try std.testing.expectError(error.AuthenticationFailed, ProtectedRunFile.open(storage, a, root, 42, &wrong));
         var file = try ProtectedRunFile.open(storage, a, root, 42, &protection);
-        defer if (generation != 0) file.deinit();
-        if (generation == 0) previous = file;
+        defer file.deinit();
+        if (generation == 0) {
+            pinned = try RunIndexReader.open(view.storage(), a, path);
+            pinned_footer = try pinned.?.loadFooter();
+        }
         var index = try file.loadIndex(a);
         defer index.deinit(a);
         const key = "patient-secret-key-023";
@@ -2655,8 +2738,16 @@ test "protected sorted run streams real table keys and values and pins its gener
         const found = (try lsm_table_file.findExactEntryInBlock(&index, bytes, block, "sensitive-namespace", key)).?;
         try std.testing.expectEqualSlices(u8, &value, found.entry.value);
         if (generation != 0) {
-            try previous.?.readInto(offset, bytes);
-            const old = (try lsm_table_file.findExactEntryInBlock(&index, bytes, block, "sensitive-namespace", key)).?;
+            var old_index = try pinned.?.loadIndex(lsm_table_file.TableIndex, pinned_footer);
+            defer old_index.deinit(a);
+            try std.testing.expectEqual(@as(usize, 48), old_index.entryCount());
+            var old_reader = try pinned.?.takeDataReader();
+            defer old_reader.deinit();
+            const old_block = old_index.findBlockIndex("sensitive-namespace", key) orelse return error.NotFound;
+            const old_window = old_index.blockWindow(old_block);
+            const old_bytes = try old_reader.readRangeAlloc(a, lsm_table_file.header_len + old_window.physicalRelativeOffset(), old_window.physicalLen());
+            defer a.free(old_bytes);
+            const old = (try lsm_table_file.findExactEntryInBlock(&old_index, old_bytes, old_block, "sensitive-namespace", key)).?;
             try std.testing.expectEqual(@as(u8, 'a'), old.entry.value[secret.len]);
         }
     }

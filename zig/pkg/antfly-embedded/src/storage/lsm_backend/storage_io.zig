@@ -253,6 +253,13 @@ pub const ColdSequentialReader = struct {
     }
 };
 
+/// A windowed reader whose logical length and contents belong to a single
+/// immutable generation. It holds no persistent descriptor permit.
+pub const PinnedWindowedFile = struct {
+    reader: ColdSequentialReader,
+    length: u64,
+};
+
 pub const RangeReadFuture = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -629,6 +636,9 @@ pub const Storage = struct {
         append_file_absolute: ?*const fn (*anyopaque, []const u8, []const u8, bool) anyerror!void = null,
         begin_atomic_write: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!AtomicWriteSink = null,
         begin_cold_sequential_read: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!ColdSequentialReader = null,
+        /// A cursor with no persistent file-descriptor permit. An immutable
+        /// mapping may supply this directly and survive pathname replacement.
+        open_pinned_windowed_file: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!PinnedWindowedFile = null,
         begin_cold_random_read: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!ColdSequentialReader = null,
         try_begin_cold_random_reads: ?*const fn (*anyopaque, Allocator, []const []const u8) anyerror!?[]ColdSequentialReader = null,
         cold_sequential_reader_capacity: ?*const fn (*anyopaque) usize = null,
@@ -908,11 +918,17 @@ pub const Storage = struct {
         return try GenericColdSequentialReader.create(allocator, self, path);
     }
 
+    pub fn openPinnedWindowedFile(self: Storage, allocator: Allocator, path: []const u8) !?PinnedWindowedFile {
+        const open = self.vtable.open_pinned_windowed_file orelse return null;
+        return try BoundaryAbi.call("open_pinned_windowed_file", self.boundary_dispatch, open, .{ self.ptr, allocator, path });
+    }
+
     /// A cursor over an immutable path pinned by the caller's run snapshot.
     /// Private cold descriptors live only for one read window, never across
     /// admission for another input or the output writer. Unlike a stable file
     /// lease, this must not be used for replaceable WAL or CURRENT paths.
     pub fn beginWindowedColdRead(self: Storage, allocator: Allocator, path: []const u8) !ColdSequentialReader {
+        if (try self.openPinnedWindowedFile(allocator, path)) |file| return file.reader;
         return try GenericColdSequentialReader.createWithPolicy(allocator, self, path, self.coldSequentialReaderCapacity() != 0);
     }
 

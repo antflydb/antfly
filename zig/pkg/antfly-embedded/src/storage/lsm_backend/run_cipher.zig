@@ -237,6 +237,18 @@ pub const Reader = struct {
         std.crypto.secureZero(u8, &self.prefix);
     }
 
+    /// Ciphertext ranges read for a validated logical interval. Prefix bytes
+    /// are already resident in the authenticated footer.
+    pub fn rangeStats(self: *const Reader, offset: u64, len: usize) storage_io.ColdReadStats {
+        const end = offset + len;
+        if (len == 0 or end <= prefix_len) return .{ .logical_bytes = len };
+        const first = (offset -| prefix_len) / block_len;
+        const last = (end - 1 - prefix_len) / block_len;
+        const pages = last - first + 1;
+        const body_end = @min(self.length - prefix_len, (last + 1) * block_len);
+        return .{ .logical_bytes = len, .physical_bytes = body_end - first * block_len + pages * tag_len, .physical_reads = pages };
+    }
+
     pub fn readInto(self: *const Reader, offset: u64, out: []u8) !void {
         if (offset > self.length or out.len > self.length - offset) return error.EndOfStream;
         if (out.len == 0) return;

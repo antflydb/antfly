@@ -27,6 +27,7 @@ pub const Lane = enum(u8) { main, changefeed };
 /// The caller owns the unwrapped data key for the lifetime of the WAL owner.
 /// scope_id identifies one physical store incarnation across reopen and copy.
 pub const Protection = struct {
+    runs: ?@import("run_cipher.zig").Protection = null,
     io: std.Io,
     scope_id: [16]u8,
     key: [Aead.key_length]u8,
@@ -34,12 +35,30 @@ pub const Protection = struct {
     /// A table DEK may protect several stores and data formats. Only this
     /// store's domain-separated WAL subkey is retained by its backend.
     pub fn initForStore(io: std.Io, table_key: *const [32]u8, scope_id: [16]u8) Protection {
+        return deriveWal(io, table_key, scope_id, "antfly/directory-wal/store-key/v2");
+    }
+
+    fn deriveWal(io: std.Io, table_key: *const [32]u8, scope_id: [16]u8, comptime wal_domain: []const u8) Protection {
         const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
         var derive = Hmac.init(table_key);
-        derive.update("antfly/directory-wal/store-key/v2");
+        derive.update(wal_domain);
         derive.update(&scope_id);
         var result = Protection{ .io = io, .scope_id = scope_id, .key = undefined };
         derive.final(&result.key);
+        return result;
+    }
+
+    /// New directory stores can enroll both the WAL and immutable table runs.
+    pub fn initForDirectory(io: std.Io, table_key: *const [32]u8, scope_id: [16]u8) Protection {
+        var scope = deriveWal(io, table_key, scope_id, "antfly/directory/wal-store-key/v1");
+        scope.runs = .initForStore(io, table_key, scope_id);
+        return scope;
+    }
+
+    pub fn runMarker(self: *const Protection) [64]u8 {
+        var result: [64]u8 = undefined;
+        result[0..32].* = self.controlTag("antfly/directory/required-mode/v1", "wal-and-runs");
+        result[32..].* = self.controlTag("antfly/directory-wal/required-run-key/v1", &self.runs.?.key);
         return result;
     }
 
@@ -62,6 +81,7 @@ pub const Protection = struct {
     }
 
     pub fn deinit(self: *Protection) void {
+        if (self.runs) |*runs| runs.deinit();
         std.crypto.secureZero(u8, &self.key);
     }
 };
