@@ -119,6 +119,39 @@
     },
     "cpu_sample": "The main thread was observed in Metal's requestResidency call from whole-model buffer preparation during the first grouped expert projection. The aggregate stack sample did not measure call duration."
   },
+  "stinkbug_pinned_pilot": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "pinned_binary_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "scope": "Two opposite-order warm-file pairs per prompt. Both engines used greedy generation and F16 KV cache. Antfly used shared weights and paired layers on both prompts and included four-row Q4, four-value attention and ordered resident RMS on 870 rows. A separate pinned instrumentation run verified the complete prompt IDs for each case and reproduced the timed llama.cpp standard output.",
+    "fixed_history_scope": "One separate pinned replay per prompt forced all frozen native output IDs. The timed Antfly runs naturally produced those IDs.",
+    "workloads": [
+      {
+        "prompt_tokens": 29,
+        "output_tokens": 16,
+        "natural_matching_prefix": 3,
+        "natural_matching_positions": 3,
+        "prompt_ids_sha256_le_i32": "12f5e358d5c4e00561903139bb70beccc17833693c28146088cac4c04606dab0",
+        "natural_pairs": [
+          {"order": ["antfly", "pinned"], "antfly": {"prefill_ms": 219, "decode_ms": 225, "fresh_s": 2.715476}, "pinned": {"prefill_ms": 74.48, "decode_ms": 149.07, "fresh_s": 1.151986}},
+          {"order": ["pinned", "antfly"], "antfly": {"prefill_ms": 218, "decode_ms": 226, "fresh_s": 0.901574}, "pinned": {"prefill_ms": 112.17, "decode_ms": 163.39, "fresh_s": 6.559045}}
+        ],
+        "pinned_fixed_history": {"prefill_ms": 113.08, "decode_ms": 159.36, "fresh_s": 4.515756, "matching_ids": 16}
+      },
+      {
+        "prompt_tokens": 870,
+        "output_tokens": 32,
+        "natural_matching_prefix": 16,
+        "natural_matching_positions": 16,
+        "prompt_ids_sha256_le_i32": "14b229b4cdb0c6ffe7205823e1a2bd76fbd0a047f65839a4b703e7eadb2035fb",
+        "natural_pairs": [
+          {"order": ["pinned", "antfly"], "antfly": {"prefill_ms": 1089, "decode_ms": 456, "fresh_s": 1.951795}, "pinned": {"prefill_ms": 710.41, "decode_ms": 330.16, "fresh_s": 6.844949}},
+          {"order": ["antfly", "pinned"], "antfly": {"prefill_ms": 1085, "decode_ms": 454, "fresh_s": 2.001833}, "pinned": {"prefill_ms": 698.88, "decode_ms": 317.61, "fresh_s": 1.897858}}
+        ],
+        "pinned_fixed_history": {"prefill_ms": 675.18, "decode_ms": 317.48, "fresh_s": 1.838078, "matching_ids": 32}
+      }
+    ]
+  },
   "screens": {
     "resident-pilot": {
       "host": "Stinkbug",
