@@ -1,0 +1,90 @@
+{
+  "scope": "Transport-only control with Spiderbeetle, the local Mac, Stinkbug and Wolfspider. The local Mac ran the production coordinator relay, including its usual split writes. Each worker checked the token or position header and all 11,264 synthetic activation bytes where applicable. The decode timer starts after worker readiness. The only route change was whether the Wolfspider SSH connection used Glowworm as a jump host. Both routes used the pinned worker host keys. Glowworm was also compiling a package.",
+  "decode_rows_per_run": 32,
+  "activation_bytes": 11264,
+  "stage_order": [
+    "Spiderbeetle",
+    "local Mac",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "direct_wins": 3,
+  "medians_s": {
+    "direct": 2.3143765419999998,
+    "jump": 2.6172470840000006
+  },
+  "runs": [
+    {
+      "decode_seconds": 2.236715083,
+      "stages": [
+        0.7274078770000003,
+        0.004302289999998876,
+        0.7418252490000004,
+        0.7631365420000004
+      ],
+      "decode_rows": 32,
+      "route": "direct",
+      "pair": 0
+    },
+    {
+      "decode_seconds": 2.7123052079999996,
+      "stages": [
+        0.8368651709999981,
+        0.004114370000000811,
+        0.8685634190000004,
+        1.002720081
+      ],
+      "decode_rows": 32,
+      "route": "jump",
+      "pair": 0
+    },
+    {
+      "decode_seconds": 2.6172470840000006,
+      "stages": [
+        0.9412391209999971,
+        0.0038730459999998246,
+        0.622305373000005,
+        1.0497910439999982
+      ],
+      "decode_rows": 32,
+      "route": "jump",
+      "pair": 1
+    },
+    {
+      "decode_seconds": 2.364046333000001,
+      "stages": [
+        0.661363999999999,
+        0.003936000999999578,
+        1.0119353759999896,
+        0.6867697060000122
+      ],
+      "decode_rows": 32,
+      "route": "direct",
+      "pair": 1
+    },
+    {
+      "decode_seconds": 2.3143765419999998,
+      "stages": [
+        0.6983862949999953,
+        0.0041580830000018665,
+        0.9105106229999969,
+        0.7012819580000045
+      ],
+      "decode_rows": 32,
+      "route": "direct",
+      "pair": 2
+    },
+    {
+      "decode_seconds": 2.6015795409999996,
+      "stages": [
+        0.7799782920000027,
+        0.004051787000001639,
+        0.9058049589999992,
+        0.9117056279999982
+      ],
+      "decode_rows": 32,
+      "route": "jump",
+      "pair": 2
+    }
+  ]
+}
