@@ -1,0 +1,61 @@
+{
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "worker_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+  "prompt_tokens": 3750,
+  "output_tokens": 16,
+  "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
+  "output_ids_sha256_le_i32": "64c818bb00f63a5526426f86fd96440fb464671e4e3f481b22ba3b685a828cab",
+  "layer_counts": {
+    "Spiderbeetle": 1,
+    "Stinkbug": 29
+  },
+  "prefill_chunk_rows": 2048,
+  "prefill_wire_bytes": [
+    23068672,
+    19171328
+  ],
+  "scope": "One process per configuration in the listed order. Spiderbeetle used a 6144 MiB streamed budget. Stinkbug held its suffix weights resident. The KV cache used F16 on both configurations. Every run matched the 3750 prompt IDs and all 16 frozen output IDs. Delegated request time includes the caller SSH connection and receipt transfer.",
+  "runs": [
+    {
+      "kv": "host-kv",
+      "coordinator": "caller",
+      "device_kv_stages": [],
+      "prefill_s": 47.62920329199999,
+      "decode_s": 56.96537883300002,
+      "verify_through_worker_exit_s": 112.55315387499999,
+      "decode_stage_and_transport_s": [
+        1.9557736270000277,
+        55.00960520599999
+      ]
+    },
+    {
+      "kv": "device-kv",
+      "coordinator": "caller",
+      "device_kv_stages": [
+        1
+      ],
+      "prefill_s": 24.45296400000001,
+      "decode_s": 6.427121959000004,
+      "verify_through_worker_exit_s": 38.52332583399999,
+      "decode_stage_and_transport_s": [
+        0.8770123300000421,
+        5.550109628999962
+      ]
+    },
+    {
+      "kv": "device-kv",
+      "coordinator": "Spiderbeetle",
+      "device_kv_stages": [
+        1
+      ],
+      "prefill_s": 22.635150459,
+      "decode_s": 2.0780284159999987,
+      "verify_through_worker_exit_s": 32.142501166,
+      "decode_stage_and_transport_s": [
+        0.2634212059999932,
+        1.8146072100000055
+      ],
+      "delegated_request_s": 32.505705916
+    }
+  ]
+}
