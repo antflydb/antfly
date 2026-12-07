@@ -311,6 +311,10 @@ pub fn runFromIterator(
         return try listModels(alloc, io, args, .auto);
     } else if (std.mem.eql(u8, command, "pull")) {
         return try pullModel(alloc, io, args);
+    } else if (std.mem.eql(u8, command, "rm") or std.mem.eql(u8, command, "remove")) {
+        return try removeModels(alloc, io, args);
+    } else if (std.mem.eql(u8, command, "prune")) {
+        return try pruneModels(alloc, io, args);
     } else if (std.mem.eql(u8, command, "convert")) {
         return try (if (engine.enabled) engine.runCommand(.convert, init, try collectArgs(alloc, args), "") else inference.tabular.cli.convertMain(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
@@ -959,6 +963,93 @@ fn parseListModelsDir(args: *std.process.Args.Iterator) !?[]const u8 {
     return models_dir;
 }
 
+fn formatBytes(buf: []u8, bytes: u64) []const u8 {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+    var value: f64 = @floatFromInt(bytes);
+    var unit: usize = 0;
+    while (value >= 1024 and unit + 1 < units.len) : (unit += 1) value /= 1024;
+    return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ value, units[unit] }) catch "?";
+}
+
+const MaintenanceArgs = struct {
+    models_dir: ?[]const u8 = null,
+    dry_run: bool = false,
+    refs: std.ArrayListUnmanaged([]const u8) = .empty,
+};
+
+fn parseMaintenanceArgs(alloc: std.mem.Allocator, args: *std.process.Args.Iterator, allow_refs: bool) !MaintenanceArgs {
+    var parsed: MaintenanceArgs = .{};
+    errdefer parsed.refs.deinit(alloc);
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--models-dir")) {
+            parsed.models_dir = args.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            parsed.dry_run = true;
+        } else if (isHelpArg(arg) or std.mem.startsWith(u8, arg, "-") or !allow_refs) {
+            return error.InvalidArguments;
+        } else try parsed.refs.append(alloc, arg);
+    }
+    return parsed;
+}
+
+/// `antfly inference rm`: remove installations created by `pull`. Each
+/// reference names exactly one installation; the auto and explicit-variant
+/// installations of a repository are removed separately.
+fn removeModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    const usage = "usage: antfly inference rm [--models-dir <dir>] <owner/name[:variant][@revision]>...\n";
+    var parsed = parseMaintenanceArgs(alloc, args, true) catch {
+        std.debug.print("{s}", .{usage});
+        return error.CliDiagnosticReported;
+    };
+    defer parsed.refs.deinit(alloc);
+    if (parsed.refs.items.len == 0 or parsed.dry_run) {
+        std.debug.print("{s}", .{usage});
+        return error.CliDiagnosticReported;
+    }
+    const models_dir = parsed.models_dir orelse defaultModelsDir(alloc);
+    var failed = false;
+    for (parsed.refs.items) |ref_str| {
+        const ref = inference.registry.ModelRef.parse(ref_str) catch {
+            std.debug.print("rm: {s}: expected owner/name[:variant][@revision]\n", .{ref_str});
+            failed = true;
+            continue;
+        };
+        var removed = inference.registry.model_store.removeRef(alloc, io, models_dir, ref) catch |err| switch (err) {
+            error.ModelNotInstalled => {
+                std.debug.print("rm: {s}: not installed in {s}\n", .{ ref_str, models_dir });
+                failed = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer removed.deinit(alloc);
+        var buf: [32]u8 = undefined;
+        std.debug.print("removed {s} ({s})\n", .{ ref_str, formatBytes(&buf, removed.bytes) });
+    }
+    if (failed) return error.CliDiagnosticReported;
+}
+
+/// `antfly inference prune`: garbage-collect the models directory.
+fn pruneModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    var parsed = parseMaintenanceArgs(alloc, args, false) catch {
+        std.debug.print("usage: antfly inference prune [--models-dir <dir>] [--dry-run]\n", .{});
+        return error.CliDiagnosticReported;
+    };
+    defer parsed.refs.deinit(alloc);
+    const models_dir = parsed.models_dir orelse defaultModelsDir(alloc);
+    const report = try inference.registry.model_store.prune(alloc, io, models_dir, parsed.dry_run);
+    var a: [32]u8 = undefined;
+    var b: [32]u8 = undefined;
+    var c: [32]u8 = undefined;
+    var d: [32]u8 = undefined;
+    const verb = if (parsed.dry_run) "would remove" else "removed";
+    std.debug.print("{s} {d} unreferenced shared blob(s) ({s})\n", .{ verb, report.blobs.blobs_removed, formatBytes(&a, report.blobs.bytes_removed) });
+    std.debug.print("{s} {d} abandoned partial pull(s) ({s})\n", .{ verb, report.staging_removed, formatBytes(&b, report.staging_bytes) });
+    std.debug.print("{s} {d} removal leftover(s) ({s})\n", .{ verb, report.tombstones_removed, formatBytes(&c, report.tombstone_bytes) });
+    if (report.staging_in_use > 0) std.debug.print("skipped {d} partial pull(s) still in progress\n", .{report.staging_in_use});
+    std.debug.print("{s} up to {s} in {s}\n", .{ if (parsed.dry_run) "reclaimable:" else "reclaimed", formatBytes(&d, report.reclaimableBytes()), models_dir });
+}
+
 fn pullModel(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
     var argv = std.ArrayListUnmanaged([]const u8).empty;
     defer argv.deinit(alloc);
@@ -1220,6 +1311,8 @@ fn printUsage() void {
         \\  smoke       Run a model smoke test
         \\  list        List available models
         \\  pull        Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
+        \\  rm          Remove a downloaded model installation (owner/name[:variant][@revision])
+        \\  prune       Reclaim disk: unreferenced shared blobs, abandoned partial pulls, removal leftovers
         \\  convert     Convert a native ML model (XGBoost/LightGBM/ONNX) to the antfly tabular IR
         \\
         \\Run options:

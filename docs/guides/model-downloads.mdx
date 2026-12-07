@@ -72,6 +72,54 @@ lookup and chat. Explicit canonical Qwen bundle references, such as
 `Qwen/Qwen3-Embedding-0.6B-GGUF:q8-0-bundle-v1`, still select their immutable
 multi-repository bundles.
 
+## Disk usage and cleanup
+
+Each Hugging Face repository gets one directory, and every format, quantization,
+or revision you pull is its own installation inside it:
+
+```
+~/.antfly/inference/models/
+  .antfly-blobs/                  shared content store
+  BAAI/bge-m3/
+    default/                      antfly inference pull BAAI/bge-m3
+    onnx@main/                    antfly inference pull BAAI/bge-m3:onnx@main
+  gpustack/bge-m3-GGUF/
+    gguf%3AQ8_0/                    antfly inference pull gpustack/bge-m3-GGUF:gguf:Q8_0
+```
+
+Installation names spell the requested variant, with `/` and other unsafe
+characters percent-encoded (`onnx@release%2Fv2`). Each installation's receipt is
+authoritative: `antfly inference list` reports the reference that installed it.
+An unqualified `owner/name` request selects the `default` installation. Models
+pulled by earlier releases (`owner/name` holding files directly, or
+`owner/name--antfly-<hash>`) keep working and move into the repository directory
+the next time that repository is pulled, without downloading again.
+Hand-placed model directories are never moved.
+
+Installations share identical artifacts through the content-addressed store in
+`.antfly-blobs`. A pull clones an artifact whose SHA-256 is already stored
+instead of downloading it, and a completed download that duplicates a stored
+artifact shares its blocks. On copy-on-write filesystems (APFS, Btrfs, XFS) the
+same weights, tokenizer, or projector pulled for several variants or models
+occupy disk once. Each installation keeps its own files and identity, so
+updating or removing one never affects another. Other filesystems keep
+independent copies, as before.
+
+Remove an installation with the same reference that pulled it:
+
+```sh
+antfly inference rm gpustack/bge-m3-GGUF:gguf:Q8_0
+antfly inference rm BAAI/bge-m3
+```
+
+Removal waits for an in-progress pull of that installation and for readers
+constructing from it, then publishes a new catalog generation.
+
+`antfly inference prune` reclaims space nothing references: stored artifacts no
+installation uses, partial downloads left by failed or cancelled pulls (a later
+pull of that model downloads them again), and removal leftovers. Pulls in
+progress are skipped. Use `--dry-run` to see what would be removed.
+
 ## Format selection
 
 An explicit `:gguf`, `:gguf:Q8_0`, `:safetensors`, or `:onnx` request either selects

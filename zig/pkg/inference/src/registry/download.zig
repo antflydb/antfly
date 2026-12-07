@@ -23,6 +23,7 @@ const std = @import("std");
 const httpx = @import("httpx");
 const builtin = @import("builtin");
 const managed_receipt = @import("managed_receipt.zig");
+const blob_store = @import("blob_store.zig");
 const publication_lease = @import("publication_lease.zig");
 const gliner_catalog = @import("gliner_catalog.zig");
 const qwen3vl_catalog = @import("qwen3vl_catalog.zig");
@@ -58,14 +59,21 @@ pub const HubConfig = struct {
     /// Shared wall-clock budget for one artifact's redirects, transfer and
     /// resumable retries. Zero is invalid: a stalled model pull must be finite.
     artifact_timeout_ms: u64 = 30 * 60 * 1000,
+    /// Content-addressed store shared by every managed installation (see
+    /// blob_store.zig). Registry pulls set `<models_dir>/.antfly-blobs`; null
+    /// disables cross-installation reuse and deduplication.
+    blob_store_dir: ?[]const u8 = null,
 };
 
 pub const managed_download_in_progress_filename = managed_receipt.in_progress_filename;
 pub const managed_download_plan_filename = managed_receipt.plan_filename;
 pub const managed_download_complete_filename = managed_receipt.complete_filename;
 pub const managed_download_lock_filename = ".antfly-download.lock";
-const managed_download_staging_suffix = ".antfly-download-staging";
-const managed_download_backup_suffix = ".antfly-download-backup";
+pub const managed_download_staging_suffix = ".antfly-download-staging";
+pub const managed_download_backup_suffix = ".antfly-download-backup";
+/// Prefix of a removed installation awaiting deletion: `.<leaf>.antfly-removed-<nonce>`.
+/// It is never a publication backup, so crash recovery cannot restore it.
+pub const managed_removed_marker = ".antfly-removed-";
 const streamed_download_max_retries: u32 = 3;
 const streamed_download_initial_retry_ms: u64 = 500;
 
@@ -1244,7 +1252,7 @@ fn managedPath(
     return std.fs.path.join(allocator, &.{ dest_dir, filename });
 }
 
-fn managedSiblingPath(
+pub fn managedSiblingPath(
     allocator: std.mem.Allocator,
     destination: []const u8,
     suffix: []const u8,
@@ -1261,7 +1269,7 @@ pub fn managedModelLockPathAlloc(
     return managedSiblingPath(allocator, destination, managed_download_lock_filename);
 }
 
-fn pathExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !bool {
+pub fn pathExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !bool {
     dir.access(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -1269,7 +1277,7 @@ fn pathExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !bool {
     return true;
 }
 
-fn removeTreeIfExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !void {
+pub fn removeTreeIfExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !void {
     if (!try pathExists(dir, io, path)) return;
     try dir.deleteTree(io, path);
 }
@@ -1739,7 +1747,7 @@ pub fn writeManagedArtifactAndUpdatePlan(
     try writeFileAtomically(allocator, io, plan_path, receipt_json);
 }
 
-fn syncManagedDirectory(io: std.Io, path: []const u8) !void {
+pub fn syncManagedDirectory(io: std.Io, path: []const u8) !void {
     // Windows does not expose directory FlushFileBuffers through std.Io.
     // Atomic rename still provides fail-safe visibility there; POSIX targets
     // additionally persist directory-entry ordering across power loss.
@@ -3221,7 +3229,7 @@ fn downloadFileAtRevision(
     expected_git_blob_sha1: ?[]const u8,
 ) !bool {
     try progress.checkCancelled();
-    const cached = try downloadFileAtRevisionUnchecked(
+    const outcome = try downloadFileAtRevisionUnchecked(
         allocator,
         io,
         owner,
@@ -3238,8 +3246,18 @@ fn downloadFileAtRevision(
         expected_git_blob_sha1,
     );
     try progress.checkCancelled();
-    return cached;
+    if (outcome != .shared) {
+        if (config.blob_store_dir) |store| if (expected_sha256) |digest| {
+            const path = try std.fs.path.join(allocator, &.{ dest_dir, filename });
+            defer allocator.free(path);
+            try blob_store.adopt(allocator, io, store, digest, path);
+        };
+    }
+    try progress.checkCancelled();
+    return outcome != .downloaded;
 }
+
+const DownloadOutcome = enum { downloaded, cached, shared };
 
 fn downloadFileAtRevisionUnchecked(
     allocator: std.mem.Allocator,
@@ -3256,7 +3274,7 @@ fn downloadFileAtRevisionUnchecked(
     total_bytes: ?u64,
     expected_sha256: ?[]const u8,
     expected_git_blob_sha1: ?[]const u8,
-) !bool {
+) !DownloadOutcome {
     if (!managed_receipt.artifactPathIsSafe(filename)) return error.InvalidModelArtifactPath;
     if (!hubRevisionIsSafe(revision)) return error.InvalidHubRevision;
     const deadline = try DownloadDeadline.init(io, config.artifact_timeout_ms);
@@ -3268,8 +3286,22 @@ fn downloadFileAtRevisionUnchecked(
     var dest = std.Io.Dir.cwd();
     const dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, filename });
     defer allocator.free(dest_path);
-    if (try existingFinalFileSatisfies(dest, io, dest_path, expected_sha256, expected_git_blob_sha1)) {
-        return true;
+    const hit: ?DownloadOutcome = if (try existingFinalFileSatisfies(dest, io, dest_path, expected_sha256, expected_git_blob_sha1, config.max_artifact_bytes))
+        .cached
+    else if (config.blob_store_dir != null and expected_sha256 != null and
+        try blob_store.reuse(allocator, io, config.blob_store_dir.?, expected_sha256.?, dest_path, config.max_artifact_bytes))
+        .shared
+    else
+        null;
+    if (hit) |outcome| {
+        const partial = try std.fmt.allocPrint(allocator, "{s}.part", .{dest_path});
+        defer allocator.free(partial);
+        const removed = if (dest.deleteFile(io, partial)) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => return err,
+        };
+        if (outcome == .shared or removed) try syncManagedDirectory(io, std.fs.path.dirname(dest_path) orelse ".");
+        return outcome;
     }
 
     var headers_buf: [4][2][]const u8 = undefined;
@@ -3321,7 +3353,7 @@ fn downloadFileAtRevisionUnchecked(
     if (total_bytes) |total| {
         if (resume_from == total) {
             try finalizeDownloadedFile(dest, io, temp_path, dest_path, expected_sha256, expected_git_blob_sha1);
-            return true;
+            return .cached;
         }
         if (resume_from > total) {
             dest.deleteFile(io, temp_path) catch {};
@@ -3446,7 +3478,7 @@ fn downloadFileAtRevisionUnchecked(
                                 expected_sha256,
                                 expected_git_blob_sha1,
                             );
-                            return false;
+                            return .downloaded;
                         }
                         if (resume_from > total) {
                             dest.deleteFile(io, temp_path) catch {};
@@ -3537,7 +3569,7 @@ fn downloadFileAtRevisionUnchecked(
     }
 
     try finalizeDownloadedFile(dest, io, temp_path, dest_path, expected_sha256, expected_git_blob_sha1);
-    return false;
+    return .downloaded;
 }
 
 fn finalizeDownloadedFile(
@@ -3576,11 +3608,13 @@ fn existingFinalFileSatisfies(
     path: []const u8,
     expected_sha256: ?[]const u8,
     expected_git_blob_sha1: ?[]const u8,
+    max_bytes: u64,
 ) !bool {
-    dir.access(io, path, .{}) catch |err| switch (err) {
+    const stat = dir.statFile(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
+    if (stat.size > max_bytes) return false;
     if (expected_sha256) |sum| {
         verifyFileSha256(dir, io, path, sum) catch return false;
         return true;
@@ -4153,9 +4187,9 @@ test "completed artifact cache reuses only digest-verified files" {
 
     const matching = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
     const mismatched = "0000000000000000000000000000000000000000000000000000000000000000";
-    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", matching, null));
-    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", mismatched, null)));
-    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, null)));
+    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", matching, null, 1024));
+    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", mismatched, null, 1024)));
+    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, null, 1024)));
 }
 
 test "completed artifact cache reuses Git blob verified files" {
@@ -4169,8 +4203,8 @@ test "completed artifact cache reuses Git blob verified files" {
 
     const matching = "95d09f2b10159347eece71399a7e2e907ea3df4f";
     const mismatched = "0000000000000000000000000000000000000000";
-    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, matching));
-    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, mismatched)));
+    try std.testing.expect(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, matching, 1024));
+    try std.testing.expect(!(try existingFinalFileSatisfies(tmp.dir, std.testing.io, "payload.bin", null, mismatched, 1024)));
 }
 
 test "hub blob metadata records sha256 identities for cache reuse" {
@@ -4411,6 +4445,78 @@ test "downloadFile rejects artifact paths outside the model root before network 
             null,
         ),
     );
+}
+
+test "downloadFile reuses a verified shared blob without network access" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const payload = "weights shared by two variants";
+    var digest_bytes: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &digest_bytes, .{});
+    const digest = std.fmt.bytesToHex(digest_bytes, .lower);
+
+    const store = try testTmpPath(allocator, tmp, "models/.antfly-blobs");
+    defer allocator.free(store);
+    const seed = try testTmpPath(allocator, tmp, "models/acme/first/model.gguf");
+    defer allocator.free(seed);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(seed).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = seed, .data = payload });
+    try blob_store.adopt(allocator, io, store, &digest, seed);
+    const blob = try blob_store.blobPathAlloc(allocator, store, &digest);
+    defer allocator.free(blob);
+    // Only cloning filesystems populate the store.
+    std.Io.Dir.cwd().access(io, blob, .{}) catch return error.SkipZigTest;
+
+    const staging = try testTmpPath(allocator, tmp, "models/acme/.second.antfly-download-staging");
+    defer allocator.free(staging);
+    try tmp.dir.createDirPath(io, "models/acme/.second.antfly-download-staging/nested");
+    const partial = "models/acme/.second.antfly-download-staging/nested/model.gguf.part";
+    try tmp.dir.writeFile(io, .{ .sub_path = partial, .data = "partial" });
+    // The Hub URL is unreachable: success proves the bytes came from the store.
+    try std.testing.expectError(error.DownloadSizeLimitExceeded, downloadFile(
+        allocator,
+        io,
+        "acme",
+        "second",
+        "nested/model.gguf",
+        staging,
+        .{ .base_url = "http://127.0.0.1:1", .blob_store_dir = store, .max_artifact_bytes = payload.len - 1 },
+        .{},
+        0,
+        1,
+        payload.len,
+        &digest,
+        null,
+    ));
+    const cached = try downloadFile(
+        allocator,
+        io,
+        "acme",
+        "second",
+        "nested/model.gguf",
+        staging,
+        .{ .base_url = "http://127.0.0.1:1", .blob_store_dir = store },
+        .{},
+        0,
+        1,
+        payload.len,
+        &digest,
+        null,
+    );
+    try std.testing.expect(cached);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, partial, .{}));
+    const staged = try testTmpPath(allocator, tmp, "models/acme/.second.antfly-download-staging/nested/model.gguf");
+    defer allocator.free(staged);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, staged, allocator, .limited(1024));
+    defer allocator.free(bytes);
+    try std.testing.expectEqualStrings(payload, bytes);
+    // An independent inode: the first installation's identity is untouched.
+    const seed_stat = try std.Io.Dir.cwd().statFile(io, seed, .{});
+    const staged_stat = try std.Io.Dir.cwd().statFile(io, staged, .{});
+    try std.testing.expect(seed_stat.inode != staged_stat.inode);
 }
 
 test "managed download publication keeps incomplete state fail closed" {

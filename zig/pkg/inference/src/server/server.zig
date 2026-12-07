@@ -937,20 +937,23 @@ fn gemma4MtpAssistantSiblingPath(
     model_path: []const u8,
 ) ?[]const u8 {
     const suffix = "-gguf";
-    if (!std.mem.endsWith(u8, model_path, suffix)) return null;
-    const base_name = std.fs.path.basename(model_path);
+    // The checkpoint is an installation inside its repository container
+    // (`.../<repo>-gguf/<install>`); the companion drafter is pulled as the
+    // default installation of the sibling `-unquantized-assistant` repository.
+    // Pre-container installs sit directly at `.../<repo>-gguf`.
+    const parent = std.fs.path.dirname(model_path) orelse return null;
+    const repo_path = if (std.mem.endsWith(u8, parent, suffix) and registry_mod.install_layout.isInstallContainer(io, parent)) parent else model_path;
+    if (!std.mem.endsWith(u8, repo_path, suffix)) return null;
+    const base_name = std.fs.path.basename(repo_path);
     if (ascii_compat.indexOfIgnoreCase(base_name, "gemma-4-") == null) return null;
     if (ascii_compat.indexOfIgnoreCase(base_name, "-qat-") == null) return null;
-    const sibling = std.fmt.allocPrint(
-        allocator,
-        "{s}-unquantized-assistant",
-        .{model_path[0 .. model_path.len - suffix.len]},
-    ) catch return null;
-    _ = std.Io.Dir.cwd().statFile(io, sibling, .{}) catch {
-        allocator.free(sibling);
-        return null;
-    };
-    return sibling;
+    const sibling = std.fmt.allocPrint(allocator, "{s}-unquantized-assistant", .{repo_path[0 .. repo_path.len - suffix.len]}) catch return null;
+    defer allocator.free(sibling);
+    const current = std.fs.path.join(allocator, &.{ sibling, registry_mod.install_layout.default_install_name }) catch return null;
+    if (dirContainsModel(current)) return current;
+    allocator.free(current);
+    if (dirContainsModel(sibling)) return allocator.dupe(u8, sibling) catch null;
+    return null;
 }
 
 /// A discovered drafter must parse as a model before it may join the request:
@@ -13231,32 +13234,31 @@ pub const Node = struct {
     /// registry's variant leaf for the explicit `.onnx` file name, or that
     /// file directly under the repository directory. Caller frees.
     fn resolveSpeakerModelPath(self: *Node) ![]const u8 {
-        const ref = try registry_mod.ModelRef.parse(speaker_embedding_mod.default_model_ref);
-        const variant_dir = try registry_mod.modelInstallDirAlloc(self.allocator, self.config.models_dir, ref);
-        defer self.allocator.free(variant_dir);
-        const candidates = [_][]const u8{ variant_dir, self.config.models_dir };
-        for (candidates, 0..) |dir, i| {
-            const path = if (i == 0)
-                try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, speaker_embedding_mod.default_model_file })
-            else
-                try std.fmt.allocPrint(self.allocator, "{s}/{s}/{s}/{s}", .{ dir, ref.owner, ref.name, speaker_embedding_mod.default_model_file });
-            if (dirExists(path)) return path;
-            self.allocator.free(path);
-        }
-        return error.SpeakerModelUnavailable;
+        return self.resolveChunkSpeakerPath(self.allocator, speaker_embedding_mod.default_model_ref);
     }
 
     fn resolveChunkSpeakerPath(self: *Node, a: std.mem.Allocator, name: []const u8) ![]const u8 {
         const ref = try registry_mod.ModelRef.parse(name);
         if (!std.mem.endsWith(u8, ref.variant, ".onnx")) return error.UnsupportedSpeakerModel;
-        const dir = try registry_mod.modelInstallDirAlloc(a, self.config.models_dir, ref);
-        defer a.free(dir);
-        const path = try std.fs.path.join(a, &.{ dir, ref.variant });
-        if (dirExists(path)) return path;
-        a.free(path);
-        const fallback = try std.fs.path.join(a, &.{ self.config.models_dir, ref.owner, ref.name, ref.variant });
-        if (dirExists(fallback)) return fallback;
-        a.free(fallback);
+        const io = std.Options.debug_io;
+        for ([_][]const u8{ ref.variant, "auto" }) |variant| {
+            const selection = registry_mod.ModelRef{ .owner = ref.owner, .name = ref.name, .variant = variant };
+            for ([_]registry_mod.install_layout.Location{ .alternate, .primary, .legacy }) |location| {
+                const dir = try location.path(a, self.config.models_dir, selection);
+                defer a.free(dir);
+                switch (try registry_mod.install_layout.receiptMatch(a, io, dir, selection)) {
+                    .different, .incomplete => continue,
+                    .unmanaged, .matching => {},
+                }
+                const path = try std.fs.path.join(a, &.{ dir, ref.variant });
+                const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+                    a.free(path);
+                    continue;
+                };
+                if (stat.kind == .file) return path;
+                a.free(path);
+            }
+        }
         return error.SpeakerModelUnavailable;
     }
     fn chunkSpeakerRevision(self: *Node, path: []const u8, io: std.Io, control: InferenceExecutionControl) ![64]u8 {
@@ -15326,6 +15328,13 @@ pub const Node = struct {
                 return path;
             } else {
                 self.allocator.free(path);
+            }
+
+            // A repository container's default installation answers the bare
+            // repository name, as the flat pre-container path did.
+            if (try registry_mod.defaultModelDirAlloc(self.allocator, io, self.config.models_dir, name_without_variant)) |default_path| {
+                if (common_directory) |found| found.* = true;
+                return default_path;
             }
 
             // Try task-type subdirectory: models_dir/task_type/name
@@ -41423,7 +41432,8 @@ test "HTTP model resolution is canonical and contained while trusted resolution 
     const model_root = try tmp.dir.realPathFileAlloc(std.testing.io, "models/owner/model", alloc);
     defer alloc.free(model_root);
     const explicit_ref = try registry_mod.ModelRef.parse("owner/model:gguf:Q4_K_M");
-    const explicit_variant_root = try registry_mod.modelInstallDirAlloc(alloc, models_root, explicit_ref);
+    // A pull beside a hand-placed flat model keeps the pre-container location.
+    const explicit_variant_root = try registry_mod.pullInstallDirAlloc(alloc, std.testing.io, models_root, explicit_ref);
     defer alloc.free(explicit_variant_root);
     try std.Io.Dir.cwd().createDirPath(std.testing.io, explicit_variant_root);
     const explicit_variant_config = try std.fs.path.join(alloc, &.{ explicit_variant_root, "config.json" });
@@ -42141,6 +42151,9 @@ test "chunk request input parser borrows exactly one framed attachment" {
 }
 
 fn dirContainsModel(path: []const u8) bool {
+    // A repository container holds installations; an installation named like
+    // model content (`onnx`) must not make the container look like a model.
+    if (registry_mod.install_layout.isInstallContainer(std.Options.debug_io, path)) return false;
     var buf: [4096]u8 = undefined;
     inline for ([_][]const u8{ "/tokenizer.json", "/config.json", "/genai_config.json", "/model.onnx", "/model_i8.onnx", "/onnx/model.onnx" }) |suffix| {
         if (path.len + suffix.len < buf.len) {

@@ -433,7 +433,43 @@ def inference_command() -> list[str]:
     )
 
 
-def _model_path(spec: ModelSpec) -> Path:
+_INSTALL_NAME_PLAIN = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-+=,@"
+)
+_MAX_INSTALL_NAME_LEN = 160
+
+
+def install_name(variant: str) -> str:
+    """Mirror install_layout.installNameAlloc: the installation directory name
+    for a variant inside its repository container."""
+    if variant == "auto":
+        return "default"
+    raw = variant.encode()
+    stem = variant.split(".", 1)[0].lower()
+    escape_first = (
+        variant.lower() == "default"
+        or stem in {"con", "aux", "nul", "prn"}
+        or (len(stem) == 4 and stem[:3] in {"com", "lpt"} and stem[3] in "123456789")
+    )
+    out: list[str] = []
+    for index, byte in enumerate(raw):
+        char = chr(byte)
+        plain = char in _INSTALL_NAME_PLAIN or (char == "." and index > 0)
+        if (escape_first and index == 0) or (
+            char == "." and raw[index:].lower() in (b".onnx", b".gguf", b".")
+        ):
+            plain = False
+        out.append(char if plain else f"%{byte:02X}")
+    name = "".join(out) or "%00"
+    if len(name) > _MAX_INSTALL_NAME_LEN:
+        name = name[:_MAX_INSTALL_NAME_LEN]
+        while "%" in name[-2:]:
+            name = name[:-1]
+        name += "~" + hashlib.sha256(raw).hexdigest()[:16]
+    return name
+
+
+def _legacy_model_path(spec: ModelSpec) -> Path:
     legacy_path = models_dir() / spec.repo
     if spec.variant == "auto":
         return legacy_path
@@ -441,7 +477,35 @@ def _model_path(spec: ModelSpec) -> Path:
     return legacy_path.with_name(f"{legacy_path.name}--antfly-{variant_hash}")
 
 
-def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
+def _container_installs(repo: Path) -> list[Path]:
+    markers = (
+        MANAGED_DOWNLOAD_COMPLETE,
+        MANAGED_DOWNLOAD_PLAN,
+        MANAGED_DOWNLOAD_IN_PROGRESS,
+    )
+    if not repo.is_dir() or any((repo / marker).exists() for marker in markers):
+        return []
+    return sorted(
+        child
+        for child in repo.iterdir()
+        if not child.name.startswith(".")
+        and child.is_dir()
+        and any((child / marker).exists() for marker in markers)
+    )
+
+
+def _model_paths(spec: ModelSpec) -> tuple[Path, ...]:
+    repo = models_dir() / spec.repo
+    current = repo / install_name(spec.variant)
+    alternate = current.with_name(
+        current.name + "~" + hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
+    )
+    return tuple(dict.fromkeys((current, alternate, _legacy_model_path(spec), repo)))
+
+
+def _validated_managed_artifacts(
+    path: Path, spec: ModelSpec | None = None
+) -> tuple[str, ...] | None:
     """Return validated receipt paths, or None for an unmanaged directory.
 
     An empty tuple means a receipt exists but is invalid. Keeping that distinct
@@ -468,6 +532,14 @@ def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
         2,
     }:
         return ()
+    source = completion.get("source")
+    if spec is not None and source is not None:
+        if (
+            not isinstance(source, dict)
+            or f"{source.get('owner')}/{source.get('name')}" != spec.repo
+            or source.get("variant") != spec.variant
+        ):
+            return ()
     if (
         not isinstance(artifacts, list)
         or not artifacts
@@ -516,8 +588,8 @@ def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
     return tuple(artifact_paths) if has_supported_payload else ()
 
 
-def _probe_model_dir(path: Path) -> LocalModel | None:
-    if not path.is_dir():
+def _probe_model_dir(path: Path, spec: ModelSpec | None = None) -> LocalModel | None:
+    if not path.is_dir() or _container_installs(path):
         return None
 
     if (path / MANAGED_DOWNLOAD_IN_PROGRESS).exists() or (
@@ -525,7 +597,7 @@ def _probe_model_dir(path: Path) -> LocalModel | None:
     ).exists():
         return None
 
-    managed_artifacts = _validated_managed_artifacts(path)
+    managed_artifacts = _validated_managed_artifacts(path, spec)
     if managed_artifacts is not None:
         if not managed_artifacts:
             return None
@@ -540,7 +612,10 @@ def _probe_model_dir(path: Path) -> LocalModel | None:
     # interrupted file that is visibly in progress.
     artifacts: list[str] = []
     for candidate in path.rglob("*"):
-        if not candidate.is_file():
+        if (
+            any(part.startswith(".") for part in candidate.relative_to(path).parts)
+            or not candidate.is_file()
+        ):
             continue
         if candidate.name.endswith(".part"):
             return None
@@ -625,11 +700,12 @@ def _find_local_model(name: str, task_hint: str | None = None) -> LocalModel | N
 
     root = models_dir()
     legacy_path = root / name
-    candidates: list[Path] = [legacy_path]
-    # Explicit variants are installed beside the legacy path so multiple
-    # formats/quantizations can coexist. Bare names retain compatibility by
-    # selecting a completed variant deterministically when no legacy install
-    # exists; callers that know the variant use `_model_path` instead.
+    # Installations live in the repository container: the default selection
+    # first, then other variants deterministically. Pre-container installs
+    # (`<repo>` and `<repo>--antfly-<hash>`) remain until the next pull
+    # migrates them; callers that know the variant use `_model_paths` instead.
+    installs = _container_installs(legacy_path)
+    candidates = [legacy_path / "default", *installs] if installs else [legacy_path]
     try:
         candidates.extend(
             sorted(legacy_path.parent.glob(f"{legacy_path.name}--antfly-*"))
@@ -647,19 +723,22 @@ def _find_local_model(name: str, task_hint: str | None = None) -> LocalModel | N
     return None
 
 
+def _models_for_spec(spec: ModelSpec):
+    for candidate in _model_paths(spec):
+        if model := _probe_model_dir(candidate, spec):
+            yield model
+
+
 def _find_local_model_for_spec(spec: ModelSpec) -> LocalModel | None:
     """Resolve the exact variant first, then its pre-variant legacy location."""
-
-    expected = _model_path(spec)
-    candidates = [expected]
-    legacy = models_dir() / spec.repo
-    if legacy != expected:
-        candidates.append(legacy)
-    for candidate in candidates:
-        model = _probe_model_dir(candidate)
-        if model is not None and _model_satisfies_spec(model, spec):
-            return model
-    return None
+    return next(
+        (
+            model
+            for model in _models_for_spec(spec)
+            if _model_satisfies_spec(model, spec)
+        ),
+        None,
+    )
 
 
 def find_local_model_path(name: str, task_hint: str | None = None) -> Path | None:
@@ -704,24 +783,22 @@ def ensure_model(spec: ModelSpec) -> Path:
     print(f"Downloading {spec.pull_ref}")
     subprocess.run(command, cwd=REPO_ROOT, check=True)
 
-    resolved = _probe_model_dir(_model_path(spec))
-    legacy = models_dir() / spec.repo
-    if resolved is None and legacy != _model_path(spec):
-        resolved = _probe_model_dir(legacy)
+    resolved = None
+    for resolved in _models_for_spec(spec):
+        if _model_satisfies_spec(resolved, spec):
+            return resolved.path
     if resolved is None:
         raise RuntimeError(
             f"antfly inference pull finished but could not locate {spec.request_name} in {models_dir()}"
         )
-    if not _model_satisfies_spec(resolved, spec):
-        requirement = (
-            f"projector {spec.projector}"
-            if spec.projector is not None
-            else "required artifacts"
-        )
-        raise RuntimeError(
-            f"antfly inference pull finished but {spec.request_name} is missing {requirement}"
-        )
-    return resolved.path
+    requirement = (
+        f"projector {spec.projector}"
+        if spec.projector is not None
+        else "required artifacts"
+    )
+    raise RuntimeError(
+        f"antfly inference pull finished but {spec.request_name} is missing {requirement}"
+    )
 
 
 def ensure_model_by_name(name: str, task_hint: str | None = None) -> Path | None:
@@ -765,13 +842,44 @@ def listed_model_name(available_models: set[str], request_name: str) -> str | No
     return variants[0] if variants else None
 
 
-def _listed_name_for_model_path(
-    root: Path, model_path: Path, available_models: set[str]
-) -> str | None:
-    relative = model_path.relative_to(root)
-    parts = list(relative.parts)
+def _request_name_for_model_path(root: Path, model_path: Path) -> str | None:
+    parts = list(model_path.relative_to(root).parts)
+    if any(part.startswith(".") for part in parts):
+        return None
+    if (model_path / MANAGED_DOWNLOAD_IN_PROGRESS).exists() or (
+        model_path / MANAGED_DOWNLOAD_PLAN
+    ).exists():
+        return None
+    receipt = model_path / MANAGED_DOWNLOAD_COMPLETE
+    if receipt.exists():
+        try:
+            with receipt.open("rb") as stream:
+                data = stream.read(MAX_MANAGED_DOWNLOAD_RECEIPT_BYTES + 1)
+            if len(data) > MAX_MANAGED_DOWNLOAD_RECEIPT_BYTES:
+                return None
+            completion = json.loads(data)
+            source = completion.get("source")
+            if source:
+                repo = f"{source['owner']}/{source['name']}"
+                variant = source["variant"]
+                if variant == "auto":
+                    return repo
+                if variant.startswith("auto@"):
+                    return repo + variant[4:]
+                if variant.startswith("@"):
+                    return repo + variant
+                return f"{repo}:{variant}"
+        except (OSError, AttributeError, ValueError, KeyError, TypeError):
+            return None
+    if not parts:
+        return None
+    if len(parts) == 3:
+        if parts[0] in TASK_NAME_BY_DIR:
+            parts.pop(0)
+        else:
+            parts.pop()
     parts[-1] = parts[-1].split("--antfly-", 1)[0]
-    return listed_model_name(available_models, PurePosixPath(*parts).as_posix())
+    return PurePosixPath(*parts).as_posix()
 
 
 def default_generator_model_name(
@@ -846,11 +954,12 @@ def find_tool_model_name(available_generators: set[str] | None = None) -> str | 
                 seen.add(model_path)
                 if detect_tool_call_format(model_path) is None:
                     continue
+                request_name = _request_name_for_model_path(root, model_path)
+                if request_name is None:
+                    continue
                 if available_generators is None:
-                    return model_path.relative_to(root).as_posix()
-                if model_name := _listed_name_for_model_path(
-                    root, model_path, available_generators
-                ):
+                    return request_name
+                if model_name := listed_model_name(available_generators, request_name):
                     return model_name
 
     if available_generators is not None:
@@ -920,11 +1029,12 @@ def find_multimodal_generator_model_name(
             if not detect_multimodal_generator(model_path):
                 continue
 
+            request_name = _request_name_for_model_path(root, model_path)
+            if request_name is None:
+                continue
             if available_generators is None:
-                return model_path.relative_to(root).as_posix()
-            if model_name := _listed_name_for_model_path(
-                root, model_path, available_generators
-            ):
+                return request_name
+            if model_name := listed_model_name(available_generators, request_name):
                 return model_name
 
     if available_generators is not None:
