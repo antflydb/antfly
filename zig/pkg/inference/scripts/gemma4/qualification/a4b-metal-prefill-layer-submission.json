@@ -87,6 +87,29 @@
     ],
     "largest_gap_location": "Both intervals began at completion of the first layer's expert-selection command buffer. The gap ended when the subsequent command started, either staging data or executing the first expert projections."
   },
+  "stinkbug_short_residency_trace": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "prompt_tokens": 29,
+    "output_tokens": 1,
+    "frozen_first_token": 236798,
+    "scope": "Two separate warm-file pilot pairs with shared weights, paired layers, and planned encoder coalescing disabled for tracing. Every arm produced the frozen first token.",
+    "prewarm_pair": {
+      "flags": ["TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE=1", "TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM=1"],
+      "page_touches": 43563,
+      "runs": [
+        {"arm": "control", "prefill_ms": 211, "total_ms": 373, "largest_gpu_gap_ms": 76.734},
+        {"arm": "layer0_prewarm", "prefill_ms": 206, "total_ms": 374, "largest_gpu_gap_ms": 77.086}
+      ]
+    },
+    "mapping_pair": {
+      "flag": "TERMITE_METAL_DISABLE_A4B_MODEL_BUFFER=1",
+      "runs": [
+        {"arm": "whole_model", "sha256": "4f3b43c98be00825f4c879e8d3a8d9906b92f9c4ca2e1c568a4d322a9a6c1bae", "model_mapping_successes": 1, "prefill_ms": 209, "total_ms": 372, "gpu_ms": 84.300, "gpu_gap_ms": 116.064, "largest_gpu_gap_ms": 75.480, "largest_gap_before_cpu_commit_ms": 74.828},
+        {"arm": "per_bank", "sha256": "8fa9019a0048f5c84756e78c08c3e0b3ab7ca64b024ed9c31760047cc0e8e1c9", "model_mapping_successes": 0, "prefill_ms": 215, "total_ms": 377, "gpu_ms": 149.944, "gpu_gap_ms": 55.899, "largest_gpu_gap_ms": 1.014, "largest_gap_before_cpu_commit_ms": 0.803}
+      ]
+    },
+    "cpu_sample": "The main thread was observed in Metal's requestResidency call from whole-model buffer preparation during the first grouped expert projection. The aggregate stack sample did not measure call duration."
+  },
   "screens": {
     "resident-pilot": {
       "host": "Stinkbug",
