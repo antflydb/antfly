@@ -1,0 +1,151 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Catalog and native storage share a single definition for managed values.
+const std = @import("std");
+const A = std.mem.Allocator;
+const roles = @import("../../usermgr/row_policy_authority.zig");
+const contract = @import("../../common/secret_contract.zig");
+const columns = @import("protected_column_schema.zig");
+const keys = @import("../../common/primary_key_policy.zig");
+
+/// Immutable enrollment; changing its meaning requires an explicit migration.
+pub const Policy = struct {
+    id: [16]u8,
+    database: []const u8,
+    table: []const u8,
+    table_id: u64,
+    field: []const u8,
+    generation: u64,
+    catalog_epoch: u64,
+    read_role: []const u8,
+    write_role: []const u8,
+    decrypt_role: []const u8,
+    /// Older enrollments used ordinary logical table role proofs.
+    proof_binding: ?struct { namespace: []const u8, physical_name: []const u8 } = null,
+
+    pub fn jsonStringify(self: Policy, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Policy).@"struct".field_names) |name| {
+            if (!std.mem.eql(u8, name, "proof_binding") or self.proof_binding != null) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
+    fn validate(p: Policy, relational: bool) !void {
+        if (std.mem.allEqual(u8, &p.id, 0) or p.table_id == 0 or p.generation == 0 or p.catalog_epoch == 0) return error.InvalidProtectedFieldPolicy;
+        inline for (.{ p.database, p.table, p.field, p.read_role, p.write_role, p.decrypt_role }) |name| {
+            if (name.len == 0 or name.len > roles.maximum_name_bytes) return error.InvalidProtectedFieldPolicy;
+            try contract.validateName(name);
+        }
+        if (p.principalScope(.read).managed_table) |managed| if (!managed.valid()) return error.InvalidProtectedFieldPolicy;
+        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC") or !validPath(p.field, !relational)) return error.InvalidProtectedFieldPolicy;
+    }
+
+    pub fn nested(p: Policy) bool {
+        return std.mem.indexOfScalar(u8, p.field, '.') != null;
+    }
+
+    /// Use this scope when the authenticated user manager signs a statement.
+    pub fn principalScope(p: Policy, access: roles.Access) roles.Scope {
+        const managed: ?roles.ManagedTable = if (p.proof_binding) |b| .{ .policy_id = p.id, .namespace = b.namespace, .physical_name = b.physical_name } else null;
+        return .{ .managed_table = managed, .database = p.database, .table = p.table, .table_id = p.table_id, .policy_generation = p.generation, .catalog_epoch = p.catalog_epoch, .access = access };
+    }
+};
+
+pub fn validField(name: []const u8) bool {
+    if (name.len == 0 or name.len > roles.maximum_name_bytes or !std.ascii.isAlphabetic(name[0])) return false;
+    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
+}
+
+pub const max_path_depth = 16;
+
+pub fn validPath(path: []const u8, nested: bool) bool {
+    if (!nested) return validField(path);
+    if (path.len > roles.maximum_name_bytes) return false;
+    var parts = std.mem.splitScalar(u8, path, '.');
+    var depth: usize = 0;
+    while (parts.next()) |part| {
+        depth += 1;
+        if (depth > max_path_depth or !validField(part)) return false;
+    }
+    return true;
+}
+
+pub const Grants = struct { field: []const u8, read_role: []const u8, write_role: []const u8, decrypt_role: []const u8 };
+
+pub const Declaration = struct {
+    grants: Grants,
+    relational_schema: ?[]const u8,
+};
+
+pub const Input = struct {
+    value: std.json.Value,
+    relational: bool,
+
+    /// Classify before authorization. A protected mode selects one native
+    /// owner. An ordinary mode cannot silently discard a protected declaration.
+    pub fn parse(a: A, bytes: []const u8) !?Input {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        if (value != .object) return error.InvalidArgument;
+        const mode = value.object.get("storage_mode");
+        const relational = if (mode) |m| m == .string and std.mem.eql(u8, m.string, "protected_relational") else false;
+        const document = if (mode) |m| m == .string and std.mem.eql(u8, m.string, "protected_document") else false;
+        if (!relational and !document) {
+            if (value.object.contains("managed_encryption")) return error.InvalidProtectedFieldPolicy;
+            return null;
+        }
+        return .{ .value = value, .relational = relational };
+    }
+
+    /// Normalize after the host has authorized enrollment. Returned strings
+    /// and the parsed object use the caller's request arena.
+    pub fn declaration(self: *Input, a: A) !Declaration {
+        const raw = self.value.object.fetchOrderedRemove("managed_encryption") orelse return error.InvalidProtectedFieldPolicy;
+        if (!self.relational and self.value.object.count() != 1) return error.InvalidProtectedFieldPolicy;
+        const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
+        self.value.object.getPtr("storage_mode").?.* = .{ .string = if (self.relational) "relational" else "document" };
+        return .{ .grants = grants, .relational_schema = if (self.relational) try std.json.Stringify.valueAlloc(a, self.value, .{}) else null };
+    }
+};
+
+pub const Definition = struct {
+    issuer: []const u8,
+    policy: Policy,
+    relational_schema: ?[]const u8 = null,
+
+    /// Parse the schema in the caller's arena so native storage can keep the
+    /// validated binary row layout and metadata can validate before persisting.
+    pub fn validate(self: Definition, a: A) !?columns.Schema {
+        if (self.issuer.len == 0) return error.InvalidProtectedFieldPolicy;
+        try self.policy.validate(self.relational_schema != null);
+        const schema = self.relational_schema orelse return null;
+        inline for (.{ self.policy.read_role, self.policy.write_role, self.policy.decrypt_role }) |role| {
+            if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
+            for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
+        }
+        return try columns.parse(a, schema, self.policy.field);
+    }
+
+    pub fn digest(self: Definition, a: A) ![32]u8 {
+        const description = try std.json.Stringify.valueAlloc(a, self.policy, .{});
+        defer a.free(description);
+        return keys.managedTablePolicyDigest(description, self.issuer, self.relational_schema);
+    }
+};

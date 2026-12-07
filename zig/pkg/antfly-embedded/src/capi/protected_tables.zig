@@ -141,29 +141,16 @@ pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) {
     return .{ .document = try values.Table.open(handle.alloc, io, path, cfg, readonly) };
 }
 
-const Grants = struct { field: []const u8, read_role: []const u8, write_role: []const u8, decrypt_role: []const u8 };
-
 /// Explicit storage-mode discriminants make older schema validators reject
 /// this request before they can create an ordinary unprotected table.
 pub fn declaration(a: A, handle: *h.Handle, name: []const u8, id: u64, bytes: []const u8) !?catalog.Protection {
-    var value = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
-    if (value != .object) return error.InvalidArgument;
-    const mode = value.object.get("storage_mode");
-    const relational = if (mode) |m| m == .string and std.mem.eql(u8, m.string, "protected_relational") else false;
-    const document = if (mode) |m| m == .string and std.mem.eql(u8, m.string, "protected_document") else false;
-    if (!relational and !document) {
-        if (value.object.contains("managed_encryption")) return error.InvalidProtectedFieldPolicy;
-        return null;
-    }
+    var input = (try values.definition.Input.parse(a, bytes)) orelse return null;
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
-    const raw = value.object.fetchOrderedRemove("managed_encryption") orelse return error.InvalidProtectedFieldPolicy;
-    if (document and value.object.count() != 1) return error.InvalidProtectedFieldPolicy;
-    const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
+    const decl = try input.declaration(a);
     var policy_id: [16]u8 = undefined;
     try authority.io.io().randomSecure(&policy_id);
     const generation = authority.epoch.load(.acquire);
-    const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = grants.field, .generation = 1, .catalog_epoch = generation, .read_role = grants.read_role, .write_role = grants.write_role, .decrypt_role = grants.decrypt_role };
-    value.object.getPtr("storage_mode").?.* = .{ .string = if (relational) "relational" else "document" };
-    return .{ .issuer = authority.options.issuer, .policy = policy, .relational_schema = if (relational) try std.json.Stringify.valueAlloc(a, value, .{}) else null };
+    const policy: values.Policy = .{ .id = policy_id, .proof_binding = .{ .namespace = "public", .physical_name = try catalog.namespaceAlloc(a, id) }, .table = name, .table_id = id, .database = authority.options.database, .field = decl.grants.field, .generation = 1, .catalog_epoch = generation, .read_role = decl.grants.read_role, .write_role = decl.grants.write_role, .decrypt_role = decl.grants.decrypt_role };
+    return .{ .issuer = authority.options.issuer, .policy = policy, .relational_schema = decl.relational_schema };
 }

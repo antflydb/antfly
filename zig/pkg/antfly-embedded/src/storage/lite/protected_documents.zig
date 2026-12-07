@@ -34,52 +34,8 @@ const max_string = 64 * 1024;
 const envelope_prefix = "AFPV1.";
 const ColumnSchema = @import("protected_column_schema.zig");
 
-/// Immutable enrollment; changing its meaning requires an explicit migration.
-pub const Policy = struct {
-    id: [16]u8,
-    database: []const u8,
-    table: []const u8,
-    table_id: u64,
-    field: []const u8,
-    generation: u64,
-    catalog_epoch: u64,
-    read_role: []const u8,
-    write_role: []const u8,
-    decrypt_role: []const u8,
-    /// Older enrollments used ordinary logical table role proofs.
-    proof_binding: ?struct { namespace: []const u8, physical_name: []const u8 } = null,
-
-    pub fn jsonStringify(self: Policy, writer: anytype) !void {
-        try writer.beginObject();
-        inline for (@typeInfo(Policy).@"struct".field_names) |name| {
-            if (!std.mem.eql(u8, name, "proof_binding") or self.proof_binding != null) {
-                try writer.objectField(name);
-                try writer.write(@field(self, name));
-            }
-        }
-        try writer.endObject();
-    }
-
-    fn validate(p: Policy, relational: bool) !void {
-        if (std.mem.allEqual(u8, &p.id, 0) or p.table_id == 0 or p.generation == 0 or p.catalog_epoch == 0) return error.InvalidProtectedFieldPolicy;
-        inline for (.{ p.database, p.table, p.field, p.read_role, p.write_role, p.decrypt_role }) |name| {
-            if (name.len == 0 or name.len > roles.maximum_name_bytes) return error.InvalidProtectedFieldPolicy;
-            try contract.validateName(name);
-        }
-        if (p.principalScope(.read).managed_table) |managed| if (!managed.valid()) return error.InvalidProtectedFieldPolicy;
-        if (std.ascii.eqlIgnoreCase(p.read_role, p.decrypt_role) or std.ascii.eqlIgnoreCase(p.decrypt_role, "PUBLIC") or !validPath(p.field, !relational)) return error.InvalidProtectedFieldPolicy;
-    }
-
-    fn nested(p: Policy) bool {
-        return std.mem.indexOfScalar(u8, p.field, '.') != null;
-    }
-
-    /// Use this scope when the authenticated user manager signs a statement.
-    pub fn principalScope(p: Policy, access: roles.Access) roles.Scope {
-        const managed: ?roles.ManagedTable = if (p.proof_binding) |b| .{ .policy_id = p.id, .namespace = b.namespace, .physical_name = b.physical_name } else null;
-        return .{ .managed_table = managed, .database = p.database, .table = p.table, .table_id = p.table_id, .policy_generation = p.generation, .catalog_epoch = p.catalog_epoch, .access = access };
-    }
-};
+pub const definition = @import("protected_table_definition.zig");
+pub const Policy = definition.Policy;
 
 const key_policy = @import("../../common/primary_key_policy.zig");
 pub const Replica = key_policy.ManagedTableReplica;
@@ -282,8 +238,7 @@ const State = struct {
     schema_bytes: ?[]const u8 = null,
 
     fn allocate(a: A, io: std.Io, cfg: Config, schema: ?[]const u8) !*State {
-        try cfg.policy.validate(schema != null);
-        if (cfg.signing_secret.len < 32 or cfg.issuer.len == 0 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
+        if (cfg.signing_secret.len < 32 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
         const state = try a.create(State);
         errdefer a.destroy(state);
         state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
@@ -294,18 +249,14 @@ const State = struct {
             state.file_keys.rotation_key_id = state.config.file_wrapping_key_id;
         }
         if (cfg.provision_field_wrapping_key_id) |id| state.config.provision_field_wrapping_key_id = try scratch.dupe(u8, id);
+        state.column_schema = try (definition.Definition{ .issuer = cfg.issuer, .policy = cfg.policy, .relational_schema = schema }).validate(scratch);
         const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
         state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
         if (schema) |bytes| {
             const live_epoch = cfg.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;
             if (live_epoch.load(.acquire) < cfg.policy.catalog_epoch) return error.InvalidProtectedColumnPolicy;
-            state.column_schema = try ColumnSchema.parse(scratch, bytes, cfg.policy.field);
             state.schema_bytes = try scratch.dupe(u8, bytes);
-            inline for (.{ cfg.policy.read_role, cfg.policy.write_role, cfg.policy.decrypt_role }) |role| {
-                if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
-                for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
-            }
         }
         if (cfg.replica != null and (cfg.enrollment == .legacy or cfg.enrollment == .issue)) return error.InvalidProtectedFieldPolicy;
         state.file_keys.binding = try bindingForOwner(cfg.policy, description, cfg.issuer, schema, cfg.replica);
@@ -521,25 +472,9 @@ fn hasRole(grants: []const []const u8, role: []const u8) bool {
     return false;
 }
 
-fn validField(name: []const u8) bool {
-    if (name.len == 0 or name.len > roles.maximum_name_bytes or !std.ascii.isAlphabetic(name[0])) return false;
-    for (name[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
-    return true;
-}
-
-const max_path_depth = 16;
-
-fn validPath(path: []const u8, nested: bool) bool {
-    if (!nested) return validField(path);
-    if (path.len > roles.maximum_name_bytes) return false;
-    var parts = std.mem.splitScalar(u8, path, '.');
-    var depth: usize = 0;
-    while (parts.next()) |part| {
-        depth += 1;
-        if (depth > max_path_depth or !validField(part)) return false;
-    }
-    return true;
-}
+const validField = definition.validField;
+const validPath = definition.validPath;
+const max_path_depth = definition.max_path_depth;
 
 fn ancestorPath(parent: []const u8, child: []const u8) bool {
     return child.len > parent.len and child[parent.len] == '.' and std.mem.startsWith(u8, child, parent);
