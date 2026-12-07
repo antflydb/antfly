@@ -489,10 +489,19 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     generation.gemma4_mtp_debug_override = opts.debug_mtp;
     debugGenerateSetup("load model begin dir={s}", .{opts.model_dir});
     const model = load: {
-        // Retain the primary context until the loaded session has acquired it.
-        // Releasing the last reference here tears down the warmed CUDA device.
-        var warm_context = warmInitCudaBeforeLargeModelScan(opts.backend);
+        // Let CPU model discovery and admission run during cold CUDA startup.
+        // Hold the primary-context reference until the session has acquired its
+        // own. Joining here also fences failed loads before driver teardown.
+        const WarmContext = if (build_options.enable_cuda) cuda_context.CudaContext else void;
+        var pending_context: ?std.Io.Future(?WarmContext) = null;
+        if (comptime build_options.enable_cuda) {
+            if (opts.backend == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT")) {
+                pending_context = io.concurrent(warmInitCudaBeforeLargeModelScan, .{opts.backend}) catch null;
+            }
+        }
+        var warm_context = if (pending_context == null) warmInitCudaBeforeLargeModelScan(opts.backend) else null;
         defer if (build_options.enable_cuda) {
+            if (pending_context) |*pending| warm_context = pending.await(io);
             if (warm_context) |*ctx| ctx.deinit();
         };
         break :load model_manager.loadFromDir(opts.model_dir) catch |err| {
@@ -9012,7 +9021,7 @@ fn printUsage() void {
         \\  --a4b-device-kv-stage INDEX keeps FP16 KV on Metal for a noninitial text, image, or video stage. Repeat to select additional stages.
         \\  --trace-shard-boundaries records per-stage relay traffic and worker timings for a distributed request.
         \\  --share-media-prompt lets suffix workers consume the first worker's expanded media prompt. --suffix-device-kv keeps KV on Metal for a 1:29 media split.
-        \\  Distributed generation requires Python 3 and greedy sampling. --coordinator-worker INDEX optionally runs the relay on an SSH worker.
+        \\  Distributed generation requires Python 3 and greedy sampling. --coordinator-worker INDEX runs the relay on an SSH worker. --coordinator-profile FILE uses a measured SSH placement.
         \\  With --server or ANTFLY_INFERENCE_SERVER_URL, sends the request to an already-running inference server.
         \\  --prompt-file reads up to 16 MiB of text, supporting prompts beyond process argument limits.
         \\  --stream prints generated text incrementally as token deltas arrive.

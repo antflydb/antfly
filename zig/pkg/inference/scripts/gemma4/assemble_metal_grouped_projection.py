@@ -117,6 +117,7 @@ def main():
         grouped = grouped.replace(
             "device const uint *route_rows [[buffer(6)]],",
             "device const uint *route_rows [[buffer(6)]], constant uint &fanout [[buffer(7)]],",
+            1,
         ).replace(
             "route_rows, scratch, thread_id, simd_group, group);",
             "route_rows, scratch, thread_id, simd_group, group, fanout);",

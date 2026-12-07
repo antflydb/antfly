@@ -58,7 +58,7 @@ def compare_snapshots(host, device, rows):
     return result
 
 
-def trace_summary(path, required):
+def trace_summary(path, required, paired=False):
     trace = json.loads(path.read_text())
     buffers = sorted(trace["buffers"], key=lambda b: b["gpu_start"])
     c0, g0, c1, g1, _, _ = trace["calibration"]
@@ -129,8 +129,12 @@ def trace_summary(path, required):
                 "scatter_sorted_routes",
                 "write_q4_projection_directory",
                 "prepare_eight_route_scatter",
-                "q4_0_f32_routed_projection_32x64",
-                "q4_0_f32_routed_projection_32x64",
+                *(
+                    ("q4_0_f32_routed_pair_32x64",)
+                    if paired
+                    else ("q4_0_f32_routed_projection_32x64",) * 2
+                ),
+                "q4_0_routed_short_pair",
                 "q4_0_f32_grouped_projection_32x64",
                 "termite_moe_scatter_add",
             )
@@ -146,6 +150,7 @@ def trace_summary(path, required):
                 n
                 in {
                     "q4_0_f32_routed_projection_32x64",
+                    "q4_0_f32_routed_pair_32x64",
                     "q4_0_f32_grouped_projection_32x64",
                     "q4_0_routed_short_projection",
                     "q4_0_routed_short_pair",
@@ -203,7 +208,14 @@ def main():
         metavar=("FROZEN", "HOST", "DEVICE"),
         help="compare packaged CLI token IDs to the frozen timing JSON, repeat for each prompt",
     )
+    parser.add_argument(
+        "--expect-paired",
+        action="store_true",
+        help="require the paired gate/up matrix dispatch in every device route chain",
+    )
     args = parser.parse_args()
+    if args.expect_paired and not args.device_trace:
+        parser.error("--expect-paired requires --device-trace")
     if struct.pack("=I", 1) != struct.pack("<I", 1):
         raise ValueError("snapshot inspection requires little-endian words")
     result = {str(n): compare_snapshots(args.host, args.device, n) for n in [896, 166]}
@@ -235,7 +247,9 @@ def main():
     if args.host_trace:
         result["host_trace"] = trace_summary(args.host_trace, 0)
     if args.device_trace:
-        result["device_trace"] = trace_summary(args.device_trace, 150)
+        result["device_trace"] = trace_summary(
+            args.device_trace, 150, args.expect_paired
+        )
     print(json.dumps(result, indent=2))
 
 

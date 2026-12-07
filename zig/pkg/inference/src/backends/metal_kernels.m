@@ -2070,7 +2070,7 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_tail_pipeline;
     id<MTLComputePipelineState> q4_0_grouped_projection_pipeline;
-    id<MTLComputePipelineState> routed_prefill_pipelines[9];
+    id<MTLComputePipelineState> routed_prefill_pipelines[10];
     id<MTLBuffer> routed_prefill_directory;
     unsigned routed_prefill_capture_mask;
     id<MTLComputePipelineState> q4_0_small_batch_r2_pipeline;
@@ -10700,6 +10700,86 @@ static NSString *termite_metal_shader_source(void) {
            "    ushort simd_group [[simdgroup_index_in_threadgroup]],\n"
            "    uint3 group [[threadgroup_position_in_grid]]) {\n"
            "    grouped_q4_project<true>(input, weights, output, planes, tiles, expert_bytes, route_rows, scratch, thread_id, simd_group, group);\n"
+           "}\n"
+           "\n"
+           "// Each of four SIMD groups consumes the same routed input tile for both\n"
+           "// projections. The two packed banks have independent strides and FP32 sums.\n"
+           "inline void store_q4_projection_tile(thread simdgroup_float8x8 *values,\n"
+           "    device float *out, threadgroup float *scratch, uint first_row, uint first_column,\n"
+           "    uint rows, uint pitch, ushort thread_id, ushort simd_group) {\n"
+           "    const uint x = 32u * (simd_group & 1u);\n"
+           "    const uint y = 16u * (simd_group >> 1u);\n"
+           "    device float *base = out + first_row * pitch + first_column;\n"
+           "    if (rows == 32u) {\n"
+           "        for (ushort i = 0; i < 8; ++i)\n"
+           "            simdgroup_store(values[i], base + x + 8u * (i % 4u) + (y + 8u * (i / 4u)) * pitch, pitch);\n"
+           "        return;\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (ushort i = 0; i < 8; ++i)\n"
+           "        simdgroup_store(values[i], scratch + x + 8u * (i % 4u) + (y + 8u * (i / 4u)) * 64u, 64u);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint index = thread_id; index < rows * 64u; index += 128u)\n"
+           "        base[(index / 64u) * pitch + index % 64u] = scratch[index];\n"
+           "}\n"
+           "\n"
+           "kernel void q4_0_f32_routed_pair_32x64(\n"
+           "    device const float *input [[buffer(0)]], device const uchar *first [[buffer(1)]],\n"
+           "    device float *first_output [[buffer(2)]], constant q4_0_grouped_plane *planes [[buffer(3)]],\n"
+           "    device const uint2 *tiles [[buffer(4)]], constant uint &first_stride [[buffer(5)]],\n"
+           "    device const uint *route_rows [[buffer(6)]], constant uint &second_stride [[buffer(7)]],\n"
+           "    device const uchar *second [[buffer(8)]], device float *second_output [[buffer(9)]],\n"
+           "    threadgroup char *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]],\n"
+           "    ushort simd [[simdgroup_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint2 tile = tiles[group.y];\n"
+           "    constant q4_0_grouped_plane &plane = planes[tile.x];\n"
+           "    const uint row = 32u * tile.y, col = 64u * group.x;\n"
+           "    const uint nr = min(32u, plane.linear.rows - row);\n"
+           "    const uint first_row = plane.first_row + row;\n"
+           "    const uint src = route_rows[first_row + min(uint(tid / 4u), nr - 1u)] / 8u;\n"
+           "    device const float *input_lane = input + src * plane.linear.in_dim + 8u * (tid % 4u);\n"
+           "    const uint offset = (col + tid / 2u) * plane.linear.row_blocks * 18u;\n"
+           "    device const termite_block_q4_0 *a = (device const termite_block_q4_0 *)(first + ulong(plane.expert) * first_stride + offset);\n"
+           "    device const termite_block_q4_0 *b = (device const termite_block_q4_0 *)(second + ulong(plane.expert) * second_stride + offset);\n"
+           "    threadgroup half *wa = (threadgroup half *)scratch;\n"
+           "    threadgroup half *xx = (threadgroup half *)(scratch + 4096);\n"
+           "    threadgroup half *wb = (threadgroup half *)(scratch + 8192);\n"
+           "    simdgroup_float8x8 acc_a[8], acc_b[8];\n"
+           "    for (ushort i = 0; i < 8; ++i) {\n"
+           "        acc_a[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        acc_b[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    }\n"
+           "    const short il = short(tid % 2u);\n"
+           "    for (uint block = 0; block < plane.linear.row_blocks; ++block) {\n"
+           "        half4x4 da, db;\n"
+           "        termite_dequantize_q4_0_4x4_half(a + block, il, da);\n"
+           "        termite_dequantize_q4_0_4x4_half(b + block, il, db);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) {\n"
+           "            const uint slot = 64u * (8u * (2u * il + i / 8) + tid / 16u) + 8u * (i % 8) + (tid / 2u) % 8u;\n"
+           "            wa[slot] = da[i / 4][i % 4];\n"
+           "            wb[slot] = db[i / 4][i % 4];\n"
+           "        }\n"
+           "        const uint input_slot = 64u * (4u * (tid % 4u) + tid / 32u) + 8u * ((tid / 4u) % 8u);\n"
+           "        *(threadgroup half2x4 *)(xx + input_slot) = (half2x4)(*(device const float2x4 *)(input_lane + block * 32u));\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        TERMITE_FOR_UNROLL(short k = 0; k < 4; ++k) {\n"
+           "            simdgroup_half8x8 w[4], x[2];\n"
+           "            const uint wslot = 512u * k + 256u * (simd % 2u);\n"
+           "            const uint xslot = 256u * k + 128u * (simd / 2u);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wa + wslot + 64u * i, 8);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 2; ++i) simdgroup_load(x[i], xx + xslot + 64u * i, 8);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_a[i], x[i / 4], w[i % 4], acc_a[i]);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wb + wslot + 64u * i, 8);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_b[i], x[i / 4], w[i % 4], acc_b[i]);\n"
+           "        }\n"
+           "    }\n"
+           "    store_q4_projection_tile(acc_a, first_output, (threadgroup float *)scratch, first_row, col, nr, plane.linear.out_dim, tid, simd);\n"
+           "    store_q4_projection_tile(acc_b, second_output, (threadgroup float *)scratch, first_row, col, nr, plane.linear.out_dim, tid, simd);\n"
            "}\n"
            "struct RouteShape { uint rows, experts, top_k, tile_rows; };\n"
            "struct ExpertRun { uint start, count, tile_start, tiles; };\n"
@@ -37460,7 +37540,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->q4_0_mm_sg_aligned_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_tail_pipeline = nil;
     runtime->q4_0_grouped_projection_pipeline = nil;
-    for (size_t i = 0; i < 9; ++i) runtime->routed_prefill_pipelines[i] = nil;
+    for (size_t i = 0; i < 10; ++i) runtime->routed_prefill_pipelines[i] = nil;
     runtime->routed_prefill_directory = nil;
     runtime->q4_0_small_batch_r2_pipeline = nil;
     runtime->q4_0_small_batch_r4_pipeline = nil;
@@ -57318,7 +57398,7 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
             return -4;
         offsets[i] = base + row_offsets[i] * row_bytes;
     }
-    enum { Index, Compact, Scatter, Publish, Dimensions, PrepareWeights, Matrix, Short, ShortPair, PipelineCount };
+    enum { Index, Compact, Scatter, Publish, Dimensions, PrepareWeights, Matrix, Short, ShortPair, PairedMatrix, PipelineCount };
     NSString *names[PipelineCount] = {@"index_expert_routes",
                                       @"compact_expert_runs",
                                       @"scatter_sorted_routes",
@@ -57327,8 +57407,11 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
                                       @"prepare_eight_route_scatter",
                                       @"q4_0_f32_routed_projection_32x64",
                                       @"q4_0_routed_short_projection",
-                                      @"q4_0_routed_short_pair"};
-    for (unsigned i = 0; i < PipelineCount; ++i) {
+                                      @"q4_0_routed_short_pair",
+                                      @"q4_0_f32_routed_pair_32x64"};
+    const bool paired_matrix = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR")) &&
+        runtime->device.maxThreadgroupMemoryLength >= 12288;
+    for (unsigned i = 0; i < (paired_matrix ? PipelineCount : PairedMatrix); ++i) {
         if (!runtime->routed_prefill_pipelines[i])
             runtime->routed_prefill_pipelines[i] =
                 termite_metal_make_pipeline(runtime->device, runtime->library, names[i]);
@@ -57492,24 +57575,31 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
         }
         id<MTLBuffer> x = grouped_input ? gate : input, y = i == 2 ? down : (i == 1 ? up : gate);
         const size_t xo = grouped_input ? 0 : input_offset, grid = pos[grouped_input ? DownGrid : Grid];
-        e = begin();
-        if (!e)
-            return -10;
-        [e setComputePipelineState:grouped_input ? runtime->q4_0_grouped_projection_pipeline
-                                                 : runtime->routed_prefill_pipelines[Matrix]];
-        [e setBuffer:x offset:xo atIndex:0];
-        [e setBuffer:weights[i] offset:offsets[i] atIndex:1];
-        [e setBuffer:y offset:0 atIndex:2];
-        [e setBuffer:arena offset:pos[grouped_input ? DownPlane : GatePlane] atIndex:3];
-        [e setBuffer:arena offset:pos[Tile] atIndex:4];
-        [e setBytes:&bank_strides[i] length:4 atIndex:5];
-        if (!grouped_input)
-            [e setBuffer:arena offset:pos[Forward] atIndex:6];
-        [e setThreadgroupMemoryLength:8192 atIndex:0];
-        [e dispatchThreadgroupsWithIndirectBuffer:arena
-                             indirectBufferOffset:grid
-                            threadsPerThreadgroup:group];
-        end(e);
+        if (!(paired_matrix && i == 1)) {
+            e = begin();
+            if (!e)
+                return -10;
+            [e setComputePipelineState:grouped_input ? runtime->q4_0_grouped_projection_pipeline
+                                                     : runtime->routed_prefill_pipelines[paired_matrix ? PairedMatrix : Matrix]];
+            [e setBuffer:x offset:xo atIndex:0];
+            [e setBuffer:weights[i] offset:offsets[i] atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBuffer:arena offset:pos[grouped_input ? DownPlane : GatePlane] atIndex:3];
+            [e setBuffer:arena offset:pos[Tile] atIndex:4];
+            [e setBytes:&bank_strides[i] length:4 atIndex:5];
+            if (!grouped_input)
+                [e setBuffer:arena offset:pos[Forward] atIndex:6];
+            if (paired_matrix && !grouped_input) {
+                [e setBytes:&bank_strides[1] length:4 atIndex:7];
+                [e setBuffer:weights[1] offset:offsets[1] atIndex:8];
+                [e setBuffer:up offset:0 atIndex:9];
+            }
+            [e setThreadgroupMemoryLength:paired_matrix && !grouped_input ? 12288 : 8192 atIndex:0];
+            [e dispatchThreadgroupsWithIndirectBuffer:arena
+                                 indirectBufferOffset:grid
+                                threadsPerThreadgroup:group];
+            end(e);
+        }
         if (i == 0) continue;  // The short gate and up projections share one dispatch below.
         e = begin();
         if (!e)

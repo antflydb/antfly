@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -847,7 +848,13 @@ def public_generate(argv):
         metavar="INDEX",
         help="Use device KV on this noninitial Metal stage (repeatable)",
     )
-    parser.add_argument("--coordinator-worker", type=int)
+    relay = parser.add_mutually_exclusive_group()
+    relay.add_argument("--coordinator-worker", type=int)
+    relay.add_argument(
+        "--coordinator-profile",
+        type=Path,
+        help="Use the measured decode relay for this caller and worker ordering",
+    )
     parser.add_argument("--worker-known-hosts")
     parser.add_argument(
         "--a4b-sha256",
@@ -901,6 +908,38 @@ def public_generate(argv):
     media.add_argument("--image")
     media.add_argument("--video")
     opts = parser.parse_args(argv)
+    if opts.coordinator_profile is not None:
+        try:
+            profile = json.loads(opts.coordinator_profile.read_text())
+            hosts = [w[0] for w in opts.a4b_worker]
+            caller_worker = profile["caller_worker"]
+            if caller_worker is not None:
+                if type(caller_worker) is not int or not 0 <= caller_worker < len(
+                    hosts
+                ):
+                    raise ValueError("invalid caller worker index")
+                if hosts[caller_worker] == "local":
+                    hosts[caller_worker] = profile["hosts"][caller_worker]
+            if (
+                profile["version"] != 1
+                or profile["caller"] != socket.gethostname()
+                or profile["hosts"] != hosts
+            ):
+                raise ValueError(
+                    "profile does not match this caller and worker ordering"
+                )
+            selected = profile["coordinator_worker"]
+            if selected is not None and (
+                type(selected) is not int or not 0 <= selected < len(opts.a4b_worker)
+            ):
+                raise ValueError("invalid coordinator worker index")
+            opts.coordinator_worker = selected
+            if caller_worker is not None:
+                opts.a4b_worker[caller_worker][0] = (
+                    "local" if selected is None else hosts[caller_worker]
+                )
+        except (ValueError, KeyError, IndexError, TypeError, OSError) as exc:
+            parser.error(f"invalid --coordinator-profile: {exc}")
     if (opts.prompt is None) == (opts.prompt_file is None):
         parser.error("supply exactly one prompt or --prompt-file")
     if opts.temperature != 0:
@@ -971,6 +1010,9 @@ def public_generate(argv):
                 for log in sorted(out.glob("stage-*.log")):
                     sys.stderr.write(log.read_text(errors="replace")[-4096:])
             raise
+    if opts.coordinator_profile is not None:
+        result["coordinator_profile"] = str(opts.coordinator_profile)
+        result["coordinator_worker"] = opts.coordinator_worker
     if opts.json_timing:
         opts.json_timing.write_text(json.dumps(result, indent=2) + "\n")
     print(result["text"])
