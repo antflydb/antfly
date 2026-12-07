@@ -13268,6 +13268,9 @@ pub const DataServer = struct {
             const identity: payloads.SnapshotIdentity = .{ .index = request.index, .term = request.term };
             if (raft.host.owned_wal_replica_provider) |provider| {
                 const state = provider.stateForGroup(request.group_id) orelse return error.UnknownGroup;
+                // Node-owned obligations must remain readable after the group retires.
+                // Managed capture requires a node-owned retired-replica key resolver.
+                if (state.snapshot_keyring != null) return error.UnsupportedSnapshotFormat;
                 try state.requireSnapshotMetadata(request.group_id, identity, request.metadata_digest);
                 try target.pin(state.layout.snapshot_dir, try state.publishedSnapshotReceipt(identity), .automatic);
             } else if (raft.host.owned_file_replica_provider) |provider| {

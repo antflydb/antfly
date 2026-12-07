@@ -108,6 +108,7 @@ pub const WalReplicaState = struct {
     applied_watermark_path: []u8,
     wal: wal_mod.WAL,
     managed_wal: bool,
+    snapshot_keyring: ?snapshot_payload_store.Keyring,
     store: raft_engine.core.MemoryStorage,
     applied_index: raft_engine.core.types.Index = 0,
     durable_applied_index: raft_engine.core.types.Index = 0,
@@ -159,13 +160,12 @@ pub const WalReplicaState = struct {
         var snapshot_dir_owned = true;
         errdefer if (snapshot_dir_owned) alloc.free(snapshot_dir);
         const managed_wal = cfg.wal.directory_keyring != null;
+        var enrolled = false;
         if (managed_wal) {
-            // Existing sidecars have no authentication binding to this WAL.
-            // An operator must recover or migrate those files before enrollment.
-            var snapshots = try std.Io.Dir.cwd().openDir(io_impl.io(), layout.snapshot_dir, .{ .iterate = true });
-            defer snapshots.close(io_impl.io());
-            var files = snapshots.iterate();
-            if (try files.next(io_impl.io()) != null) return error.UnsupportedSnapshotFormat;
+            const key_path = try std.fs.path.join(alloc, &.{ wal_dir, "directory.key" });
+            defer alloc.free(key_path);
+            enrolled = if (std.Io.Dir.cwd().statFile(io_impl.io(), key_path, .{ .follow_symlinks = false })) |st| st.kind == .file else |err| if (err == error.FileNotFound) false else return err;
+            if (!enrolled) try snapshot_payload_store.requireManagedDirectory(io_impl.io(), layout.snapshot_dir, false);
             if (std.Io.Dir.cwd().openFile(io_impl.io(), applied_watermark_path, .{})) |f| {
                 f.close(io_impl.io());
                 return error.InvalidReplicaState;
@@ -174,6 +174,9 @@ pub const WalReplicaState = struct {
         var wal = try wal_mod.WAL.open(wal_dir_z.ptr, cfg.wal);
         var wal_owned = true;
         errdefer if (wal_owned) wal.close();
+        // A concurrent publisher may have finished since enrollment preflight.
+        // Admit the external directory while holding the WAL writer lease.
+        if (managed_wal) try snapshot_payload_store.requireManagedDirectory(io_impl.io(), layout.snapshot_dir, enrolled);
 
         var self = WalReplicaState{
             .alloc = alloc,
@@ -189,6 +192,7 @@ pub const WalReplicaState = struct {
             .applied_watermark_path = applied_watermark_path,
             .wal = wal,
             .managed_wal = managed_wal,
+            .snapshot_keyring = if (cfg.wal.directory_keyring) |keys| try (snapshot_payload_store.Keyring{ .owner = keys.owner, .keyring_path = keys.keyring_path }).clone(alloc) else null,
             .store = raft_engine.core.MemoryStorage.init(alloc),
         };
         self.cfg.wal.directory_keyring = null;
@@ -234,10 +238,11 @@ pub const WalReplicaState = struct {
     }
 
     pub fn retainPublishedSnapshotAlloc(self: *WalReplicaState, alloc: std.mem.Allocator, expected: snapshot_payload_store.SnapshotIdentity, reference: [32]u8) !snapshot_payload_store.RetainedSnapshot {
-        return snapshot_payload_store.retainPublished(alloc, self.io_impl.io(), self.layout.snapshot_dir, try self.publishedSnapshotReceipt(expected), reference);
+        return snapshot_payload_store.retainPublishedWithKeyring(alloc, self.io_impl.io(), self.layout.snapshot_dir, try self.publishedSnapshotReceipt(expected), reference, self.snapshot_keyring);
     }
 
     pub fn deinit(self: *WalReplicaState) void {
+        if (self.snapshot_keyring) |keys| keys.free(self.alloc);
         self.store.deinit();
         self.wal.close();
         self.alloc.free(self.wal_dir_z);
@@ -402,8 +407,8 @@ pub const WalReplicaState = struct {
                 const started = nowNs();
                 defer task.snapshot_ns = elapsedSince(started);
                 if (task.artifact) |artifact| {
-                    task.payload_receipt = try snapshot_payload_store.writeArtifactWithReceipt(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, artifact);
-                } else task.payload_receipt = try snapshot_payload_store.writeWithReceipt(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, snapshot.data);
+                    task.payload_receipt = try snapshot_payload_store.writeArtifact(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, artifact, owner.snapshot_keyring);
+                } else task.payload_receipt = try snapshot_payload_store.writeBytes(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, snapshot.data, owner.snapshot_keyring);
             }
             if (task.encoded.len != 0) {
                 const lsn = blk: {
@@ -525,7 +530,6 @@ pub const WalReplicaState = struct {
     fn beginReady(ptr: *anyopaque, group_id: u64, ready: raft_engine.core.Ready, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
-        if (ready.snapshot != null and self.managed_wal) return error.UnsupportedSnapshotFormat;
         self.async_enabled = true;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -565,7 +569,6 @@ pub const WalReplicaState = struct {
     fn beginCompactSnapshot(ptr: *anyopaque, group_id: u64, metadata: raft_engine.core.types.SnapshotMetadata, payload: storage_iface.SnapshotMaterialization, compact_index: u64, admission: *storage_iface.PersistenceAdmission, wake: ?storage_iface.PersistenceWake) !?storage_iface.PendingReadyPersistence {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
-        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         if (!self.async_enabled) return null;
         if (self.asynchronous_failure) |err| return err;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
@@ -617,17 +620,17 @@ pub const WalReplicaState = struct {
     ) !void {
         _ = group_id;
         const self: *WalReplicaState = @ptrCast(@alignCast(ptr));
-        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         if (self.append_in_progress) return error.ReplicaPersistenceBusy;
         const previous = snapshotIdentity(self.store.snapshot_state.metadata);
         const started_ns = nowNs();
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifactWithReceipt(
+        self.prepared_snapshot_receipt = try snapshot_payload_store.writeArtifact(
             self.alloc,
             self.io_impl.io(),
             self.layout.snapshot_dir,
             metadata.index,
             metadata.term,
             artifact,
+            self.snapshot_keyring,
         );
         try self.store.compactToSnapshot(.{ .metadata = metadata, .data = &.{} }, compact_index);
         self.last_compacted_index = compact_index;
@@ -751,14 +754,14 @@ pub const WalReplicaState = struct {
     }
 
     fn publishSnapshotPayload(self: *WalReplicaState, snapshot: raft_engine.core.types.Snapshot) !void {
-        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
-        self.prepared_snapshot_receipt = try snapshot_payload_store.writeWithReceipt(
+        self.prepared_snapshot_receipt = try snapshot_payload_store.writeBytes(
             self.alloc,
             self.io_impl.io(),
             self.layout.snapshot_dir,
             snapshot.metadata.index,
             snapshot.metadata.term,
             snapshot.data,
+            self.snapshot_keyring,
         );
     }
 
@@ -791,14 +794,14 @@ pub const WalReplicaState = struct {
             if (snapshot.data.len != 0) return error.InvalidReplicaState;
             return;
         }
-        if (self.managed_wal) return error.UnsupportedSnapshotFormat;
         if (snapshot.data.len != 0) return error.InvalidReplicaState;
-        self.prepared_snapshot_receipt = try snapshot_payload_store.validateWithReceipt(
+        self.prepared_snapshot_receipt = try snapshot_payload_store.validateReceipt(
             self.alloc,
             self.io_impl.io(),
             self.layout.snapshot_dir,
             snapshot.metadata.index,
             snapshot.metadata.term,
+            self.snapshot_keyring,
         );
     }
 
@@ -832,12 +835,13 @@ pub const WalReplicaState = struct {
         var snapshot = try self.store.storage().snapshot(alloc);
         errdefer snapshot.deinit(alloc);
         if (snapshot.data.len == 0 and snapshot.metadata.index != 0) {
-            snapshot.data = try snapshot_payload_store.readAlloc(
+            snapshot.data = try snapshot_payload_store.readPayload(
                 alloc,
                 self.io_impl.io(),
                 self.layout.snapshot_dir,
                 snapshot.metadata.index,
                 snapshot.metadata.term,
+                self.snapshot_keyring,
             );
         }
         return snapshot;
@@ -1659,7 +1663,6 @@ test "managed replica WAL authenticates consensus entries and applied progress a
         .applied_watermark_persist_interval = 1,
     };
     const marker = "patient-record-39447-with-private-lab-results";
-    const snapshot: raft_engine.core.types.Snapshot = .{ .metadata = .{ .index = 1, .term = 2 }, .data = @constCast(marker) };
     {
         var state = try WalReplicaState.init(a, layout, options);
         defer state.deinit();
@@ -1668,9 +1671,6 @@ test "managed replica WAL authenticates consensus entries and applied progress a
             .entries = &.{.{ .term = 2, .index = 1, .data = @constCast(marker) }},
         });
         try state.setAppliedIndex(1);
-        try std.testing.expectError(error.UnsupportedSnapshotFormat, state.groupStorage().persistReady(197, .{ .snapshot = snapshot }));
-        try std.testing.expectError(error.UnsupportedSnapshotFormat, WalReplicaState.beginReady(&state, 197, .{ .snapshot = snapshot }, null));
-        try std.testing.expectError(error.UnsupportedSnapshotFormat, state.groupStorage().compactSnapshot(197, snapshot, 1));
     }
     {
         var log_dir = try std.Io.Dir.cwd().openDir(io, layout.log_dir, .{ .iterate = true });
@@ -3019,4 +3019,59 @@ test "wal replica state amortizes large privacy publications and preserves repla
         try std.testing.expectEqual(@as(u64, 1), state.statsSnapshot().checkpoint_persist_calls);
         try std.testing.expectEqual(@as(usize, 0), state.delta_records_since_checkpoint);
     }
+}
+
+test "managed consensus snapshot survives async publication supersession restart and retained recovery" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "wrap", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "wrap", a);
+    defer a.free(key_path);
+    const root = std.fs.path.dirname(key_path).?;
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 241, 2);
+    defer layout.deinit(a);
+    const owner = "raft/group241/replica2/consensus";
+    const options: WalReplicaStateConfig = .{ .wal = .{ .directory_keyring = .{ .owner = owner, .keyring_path = key_path } } };
+    const keys: snapshot_payload_store.Keyring = .{ .owner = owner, .keyring_path = key_path };
+    const cut: SnapshotIdentity = .{ .index = 5, .term = 3 };
+    const ref: [32]u8 = @splat(25);
+    {
+        var state = try WalReplicaState.init(a, layout, options);
+        defer state.deinit();
+        try state.groupStorage().persistReady(241, .{ .snapshot = .{ .metadata = .{ .index = cut.index, .term = cut.term }, .data = @constCast("private-application-snapshot-first") } });
+        var retained = try state.retainPublishedSnapshot(cut, ref);
+        defer retained.deinit(a);
+        const pending = (try WalReplicaState.beginReady(&state, 241, .{
+            .hard_state = .{ .current_term = 4, .commit_index = 7 },
+            .snapshot = .{ .metadata = .{ .index = 7, .term = 4 }, .data = @constCast("private-application-snapshot-second") },
+        }, null)).?;
+        defer pending.deinit();
+        try awaitPersistence(pending);
+        try state.setAppliedIndex(7);
+    }
+    {
+        var state = try WalReplicaState.init(a, layout, options);
+        defer state.deinit();
+        var snap = try state.storage().snapshot(a);
+        defer snap.deinit(a);
+        try std.testing.expectEqual(@as(u64, 7), snap.metadata.index);
+        try std.testing.expectEqualStrings("private-application-snapshot-second", snap.data);
+        var reader = try snapshot_payload_store.openRetainedWithKeyring(a, io, layout.snapshot_dir, ref, cut, keys);
+        defer reader.deinit();
+        var old = try reader.read(a);
+        defer old.deinit(a);
+        try std.testing.expectEqual(@as(u64, "private-application-snapshot-first".len), old.payload_len);
+        try std.testing.expectEqual(@as(u64, 7), state.appliedIndex());
+    }
+    var legacy = try storage_mod.ReplicaPathLayout.initForReplica(a, root, 242, 2);
+    defer legacy.deinit(a);
+    try snapshot_payload_store.writeAtomically(a, io, legacy.snapshot_dir, 5, 3, "preexisting-clear-snapshot");
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, WalReplicaState.init(a, legacy, options));
+    const preserved = try snapshot_payload_store.readAlloc(a, io, legacy.snapshot_dir, 5, 3);
+    defer a.free(preserved);
+    try std.testing.expectEqualStrings("preexisting-clear-snapshot", preserved);
 }

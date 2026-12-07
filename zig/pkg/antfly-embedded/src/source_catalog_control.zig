@@ -283,6 +283,7 @@ pub const storage_backend_types = @import("storage/backend_types.zig");
 pub const storage_background_runtime = @import("storage/background_runtime.zig");
 pub const storage_backup_bundle = @import("storage/backup_bundle.zig");
 pub const storage_backup_bundle_io = @import("storage/backup_bundle_io.zig");
+pub const storage_raft_snapshot_cipher = @import("storage/raft_snapshot_cipher.zig");
 pub const storage_encrypted_backup = @import("storage/encrypted_backup.zig");
 pub const storage_backup_codec = @import("storage/backup_codec.zig");
 pub const storage_backup_restore = @import("storage/backup_restore.zig");
