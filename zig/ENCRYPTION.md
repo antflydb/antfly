@@ -445,6 +445,15 @@ admission remain gated pending complete recovery and derivative coverage.
 Production groups still advertise protocol 78.
 [External snapshot storage](pkg/antfly/src/raft/storage/snapshot_payload_store.zig)
 
+A programmatic bootstrap for one local voter pins the catalog authority,
+physical root, node, table, shard and range before opening its consensus WAL
+and apply projection. On restart it requires each existing directory under
+its writer lease. The native and separately compiled provider tests wrote a
+term-2 log and projection, reopened both watermarks, and rejected mismatched
+identities and empty replacement directories. This entry point does not
+admit a public table, start peer services or permit relocation.
+[Controlled replica](pkg/antfly/src/data/managed_replica.zig)
+
 Managed SDK mounts reuse authenticated, decoded blocks within each physical
 primary. The cache retains up to 2 MiB of payload across 64 entries and admits
 individual blocks up to 256 KiB. The final reader wipes a protected cached block
