@@ -447,6 +447,10 @@ pub fn Voter(comptime Peer: type) type {
             if (try store.getMetadataIncarnation(log.config.group)) |actual| if (!std.meta.eql(actual, id)) return error.ConflictingIncarnation;
         }
 
+        pub fn agentJobGroup(self: *Self) jobs.FencedAgentGroup {
+            return .{ .persistence = self.jobs.persistence(), .work_methods = self.jobs.workAuthority().methods };
+        }
+
         /// No inbound RPC can reach the peer before its history and serving
         /// marker are durable. Retire the returned registration on shutdown.
         pub fn mount(self: *Self, genesis: *Genesis, router: anytype) !@TypeOf(router.*).Registration {

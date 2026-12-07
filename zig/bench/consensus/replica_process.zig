@@ -641,6 +641,12 @@ fn configure(listener: *transport.StdHttpListener, view: *antfly.raft.MetadataVi
 
 const MetadataVoter = antfly.metadata.quepaxa_jobs.Voter(Peer);
 const MetadataGroup = antfly.metadata.quepaxa_jobs.Group(Peer);
+const PublicApi = antfly.public_api.http_server.ApiHttpServer;
+
+fn unavailableMetadataStatus(_: *anyopaque) !antfly.metadata.MetadataStatus {
+    return error.ReadUnavailable;
+}
+
 fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.storage.QuePaxaGenesis(Log), wal: *CrashWal, fault: *Fault, executor: transport.RequestExecutor, timeout: u32) !void {
     var log = try genesis.openLog(a, wal);
     defer log.deinit();
@@ -658,6 +664,9 @@ fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.st
     defer router.deinit();
     const registration = try voter.mount(genesis, &router);
     defer registration.unmount() catch unreachable;
+    var api = PublicApi.init(a, .{ .deployment_mode = .distributed }, .{ .ptr = &voter, .vtable = &.{ .status = unavailableMetadataStatus } }, null, null);
+    defer api.deinit();
+    try api.attachAgentJobGroup(voter.agentJobGroup());
     try fault.visit(.genesis_ready);
     var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), router.executor());
     defer listener.deinit();
@@ -671,12 +680,12 @@ fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.st
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {
-        metadataCommand(&voter.jobs, line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        metadataCommand(&voter.jobs, &api, line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         try out.flush();
     }
 }
 
-fn metadataCommand(jobs: *MetadataGroup, line: []const u8, out: *std.Io.Writer) !void {
+fn metadataCommand(jobs: *MetadataGroup, api: *PublicApi, line: []const u8, out: *std.Io.Writer) !void {
     const job_id = "rsj_0123456789abcdef0123456789abcdef";
     const key = "documents/agents:research:" ++ job_id;
     var words = std.mem.tokenizeScalar(u8, line, ' ');
@@ -704,14 +713,27 @@ fn metadataCommand(jobs: *MetadataGroup, line: []const u8, out: *std.Io.Writer) 
         const published = try jobs.workAuthority().publish(token.value, key, null, value);
         return out.writeAll(if (published) "ok\n" else "conflict\n");
     }
-    if (std.mem.eql(u8, verb, "poll")) {
-        const principal = words.next() orelse return error.InvalidCommand;
-        var store = antfly.public_api.research_jobs.Store.init(a, .{});
-        defer store.deinit();
-        try store.attachReplicatedWithAuthority(jobs.persistence(), jobs.workAuthority());
+    if (std.mem.eql(u8, verb, "driver")) return out.writeAll(if (api.agentJobDriverPermitted()) "owner\n" else "follower\n");
+    if (std.mem.eql(u8, verb, "begin")) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const record = try store.load(arena.allocator(), job_id, principal) orelse return out.writeAll("null\n");
+        const pass = try api.research_job_store.begin(arena.allocator(), job_id, "alice", std.time.ms_per_day) orelse return error.JobNotFound;
+        if (pass != .started) return error.JobNotStarted;
+        const bytes = try std.json.Stringify.valueAlloc(arena.allocator(), pass.started, .{});
+        return out.print("{s}\n", .{bytes});
+    }
+    if (std.mem.eql(u8, verb, "finish")) {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const record = try std.json.parseFromSliceLeaky(antfly.public_api.research_jobs.Record, arena.allocator(), words.rest(), .{});
+        const result = try api.research_job_store.finish(arena.allocator(), record, .{ .state = .succeeded, .phase = "done", .request = record.request, .result = "{}" });
+        return out.print("{s}\n", .{@tagName(result.state)});
+    }
+    if (std.mem.eql(u8, verb, "poll")) {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const principal = words.next() orelse return error.InvalidCommand;
+        const record = try api.loadAgentJob(.research, arena.allocator(), job_id, .{ .username = try arena.allocator().dupe(u8, principal) }) orelse return out.writeAll("null\n");
         return out.print("{s}\n", .{@tagName(record.state)});
     }
     if (std.mem.eql(u8, verb, "read")) {

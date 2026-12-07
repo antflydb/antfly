@@ -755,7 +755,7 @@ def exercise_metadata_voters(binary, directory):
         c.check("poll alice", "error ReadUnavailable")
         c.check("poll mallory", "error ReadUnavailable")
         start(a, b)
-        claim(b, returned)
+        final_generation = claim(b, returned)
         b.check("read", value)
         for peer in nodes:
             peer.kill()
@@ -773,6 +773,23 @@ def exercise_metadata_voters(binary, directory):
         start(*nodes)
         b.check("read", value)
         a.check(f"publish {token} {value}", "error NotLeader")
+
+        # The public API admits an attempt on the assigned member with no
+        # Raft leader or restore worker. An untouched running row still has
+        # the old claim when the paused owner tries to publish.
+        b.check("driver", "owner")
+        c.check("driver", "follower")
+        paused = b.request("begin")
+        expect(json.loads(paused)["lease_term"], final_generation)
+        next_generation = claim(c, final_generation)
+        b.check("driver", "follower")
+        c.check("driver", "owner")
+        b.check(f"finish {paused}", "error NotLeader")
+        a.check("poll alice", "running")
+        current = c.request("begin")
+        expect(json.loads(current)["lease_term"], next_generation)
+        c.check(f"finish {current}", "succeeded")
+        a.check("poll alice", "succeeded")
     finally:
         for peer in nodes + other_nodes:
             peer.kill(verify=False)

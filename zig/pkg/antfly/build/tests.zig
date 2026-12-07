@@ -409,16 +409,23 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         test_imports.configure(b, test_mod.*, true);
         test_mod.*.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     }
+    const raft_agent_filters = [_][]const u8{ "Raft metadata agent job rejects a paused worker", "research job replicated store", "research job replicated rows", "restore jobs compound staging persistence transports" };
+    const quepaxa_agent_filters = [_][]const u8{"QuePaxa HTTP public metadata server"};
+    const agent_test_module = metadata_unit_baseline_mods[4];
+    agent_test_module.addImport("quepaxa", options.quepaxa);
     const raft_agent_authority = b.addTest(.{
-        .root_module = metadata_unit_baseline_mods[4],
+        .root_module = agent_test_module,
         .name = "raft-agent-work-authority",
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
-        .filters = &.{ "Raft metadata agent job rejects a paused worker", "research job replicated store", "research job replicated rows", "restore jobs compound staging persistence transports" },
+        .filters = &(raft_agent_filters ++ quepaxa_agent_filters),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    const raft_agent_run = addFilteredTestRunArtifact(b, raft_agent_authority);
+    const raft_agent_run = addFilteredTestRunArtifactWithRuntimeFilters(b, raft_agent_authority, &raft_agent_filters);
     raft_agent_run.addArg("--require-no-skips");
     b.step("raft-agent-work-authority-test", "Fence delayed job publications across two real Raft leadership transfers").dependOn(&raft_agent_run.step);
+    const quepaxa_agent_run = addFilteredTestRunArtifactWithRuntimeFilters(b, raft_agent_authority, &quepaxa_agent_filters);
+    quepaxa_agent_run.addArg("--require-no-skips");
+    b.step("quepaxa-public-agent-test", "Verify distributed agent jobs through the metadata public listener").dependOn(&quepaxa_agent_run.step);
     const metadata_snapshot_compat = b.addTest(.{
         .name = "raft-metadata-snapshot-compat",
         .root_module = metadata_unit_baseline_mods[metadata_unit_baseline_mods.len - 1],

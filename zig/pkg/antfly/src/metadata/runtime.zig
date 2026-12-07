@@ -511,6 +511,8 @@ pub const ServerConfig = struct {
     backend_runtime: ?*backend_runtime_mod.BackendRuntime = null,
     secret_store: ?*antfly.common.secrets.FileStore = null,
     api_server_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{},
+    /// Borrowed, already provisioned group for this host's agent namespace.
+    agent_job_group: ?@import("job_state.zig").FencedAgentGroup = null,
     storage_context: ?*anyopaque = null,
 };
 
@@ -699,6 +701,7 @@ pub const Server = struct {
             .api_server_cfg = cfg.api_server_cfg,
             .reconciler_config = cfg.reconciler_config,
         }, .{
+            .agent_job_group = cfg.agent_job_group,
             .http = .{
                 .http = .{
                     .data_apply_storage_context = cfg.storage_context,

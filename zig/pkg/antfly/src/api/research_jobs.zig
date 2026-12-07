@@ -223,6 +223,7 @@ pub const Store = struct {
     runtime: ?*backend_erased.Store = null,
     replicated: ?@import("../metadata/job_state.zig").Persistence = null,
     work_authority: ?job_state.GroupWorkAuthority = null,
+    independent_work_group: bool = false,
     replicated_term: std.atomic.Value(u64) = .init(0),
     replicated_migrated: bool = false,
     replicated_page: ?std.json.Parsed(@import("../metadata/job_state.zig").Page) = null,
@@ -465,15 +466,12 @@ pub const Store = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         const source = self.replicated orelse return;
+        if (self.independent_work_group) return;
         self.replicated_term.store(0, .release);
         if (self.cfg.namespace != .documents) {
             // Agent jobs need no mirror: reads go to the authority, quotas and
             // scheduling come from its due index. Restart the sweep.
-            if (self.replicated_page) |*page| page.deinit();
-            self.replicated_page = null;
-            self.replicated_page_cursor = 0;
-            if (self.replicated_after) |after| self.alloc.free(after);
-            self.replicated_after = null;
+            self.resetAgentScan();
             self.replicated_term.store(term, .release);
             return;
         }
@@ -635,7 +633,9 @@ pub const Store = struct {
             (try source.get(a, try self.agentKey(&key_buf, record.job_id))) != null
         else
             self.jobs.contains(record.job_id);
-        if (exists or !try self.publishLocked(a, record, null, try self.currentTerm())) return error.JobExists;
+        if (exists) return error.JobExists;
+        const grant = try self.assignment();
+        if (!try self.publishWithToken(a, record, null, grant.generation, grant.token)) return error.JobExists;
     }
 
     /// Load a record visible to `owner`, parsed into `arena`.
@@ -673,11 +673,12 @@ pub const Store = struct {
     fn beginAt(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8, lease_ms: u64, now: u64) !?Begin {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const term = try self.currentTerm();
+        const grant = try self.assignment();
+        const term = grant.generation;
         const snapshot = (try self.readLocked(arena, job_id, owner)) orelse return null;
         var record = snapshot.record;
         if (record.terminal()) return .{ .terminal = record };
-        const token = try self.captureAuthority(term);
+        const token = grant.token;
         if (token == null and record.lease_token != null) return error.NotLeader;
         if (record.state == .running and now < record.lease_until_ms and record.lease_term == term and std.meta.eql(token, record.lease_token)) return .{ .busy = record };
         if (record.backgroundEnabled() and record.not_before_ms > now and !record.cancel_requested) return .{ .busy = record };
@@ -786,18 +787,19 @@ pub const Store = struct {
         // the fresh revision.
         for (0..4) |_| {
             const now = nowMillis();
-            const term = try self.currentTerm();
+            const grant = try self.assignment();
+            const term = grant.generation;
             const snapshot = (try self.readLocked(arena, job_id, owner)) orelse return null;
             var record = snapshot.record;
             if (record.terminal()) return record;
             record.cancel_requested = true;
             // A running pass observes the flag when it checkpoints.
-            if (record.state != .running or now >= record.lease_until_ms or record.lease_term != term) {
+            if (record.state != .running or now >= record.lease_until_ms or record.lease_term != term or !std.meta.eql(record.lease_token, grant.token)) {
                 record.state = .cancelled;
                 record.last_error = "cancel_requested";
             }
             record.updated_at_ms = now;
-            if (try self.publishLocked(arena, record, snapshot.prior, term)) return record;
+            if (try self.publishWithToken(arena, record, snapshot.prior, term, grant.token)) return record;
         }
         return error.JobStateContention;
     }
@@ -832,8 +834,9 @@ pub const Store = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         const source = self.agentSource() orelse return &.{};
-        const term = try self.currentTerm();
-        const publication: AgentPublication = .{ .source = source, .authority = self.work_authority, .token = try self.captureAuthority(term), .term = term };
+        const grant = try self.assignment();
+        const term = grant.generation;
+        const publication: AgentPublication = .{ .source = source, .authority = self.work_authority, .token = grant.token, .term = term };
         for (0..2) |_| {
             try self.refreshPageLocked(source);
             const page = &self.replicated_page.?.value;
@@ -959,13 +962,41 @@ pub const Store = struct {
         return std.fmt.bufPrint(buf, "{s}{s}:{s}:{d}", .{ self.agentPrefix(), job_id, result_digest, index });
     }
 
-    /// Zero outside replicated mode. In replicated mode a store that has not
-    /// been prepared for the current leadership term cannot publish.
-    fn currentTerm(self: *const Store) !u64 {
-        if (!self.agentReplicated()) return 0;
-        const term = self.replicated_term.load(.acquire);
-        if (term == 0) return error.NotLeader;
-        return term;
+    fn resetAgentScan(self: *Store) void {
+        if (self.replicated_page) |*page| page.deinit();
+        self.replicated_page = null;
+        self.replicated_page_cursor = 0;
+        if (self.replicated_after) |after| self.alloc.free(after);
+        self.replicated_after = null;
+    }
+
+    const Assignment = struct { generation: u64, token: ?job_state.WorkToken = null };
+
+    // The caller holds the store mutex, including while changing generations
+    // and discarding the previous owner's partially consumed due-page cursor.
+    fn assignment(self: *Store) !Assignment {
+        if (!self.agentReplicated()) return .{ .generation = 0 };
+        const prepared = self.replicated_term.load(.acquire);
+        if (!self.independent_work_group and prepared == 0) return error.NotLeader;
+        if (self.work_authority) |authority| {
+            const token = try authority.acquire();
+            if (token.generation == 0) return error.NotLeader;
+            if (token.generation != prepared) {
+                if (!self.independent_work_group) return error.NotLeader;
+                self.resetAgentScan();
+                self.replicated_term.store(token.generation, .release);
+            }
+            return .{ .generation = token.generation, .token = token };
+        }
+        return .{ .generation = prepared };
+    }
+
+    pub fn hasActiveLease(self: *Store, record: Record, now: u64) !bool {
+        if (record.state != .running or now >= record.lease_until_ms) return false;
+        if (!self.independent_work_group and record.lease_term != self.replicated_term.load(.acquire)) return false;
+        const authority = self.work_authority orelse return record.lease_token == null;
+        const token = try authority.acquire();
+        return token.generation == record.lease_term and std.meta.eql(record.lease_token, @as(?job_state.WorkToken, token));
     }
 
     fn readLocked(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: ?[]const u8) !?Snapshot {
@@ -1034,13 +1065,6 @@ pub const Store = struct {
         return record;
     }
 
-    fn captureAuthority(self: *Store, term: u64) !?job_state.WorkToken {
-        const authority = self.work_authority orelse return null;
-        const token = try authority.acquire();
-        if (token.generation != term or term == 0) return error.NotLeader;
-        return token;
-    }
-
     const AgentPublication = struct {
         source: job_state.Persistence,
         authority: ?job_state.GroupWorkAuthority,
@@ -1058,10 +1082,6 @@ pub const Store = struct {
     /// IO error). Replicated stores write result chunks first, then the
     /// record with a compare-and-swap on `prior`, fenced by `term`; false
     /// means another writer published first.
-    fn publishLocked(self: *Store, arena: std.mem.Allocator, record: Record, prior: ?[]const u8, term: u64) !bool {
-        return self.publishWithToken(arena, record, prior, term, try self.captureAuthority(term));
-    }
-
     fn publishWithToken(self: *Store, arena: std.mem.Allocator, record: Record, prior: ?[]const u8, term: u64, token: ?job_state.WorkToken) !bool {
         if ((self.work_authority != null) != (token != null)) return error.NotLeader;
         const source = self.agentSource() orelse {
@@ -1703,7 +1723,7 @@ test "research job replicated store fences a superseded leader, chunks results a
     const alternate = try arena.dupe(u8, large);
     alternate[1] = 'y';
     stale.result = alternate;
-    try std.testing.expect(!try new_leader.publishLocked(arena, stale, "stale root", 2));
+    try std.testing.expect(!try new_leader.publishWithToken(arena, stale, "stale root", 2, null));
     try std.testing.expectEqualSlices(u8, large, (try new_leader.load(arena, loaded.job_id, "alice")).?.result.?);
 
     a.free(try new_leader.create(a, "rsj_oversized", "alice", "q", "{}"));

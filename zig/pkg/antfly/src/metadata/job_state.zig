@@ -96,6 +96,17 @@ pub const GroupWorkAuthority = struct {
     }
 };
 
+/// A host-provisioned agent namespace. Both capabilities borrow the same
+/// serving group until the public API and its workers have drained.
+pub const FencedAgentGroup = extern struct {
+    persistence: Persistence,
+    work_methods: *const GroupWorkAuthority.Methods,
+
+    pub fn workAuthority(self: FencedAgentGroup) GroupWorkAuthority {
+        return .{ .ptr = self.persistence.context, .methods = self.work_methods };
+    }
+};
+
 fn validateMutation(key: []const u8, expected: ?[]const u8, value: []const u8) !void {
     try validateKey(key);
     if (value.len == 0 or value.len > max_value_bytes or (expected != null and expected.?.len != 32)) return error.InvalidDocumentCheckpoint;
