@@ -665,12 +665,14 @@ the ordered voter IDs. The file can be prepared before the runtime is
 ready. It records an installation receipt only when the owner supplies its
 generation and metadata confirms that generation in the store report.
 The controlled cohort host seeds the authenticated voter set in its encrypted
-WAL before publishing the local directory. An authenticated private peer
-transport can deliver elections, heartbeats and supported log entries to
-that host. Reopen checks the durable voter set against the ticket. The
-default server still needs automatic startup, a production peer transport,
-operator configuration, grant-aware routing and atomic publication for
-public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+WAL before publishing the local directory. The optional managed Raft HTTP
+routes use enrolled store-root signatures to open a peer channel and
+authenticate each batch. The signatures bind the receiver, cohort, group,
+channel and exact message bytes. A receiver tracks the sequence for each
+active channel and issues a fresh channel after restart. Reopen checks the
+durable voter set against the ticket. The default server still needs
+automatic startup, transport and operator configuration, grant-aware
+routing and atomic publication for public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

@@ -1189,13 +1189,11 @@ pub const Host = struct {
         return self.queueInboundBatch(batch);
     }
 
-    pub fn enqueueCohortMessage(self: *Host, group: u64, authenticated_peer: @import("../metadata/store_root_enrollment.zig").Identity, msg: raft_engine.core.Message) !void {
+    pub fn enqueueCohortBatch(self: *Host, authenticated_peer: @import("../metadata/store_root_enrollment.zig").Identity, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {
         const replica = self.controlled_cohort orelse return error.ManagedPrimaryKeyPolicyUnavailable;
-        try replica.requireCohortMessage(group, authenticated_peer, msg);
-        return self.queueInboundBatch(.{
-            .peer_id = authenticated_peer.node_id,
-            .groups = &.{.{ .group_id = group, .messages = &.{msg} }},
-        });
+        if (batch.peer_id != replica.placement.record.local_node_id or batch.groups.len != 1) return error.Forbidden;
+        for (batch.groups[0].messages) |msg| try replica.requireCohortMessage(batch.groups[0].group_id, authenticated_peer, msg);
+        return self.queueInboundBatch(batch);
     }
 
     fn queueInboundBatch(self: *Host, batch: raft_engine.runtime.transport_iface.PeerBatch) !void {

@@ -4799,7 +4799,20 @@ pub const ControlledRaftHost = struct {
     /// Called only after the private transport authenticates the physical
     /// store root. The ordinary HTTP Raft handlers remain closed here.
     pub fn stepFromCohort(self: *ControlledRaftHost, group: u64, authenticated_peer: @import("managed_replica.zig").Replica.PeerIdentity, msg: raft_engine.core.Message) !void {
-        try self.raft.host.enqueueCohortMessage(group, authenticated_peer, msg);
+        try self.raft.host.enqueueCohortBatch(authenticated_peer, .{
+            .peer_id = self.replica.placement.record.local_node_id,
+            .groups = &.{.{ .group_id = group, .messages = &.{msg} }},
+        });
+    }
+
+    pub fn cohortReceiver(self: *ControlledRaftHost) @import("../raft/transport/managed_cohort.zig").Receiver {
+        const Adapter = struct {
+            fn accept(ptr: *anyopaque, identity: @import("managed_replica.zig").Replica.PeerIdentity, batch: raft_engine.runtime.transport_iface.PeerBatch) anyerror!void {
+                const host: *ControlledRaftHost = @ptrCast(@alignCast(ptr));
+                return host.raft.host.enqueueCohortBatch(identity, batch);
+            }
+        };
+        return .{ .ptr = self, .accept = Adapter.accept };
     }
 
     pub fn deinit(self: *ControlledRaftHost) void {
