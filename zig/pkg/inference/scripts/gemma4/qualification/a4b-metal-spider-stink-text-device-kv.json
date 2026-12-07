@@ -136,5 +136,44 @@
       "antfly": 236764,
       "pinned": 48835
     }
+  },
+  "decode_boundary_trace": {
+    "scope": "One instrumented 3750/128 request with device suffix KV and delegation to Spiderbeetle. All 128 IDs matched the earlier sustained run. Worker input waits can overlap preceding stages. Compute and readback are measured on each worker, and round trips are measured on the coordinator.",
+    "matching_prompt_ids": 3750,
+    "matching_output_ids": 128,
+    "prefill_s": 18.115616415999998,
+    "decode_s": 17.038381834,
+    "workers": [
+      {
+        "host": "Spiderbeetle",
+        "decode_frames": 127,
+        "decode_round_trip_s": 1.8660485429999696,
+        "decode_compute_readback_s": 1.822467,
+        "compute_readback": {
+          "median_ms": 13.558,
+          "p95_ms": 17.394
+        },
+        "round_trip": {
+          "median_ms": 13.899583,
+          "p95_ms": 17.757417
+        },
+        "decode_output_wire_bytes": 1431544
+      },
+      {
+        "host": "Stinkbug",
+        "decode_frames": 127,
+        "decode_round_trip_s": 15.17233329100003,
+        "decode_compute_readback_s": 11.93239,
+        "compute_readback": {
+          "median_ms": 88.518,
+          "p95_ms": 123.446
+        },
+        "round_trip": {
+          "median_ms": 100.4325,
+          "p95_ms": 213.218166
+        },
+        "decode_output_wire_bytes": 1524
+      }
+    ]
   }
 }
