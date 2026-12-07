@@ -64928,7 +64928,11 @@ test "db artifact member navigation reads selected logical chunks without whole-
     defer freeOwnedKeySlice(a, page2);
     try std.testing.expectEqual(@as(usize, 1), page2.len);
     try std.testing.expectEqualStrings(second, page2[0]);
-    const end = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page2[0], 1);
+    const page3 = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page2[0], 1);
+    defer freeOwnedKeySlice(a, page3);
+    try std.testing.expectEqual(@as(usize, 1), page3.len);
+    try std.testing.expectEqualStrings(third, page3[0]);
+    const end = try db.artifactMemberKeysPage(a, .{}, "parent", "chunks", .chunk, prefix, page3[0], 1);
     defer freeOwnedKeySlice(a, end);
     try std.testing.expectEqual(@as(usize, 0), end.len);
     const empty = try db.artifactMemberKeysPage(a, .{}, "pending", "chunks", .chunk, prefix, null, 1);
