@@ -122,6 +122,7 @@ pub fn stableRandomSeed(group_id: u64, local_node_id: u64) u64 {
 }
 
 pub const HostDeps = struct {
+    managed_bootstrap_authority: ?@import("transport/managed_snapshot_peer.zig").Authority = null,
     /// Installed on each data group, including groups restored from catalog.
     /// Runs under the same owner serialization as all Raft append paths.
     data_proposal_admission: ?raft_engine.core.ProposalAdmission = null,
@@ -149,8 +150,11 @@ pub const PreparedReplica = struct {
     factory: ReplicaDescriptorFactory,
     descriptor: raft_engine.runtime.ReplicaDescriptor,
     bootstrap_prepared: bool,
+    managed_fetch: ?raft_engine.runtime.MultiRaft.PreparedBootstrap = null,
+    managed_fetch_verified: bool = false,
 
     pub fn deinit(self: *PreparedReplica, alloc: std.mem.Allocator) void {
+        if (self.managed_fetch) |*fetch| fetch.deinit();
         self.factory.freeDescriptor(alloc, &self.descriptor);
         self.* = undefined;
     }
@@ -415,6 +419,7 @@ pub const Host = struct {
     /// The dedicated managed-storage host has no peer or membership authority.
     storage_only: bool = false,
     bootstrap_statuses: std.AutoHashMapUnmanaged(u64, OwnedBootstrapStatus) = .empty,
+    startup_managed_reconcile_pending: bool = false,
     admission_conflicts: std.AutoHashMapUnmanaged(u64, raft_engine.runtime.group.ReplicaAdmissionConflict) = .empty,
     inbound_mutex: std.Io.Mutex = .init,
     pending_inbound: std.ArrayListUnmanaged(PendingInboundMessage) = .empty,
@@ -532,6 +537,7 @@ pub const Host = struct {
             return err;
         };
         defer prepared.deinit(self.alloc);
+        try self.verifyPreparedBootstrap(&prepared);
         return try self.installPreparedReplica(record, &prepared);
     }
 
@@ -607,11 +613,40 @@ pub const Host = struct {
         if (persist_catalog) if (self.deps.replica_catalog) |replica_catalog| {
             try replica_catalog.upsertReplica(record);
         };
+        const managed_peer = @import("transport/managed_snapshot_peer.zig");
+        var fetched: ?raft_engine.runtime.MultiRaft.PreparedBootstrap = null;
+        if (record.snapshot_bootstrap) |pin| if (managed_peer.isArtifactId(pin.snapshot_id)) switch (descriptor.bootstrap) {
+            .empty => return error.ManagedSnapshotPeerRejected,
+            // The encrypted WAL provider changes to persisted only after
+            // recovering a previously installed snapshot.
+            .persisted => {},
+            .fetch_snapshot => |b| {
+                if (!b.fetch_immediately or b.from != pin.from_node_id or b.term != pin.term or b.locator.format != pin.effectiveFormat() or
+                    !std.mem.eql(u8, b.locator.snapshot_id, pin.snapshot_id) or !std.mem.eql(u8, b.locator.uri, pin.uri)) return error.ManagedSnapshotPeerRejected;
+                if (self.deps.managed_bootstrap_authority == null) return error.ManagedSnapshotAuthorityUnavailable;
+                fetched = try self.runtime_host.prepareBootstrapSnapshot(descriptor);
+            },
+        };
         return .{
             .factory = factory,
             .descriptor = descriptor,
             .bootstrap_prepared = should_prepare_bootstrap,
+            .managed_fetch = fetched,
         };
+    }
+
+    /// Reread the current enrollment and desired checkpoint after catalog I/O,
+    /// before this prepared descriptor enters the serialized Raft publication.
+    pub fn verifyPreparedBootstrap(self: *Host, prepared: *PreparedReplica) !void {
+        const fetch = if (prepared.managed_fetch) |*value| value else return;
+        prepared.managed_fetch_verified = false;
+        const peer = @import("transport/managed_snapshot_peer.zig");
+        const authority = self.deps.managed_bootstrap_authority orelse return error.ManagedSnapshotPeerRejected;
+        const req = fetch.request;
+        const t = try peer.ReadGrant.transferFromHeader(fetch.authorization, req.from, try peer.artifactGeneration(req.locator.snapshot_id));
+        if (t.group != req.group_id or t.to != self.cfg.local_node_id or t.bootstrap_term != req.term) return error.ManagedSnapshotPeerRejected;
+        try authority.verifyGrantAndCheckpoint(self.alloc, t, fetch.authorization[peer.ReadGrant.proof_offset..], .recipient, .{ .metadata = fetch.snapshot.?.metadata, .leader_term = req.term });
+        prepared.managed_fetch_verified = true;
     }
 
     fn requirePreparedReplicaAdmission(
@@ -736,7 +771,10 @@ pub const Host = struct {
         record: catalog.ReplicaRecord,
         prepared: *PreparedReplica,
     ) !raft_engine.runtime.EnsureReplicaResult {
-        const result = self.runtime_host.installDurableReplica(prepared.descriptor) catch |err| {
+        if (prepared.managed_fetch != null and !prepared.managed_fetch_verified) return error.ManagedSnapshotPeerRejected;
+        prepared.managed_fetch_verified = false;
+        const install = if (prepared.managed_fetch) |*fetch| self.runtime_host.installPreparedBootstrap(prepared.descriptor, fetch) else self.runtime_host.installDurableReplica(prepared.descriptor);
+        const result = install catch |err| {
             if (prepared.bootstrap_prepared) {
                 self.noteBootstrapFailure(record.group_id, .backup_db_snapshot_restore, err, record.backup_restore_bootstrap);
             }
@@ -857,11 +895,20 @@ pub const Host = struct {
             const prepare_bootstrap = record.backup_restore_bootstrap != null;
             if (prepare_bootstrap) self.noteReplicaBootstrapPreparing(record);
             var prepared = self.prepareReplicaWithCatalog(record, prepare_bootstrap, false) catch |err| {
+                if (err == error.ManagedSnapshotAuthorityUnavailable) {
+                    // The data server attaches enrollment only after its catalog
+                    // and network services are wired. Leave this desired record
+                    // durable and the replica unpublished until reconciliation.
+                    self.startup_managed_reconcile_pending = true;
+                    std.log.info("managed Raft bootstrap awaiting metadata enrollment group_id={d}", .{record.group_id});
+                    continue;
+                }
                 if (prepare_bootstrap) self.noteReplicaBootstrapPreparationFailure(record, err);
                 return err;
             };
             defer prepared.deinit(self.alloc);
             try self.requirePreparedReplicaAdmission(record, prepared.descriptor);
+            try self.verifyPreparedBootstrap(&prepared);
             const result = try self.installPreparedReplica(record, &prepared);
             if (result.created or result.resumed or result.fetched_snapshot) restored += 1;
         }
@@ -1626,6 +1673,7 @@ pub const HttpHost = struct {
             host_deps.io = io;
         };
         host_deps.runtime_hooks = mergeRuntimeHooks(host_deps.runtime_hooks, transport_stack.runtimeHooks());
+        if (transport_config.snapshot.managed_peer_authority) |authority| host_deps.managed_bootstrap_authority = authority;
         host.* = Host.init(alloc, cfg.host, host_deps);
         errdefer host.deinit();
 
@@ -3647,6 +3695,116 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const pulled = try recovered.groupState(arena.allocator(), 31);
     try std.testing.expectEqual(@as(usize, 1), pulled.len);
     try std.testing.expectEqualStrings(marker, pulled[0].value);
+
+    authority.mode.store(.normal, .release);
+    try authority.place(0, &.{ 1, 2 }, null);
+    try authority.place(1, &.{ 1, 2 }, destination_pin);
+    const host_root = try std.fs.path.join(arena.allocator(), &.{ dir2, "reconciled" });
+    var staged_cfg = authority.destination;
+    staged_cfg.root_dir = try std.fs.path.join(arena.allocator(), &.{ host_root, "projection" });
+    const record: catalog.ReplicaRecord = .{ .group_id = 31, .local_node_id = 2, .replica_id = 2, .metadata_version = 2, .bootstrap_mode = .fetch_snapshot, .snapshot_bootstrap = destination_pin };
+    {
+        var projection = try apply.RaftApplyStore.init(a, staged_cfg);
+        defer projection.deinit();
+        var base_store = raft_engine.core.MemoryStorage.init(a);
+        defer base_store.deinit();
+        var factory = @import("vopr_harness.zig").SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
+        const catalog_path = try std.fs.path.join(arena.allocator(), &.{ host_root, "replicas.json" });
+        {
+            var before_crash = try catalog.FileReplicaCatalog.init(a, catalog_path);
+            defer before_crash.deinit();
+            var prior = record;
+            prior.metadata_version = 1;
+            try before_crash.catalog().upsertReplica(prior);
+        }
+        var live = try @import("managed_host.zig").ManagedHttpHost.init(a, .{
+            .http = .{ .host = .{ .local_node_id = 2, .replica_root_dir = host_root, .replica_catalog_path = catalog_path, .replica_state_backend = .wal }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = try std.fs.path.join(arena.allocator(), &.{ host_root, "artifacts" }) } } },
+            .wal_replica_state = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other } }, .applied_watermark_persist_interval = 1 },
+        }, .{ .http = .{ .host = .{ .descriptor_factory = factory.iface() } }, .data_snapshot_builder = projection.snapshotBuilder() });
+        defer live.deinit();
+        const host = live.http_host.host;
+        try std.testing.expect(host.startup_managed_reconcile_pending and !host.hasReplica(31));
+        host.deps.managed_bootstrap_authority = recipient_auth;
+        live.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = recipient_auth;
+        {
+            var revoked = try host.prepareReplicaUnpublished(record, false);
+            defer revoked.deinit(a);
+            try std.testing.expect(revoked.managed_fetch != null);
+            try std.testing.expect(host.deps.replica_catalog.?.containsReplica(31));
+            try std.testing.expect(!host.hasReplica(31));
+            try std.testing.expectEqual(@as(usize, ciphertext.len), host.metricsSnapshot().pending_inbound_snapshot_bytes);
+            try authority.place(1, &.{ 1, 2 }, null);
+            try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, host.verifyPreparedBootstrap(&revoked));
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, host.installPreparedReplica(record, &revoked));
+        }
+        try std.testing.expect(!host.hasReplica(31));
+        try std.testing.expectEqual(@as(usize, 0), host.metricsSnapshot().pending_inbound_snapshot_bytes);
+        try authority.place(1, &.{ 1, 2 }, destination_pin);
+        try live.apply(.{ .replica_intent = .{ .upsert = .{ .record = record, .store_id = 20, .peer_node_ids = &.{ 1, 2 } } } });
+        var plan = try live.prepareReconcile();
+        defer plan.deinit();
+        try plan.prepareDurable();
+        try std.testing.expect(!host.hasReplica(31));
+        // The bytes are present before either catalog publication or Raft
+        // mutation. Publication must succeed while the donor is offline.
+        donor.stop();
+        const published = try plan.commit();
+        try std.testing.expectEqual(@as(usize, 1), published.ensured);
+        try std.testing.expect(host.deps.replica_catalog.?.containsReplica(31));
+        try std.testing.expect(try host.runtime_host.processReady(31));
+        try std.testing.expectEqual(@as(u64, 7), host.raftStatus(31).?.applied_index);
+        const local_factory = live.owned_wal_replica_provider.?.descriptorFactory();
+        var repeat = try local_factory.buildDescriptor(record);
+        defer local_factory.freeDescriptor(a, &repeat);
+        try std.testing.expect(repeat.bootstrap == .persisted);
+    }
+    {
+        var cold = try apply.RaftApplyStore.init(a, staged_cfg);
+        defer cold.deinit();
+        const rows = try cold.groupState(arena.allocator(), 31);
+        try std.testing.expectEqual(@as(usize, 1), rows.len);
+        try std.testing.expectEqualStrings(marker, rows[0].value);
+        const storage = @import("storage/mod.zig");
+        var layout = try storage.ReplicaPathLayout.initForLocalNode(a, host_root, 31, 2);
+        defer layout.deinit(a);
+        var wal = try storage.WalReplicaState.init(a, layout, .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other, .create_if_missing = false } } });
+        defer wal.deinit();
+        try std.testing.expectEqual(@as(u64, 7), wal.durable_snapshot.index);
+        try std.testing.expectEqual(@as(u64, 7), wal.completedAppliedIndex());
+    }
+    {
+        const storage = @import("storage/mod.zig");
+        const wal_cfg: storage.WalReplicaStateConfig = .{ .wal = .{ .backend = .lsm, .directory_keyring = .{ .owner = "reconciled-voter", .keyring_path = other } } };
+        var base_store = raft_engine.core.MemoryStorage.init(a);
+        defer base_store.deinit();
+        var base_factory = @import("vopr_harness.zig").SimulationDescriptorFactory{ .alloc = a, .store = &base_store, .peers = &.{ 1, 2 } };
+        var provider = try storage.WalReplicaProvider.init(a, .{ .root_dir = host_root, .state = wal_cfg }, base_factory.iface());
+        defer provider.deinit();
+        const factory = provider.descriptorFactory();
+        var changed = record;
+        changed.snapshot_bootstrap = stale_pin;
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, factory.buildDescriptor(changed));
+        var valid = try factory.buildDescriptor(record);
+        defer factory.freeDescriptor(a, &valid);
+        try std.testing.expect(valid.bootstrap == .persisted);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, factory.buildDescriptor(changed));
+
+        const dirty_root = try std.fs.path.join(arena.allocator(), &.{ dir2, "only-log" });
+        {
+            var layout = try storage.ReplicaPathLayout.initForLocalNode(a, dirty_root, 31, 2);
+            defer layout.deinit(a);
+            var suffix = try storage.WalReplicaState.init(a, layout, wal_cfg);
+            defer suffix.deinit();
+            try suffix.groupStorage().persistReady(31, .{
+                .hard_state = .{ .current_term = 3, .commit_index = 1 },
+                .entries = &.{.{ .term = 3, .index = 1, .data = @constCast("earlier history") }},
+            });
+        }
+        var dirty = try storage.WalReplicaProvider.init(a, .{ .root_dir = dirty_root, .state = wal_cfg }, base_factory.iface());
+        defer dirty.deinit();
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, dirty.descriptorFactory().buildDescriptor(record));
+        try std.testing.expect(dirty.stateForGroup(31) == null);
+    }
 }
 
 test "http host reserves service workers through its runtime and rolls back overcommit" {

@@ -825,6 +825,21 @@ The test supplied replica placement and keyrings. The recovery suite runs
 with `zig build antfly-managed-raft-recovery-test` from `zig/`. Automatic
 donor selection, adding a new voting ID, per-group apply-store provisioning,
 protocol activation and full-cluster recovery remain pending.
+
+During reconciliation the recipient downloads the encrypted checkpoint before
+publishing its Raft group. The process reserves the snapshot's bytes against
+its shared admission limit. After the local catalog write it checks the
+two-party read grant again, then installs through Raft under the owner lock.
+Clearing the locator discards the staged bytes. If the process stops after
+writing the local replica catalog, its next start leaves the pending voter
+offline until metadata enrollment is available and reconciliation retries.
+A cold voter can reuse an installed image with the donor offline when its
+encrypted WAL, Raft term, voter set and authenticated payload reproduce the
+pinned generation. A nonempty log suffix alone cannot authorize that restart. Cold
+validation computes the transfer digest in the same bounded pass as WAL
+authentication.
+If compaction replaces the pinned image, the controller must clear or refresh
+the old locator before a cold restart.
 [Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)
 [Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 

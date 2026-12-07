@@ -652,6 +652,22 @@ pub fn validateWithReceipt(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: [
 }
 
 pub fn validateReceipt(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring) !PayloadReceipt {
+    return validateReceiptWithManagedDigest(alloc, io, snapshot_dir, index, term, config, null);
+}
+
+/// The Raft transfer generation uses just the portable application bytes.
+/// Accumulate that digest during the existing authenticated cold WAL scan.
+pub const ManagedPayloadDigest = struct {
+    hasher: Sha256 = .init(.{}),
+    is_portable: bool = false,
+
+    pub fn update(self: *@This(), offset: usize, bytes: []const u8) void {
+        if (offset == 0) self.is_portable = std.mem.startsWith(u8, bytes, @import("antfly_local_sources").storage_encrypted_backup.magic);
+        if (self.is_portable) self.hasher.update(bytes);
+    }
+};
+
+pub fn validateReceiptWithManagedDigest(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring, digest: ?*ManagedPayloadDigest) !PayloadReceipt {
     const path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(path);
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -659,10 +675,11 @@ pub fn validateReceipt(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []con
     if (config) |keys| {
         var opened = try protected.Open.init(alloc, file, io, index, term, keys);
         defer opened.deinit();
-        const app = try opened.body(alloc, null, UnboundedContext{});
+        const app = try opened.bodyWithManagedDigest(alloc, null, UnboundedContext{}, digest);
         alloc.free(app);
         return opened.h.receipt;
     }
+    if (digest != null) return error.ManagedSnapshotPeerRejected;
     const envelope = try readEnvelope(file, io, index, term);
 
     try validateOpenFile(file, io, envelope);

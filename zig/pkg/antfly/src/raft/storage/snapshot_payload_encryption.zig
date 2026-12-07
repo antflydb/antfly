@@ -156,6 +156,10 @@ pub const Open = struct {
     }
 
     pub fn body(self: *const Open, a: A, output: ?[]u8, context: anytype) ![]u8 {
+        return self.bodyWithManagedDigest(a, output, context, null);
+    }
+
+    pub fn bodyWithManagedDigest(self: *const Open, a: A, output: ?[]u8, context: anytype, digest: ?*store.ManagedPayloadDigest) ![]u8 {
         try context.ensureActive();
         const r = self.h.receipt;
         const app = try self.manifest(a);
@@ -168,6 +172,7 @@ pub const Open = struct {
             try context.ensureActive();
             const block = try self.readBlock(offset, &scratch, if (output) |dst| dst[offset..] else null);
             logical.update(block);
+            if (digest) |state| state.update(offset, block);
             offset += block.len;
         }
         if (!std.crypto.timing_safe.eql([32]u8, logical.finalResult(), r.digest)) return error.SnapshotPayloadChecksumMismatch;

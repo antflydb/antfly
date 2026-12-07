@@ -2206,7 +2206,7 @@ const StorageRecorder = struct {
     }
 };
 
-const SimulationDescriptorFactory = struct {
+pub const SimulationDescriptorFactory = struct {
     alloc: std.mem.Allocator,
     store: *raft_engine.core.MemoryStorage,
     peers: []const raft_engine.core.types.NodeId,
@@ -2214,7 +2214,7 @@ const SimulationDescriptorFactory = struct {
     fetch_snapshot_id: ?[]const u8 = null,
     fetch_uri: ?[]const u8 = null,
 
-    fn iface(self: *@This()) host.ReplicaDescriptorFactory {
+    pub fn iface(self: *@This()) host.ReplicaDescriptorFactory {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -2227,6 +2227,7 @@ const SimulationDescriptorFactory = struct {
     fn buildDescriptor(ptr: *anyopaque, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         const peers = try self.alloc.dupe(raft_engine.core.types.NodeId, self.peers);
+        errdefer self.alloc.free(peers);
 
         const desc = raft_engine.runtime.ReplicaDescriptor{
             .group = .{
@@ -2247,6 +2248,7 @@ const SimulationDescriptorFactory = struct {
                 .empty => .empty,
                 .persisted => .persisted,
                 .fetch_snapshot => blk: {
+                    if (record.snapshot_bootstrap) |pin| break :blk .{ .fetch_snapshot = try pin.toRuntime(self.alloc) };
                     const from = self.fetch_from orelse return error.MissingSnapshotBootstrap;
                     const snapshot_id = self.fetch_snapshot_id orelse return error.MissingSnapshotBootstrap;
                     const uri = self.fetch_uri orelse return error.MissingSnapshotBootstrap;

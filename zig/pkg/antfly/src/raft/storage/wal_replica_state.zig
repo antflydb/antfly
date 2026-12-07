@@ -99,6 +99,7 @@ fn metadataOnlySnapshot(snapshot: raft_engine.core.types.Snapshot) raft_engine.c
 }
 
 pub const WalReplicaState = struct {
+    pub const BootstrapPin = struct { generation: [32]u8, group: u64, from: u64, term: u64 };
     alloc: std.mem.Allocator,
     cfg: WalReplicaStateConfig,
     io_impl: std.Io.Threaded,
@@ -108,6 +109,11 @@ pub const WalReplicaState = struct {
     applied_watermark_path: []u8,
     wal: wal_mod.WAL,
     managed_wal: bool,
+    /// A requested pin only supplies a comparison target. Its exact image
+    /// must be committed to the local encrypted WAL before it is reusable.
+    requested_bootstrap: ?BootstrapPin = null,
+    verified_bootstrap: ?BootstrapPin = null,
+    bootstrap_proof_mutex: std.Io.Mutex = .init,
     snapshot_keyring: ?snapshot_payload_store.Keyring,
     store: raft_engine.core.MemoryStorage,
     applied_index: raft_engine.core.types.Index = 0,
@@ -134,6 +140,11 @@ pub const WalReplicaState = struct {
         layout: storage_mod.ReplicaPathLayout,
         cfg: WalReplicaStateConfig,
     ) !WalReplicaState {
+        return initWithBootstrap(alloc, layout, cfg, null);
+    }
+
+    pub fn initWithBootstrap(alloc: std.mem.Allocator, layout: storage_mod.ReplicaPathLayout, cfg: WalReplicaStateConfig, pin: ?BootstrapPin) !WalReplicaState {
+        if (pin != null and cfg.wal.directory_keyring == null) return error.ManagedPrimaryKeyPolicyUnavailable;
         var io_impl = threaded_io_limits.initService(alloc);
         var io_owned = true;
         errdefer if (io_owned) io_impl.deinit();
@@ -207,9 +218,11 @@ pub const WalReplicaState = struct {
         errdefer self.deinit();
         try self.load();
         try self.store.validate();
+        self.requested_bootstrap = pin;
         try self.validateDurableSnapshotPayload();
         self.durable_snapshot = snapshotIdentity(self.store.snapshot_state.metadata);
         self.durable_snapshot_receipt = self.prepared_snapshot_receipt;
+        if (pin != null and self.verified_bootstrap == null and !self.emptyForManagedBootstrap()) return error.ManagedSnapshotPeerRejected;
         self.cleanupOrphanSnapshotPayloads();
         return self;
     }
@@ -323,6 +336,42 @@ pub const WalReplicaState = struct {
             self.durable_completed_applied_index == 0 and (self.storage().lastIndex() catch return false) == 0;
     }
 
+    pub fn resumeManagedBootstrap(self: *WalReplicaState, pin: BootstrapPin) !bool {
+        self.bootstrap_proof_mutex.lockUncancelable(self.io_impl.io());
+        defer self.bootstrap_proof_mutex.unlock(self.io_impl.io());
+        if (self.emptyForManagedBootstrap()) {
+            self.requested_bootstrap = pin;
+            return false;
+        }
+        const verified = self.verified_bootstrap orelse return error.ManagedSnapshotPeerRejected;
+        if (!std.meta.eql(pin, verified)) return error.ManagedSnapshotPeerRejected;
+        return true;
+    }
+
+    fn matchesRequestedBootstrap(self: *WalReplicaState, snapshot: raft_engine.core.types.Snapshot) ?BootstrapPin {
+        if (!self.managed_wal) return null;
+        const pin = requested: {
+            self.bootstrap_proof_mutex.lockUncancelable(self.io_impl.io());
+            defer self.bootstrap_proof_mutex.unlock(self.io_impl.io());
+            break :requested self.requested_bootstrap orelse return null;
+        };
+        const peer = @import("../transport/managed_snapshot_peer.zig");
+        if (snapshot.metadata.term > pin.term or !peer.protected(snapshot.data)) return null;
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(snapshot.data, &hash, .{});
+        const cut = peer.checkpointManifest(self.alloc, pin.group, pin.from, snapshot.metadata, snapshot.data.len, hash) catch return null;
+        return if (std.mem.eql(u8, &pin.generation, &cut.id)) pin else null;
+    }
+
+    fn confirmBootstrap(self: *WalReplicaState, pin: BootstrapPin, index: u64) void {
+        self.bootstrap_proof_mutex.lockUncancelable(self.io_impl.io());
+        defer self.bootstrap_proof_mutex.unlock(self.io_impl.io());
+        if (self.requested_bootstrap == null or !std.meta.eql(self.requested_bootstrap.?, pin)) return;
+        if (self.durable_hard_state.current_term < pin.term or self.durable_hard_state.commit_index < index) return;
+        self.verified_bootstrap = pin;
+        self.requested_bootstrap = null;
+    }
+
     pub fn completedAppliedIndex(self: *const WalReplicaState) u64 {
         return self.completed_applied_index;
     }
@@ -400,6 +449,7 @@ pub const WalReplicaState = struct {
         watermark_ns: u64 = 0,
         published: bool = false,
         payload_receipt: ?snapshot_payload_store.PayloadReceipt = null,
+        matches_bootstrap: ?BootstrapPin = null,
         wake: ?storage_iface.PersistenceWake,
 
         fn run(task: *@This()) void {
@@ -419,7 +469,10 @@ pub const WalReplicaState = struct {
                 defer task.snapshot_ns = elapsedSince(started);
                 if (task.artifact) |artifact| {
                     task.payload_receipt = try snapshot_payload_store.writeArtifact(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, artifact, owner.snapshot_keyring);
-                } else task.payload_receipt = try snapshot_payload_store.writeBytes(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, snapshot.data, owner.snapshot_keyring);
+                } else {
+                    task.payload_receipt = try snapshot_payload_store.writeBytes(owner.alloc, owner.io_impl.io(), owner.layout.snapshot_dir, snapshot.metadata.index, snapshot.metadata.term, snapshot.data, owner.snapshot_keyring);
+                    task.matches_bootstrap = owner.matchesRequestedBootstrap(snapshot);
+                }
             }
             if (task.encoded.len != 0) {
                 const lsn = blk: {
@@ -495,6 +548,7 @@ pub const WalReplicaState = struct {
                 owner.durable_snapshot = snapshotIdentity(snapshot.metadata);
                 owner.prepared_snapshot_receipt = task.payload_receipt;
                 owner.durable_snapshot_receipt = task.payload_receipt;
+                if (task.matches_bootstrap) |pin| owner.confirmBootstrap(pin, snapshot.metadata.index);
             }
             owner.stats.encoded_bytes += task.encoded.len;
             owner.stats.wal_append_ns += task.append_ns;
@@ -709,6 +763,7 @@ pub const WalReplicaState = struct {
         if (previous_snapshot) |previous| {
             self.durable_snapshot = snapshotIdentity(ready.snapshot.?.metadata);
             self.durable_snapshot_receipt = self.prepared_snapshot_receipt;
+            if (self.matchesRequestedBootstrap(ready.snapshot.?)) |pin| self.confirmBootstrap(pin, self.durable_snapshot.index);
             self.deleteSupersededSnapshotPayload(previous, snapshotIdentity(ready.snapshot.?.metadata));
         }
     }
@@ -806,14 +861,25 @@ pub const WalReplicaState = struct {
             return;
         }
         if (snapshot.data.len != 0) return error.InvalidReplicaState;
-        self.prepared_snapshot_receipt = try snapshot_payload_store.validateReceipt(
+        var digest: snapshot_payload_store.ManagedPayloadDigest = .{};
+        self.prepared_snapshot_receipt = try snapshot_payload_store.validateReceiptWithManagedDigest(
             self.alloc,
             self.io_impl.io(),
             self.layout.snapshot_dir,
             snapshot.metadata.index,
             snapshot.metadata.term,
             self.snapshot_keyring,
+            if (self.requested_bootstrap != null) &digest else null,
         );
+        if (self.requested_bootstrap) |pin| {
+            const h = self.store.hard_state;
+            if (!digest.is_portable or h.commit_index < snapshot.metadata.index or h.current_term < pin.term or snapshot.metadata.term > pin.term)
+                return error.ManagedSnapshotPeerRejected;
+            const cut = try @import("../transport/managed_snapshot_peer.zig").checkpointManifest(self.alloc, pin.group, pin.from, snapshot.metadata, self.prepared_snapshot_receipt.?.payload_len, digest.hasher.finalResult());
+            if (!std.mem.eql(u8, &pin.generation, &cut.id)) return error.ManagedSnapshotPeerRejected;
+            self.verified_bootstrap = pin;
+            self.requested_bootstrap = null;
+        }
     }
 
     fn storageInitialState(ptr: *anyopaque, alloc: std.mem.Allocator) !raft_engine.core.Storage.InitialState {

@@ -98,7 +98,11 @@ pub fn describeCheckpoint(a: A, checkpoint: *const @import("../storage/snapshot_
         pos += part.len;
     }
     try reader.finish();
-    const manifest: generation.Manifest = .{ .group_id = group, .from = 0, .to = donor, .request_term = 0, .metadata = checkpoint.metadata, .data_len = size, .digest = payload_hash.finalResult() };
+    return checkpointManifest(a, group, donor, checkpoint.metadata, size, payload_hash.finalResult());
+}
+
+pub fn checkpointManifest(a: A, group: u64, donor: u64, metadata: SnapshotMetadata, size: u64, payload_digest: [32]u8) !PublishedManifest {
+    const manifest: generation.Manifest = .{ .group_id = group, .from = 0, .to = donor, .request_term = 0, .metadata = metadata, .data_len = size, .digest = payload_digest };
     const encoded = try generation.encode(a, manifest);
     defer a.free(encoded);
     return .{ .manifest = manifest, .id = try generation.generationFromEncodedManifest(encoded) };

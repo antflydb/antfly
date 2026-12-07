@@ -12007,11 +12007,16 @@ pub const DataServer = struct {
             if ((self.snapshot_key_registry.directory != null or self.primary_key_registry.directory != null) and self.store_registration != null) {
                 const authority: ManagedPeer.Authority = .{ .local_node_id = self.store_registration.?.node_id, .ptr = self, .requires_protection = managedSnapshotGroup, .resolve = resolveManagedPeer, .open_checkpoint = openManagedPeerCheckpoint };
                 raft.host.http_host.server.cfg.managed_peer_authority = authority;
+                raft.host.http_host.host.deps.managed_bootstrap_authority = authority;
                 raft.host.http_host.server.cfg.max_managed_checkpoint_bytes = raft.host.http_host.transport_stack.snapshot_transport.cfg.max_snapshot_bytes;
                 raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = authority;
             }
             try raft.start();
             self.data_raft_base_uri = try raft.baseUri(self.alloc);
+            if (raft.host.http_host.host.startup_managed_reconcile_pending and raft.host.http_host.host.deps.managed_bootstrap_authority != null) {
+                self.requestDataRaftMetadataSync();
+                raft.host.http_host.host.startup_managed_reconcile_pending = false;
+            }
         }
         try self.startPublicHttp();
         if (self.store_registration != null) {
@@ -13576,12 +13581,19 @@ pub const DataServer = struct {
             if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
             defer self.data_raft_mutex.unlock();
             const host = raft.host.http_host.host;
-            const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
             if (host.cfg.local_node_id != node) return error.ManagedSnapshotPeerRejected;
             const provider = raft.host.owned_wal_replica_provider orelse return error.ManagedSnapshotPeerRejected;
             const local_state = provider.stateForGroup(transfer.group) orelse return error.UnknownGroup;
             try Retention.ManagedBinding.requireLive(&keys, local_state.snapshot_keyring);
-            break :stable try ManagedPeer.localMembership(transfer, role, placements, state, durable_version, empty_projection and local_state.emptyForManagedBootstrap());
+            const pristine = empty_projection and local_state.emptyForManagedBootstrap();
+            // During descriptor preparation the WAL exists before the scheduler
+            // publishes a voter. Its durable state can prove only a fresh
+            // recipient. Every donor must still be the live elected leader.
+            const state = host.raftStatus(transfer.group) orelse if (pristine and transfer.bootstrap_read and role == .recipient)
+                raft_engine.core.Status{ .id = node, .group_id = transfer.group, .soft = .{}, .hard = local_state.durable_hard_state, .conf_state = local_state.store.conf_state }
+            else
+                return error.UnknownGroup;
+            break :stable try ManagedPeer.localMembership(transfer, role, placements, state, durable_version, pristine);
         };
         const ring = try self.snapshot_key_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = incarnation, .metadata_group_id = bind.metadata_group_id, .group_id = transfer.group, .namespace = ns });
         return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io };

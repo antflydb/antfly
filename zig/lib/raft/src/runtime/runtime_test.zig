@@ -2107,9 +2107,6 @@ test "multi raft ensureReplica creates persisted replica and can remove it" {
 }
 
 test "multi raft ensureReplica can fetch snapshot bootstrap" {
-    var store = core.MemoryStorage.init(std.testing.allocator);
-    defer store.deinit();
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root_dir = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/snapshots", .{tmp.sub_path});
@@ -2137,48 +2134,67 @@ test "multi raft ensureReplica can fetch snapshot bootstrap" {
         .locator = .{ .snapshot_id = "ensure-rejoin" },
     });
 
-    var storage_recorder = StorageRecorder{ .alloc = std.testing.allocator };
-    defer storage_recorder.deinit();
-    try storage_recorder.registerStore(132, &store);
+    for ([_]bool{ false, true }) |prepare_before_admission| {
+        var store = core.MemoryStorage.init(std.testing.allocator);
+        defer store.deinit();
+        var storage_recorder = StorageRecorder{ .alloc = std.testing.allocator };
+        defer storage_recorder.deinit();
+        try storage_recorder.registerStore(132, &store);
 
-    var host = runtime.MultiRaft.init(std.testing.allocator, .{}, .{
-        .group_storage = storage_recorder.iface(),
-        .snapshot_transport = snapshot_transport.transport(),
-    });
-    defer host.deinit();
+        var host = runtime.MultiRaft.init(std.testing.allocator, .{}, .{
+            .group_storage = storage_recorder.iface(),
+            .snapshot_transport = snapshot_transport.transport(),
+        });
+        defer host.deinit();
 
-    const result = try host.ensureReplica(.{
-        .group = .{
-            .group_id = 132,
-            .local_node_id = 2,
-            .raft_config = .{
-                .id = 2,
+        var locator_id = "ensure-rejoin".*;
+        const descriptor: runtime.ReplicaDescriptor = .{
+            .group = .{
                 .group_id = 132,
-                .peers = voters[0..],
-                .election_tick = 10,
-                .heartbeat_tick = 1,
-                .pre_vote = false,
+                .local_node_id = 2,
+                .raft_config = .{
+                    .id = 2,
+                    .group_id = 132,
+                    .peers = voters[0..],
+                    .election_tick = 10,
+                    .heartbeat_tick = 1,
+                    .pre_vote = false,
+                },
+                .storage = store.storage(),
             },
-            .storage = store.storage(),
-        },
-        .bootstrap = .{
-            .fetch_snapshot = .{
-                .from = 1,
-                .term = 6,
-                .locator = .{ .snapshot_id = "ensure-rejoin" },
+            .bootstrap = .{
+                .fetch_snapshot = .{
+                    .from = 1,
+                    .term = 6,
+                    .locator = .{ .snapshot_id = &locator_id },
+                },
             },
-        },
-    });
-    try std.testing.expect(result.created);
-    try std.testing.expect(result.fetched_snapshot);
-    try std.testing.expect(host.group(132).?.hasReady());
-    try std.testing.expectEqual(
-        @as(usize, "ensure-snapshot".len),
-        host.metricsSnapshot().pending_snapshot_bytes,
-    );
-    try std.testing.expectEqual(true, try host.processReady(132));
-    try std.testing.expectEqual(@as(core.types.Index, 15), store.snapshot_state.metadata.index);
-    try std.testing.expectEqual(@as(usize, 0), host.metricsSnapshot().pending_snapshot_bytes);
+        };
+        const result = if (prepare_before_admission) staged: {
+            var fetched = try host.prepareBootstrapSnapshot(descriptor);
+            defer fetched.deinit();
+            try std.testing.expect(host.group(132) == null);
+            try std.testing.expectEqual(@as(usize, snapshot_bytes.len), host.metricsSnapshot().pending_snapshot_bytes);
+            var stale = descriptor;
+            stale.bootstrap.fetch_snapshot.term += 1;
+            try std.testing.expectError(error.InvalidSnapshotBootstrap, host.installPreparedBootstrap(stale, &fetched));
+            locator_id[0] = 'x';
+            try std.testing.expectError(error.InvalidSnapshotBootstrap, host.installPreparedBootstrap(descriptor, &fetched));
+            locator_id[0] = 'e';
+            try std.testing.expect(host.group(132) == null);
+            break :staged try host.installPreparedBootstrap(descriptor, &fetched);
+        } else try host.ensureReplica(descriptor);
+        try std.testing.expect(result.created);
+        try std.testing.expect(result.fetched_snapshot);
+        try std.testing.expect(host.group(132).?.hasReady());
+        try std.testing.expectEqual(
+            @as(usize, "ensure-snapshot".len),
+            host.metricsSnapshot().pending_snapshot_bytes,
+        );
+        try std.testing.expectEqual(true, try host.processReady(132));
+        try std.testing.expectEqual(@as(core.types.Index, 15), store.snapshot_state.metadata.index);
+        try std.testing.expectEqual(@as(usize, 0), host.metricsSnapshot().pending_snapshot_bytes);
+    }
 }
 
 test "multi raft rejects snapshot bootstrap above aggregate ownership budget" {

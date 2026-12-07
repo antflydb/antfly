@@ -160,12 +160,19 @@ pub const WalReplicaProvider = struct {
 
     fn buildDescriptor(ptr: *anyopaque, record: catalog.ReplicaRecord) !raft_engine.runtime.ReplicaDescriptor {
         const self: *WalReplicaProvider = @ptrCast(@alignCast(ptr));
+        const peer = @import("../transport/managed_snapshot_peer.zig");
+        try peer.requireBootstrapStorage(record, self.cfg.state.wal.directory_keyring != null);
         const state = try self.ensureState(record);
         // A fetched snapshot becomes the local restart authority after its WAL
         // state is durable. Do not re-consume an intentionally short-lived
         // bootstrap artifact on every process restart.
         var effective_record = record;
-        if (try state.storage().lastIndex() > 0) {
+        const managed = if (record.snapshot_bootstrap) |pin| peer.isArtifactId(pin.snapshot_id) else false;
+        const restart = if (managed) validated: {
+            const pin = record.snapshot_bootstrap.?;
+            break :validated try state.resumeManagedBootstrap(.{ .group = record.group_id, .from = pin.from_node_id, .term = pin.term, .generation = try peer.artifactGeneration(pin.snapshot_id) });
+        } else try state.storage().lastIndex() > 0;
+        if (restart) {
             effective_record.bootstrap_mode = .persisted;
             effective_record.snapshot_bootstrap = null;
         }
@@ -303,7 +310,12 @@ pub const WalReplicaProvider = struct {
 
         const state = try self.alloc.create(wal_replica_state.WalReplicaState);
         errdefer self.alloc.destroy(state);
-        state.* = try wal_replica_state.WalReplicaState.init(self.alloc, layout, self.cfg.state);
+        const peer = @import("../transport/managed_snapshot_peer.zig");
+        const bootstrap: ?wal_replica_state.WalReplicaState.BootstrapPin = if (record.snapshot_bootstrap) |pin|
+            if (peer.isArtifactId(pin.snapshot_id)) .{ .group = record.group_id, .generation = try peer.artifactGeneration(pin.snapshot_id), .from = pin.from_node_id, .term = pin.term } else null
+        else
+            null;
+        state.* = try wal_replica_state.WalReplicaState.initWithBootstrap(self.alloc, layout, self.cfg.state, bootstrap);
         errdefer state.deinit();
 
         try self.states.put(self.alloc, record.group_id, state);
