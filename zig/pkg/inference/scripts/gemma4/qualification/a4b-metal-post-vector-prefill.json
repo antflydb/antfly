@@ -1,0 +1,174 @@
+{
+  "host": "Stinkbug, M4 Max",
+  "prompt_tokens": 870,
+  "output_tokens": 1,
+  "trace_method": "Encoder coalescing disabled for both diagnostic traces. Group elapsed GPU intervals by the complete set of kernels dispatched in each encoder. Mixed intervals cannot be attributed to individual kernels.",
+  "traces": [
+    {
+      "arm": "four-row control",
+      "binary_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+      "trace_sha256": "308a7ca5c38dbdab4df48a7ba4be720b90c4a1c026b28ac569f17e79ea32d8f4",
+      "calibration": [
+        542829313224000,
+        542829313224000,
+        542831023347083,
+        542831023347083,
+        125,
+        3
+      ],
+      "largest_encoder_groups": [
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows"
+          ],
+          "count": 181,
+          "gpu_ms": 290.745
+        },
+        {
+          "kernels": [
+            "termite_paged_attention_kv_1x"
+          ],
+          "count": 25,
+          "gpu_ms": 242.793
+        },
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows",
+            "termite_q4_0_linear_mm_sg_aligned_tail",
+            "termite_q4_0_pair_linear"
+          ],
+          "count": 24,
+          "gpu_ms": 204.212
+        },
+        {
+          "kernels": [
+            "q4_0_f32_routed_projection_32x64"
+          ],
+          "count": 60,
+          "gpu_ms": 176.863
+        },
+        {
+          "kernels": [
+            "termite_q4_0_linear_mm_sg_aligned_tail"
+          ],
+          "count": 116,
+          "gpu_ms": 153.509
+        },
+        {
+          "kernels": [
+            "q4_0_f32_grouped_projection_32x64"
+          ],
+          "count": 30,
+          "gpu_ms": 88.054
+        }
+      ]
+    },
+    {
+      "arm": "packed RMS and four-value attention",
+      "binary_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "trace_sha256": "420b3a4666ed41f4631c09dac7c05d45348db544f55725546c15b6e2e973c33e",
+      "calibration": [
+        546258557749375,
+        546258557749375,
+        546260004851666,
+        546260004851666,
+        125,
+        3
+      ],
+      "largest_encoder_groups": [
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows",
+            "termite_q4_0_linear_mm_sg_aligned_tail",
+            "termite_q4_0_pair_linear"
+          ],
+          "count": 24,
+          "gpu_ms": 182.114
+        },
+        {
+          "kernels": [
+            "termite_paged_attention_kv_1x"
+          ],
+          "count": 25,
+          "gpu_ms": 180.584
+        },
+        {
+          "kernels": [
+            "q4_0_f32_routed_projection_32x64"
+          ],
+          "count": 60,
+          "gpu_ms": 176.858
+        },
+        {
+          "kernels": [
+            "termite_q4_0_linear_mm_sg_aligned_tail"
+          ],
+          "count": 116,
+          "gpu_ms": 153.552
+        },
+        {
+          "kernels": [
+            "termite_apply_rms_norm_rows"
+          ],
+          "count": 181,
+          "gpu_ms": 124.135
+        },
+        {
+          "kernels": [
+            "q4_0_f32_grouped_projection_32x64"
+          ],
+          "count": 30,
+          "gpu_ms": 87.96
+        }
+      ]
+    }
+  ],
+  "single_pair_screens": {
+    "omit SIMD-only barriers": {
+      "host": "Stinkbug",
+      "control_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "candidate_sha256": "d08ca586d0561922e5c08e6f91e9d2b5203bc0daf8ab492549722c88f50c2818",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "control",
+          "prefill_ms": 1255,
+          "token_ids": [
+            236798
+          ]
+        },
+        {
+          "arm": "candidate",
+          "prefill_ms": 1309,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
+    },
+    "half unpack": {
+      "host": "Stinkbug",
+      "package_sha256": "27dc557efbee1e9a5c1c7dadb455368e3e765ab3bfe351d541db2a930ead1a22",
+      "prompt_tokens": 870,
+      "output_tokens": 1,
+      "runs": [
+        {
+          "arm": "control",
+          "prefill_ms": 1251,
+          "token_ids": [
+            236798
+          ]
+        },
+        {
+          "arm": "half",
+          "prefill_ms": 1245,
+          "token_ids": [
+            236798
+          ]
+        }
+      ]
+    }
+  },
+  "decision": "Both candidates fell below the 15% preliminary prefill improvement threshold. Stopped after one pair each."
+}
