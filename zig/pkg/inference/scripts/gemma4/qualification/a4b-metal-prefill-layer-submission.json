@@ -105,6 +105,54 @@
           "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
         }
       ]
+    },
+    "paired-q4-matrix": {
+      "host": "Stinkbug",
+      "package_sha256": "9d11a5569c360c68ab6207c3f62bb989a264a37d29dcb028b7cdebd83fc88bae",
+      "candidate_sha256": "2be290ed89da5747d318c27a22bc666841c9f7941b4f678cd971bea4b0fbf175",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "runs": [
+        {
+          "arm": "control",
+          "matched_prefix": 32,
+          "decode_ms": 444,
+          "prefill_ms": 1152,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        },
+        {
+          "arm": "matrix",
+          "matched_prefix": 16,
+          "decode_ms": 454,
+          "prefill_ms": 1190,
+          "output_ids_sha256_le_i32": "a715f0fe27c0959c0a63b7dfe2f80a2519957c4a3bff3cbf0c7e6ff4abc64fbf"
+        }
+      ],
+      "candidate": "FP32 SIMD matrix multiplies for complete 32-row by eight-column tiles, with the four-row scalar control on the tail."
+    },
+    "paired-q4-eight": {
+      "host": "Stinkbug",
+      "package_sha256": "9d11a5569c360c68ab6207c3f62bb989a264a37d29dcb028b7cdebd83fc88bae",
+      "candidate_sha256": "b7a88e137cb318a6b9c4b4ca5099d2a356a3a2a514671953c29d7ab70f4e9cf0",
+      "prompt_tokens": 870,
+      "output_tokens": 32,
+      "runs": [
+        {
+          "arm": "control",
+          "matched_prefix": 32,
+          "decode_ms": 453,
+          "prefill_ms": 1153,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        },
+        {
+          "arm": "eight",
+          "matched_prefix": 32,
+          "decode_ms": 456,
+          "prefill_ms": 1219,
+          "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab"
+        }
+      ],
+      "candidate": "Eight prompt rows per active thread with paired low/high Q4 products accumulated in the control order."
     }
   },
   "traces": [
