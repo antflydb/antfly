@@ -60,6 +60,7 @@ def main():
     args = parser.parse_args()
     source = args.backend_source.read_text()
     macros = (
+        "TERMITE_MSL_ABI_QUANT_MATRIX",
         "ANTFLY_MSL_QUANT_SWIZZLE16",
         "ANTFLY_MSL_QUANT_SCALAR_INPUT8",
         "ANTFLY_MSL_MATRIX_4X2_MMA",
@@ -83,6 +84,11 @@ def main():
             source,
             '           "template<uint Mode, bool Routed = false> inline void termite_q4_0_matrix_aligned_impl',
             "           // tile-codegen:begin quant_metal.q4_0_mm_sg.1",
+        ),
+        between(
+            source,
+            "           TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_unrolled)",
+            '           "struct q4_0_grouped_plane {',
         ),
         ";",
     ]

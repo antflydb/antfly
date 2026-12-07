@@ -2068,6 +2068,7 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_mm_sg_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_unrolled_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_pipeline;
+    id<MTLComputePipelineState> q4_0_mm_sg_aligned_m64_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_tail_pipeline;
     id<MTLComputePipelineState> q4_0_grouped_projection_pipeline;
     id<MTLComputePipelineState> routed_prefill_pipelines[10];
@@ -10611,29 +10612,29 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end quant_metal.q4_0_mm_sg.0 family
            "template<uint Mode, bool Routed = false> inline void termite_q4_0_matrix_aligned_impl(device const float *input, device const uchar *weight, device float *output, constant termite_metal_linear_params &p, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg, device const uint *route_rows = nullptr) {\n"
-           "    const bool Tail = Mode != 0u; const bool Unrolled = Mode == 2u;\n"
+           "    const bool Wide = Mode == 3u; const bool Unrolled = Mode == 2u; const bool Tail = Mode == 1u || Unrolled;\n"
            "    weight += p.weight_offset;\n"
            "    threadgroup half *sa = (threadgroup half *)(shmem); threadgroup half *sb = (threadgroup half *)(shmem + 4096u);\n"
-           "    const short NR0 = 64; const short NR1 = 32; const short NK = 32; const short NL0 = 2; const short NL1 = 4;\n"
+           "    const short NR0 = 64; const short NR1 = Wide ? 64 : 32; const short NK = 32; const short NL0 = 2; const short NL1 = 4;\n"
            "    const int r0 = int(tg.x) * NR0; const int r1 = int(tg.y) * NR1; if (Unrolled ? (r0 >= int(p.out_dim) || r1 >= int(p.rows)) : (Tail && r1 >= int(p.rows))) return;\n"
            "    const short nr0 = Unrolled ? short(min(uint(NR0), p.out_dim - uint(r0))) : NR0; const short nr1 = Tail ? short(min(uint(NR1), p.rows - uint(r1))) : NR1;\n"
-           "    const short lr0 = Unrolled ? short(min(int(tiitg) / int(NL0), int(nr0) - 1)) : short(tiitg) / NL0; const short lr1 = Tail ? short(min(int(tiitg) / int(NL1), int(nr1) - 1)) : short(tiitg) / NL1; const short il0 = short(tiitg) % NL0; short il = il0;\n"
+           "    const short lr0 = Unrolled ? short(min(int(tiitg) / int(NL0), int(nr0) - 1)) : short(tiitg % 128u) / NL0; const short lr1 = Tail ? short(min(int(tiitg) / int(NL1), int(nr1) - 1)) : short(tiitg) / NL1; const short il0 = short(tiitg) % NL0; short il = il0;\n"
            "    device const termite_block_q4_0 *x = (device const termite_block_q4_0 *)(weight + (uint(r0 + lr0) * p.row_blocks * 18u)); const short iy = 8 * (short(tiitg) % NL1);\n"
            "    const uint input_row = Routed ? route_rows[uint(r1 + lr1)] / 8u : uint(r1 + lr1); device const float *y = input + input_row * p.in_dim + uint(iy);\n"
            "    simdgroup_half8x8 ma[4]; simdgroup_half8x8 mb[2]; simdgroup_float8x8 mc[8];\n"
            "    for (short i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    for (uint loop_k = 0u; loop_k < p.in_dim; loop_k += uint(NK)) {\n"
-           "        half4x4 temp_a; termite_dequantize_q4_0_4x4_half(x, il, temp_a); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) { " ANTFLY_MSL_QUANT_SWIZZLE16("", "", "8", "temp_a") " }\n"
+           "        half4x4 temp_a; if (!Wide || tiitg < 128u) termite_dequantize_q4_0_4x4_half(x, il, temp_a); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        if (!Wide || tiitg < 128u) { TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) { " ANTFLY_MSL_QUANT_SWIZZLE16("", "", "8", "temp_a") " } }\n"
            "        if (Unrolled) {\n"
            "        TERMITE_FOR_UNROLL" ANTFLY_MSL_QUANT_SCALAR_INPUT8() "\n"
            "        } else {\n"
-           "        const short sx = short(tiitg) % NL1; const short sy = (short(tiitg) / NL1) / 8; const short ly = (short(tiitg) / NL1) % 8; const short ib = 4 * sx + sy;\n"
+           "        const short sx = short(tiitg) % NL1; const short sy = (short(tiitg) / NL1) / 8; const short ly = (short(tiitg) / NL1) % 8; const short ib = (Wide ? 8 : 4) * sx + sy;\n"
            "        *(threadgroup half2x4 *)(sb + 64 * ib + 8 * ly) = (half2x4)(*((device const float2x4 *)y));\n"
            "        }\n"
            "        x = x + 1; if (!Unrolled) y += uint(NK); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        threadgroup const half *lsma = sa + 4 * 64 * (uint(sgitg) % 2u); threadgroup const half *lsmb = sb + 2 * 64 * (uint(sgitg) / 2u);\n"
-           "        " ANTFLY_MSL_MATRIX_4X2_MMA("TERMITE_FOR_UNROLL", "simdgroup_barrier(mem_flags::mem_none); ", "lsma", "lsmb", "mc", "4") "\n"
+           "        " ANTFLY_MSL_MATRIX_4X2_MMA("TERMITE_FOR_UNROLL", "simdgroup_barrier(mem_flags::mem_none); ", "lsma", "lsmb", "mc", "(Wide ? 8 : 4)") "\n"
            "    }\n"
            "    if ((!Unrolled || r0 + NR0 <= int(p.out_dim)) && (!Tail || r1 + NR1 <= int(p.rows))) { device float *C = output + uint(r1) * p.out_dim + uint(r0) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * p.out_dim; " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "C", "p.out_dim") " }\n"
            "    else { threadgroup_barrier(mem_flags::mem_threadgroup); threadgroup float *temp_str = ((threadgroup float *)shmem) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * uint(NR0); " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "temp_str", "uint(NR0)") " threadgroup_barrier(mem_flags::mem_threadgroup); const uint columns = uint(Unrolled ? nr0 : NR0); for (uint index = uint(tiitg); index < uint(nr1) * columns; index += 128u) { const uint row = index / columns, col = index % columns; output[(uint(r1) + row) * p.out_dim + uint(r0) + col] = ((threadgroup float *)shmem)[row * uint(NR0) + col]; } }\n"
@@ -10647,6 +10648,9 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_aligned_tail) "\n"
            "    termite_q4_0_matrix_aligned_impl<1u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+           "}\n"
+           TERMITE_MSL_ABI_QUANT_MATRIX(q4_0_f32_dense_projection_64x64) "\n"
+           "    termite_q4_0_matrix_aligned_impl<3u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
            "}\n"
            "struct q4_0_grouped_plane {\n"
            "    termite_metal_linear_params linear;\n"
@@ -24185,6 +24189,14 @@ int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *r
                 runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
         }
     }
+    if (enable && runtime->q4_0_mm_sg_aligned_pipeline && !runtime->q4_0_mm_sg_aligned_m64_pipeline &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DENSE_Q4_ROWS64"))) {
+        id<MTLComputePipelineState> wide = termite_metal_make_pipeline(
+            runtime->device, runtime->library, @"q4_0_f32_dense_projection_64x64");
+        if (wide.threadExecutionWidth == 32 && wide.maxTotalThreadsPerThreadgroup >= 256 &&
+            runtime->device.maxThreadgroupMemoryLength >= wide.staticThreadgroupMemoryLength + 8192)
+            runtime->q4_0_mm_sg_aligned_m64_pipeline = wide;
+    }
     runtime->grouped_flash_prefill = enable != 0;
     runtime->paired_q4_prefill_schedule = enable != 0 && [runtime->device.name isEqualToString:@"Apple M4 Max"];
     const char *encoder_setting = getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS");
@@ -29993,6 +30005,14 @@ static int termite_metal_encode_quant_matmul_generic_none_on_encoder(
                     (descriptor->rows + 31u) / 32u,
                     1);
                 reduce_threads = MTLSizeMake(128, 1, 1);
+                if (use_q4_0_mm_sg_aligned && runtime->grouped_flash_prefill &&
+                    descriptor->rows % 64u == 0 && runtime->q4_0_mm_sg_aligned_m64_pipeline) {
+                    // Eight SIMD groups share one weight tile across 64 prompt rows.
+                    pipeline = runtime->q4_0_mm_sg_aligned_m64_pipeline;
+                    reduce_shmem_floats = 2048u;
+                    reduce_threadgroups.height = descriptor->rows / 64u;
+                    reduce_threads.width = 256u;
+                }
             } else if (descriptor->rows == 1 && use_sumsq && use_f16_input && runtime->q4_0_reduce_f16_input_sumsq_pipeline != nil) {
                 pipeline = runtime->q4_0_reduce_f16_input_sumsq_pipeline;
                 use_reduce = YES;
@@ -37543,6 +37563,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->q4_0_mm_sg_pipeline = nil;
     runtime->q4_0_mm_sg_unrolled_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_pipeline = nil;
+    runtime->q4_0_mm_sg_aligned_m64_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_tail_pipeline = nil;
     runtime->q4_0_grouped_projection_pipeline = nil;
     for (size_t i = 0; i < 10; ++i) runtime->routed_prefill_pipelines[i] = nil;
