@@ -401,7 +401,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             var repair_prefix = false;
             while (true) {
                 try checkActive(source, fence, cancellation, deadline);
-                const candidate = if (repair_prefix) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (err) {
+                const candidate = if (repair_prefix) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (@as(anyerror, err)) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => null,
                     else => return err,
                 };
