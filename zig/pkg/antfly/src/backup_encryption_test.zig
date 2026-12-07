@@ -28,7 +28,7 @@ fn unwrapArchiveKey(bytes: []const u8, keyring: *Keyring) !record.SecretBytes {
     return record.open(std.testing.allocator, keyring.provider(), .{ .scope = "antfly/backup-stream-key/v1", .key = &id, .revision = 1 }, envelope);
 }
 
-test "scoped backup frame reader binds its recipient and retains terminal failure" {
+test "encrypted backup stream binds the scoped reader and retains terminal failure" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
