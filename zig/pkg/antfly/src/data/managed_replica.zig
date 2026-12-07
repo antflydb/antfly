@@ -41,6 +41,14 @@ pub const Node = struct {
     storage_context: ?*anyopaque = null,
 
     pub fn managedFileTicketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
+        return self.ticketRequest(a, io, authority, group, reporter, .provision);
+    }
+
+    pub fn managedRaftBootstrapRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
+        return self.ticketRequest(a, io, authority, group, reporter, .bootstrap);
+    }
+
+    fn ticketRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64, purpose: managed_file.TicketPurpose) !managed_file.TicketRequest {
         const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         const request: managed_file.TicketRequest = .{
             .identity = self.managedFileIdentity(authority, root),
@@ -48,7 +56,7 @@ pub const Node = struct {
             .range_group = group,
             .reporter = reporter,
         };
-        return request.sign(root);
+        return request.sign(root, purpose);
     }
 
     pub fn managedFileWorkRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, after: ?u64, limit: u16) !managed_file.WorkRequest {
@@ -198,7 +206,7 @@ pub const ManagedFileProvisioning = struct {
     operator_secret: []const u8,
     field_keyring_path: []const u8,
     ptr: *anyopaque,
-    generation_fn: *const fn (*anyopaque, managed_file.Plan) anyerror!?u64,
+    generation_fn: *const fn (*anyopaque, managed_file.Plan, []const u64) anyerror!?u64,
 };
 
 const CatalogCall = @import("../system_catalog/server_call.zig").Call;
@@ -243,24 +251,23 @@ pub const ManagedFileSweep = struct {
     }
 
     fn process(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, reporter: u64, item: managed_file.WorkItem, provisioning: ManagedFileProvisioning, catalog: ManagedFileCatalog, context: RequestContext) !void {
-        const request = try node.managedFileTicketRequest(a, io, authority, item.range_group, reporter);
-        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_provision_ticket = request });
+        const request = try node.managedRaftBootstrapRequest(a, io, authority, item.range_group, reporter);
+        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_raft_bootstrap_ticket = request });
         defer a.free(bytes);
-        if (bytes.len > managed_file.max_ticket_bytes) return error.CatalogCommandTooLarge;
-        const ticket = try std.json.parseFromSlice(managed_file.Ticket, a, bytes, .{});
+        if (bytes.len > managed_file.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
+        const ticket = try std.json.parseFromSlice(managed_file.BootstrapTicket, a, bytes, .{});
         defer ticket.deinit();
-        try ticket.value.validate(a);
-        const plan = ticket.value.entry.plan;
-        if (ticket.value.reporter != reporter or !std.meta.eql(plan.identity, request.identity) or
-            plan.group.metadata_group_id != request.metadata_group or plan.group.group_id != item.range_group or
-            plan.group.namespace.table_id != item.table_id or !std.mem.eql(u8, &plan.expected.file_id, &item.file_id))
+        const plan = ticket.value.file.entry.plan;
+        if (plan.group.namespace.table_id != item.table_id or !std.mem.eql(u8, &plan.expected.file_id, &item.file_id))
             return error.StoreRootEnrollmentChanged;
-        if (ticket.value.entry.installed) |ack| {
+        const voters = try ticket.value.voterIds(a, request);
+        defer a.free(voters);
+        if (ticket.value.file.entry.installed) |ack| {
             if (ack.root.reporter_incarnation == reporter) return;
         }
         try context.ensureActive();
-        const generation = try provisioning.generation_fn(provisioning.ptr, plan);
-        const ack = (try prepareReservedFile(a, io, node, ticket.value, bytes, provisioning, generation)) orelse return;
+        const generation = try provisioning.generation_fn(provisioning.ptr, plan, voters);
+        const ack = (try prepareReservedFile(a, io, node, ticket.value.file, provisioning, generation)) orelse return;
         try context.ensureActive();
         const result = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = ack } } });
         defer a.free(result);
@@ -270,9 +277,11 @@ pub const ManagedFileSweep = struct {
     }
 };
 
-fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, ticket_bytes: []const u8, provisioning: ManagedFileProvisioning, generation: ?u64) !?managed_file.Acknowledgment {
+fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, provisioning: ManagedFileProvisioning, generation: ?u64) !?managed_file.Acknowledgment {
     if (!linked) return prepareManagedFileWithKeyring(a, io, node, ticket, provisioning.operator_secret, provisioning.field_keyring_path, generation);
     const abi = @import("kernel_owner_abi");
+    const ticket_bytes = try std.json.Stringify.valueAlloc(a, ticket, .{});
+    defer a.free(ticket_bytes);
     var output: abi.OwnedBytes = .{};
     try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_prepare(&.{
         .context = node.storage_context,

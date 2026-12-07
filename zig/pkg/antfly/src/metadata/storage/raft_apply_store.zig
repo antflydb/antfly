@@ -25226,7 +25226,7 @@ pub const RaftApplyStore = struct {
         if (plan.cohort_digest != null) {
             const activated = try requireTopologyActivationWithAllocatorTxn(a, txn, group_id, topology_protocol.managed_cohort_file_version);
             const authority = (try self.managedRangeAuthorityTxn(a, txn, group_id, range_group)) orelse return error.StoreRootEnrollmentChanged;
-            try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
+            _ = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
         } else try self.requireStandardManagedFilePlacementTxn(a, txn, group_id, plan, store);
         var current: managed_file.Placement = .{ .identity = plan.identity, .group = plan.group, .replica_id = plan.replica_id, .reporter_incarnation = store.reporter_incarnation, .root_generation = 0 };
         if (command == .acknowledge) {
@@ -25284,7 +25284,15 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn managedFileProvisionTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.TicketRequest) ![]u8 {
-        try request.verify();
+        return self.managedFileTicketJson(alloc, group, request, .provision);
+    }
+
+    pub fn managedRaftBootstrapTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.TicketRequest) ![]u8 {
+        return self.managedFileTicketJson(alloc, group, request, .bootstrap);
+    }
+
+    fn managedFileTicketJson(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.TicketRequest, purpose: managed_file.TicketPurpose) ![]u8 {
+        try request.verify(purpose);
         if (request.metadata_group != group) return error.StoreRootEnrollmentChanged;
         var txn = try self.store.beginReadTxn();
         defer txn.abort();
@@ -25302,12 +25310,16 @@ pub const RaftApplyStore = struct {
         const raw = (try stagingGet(&txn, address)) orelse return error.MetadataMutationOutcomeUnknown;
         const entry = try managed_file.validateStored(a, group, address, raw);
         if (!std.meta.eql(entry.plan.identity, request.identity)) return error.StoreRootEnrollmentChanged;
-        try self.requireCohortManagedFilePlacementTxn(a, &txn, group, authority, entry.plan, store, true);
-        return std.json.Stringify.valueAlloc(alloc, managed_file.Ticket{
+        const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, &txn, group, authority, entry.plan, store, true);
+        const ticket: managed_file.Ticket = .{
             .authority = authority,
             .entry = entry,
             .reporter = request.reporter,
-        }, .{});
+        };
+        return switch (purpose) {
+            .provision => std.json.Stringify.valueAlloc(alloc, ticket, .{}),
+            .bootstrap => std.json.Stringify.valueAlloc(alloc, managed_file.BootstrapTicket{ .file = ticket, .cohort_json = cohort_bytes }, .{}),
+        };
     }
 
     fn requireManagedFileStoreTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !metadata.StoreRecord {
@@ -25319,8 +25331,9 @@ pub const RaftApplyStore = struct {
         return store;
     }
 
-    fn requireCohortManagedFilePlacementTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, authority: managed_birth.RangeAuthority, plan: managed_file.Plan, store: metadata.StoreRecord, allow_new_reporter: bool) !void {
-        const selected = try requireManagedCohortFilePlan(a, txn, plan);
+    fn requireCohortManagedFilePlacementTxn(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, authority: managed_birth.RangeAuthority, plan: managed_file.Plan, store: metadata.StoreRecord, allow_new_reporter: bool) ![]const u8 {
+        const cohort = try requireManagedCohortFilePlan(a, txn, plan);
+        const selected = cohort.replica;
         try authority.pending.requireReplicaPolicy(a, group, plan.group.metadata_incarnation, plan.group.namespace.table_id, plan.primary_policy, plan.policy_id, plan.policy_digest);
         if (!std.meta.eql(authority.binding(), plan.group) or
             (!allow_new_reporter and store.reporter_incarnation != selected.reporter_incarnation) or
@@ -25331,9 +25344,10 @@ pub const RaftApplyStore = struct {
         if (!metadata_table_manager.nodeLifecycleActive(node.lifecycle) or
             !metadata_table_manager.placementRoleCompatible(authority.pending.placement.?.role, node.role))
             return error.StoreRootEnrollmentChanged;
+        return cohort.bytes;
     }
 
-    fn requireManagedCohortFilePlan(a: std.mem.Allocator, reader: anytype, plan: managed_file.Plan) !managed_cohort.Replica {
+    fn requireManagedCohortFilePlan(a: std.mem.Allocator, reader: anytype, plan: managed_file.Plan) !struct { replica: managed_cohort.Replica, bytes: []const u8 } {
         const expected = plan.cohort_digest orelse return error.StoreRootEnrollmentChanged;
         var key: [128]u8 = undefined;
         const raw = (try relationOptional(reader, try managed_cohort.key(&key, plan.group.metadata_group_id, plan.group.group_id))) orelse return error.StoreRootEnrollmentChanged;
@@ -25349,7 +25363,7 @@ pub const RaftApplyStore = struct {
             plan.replica_id == 0 or plan.replica_id > cohort.replicas.len) return error.StoreRootEnrollmentChanged;
         const selected = cohort.replicas[@intCast(plan.replica_id - 1)];
         if (!std.meta.eql(selected.identity, plan.identity)) return error.StoreRootEnrollmentChanged;
-        return selected;
+        return .{ .replica = selected, .bytes = raw };
     }
 
     fn verifyManagedFileRecord(a: std.mem.Allocator, reader: anytype, group: u64, address: []const u8, bytes: []const u8) !struct { entry: managed_file.Entry, version: u16 } {
@@ -25368,7 +25382,7 @@ pub const RaftApplyStore = struct {
         const enrollment = (try relationOptional(reader, try store_root_enrollment.key(&key, group, identity.store_id, identity.root_incarnation))) orelse return error.InvalidCatalogRecord;
         try identity.requireEnrolled(a, enrollment);
         if (plan.cohort_digest != null) {
-            const selected = try requireManagedCohortFilePlan(a, reader, plan);
+            const selected = (try requireManagedCohortFilePlan(a, reader, plan)).replica;
             const resumed = if (entry.installed) |ack| ack.root.reporter_incarnation != selected.reporter_incarnation else false;
             return .{ .entry = entry, .version = if (resumed)
                 topology_protocol.managed_file_provision_ticket_version
@@ -88936,6 +88950,22 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedFileProvisionTicketJson(scratch, group, other_request));
     const ticket_bytes = try store.managedFileProvisionTicketJson(scratch, group, request_ticket);
     const ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, ticket_bytes, .{});
+    const bootstrap_request = try node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
+    try std.testing.expectError(error.Forbidden, store.managedRaftBootstrapTicketJson(scratch, group, request_ticket));
+    try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, bootstrap_request));
+    const other_boot = try other_node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, other.reporter_incarnation);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedRaftBootstrapTicketJson(scratch, group, other_boot));
+    const bootstrap_json = try store.managedRaftBootstrapTicketJson(scratch, group, bootstrap_request);
+    const bootstrap = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_json, .{});
+    const voter_ids = [_]u64{ replicas[0].identity.node_id, replicas[1].identity.node_id, replicas[2].identity.node_id };
+    try std.testing.expectEqualStrings(cohort_bytes, bootstrap.cohort_json);
+    try std.testing.expectEqualSlices(u64, &voter_ids, try bootstrap.voterIds(scratch, bootstrap_request));
+    var changed_bootstrap = bootstrap;
+    changed_bootstrap.cohort_json = try std.fmt.allocPrint(scratch, "{s} ", .{cohort_bytes});
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, changed_bootstrap.voterIds(scratch, bootstrap_request));
+    changed_bootstrap = bootstrap;
+    changed_bootstrap.file.entry.plan.replica_id = 2;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, changed_bootstrap.voterIds(scratch, bootstrap_request));
     var auth: std.atomic.Value(u64) = .init(1);
     const config: @import("../../data/managed_replica.zig").ManagedFileConfig = .{
         .operator_secret = secret,
@@ -88954,11 +88984,13 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         store: *RaftApplyStore,
         group: u64,
         ready: ?u64 = null,
+        voters: [3]u64,
         ticket_reads: usize = 0,
         receipts: usize = 0,
 
-        fn generation(ptr: *anyopaque, _: managed_file.Plan) anyerror!?u64 {
+        fn generation(ptr: *anyopaque, _: managed_file.Plan, voters: []const u64) anyerror!?u64 {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualSlices(u64, &fixture.voters, voters);
             return fixture.ready;
         }
 
@@ -88967,9 +88999,9 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             try context.ensureActive();
             return switch (input) {
                 .managed_file_work_page => |work| fixture.store.managedFileWorkPageJson(alloc, fixture.group, work),
-                .managed_file_provision_ticket => |work| blk: {
+                .managed_raft_bootstrap_ticket => |work| blk: {
                     fixture.ticket_reads += 1;
-                    break :blk fixture.store.managedFileProvisionTicketJson(alloc, fixture.group, work);
+                    break :blk fixture.store.managedRaftBootstrapTicketJson(alloc, fixture.group, work);
                 },
                 .managed_table_file => |mark_installed| blk: {
                     const checked = try fixture.store.managedTableFileControlJson(alloc, fixture.group, .{ .preflight = mark_installed });
@@ -88984,7 +89016,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
             };
         }
     };
-    var worker_fixture: WorkerFixture = .{ .store = &store, .group = group };
+    var worker_fixture: WorkerFixture = .{ .store = &store, .group = group, .voters = voter_ids };
     var sweep: provisioner.ManagedFileSweep = .{};
     const provisioning: provisioner.ManagedFileProvisioning = .{
         .operator_secret = secret,
@@ -89054,6 +89086,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .runtime_statuses = &runtime,
     } });
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedFileProvisionTicketJson(scratch, group, request_ticket));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedRaftBootstrapTicketJson(scratch, group, bootstrap_request));
     const resumed_request = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, resumed_config.reporter);
     const resumed_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_request);
     const resumed_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_bytes, .{});
@@ -89066,6 +89099,10 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     const latest_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_request);
     const latest_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, latest_bytes, .{});
     try std.testing.expect(std.meta.eql(resumed_ack, latest_ticket.entry.installed.?));
+    const resumed_boot = try node.managedRaftBootstrapRequest(scratch, io, file_authority, data_group, resumed_config.reporter);
+    const resumed_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, resumed_boot);
+    const boot_after_restart = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, resumed_boot_json, .{});
+    try std.testing.expectEqualSlices(u64, &voter_ids, try boot_after_restart.voterIds(scratch, resumed_boot));
 
     // A second real pending reservation makes the store page exercise its
     // exclusive continuation and isolate a different enrolled store's work.
@@ -89218,6 +89255,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(.installed, status.phase);
         try std.testing.expectEqual(reserved.file_id, status.file_id);
         try std.testing.expectEqualStrings(latest_bytes, try recovered.managedFileProvisionTicketJson(scratch, group, resumed_request));
+        try std.testing.expectEqualStrings(resumed_boot_json, try recovered.managedRaftBootstrapTicketJson(scratch, group, resumed_boot));
         try std.testing.expectEqualStrings(page_bytes, try recovered.managedFileWorkPageJson(scratch, group, page_request));
         try std.testing.expectEqualStrings(tail_bytes, try recovered.managedFileWorkPageJson(scratch, group, tail_request));
         try std.testing.expectEqualStrings(bytes, try recovered.prepareManagedTableReservation(scratch, group, request));

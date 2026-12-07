@@ -23,6 +23,7 @@ const storage = local.storage_lite_protected_documents;
 const roots = @import("store_root_attestation.zig");
 const enrollment = @import("store_root_enrollment.zig");
 const birth = @import("managed_table_birth.zig");
+const replica_cohort = @import("managed_replica_cohort.zig");
 
 const RootProof = roots.ProofFor("antfly/managed-table/store-install/v1", "antfly/managed-table/accepted-install/v1");
 
@@ -126,6 +127,8 @@ pub fn keyFor(buffer: []u8, group: u64, table: u64, range: u64, store: u64) ![]c
     return std.fmt.bufPrint(buffer, "metadata:{x:0>16}:managed-table-file:{x:0>16}:{x:0>16}:{x:0>16}", .{ group, table, range, store });
 }
 
+pub const TicketPurpose = enum { provision, bootstrap };
+
 /// Store possession authorizes a read of the exact enrolled root's ticket.
 /// Replays are read-only and still have to match the current reporter.
 pub const TicketRequest = struct {
@@ -135,11 +138,14 @@ pub const TicketRequest = struct {
     reporter: u64,
     signature: [64]u8 = @splat(0),
 
-    fn digest(self: TicketRequest) ![32]u8 {
+    fn digest(self: TicketRequest, purpose: TicketPurpose) ![32]u8 {
         if (self.metadata_group == 0 or self.reporter == 0 or
             !local.common_group_ids.isDataGroupId(self.range_group)) return error.StoreRootEnrollmentChanged;
         var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/managed-table/provision-ticket/v1");
+        hash.update(switch (purpose) {
+            .provision => "antfly/managed-table/provision-ticket/v1",
+            .bootstrap => "antfly/managed-table/raft-bootstrap-ticket/v1",
+        });
         hash.update(&try self.identity.digest());
         var ids: [24]u8 = undefined;
         std.mem.writeInt(u64, ids[0..8], self.metadata_group, .big);
@@ -151,16 +157,16 @@ pub const TicketRequest = struct {
         return result;
     }
 
-    pub fn sign(self: TicketRequest, root: local.storage_db_root_signing_identity.State) !TicketRequest {
+    pub fn sign(self: TicketRequest, root: local.storage_db_root_signing_identity.State, purpose: TicketPurpose) !TicketRequest {
         if (root.root_incarnation != self.identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &self.identity.public_key))
             return error.StoreRootEnrollmentChanged;
         var request = self;
-        request.signature = try root.sign(&try self.digest());
+        request.signature = try root.sign(&try self.digest(purpose));
         return request;
     }
 
-    pub fn verify(self: TicketRequest) !void {
-        local.storage_db_root_signing_identity.verify(self.identity.public_key, &try self.digest(), self.signature) catch return error.Forbidden;
+    pub fn verify(self: TicketRequest, purpose: TicketPurpose) !void {
+        local.storage_db_root_signing_identity.verify(self.identity.public_key, &try self.digest(purpose), self.signature) catch return error.Forbidden;
     }
 };
 
@@ -298,6 +304,40 @@ pub const Ticket = struct {
             try plan.expected.confirm(plan.expected.owner_binding, ack.file);
             try ack.root.verify(ack.file.installedDigest());
         }
+    }
+};
+
+pub const max_bootstrap_ticket_bytes = max_ticket_bytes + 2 * replica_cohort.max_bytes + 2048;
+
+pub const BootstrapTicket = struct {
+    file: Ticket,
+    /// Preserve the exact committed bytes for verification against the file
+    /// reservation's digest, even across JSON readers and catalog upgrades.
+    cohort_json: []const u8,
+
+    /// Return the ordered Raft voter IDs only after checking the entire
+    /// signed cohort against the file commitment and the original request.
+    /// The file plan records the local slot. Its index in the cohort is
+    /// stable across reporter changes on the same enrolled root.
+    pub fn voterIds(self: BootstrapTicket, a: std.mem.Allocator, request: TicketRequest) ![]u64 {
+        try request.verify(.bootstrap);
+        const plan = self.file.entry.plan;
+        if (self.file.reporter != request.reporter or plan.group.metadata_group_id != request.metadata_group or
+            plan.group.group_id != request.range_group or !std.meta.eql(plan.identity, request.identity))
+            return error.StoreRootEnrollmentChanged;
+        try self.file.validate(a);
+        if (self.cohort_json.len == 0 or self.cohort_json.len > replica_cohort.max_bytes or
+            !std.crypto.timing_safe.eql([32]u8, replica_cohort.durableDigest(self.cohort_json), plan.cohort_digest.?))
+            return error.StoreRootEnrollmentChanged;
+        const parsed = try replica_cohort.checked(a, self.cohort_json);
+        defer parsed.deinit();
+        try parsed.value.requireAuthority(a, self.file.authority);
+        const replicas = parsed.value.replicas;
+        if (plan.replica_id > replicas.len or !std.meta.eql(replicas[@intCast(plan.replica_id - 1)].identity, request.identity))
+            return error.StoreRootEnrollmentChanged;
+        const voters = try a.alloc(u64, replicas.len);
+        for (replicas, voters) |replica, *voter| voter.* = replica.identity.node_id;
+        return voters;
     }
 };
 

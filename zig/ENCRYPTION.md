@@ -286,7 +286,11 @@ repair status without a table ID. The other stopped during LUKS setup. A subsequ
 passed all four standalone replacement-volume cases and 13 volume fixtures.
 The distributed case completed source failover and archive creation. The fresh
 cluster rejected restore during metadata admission with
-`CatalogOccupancyNotReady`, so distributed Linux recovery remains open.
+`CatalogOccupancyNotReady`. A later ARM64 package built while the source
+checkout was changing passed the 13 volume fixtures. Its standalone
+recovery cases disconnected during the database write, and the distributed
+case failed at source table creation with `CatalogNotFound`. Distributed
+Linux recovery remains open pending the fixed-revision rerun.
 
 ### Using an AWS KMS wrapping key
 
@@ -654,8 +658,10 @@ view of its own file reservations. The index retains acknowledged work so
 a fresh reporter can find files it needs to reopen. Metadata rebuilds the
 index from the file journal on snapshot recovery. A data server configured
 with local keys and an exact runtime owner provider prepares one bounded
-page per maintenance round. It can prepare the encrypted file before the
-runtime is ready. It records an installation receipt only when the owner
+page per maintenance round. A separate root-signed bootstrap ticket carries
+the original committed cohort. The data node verifies the cohort's exact
+digest, range, member signatures, and local slot before giving the owner
+the ordered voter IDs. The file can be prepared before the runtime is ready. It records an installation receipt only when the owner
 supplies its generation and metadata confirms that generation in the
 store report. The default server still needs automatic Raft startup,
 operator configuration, grant-aware routing and atomic publication for

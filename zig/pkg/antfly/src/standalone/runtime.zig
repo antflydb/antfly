@@ -3830,6 +3830,11 @@ const LocalStandaloneMetadata = struct {
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;
                 return store.managedFileProvisionTicketJson(alloc, group_ids.main_metadata_group_id, request);
             },
+            .managed_raft_bootstrap_ticket => |request| {
+                try context.ensureActive();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                return store.managedRaftBootstrapTicketJson(alloc, group_ids.main_metadata_group_id, request);
+            },
             .managed_table_file => |command| {
                 if (command == .reserve and !context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

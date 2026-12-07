@@ -2396,7 +2396,8 @@ pub const MetadataHttpServer = struct {
         // exception. A supplied token is verified by the host middleware even
         // during migration.
         const cursor_read = input == .resolve_many and input.resolve_many.cursor_bindings.len != 0;
-        if ((input == .managed_table_file or input == .managed_file_work_page or input == .managed_file_provision_ticket) and
+        if ((input == .managed_table_file or input == .managed_file_work_page or
+            input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket) and
             ctx.header(@import("../api/internal_service_auth.zig").header_name) == null)
             return ctx.status(403).text("managed table file enrollment requires an authenticated service");
         if ((input == .policy_publication_status or cursor_read) and
@@ -6083,6 +6084,8 @@ test "managed table file reservations require exact administrative HTTP authorit
     try expectCatalogAdministrativeGrants(&.{ reserve, birth, cohort });
     const ack: Call = .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = .{ .file = .{ .file_id = @splat(1), .tag = @splat(2) }, .root = .{ .identity = plan.identity, .authority = .{ .raft = 1 }, .reporter_incarnation = 1, .root_generation = 1, .signature = @splat(0) } } } } };
     try std.testing.expect(ack.isMutation() and !ack.requiresAdministrativeGrant());
+    const bootstrap: Call = .{ .managed_raft_bootstrap_ticket = std.mem.zeroes(wire.TicketRequest) };
+    try std.testing.expect(!bootstrap.isMutation() and !bootstrap.requiresAdministrativeGrant());
 }
 
 test "SQL scope retirement population preparation requires exact administrative HTTP authority" {
