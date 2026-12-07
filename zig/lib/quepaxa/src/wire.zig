@@ -64,7 +64,7 @@ pub fn Protocol(comptime voters: usize) type {
             candidate,
             prefix_needed: u64,
             handoff_info,
-            history_bound: struct { index: u64, hash: [32]u8, application: u64 },
+            history_bound: struct { index: u64, hash: [32]u8, application: u64, incarnation: ?[32]u8 = null },
             history_lookup,
             history_entry: struct { epoch: u64, content: Content },
 
@@ -101,7 +101,7 @@ pub fn Protocol(comptime voters: usize) type {
                 .learn, .learned, .content => |c| try std.math.add(usize, 48, c.bytes.len),
                 .fetch, .read_probe => 32,
                 .read_bound, .prefix_needed => 8,
-                .history_bound => 48,
+                .history_bound => |bound| @as(usize, if (bound.incarnation != null) 80 else 48),
                 .history_entry => |v| try std.math.add(usize, 56, v.content.bytes.len),
                 else => 0,
             };
@@ -135,6 +135,7 @@ pub fn Protocol(comptime voters: usize) type {
                     try w.writeInt(u64, b.index, .little);
                     try w.writeAll(&b.hash);
                     try w.writeInt(u64, b.application, .little);
+                    if (b.incarnation) |id| try w.writeAll(&id);
                 },
                 .history_entry => |e| {
                     try w.writeInt(u64, e.epoch, .little);
@@ -223,7 +224,12 @@ pub fn Protocol(comptime voters: usize) type {
                 .candidate => .candidate,
                 .handoff_info => .handoff_info,
                 .history_lookup => .history_lookup,
-                .history_bound => .{ .history_bound = .{ .index = try r.int(u64), .hash = (try r.take(32)).*, .application = try r.int(u64) } },
+                .history_bound => .{ .history_bound = .{
+                    .index = try r.int(u64),
+                    .hash = (try r.take(32)).*,
+                    .application = try r.int(u64),
+                    .incarnation = if (r.bytes.len != 0) (try r.take(32)).* else null,
+                } },
                 .history_entry => .{ .history_entry = .{ .epoch = try r.int(u64), .content = try r.readContent() } },
                 .prefix_needed => .{ .prefix_needed = try r.int(u64) },
             };

@@ -25,6 +25,9 @@ pub fn Client(comptime Log: type) type {
         epoch: u64,
         donor: u64,
         receiver: u64,
+        /// Identity authorized by the receiver's placement. Null selects an
+        /// existing unscoped predecessor.
+        expected_incarnation: ?[32]u8 = null,
         key: [32]u8,
         endpoint: []const u8 = "",
         /// Resolve the predecessor donor, including when it is outside the successor roster.
@@ -54,7 +57,8 @@ pub fn Client(comptime Log: type) type {
             var r = try self.call(a, 1, .handoff_info);
             defer r.response.deinit(a);
             const b = r.message.history_bound;
-            return .{ .group = self.group, .epoch = self.epoch, .application = b.application, .anchor = .{ .index = b.index, .hash = b.hash } };
+            if (!std.meta.eql(b.incarnation, self.expected_incarnation)) return error.WrongPredecessorIncarnation;
+            return .{ .group = self.group, .epoch = self.epoch, .application = b.application, .incarnation = b.incarnation, .anchor = .{ .index = b.index, .hash = b.hash } };
         }
 
         const Content = struct {

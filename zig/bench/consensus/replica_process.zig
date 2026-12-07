@@ -25,6 +25,8 @@ const Mode = enum {
     @"ordered-recover",
     join,
     @"successor-recover",
+    @"metadata-create",
+    @"metadata-recover",
     @"table-create",
     @"table-recover",
     @"document-create",
@@ -478,7 +480,8 @@ pub fn main(init: std.process.Init) !void {
     const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
     const migrated = mode == .@"raft-install" or mode == .@"raft-recover";
     const voters = if (join or installed or migrated) successor else members;
-    const replacement_catalog = if (table_mode) blk: {
+    const metadata_mode = mode == .@"metadata-create" or mode == .@"metadata-recover";
+    const replacement_catalog = if (table_mode or metadata_mode) blk: {
         const identity = args.next() orelse break :blk false;
         if (args.next() != null) return error.InvalidTableBinding;
         if (std.mem.eql(u8, identity, "new-incarnation")) break :blk true;
@@ -491,17 +494,21 @@ pub fn main(init: std.process.Init) !void {
         .metadata_group = 1,
         .metadata_incarnation = if (replacement_catalog) "22222222222222222222222222222222".* else doc.fixture_incarnation,
     };
-    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .application = if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
-    const Genesis = antfly.data.quepaxa_table.Genesis(Log);
-    var genesis: ?Genesis = if (table_mode) blk: {
+    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .incarnation = if (metadata_mode) (if (replacement_catalog) "22222222222222222222222222222222".* else "0123456789abcdef0123456789abcdef".*) else null, .application = if (metadata_mode) antfly.metadata.quepaxa_jobs.history_application_id else if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
+    const Genesis = antfly.raft.storage.QuePaxaGenesis(Log);
+    var genesis: ?Genesis = if (table_mode or metadata_mode) blk: {
         const parent = try std.Io.Dir.cwd().openDir(init.io, std.fs.path.dirname(root) orelse ".", .{});
         defer parent.close(init.io);
-        break :blk try Genesis.open(init.io, parent, std.fs.path.basename(root), cfg, if (mode == .@"table-create") .provision else .recover);
+        const action: Genesis.Mode = if (mode == .@"table-create" or mode == .@"metadata-create") .provision else .recover;
+        const name = std.fs.path.basename(root);
+        if (metadata_mode) break :blk try MetadataVoter.openDirectory(init.io, parent, name, cfg, action);
+        break :blk try Genesis.open(init.io, parent, name, cfg, action);
     } else null;
     defer if (genesis) |*claim| claim.deinit();
     try fault.visit(.genesis_claim);
     var wal = CrashWal{ .inner = try antfly.wal.WAL.open(wal_path.ptr, .{ .backend = .lsm }), .fault = &fault };
     defer wal.inner.close();
+    if (metadata_mode) return runMetadata(init.io, root, port, &genesis.?, &wal, &fault, http.executor(), peer_timeout_ms);
     var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = apply_path, .native_source_delegate = documents_enabled });
     defer store.deinit();
     var log = if (genesis) |*claim| try claim.openLog(a, &wal) else if (migrated) blk: {
@@ -597,22 +604,12 @@ pub fn main(init: std.process.Init) !void {
     var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), .{ .ptr = &ingress, .vtable = &.{ .execute = ParticipantIngress.execute, .supports_concurrent_requests = ParticipantIngress.concurrent } });
     defer listener.deinit();
     try listener.start();
-    const base = try listener.baseUri(a);
-    defer a.free(base);
     var in_buf: [8192]u8 = undefined;
     var out_buf: [8192]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &in_buf);
     var output = std.Io.File.stdout().writerStreaming(init.io, &out_buf);
     const out = &output.interface;
-    try out.print("ready {s}\n", .{base});
-    try out.flush();
-    const setup = try input.interface.takeDelimiter('\n') orelse return error.MissingEndpoints;
-    var endpoints = std.mem.tokenizeScalar(u8, setup, ' ');
-    for (voters) |voter| {
-        const addr = endpoints.next() orelse return error.MissingEndpoints;
-        try view.apply(.{ .peer_route = .{ .upsert = .{ .group_id = group, .node_id = voter, .endpoints = &.{.{ .protocol = .http, .address = addr }} } } });
-    }
-    if (endpoints.next() != null) return error.InvalidEndpoints;
+    try configure(&listener, &view, cfg, &input.interface, out);
     var follower = transport.QuePaxaFollower(Peer, Sink){ .peer = &peer, .sink = &sink, .idle_ms = 10, .entry_budget = 32 };
     if (migrated or mode == .@"follow-create" or mode == .@"follow-recover") try follower.start();
     defer follower.stop();
@@ -626,4 +623,90 @@ pub fn main(init: std.process.Init) !void {
         control.command(line, &input.interface, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         try out.flush();
     }
+}
+
+fn configure(listener: *transport.StdHttpListener, view: *antfly.raft.MetadataView, cfg: Log.Config, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+    const base = try listener.baseUri(a);
+    defer a.free(base);
+    try out.print("ready {s}\n", .{base});
+    try out.flush();
+    const setup = try input.takeDelimiter('\n') orelse return error.MissingEndpoints;
+    var endpoints = std.mem.tokenizeScalar(u8, setup, ' ');
+    for (cfg.members) |voter| {
+        const addr = endpoints.next() orelse return error.MissingEndpoints;
+        try view.apply(.{ .peer_route = .{ .upsert = .{ .group_id = cfg.group, .node_id = voter, .endpoints = &.{.{ .protocol = .http, .address = addr }} } } });
+    }
+    if (endpoints.next() != null) return error.InvalidEndpoints;
+}
+
+const MetadataVoter = antfly.metadata.quepaxa_jobs.Voter(Peer);
+const MetadataGroup = antfly.metadata.quepaxa_jobs.Group(Peer);
+fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.storage.QuePaxaGenesis(Log), wal: *CrashWal, fault: *Fault, executor: transport.RequestExecutor, timeout: u32) !void {
+    var log = try genesis.openLog(a, wal);
+    defer log.deinit();
+    try fault.visit(.genesis_manifest);
+    const path = try std.fmt.allocPrint(a, "{s}/metadata", .{root});
+    defer a.free(path);
+    var store = try antfly.metadata.ApplyStore.init(a, .{ .root_dir = path });
+    defer store.deinit();
+    var view = antfly.raft.MetadataView.init(a);
+    defer view.deinit();
+    var voter: MetadataVoter = undefined;
+    try voter.init(a, genesis, &log, &store, executor, .{ .key = @splat(71), .peer_resolver = view.peerResolver(), .max_frame_bytes = 1 << 20, .request_timeout_ms = timeout });
+    try fault.visit(.genesis_checkpoint);
+    var router = transport.QuePaxaRouter(qp.wire){ .alloc = a, .io = io };
+    defer router.deinit();
+    const registration = try voter.mount(genesis, &router);
+    defer registration.unmount() catch unreachable;
+    try fault.visit(.genesis_ready);
+    var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), router.executor());
+    defer listener.deinit();
+    try listener.start();
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [8192]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(io, &in_buf);
+    var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const out = &output.interface;
+    try configure(&listener, &view, log.config, &input.interface, out);
+    try out.writeAll("configured\n");
+    try out.flush();
+    while (try input.interface.takeDelimiter('\n')) |line| {
+        metadataCommand(&voter.jobs, line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        try out.flush();
+    }
+}
+
+fn metadataCommand(jobs: *MetadataGroup, line: []const u8, out: *std.Io.Writer) !void {
+    const key = "documents/agents:research:process-recovery";
+    var words = std.mem.tokenizeScalar(u8, line, ' ');
+    const verb = words.next() orelse return error.InvalidCommand;
+    if (std.mem.eql(u8, verb, "incarnation")) {
+        const id = words.next() orelse return error.InvalidCommand;
+        if (id.len != 32) return error.InvalidCommand;
+        try jobs.provisionIncarnation(id[0..32].*);
+        return out.writeAll("ok\n");
+    }
+    if (std.mem.eql(u8, verb, "claim")) {
+        const prev = try std.fmt.parseInt(u64, words.next() orelse return error.InvalidCommand, 10);
+        const owner = try jobs.claim(prev);
+        return out.print("owner {d} {d}\n", .{ owner.node, owner.generation });
+    }
+    if (std.mem.eql(u8, verb, "token")) {
+        const bytes = try std.json.Stringify.valueAlloc(a, try jobs.workAuthority().acquire(), .{});
+        defer a.free(bytes);
+        return out.print("{s}\n", .{bytes});
+    }
+    if (std.mem.eql(u8, verb, "publish")) {
+        var token = try std.json.parseFromSlice(antfly.metadata.job_state.WorkToken, a, words.next() orelse return error.InvalidCommand, .{});
+        defer token.deinit();
+        const value = words.rest();
+        const published = try jobs.workAuthority().publish(token.value, key, null, value);
+        return out.writeAll(if (published) "ok\n" else "conflict\n");
+    }
+    if (std.mem.eql(u8, verb, "read")) {
+        const row = try jobs.persistence().get(a, key) orelse return out.writeAll("null\n");
+        defer a.free(row);
+        return out.print("{s}\n", .{row});
+    }
+    return error.InvalidCommand;
 }

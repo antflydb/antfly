@@ -100,13 +100,20 @@ pub fn Group(comptime Peer: type) type {
         max_entries: usize = 128,
         max_attempts: usize = 16,
 
+        /// Explicitly enroll an empty detached projection (e.g. a snapshot
+        /// receiver), or attach an already enrolled projection.
         pub fn init(peer: *Peer, store: *storage.ApplyStore) !Self {
+            if (peer.log.config.incarnation != null) return error.ReplicaEnrollmentRequired;
+            return openProjection(peer, store, true);
+        }
+
+        fn openProjection(peer: *Peer, store: *storage.ApplyStore, enroll: bool) !Self {
             const app = peer.log.config.application;
             if (app != application_id and app != fenced_application_id and app != history_application_id) return error.WrongJobApplication;
             var self: Self = .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
             try peer.mutex.lock(peer.io);
             defer peer.mutex.unlock(peer.io);
-            if (app == history_application_id) try store.enrollQuePaxaGroup(peer.log.config.group);
+            if (app == history_application_id and enroll) try store.enrollQuePaxaGroup(peer.log.config.group);
             _ = try self.appliedIndex(peer.log.config.group);
             return self;
         }
@@ -115,10 +122,11 @@ pub fn Group(comptime Peer: type) type {
         // delivers the next entry. The log and its prefix anchors are stable.
         pub fn appliedIndex(self: *Self, group: u64) !u64 {
             if (group != self.peer.log.config.group) return error.WrongApplicationCheckpoint;
-            const cp = try self.store.latestCheckpoint(group) orelse return 0;
-            if (self.peer.log.config.application == history_application_id) {
+            const history = self.peer.log.config.application == history_application_id;
+            const cp = try self.store.latestCheckpoint(group) orelse return if (history) error.MissingMetadataCheckpoint else 0;
+            if (history) {
                 const prefix = cp.quepaxa_prefix orelse return error.WrongApplicationHistory;
-                const expected = if (cp.commit_index == 0) @as([32]u8, @splat(0)) else try self.peer.log.prefixHash(cp.commit_index);
+                const expected = try self.peer.log.prefixHash(cp.commit_index);
                 if (!std.meta.eql(prefix, expected)) return error.WrongApplicationHistory;
             } else if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
             return cp.commit_index;
@@ -242,6 +250,10 @@ pub fn Group(comptime Peer: type) type {
             const local = self.peer.log.config.node;
             for (0..self.max_attempts) |_| {
                 const prefix = try self.readPrefix();
+                if (self.peer.log.config.incarnation) |id| {
+                    const current = try self.store.getMetadataIncarnation(self.peer.log.config.group) orelse return error.MissingMetadataIncarnation;
+                    if (!std.meta.eql(current, id)) return error.ConflictingIncarnation;
+                }
                 const prior = try self.readOwner(prefix);
                 const active = if (prior) |p| if (self.currentGeneration(p)) prior else null else null;
                 if (active) |p| if (p.node == local and p.previous == expected) return p;
@@ -260,6 +272,7 @@ pub fn Group(comptime Peer: type) type {
         /// All members read it from the same replicated metadata projection.
         pub fn provisionIncarnation(self: *Self, expected: incarnation.MetadataClusterIncarnation) !void {
             if (self.peer.log.config.application == application_id or !incarnation.isValid(expected)) return error.InvalidConfiguration;
+            if (self.peer.log.config.incarnation) |id| if (!std.meta.eql(expected, id)) return error.ConflictingIncarnation;
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
             for (0..self.max_attempts) |_| {
@@ -281,6 +294,7 @@ pub fn Group(comptime Peer: type) type {
             if (self.peer.log.config.application == application_id) return error.WrongJobApplication;
             const group = self.peer.log.config.group;
             const id = try self.store.getMetadataIncarnation(group) orelse return error.NotLeader;
+            if (self.peer.log.config.incarnation) |expected| if (!std.meta.eql(id, expected)) return error.ConflictingIncarnation;
             return .{ .engine = .quepaxa, .group = group, .node = holder.node, .generation = holder.generation, .incarnation = id };
         }
 
@@ -373,6 +387,43 @@ pub fn Group(comptime Peer: type) type {
                 return !deletion and std.mem.eql(u8, result, value);
             }
             return error.ProposalBudgetExhausted;
+        }
+    };
+}
+
+/// A managed metadata voter. Initialize at its final address before mounting.
+/// The caller owns the log, projection, directory lock and worker lifetimes.
+pub fn Voter(comptime Peer: type) type {
+    return struct {
+        const Self = @This();
+        const Log = @typeInfo(@FieldType(Peer, "log")).pointer.child;
+        pub const Genesis = @import("../raft/storage/quepaxa_genesis.zig").Genesis(Log);
+        peer: Peer,
+        jobs: Group(Peer),
+
+        pub fn openDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8, cfg: Log.Config, mode: Genesis.Mode) !Genesis {
+            const id = cfg.incarnation orelse return error.InvalidConfiguration;
+            if (!incarnation.isValid(id) or cfg.application != history_application_id) return error.InvalidConfiguration;
+            return Genesis.open(io, parent, name, cfg, mode);
+        }
+
+        pub fn init(self: *Self, a: A, genesis: *const Genesis, log: *Log, store: *storage.ApplyStore, executor: @FieldType(Peer, "transport"), config: Peer.Config) !void {
+            const id = genesis.config.incarnation orelse return error.InvalidReplicaEnrollment;
+            if (!incarnation.isValid(id) or log.config.application != history_application_id or !std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
+            if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
+            self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
+            self.jobs = try Group(Peer).openProjection(&self.peer, store, genesis.pending);
+            if (try store.getMetadataIncarnation(log.config.group)) |actual| if (!std.meta.eql(actual, id)) return error.ConflictingIncarnation;
+        }
+
+        /// No inbound RPC can reach the peer before its history and serving
+        /// marker are durable. Retire the returned registration on shutdown.
+        pub fn mount(self: *Self, genesis: *Genesis, router: anytype) !@TypeOf(router.*).Registration {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            const index = try self.jobs.appliedIndex(genesis.config.group);
+            try genesis.finishAt(self.peer.log, history_application_id, index);
+            return router.mount(&self.peer);
         }
     };
 }

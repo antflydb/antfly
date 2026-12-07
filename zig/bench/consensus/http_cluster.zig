@@ -51,9 +51,13 @@ pub const Cluster = struct {
     }
 
     pub fn initOn(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Group, shared_host: ?*Cluster) !void {
+        return self.initScoped(id, application, ordered, voters, parent, shared_host, null);
+    }
+
+    pub fn initScoped(self: *Cluster, id: u64, application: u64, ordered: bool, voters: [3]u64, parent: ?*Group, shared_host: ?*Cluster, incarnation: ?[32]u8) !void {
         self.* = .{ .dir = std.testing.tmpDir(.{}), .group_id = id, .shared_host = shared_host };
         for (&self.routers) |*rt| rt.* = .{ .alloc = a, .io = std.testing.io };
-        for (&self.configs, voters) |*cfg, node| cfg.* = .{ .node = node, .group = id, .epoch = 1, .members = voters, .application = application, .ordered_membership = ordered };
+        for (&self.configs, voters) |*cfg, node| cfg.* = .{ .node = node, .group = id, .epoch = 1, .members = voters, .application = application, .ordered_membership = ordered, .incarnation = incarnation };
         self.http.initInPlaceFallible(a, .{ .request_timeout_ms = 2000 }) catch |err| {
             self.dir.cleanup();
             return err;
@@ -111,7 +115,7 @@ pub const Cluster = struct {
     }
 
     pub fn source(self: *Cluster, donor: *Group, node: u64) Group.HandoffClient {
-        return .{ .group = donor.log.config.group, .epoch = donor.log.config.epoch, .donor = donor.log.config.node, .receiver = node, .key = donor.log.config.handoffKey(donor.config.key, node), .endpoint = donor.config.endpoints[donor.log.local], .transport = self.http.executor(), .max_bytes = donor.config.max_frame_bytes, .timeout_ms = 2000 };
+        return .{ .group = donor.log.config.group, .epoch = donor.log.config.epoch, .donor = donor.log.config.node, .receiver = node, .expected_incarnation = donor.log.config.incarnation, .key = donor.log.config.handoffKey(donor.config.key, node), .endpoint = donor.config.endpoints[donor.log.local], .transport = self.http.executor(), .max_bytes = donor.config.max_frame_bytes, .timeout_ms = 2000 };
     }
 
     fn close(self: *Cluster, i: usize) void {

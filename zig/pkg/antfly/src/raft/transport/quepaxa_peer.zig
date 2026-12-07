@@ -92,7 +92,7 @@ pub fn Peer(comptime Log: type) type {
                 switch (req.message) {
                     .handoff_info => {
                         const h = try self.log.handoffInfo(a);
-                        break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application } };
+                        break :blk .{ .history_bound = .{ .index = h.anchor.index, .hash = h.anchor.hash, .application = h.application, .incarnation = h.incarnation } };
                     },
                     .history_lookup => {
                         if (req.slot.index > self.log.committed) return error.WrongSlot;

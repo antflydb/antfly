@@ -37,6 +37,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             /// identifier binds the fixed group to its application protocol.
             application: u64 = 0,
             ordered_membership: bool = false,
+            /// Stable across ordered membership changes. Scoped replicas bind
+            /// the complete control-plane identity to the WAL and voting key.
+            incarnation: ?[32]u8 = null,
             parent: ?qp.membership.Anchor = null,
             /// A separately verified application snapshot supplies the prefix
             /// in a migrated, fixed configuration. Its hash binds the entire
@@ -45,6 +48,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             fn local(self: Config) !u8 {
                 if (self.group == 0 or self.epoch == 0) return error.InvalidConfiguration;
+                if (self.incarnation != null and !self.ordered_membership) return error.InvalidConfiguration;
                 if (self.snapshot_base) |base| {
                     if (base.index == 0 or base.index == std.math.maxInt(u64) or self.epoch != 1 or self.application == 0 or
                         self.ordered_membership or self.parent != null) return error.InvalidConfiguration;
@@ -62,7 +66,8 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 return result orelse error.UnknownVoter;
             }
 
-            const Manifest = [76 + 8 * voters]u8;
+            const ordered_size = 76 + 8 * voters;
+            const Manifest = [ordered_size + 32]u8;
 
             /// Names the local bootstrap claim. Include the local voter and
             /// the exact versioned WAL manifest, including voter order.
@@ -76,7 +81,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             }
 
             fn manifest(self: Config, frame: *Manifest) []const u8 {
-                @memcpy(frame[0..4], if (self.snapshot_base != null) "QPL4" else if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
+                @memcpy(frame[0..4], if (self.incarnation != null) "QPL5" else if (self.snapshot_base != null) "QPL4" else if (self.ordered_membership) "QPL3" else if (self.application == 0) "QPL1" else "QPL2");
                 std.mem.writeInt(u64, frame[4..12], self.node, .little);
                 std.mem.writeInt(u64, frame[12..20], self.group, .little);
                 std.mem.writeInt(u64, frame[20..28], self.epoch, .little);
@@ -88,7 +93,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 const anchor = self.snapshot_base orelse self.parent orelse qp.membership.Anchor{ .index = 0, .hash = @splat(0) };
                 std.mem.writeInt(u64, frame[end + 8 ..][0..8], anchor.index, .little);
                 frame[end + 16 ..][0..32].* = anchor.hash;
-                return frame;
+                if (self.incarnation) |id| {
+                    frame[ordered_size..].* = id;
+                    return frame;
+                }
+                return frame[0..ordered_size];
             }
 
             /// Provision only this derived key to a joining node for reading
@@ -108,7 +117,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 var buffer: Manifest = undefined;
                 const manifest_bytes = self.manifest(&buffer);
                 var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&shared);
-                mac.update(if (self.snapshot_base != null) "QuePaxa migrated snapshot peer key v1" else if (self.ordered_membership) "QuePaxa ordered membership peer key v1" else "QuePaxa application peer key v1");
+                mac.update(if (self.incarnation != null) "QuePaxa incarnation-bound voting key v1" else if (self.snapshot_base != null) "QuePaxa migrated snapshot peer key v1" else if (self.ordered_membership) "QuePaxa ordered membership peer key v1" else "QuePaxa application peer key v1");
                 // All members share the group, epoch, voter order and format.
                 // The local node field in the on-disk manifest is different.
                 mac.update(manifest_bytes[12..]);
@@ -204,9 +213,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (wal.lastLsn() == 0) return error.MissingReplicaLog;
             const first = try wal.readAt(a, 1) orelse return error.MissingConsensusRecord;
             defer a.free(first.data);
-            if (first.lsn != 1 or first.data.len != @sizeOf(Config.Manifest) or !std.mem.eql(u8, first.data[0..4], "QPL3")) return error.ReplicaManifestMismatch;
+            const scoped = expected.incarnation != null;
+            const size: usize = if (scoped) @sizeOf(Config.Manifest) else Config.ordered_size;
+            if (first.lsn != 1 or first.data.len != size or !std.mem.eql(u8, first.data[0..4], if (scoped) "QPL5" else "QPL3")) return error.ReplicaManifestMismatch;
             var cfg = expected;
-            const pos = first.data.len - 40;
+            const pos = Config.ordered_size - 40;
             cfg.parent = .{ .index = std.mem.readInt(u64, first.data[pos..][0..8], .little), .hash = first.data[pos + 8 ..][0..32].* };
             return recover(a, wal, cfg);
         }
@@ -554,7 +565,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         pub fn handoffInfo(self: *const Self, _: std.mem.Allocator) !History {
             try self.checkReady();
             const cut = self.sealed orelse return error.ParentNotSealed;
-            return .{ .group = self.config.group, .epoch = self.config.epoch, .application = self.config.application, .anchor = .{ .index = cut, .hash = self.prefix_hash } };
+            return .{ .group = self.config.group, .epoch = self.config.epoch, .application = self.config.application, .incarnation = self.config.incarnation, .anchor = .{ .index = cut, .hash = self.prefix_hash } };
         }
 
         pub fn authorizeHandoff(self: *Self, a: std.mem.Allocator, receiver: u64) !void {
@@ -578,7 +589,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             const desired = try qp.membership.encode(a, epoch, &members);
             defer a.free(desired);
             if (certificate.disposition != .reconfigure or !std.mem.eql(u8, certificate.content.bytes(), desired)) return error.WrongSuccessor;
-            const cfg: Config = .{ .node = node, .group = history.group, .epoch = epoch, .application = history.application, .members = members, .ordered_membership = true, .parent = history.anchor };
+            const cfg: Config = .{ .node = node, .group = history.group, .epoch = epoch, .application = history.application, .incarnation = history.incarnation, .members = members, .ordered_membership = true, .parent = history.anchor };
             var self = if (wal.lastLsn() == 0) try createManifest(a, wal, cfg) else try recoverFrames(a, wal, cfg);
             errdefer self.deinit();
             if (self.activated) return self;

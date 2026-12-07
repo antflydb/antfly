@@ -1327,7 +1327,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const quepaxa_mounted_tests = @import("linked_tests.zig").add(b, .{
         .name = "quepaxa-mounted-table",
         .root_module = data_consumer_module,
-        .filters = &.{ "QuePaxa routed rows survive a linked owner restart", "QuePaxa metadata history survives a linked owner restart" },
+        .filters = &.{ "QuePaxa routed rows survive a linked owner restart", "QuePaxa metadata history survives a linked owner restart", "QuePaxa scoped metadata voter publishes" },
         .max_rss = @import("../../../build_support/antfly/test_support.zig").productionVoprCompileMaxRss(target),
     });
     const quepaxa_mounted_run = quepaxa_mounted_tests.run(b);

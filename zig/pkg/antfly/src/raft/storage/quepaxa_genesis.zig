@@ -13,11 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Startup for a table voter in its own directory under a durable storage root.
+//! Startup for a QuePaxa voter in its own directory under a durable storage root.
 //! Keep the claim locked until the listener, workers, application and WAL close.
 const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
-const Checkpoint = @import("../raft/state_machine/quepaxa_checkpoint.zig").CheckpointedApply;
+const Checkpoint = @import("../state_machine/quepaxa_checkpoint.zig").CheckpointedApply;
 const StateMachine = @import("raft_engine").runtime.storage_iface.StateMachine;
 
 pub fn Genesis(comptime Log: type) type {
@@ -33,9 +33,11 @@ pub fn Genesis(comptime Log: type) type {
         config: Log.Config,
         pending: bool,
 
+        pub const Mode = enum { provision, recover };
+
         /// Provision can claim an empty root. Either mode resumes a recorded
         /// installation. A pre-journal voter can only enter via strict recovery.
-        pub fn open(io: std.Io, parent: std.Io.Dir, name: []const u8, config: Log.Config, mode: enum { provision, recover }) !Self {
+        pub fn open(io: std.Io, parent: std.Io.Dir, name: []const u8, config: Log.Config, mode: Mode) !Self {
             const claim = claim_prefix ++ std.fmt.bytesToHex(try config.genesisIdentity(), .lower);
             if (name.len == 0 or !std.mem.eql(u8, name, std.fs.path.basename(name)) or
                 std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidReplicaDirectory;
@@ -76,7 +78,10 @@ pub fn Genesis(comptime Log: type) type {
                     if (occupied) return error.ReplicaDirectoryOccupied;
                     try createMarker(io, dir, claim);
                     claimed = true;
-                } else if (!occupied) return error.MissingReplicaLog;
+                } else {
+                    if (!occupied) return error.MissingReplicaLog;
+                    if (config.incarnation != null) return error.MissingReplicaEnrollment;
+                }
             }
             // Also settle a previous process's visible, unsynced directory entry.
             try fs.syncDirectoryHandlePortable(io, dir);
@@ -116,10 +121,15 @@ pub fn Genesis(comptime Log: type) type {
 
         /// Call before exposing a peer or starting any consensus worker.
         pub fn finish(self: *Self, log: *const Log, checkpoint: *const Checkpoint) !void {
+            return self.finishAt(log, checkpoint.application, try checkpoint.appliedIndex(self.config.group));
+        }
+
+        /// The mounted application validates its durable checkpoint against
+        /// this WAL before supplying its local cursor.
+        pub fn finishAt(self: *Self, log: *const Log, application: u64, index: u64) !void {
+            if (!std.meta.eql(log.config, self.config) or application != self.config.application) return error.InvalidReplicaEnrollment;
             if (!self.pending) return;
-            if (!std.meta.eql(log.config, self.config) or log.store.last_lsn != 1 or
-                checkpoint.application != self.config.application or try checkpoint.appliedIndex(self.config.group) != 0)
-                return error.InvalidReplicaEnrollment;
+            if (log.store.last_lsn != 1 or index != 0) return error.InvalidReplicaEnrollment;
             try createMarker(self.io, self.dir, ready_name);
             try fs.syncDirectoryHandlePortable(self.io, self.dir);
             self.pending = false;

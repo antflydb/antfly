@@ -602,6 +602,158 @@ def exercise_documents(binary, directory):
             peer.kill(verify=False)
 
 
+def reject_start(peer, mode, error, *extra, voter=None):
+    result = subprocess.run(
+        [
+            peer.binary,
+            str(peer.node if voter is None else voter),
+            mode,
+            "0",
+            str(peer.root),
+            str(peer.group),
+            *extra,
+        ],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=20,
+        env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
+    )
+    if result.returncode == 0 or error.encode() not in result.stderr:
+        raise AssertionError(f"{mode} expected {error}: {result.stderr!r}")
+
+
+def exercise_metadata_voters(binary, directory):
+    root = directory / "metadata-voters"
+    root.mkdir()
+    nodes = [Replica(binary, root, i, group=41) for i in range(3)]
+    a, b, c = nodes
+    alternate = directory / "metadata-other-incarnation"
+    alternate.mkdir()
+    other_nodes = [Replica(binary, alternate, i, group=a.group) for i in range(3)]
+    other = other_nodes[0]
+    other_id = "2" * 32
+
+    def start(*peers):
+        for peer in peers:
+            peer.start("metadata-recover" if peer.url else "metadata-create")
+        for peer in peers:
+            peer.check(" ".join(n.url for n in nodes), "configured")
+
+    def claim(peer, previous):
+        word, node, generation = peer.request(f"claim {previous}").split()
+        expect((word, int(node)), ("owner", 11 + peer.node))
+        generation = int(generation)
+        if generation <= previous:
+            raise AssertionError("handoff reused a generation")
+        return generation
+
+    try:
+        for cut in (
+            "genesis_claim",
+            "genesis_manifest",
+            "genesis_checkpoint",
+            "genesis_ready",
+        ):
+            a.start(
+                "metadata-create" if cut == "genesis_claim" else "metadata-recover",
+                extra=(cut,),
+                cut=cut,
+            )
+            reject_start(a, "metadata-create", "ReplicaAlreadyOpen")
+            a.kill()
+            reject_start(a, "table-recover", "ReplicaManifestMismatch")
+            reject_start(
+                a, "metadata-recover", "ReplicaManifestMismatch", "new-incarnation"
+            )
+
+        # An active voter at index zero already owns its application. Neither
+        # retrying provision nor recovering may enroll an empty replacement.
+        projection = a.root / "metadata"
+        saved = root / "saved-projection"
+        projection.rename(saved)
+        for mode in ("metadata-recover", "metadata-create"):
+            reject_start(a, mode, "MissingMetadataCheckpoint")
+        projection.rename(root / "rejected-empty-projection")
+        saved.rename(projection)
+
+        # Cross two pristine WALs while the projected incarnation is still
+        # absent. The manifest itself must distinguish these histories.
+        other.start("metadata-create", extra=("new-incarnation",))
+        other.kill()
+        original_wal = root / "saved-wal"
+        (a.root / "wal").rename(original_wal)
+        (other.root / "wal").rename(a.root / "wal")
+        reject_start(a, "metadata-recover", "ReplicaManifestMismatch")
+        (a.root / "wal").rename(other.root / "wal")
+        original_wal.rename(a.root / "wal")
+
+        start(*nodes)
+        # Same group, voter IDs and cluster secret. Misrouting to two live
+        # members of the other history must not supply a voting majority.
+        other.start("metadata-recover", extra=("new-incarnation",))
+        other.check(" ".join((other.url, b.url, c.url)), "configured")
+        other.check(f"incarnation {other_id}", "error QuorumUnavailable")
+        a.check("claim 0", "error MissingMetadataIncarnation")
+        a.check(f"incarnation {other_id}", "error ConflictingIncarnation")
+        a.check("incarnation 0123456789abcdef0123456789abcdef", "ok")
+        generation = claim(a, 0)
+        old_token = a.request("token")
+        expect(json.loads(old_token)["generation"], generation)
+        value = '{"owner":"alice","state":"queued"}'
+
+        # Establish a fully independent history with the very same numeric
+        # owner and generation. Only the original token's incarnation differs.
+        other.kill()
+        for peer in other_nodes:
+            mode = "metadata-recover" if peer.url else "metadata-create"
+            peer.start(mode, extra=("new-incarnation",))
+        for peer in other_nodes:
+            peer.check(" ".join(n.url for n in other_nodes), "configured")
+        other.check(f"incarnation {other_id}", "ok")
+        expect(claim(other, 0), generation)
+        other_token = other.request("token")
+        first_fields, other_fields = json.loads(old_token), json.loads(other_token)
+        if first_fields.pop("incarnation") == other_fields.pop("incarnation"):
+            raise AssertionError("independent histories issued the same incarnation")
+        expect(first_fields, other_fields)
+        other.check(f"publish {old_token} {value}", "error NotLeader")
+        other.check(f"publish {other_token} {value}", "ok")
+        a.check("read", "null")
+        for peer in other_nodes:
+            peer.kill()
+        a.kill()
+        moved = claim(b, generation)
+        start(a)
+        a.check(f"publish {old_token} {value}", "error NotLeader")
+        returned = claim(a, moved)
+        a.check(f"publish {old_token} {value}", "error NotLeader")
+        a.check("read", "null")
+        token = a.request("token")
+        expect(json.loads(token)["generation"], returned)
+        a.check(f"publish {token} {value}", "ok")
+        claim(b, returned)
+        b.check("read", value)
+        for peer in nodes:
+            peer.kill()
+
+        # The foreign projection contains the same job row at a position
+        # also present in B's WAL, but its checkpoint belongs to another prefix.
+        local = b.root / "metadata"
+        foreign = other.root / "metadata"
+        saved = root / "saved-owner-projection"
+        local.rename(saved)
+        foreign.rename(local)
+        reject_start(b, "metadata-recover", "WrongApplicationHistory")
+        local.rename(foreign)
+        saved.rename(local)
+        start(*nodes)
+        b.check("read", value)
+        a.check(f"publish {token} {value}", "error NotLeader")
+    finally:
+        for peer in nodes + other_nodes:
+            peer.kill(verify=False)
+
+
 def exercise_routed_table(binary, directory):
     root = directory / "routed-table"
     root.mkdir()
@@ -622,25 +774,6 @@ def exercise_routed_table(binary, directory):
         if not row["version"]:
             raise AssertionError(f"missing document revision at slot {index}")
         return row["version"]
-
-    def reject_start(peer, mode, error, *extra, voter=None):
-        result = subprocess.run(
-            [
-                binary,
-                str(peer.node if voter is None else voter),
-                mode,
-                "0",
-                str(peer.root),
-                str(peer.group),
-                *extra,
-            ],
-            capture_output=True,
-            stdin=subprocess.DEVNULL,
-            timeout=20,
-            env={**os.environ, "ANTFLY_TEST_RECOVERY_KEY": SERVICE_KEY},
-        )
-        if result.returncode == 0 or error.encode() not in result.stderr:
-            raise AssertionError(f"{mode} expected {error}: {result.stderr!r}")
 
     try:
         # Only a provision request may reserve an empty directory. An
@@ -1238,9 +1371,10 @@ if __name__ == "__main__":
         exercise_followers(binary, directory)
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
+        exercise_metadata_voters(binary, directory)
         exercise_routed_table(binary, directory)
         exercise_table_reads(binary, directory)
         exercise_cross_shard(binary, directory)
     print(
-        "Process recovery passed at table voter enrollment, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
+        "Process recovery passed at metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )

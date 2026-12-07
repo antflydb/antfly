@@ -160,6 +160,67 @@ test "QuePaxa metadata history survives a linked owner restart" {
     }
 }
 
+test "QuePaxa scoped metadata voter publishes through the linked WAL and projection after restart" {
+    const qp = @import("quepaxa");
+    const storage = @import("storage/wal_runtime.zig");
+    const metadata = @import("metadata/storage/mod.zig");
+    const jobs = @import("metadata/quepaxa_jobs.zig");
+    const transport = @import("raft/transport/mod.zig");
+    const Log = qp.ReplicaLog(1, storage.WAL);
+    const Voter = jobs.Voter(transport.QuePaxaPeer(Log));
+    const Local = struct {
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: transport.HttpRequest) !transport.HttpResponse {
+            return error.UnexpectedRemotePeer;
+        }
+    };
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "0123456789abcdef0123456789abcdef".*;
+    const cfg = Log.Config{ .node = 11, .group = 41, .members = .{11}, .epoch = 1, .ordered_membership = true, .application = jobs.history_application_id, .incarnation = id };
+    const wal_path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/voter/wal", .{tmp.sub_path}, 0);
+    defer a.free(wal_path);
+    const projection = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/voter/metadata", .{tmp.sub_path});
+    defer a.free(projection);
+    const key = "documents/agents:research:scoped-voter";
+    const row = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    var original: @import("metadata/job_state.zig").WorkToken = undefined;
+    for (0..2) |pass| {
+        var genesis = try Voter.openDirectory(io, tmp.dir, "voter", cfg, if (pass == 0) .provision else .recover);
+        defer genesis.deinit();
+        var wal = try storage.WAL.open(wal_path.ptr, storage.WalOptions{ .backend = .lsm });
+        defer wal.close();
+        var log = try genesis.openLog(a, &wal);
+        defer log.deinit();
+        var store = try metadata.ApplyStore.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        var voter: Voter = undefined;
+        try voter.init(a, &genesis, &log, &store, .{ .ptr = &wal, .vtable = &.{ .execute = Local.unexpected } }, .{ .key = @splat(37), .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 });
+        var router = transport.QuePaxaRouter(qp.wire){ .io = io, .alloc = a };
+        defer router.deinit();
+        const registration = try voter.mount(&genesis, &router);
+        defer registration.unmount() catch unreachable;
+        if (pass == 0) {
+            try voter.jobs.provisionIncarnation(id);
+            _ = try voter.jobs.claim(0);
+            original = try voter.jobs.workAuthority().acquire();
+            try std.testing.expect(try voter.jobs.workAuthority().publish(original, key, null, row));
+        } else {
+            try std.testing.expectEqual(original, try voter.jobs.workAuthority().acquire());
+            const value = (try voter.jobs.persistence().get(a, key)).?;
+            defer a.free(value);
+            try std.testing.expectEqualStrings(row, value);
+            var wrong = original;
+            wrong.incarnation = "22222222222222222222222222222222".*;
+            try std.testing.expectError(error.NotLeader, voter.jobs.workAuthority().publish(wrong, key, null, row));
+        }
+        const cp = (try store.latestCheckpoint(cfg.group)).?;
+        try std.testing.expectEqual(3, cp.commit_index);
+        try std.testing.expectEqual(try log.prefixHash(3), cp.quepaxa_prefix.?);
+    }
+}
+
 test "QuePaxa routed rows survive a linked owner restart" {
     const app = @import("data/runtime_root.zig");
     const mounted = @import("data/quepaxa_table.zig");

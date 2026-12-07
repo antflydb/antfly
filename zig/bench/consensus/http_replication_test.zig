@@ -252,8 +252,13 @@ test "QuePaxa HTTP conditional append binds both the application profile and pre
 }
 
 test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old majority stays fenced" {
+    try checkDisjointHandoff(null);
+    try checkDisjointHandoff("11111111111111111111111111111111".*);
+}
+
+fn checkDisjointHandoff(incarnation: ?[32]u8) !void {
     var old: Cluster = undefined;
-    try old.initGroups(group_id, 17, true, members, null);
+    try old.initScoped(group_id, 17, true, members, null, null, incarnation);
     defer old.deinit();
     const successor = [3]u64{ 81, 82, 83 };
     var rng = std.Random.DefaultPrng.init(80);
@@ -284,6 +289,9 @@ test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old maj
     wrong_key.key = old.peers[1].config.key;
     try std.testing.expectError(error.HandoffUnavailable, wrong_key.handoffInfo(a));
     const recipient = old.source(&old.peers[1], 81);
+    var crossed = recipient;
+    crossed.expected_incarnation = "22222222222222222222222222222222".*;
+    try std.testing.expectError(error.WrongPredecessorIncarnation, crossed.handoffInfo(a));
     try expectRejected(&old.http, old.endpoints[1], recipient.key, 81, members[1], 403);
     try fresh.initGroups(group_id, 17, true, successor, &old.peers[1]);
     defer fresh.deinit();
@@ -318,6 +326,14 @@ test "QuePaxa HTTP disjoint voters inherit shard history and a restarted old maj
     var old_sink = sm.QuePaxaApply{ .machine = old_machine.stateMachine(), .cursor_ctx = &old_store, .read_cursor = applied };
     try std.testing.expectError(error.ConfigurationSealed, old.peers[2].readBarrier(&old_sink, random, 8, 32));
     fresh.stop(0);
+    var expected = fresh.configs[0];
+    try std.testing.expectEqual(incarnation, expected.incarnation);
+    expected.parent = null;
+    var recovered = try Log.recoverInstalled(a, &fresh.wal[0], expected);
+    defer recovered.deinit();
+    try std.testing.expectEqual(fresh.configs[0], recovered.config);
+    expected.incarnation = "22222222222222222222222222222222".*;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverInstalled(a, &fresh.wal[0], expected));
     try fresh.recover(0);
     try std.testing.expectEqual(@as(u64, 4), try fresh.peers[0].readBarrier(&sink, random, 8, 32));
 }

@@ -21,7 +21,7 @@ pub const Anchor = struct {
     hash: [32]u8,
 };
 
-pub const History = struct { group: u64, epoch: u64, application: u64, anchor: Anchor };
+pub const History = struct { group: u64, epoch: u64, application: u64, incarnation: ?[32]u8 = null, anchor: Anchor };
 
 /// The caller has already verified this canonical terminal entry.
 pub fn contains(bytes: []const u8, node: u64) bool {

@@ -384,6 +384,50 @@ test "fixed application manifest rejects legacy recovery and isolates peer proto
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &legacy, cfg));
 }
 
+test "pre-incarnation manifests voting keys and handoff frames remain byte compatible" {
+    // SHA-256 digests and voting keys from the encoder at 60e33f0644.
+    const Log = qp.ReplicaLog(3, TestWal);
+    const Profile = enum { raw, fixed, ordered, migrated };
+    const Vector = struct { profile: Profile, manifest_hash: []const u8, peer_key: []const u8 };
+    const vectors = [_]Vector{
+        .{ .profile = .raw, .manifest_hash = "49179c7e2c714c50b97699817cffe10d0cbc3c7664c85612d9a90013c75a5a82", .peer_key = "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b" },
+        .{ .profile = .fixed, .manifest_hash = "796ac57db6d8a3cae3a5bb4c1ed31c7134f572d1ef1d215643cc3ba41ea3b2dc", .peer_key = "38e33de8390e69231e8b8dd2b4c9c2e9862b183f909ade4a8e48f1d2cf6f6327" },
+        .{ .profile = .ordered, .manifest_hash = "56b44f655a1b34c5ae5c7e2e36286c20e7921a135d8cd39033216abd5688d5db", .peer_key = "4ca8f1c98a03444728b4b3a92ad41d5b285deac527c8af41692e5e5d88f5e1ea" },
+        .{ .profile = .migrated, .manifest_hash = "7540c936b71cc1af9993a800e068b95ffd947ef2590a92055192ae5b30266a47", .peer_key = "6c014b759501c98a96d596693edfb8bb54f59f082c6ebb54163c206f100c6988" },
+    };
+    for (vectors) |v| {
+        const cfg: Log.Config = .{
+            .node = 1,
+            .group = 14,
+            .epoch = 1,
+            .members = .{ 1, 2, 3 },
+            .application = if (v.profile == .raw) 0 else 17,
+            .ordered_membership = v.profile == .ordered,
+            .snapshot_base = if (v.profile == .migrated) .{ .index = 13, .hash = @splat(7) } else null,
+        };
+        var wal = TestWal{ .allocator = std.testing.allocator };
+        defer wal.deinit();
+        var log = try Log.create(std.testing.allocator, &wal, cfg);
+        defer log.deinit();
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(wal.rows.items[0], &hash, .{});
+        try std.testing.expectEqualStrings(v.manifest_hash, &std.fmt.bytesToHex(hash, .lower));
+        const key = cfg.peerKey(@splat(91));
+        try std.testing.expectEqualStrings(v.peer_key, &std.fmt.bytesToHex(key, .lower));
+        if (v.profile == .ordered) {
+            const bytes = try Log.PeerProtocol.encode(std.testing.allocator, &key, 1024, .{
+                .from = 1,
+                .to = 3,
+                .slot = try log.slot(1),
+                .message = .{ .history_bound = .{ .index = 13, .hash = @splat(7), .application = 17 } },
+            });
+            defer std.testing.allocator.free(bytes);
+            std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
+            try std.testing.expectEqualStrings("111cde1bf486dff48dce3926eed684b805daedeb31a0e2090cf3511ed0357c18", &std.fmt.bytesToHex(hash, .lower));
+        }
+    }
+}
+
 test "membership handoff resumes every WAL boundary and preserves two generations of history" {
     const a = std.testing.allocator;
     const Old = qp.ReplicaLog(3, TestWal);
