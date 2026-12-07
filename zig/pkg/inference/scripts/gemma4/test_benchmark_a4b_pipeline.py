@@ -633,6 +633,7 @@ os.execvp(argv[0], argv)
                 "3",
                 "--prefill-chunk-size",
                 "7",
+                "--buffer-prefill-writes",
                 "--kv-budget-mb",
                 "5120",
                 "--prompt",
@@ -646,6 +647,7 @@ os.execvp(argv[0], argv)
             subprocess.run(cli, check=True, capture_output=True, env=env, timeout=20)
             received = json.loads((delegated / "timing.json").read_text())
             self.assertEqual(received["token_ids"], [1, 2, 3])
+            self.assertTrue(received["buffer_prefill_writes"])
             self.assertEqual(received["coordinator_worker"], 0)
             self.assertEqual([w[0] for w in received["workers"]], ["relay.test"] * 2)
             self.assertGreater(
