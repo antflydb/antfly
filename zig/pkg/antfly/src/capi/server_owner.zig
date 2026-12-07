@@ -162,6 +162,7 @@ pub const StorageOwnerContext = struct {
     inference_api_key: ?[]u8 = null,
     inference_connections: ?*const common_config.Config.ConnectionsConfig = null,
     lite_backend: ?lite_backend.Handle = null,
+    lite_file_keyring: ?@import("antfly_local_sources").common_secret_keyring.Keyring = null,
     auth_backend: ?antfly.lsm_backend.BackendHandle = null,
     auth_users_store: ?antfly.storage_backend_erased.Store = null,
     auth_casbin_store: ?antfly.storage_backend_erased.Store = null,
@@ -255,6 +256,7 @@ pub const StorageOwnerContext = struct {
         if (self.auth_users_store) |*store| store.deinit();
         if (self.auth_backend) |*backend| backend.close();
         if (self.lite_backend) |*backend| backend.deinit();
+        if (self.lite_file_keyring) |ring| self.alloc.free(ring.path);
         if (self.remote_content_security) |*parsed| parsed.deinit();
         if (self.remote_content_snapshot) |snapshot| RemoteContentSnapshot.release(snapshot);
         self.clearInferenceDefaults();
@@ -992,8 +994,13 @@ pub fn storageOwnerContextCreateWithRuntime(
     out_context: *?*anyopaque,
 ) callconv(.c) kernel_owner_abi.Status {
     out_context.* = null;
-    if (request.version != kernel_runtime_services.abi_version or request._reserved != 0 or request.context.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    out_context.* = createStorageOwnerContext(request.*) catch |err| return storageOwnerStatusFromError(err);
+    if ((request.version != 1 and request.version != kernel_runtime_services.abi_version) or request._reserved != 0 or request.context.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    // V1 ends after the borrowed executor. Never read the appended field.
+    const services: kernel_runtime_services.Request = if (request.version == 1)
+        .{ .context = request.context, .memory_limit_bytes = request.memory_limit_bytes, .allocator = request.allocator, .io = request.io }
+    else
+        request.*;
+    out_context.* = createStorageOwnerContext(services) catch |err| return storageOwnerStatusFromError(err);
     return .ok;
 }
 
@@ -1001,6 +1008,8 @@ pub fn storageOwnerContextCreateWithRuntime(
 /// an ABI function returns a scalar failure status.
 pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*StorageOwnerContext {
     const request = services.context;
+    const key_locator = services.lite_file_keyring;
+    if ((key_locator.ptr == null) != (key_locator.len == 0) or key_locator.len > std.fs.max_path_bytes) return error.InvalidArgument;
     const bridge = if (services.allocator) |value| blk: {
         if (!value.valid()) return error.InvalidArgument;
         break :blk value.*;
@@ -1036,13 +1045,21 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     const instance_io = context.backend_runtime.ptr().io() orelse return error.StorageIoUnavailable;
     while (std.mem.allEqual(u8, &context.execution_instance, 0)) try instance_io.randomSecure(&context.execution_instance);
     context.resources.attachResourceManager();
+    errdefer if (context.lite_file_keyring) |ring| alloc.free(ring.path);
     switch (request.storage_kind) {
-        .directory => if (request.storage_path.len != 0) return error.InvalidArgument,
+        .directory => if (request.storage_path.len != 0 or key_locator.len != 0) return error.InvalidArgument,
         .lite => {
             const path = request.storage_path.slice();
             if (path.len == 0) return error.InvalidArgument;
+            if (key_locator.len != 0) {
+                const key_path = key_locator.slice();
+                if (std.mem.indexOfScalar(u8, key_path, 0) != null) return error.InvalidArgument;
+                context.lite_file_keyring = .{ .alloc = alloc, .io = instance_io, .path = try alloc.dupe(u8, key_path) };
+                try context.lite_file_keyring.?.validate();
+            }
             context.lite_backend = try lite_backend.Handle.openOrCreate(alloc, path, .{
                 .no_sync = request.no_sync != 0,
+                .file_key_provider = if (context.lite_file_keyring) |*ring| ring.provider() else null,
                 .resource_manager = &context.resources.resource_manager,
                 .io = if (context.io_receiver) |*io| io.io() else null,
             });

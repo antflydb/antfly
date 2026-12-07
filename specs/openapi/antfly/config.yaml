@@ -1627,6 +1627,10 @@ components:
           default: true
           x-go-type-skip-optional-pointer: false
           description: "Synchronize committed Lite state before acknowledging it."
+        file_keyring:
+          type: string
+          minLength: 1
+          description: "Trusted path to the wrapping keyring for the encrypted Lite file."
 
     ObjectStorageConfig:
       type: object

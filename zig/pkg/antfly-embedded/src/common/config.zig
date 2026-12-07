@@ -259,6 +259,7 @@ pub const Config = struct {
         engine: common_openapi.StorageEngine = .local,
         lite_path: ?[]u8 = null,
         lite_fsync: bool = true,
+        lite_file_keyring: ?[]u8 = null,
         local_base_dir: ?[]u8 = null,
         primary_keyring_dir: ?[]u8 = null,
         snapshot_keyring_dir: ?[]u8 = null,
@@ -278,6 +279,7 @@ pub const Config = struct {
 
         pub fn deinit(self: *StorageConfig, alloc: std.mem.Allocator) void {
             if (self.lite_path) |value| alloc.free(value);
+            if (self.lite_file_keyring) |value| alloc.free(value);
             if (self.local_base_dir) |value| alloc.free(value);
             if (self.primary_keyring_dir) |value| alloc.free(value);
             if (self.snapshot_keyring_dir) |value| alloc.free(value);
@@ -1178,6 +1180,7 @@ pub const Config = struct {
                 const lite = value.lite.?;
                 parsed.lite_path = try alloc.dupe(u8, lite.path);
                 parsed.lite_fsync = lite.fsync orelse true;
+                if (lite.file_keyring) |path| parsed.lite_file_keyring = try alloc.dupe(u8, path);
             },
             .local => {
                 const local = value.local.?;
@@ -1318,8 +1321,12 @@ pub const Config = struct {
         switch (engine) {
             .lite => {
                 if (!deployment_mode.supportsLite()) return error.InvalidConfig;
-                try validateObjectMemberFields(storage_object, "lite", &.{ "path", "fsync" });
+                try validateObjectMemberFields(storage_object, "lite", &.{ "path", "fsync", "file_keyring" });
                 const lite = value.lite orelse return error.InvalidConfig;
+                if (storage_object.get("lite").?.object.contains("file_keyring")) {
+                    const path = lite.file_keyring orelse return error.InvalidConfig;
+                    if (path.len == 0 or path.len > std.fs.max_path_bytes or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+                }
                 if (!std.mem.endsWith(u8, lite.path, ".aflite")) return error.InvalidConfig;
                 if (has_local or has_object) return error.InvalidConfig;
                 if ((try optionalU32Field(root, "replication_factor") orelse 1) != 1) return error.InvalidConfig;
@@ -1620,7 +1627,7 @@ test "common config keeps Lite as a storage engine independent of standalone top
         \\  "deployment_mode": "standalone",
         \\  "storage": {
         \\    "engine": "lite",
-        \\    "lite": { "path": "data.antfly.aflite", "fsync": true }
+        \\    "lite": { "path": "data.antfly.aflite", "fsync": true, "file_keyring": "secrets/file.json" }
         \\  },
         \\  "replication_factor": 1,
         \\  "default_shards_per_table": 1
@@ -1631,6 +1638,13 @@ test "common config keeps Lite as a storage engine independent of standalone top
     try std.testing.expectEqual(common_openapi.StorageEngine.lite, cfg.storage.engine);
     try std.testing.expectEqualStrings("data.antfly.aflite", cfg.storage.lite_path.?);
     try std.testing.expect(cfg.storage.lite_fsync);
+    try std.testing.expectEqualStrings("secrets/file.json", cfg.storage.lite_file_keyring.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":""}}}
+    ));
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":null}}}
+    ));
 }
 
 test "common config rejects Lite storage for distributed topology" {

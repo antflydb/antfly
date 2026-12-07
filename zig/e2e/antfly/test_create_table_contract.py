@@ -15,10 +15,54 @@
 
 """Table creation admission and client observation of committed tables."""
 
+import json
+import os
 from types import SimpleNamespace
 
 import conftest
 import pytest
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_pgwire_create_requires_a_managed_storage_owner():
+    psycopg = pytest.importorskip("psycopg")
+    binary = conftest.resolve_binary_path(
+        os.environ.get("ANTFLY_BIN", str(conftest.DEFAULT_ANTFLY_BIN))
+    )
+    grants = json.dumps(
+        {
+            "field": "notes",
+            "read_role": "1" * 32,
+            "write_role": "2" * 32,
+            "decrypt_role": "3" * 32,
+        }
+    )
+    server = conftest.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    try:
+        with psycopg.connect(
+            host=server.host,
+            port=server.pgwire_port,
+            dbname="default",
+            user="admin",
+            password=conftest.AUTH_BOOTSTRAP_PASSWORD,
+            sslmode="disable",
+            autocommit=True,
+        ) as connection:
+            for mode, columns in (
+                ("protected_document", ""),
+                ("protected_relational", "notes BYTEA NOT NULL"),
+            ):
+                name = f"unmounted_{mode}"
+                with pytest.raises(psycopg.errors.FeatureNotSupported):
+                    connection.execute(
+                        f"CREATE TABLE {name}({columns}) WITH ("
+                        f"antfly.storage_mode='{mode}', "
+                        f"antfly.managed_encryption='{grants}')"
+                    )
+                with pytest.raises(psycopg.errors.UndefinedTable):
+                    connection.execute(f"SELECT * FROM {name}")
+    finally:
+        server.stop()
 
 
 def test_ordinary_create_rejects_managed_policies_on_both_routes(stateful_api):

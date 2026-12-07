@@ -239,7 +239,7 @@ python3 scripts/bench/lite_backup_encryption.py --rotation \
 ## Volumes and backups today
 
 - **Local and distributed storage.** Provision encrypted volumes on every metadata and data node. Include the primary data directory, secondary indexes and vector stores, write-ahead logs (WAL), Raft logs and snapshots, and any separate volumes used for spills, compaction or backup staging. Apply the same policy to replacement nodes and persistent volumes allocated during failover. The local JSON secret store also relies on filesystem permissions and deployment encryption. [Storage architecture](../docs/architecture.mdx) · [Secrets](../docs/reference/secrets.md)
-- **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. For protection that travels with the file, supply a file keyring to the Lite CLI or embedded client, or implement a native Zig key provider. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
+- **Lite.** An encrypted host volume protects a closed `.aflite` file on that volume. An ordinary file copy reads the unlocked contents. Treat the destination as another copy of the database. Lite already encrypts scoped secret records in its private catalog. For protection that travels with the file, supply a file keyring to standalone, the Lite CLI, or an embedded client. Native Zig hosts can implement a key provider. [Lite storage](LITE.md) · [Scoped secret storage](pkg/antfly-embedded/src/storage/lite/secret_store.zig)
 - **Object storage.** Apply provider-side encryption and access policies to every configured bucket or prefix containing artifacts, manifests, WAL, progress or catalog state. Include replicas and backup destinations. Verify which key protects a newly written object and which identities can download it. An authorized download can produce a plaintext copy. [Object storage configuration](../docs/reference/s3-storage.md)
 - **Backups.** Protect staging, transfer and destination independently. Give the backup writer and recovery operator the permissions each needs, and keep recovery keys available through the full retention period. Exercise a restore into an isolated deployment with its own identity. For a retained AFB that must stay confidential after download, use `antfly backup encrypt` while the plaintext archive is still on trusted storage. Track any surviving plaintext copies through their retention period.
 
@@ -347,6 +347,15 @@ uv run --project zig/e2e/antfly pytest -q \
 [Encrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Encrypt.html) · [Decrypt](https://docs.aws.amazon.com/kms/latest/APIReference/API_Decrypt.html)
 
 ### Use independent Lite database and backup keys
+
+A standalone server can serve ordinary pgwire and HTTP tables from an encrypted Lite file. Configure `storage.engine` as `lite` and set `storage.lite.path` and `storage.lite.file_keyring`, or pass the same settings on the command line.
+
+```sh
+antfly standalone --storage-engine lite --storage-path /data/service.aflite \
+  --file-keyring /run/secrets/lite-file.json
+```
+
+On first open, the storage owner creates an encrypted file. On cold restart it authenticates the existing file before serving requests. An encrypted file requires its wrapping key. Requesting encryption for an existing plaintext file fails and leaves the file available for an explicit migration. The file key protects resident document rows, relational rows, indexes and database redo. Separate directories used for authentication state, server logs, session spools, external artifacts and exported archives need their respective protections. SQL table and column privileges still control access through a running server.
 
 Place each keyring on a protected volume readable by its operator. The examples assume three provisioned keyrings. Inspection of a physical Lite database uses an encrypted scratch directory. The first two commands create an encrypted Lite database and export it as an encrypted portable archive. The recovery operator can restore the archive into a new database using the archive keyring and a fresh destination keyring.
 
@@ -548,8 +557,15 @@ were retired. Missing or incorrect credentials, stale authorization revisions
 and a damaged final frame left the destination empty across a cold reopen.
 [Embedded recovery test](../py/packages/embedded/tests/test_protected_archives.py)
 
-Named enrollment inside a single Lite file, migration of ordinary tables into
-managed tables, cluster enrollment and pgwire access remain open.
+Named enrollment inside a single Lite file and migration of ordinary tables into
+managed tables remain open. To support managed tables through pgwire, the server
+must record the policy with the SQL catalog’s assigned table ID and physical
+name, then authenticate the storage owner’s enrollment before its CREATE receipt
+reports the table ready. Recovery must resume the same enrollment after an
+interruption. At statement admission, the server must bind its authenticated
+principal and current role memberships to that table, policy generation and
+catalog epoch. Standalone and cluster servers currently reject managed CREATE
+before publication. [Server SQL catalog](pkg/antfly/src/api/sql/catalog/catalog.zig) · [SQL role authorization](pkg/antfly/src/api/sql/execution/authorization_runtime.zig)
 
 #### Upgrading databases with a previously ignored declaration
 

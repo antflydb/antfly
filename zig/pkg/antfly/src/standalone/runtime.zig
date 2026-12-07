@@ -157,6 +157,7 @@ const CliConfig = struct {
     storage_engine: ?antfly.common.config.StorageEngine = null,
     storage_path: ?[]const u8 = null,
     storage_fsync: ?bool = null,
+    lite_file_keyring: ?[]const u8 = null,
     replica_root_dir: ?[]const u8 = null,
     replica_catalog_path: ?[]const u8 = null,
     snapshot_root_dir: ?[]const u8 = null,
@@ -7417,6 +7418,7 @@ pub fn runFromIterator(
     else
         null;
     const lite_fsync = cli.storage_fsync orelse if (loaded_config) |*cfg| cfg.storage.lite_fsync else true;
+    const lite_file_keyring = cli.lite_file_keyring orelse if (loaded_config) |*cfg| cfg.storage.lite_file_keyring else null;
     try validateEffectiveStandaloneStorage(cli, storage_engine, lite_path, if (loaded_config) |*cfg| cfg else null);
     if (loaded_config) |*cfg| cfg.deployment_mode = .standalone;
 
@@ -7474,6 +7476,7 @@ pub fn runFromIterator(
                 .auth_storage_path = .fromSlice(if (auth_enabled) resolved.auth_store_root_dir else ""),
             },
             .memory_limit_bytes = process_memory_limit_bytes,
+            .lite_file_keyring = .fromSlice(lite_file_keyring orelse ""),
         });
         try storage_kernel_context.configureRemoteContent(remote_content);
         try storage_kernel_context.configureSecrets(&secret_store);
@@ -7503,11 +7506,16 @@ pub fn runFromIterator(
     defer inference_lane_lease.release();
     const inference_io = inference_lane_lease.io();
     var lite_backend: ?LegacyLiteHandle = null;
+    var legacy_keyring: if (control_only_storage_sources) void else @import("antfly_local_sources").common_secret_keyring.Keyring = undefined;
     if (comptime !control_only_storage_sources) {
+        if (lite_file_keyring) |path| {
+            legacy_keyring = .{ .alloc = alloc, .io = setup_io.io(), .path = path };
+            try legacy_keyring.validate();
+        }
         if (lite_path) |path| lite_backend = try antfly.lite.backend.Handle.openOrCreate(
             alloc,
             path,
-            .{ .no_sync = !lite_fsync },
+            .{ .no_sync = !lite_fsync, .file_key_provider = if (lite_file_keyring != null) legacy_keyring.provider() else null },
         );
     }
     defer if (comptime !control_only_storage_sources) if (lite_backend) |*backend| backend.deinit();
@@ -8650,10 +8658,12 @@ fn validateEffectiveStandaloneStorage(
     loaded_config: ?*const antfly.common.config.Config,
 ) !void {
     if (storage_engine == .object) return error.UnsupportedStandaloneStorageEngine;
+    const keyring = cli.lite_file_keyring orelse if (loaded_config) |cfg| cfg.storage.lite_file_keyring else null;
     if (storage_engine != .lite) {
-        if (cli.storage_path != null or cli.storage_fsync != null) return error.InvalidArguments;
+        if (cli.storage_path != null or cli.storage_fsync != null or keyring != null) return error.InvalidArguments;
         return;
     }
+    if (keyring) |key_path| if (key_path.len == 0 or key_path.len > std.fs.max_path_bytes or std.mem.indexOfScalar(u8, key_path, 0) != null) return error.InvalidArguments;
     const path = lite_path orelse return error.MissingLiteStoragePath;
     if (!std.mem.endsWith(u8, path, ".aflite")) return error.InvalidLiteStoragePath;
     if (loaded_config) |cfg| {
@@ -9937,6 +9947,11 @@ fn parseCli(alloc: std.mem.Allocator, args: *std.process.Args.Iterator) !CliConf
         }
         if (std.mem.startsWith(u8, arg, "--storage-path=")) {
             cfg.storage_path = arg["--storage-path=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--file-keyring") or std.mem.startsWith(u8, arg, "--file-keyring=")) {
+            if (cfg.lite_file_keyring != null) return error.InvalidArguments;
+            cfg.lite_file_keyring = if (std.mem.eql(u8, arg, "--file-keyring")) args.next() orelse return error.InvalidArguments else arg["--file-keyring=".len..];
             continue;
         }
         if (std.mem.eql(u8, arg, "--fsync")) {
@@ -11672,6 +11687,7 @@ fn printUsage() void {
         \\  --data-dir <path>                     Local Antfly data directory root
         \\  --storage-engine lite                 Use the single-file Lite engine
         \\  --storage-path <path.aflite>          Lite database path (required with Lite)
+        \\  --file-keyring <file>                 Wrapping keyring for the encrypted Lite database
         \\  --fsync <true|false>                  Lite commit durability (default: true)
         \\  --replica-root-dir <path>             Replica root directory
         \\  --replica-catalog-path <path>         Replica catalog file path
@@ -12103,6 +12119,13 @@ test "standalone Lite adoption preserves deterministic embedded document identit
 test "standalone validates effective Lite CLI and config settings" {
     const lite_cli = CliConfig{ .storage_engine = .lite, .storage_path = "data.aflite" };
     try validateEffectiveStandaloneStorage(lite_cli, .lite, "data.aflite", null);
+    try std.testing.expectError(error.InvalidArguments, validateEffectiveStandaloneStorage(.{ .lite_file_keyring = "" }, .lite, "data.aflite", null));
+    try std.testing.expectError(error.InvalidArguments, validateEffectiveStandaloneStorage(.{ .lite_file_keyring = "keys.json" }, .local, null, null));
+    var encrypted = try antfly.common.config.Config.parseFromSlice(std.testing.allocator,
+        \\{"deployment_mode":"standalone","storage":{"engine":"lite","lite":{"path":"data.aflite","file_keyring":"keys.json"}}}
+    );
+    defer encrypted.deinit();
+    try std.testing.expectError(error.InvalidArguments, validateEffectiveStandaloneStorage(.{ .storage_engine = .local }, .local, null, &encrypted));
     try std.testing.expectError(
         error.InvalidLiteStoragePath,
         validateEffectiveStandaloneStorage(lite_cli, .lite, "data.db", null),

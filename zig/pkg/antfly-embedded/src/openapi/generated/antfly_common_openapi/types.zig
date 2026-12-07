@@ -1934,11 +1934,14 @@ pub const LiteStorageConfig = struct {
     path: []const u8,
     /// Synchronize committed Lite state before acknowledging it.
     fsync: ?bool = null,
+    /// Trusted path to the wrapping keyring for the encrypted Lite file.
+    file_keyring: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "path", "path", false },
         .{ "fsync", "fsync", true },
+        .{ "file_keyring", "file_keyring", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1955,6 +1958,10 @@ pub const LiteStorageConfig = struct {
         try jw.write(self.path);
         if (self.fsync) |value| {
             try jw.objectField("fsync");
+            try jw.write(value);
+        }
+        if (self.file_keyring) |value| {
+            try jw.objectField("file_keyring");
             try jw.write(value);
         }
         try jw.endObject();

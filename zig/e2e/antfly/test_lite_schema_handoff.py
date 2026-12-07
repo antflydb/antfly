@@ -17,19 +17,160 @@
 
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import os
+import secrets
 import shutil
 import struct
 import subprocess
 import zlib
 from pathlib import Path
 
-import requests
+import conftest as harness
 import pytest
+import requests
 from conftest import DEFAULT_ANTFLY_BIN, StandaloneAntflyServer, resolve_binary_path
 from helpers import wait_until
 from port_reservations import LoopbackPortReservations
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_standalone_lite_file_encryption_through_pgwire(tmp_path, monkeypatch):
+    psycopg = pytest.importorskip("psycopg")
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    keyring = tmp_path / "file-keys.json"
+    wrong_keyring = tmp_path / "wrong-file-keys.json"
+    for path in (keyring, wrong_keyring):
+        path.write_text(
+            json.dumps(
+                {
+                    "active": "disk",
+                    "keys": [{"id": "disk", "key": secrets.token_hex(32)}],
+                }
+            )
+        )
+        path.chmod(0o600)
+    file = tmp_path / "service.aflite"
+    document, row = (secrets.token_hex(32) for _ in range(2))
+    make_config = harness._write_remote_content_e2e_config
+    use_cli_keyring = False
+
+    def config(root, **kwargs):
+        path = make_config(root, **kwargs)
+        settings = json.loads(path.read_text())
+        settings.update(
+            deployment_mode="standalone",
+            disable_shard_alloc=True,
+            storage={
+                "engine": "lite",
+                "lite": {"path": str(file)},
+            },
+        )
+        if not use_cli_keyring:
+            settings["storage"]["lite"]["file_keyring"] = str(keyring)
+        path.write_text(json.dumps(settings))
+        return path
+
+    monkeypatch.setattr(harness, "_write_remote_content_e2e_config", config)
+    server = StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+    connection = dict(
+        host=server.host,
+        port=server.pgwire_port,
+        dbname="default",
+        user=auth[0],
+        password=auth[1],
+        autocommit=True,
+        sslmode="disable",
+    )
+    failed = True
+    try:
+        with psycopg.connect(**connection) as pg:
+            pg.execute(
+                "CREATE TABLE visits(id BIGINT PRIMARY KEY, notes TEXT NOT NULL)"
+            )
+            pg.execute("INSERT INTO visits VALUES (1, %s)", (row,))
+        url = server.api_url + "/tables/patients"
+        requests.post(
+            url, json={"num_shards": 1}, auth=auth, timeout=30
+        ).raise_for_status()
+        requests.post(
+            url + "/batch",
+            json={"inserts": {"p1": {"note": document}}, "sync_level": "write"},
+            auth=auth,
+            timeout=30,
+        ).raise_for_status()
+        use_cli_keyring = True
+        command = harness._standalone_stateful_command
+        monkeypatch.setattr(
+            harness,
+            "_standalone_stateful_command",
+            lambda *args, **kwargs: [
+                *command(*args, **kwargs),
+                "--file-keyring",
+                str(keyring),
+            ],
+        )
+        server.restart()
+        with psycopg.connect(**connection) as pg:
+            assert pg.execute("SELECT notes FROM visits WHERE id=1").fetchone() == (
+                row,
+            )
+        response = requests.get(url + "/documents/p1", auth=auth, timeout=30)
+        response.raise_for_status()
+        assert document in response.text
+        failed = False
+    finally:
+        server.stop(test_failed=failed)
+
+    stored = file.read_bytes()
+    assert (
+        file.stat().st_size
+        and document.encode() not in stored
+        and row.encode() not in stored
+    )
+    subprocess.run(
+        [binary, "lite", "--file-keyring", keyring, "check", file],
+        check=True,
+        capture_output=True,
+        timeout=45,
+    )
+    plain = tmp_path / "plain.aflite"
+    subprocess.run(
+        [binary, "lite", "init", plain], check=True, capture_output=True, timeout=45
+    )
+    data_dir = tmp_path / "bad-restart"
+    data_dir.mkdir()
+    for target, flags in (
+        (file, []),
+        (file, ["--file-keyring", wrong_keyring]),
+        (plain, ["--file-keyring", keyring]),
+    ):
+        digest = hashlib.sha256(target.read_bytes()).digest()
+        refused = subprocess.run(
+            [
+                binary,
+                "standalone",
+                "--storage-engine",
+                "lite",
+                "--storage-path",
+                target,
+                "--data-dir",
+                data_dir,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--health",
+                "false",
+                *flags,
+            ],
+            capture_output=True,
+            timeout=45,
+        )
+        assert refused.returncode != 0, refused.stdout
+        assert hashlib.sha256(target.read_bytes()).digest() == digest
 
 
 def write_pre_enrollment_lite(binary: str, directory: Path) -> Path:
