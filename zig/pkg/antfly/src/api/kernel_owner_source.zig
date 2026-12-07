@@ -4817,6 +4817,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return if (applied_only) error.StorageReadTemporarilyUnavailable else error.TableNotFound;
         };
         errdefer projection.deinit(alloc);
+        if (projection.table_storage) |settings| try settings.requireServerPrimaryAvailable();
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
         return .{
             .catalog_observation = projection.catalog_observation,
@@ -9016,6 +9017,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         residency: Residency,
         controls: ReadControls,
     ) !Lease {
+        if (raw_descriptor.table_storage) |settings| try settings.requireServerPrimaryAvailable();
         var descriptor = raw_descriptor;
         descriptor.indexes_json = physical.bytes;
 

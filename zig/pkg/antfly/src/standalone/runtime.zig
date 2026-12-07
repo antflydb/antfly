@@ -867,6 +867,7 @@ const LocalStandaloneMetadata = struct {
         committed: bool = false,
 
         fn upsertTable(self: *CatalogMutation, metadata: *LocalStandaloneMetadata, table: antfly.metadata.TableRecord) !void {
+            try table.storage.requireServerPrimaryAvailable();
             if (try antfly.metadata.table_manager.indexSetDeclaresDag(metadata.alloc, table.indexes_json)) return error.UnsupportedCreateTableRequest;
             if (metadata.lifecycle_store) |store| {
                 if (!try store.resolverProjectionValid(metadata.alloc, group_ids.main_metadata_group_id, table)) return error.ResolverCurationConflict;
@@ -5145,6 +5146,7 @@ const LocalStandaloneMetadata = struct {
         var parsed = try std.json.parseFromSlice(CatalogCreate, self.alloc, record.payload, .{ .allocate = .alloc_always });
         defer parsed.deinit();
         const value = parsed.value;
+        try value.table.storage.requireServerPrimaryAvailable();
         if ((value.schema_version != 3 and value.schema_version != 4) or (value.ranges.len == 0 and value.table.storage.engine != .object) or
             (value.schema_version == 3 and value.binding != null)) return error.InvalidHACatalogRecord;
         if (value.binding) |binding| {
@@ -12018,6 +12020,8 @@ test "standalone table storage defaults persist without migrating legacy tables"
         try std.testing.expectEqual(.primary_lsm, legacy.value.storage.dense_embeddings);
         try LocalStandaloneMetadata.createTable(&metadata, alloc, "new", .{});
         try LocalStandaloneMetadata.createTable(&metadata, alloc, "opt_out", .{ .storage = .{ .dense_embeddings = .primary_lsm } });
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, LocalStandaloneMetadata.createTable(&metadata, alloc, "managed", .{ .storage = .{ .primary_key_policy_id = .{ .bytes = @splat(1) } } }));
+        try std.testing.expect(metadata.findTableByNameLocked("managed") == null);
         try LocalStandaloneMetadata.createTable(&metadata, alloc, "multiple_shards", .{ .num_shards = 2 });
         const scoped = try metadata.statusSource().systemCatalog(alloc, .{}, .{ .mutate = .{
             .mutation = .{ .action = .create, .kind = .table, .name = "scoped" },

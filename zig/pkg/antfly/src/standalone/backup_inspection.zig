@@ -51,6 +51,7 @@ fn inspectStandalone(alloc: std.mem.Allocator, backend: *backend_mod.Handle, sto
         try stores.options.cancellation.check();
         // A mixed-engine table or active physical migration cannot be fully
         // inspected from this file alone. No partial compatible verdicts.
+        try table.storage.requireServerPrimaryAvailable();
         if (table.storage.engine != .local or table.storage_migration != null or table.lake_index_catalog_json.len != 0) return error.UnsupportedLiteInspectionLayout;
         var count: usize = 0;
         for (projection.ranges) |range| {

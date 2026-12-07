@@ -4079,6 +4079,7 @@ pub const MetadataHttpServer = struct {
         self.tableOperations().create(ctx.allocator, request_context, table_name, request) catch |err| switch (err) {
             error.TableAlreadyExists => return ctx.status(409).text("table already exists"),
             error.InvalidCreateTableRequest, error.UnsupportedCreateTableRequest, error.InvalidArgument => return ctx.status(400).text("invalid create table request"),
+            error.ManagedPrimaryKeyPolicyUnavailable => return ctx.status(501).text("managed primary key policies are unavailable on this server"),
             error.ObjectTablePlacementUnsupported => return ctx.status(400).text("object tables do not accept num_shards or replication sources"),
             error.ExternalTableReplicationSourcesUnsupported => return ctx.status(400).text(tables_api.external_table_replication_sources_error_message),
             error.InvalidTableStorageSettings, error.VectorStoreRequiresLocalSingleShardTable => return ctx.status(400).text("vector_store requires a fresh local single-shard standalone table without replication"),

@@ -141,6 +141,7 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
     }
     var table = try std.json.parseFromSlice(antfly.metadata.TableRecord, alloc, table_json, .{ .ignore_unknown_fields = true });
     defer table.deinit();
+    try table.value.storage.requireServerPrimaryAvailable();
     if (table.value.desired_replica_count != 1 or table.value.min_ranges != 1 or
         table.value.read_schema_json.len != 0 or table.value.restore_backup_id.len != 0) return error.VectorStoreRequiresLocalSingleShardTable;
     var replication = try std.json.parseFromSlice(std.json.Value, alloc, table.value.replication_sources_json, .{});

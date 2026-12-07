@@ -48852,6 +48852,7 @@ pub const RaftApplyStore = struct {
         native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
         policy_publication: ?sql_policies.Publication,
     ) !?PreparedTableRecordWrite {
+        try input_record.storage.requireServerPrimaryAvailable();
         if (try scope_retirement.member(txn, group_id, .table, input_record.table_id) != null) return error.TableTransitionActive;
         var resolver_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer resolver_arena.deinit();
@@ -57755,6 +57756,8 @@ fn borrowTableProjection(encoded: []const u8, mode: TableProjectionMode) !Borrow
     // framed fields to validate the encoding, but copy only query-owned data.
     if (count != 5 and count != 6 and count != 8) return error.InvalidMetadataTransitionEncoding;
     if (materialized_view_id == table_id) return error.InvalidMetadataTransitionEncoding;
+    // Serving projections do not transport the key policy to the owner.
+    try storage.requireServerPrimaryAvailable();
     return .{ .sql_persistence = sql_persistence, .sql_native_indexes_json = sql_native_indexes_json, .raw_indexes_json = fields[if (count == 5) 2 else 3], .sql_materialized_view_id = materialized_view_id, .restore_pending = count == 8 and fields[6].len != 0, .table_id = table_id, .name = name, .schema_reader_requirements = reader_requirements, .full_text_read_index = full_text_read_index, .query_definition = if (mode != .identity) system_catalog.QueryDefinition{
         .sql_persistence = sql_persistence,
         .full_text_read_index = if (mode == .query) full_text_read_index else null,
@@ -59441,7 +59444,7 @@ fn appendTableRecord(
     }
     if (record.requiresStorageMetadataExtension()) {
         try appendInt(alloc, out, u32, table_storage_metadata_magic);
-        const version: u16 = if (record.sql_persistence != null) 6 else if (record.sql_materialized_view_id != null) 5 else if (record.full_text_read_index != null) 4 else if (record.schema_reader_requirements != null) 3 else if (record.storage.engine == .object) 2 else table_storage_metadata_version;
+        const version: u16 = if (record.storage.primary_key_policy_id != null) 7 else if (record.sql_persistence != null) 6 else if (record.sql_materialized_view_id != null) 5 else if (record.full_text_read_index != null) 4 else if (record.schema_reader_requirements != null) 3 else if (record.storage.engine == .object) 2 else table_storage_metadata_version;
         try appendInt(alloc, out, u16, version);
         if (version >= 2)
             try out.append(alloc, if (record.storage.engine == .object) 1 else 0);
@@ -59483,7 +59486,9 @@ fn appendTableRecord(
             if (id == 0 or id == record.table_id) return error.InvalidMetadataTransitionEncoding;
             try appendInt(alloc, out, u64, id);
         }
+        if (version >= 7) try out.append(alloc, @intFromBool(record.sql_persistence != null));
         if (record.sql_persistence) |descriptor| try @import("antfly_local_sources").common_topology_records.RelationPersistenceCodec.append(alloc, out, descriptor);
+        if (record.storage.primary_key_policy_id) |id| try out.appendSlice(alloc, &id.bytes);
     }
     if (materialize_query_projection) {
         if (try @import("antfly_local_sources").api_index_metadata.aliases.queryProjectionIfNeeded(alloc, record.indexes_json)) |projection| {
@@ -59967,7 +59972,7 @@ fn readTableStorageExtension(encoded: []const u8, pos: *usize) !BorrowedTableSto
     if (encoded.len - pos.* >= 4 and std.mem.readInt(u32, encoded[pos.*..][0..4], .little) == 0x31514149) return result;
     if (try readInt(encoded, pos, u32) != table_storage_metadata_magic) return error.InvalidMetadataTransitionEncoding;
     const version = try readInt(encoded, pos, u16);
-    if (version != table_storage_metadata_version and version != 2 and version != 3 and version != 4 and version != 5 and version != 6) return error.InvalidMetadataTransitionEncoding;
+    if (version != table_storage_metadata_version and version != 2 and version != 3 and version != 4 and version != 5 and version != 6 and version != 7) return error.InvalidMetadataTransitionEncoding;
     if (version >= 2) {
         const engine = try readInt(encoded, pos, u8);
         if (engine > 1 or (version == 2 and engine != 1)) return error.InvalidMetadataTransitionEncoding;
@@ -60039,8 +60044,19 @@ fn readTableStorageExtension(encoded: []const u8, pos: *usize) !BorrowedTableSto
         result.sql_materialized_view_id = try readInt(encoded, pos, u64);
         if (result.sql_materialized_view_id.? == 0) return error.InvalidMetadataTransitionEncoding;
     }
-    if (version >= 6) result.sql_persistence = @import("antfly_local_sources").common_topology_records.RelationPersistenceCodec.read(encoded, pos) catch return error.InvalidMetadataTransitionEncoding;
-    if ((pos.* != encoded.len and (encoded.len - pos.* < 4 or std.mem.readInt(u32, encoded[pos.*..][0..4], .little) != 0x31514149)) or (result.storage.engine == .local and result.storage.dense_embeddings == .primary_lsm and result.migration == null and result.schema_reader_requirements == null and result.full_text_read_index == null and result.sql_materialized_view_id == null and result.sql_persistence == null)) return error.InvalidMetadataTransitionEncoding;
+    const has_persistence = if (version == 7) switch (try readInt(encoded, pos, u8)) {
+        0 => false,
+        1 => true,
+        else => return error.InvalidMetadataTransitionEncoding,
+    } else version == 6;
+    if (has_persistence) result.sql_persistence = @import("antfly_local_sources").common_topology_records.RelationPersistenceCodec.read(encoded, pos) catch return error.InvalidMetadataTransitionEncoding;
+    if (version == 7) {
+        const width = @sizeOf(@import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId);
+        if (encoded.len - pos.* < width) return error.InvalidMetadataTransitionEncoding;
+        result.storage.primary_key_policy_id = .{ .bytes = encoded[pos.*..][0..width].* };
+        pos.* += width;
+    }
+    if ((pos.* != encoded.len and (encoded.len - pos.* < 4 or std.mem.readInt(u32, encoded[pos.*..][0..4], .little) != 0x31514149)) or (result.storage.primary_key_policy_id == null and result.storage.engine == .local and result.storage.dense_embeddings == .primary_lsm and result.migration == null and result.schema_reader_requirements == null and result.full_text_read_index == null and result.sql_materialized_view_id == null and result.sql_persistence == null)) return error.InvalidMetadataTransitionEncoding;
     if (result.storage.engine == .object and (result.storage.dense_embeddings != .primary_lsm or result.migration != null)) return error.InvalidMetadataTransitionEncoding;
     if (result.sql_persistence != null and (result.storage.engine != .local or result.storage.dense_embeddings != .primary_lsm or result.migration != null)) return error.InvalidMetadataTransitionEncoding;
     return result;
@@ -67639,6 +67655,37 @@ test "system catalog schema reader table requirements preserve canonical frames 
     const canonical_legacy = try encodeTableRecord(a, decoded_legacy);
     defer a.free(canonical_legacy);
     try std.testing.expectEqualSlices(u8, legacy_bytes, canonical_legacy);
+}
+
+test "metadata.table storage extension preserves a managed primary key policy and rejects partial records" {
+    const a = std.testing.allocator;
+    const plain: metadata.TableRecord = .{ .table_id = 13, .name = "orders" };
+    var managed = plain;
+    managed.storage.primary_key_policy_id = try @import("antfly_local_sources").common_table_storage.PrimaryKeyPolicyId.parse("00112233445566778899aabbccddeeff");
+    try std.testing.expect(managed.requiresStorageMetadataExtension());
+    const encoded = try encodeTableRecord(a, managed);
+    defer a.free(encoded);
+    const extension = std.mem.indexOf(u8, encoded, "ATS1").?;
+    try std.testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, encoded[extension + 4 ..][0..2], .little));
+    const restored = try decodeTableRecord(a, encoded);
+    defer metadata_table_manager.freeTable(a, restored);
+    try std.testing.expect(metadata_table_manager.tableDefinitionsEqual(managed, restored));
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, decodeTableIdentity(a, encoded));
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, decodeTableQueryProjection(a, encoded, true));
+    try std.testing.expect(!metadata_table_manager.tableDefinitionsEqual(plain, restored));
+    const records = @import("antfly_local_sources").common_topology_records;
+    try std.testing.expect(!std.meta.eql(records.tableStorageBinding(plain), records.tableStorageBinding(restored)));
+    try std.testing.expect(!std.meta.eql(metadata_table_manager.tableDefinitionFingerprint(plain), metadata_table_manager.tableDefinitionFingerprint(restored)));
+    try std.testing.expectError(error.ImmutableTableStorageSettings, metadata_table_manager.validateObjectTableMutation(a, managed, plain));
+    try std.testing.expectError(error.ImmutableTableStorageSettings, metadata_table_manager.validateObjectTableMutation(a, plain, managed));
+    for (0..16) |i| {
+        const truncated = encoded[0 .. encoded.len - 16 + i];
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableRecord(a, truncated));
+        try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableIdentity(a, truncated));
+    }
+    // Substituting an earlier version must not let an older layout swallow the id.
+    encoded[extension + 4] = 6;
+    try std.testing.expectError(error.InvalidMetadataTransitionEncoding, decodeTableRecord(a, encoded));
 }
 
 test "metadata.table storage extension preserves ownership migration and legacy bytes" {

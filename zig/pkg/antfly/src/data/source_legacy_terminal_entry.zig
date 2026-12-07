@@ -36,7 +36,7 @@ pub const Entry = struct {
         const owner = self.storage_owner;
         if (owner.identity.table_id == 0 or owner.identity.shard_id == 0 or owner.identity.range_id == 0 or owner.schema_json.len > 1024 * 1024 or owner.indexes_json.len > 1024 * 1024) return error.InvalidReplicatedBatch;
         if (owner.restore != null or owner.restore_bootstrap_json.len != 0 or owner.initial_child_bootstrap_json.len != 0 or owner.restore_cancel_recovery or owner.restore_ha_replay) return error.InvalidReplicatedBatch;
-        if (owner.table_storage) |storage| if (storage.engine != .local) return error.InvalidReplicatedBatch;
+        try owner.requireRaftLocalPrimary();
         if (owner.initial_range) |range| if (range.start.len > 64 * 1024 or range.end.len > 64 * 1024) return error.InvalidReplicatedBatch;
         try self.source_owner.validate();
         try self.source_legacy_terminal.validate();

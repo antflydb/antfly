@@ -984,6 +984,7 @@ test "system catalog table create preparation owns one validated request across 
     try std.testing.expectError(error.InvalidCatalogMutation, prepareCreateRequest(alloc, .{ .mutation = .{ .kind = .table, .action = .create, .name = "items" } }));
     try std.testing.expectError(error.InvalidCatalogMutation, prepareCreateRequest(alloc, .{ .mutation = .{ .kind = .table, .action = .drop, .name = "items" }, .create_table_json = "{}" }));
     try std.testing.expectError(error.InvalidCreateTableRequest, prepareCreateRequest(alloc, .{ .mutation = .{ .kind = .table, .action = .create, .name = "items" }, .create_table_json = "{\"num_shards\":0}" }));
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, prepareCreateRequest(alloc, .{ .mutation = .{ .kind = .table, .action = .create, .name = "items" }, .create_table_json = "{\"storage\":{\"primary_key_policy_id\":\"00112233445566778899aabbccddeeff\"}}" }));
 }
 
 pub fn mutate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: Request) ![]u8 {
@@ -3522,6 +3523,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
 /// Publish the restored physical incarnation and its logical binding together.
 /// Job retries are accepted only when both projections match exactly.
 pub fn restore(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, target: domain.Target, table: table_manager.TableRecord, source_ranges: []const table_manager.RangeRecord) !void {
+    try table.storage.requireServerPrimaryAvailable();
     const readiness = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.restoreAdmissionDecoderVersion(source_ranges, protocol.system_catalog_version));
     svc.lockCatalogMutation();
     defer svc.unlockCatalogMutation();

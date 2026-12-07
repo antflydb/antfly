@@ -2363,6 +2363,8 @@ fn buildTableStatusWithRanges(
     ranges: []const *const metadata_table_manager.RangeRecord,
     definition: ?*const DefinitionCache.Entry,
 ) !metadata_openapi.TableStatus {
+    // The public status schema cannot describe a protected primary until server admission ships.
+    try table.storage.requireServerPrimaryAvailable();
     var shards = std.json.ArrayHashMap(metadata_openapi.ShardConfig){};
     for (ranges) |range_ref| {
         const key = try std.fmt.allocPrint(alloc, "{d}", .{range_ref.group_id});

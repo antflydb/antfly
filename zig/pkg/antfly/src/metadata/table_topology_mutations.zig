@@ -223,6 +223,7 @@ pub fn restore(
     ranges: []const metadata_table_manager.RangeRecord,
 ) !void {
     try request.ensureActive();
+    try table.storage.requireServerPrimaryAvailable();
     if (table.table_id == 0 or table.name.len == 0 or
         ranges.len == 0 or ranges.len > topology_protocol.max_initial_ranges or
         ranges.len != @as(usize, table.min_ranges))

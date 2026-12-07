@@ -1179,6 +1179,7 @@ fn preflightProjectedPlacementWithContextImpl(service: anytype, request: api_ope
 }
 
 fn preflightTableRecordWithContextImpl(service: anytype, request: api_operation.RequestContext, table: metadata_table_manager.TableRecord) !void {
+    try table.storage.requireServerPrimaryAvailable();
     if (comptime @TypeOf(service.*) == MetadataService or @TypeOf(service.*) == MetadataHttpService) {
         try service.ensureLinearizableReadWithContext(request);
         const store = service.projectedStore() orelse return error.MissingMetadataStore;
@@ -3944,6 +3945,7 @@ const CatalogTopologyFeatures = struct {
 // Table features compose: adding a lower-floor feature must never mask a
 // higher decoder requirement, including the prior definition in a CAS.
 fn tableDecoderVersion(a: std.mem.Allocator, table: anytype) !u16 {
+    try table.storage.requireServerPrimaryAvailable();
     var required: u16 = 0;
     required = @max(required, try metadata_topology_protocol.indexAliasDecoderVersion(a, table.indexes_json, false));
     if (table.storage.engine == .object) required = @max(required, metadata_topology_protocol.object_table_engine_version);

@@ -4272,6 +4272,7 @@ pub const DB = struct {
             // options until a runtime has adopted them so partial opens have
             // exactly one cleanup owner.
             errdefer if (opts.enrichment) |*cfg| deinitOwnedEnrichmentConfig(alloc, cfg);
+            if (opts.table_storage) |settings| try settings.requireServerPrimaryAvailable();
             if (opts.sql_persistence) |descriptor| {
                 const context = opts.sql_persistence_context orelse return error.InvalidSqlRelationPersistence;
                 if (opts.identity_namespace == null) return error.InvalidSqlRelationPersistence;
@@ -5166,6 +5167,7 @@ pub const DB = struct {
         if (raw) |value| {
             var parsed = try std.json.parseFromSlice(table_storage_mod.Settings, self.alloc, value, .{});
             defer parsed.deinit();
+            try parsed.value.requireServerPrimaryAvailable();
             if (requested) |settings| {
                 if (settings.dense_embeddings != parsed.value.dense_embeddings) {
                     // Only this table's durable ownership publication can
@@ -5763,6 +5765,7 @@ pub const DB = struct {
     /// cannot be changed, and populated roots require an explicit migration.
     pub fn configureTableStorage(self: *DB, settings: table_storage_mod.Settings) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("configureTableStorage", .{ self, settings });
+        try settings.requireServerPrimaryAvailable();
         if (settings.engine != .local) return error.ObjectStorageRequiresHostedTable;
         lockApply(self);
         defer self.core.unlockApply();
@@ -5774,6 +5777,7 @@ pub const DB = struct {
         if (raw) |value| {
             var parsed = try std.json.parseFromSlice(table_storage_mod.Settings, self.alloc, value, .{});
             defer parsed.deinit();
+            try parsed.value.requireServerPrimaryAvailable();
             if (parsed.value.dense_embeddings != settings.dense_embeddings) return error.ImmutableTableStorageSettings;
             return;
         }
@@ -101611,6 +101615,26 @@ test "db directory encryption splits primary data under an independent child key
         try std.testing.expectEqualStrings(if (right) "{\"side\":\"right\"}" else "{\"side\":\"left\"}", row);
         try std.testing.expect((try db.get(a, if (right) "doc:a" else "doc:z")) == null);
     }
+}
+
+test "db managed primary key policy rejects unresolved creation and persisted settings" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("managed-policy");
+    defer dir.cleanup();
+    const options: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false };
+    var managed = options;
+    managed.table_storage = .{ .primary_key_policy_id = .{ .bytes = @splat(1) } };
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, DB.open(a, dir.path(), managed));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, dir.path(), .{}));
+    {
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, db.configureTableStorage(managed.table_storage.?));
+        const encoded = try std.json.Stringify.valueAlloc(a, managed.table_storage.?, .{});
+        defer a.free(encoded);
+        try db.core.store.put(&internal_keys.table_storage_settings_key, encoded);
+    }
+    try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, DB.open(a, dir.path(), options));
 }
 
 test "db managed directory key splits with a durable independent child identity" {

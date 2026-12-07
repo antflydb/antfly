@@ -144,6 +144,7 @@ fn encodeWithStorageOwnerDescriptorOwned(
     req: db_mod.types.BatchRequest,
     descriptor: ?descriptor_contract.Descriptor,
 ) ![]u8 {
+    if (descriptor) |owner| if (owner.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     if (internal_batch_forwarding.graphTransactionProtocol(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
@@ -186,6 +187,7 @@ fn cloneStorageOwnerDescriptor(
     alloc: std.mem.Allocator,
     descriptor: descriptor_contract.Descriptor,
 ) !OwnedStorageOwnerDescriptor {
+    if (descriptor.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     const schema_json = try alloc.dupe(u8, descriptor.schema_json);
     errdefer alloc.free(schema_json);
     const indexes_json = try alloc.dupe(u8, descriptor.indexes_json);
@@ -789,6 +791,22 @@ fn consumerTests() type {
             try std.testing.expectEqual(db_mod.types.MergeSourceTransitionMutation.Kind.finalize, transition.kind);
             try std.testing.expectEqual(@as(u64, 40), transition.transition_id);
             try std.testing.expectEqual(@as(u64, 42), transition.receiver_group_id);
+        }
+
+        test "raft protocol barrier rejects a managed primary key policy before encoding row values" {
+            const descriptor: descriptor_contract.Descriptor = .{
+                .lsm_root_generation = 1,
+                .table_storage = .{ .primary_key_policy_id = .{ .bytes = @splat(1) } },
+                .identity = .{ .table_id = 7, .shard_id = 42, .range_id = 4200 },
+            };
+            try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, encodeWithStorageOwnerDescriptor(
+                std.testing.allocator,
+                "docs",
+                .{ .writes = &.{.{ .key = "private", .value = "private" }} },
+                descriptor,
+            ));
+            try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, descriptor.requireRaftLocalPrimary());
+            try std.testing.expectError(error.ManagedPrimaryKeyPolicyUnavailable, cloneStorageOwnerDescriptor(std.testing.allocator, descriptor));
         }
 
         test "raft batch round trips deterministic storage owner descriptor" {
