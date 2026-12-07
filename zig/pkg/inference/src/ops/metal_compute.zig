@@ -8957,7 +8957,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn groupedQ4RoutedPrefill(self: *MetalCompute, request: *const ops.RunMoeBlockRequest) !?CT {
-        if (request.total < 128 or request.total > 896 or request.hidden_size != 2816 or
+        if (request.total < 2 or request.total > 896 or request.hidden_size != 2816 or
             request.inter_size != 704 or request.num_experts != 128 or request.top_k != 8 or
             request.activation != .gelu_new) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;

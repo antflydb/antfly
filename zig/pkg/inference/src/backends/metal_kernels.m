@@ -57563,7 +57563,7 @@ int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, si
                                        void *input_handle, size_t input_offset, void *scale_handle,
                                        size_t scale_offset,
                                        void *out_handle, size_t out_offset) {
-    if (!antfly_metal_supports_grouped_q4_routed_prefill(runtime) || !runtime->active_frame_cb || rows < 128 || rows > 896 || !input_handle || !scale_handle ||
+    if (!antfly_metal_supports_grouped_q4_routed_prefill(runtime) || !runtime->active_frame_cb || rows < 2 || rows > 896 || !input_handle || !scale_handle ||
         !out_handle)
         return -1;
     id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle, scale = (__bridge id<MTLBuffer>)scale_handle;

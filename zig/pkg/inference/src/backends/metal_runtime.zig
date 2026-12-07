@@ -7137,7 +7137,7 @@ extern fn antfly_metal_grouped_q4_routed_ffn(runtime: *RawMetalDecodeRuntime, ro
 
 pub fn groupedQ4RoutedFfn(provider: anytype, projections: [3]PackedMoeLinearDescriptor, rows: usize, activation: ops.DecoderRuntimeActivationKind, input: MetalTensor, scale: MetalTensor) !MetalTensor {
     const runtime = provider.raw_decode_runtime orelse return error.A4bMetalRouteUnavailable;
-    if (rows < 128 or rows > 896 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
+    if (rows < 2 or rows > 896 or input.elemCount() != rows * 2816 or scale.elemCount() != 128)
         return error.A4bMetalRouteUnavailable;
     var slots: [3]usize = undefined;
     var dims: [3]usize = undefined;
