@@ -7611,10 +7611,12 @@ pub const Backend = struct {
         return self.localBlockCacheEnabled() and bytes <= self.options.local_block_cache_bytes and bytes <= self.options.local_block_cache_max_block_bytes;
     }
 
-    /// Called under the backend mutex. Fixed metadata records two misses before
-    /// promotion; one promoter owns the attempt and budget denials back off.
+    /// Reuse the first authenticated decode for a following point lookup.
+    /// Plain prefix blocks wait for a second miss. One promoter owns each
+    /// attempt and budget denials back off in both modes.
     pub fn beginLocalBlockPromotion(self: *Backend, path: []const u8, run_id: u64, offset: u64, len: u32, decoded_len: usize) bool {
         if (!self.localBlockCacheEligible(decoded_len)) return false;
+        const first_touch = self.protected_run_reads != null;
         const path_hash = std.hash.Wyhash.hash(0, path);
         const access = self.nextLocalCacheAccess();
         var victim: ?usize = null;
@@ -7627,15 +7629,15 @@ pub const Backend = struct {
                     return false;
                 }
                 heat.misses +|= 1;
-                if (heat.misses < 2) return false;
+                if (!first_touch and heat.misses < 2) return false;
                 heat.promoting = true;
                 return true;
             }
             if (!heat.promoting and (victim == null or !heat.valid or heat.access < self.local_block_heat[victim.?].access)) victim = i;
         }
         const slot = victim orelse return false;
-        self.local_block_heat[slot] = .{ .valid = true, .run_id = run_id, .path_hash = path_hash, .offset = offset, .len = len, .misses = 1, .access = access };
-        return false;
+        self.local_block_heat[slot] = .{ .valid = true, .run_id = run_id, .path_hash = path_hash, .offset = offset, .len = len, .misses = 1, .access = access, .promoting = first_touch };
+        return first_touch;
     }
 
     pub fn finishLocalBlockPromotion(self: *Backend, path: []const u8, run_id: u64, offset: u64, len: u32, admitted: bool) void {
@@ -27811,6 +27813,58 @@ test "lsm local byte budget evicts cache ownership but charges pinned payload un
     backend.close();
     open = false;
     try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.lsm_block_table_cache).used_bytes);
+}
+
+test "lsm encrypted point reads share the first decoded block within the cache budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const root = try temp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var protection = WalProtection.initForDirectory(io, &@splat(5), @splat(6));
+    defer protection.deinit();
+    const options: Options = .{ .wal_protection = &protection };
+    const key = "document:long-shared-prefix-for-compression:00";
+    const second = "document:long-shared-prefix-for-compression:01";
+    {
+        var writer = try Backend.open(a, root, options);
+        defer writer.close();
+        try writer.ingestSortedTableEntries(&.{
+            .{ .namespace_name = "docs", .key = key, .value = "first" },
+            .{ .namespace_name = "docs", .key = second, .value = "second" },
+        });
+    }
+    for ([_]bool{ false, true }) |deny_cache| {
+        var budgets = resource_manager_mod.Options.defaultBudgets();
+        if (deny_cache) budgets[@backingInt(resource_manager_mod.Slice.lsm_block_table_cache)] = .{ .hard_limit_bytes = 1 };
+        var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+        defer manager.deinit(a);
+        var opts = options;
+        opts.resource_manager = &manager;
+        var reader = try Backend.open(a, root, opts);
+        defer reader.close();
+        {
+            var transient = try runtime_mod.BoundReadTxn(Backend).open(&reader, .{ .name = "docs", .block_cache_admission = .transient });
+            defer transient.abort();
+            var scope = try transient.openReadScope(a);
+            defer scope.close();
+            try std.testing.expectEqualStrings("first", try scope.get(key));
+            try std.testing.expectEqual(@as(usize, 0), reader.run_block_cache.items.len);
+        }
+        var read = try runtime_mod.BoundReadTxn(Backend).open(&reader, .{ .name = "docs" });
+        defer read.abort();
+        var point = try read.openReadScope(a);
+        defer point.close();
+        try std.testing.expectEqualStrings("first", try point.get(key));
+        try std.testing.expectEqual(@intFromBool(!deny_cache), reader.run_block_cache.items.len);
+        const loads = reader.read_stats.table_block_loads.load(.monotonic);
+        try std.testing.expectEqualStrings("second", try point.get(second));
+        if (deny_cache) {
+            try std.testing.expect(reader.read_stats.table_block_loads.load(.monotonic) > loads);
+            try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.lsm_block_table_cache).used_bytes);
+        } else try std.testing.expectEqual(loads, reader.read_stats.table_block_loads.load(.monotonic));
+    }
 }
 
 test "lsm local denied cache admission keeps reads valid and backs off promotion" {

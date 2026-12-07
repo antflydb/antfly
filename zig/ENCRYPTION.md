@@ -650,6 +650,19 @@ and a seeded 512-byte value per document. The filesystem cache was warm and
 other builds were active. Reproduce with `--rows 2048 --value-bytes 512
 --lookups 64 --searches 128 --trials 5`. [Benchmark](../scripts/bench/directory_primary_encryption.py)
 
+A full-text query that returns a document first checks that its primary row
+is visible, then loads the row for the response. On encrypted directory runs,
+the first point read can now admit its authenticated block into the existing
+bounded LSM cache. Transient reads bypass admission and a denied cache
+reservation still permits the lookup. A paired benchmark reopened a single
+4,096-document directory in a fresh process for each library. It verified
+all 256 hits on each pass and checked the hashes of the segment, run and key
+files afterward. With the full inference and storage archives linked, the
+median first pass took 635 ms before the change and 521 ms after it. The
+repeat pass took 491 ms and 377 ms respectively. The five macOS ARM64 Debug
+trials alternated library order after warmup, with other builds on the host.
+[Paired search benchmark](../scripts/bench/directory_search_encryption.py)
+
 The Python SDK test uses a signed local AWS KMS endpoint to check the root
 and named table use different encryption contexts. It denies the writer key
 after mount, serves writes and reads, and exports a portable backup under an
