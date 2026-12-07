@@ -401,6 +401,16 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     durable_comparison.has_side_effects = true;
     b.step("shard-consensus-durable-bench", "Compare Raft and QuePaxa writes across durable voting processes").dependOn(&durable_comparison.step);
 
+    const native_row_comparison = b.addSystemCommand(&.{"python3"});
+    native_row_comparison.addFileArg(b.path("bench/consensus/native_row_comparison.py"));
+    native_row_comparison.addArtifactArg(replica_exe);
+    native_row_comparison.addArg("--raft");
+    native_row_comparison.addArtifactArg(raft_replica);
+    native_row_comparison.addPassthruArgs();
+    native_row_comparison.setCwd(b.path("."));
+    native_row_comparison.has_side_effects = true;
+    b.step("shard-consensus-native-row-bench", "Compare durable native inserts and updates").dependOn(&native_row_comparison.step);
+
     const wal_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/storage/wal_bench.zig"),
         .target = target,

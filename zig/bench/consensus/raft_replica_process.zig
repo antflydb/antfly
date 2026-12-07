@@ -9,6 +9,10 @@ const raft = antfly.raft;
 const group = 162;
 const members = [_]u64{ 11, 12, 13 };
 const a = std.heap.c_allocator;
+const document = @import("document_process.zig");
+const row_protocol = antfly.data.quepaxa_table.row_protocol;
+
+fn noDocumentFault(_: *anyopaque, _: document.Cut) !void {}
 
 fn descriptor(ptr: *anyopaque, record: raft.ReplicaRecord) !engine.runtime.ReplicaDescriptor {
     const fallback: *engine.core.MemoryStorage = @ptrCast(@alignCast(ptr));
@@ -28,6 +32,7 @@ const Node = struct {
     io: std.Io,
     host: *raft.ManagedHttpHost,
     store: *antfly.data.ApplyStore,
+    documents: ?*document.Documents = null,
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
 
@@ -114,6 +119,37 @@ const Node = struct {
             const state = self.host.owned_wal_replica_provider.?.stateForGroup(group).?;
             return out.print("{d} {d}\n", .{ index, try state.storage().term(index) });
         }
+        if (std.mem.eql(u8, operation, "native-row")) {
+            const documents = self.documents orelse return error.MissingTableMount;
+            const key = args.next() orelse return error.InvalidCommand;
+            const row = (try documents.rowByKey(key)) orelse return out.writeAll("null\n");
+            defer a.free(row);
+            return out.print("{s}\n", .{row});
+        }
+        if (std.mem.eql(u8, operation, "batch")) {
+            const documents = self.documents orelse return error.MissingTableMount;
+            const table = args.next() orelse return error.InvalidCommand;
+            if (!std.mem.eql(u8, table, documents.table)) return error.InvalidCommand;
+            var parsed = try antfly.public_api.batch.parseBatchRequest(a, args.rest());
+            defer parsed.deinit(a);
+            if (parsed.expected_versions.len != 0 or parsed.req.graph_writes.len != 0 or parsed.req.graph_deletes.len != 0)
+                return error.UnsupportedTableCommand;
+            var req = antfly.db.types.fromPublicMutation(parsed.req);
+            if (req.sync_level != .write) return error.UnsupportedTableCommand;
+            req.source_producer = .ordinary;
+            if (try self.store.raftBatchProtocolVersionForRequest(group) != row_protocol) {
+                const barrier = try std.json.Stringify.valueAlloc(a, .{ .table = table, .protocol_barrier = row_protocol, .batch = null }, .{});
+                defer a.free(barrier);
+                _ = try self.write(.applied, .{ .request_id = 0, .bytes = barrier });
+            }
+            const timestamp: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.io).nanoseconds));
+            var proposal = try antfly.data.runtime.DataServer.raftBatchRequestForActiveProtocol(req, row_protocol, timestamp);
+            proposal.document_version_scheme = req.admittedDocumentVersionScheme(true);
+            const encoded = try antfly.data.runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, timestamp, null);
+            defer a.free(encoded);
+            _ = try self.write(.applied, .{ .request_id = 0, .bytes = encoded });
+            return out.writeAll("ok\n");
+        }
         const is_write = std.mem.eql(u8, operation, "write");
         const is_commit = std.mem.eql(u8, operation, "commit");
         const is_proposal = std.mem.eql(u8, operation, "propose");
@@ -149,7 +185,8 @@ pub fn main(init: std.process.Init) !void {
     defer a.free(catalog);
     const projection = try std.fmt.allocPrint(a, "{s}/shard", .{root});
     defer a.free(projection);
-    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = projection });
+    const native = std.mem.eql(u8, mode, "table-create") or std.mem.eql(u8, mode, "table-recover");
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = projection, .native_source_delegate = native });
     defer store.deinit();
     if (std.mem.eql(u8, mode, "seal") or std.mem.eql(u8, mode, "prepare")) {
         const package = try @import("handoff_fixture.zig").read(init.io, a, args.next() orelse return error.MissingPackage);
@@ -178,7 +215,10 @@ pub fn main(init: std.process.Init) !void {
         defer a.free(json);
         return std.Io.File.stdout().writeStreamingAll(init.io, json);
     }
-    if (!std.mem.eql(u8, mode, "create") and !std.mem.eql(u8, mode, "recover")) return error.InvalidMode;
+    if (!native and !std.mem.eql(u8, mode, "create") and !std.mem.eql(u8, mode, "recover")) return error.InvalidMode;
+    var documents: document.Documents = undefined;
+    if (native) try documents.init(root, group, true, &store, &store, noDocumentFault);
+    defer if (native) documents.deinit();
     var fallback = engine.core.MemoryStorage.init(a);
     defer fallback.deinit();
     // The managed data runtime supplies the outbound I/O lanes which enable
@@ -192,7 +232,7 @@ pub fn main(init: std.process.Init) !void {
             .transport = .{ .snapshot = .{ .root_dir = root } },
         },
     }, .{
-        .http = .{ .backend_runtime = runtime.ptr(), .host = .{ .io = init.io, .descriptor_factory = .{ .ptr = &fallback, .vtable = &.{ .build_descriptor = descriptor } } } },
+        .http = .{ .backend_runtime = runtime.ptr(), .host = .{ .io = init.io, .descriptor_factory = .{ .ptr = &fallback, .vtable = &.{ .build_descriptor = descriptor } }, .runtime_hooks = .{ .state_machine = if (native) documents.machine() else null } } },
         .data_snapshot_builder = store.snapshotBuilder(),
     });
     defer host.deinit();
@@ -216,7 +256,7 @@ pub fn main(init: std.process.Init) !void {
         if (member != node_id) _ = try host.http_host.upsertResolvedPeerEndpoints(group, member, &.{.{ .protocol = .http, .address = addr, .metadata = "" }});
     }
     if (endpoints.next() != null) return error.InvalidRoutes;
-    var node = Node{ .io = init.io, .host = &host, .store = &store };
+    var node = Node{ .io = init.io, .host = &host, .store = &store, .documents = if (native) &documents else null };
     var driver = raft.ManagedProgressDriver.init(init.io, .{ .ptr = &node, .run_once = Node.timed, .run_progress_once = Node.ready, .acquire_owner = Node.acquire, .release_owner = Node.release }, raft.RuntimeCadence.default_raft_tick_ms * std.time.ns_per_ms);
     try driver.start();
     defer driver.deinit();

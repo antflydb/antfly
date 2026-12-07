@@ -59,9 +59,13 @@ pub const Documents = struct {
     }
 
     pub fn row(self: *Documents) !?[]u8 {
+        return self.rowByKey("counter");
+    }
+
+    pub fn rowByKey(self: *Documents, key: []const u8) !?[]u8 {
         var writer = (try self.delegate.write_source.leaseCachedGroupWriter(a, self.group, self.table)) orelse return error.WriterUnavailable;
         defer writer.deinit(a);
-        return writer.db.get(a, "counter");
+        return writer.db.get(a, key);
     }
 
     pub fn documentVersion(self: *Documents) !?u64 {

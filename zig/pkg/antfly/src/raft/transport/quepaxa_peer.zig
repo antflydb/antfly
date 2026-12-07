@@ -629,10 +629,12 @@ pub fn Peer(comptime Log: type) type {
         /// highest durable vote, even if its decision was never announced.
         /// Open the application's consistent snapshot after this call. A
         /// returned index is a lower bound for that read, never a lease.
-        /// A candidate predecessor for a conditional write. A successful
-        /// submitAfter still needs the next slot's quorum, which excludes an
+        /// The preferred voter can try this predecessor for a conditional
+        /// write. Backup proposers repair the prefix through a read quorum.
+        /// A successful submitAfter still needs the next slot's quorum, which excludes an
         /// intervening decision. This observation grants no read authority.
         pub fn locallyAppliedPredecessor(self: *Self, sink: anytype) !?u64 {
+            if (self.log.config.node != self.log.config.members[0]) return null;
             if (!self.mutex.tryLock()) return null;
             defer self.mutex.unlock(self.io);
             const upper = try self.log.readUpperBound();

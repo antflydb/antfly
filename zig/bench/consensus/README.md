@@ -296,3 +296,22 @@ A fresh Raft comparison used the synced-append executable for both engines. The 
 | 1 | QuePaxa | 77.5 | 15.4 ms | 1.1 ms | 13.9 ms | 1,107 ms |
 | 4 | Raft | 94.0 | 53.2 ms | 59.2 ms | 43.1 ms | 4,126 ms |
 | 4 | QuePaxa | 83.2 | 57.6 ms | 51.7 ms | 55.7 ms | 1,114 ms |
+
+### Native document inserts and updates
+
+Run `zig build shard-consensus-native-row-bench -Doptimize=ReleaseSafe` from `zig/`. The benchmark creates fresh three-voter shards, inserts a deterministic document set, then applies an increment transform to each row. It measures one-row and eight-row batches separately at the durable `write` level. Each trial kills all three voters after the last acknowledgement, starts only the two non-writers and verifies the exact incremented documents. Pass `-- --previous /path/to/quepaxa-test-replica` to include the previous QuePaxa executable.
+
+Both fixtures apply the production native document commands through Antfly's table state machine. QuePaxa runs the routed table admission path. Raft uses a fixed shard and sends its encoded native batch to the elected local leader. The measurements include process control and local durable application.
+
+Four matched pairs at each batch size compared Raft with the optimistic QuePaxa write path on one shared Apple M4 Max. Each trial measured 96 insert batches followed by 96 update batches. The cold majority recovered all 6,912 documents across the 16 trials. Each table entry is the median of four trial summaries. [Per-cluster results](results/native-rows-applied-predecessor-vs-raft-macos-arm64.jsonl)
+
+| Rows per batch | Engine | Inserts/s | Updates/s | Insert batch p50 | Update batch p50 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Raft | 430.8 | 420.5 | 1.54 ms | 1.52 ms |
+| 1 | QuePaxa | 222.6 | 200.8 | 4.12 ms | 4.32 ms |
+| 8 | Raft | 2,835.1 | 2,746.2 | 2.15 ms | 1.94 ms |
+| 8 | QuePaxa | 1,668.9 | 1,548.9 | 4.22 ms | 4.36 ms |
+
+The measured build allowed all QuePaxa voters to try a local predecessor. The process tests found that a backup could begin voting during a partition and return an ambiguous outcome where its prior read quorum would have timed out before dispatch. Limit the optimization to the preferred voter, which was the writer in every measured trial. Backup nodes keep the read-quorum preflight.
+
+A separate interleaved before/after run on QuePaxa recovered another 6,912 documents. The median matched throughput gain was 8.8% for one-row inserts, 2.7% for one-row updates, 5.5% for eight-row inserts and 6.5% for eight-row updates. Two of the 16 operation and batch-size comparisons regressed. [Before/after measurements](results/native-rows-applied-predecessor-before-after-macos-arm64.jsonl)
