@@ -18,6 +18,9 @@
 const std = @import("std");
 const Protection = @import("wal_cipher.zig").Protection;
 const Storage = @import("storage_io.zig").Storage;
+const directory_key = @import("../../common/directory_key.zig");
+pub const managed_key_file = directory_key.basename;
+pub const max_managed_key_bytes = directory_key.max_envelope_bytes;
 const Aead = std.crypto.aead.chacha_poly.XChaCha20Poly1305;
 
 pub const magic = "AFWLCK01";
@@ -77,6 +80,20 @@ pub fn open(allocator: std.mem.Allocator, protection: ?*const Protection, bytes:
     errdefer allocator.free(plain);
     try decrypt(scope, bytes, plain);
     return plain;
+}
+
+/// Authenticate a transported pair before admitting its immutable run frames.
+/// The trusted owner and provider come from the recipient's policy.
+pub fn verifyManagedControls(alloc: std.mem.Allocator, managed: directory_key.Managed, envelope: []const u8, manifest: []const u8) !void {
+    if (version(manifest) != managed_directory_version or manifest.len > max_manifest_bytes) return error.InvalidManifest;
+    var material = try directory_key.open(alloc, managed, envelope);
+    defer material.deinit();
+    var scope = Protection.initForDirectory(managed.io, &material.key, material.store_id);
+    defer scope.deinit();
+    scope.managed = true;
+    const plain = try open(alloc, &scope, manifest);
+    defer alloc.free(plain);
+    std.crypto.secureZero(u8, plain);
 }
 
 fn decrypt(scope: *const Protection, bytes: []const u8, plain: []u8) !void {

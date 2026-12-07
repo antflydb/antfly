@@ -8319,6 +8319,8 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
             storageSnapshotCaptureDestroy(ptr);
         }
     };
+    const original_protocol = capture.capture.activated_protocol;
+    capture.capture.activated_protocol = prepared.prepared.group_protocol_version;
     const original_origin = capture.capture.identity.origin;
     const original_header = capture.capture.identity.schema_header;
     if (!@import("../common/data_raft_protocol.zig").nativeSnapshotOriginEnabled(prepared.prepared.group_protocol_version)) {
@@ -8326,6 +8328,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         capture.capture.identity.schema_header = null;
     }
     const byte_size = capture.capture.encodedSize() catch |err| {
+        capture.capture.activated_protocol = original_protocol;
         capture.capture.identity.origin = original_origin;
         capture.capture.identity.schema_header = original_header;
         return storageOwnerStatusFromError(err);
@@ -8339,6 +8342,7 @@ pub fn dataApplyPreparedSnapshotAttachNative(prepared_ptr: ?*anyopaque, capture_
         .application_manifest = Adapter.applicationManifest,
         .deinit = Adapter.destroy,
     }) catch |err| {
+        capture.capture.activated_protocol = original_protocol;
         capture.capture.identity.origin = original_origin;
         capture.capture.identity.schema_header = original_header;
         return storageOwnerStatusFromError(err);

@@ -32,6 +32,10 @@ const max_file_bytes: u64 = 1 << 40;
 const frozen = @import("antfly_local_sources").storage_db_relational_frozen_contract;
 const frozen_header_bytes: usize = 104;
 const frozen_magic = "NRSP3\x00\x00\x00";
+pub const managed_magic = "NRSP4\x00\x00\x00";
+const lsm = @import("antfly_local_sources").storage_lsm_backend;
+const checkpoint_format = lsm.checkpoint_format;
+const protocol = @import("../../common/data_raft_protocol.zig");
 pub const Identity = wire.Identity;
 pub const StreamReceipt = wire.StreamReceipt;
 pub const MaterializationWitness = wire.MaterializationWitness;
@@ -43,6 +47,8 @@ pub const Capture = struct {
     primary: core.PinnedStoreSnapshot,
 
     archive: ?Frozen = null,
+    /// Durable group-wide decoder agreement. A bare capture has no such grant.
+    activated_protocol: u16 = 0,
 
     pub const Frozen = struct {
         primary: core.PinnedStoreSnapshot,
@@ -50,9 +56,20 @@ pub const Capture = struct {
         release: *const fn (*anyopaque) void,
     };
 
-    pub fn encodedSize(self: *const Capture) !u64 {
+    fn managedWire(self: *const Capture) !bool {
         try self.identity.validate();
         if ((self.archive != null) != (self.identity.frozen_base != null)) return error.InvalidSnapshot;
+        const managed = try isManagedCheckpoint(&self.primary);
+        if (self.archive) |*archive| {
+            if (try isManagedCheckpoint(&archive.primary) != managed) return error.UnsupportedSnapshotFormat;
+        }
+        if (managed and self.activated_protocol < protocol.native_managed_snapshot_protocol_version)
+            return error.UnsupportedSnapshotFormat;
+        return managed;
+    }
+
+    pub fn encodedSize(self: *const Capture) !u64 {
+        _ = try self.managedWire();
         var size: u64 = header_size + 32 + try checkpointSize(self.io, &self.primary);
         if (self.identity.origin != null) size += try self.originSize();
         if (self.archive) |*archive| size = try std.math.add(u64, size, 8 + try checkpointSize(self.io, &archive.primary));
@@ -86,12 +103,11 @@ pub const Capture = struct {
 
     pub fn writeWithReceipt(self: *Capture, writer: *std.Io.Writer, cancellation: Cancellation) !StreamReceipt {
         try cancellation.check();
-        try self.identity.validate();
-        if ((self.archive != null) != (self.identity.frozen_base != null)) return error.InvalidSnapshot;
+        const managed = try self.managedWire();
         const count = try checkpointCount(&self.primary);
         const frozen_count = if (self.archive) |*archive| try checkpointCount(&archive.primary) else 0;
         var header: [header_size]u8 = @splat(0);
-        @memcpy(header[0..8], if (self.archive != null) frozen_magic else if (self.identity.origin != null) "NRSP2\x00\x00\x00" else "NRSP1\x00\x00\x00");
+        @memcpy(header[0..8], if (managed) managed_magic else if (self.archive != null) frozen_magic else if (self.identity.origin != null) "NRSP2\x00\x00\x00" else "NRSP1\x00\x00\x00");
         std.mem.writeInt(u64, header[8..16], self.identity.group_id, .little);
         header[16..40].* = self.identity.namespace;
         std.mem.writeInt(u64, header[40..48], self.identity.through_index, .little);
@@ -134,22 +150,31 @@ pub const Capture = struct {
     }
 };
 
+fn isManagedCheckpoint(primary: *const core.PinnedStoreSnapshot) !bool {
+    if (primary.* != .lsm) return error.UnsupportedSnapshotFormat;
+    const checkpoint = &primary.lsm;
+    const managed = checkpoint.directory_key_envelope != null;
+    if ((checkpoint.artifactVersion() == checkpoint_format.managed_directory_version) != managed) return error.InvalidSnapshot;
+    if (checkpoint.directory_key_envelope) |wrapped| {
+        if (wrapped.len == 0 or wrapped.len > checkpoint_format.max_managed_key_bytes or checkpoint.manifest_bytes.len > checkpoint_format.max_manifest_bytes)
+            return error.InvalidSnapshot;
+    }
+    return managed;
+}
+
 fn checkpointCount(primary: *const core.PinnedStoreSnapshot) !u64 {
-    return switch (primary.*) {
-        .lsm => |*checkpoint| blk: {
-            // NRSP1–3 reserve ID zero for the manifest and all other IDs for runs.
-            if (checkpoint.controlFileCount() != 1) return error.UnsupportedSnapshotFormat;
-            if (checkpoint.run_ids.len >= max_files) return error.SnapshotTooLarge;
-            break :blk checkpoint.run_ids.len + 1;
-        },
-        .logical => error.UnsupportedSnapshotFormat,
-    };
+    if (primary.* != .lsm) return error.UnsupportedSnapshotFormat;
+    const checkpoint = &primary.lsm;
+    const controls = checkpoint.controlFileCount();
+    if (checkpoint.run_ids.len > max_files - controls) return error.SnapshotTooLarge;
+    return checkpoint.run_ids.len + controls;
 }
 
 fn checkpointSize(io: std.Io, primary: *const core.PinnedStoreSnapshot) !u64 {
     _ = try checkpointCount(primary);
     const checkpoint = &primary.lsm;
-    var size: u64 = 48 + checkpoint.manifest_bytes.len;
+    var size: u64 = 0;
+    for (0..checkpoint.controlFileCount()) |i| size += 48 + checkpoint.controlFile(i).bytes.len;
     for (checkpoint.run_paths) |path| {
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
@@ -173,7 +198,9 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
             return a.id < b.id;
         }
     }.less);
-    try emitBytes(writer, overall, 0, checkpoint.manifest_bytes);
+    // ID zero is reserved for the ordered control prefix. In NRSP4 its
+    // second frame carries the bounded wrapped key, ahead of all run frames.
+    for (0..checkpoint.controlFileCount()) |i| try emitBytes(writer, overall, 0, checkpoint.controlFile(i).bytes);
     var previous: u64 = 0;
     var buffer: [64 * 1024]u8 = undefined;
     for (entries) |entry| {
@@ -206,7 +233,6 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
 }
 
 test "native Raft snapshot origin emission waits for the durable group decoder barrier" {
-    const protocol = @import("../../common/data_raft_protocol.zig");
     for (0..protocol.native_snapshot_origin_protocol_version) |version|
         try std.testing.expect(!protocol.nativeSnapshotOriginEnabled(@intCast(version)));
     try std.testing.expect(protocol.nativeSnapshotOriginEnabled(protocol.native_snapshot_origin_protocol_version));
@@ -269,21 +295,24 @@ pub fn identity(raw: []const u8) !Identity {
     if (raw.len < header_size + 32) return error.InvalidSnapshot;
     const v3 = std.mem.eql(u8, raw[0..8], frozen_magic);
     const v2 = std.mem.eql(u8, raw[0..8], "NRSP2\x00\x00\x00");
-    const archive_size: usize = if (v3) frozen_header_bytes else 0;
+    const v4 = std.mem.eql(u8, raw[0..8], managed_magic);
     const origin_size = std.mem.readInt(u64, raw[72..80], .little);
     var schema_header: ?schema_contract.Header = null;
-    const origin: ?Origin = if (v2 or v3) blk: {
-        if (origin_size < Origin.encoded_len + 4 + archive_size or origin_size > Origin.encoded_len + 4 + schema_contract.max_header + 44 + archive_size or
+    var has_archive = v3;
+    const origin: ?Origin = if (v2 or v3 or (v4 and origin_size != 0)) blk: {
+        if (origin_size < Origin.encoded_len + 4 or origin_size > Origin.encoded_len + 4 + schema_contract.max_header + 44 + frozen_header_bytes or
             raw.len < header_size + origin_size + 32) return error.InvalidSnapshot;
         const length = std.mem.readInt(u32, raw[header_size + Origin.encoded_len ..][0..4], .little);
-        if (origin_size != Origin.encoded_len + 4 + @as(u64, length) + archive_size) return error.InvalidSnapshot;
+        const normal_size = Origin.encoded_len + 4 + @as(u64, length);
+        if (v4) has_archive = origin_size == normal_size + frozen_header_bytes;
+        if (origin_size != normal_size + @as(u64, if (has_archive) frozen_header_bytes else 0)) return error.InvalidSnapshot;
         if (length != 0) schema_header = schema_contract.Header.decode(raw[header_size + Origin.encoded_len + 4 ..][0..length]) catch return error.InvalidSnapshot;
         break :blk Origin.decode(raw[header_size..][0..Origin.encoded_len]) catch return error.InvalidSnapshot;
     } else blk: {
-        if (!std.mem.eql(u8, raw[0..8], "NRSP1\x00\x00\x00") or origin_size != 0) return error.InvalidSnapshot;
+        if ((!v4 and !std.mem.eql(u8, raw[0..8], "NRSP1\x00\x00\x00")) or origin_size != 0) return error.InvalidSnapshot;
         break :blk null;
     };
-    const archive_binding: ?frozen.Binding = if (v3) blk: {
+    const archive_binding: ?frozen.Binding = if (has_archive) blk: {
         const base = raw[header_size + @as(usize, @intCast(origin_size)) - frozen_header_bytes ..][0..frozen_header_bytes];
         break :blk .{
             .scope = base[0..32].*,
@@ -315,15 +344,34 @@ pub fn identity(raw: []const u8) !Identity {
 /// generation owned by the caller. No corpus-sized allocation or trusted path
 /// from the sender. On failure the caller discards the staged generation.
 pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, cancellation: Cancellation) !void {
+    return extractWithKeys(alloc, io, raw, root, expected, null, cancellation);
+}
+
+pub const ManagedCutKeys = struct { primary: lsm.DirectoryKey, frozen: ?lsm.DirectoryKey = null };
+
+/// Stage the source ciphertext for read-only use by a replica transfer owner.
+/// The current cut is staged in primary-lsm beside any frozen archive, so
+/// each sealed tree can be republished under independent receiver keys.
+/// The caller supplies both authoritative key contexts and verifies DB state.
+pub fn extractManaged(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, activated_protocol: u16, keys: ManagedCutKeys, cancellation: Cancellation) !void {
+    if (activated_protocol < protocol.native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+    return extractWithKeys(alloc, io, raw, root, expected, keys, cancellation);
+}
+
+fn extractWithKeys(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []const u8, expected: Identity, keys: ?ManagedCutKeys, cancellation: Cancellation) !void {
     try cancellation.check();
     const actual = try identity(raw);
     if (!std.meta.eql(actual, expected)) return error.InvalidSnapshot;
+    if (std.mem.startsWith(u8, raw, managed_magic) != (keys != null)) return error.UnsupportedSnapshotFormat;
+    if (keys) |provided| if ((actual.frozen_base != null) != (provided.frozen != null)) return error.InvalidSnapshot;
     const count = std.mem.readInt(u64, raw[64..72], .little);
     if (count == 0 or count > max_files) return error.InvalidSnapshot;
     var overall = Sha.init(.{});
     var offset: usize = header_size + @as(usize, @intCast(std.mem.readInt(u64, raw[72..80], .little)));
     overall.update(raw[0..offset]);
-    offset = try extractCheckpoint(alloc, io, raw, offset, count, root, &overall, cancellation);
+    const managed_primary = if (keys != null) try std.fs.path.join(alloc, &.{ root, core.primary_lsm_checkpoint_directory_name }) else null;
+    defer if (managed_primary) |path| alloc.free(path);
+    offset = try extractCheckpoint(alloc, io, raw, offset, count, managed_primary orelse root, if (keys) |provided| provided.primary else null, &overall, cancellation);
     if (actual.frozen_base) |base| {
         if (raw.len - offset < 8 + 32) return error.InvalidSnapshot;
         const archive_count = std.mem.readInt(u64, raw[offset..][0..8], .little);
@@ -331,7 +379,7 @@ pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []co
         offset += 8;
         const archive = try frozen.installedPathAlloc(alloc, root, base.scope);
         defer alloc.free(archive);
-        offset = try extractCheckpoint(alloc, io, raw, offset, archive_count, archive, &overall, cancellation);
+        offset = try extractCheckpoint(alloc, io, raw, offset, archive_count, archive, if (keys) |provided| provided.frozen else null, &overall, cancellation);
     }
     if (raw.len - offset != 32) return error.InvalidSnapshot;
     var digest: [32]u8 = undefined;
@@ -341,10 +389,12 @@ pub fn extract(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, root: []co
     try fs.syncDirPortable(io, root);
 }
 
-fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, start: usize, count: u64, root: []const u8, overall: *Sha, cancellation: Cancellation) !usize {
-    if (count == 0 or count > max_files) return error.InvalidSnapshot;
+fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, start: usize, count: u64, root: []const u8, key: ?lsm.DirectoryKey, overall: *Sha, cancellation: Cancellation) !usize {
+    const controls: usize = if (key != null) 2 else 1;
+    if (count < controls or count > max_files) return error.InvalidSnapshot;
     var offset = start;
     var previous: u64 = 0;
+    var manifest: []const u8 = &.{};
     const runs = try std.fmt.allocPrint(alloc, "{s}/runs", .{root});
     defer alloc.free(runs);
     try fs.createDirPathPortable(io, runs);
@@ -355,11 +405,23 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
         const size = std.mem.readInt(u64, raw[offset + 8 ..][0..8], .little);
         overall.update(raw[offset..][0..16]);
         offset += 16;
-        if ((index == 0 and id != 0) or (index > 0 and id <= previous) or size > max_file_bytes or size > raw.len - offset - 64) return error.InvalidSnapshot;
+        if ((index < controls and id != 0) or (index >= controls and id <= previous) or size > max_file_bytes or size > raw.len - offset - 64) return error.InvalidSnapshot;
         previous = id;
         const end = offset + @as(usize, @intCast(size));
+        const wrapped_key = key != null and index == 1;
+        if (index == 0) {
+            manifest = raw[offset..end];
+            if ((checkpoint_format.version(manifest) == checkpoint_format.managed_directory_version) != (key != null)) return error.InvalidSnapshot;
+            if (key != null and size > checkpoint_format.max_manifest_bytes) return error.InvalidSnapshot;
+        } else if (wrapped_key) {
+            if (size == 0 or size > checkpoint_format.max_managed_key_bytes) return error.InvalidSnapshot;
+        }
+        const payload = raw[offset..end];
         var hash = Sha.init(.{});
-        const path = if (index == 0) try std.fmt.allocPrint(alloc, "{s}/manifest.bin", .{root}) else try std.fmt.allocPrint(alloc, "{s}/{d}.tbl", .{ runs, id });
+        const path = if (index < controls)
+            try std.fs.path.join(alloc, &.{ root, if (wrapped_key) checkpoint_format.managed_key_file else "manifest.bin" })
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{d}.tbl", .{ runs, id });
         defer alloc.free(path);
         var file = try fs.createFilePortable(io, path, .{ .exclusive = true });
         defer file.close(io);
@@ -376,6 +438,7 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
         var digest: [32]u8 = undefined;
         hash.final(&digest);
         if (!std.mem.eql(u8, &digest, raw[offset..][0..32])) return error.InvalidSnapshot;
+        if (wrapped_key) try checkpoint_format.verifyManagedControls(alloc, key.?, payload, manifest);
         overall.update(raw[offset..][0..32]);
         offset += 32;
         try writer.end();
@@ -386,7 +449,7 @@ fn extractCheckpoint(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, star
     return offset;
 }
 
-test "relational index system native Raft snapshot refuses a managed directory checkpoint before writing to the peer" {
+test "relational index system native Raft snapshot transfers authenticated managed primary and frozen controls after the peer barrier" {
     const local = @import("antfly_local_sources");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -400,15 +463,20 @@ test "relational index system native Raft snapshot refuses a managed directory c
     const root = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "primary" });
     defer a.free(root);
     var ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = key_path };
-    var backend = try local.storage_lsm_backend.Backend.open(a, root, .{
-        .directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test-group-22" },
-    });
+    const source_key = lsm.DirectoryKey{ .io = io, .provider = ring.provider(), .owner = "test-group-22" };
+    var backend = try lsm.Backend.open(a, root, .{ .directory_key = source_key });
     defer backend.close();
+    try backend.ingestSortedTableEntries(&.{.{ .key = "active-row", .value = "private-active-value" }});
+    const ns: local.storage_db_doc_identity.Namespace = .{ .table_id = 21, .shard_id = 22, .range_id = 23 };
+    var namespace: [24]u8 = undefined;
+    local.storage_db_doc_identity.encodeNamespace(&namespace, ns);
+    const required = protocol.native_managed_snapshot_protocol_version;
     var capture: Capture = .{
         .alloc = a,
         .io = io,
-        .identity = .{ .group_id = 22, .namespace = @splat(0), .through_index = 10, .native_index = 10, .native_term = 2 },
+        .identity = .{ .group_id = 22, .namespace = namespace, .through_index = 10, .native_index = 0, .native_term = 0 },
         .primary = .{ .lsm = try backend.pinNativeCheckpoint() },
+        .activated_protocol = required - 1,
     };
     defer capture.deinit();
     var output: std.Io.Writer.Allocating = .init(a);
@@ -416,6 +484,115 @@ test "relational index system native Raft snapshot refuses a managed directory c
     try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.encodedSize());
     try std.testing.expectError(error.UnsupportedSnapshotFormat, capture.write(&output.writer, .none));
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
+
+    capture.activated_protocol = required;
+    const receipt = try capture.writeWithReceipt(&output.writer, .none);
+    const raw = output.written();
+    try std.testing.expectEqualStrings(managed_magic, raw[0..8]);
+    try std.testing.expectEqual(try capture.encodedSize(), raw.len);
+    try std.testing.expectEqualDeep(capture.identity, try identity(raw));
+    try std.testing.expect(std.mem.indexOf(u8, raw, "private-active-value") == null);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const base = std.fs.path.dirname(root).?;
+    const destination = try std.fs.path.join(scratch, &.{ base, "received" });
+    const keys = ManagedCutKeys{ .primary = source_key };
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, extract(a, io, raw, destination, receipt.identity, .none));
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, extractManaged(a, io, raw, destination, receipt.identity, required - 1, keys, .none));
+    try extractManaged(a, io, raw, destination, receipt.identity, required, keys, .none);
+    const staged_root = try std.fs.path.join(scratch, &.{ destination, core.primary_lsm_checkpoint_directory_name });
+    _ = try expectManagedSnapshotRow(staged_root, source_key, "active-row", "private-active-value");
+
+    var other = source_key;
+    other.owner = "other-group";
+    const wrong_owner = try std.fs.path.join(scratch, &.{ base, "wrong-owner" });
+    try std.testing.expectError(error.CorruptInput, extractManaged(a, io, raw, wrong_owner, receipt.identity, required, .{ .primary = other }, .none));
+    // Even a writer able to recompute both public stream hashes cannot forge
+    // a KMS-bound envelope. The first encrypted run has not been extracted.
+    const damaged = try scratch.dupe(u8, raw);
+    const envelope_frame = header_size + 48 + capture.primary.lsm.manifest_bytes.len;
+    const data = envelope_frame + 16;
+    const digest = data + capture.primary.lsm.directory_key_envelope.?.len;
+    damaged[digest - 1] ^= 1;
+    Sha.hash(damaged[data..digest], damaged[digest..][0..32], .{});
+    Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
+    const corrupt = try std.fs.path.join(scratch, &.{ base, "bad-envelope" });
+    try std.testing.expectError(error.CorruptInput, extractManaged(a, io, damaged, corrupt, receipt.identity, required, keys, .none));
+    const run_path = try std.fmt.allocPrint(scratch, "{s}/{s}/runs/{d}.tbl", .{ corrupt, core.primary_lsm_checkpoint_directory_name, capture.primary.lsm.run_ids[0] });
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, run_path, .{}));
+    const malformed = try std.fs.path.join(scratch, &.{ base, "bad-frame" });
+    std.mem.writeInt(u64, damaged[envelope_frame..][0..8], 1, .little);
+    try std.testing.expectError(error.InvalidSnapshot, extractManaged(a, io, damaged, malformed, receipt.identity, required, keys, .none));
+
+    // A valid wrapped key for another physical store under the same owner
+    // still has to authenticate this snapshot's sealed manifest.
+    const unrelated_path = try std.fs.path.join(scratch, &.{ base, "unrelated-store" });
+    var unrelated = try lsm.Backend.open(a, unrelated_path, .{ .directory_key = source_key });
+    defer unrelated.close();
+    @memcpy(damaged, raw);
+    @memcpy(damaged[data..digest], unrelated.directory_key_envelope.?);
+    Sha.hash(damaged[data..digest], damaged[digest..][0..32], .{});
+    Sha.hash(damaged[0 .. damaged.len - 32], damaged[damaged.len - 32 ..][0..32], .{});
+    const swapped = try std.fs.path.join(scratch, &.{ base, "swapped" });
+    try std.testing.expectError(error.AuthenticationFailed, extractManaged(a, io, damaged, swapped, receipt.identity, required, keys, .none));
+
+    const archive_source = try std.fs.path.join(scratch, &.{ base, "previous" });
+    var archive_key = source_key;
+    archive_key.owner = "test-group-22-frozen";
+    var history = try lsm.Backend.open(a, archive_source, .{ .directory_key = archive_key });
+    defer history.close();
+    try history.ingestSortedTableEntries(&.{.{ .key = "historical-row", .value = "private-history-value" }});
+    capture.identity.origin = .{ .physical_root_incarnation = 11, .namespace = ns, .authority = null, .applied = null, .schema_header = null, .transaction_directory = null, .schema_outcomes = null };
+    capture.identity.frozen_base = .{ .scope = @splat(1), .population = @splat(2), .content = @splat(3), .rows = 1, .namespace = ns };
+    capture.archive = .{ .primary = .{ .lsm = try history.pinNativeCheckpoint() }, .owner = &history, .release = struct {
+        fn release(_: *anyopaque) void {}
+    }.release };
+    defer {
+        capture.archive.?.primary.deinit();
+        capture.archive = null;
+    }
+    var archived: std.Io.Writer.Allocating = .init(a);
+    defer archived.deinit();
+    _ = try capture.writeWithReceipt(&archived.writer, .none);
+    try std.testing.expectEqual(try capture.encodedSize(), archived.written().len);
+    try std.testing.expectEqualDeep(capture.identity, try identity(archived.written()));
+    const both = try std.fs.path.join(scratch, &.{ base, "received-with-history" });
+    try std.testing.expectError(error.InvalidSnapshot, extractManaged(a, io, archived.written(), both, capture.identity, required, keys, .none));
+    try extractManaged(a, io, archived.written(), both, capture.identity, required, .{ .primary = source_key, .frozen = archive_key }, .none);
+    const current_root = try std.fs.path.join(scratch, &.{ both, core.primary_lsm_checkpoint_directory_name });
+    const frozen_root = try frozen.installedPathAlloc(scratch, both, capture.identity.frozen_base.?.scope);
+    try tmp.dir.writeFile(io, .{ .sub_path = "local-wrap.json", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    const local_key_path = try tmp.dir.realPathFileAlloc(io, "local-wrap.json", scratch);
+    var local_ring: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = local_key_path };
+    const cuts = [_]struct { source_root: []const u8, source_key: lsm.DirectoryKey, destination: []const u8, row: []const u8, value: []const u8 }{
+        .{ .source_root = current_root, .source_key = source_key, .destination = "follower-current", .row = "active-row", .value = "private-active-value" },
+        .{ .source_root = frozen_root, .source_key = archive_key, .destination = "follower-frozen", .row = "historical-row", .value = "private-history-value" },
+    };
+    var local_store_ids: [cuts.len][16]u8 = undefined;
+    for (cuts, &local_store_ids) |cut, *local_id| {
+        const old_id = try expectManagedSnapshotRow(cut.source_root, cut.source_key, cut.row, cut.value);
+        const new_key: lsm.DirectoryKey = .{ .io = io, .owner = cut.destination, .provider = local_ring.provider() };
+        const new_root = try std.fs.path.join(scratch, &.{ base, cut.destination });
+        try local.storage_db_native_backup.republishManagedPrimary(a, io, cut.source_root, cut.source_key, new_root, new_key, .none);
+        local_id.* = try expectManagedSnapshotRow(new_root, new_key, cut.row, cut.value);
+        try std.testing.expect(!std.mem.eql(u8, &old_id, local_id));
+        var old_key = new_key;
+        old_key.provider = ring.provider();
+        try std.testing.expectError(error.CorruptInput, expectManagedSnapshotRow(new_root, old_key, cut.row, cut.value));
+    }
+    try std.testing.expect(!std.mem.eql(u8, &local_store_ids[0], &local_store_ids[1]));
+}
+
+fn expectManagedSnapshotRow(root: []const u8, key: lsm.DirectoryKey, row: []const u8, value: []const u8) ![16]u8 {
+    var opened = try lsm.Backend.open(std.testing.allocator, root, .{ .directory_key = key, .backend = .{ .read_only = true, .create_if_missing = false } });
+    defer opened.close();
+    var read = try opened.beginRead();
+    defer read.abort();
+    try std.testing.expectEqualStrings(value, try read.get(.{}, row));
+    return opened.options.wal_protection.?.scope_id;
 }
 
 test "relational index system native Raft snapshot preserves exact typed primary and later writes are excluded" {

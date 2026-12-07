@@ -254,6 +254,10 @@ pub fn nativeSnapshotOriginEnabled(activated_protocol: u16) bool {
     return activated_protocol >= native_snapshot_origin_protocol_version;
 }
 
+/// Reserved decoder barrier for NRSP4. Advance the advertised batch protocol
+/// only once followers can install and reopen independently keyed generations.
+pub const native_managed_snapshot_protocol_version: u16 = 79;
+
 pub fn graphCapabilityCoupled(data_version: u16, batch_version: u16) bool {
     return (data_version < 7 or batch_version >= batch_graph_transaction_protocol_version) and
         (data_version < 8 or batch_version >= batch_coupled_schema_policy_protocol_version);

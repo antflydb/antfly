@@ -41,6 +41,7 @@ const storage_io = @import("lsm_backend/storage_io.zig");
 const cache_mod = @import("lsm_backend/cache.zig");
 const wal_mod = @import("lsm_backend/wal.zig");
 const run_reads = @import("lsm_backend/run_reads.zig");
+pub const checkpoint_format = @import("lsm_backend/wal_checkpoint.zig");
 pub const WalProtection = wal_mod.Protection;
 const directory_key = @import("../common/directory_key.zig");
 pub const DirectoryKey = directory_key.Managed;
