@@ -1,0 +1,235 @@
+{
+  "host": "Glowworm GB10 SM121",
+  "model": "DiffusionGemma 26B-A4B IT text BF16 GGUF",
+  "package_sha256": "c042e87279c1d429d23f87e7509b9acccf3099b7613273ad5e63b7c19e18177e",
+  "settings": "45 prompt IDs, 512 outputs, seed and two-block target shared with the pinned fork. Native timing uses ordinary packaged settings plus ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_ROUTER=1. The trailing native control in the reverse order explicitly disables the device router.",
+  "first_order": [
+    "device_router",
+    "fork"
+  ],
+  "first_pair": [
+    {
+      "case": "long",
+      "arm": "default",
+      "fusion": false,
+      "kv": false,
+      "fresh": 25.527919626,
+      "peak_rss": 806445056,
+      "storage_read_bytes": 11673051136,
+      "launch_ns": 2054075293686033,
+      "exit_ns": 2054100821605659,
+      "loaded": 9.720524616,
+      "first": 19.47169811,
+      "correct": true,
+      "passes": 29,
+      "fingerprints_checked": 0,
+      "matched_ids": 512,
+      "output_tokens": 512,
+      "peak_cuda": 52280797424,
+      "blocks": 2,
+      "sampled_gpu_peak_bytes": 52560773120,
+      "pre_run_memavailable_kb": 123766608,
+      "pre_run_memory_pressure": "some avg10=0.00 avg60=0.00 avg300=0.00 total=4038234366\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=4032382069\n",
+      "outside": 15.807395009999999,
+      "final_proc_sample": {
+        "ns": 2054100719081946,
+        "rchar": 50603708768,
+        "storage": 11673051136,
+        "peak_rss": 806445056,
+        "gpu_bytes": 0,
+        "other_gpu_pids": []
+      }
+    },
+    {
+      "case": "long",
+      "arm": "fork",
+      "fusion": false,
+      "kv": false,
+      "fresh": 17.912466366,
+      "peak_rss": 4874694656,
+      "storage_read_bytes": 125382656,
+      "launch_ns": 2054103074858979,
+      "exit_ns": 2054120987325345,
+      "loaded": 9.889005903,
+      "first": 12.241096138,
+      "correct": true,
+      "commits": [
+        12.241096138,
+        16.902751057
+      ],
+      "passes": 29,
+      "ready": 7.01382053,
+      "teardown": 1.009639933,
+      "sampled_gpu_peak_bytes": 53176287232,
+      "pre_run_memavailable_kb": 123781888,
+      "pre_run_memory_pressure": "some avg10=0.34 avg60=0.20 avg300=0.05 total=4038417834\nfull avg10=0.34 avg60=0.20 avg300=0.05 total=4032565507\n",
+      "outside": 8.023460463000001,
+      "final_proc_sample": {
+        "ns": 2054120759804747,
+        "rchar": 52182521966,
+        "storage": 118382592,
+        "peak_rss": 4874694656,
+        "gpu_bytes": 210747392,
+        "other_gpu_pids": [],
+        "compiler_pids": []
+      }
+    }
+  ],
+  "reverse_order": [
+    "fork",
+    "device_router",
+    "host_router"
+  ],
+  "reverse_pair": {
+    "rows": [
+      {
+        "case": "long",
+        "arm": "fork",
+        "fusion": false,
+        "kv": false,
+        "fresh": 17.766772869,
+        "peak_rss": 4874768384,
+        "storage_read_bytes": 1096732672,
+        "launch_ns": 2054221968807729,
+        "exit_ns": 2054239735580598,
+        "loaded": 9.853793219,
+        "first": 12.158975644,
+        "correct": true,
+        "commits": [
+          12.158975644,
+          16.818047648
+        ],
+        "passes": 29,
+        "ready": 6.964308939,
+        "teardown": 0.948670711,
+        "sampled_gpu_peak_bytes": 53176287232,
+        "pre_run_memavailable_kb": 123309580,
+        "pre_run_memory_pressure": "some avg10=0.00 avg60=0.02 avg300=0.02 total=4038422465\nfull avg10=0.00 avg60=0.02 avg300=0.02 total=4032570138\n",
+        "outside": 7.9129796500000005,
+        "final_proc_sample": {
+          "ns": 2054239547259462,
+          "rchar": 52182521962,
+          "storage": 1096732672,
+          "peak_rss": 4874768384,
+          "gpu_bytes": 210747392,
+          "other_gpu_pids": []
+        }
+      },
+      {
+        "case": "long",
+        "arm": "default",
+        "fusion": false,
+        "kv": false,
+        "fresh": 16.544161867,
+        "peak_rss": 810958848,
+        "storage_read_bytes": 0,
+        "launch_ns": 2054243065480344,
+        "exit_ns": 2054259609642211,
+        "loaded": 9.717777823,
+        "first": 10.480211609,
+        "correct": true,
+        "passes": 29,
+        "fingerprints_checked": 0,
+        "matched_ids": 512,
+        "output_tokens": 512,
+        "peak_cuda": 52280797424,
+        "blocks": 2,
+        "sampled_gpu_peak_bytes": 52560773120,
+        "pre_run_memavailable_kb": 123594872,
+        "pre_run_memory_pressure": "some avg10=0.00 avg60=0.01 avg300=0.01 total=4038425515\nfull avg10=0.00 avg60=0.01 avg300=0.01 total=4032573188\n",
+        "outside": 6.826384043999999,
+        "final_proc_sample": {
+          "ns": 2054259506844283,
+          "rchar": 50603709037,
+          "storage": 0,
+          "peak_rss": 810958848,
+          "gpu_bytes": 0,
+          "other_gpu_pids": []
+        }
+      },
+      {
+        "case": "long",
+        "arm": "default",
+        "fusion": false,
+        "kv": false,
+        "fresh": 16.682808441,
+        "peak_rss": 811061248,
+        "storage_read_bytes": 0,
+        "launch_ns": 2054262434826790,
+        "exit_ns": 2054279117635231,
+        "loaded": 9.863018809,
+        "first": 10.545117364,
+        "correct": true,
+        "passes": 29,
+        "fingerprints_checked": 0,
+        "matched_ids": 512,
+        "output_tokens": 512,
+        "peak_cuda": 52280797424,
+        "blocks": 2,
+        "sampled_gpu_peak_bytes": 52560773120,
+        "pre_run_memavailable_kb": 123718496,
+        "pre_run_memory_pressure": "some avg10=0.00 avg60=0.00 avg300=0.01 total=4038425515\nfull avg10=0.00 avg60=0.00 avg300=0.01 total=4032573188\n",
+        "outside": 6.819789631999999,
+        "final_proc_sample": {
+          "ns": 2054279001841688,
+          "rchar": 50603709006,
+          "storage": 0,
+          "peak_rss": 811061248,
+          "gpu_bytes": 131764224,
+          "other_gpu_pids": [],
+          "compiler_pids": []
+        }
+      }
+    ],
+    "cache": [
+      {
+        "resident_pages": 12339072,
+        "pages": 12339072,
+        "page_bytes": 4096
+      },
+      {
+        "resident_pages": 12339072,
+        "pages": 12339072,
+        "page_bytes": 4096
+      },
+      {
+        "resident_pages": 12339072,
+        "pages": 12339072,
+        "page_bytes": 4096
+      }
+    ]
+  },
+  "oracle": {
+    "case": "long",
+    "arm": "default",
+    "fusion": false,
+    "kv": false,
+    "fresh": 16.69133553,
+    "peak_rss": 1081016320,
+    "storage_read_bytes": 0,
+    "launch_ns": 2054146062942922,
+    "exit_ns": 2054162754278452,
+    "loaded": 9.874524701,
+    "first": 10.635880839,
+    "correct": true,
+    "passes": 29,
+    "fingerprints_checked": 29,
+    "matched_ids": 512,
+    "output_tokens": 512,
+    "peak_cuda": 52280797424,
+    "blocks": 2,
+    "exact_first_pass_words": 67108864,
+    "sampled_gpu_peak_bytes": 52560773120,
+    "pre_run_memavailable_kb": 123784688,
+    "pre_run_memory_pressure": "some avg10=0.00 avg60=0.09 avg300=0.04 total=4038421405\nfull avg10=0.00 avg60=0.09 avg300=0.04 total=4032569077\n",
+    "outside": 6.816810829,
+    "final_proc_sample": {
+      "ns": 2054162684311796,
+      "rchar": 50603708807,
+      "storage": 0,
+      "peak_rss": 1081016320,
+      "gpu_bytes": 0,
+      "other_gpu_pids": []
+    }
+  }
+}

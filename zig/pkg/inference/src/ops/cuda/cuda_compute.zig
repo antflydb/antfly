@@ -26326,6 +26326,13 @@ pub fn persistentRowSoftmaxF32(cb: *const ops.ComputeBackend, input: CT, width: 
     return primitiveSoftmaxOp(cb.ptr, input, width, .persistent);
 }
 
+pub fn prefersProbabilityTop8F32_128(cb: *const ops.ComputeBackend) bool {
+    if (cb.kind() != .cuda) return false;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
+        self.kernels.probability_top8_f32_128 != null;
+}
+
 /// Select from resident FP32 probabilities. Only the eight ID/weight pairs per
 /// row cross the device boundary for the host expert-grouping step.
 pub fn selectProbabilityTop8F32_128(cb: *const ops.ComputeBackend, probabilities: CT, allocator: std.mem.Allocator) !?ops.MoeRouteSelection {
