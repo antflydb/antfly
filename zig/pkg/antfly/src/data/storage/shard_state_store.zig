@@ -1632,6 +1632,28 @@ fn visitGroupControlPrefixTxn(
     }
 }
 
+pub fn verifyReturnedReceiptSet(store: *docstore.DocStore, group_cut: u64, plan: [32]u8) !void {
+    var txn = try store.beginReadTxn();
+    defer txn.abort();
+    const encoded = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
+        error.NotFound => return error.MissingHandoffOrigin,
+        else => return err,
+    };
+    const manifest = try return_receipts.Manifest.decode(encoded);
+    if (manifest.cut != group_cut or !std.mem.eql(u8, &manifest.plan, &plan)) return error.ConflictingHandoff;
+    const ReceiptCheck = struct {
+        cut: u64,
+        stream: return_receipts.Stream,
+
+        fn append(self: *@This(), entry: AppliedDataKV) !void {
+            try self.stream.add(self.cut, entry.key, entry.value);
+        }
+    };
+    var check: ReceiptCheck = .{ .cut = group_cut, .stream = return_receipts.Stream.init() };
+    try visitGroupControlPrefixTxn(&txn, return_receipts.receipt_prefix, null, &check);
+    try check.stream.validate(manifest);
+}
+
 fn groupStateInRange(
     store: *docstore.DocStore,
     alloc: std.mem.Allocator,

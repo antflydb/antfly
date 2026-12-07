@@ -907,14 +907,27 @@ pub const RaftApplyStore = struct {
         seals: []const consensus_handoff.Receipt,
         snapshot: []const u8,
         receipts: []const consensus_handoff.ReplayReceipt,
-    ) ![32]u8 {
+    ) ![]u8 {
         if (self.native_source_delegate or self.no_sync or plan.source_application != handoff_application)
             return error.WrongHandoffApplication;
         try plan.verify(authorization, seals, snapshot, receipts);
         try self.installSnapshotInternal(alloc, plan.target_group, plan.cut, snapshot, null, authorization.plan_digest, receipts);
         const staged = try self.latestBatch(plan.target_group) orelse return error.MissingHandoffOrigin;
         if (staged.commit_index != plan.cut) return error.ConflictingHandoff;
-        return authorization.plan_digest;
+        return self.snapshotBuilder().buildSnapshot(alloc, plan.target_group);
+    }
+
+    pub fn verifyRaftReturn(self: *RaftApplyStore, group_id: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        if (self.native_source_delegate or self.no_sync) return error.WrongHandoffApplication;
+        const io = self.runtimeIo();
+        const shard = self.batchShard(group_id);
+        shard.mutex.lockUncancelable(io);
+        defer shard.mutex.unlock(io);
+        try self.waitForGenerationPreparationLocked(shard, group_id);
+        const current = (try self.ensureLoaded(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        if (current.commit_index < applied or applied < cut) return error.IncompleteHandoff;
+        const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+        try shard_state_store.verifyReturnedReceiptSet(&owner.store, cut, plan);
     }
 
     /// Return an owned replay result for the original command. The returned

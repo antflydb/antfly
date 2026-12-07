@@ -126,6 +126,7 @@ pub const WalReplicaState = struct {
     delta_records_since_checkpoint: usize = 0,
     delta_bytes_since_checkpoint: usize = 0,
     checkpoint_encoded_bytes: usize = 0,
+    return_guard: ?ReturnGuard = null,
     stats: WalReplicaStateStats = .{},
 
     pub fn init(
@@ -179,8 +180,10 @@ pub const WalReplicaState = struct {
 
         // The guard itself is durable before any application changes. A
         // failed application stage can resume with the same authorization.
-        const verified = try application.stageRaftReturn(alloc, plan, authorization, seals, snapshot, receipts);
-        if (!std.mem.eql(u8, &verified, &authorization.plan_digest)) return error.ConflictingHandoff;
+        // Raft disseminates the image produced by the staged generation.
+        // The sealed source snapshot alone does not include replay controls.
+        const staged_snapshot = try application.stageRaftReturn(alloc, plan, authorization, seals, snapshot, receipts);
+        defer alloc.free(staged_snapshot);
 
         const conf: raft_engine.core.ConfState = .{ .voters = @constCast(plan.target_voters) };
         const bootstrap_term = 1;
@@ -193,22 +196,48 @@ pub const WalReplicaState = struct {
                 !std.mem.eql(u64, self.store.snapshot_state.metadata.conf_state.voters, plan.target_voters))
                 return error.ConflictingHandoff;
             const snapshot_receipt = try self.publishedSnapshotReceipt(self.durable_snapshot);
-            if (!snapshot_receipt.matchesInline(snapshot)) return error.ConflictingHandoff;
+            if (!snapshot_receipt.matchesInline(staged_snapshot)) return error.ConflictingHandoff;
             return;
         }
         const raft_snapshot: raft_engine.core.types.Snapshot = .{
             .metadata = .{ .index = plan.cut, .term = bootstrap_term, .conf_state = conf },
-            .data = @constCast(snapshot),
+            .data = staged_snapshot,
         };
         try self.publishSnapshotPayload(raft_snapshot);
         try self.store.applySnapshot(metadataOnlySnapshot(raft_snapshot));
         self.store.setHardState(.{ .commit_index = plan.cut, .current_term = bootstrap_term });
         self.applied_index = plan.cut;
         self.completed_applied_index = plan.cut;
-        // Preserve the admission guard at LSN 1. Normal checkpoint
-        // compaction would discard it.
+        self.return_guard = guard;
         try self.persist(.ready);
         try self.wal.sync(true);
+    }
+
+    /// Open a previously staged return only for a host that reads imported
+    /// replay receipts on admission. The operator supplies the plan digest
+    /// independently, and the projection verifies its own retained origin.
+    pub fn initReturning(
+        alloc: std.mem.Allocator,
+        base_dir: []const u8,
+        node: u64,
+        cfg: WalReplicaStateConfig,
+        plan: handoff.ReturnPlan,
+        authorized: [32]u8,
+        application: anytype,
+    ) !WalReplicaState {
+        if (cfg.wal.no_sync or !std.mem.eql(u8, &try plan.digest(), &authorized) or
+            std.mem.indexOfScalar(u64, plan.target_voters, node) == null)
+            return error.ConflictingHandoff;
+        var layout = try storage_mod.ReplicaPathLayout.initForLocalNode(alloc, base_dir, plan.target_group, node);
+        defer layout.deinit(alloc);
+        var self = try openOwner(alloc, layout, cfg);
+        errdefer self.deinit();
+        const guard: ReturnGuard = return_guard_magic.* ++ authorized;
+        try self.recoverStateWithReturnGuard(&guard);
+        if (self.durable_snapshot.index < plan.cut or self.completed_applied_index < plan.cut)
+            return error.IncompleteHandoff;
+        try application.verifyRaftReturn(plan.target_group, plan.cut, authorized, self.completed_applied_index);
+        return self;
     }
 
     pub const PreparedHandoff = struct {
@@ -315,6 +344,7 @@ pub const WalReplicaState = struct {
     }
 
     fn recoverStateWithReturnGuard(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
+        self.return_guard = if (guard) |value| value.* else null;
         try self.load(guard);
         try self.store.validate();
         try self.validateDurableSnapshotPayload();
@@ -821,32 +851,48 @@ pub const WalReplicaState = struct {
             for (entries) |entry| self.alloc.free(@constCast(entry.data));
             self.alloc.free(entries);
         }
-        if (entries.len == 0) return;
+        if (entries.len == 0) {
+            if (guard != null) return error.IncompleteHandoff;
+            return;
+        }
 
         var replay_from: usize = 0;
         for (entries, 0..) |entry, i| {
-            if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) {
-                if (i == 0 and guard != null and std.mem.eql(u8, entry.data, guard.?)) {
+            const wrapped = if (guard) |expected| std.mem.startsWith(u8, entry.data, expected) else false;
+            if (i == 0 and guard != null and !wrapped) return error.ConflictingHandoff;
+            if (wrapped) {
+                const checkpoint = entry.data[@sizeOf(ReturnGuard)..];
+                if (checkpoint.len == 0 and i == 0) {
                     replay_from = 1;
                     continue;
                 }
-                return error.RaftReplicaSealed;
+                if (try peekRecordMagic(checkpoint) != magic) return error.InvalidReplicaState;
+                replay_from = i;
+                continue;
             }
+            if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) return error.RaftReplicaSealed;
             const record_magic = peekRecordMagic(entry.data) catch continue;
-            if (record_magic == magic) replay_from = i;
+            if (record_magic == magic) {
+                if (guard != null) return error.ConflictingHandoff;
+                replay_from = i;
+            }
         }
 
         var requires_migration = false;
         for (entries[replay_from..]) |entry| {
+            const bytes = if (guard) |expected|
+                if (std.mem.startsWith(u8, entry.data, expected)) entry.data[@sizeOf(ReturnGuard)..] else entry.data
+            else
+                entry.data;
             var header_cursor: usize = @sizeOf(u32);
-            const record_magic = try peekRecordMagic(entry.data);
-            const record_version = try readInt(u32, entry.data, &header_cursor);
+            const record_magic = try peekRecordMagic(bytes);
+            const record_version = try readInt(u32, bytes, &header_cursor);
             requires_migration = requires_migration or switch (record_magic) {
                 magic => record_version != version,
                 delta_magic => record_version != delta_version,
                 else => false,
             };
-            try self.decodeWalRecord(entry.data);
+            try self.decodeWalRecord(bytes);
         }
         try self.loadAppliedWatermark();
         // Application completion and an installed snapshot each prove a
@@ -999,6 +1045,7 @@ pub const WalReplicaState = struct {
         var buffer = std.ArrayListUnmanaged(u8).empty;
         errdefer buffer.deinit(self.alloc);
 
+        if (self.return_guard) |guard| try buffer.appendSlice(self.alloc, &guard);
         try appendInt(u32, self.alloc, &buffer, magic);
         try appendInt(u32, self.alloc, &buffer, version);
 

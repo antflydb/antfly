@@ -121,7 +121,7 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     const seals = [_]handoff.Receipt{try plan.attest(a, &log, 2, try log.prefixHash(2), snapshot, &receipts, handoff.voterKey(auth.verification_root, group, 1))};
 
     const Interrupted = struct {
-        pub fn stageRaftReturn(_: @This(), _: std.mem.Allocator, _: handoff.ReturnPlan, _: handoff.Authorization, _: []const handoff.Receipt, _: []const u8, _: []const handoff.ReplayReceipt) ![32]u8 {
+        pub fn stageRaftReturn(_: @This(), _: std.mem.Allocator, _: handoff.ReturnPlan, _: handoff.Authorization, _: []const handoff.Receipt, _: []const u8, _: []const handoff.ReplayReceipt) ![]u8 {
             return error.InterruptedInstall;
         }
     };
@@ -129,6 +129,11 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     defer layout.deinit(a);
     try std.testing.expectError(error.InterruptedInstall, State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, Interrupted{}));
     try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
+    {
+        var store = try Store.init(a, .{ .root_dir = projection });
+        defer store.deinit();
+        try std.testing.expectError(error.IncompleteHandoff, State.initReturning(a, root, 2, .{}, plan, auth.plan_digest, &store));
+    }
     for (0..2) |_| {
         var store = try Store.init(a, .{ .root_dir = projection });
         defer store.deinit();
@@ -156,6 +161,25 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     defer returned.deinit();
     const raft_image = try returned.snapshotBuilder().buildSnapshot(a, group);
     defer a.free(raft_image);
+    try std.testing.expectError(error.ConflictingHandoff, State.initReturning(a, root, 2, .{}, plan, @splat(88), &returned));
+    {
+        var state = try State.initReturning(a, root, 2, .{}, plan, auth.plan_digest, &returned);
+        defer state.deinit();
+        var installed = try state.storage().snapshot(a);
+        defer installed.deinit(a);
+        try std.testing.expectEqualStrings(raft_image, installed.data);
+        try state.groupStorage().compactSnapshot(group, installed, plan.cut);
+        try std.testing.expect((try state.wal.readAt(a, 1)) == null);
+    }
+    try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
+    {
+        var state = try State.initReturning(a, root, 2, .{}, plan, auth.plan_digest, &returned);
+        defer state.deinit();
+        var recovered = try state.storage().snapshot(a);
+        defer recovered.deinit(a);
+        try std.testing.expectEqualStrings(raft_image, recovered.data);
+        try std.testing.expectEqual(plan.cut, state.completedAppliedIndex());
+    }
     // A newer image without the original replay receipts cannot supersede
     // the live returned projection.
     try std.testing.expectError(error.ConflictingHandoff, returned.installSnapshot(a, group, 3, snapshot));
