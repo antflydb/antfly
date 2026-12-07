@@ -297,6 +297,16 @@ were 0.822 s and 0.525 s respectively. Highest process RSS was 103.8 MiB for
 the sparse reader and 102.2 MiB for the cached reader. Each trial used a
 regular file as the staging path and returned the same complete inventory.
 
+A separate packaged Debug run compared the staged and direct multi-shard
+readers on the same 2,832,868-byte AFE bundle. Its two shards held 128 documents
+with 16 KiB of seeded random input per document. Both readers returned the
+same complete inventory. Five alternating trials after warmup took 0.848 s
+median with private staging and 1.382 s with direct reads. Peak process RSS
+was 104.9 MiB and 104.5 MiB respectively. Direct inspection succeeded with
+a regular file supplied as the staging directory. It removed plaintext
+scratch and took longer on this fixture.
+[Paired CLI benchmark](../scripts/bench/portable_backup_inspect.py)
+
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current
