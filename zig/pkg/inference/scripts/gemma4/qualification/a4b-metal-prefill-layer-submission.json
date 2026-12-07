@@ -26,6 +26,38 @@
       "observed_setup": "The sample captured router weight copies, a packed expert Metal residency request, and output-buffer allocation. The sample did not attribute the full first-frame GPU idle interval."
     }
   },
+  "stinkbug_chunk_screen": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "prompt_tokens": 870,
+    "output_tokens": 32,
+    "scope": "Warm-file fresh processes on Stinkbug. Shared prefill weights, paired layers, four-row paired Q4, four-value attention, and ordered resident RMS were enabled in all arms. The controls used the automatic chunk size before and after the explicit overrides.",
+    "output_ids_sha256_le_i32": "fe54aeb534f21f609a6d4acf3a3bc53fda54c79149289288a6d13df1115848ab",
+    "runs": [
+      {"arm": "control_before", "prefill_ms": 1090, "total_ms": 1717, "matched_prefix": 32},
+      {"chunk_rows": 448, "prefill_ms": 1478, "total_ms": 2106, "matched_prefix": 32},
+      {"chunk_rows": 512, "prefill_ms": 1474, "total_ms": 2104, "matched_prefix": 32},
+      {"chunk_rows": 768, "prefill_ms": 1781, "total_ms": 2391, "matched_prefix": 32},
+      {"arm": "control_after", "prefill_ms": 1088, "total_ms": 1714, "matched_prefix": 32}
+    ]
+  },
+  "stinkbug_paired_gpu_attribution": {
+    "package_sha256": "3578b25bef019b45c7eeaa2c1837c348c76c880c807c23dd5d161e77b8e4b0d0",
+    "trace_sha256": "6bad12ea440b96b4fc1b1411de58b9a0510a161cd2ca83668fbd58bbacbaa59d",
+    "prompt_tokens": 870,
+    "output_tokens": 1,
+    "first_token": 236798,
+    "scope": "Warm-file fresh process on Stinkbug with paired layers, shared weights, four-row Q4, four-value attention, and ordered resident RMS. Planned encoder coalescing was disabled for attribution. GPU durations are sums of sampled encoder intervals in the 15 layer frames.",
+    "prefill_ms": 1075,
+    "sampled_encoder_time_ms": 946.257,
+    "encoder_groups": [
+      {"name": "HD256 local paged attention", "encoders": 25, "gpu_ms": 180.516},
+      {"name": "HD512 global flash attention", "encoders": 5, "gpu_ms": 22.962},
+      {"name": "Dense Q4 projections in dedicated encoders", "encoders": 150, "gpu_ms": 247.882},
+      {"name": "Routed Q4 gate, up, down and short expert indirect dispatch encoders", "encoders": 150, "gpu_ms": 283.353},
+      {"name": "Mixed Q4 projections and RMS normalization", "encoders": 15, "gpu_ms": 111.302},
+      {"name": "Routed GELU and multiply", "encoders": 60, "gpu_ms": 16.741}
+    ]
+  },
   "screens": {
     "resident-pilot": {
       "host": "Stinkbug",
