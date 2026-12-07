@@ -1,0 +1,254 @@
+{
+  "host": "local M4 Max with 36 GiB of unified memory",
+  "scope": "Partial video cohort stopped during reverse-2-resident. System counters sampled during that invocation show simultaneous system-wide compiler activity and swapping. These observations cannot identify the cause of latency in earlier individual runs. No pooled speed comparison.",
+  "runs": [
+    {
+      "case": "forward",
+      "rep": 0,
+      "mode": "resident",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 134.5622020419978,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "forward",
+      "rep": 0,
+      "mode": "staged",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 139.75193554100042,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "forward",
+      "rep": 1,
+      "mode": "resident",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 527.5465409589997,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "forward",
+      "rep": 1,
+      "mode": "staged",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 841.5695006660026,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "forward",
+      "rep": 2,
+      "mode": "resident",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 863.1891172920004,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "forward",
+      "rep": 2,
+      "mode": "staged",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 971.8050365829986,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "reverse",
+      "rep": 0,
+      "mode": "resident",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 181.84493908399963,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "reverse",
+      "rep": 0,
+      "mode": "staged",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 142.63647133400082,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "reverse",
+      "rep": 1,
+      "mode": "resident",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 204.04987175000133,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "reverse",
+      "rep": 1,
+      "mode": "staged",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 652.2711204999978,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    },
+    {
+      "case": "reverse",
+      "rep": 2,
+      "mode": "staged",
+      "exe_sha256": "c17390bd2af301938440915d5b22e42b18d0dfef5f6164ac93834872bb1c40c1",
+      "fresh_s": 1028.5276274160024,
+      "same_prompt_ids": true,
+      "same_output_ids": true,
+      "same_answer": true
+    }
+  ],
+  "pressure_during_interrupted_run": [
+    {
+      "unix_time": 1796610854.7646358,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 12,
+      "system_zig_sum_percent_cpu": 602.1,
+      "vm_pages": {
+        "Pages free": 36680,
+        "Pages occupied by compressor": 1124941,
+        "Pageins": 676696864,
+        "Pageouts": 3896597,
+        "Swapins": 183811071,
+        "Swapouts": 219962186
+      },
+      "swap": "total = 32768.00M  used = 32287.94M  free = 480.06M  (encrypted)"
+    },
+    {
+      "unix_time": 1796610884.8982,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 12,
+      "system_zig_sum_percent_cpu": 441.0,
+      "vm_pages": {
+        "Pages free": 10177,
+        "Pages occupied by compressor": 1125659,
+        "Pageins": 677146694,
+        "Pageouts": 3911764,
+        "Swapins": 184272988,
+        "Swapouts": 220592862
+      },
+      "swap": "total = 35840.00M  used = 34869.75M  free = 970.25M  (encrypted)"
+    },
+    {
+      "unix_time": 1796610914.998368,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 11,
+      "system_zig_sum_percent_cpu": 443.4,
+      "vm_pages": {
+        "Pages free": 12851,
+        "Pages occupied by compressor": 1190040,
+        "Pageins": 677758385,
+        "Pageouts": 3921976,
+        "Swapins": 184950865,
+        "Swapouts": 221321948
+      },
+      "swap": "total = 35840.00M  used = 35017.56M  free = 822.44M  (encrypted)"
+    },
+    {
+      "unix_time": 1796610945.113538,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 11,
+      "system_zig_sum_percent_cpu": 566.5999999999999,
+      "vm_pages": {
+        "Pages free": 11140,
+        "Pages occupied by compressor": 1159092,
+        "Pageins": 678119043,
+        "Pageouts": 3930702,
+        "Swapins": 185586391,
+        "Swapouts": 222098516
+      },
+      "swap": "total = 37888.00M  used = 37210.75M  free = 677.25M  (encrypted)"
+    },
+    {
+      "unix_time": 1796610975.244561,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 11,
+      "system_zig_sum_percent_cpu": 494.40000000000003,
+      "vm_pages": {
+        "Pages free": 4548,
+        "Pages occupied by compressor": 1191990,
+        "Pageins": 678533931,
+        "Pageouts": 3939616,
+        "Swapins": 186208237,
+        "Swapouts": 222741634
+      },
+      "swap": "total = 38912.00M  used = 36819.31M  free = 2092.69M  (encrypted)"
+    },
+    {
+      "unix_time": 1796611005.385549,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 12,
+      "system_zig_sum_percent_cpu": 743.4999999999999,
+      "vm_pages": {
+        "Pages free": 25652,
+        "Pages occupied by compressor": 1112767,
+        "Pageins": 678944648,
+        "Pageouts": 3950414,
+        "Swapins": 186713304,
+        "Swapouts": 223468777
+      },
+      "swap": "total = 41984.00M  used = 39890.25M  free = 2093.75M  (encrypted)"
+    },
+    {
+      "unix_time": 1796611035.480292,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 10,
+      "system_zig_sum_percent_cpu": 539.2,
+      "vm_pages": {
+        "Pages free": 19195,
+        "Pages occupied by compressor": 1080843,
+        "Pageins": 679079983,
+        "Pageouts": 3950979,
+        "Swapins": 187435456,
+        "Swapouts": 223970157
+      },
+      "swap": "total = 40960.00M  used = 33533.38M  free = 7426.62M  (encrypted)"
+    },
+    {
+      "unix_time": 1796611065.6133602,
+      "active": [
+        "reverse-2-resident"
+      ],
+      "system_zig_processes": 11,
+      "system_zig_sum_percent_cpu": 606.1999999999999,
+      "vm_pages": {
+        "Pages free": 3155,
+        "Pages occupied by compressor": 1184515,
+        "Pageins": 679336369,
+        "Pageouts": 3962181,
+        "Swapins": 188174657,
+        "Swapouts": 224688476
+      },
+      "swap": "total = 34816.00M  used = 33108.19M  free = 1707.81M  (encrypted)"
+    }
+  ]
+}
