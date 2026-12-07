@@ -255,13 +255,14 @@ recovery keyring. Lite streams the encrypted export directly to a new file.
 
 ```sh
 antfly lite backup app.aflite --out retained.afe --keyring /run/keys/backup.json
-antfly lite restore retained.afe --out recovered.aflite \
-  --keyring /run/keys/backup.json --staging-dir /secure/work
+antfly lite --file-keyring /run/keys/destination.json restore retained.afe \
+  --out recovered.aflite --keyring /run/keys/backup.json
 ```
 
-The restored database uses the normal native Lite format. Place it and the
-private staging directory on encrypted volumes. `lite import` accepts the
-same recovery options and applies its existing target replacement rules.
+The restore reads the archive directly from ciphertext and creates the new Lite
+generation under the destination file key. The archive keyring and destination
+keyring can have different owners. `lite import` accepts the same recovery
+options and applies its existing target replacement rules.
 See [backup key rotation and recovery](../docs/reference/backup-preflight.md#encrypted-backup-exports).
 
 A Lite database is provisioned with the default `full_text_index_v0`

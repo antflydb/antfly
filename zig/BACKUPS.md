@@ -216,10 +216,18 @@ The manifest preserves range boundaries, shard IDs and artifact digests. A
 single-range portable export keeps its existing AFB payload and companion.
 Use `antfly restore --input` to restore the file bundle to a server table.
 
-Server and single-table Lite CLI readers authenticate into private scratch before
-handing the AFB and companion to their validator. The embedded SDK importer
-streams a multi-table AFE into an unpublished destination generation. Index and
-enrichment work starts after the full archive authenticates.
+Lite CLI `restore` and `import` authenticate the AFE terminator and physical EOF,
+then read the AFB directly from the original ciphertext. A sparse offset index
+lets AFB2 seek to its footer and lets older AFB1 archives rewind. Each cache
+refill verifies the frame tags and the digest recorded during the first pass.
+The CLI checks the embedded companion against the recovered payload and stages
+the database under the destination's file policy. It accepts the legacy
+`--staging-dir` argument without creating plaintext scratch.
+
+Server restore and offline backup inspection still use private scratch for
+decrypted AFBs and companions. The embedded SDK importer streams a multi-table
+AFE into an unpublished generation and starts index and enrichment work after
+the full archive authenticates.
 
 `backup rewrap` verifies and copies the original
 frames and wraps their archive key under the new recovery key. `backup rekey`
