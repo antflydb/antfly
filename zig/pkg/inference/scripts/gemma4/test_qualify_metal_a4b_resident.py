@@ -105,6 +105,10 @@ class ResidentQualificationTest(unittest.TestCase):
                         dispatch.append(
                             ["termite_apply_rms_norm_rows", 32, 870, 1, 32, 1, 1]
                         )
+                    elif "scalar32" in active:
+                        dispatch.append(
+                            ["termite_apply_rms_norm_rows", 870, 1, 1, 32, 1, 1]
+                        )
                     encoders = [dict(dispatches=dispatch)]
                 else:
                     log = (
@@ -180,6 +184,11 @@ class ResidentQualificationTest(unittest.TestCase):
             result = json.loads((screened / "comparison.json").read_text())
             self.assertEqual(result["status"], "below_screen_threshold")
             self.assertFalse(list(screened.glob("pair-*")))
+            self.assertFalse(list(screened.glob("screen-*-1-*")))
+            self.assertEqual(
+                result["first_screen_gains_percent"]["prefill_s"]["scalar32"], 0
+            )
+            self.assertTrue((screened / "dispatch-scalar32/receipt.json").is_file())
             self.assertFalse(list(screened.glob("combined-correctness")))
             self.assertEqual(
                 {

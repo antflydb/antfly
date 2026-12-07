@@ -295,9 +295,7 @@ def main():
         return row
 
     # Prove the public binary reached each requested launch geometry.
-    observed = {}
-    for arm in ((), tuple(switches)):
-        label = "dispatch-candidates" if arm else "dispatch-default"
+    def inspect_dispatch(label, arm):
         run(label, "native", arm, verify_dispatch=True, output_tokens=2)
         buffers = json.loads((dest / label / "buffers.json").read_text())["buffers"]
         dispatches = [
@@ -330,15 +328,26 @@ def main():
             ),
             attention=observed_flash,
         )
-        observed[label] = schedules
+        return schedules
+
+    observed = {"dispatch-default": inspect_dispatch("dispatch-default", ())}
+    candidates = inspect_dispatch("dispatch-candidates", tuple(switches))
+    observed["dispatch-candidates"] = candidates
+    # Ordered row normalization takes precedence over the scalar launch.
+    # Test the scalar switch alone when that precedence masks its geometry.
+    if candidates["rms"] and not candidates["scalar32"]:
+        observed["dispatch-scalar32"] = inspect_dispatch(
+            "dispatch-scalar32", ("scalar32",)
+        )
     (dest / "dispatch.json").write_text(json.dumps(observed, indent=2))
     changed = {
         key
         for key in switches
-        if observed["dispatch-candidates"][key]
+        if any(schedule[key] for schedule in observed.values())
         and not observed["dispatch-default"][key]
     }
     gains = {}
+    first_gains = {}
     selected = ()
     improved_phases = []
     for group, phase, cap in ((PREFILL, "prefill_s", 1), (DECODE, "decode_s", 64)):
@@ -346,17 +355,37 @@ def main():
         if len(arms) == 1:
             continue
         screens = {arm: [] for arm in arms}
-        for rep, order in enumerate((arms, arms[::-1])):
-            for arm in order:
-                label = f"screen-{phase}-{rep}-{'-'.join(arm) or 'default'}"
-                screens[arm].append(run(label, "native", arm, output_tokens=cap))
+        for arm in arms:
+            label = f"screen-{phase}-0-{'-'.join(arm) or 'default'}"
+            screens[arm].append(run(label, "native", arm, output_tokens=cap))
+        baseline = screens[()][0]
+        if not baseline["correct"] or baseline[phase] <= 0:
+            raise ValueError(f"invalid {phase} control")
+        first_gains[phase] = {
+            "+".join(arm): 100 * (1 - screens[arm][0][phase] / baseline[phase])
+            for arm in arms
+            if arm
+        }
+        contenders = [
+            arm
+            for arm in arms
+            if arm
+            and screens[arm][0]["correct"]
+            and first_gains[phase]["+".join(arm)] > 0
+            and first_gains[phase]["+".join(arm)] >= args.min_screen_gain_percent
+        ]
+        if not contenders:
+            continue
+        for arm in [*reversed(contenders), ()]:
+            label = f"screen-{phase}-1-{'-'.join(arm) or 'default'}"
+            screens[arm].append(run(label, "native", arm, output_tokens=cap))
         if not all(r["correct"] for r in screens[()]):
             raise ValueError("control failed the frozen prefix")
         control = median_times(screens[()])[phase]
         if control <= 0:
             raise ValueError(f"missing {phase} measurement")
         eligible = [
-            arm for arm in arms if arm and all(r["correct"] for r in screens[arm])
+            arm for arm in contenders if all(r["correct"] for r in screens[arm])
         ]
         gains[phase] = {
             "+".join(arm): 100 * (1 - median_times(screens[arm])[phase] / control)
@@ -372,6 +401,7 @@ def main():
     screen = dict(
         selected=selected,
         gains_percent=gains,
+        first_screen_gains_percent=first_gains,
         min_screen_gain_percent=args.min_screen_gain_percent,
     )
 
