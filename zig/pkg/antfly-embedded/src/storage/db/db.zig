@@ -3966,7 +3966,7 @@ pub const DB = struct {
         if (fence.owner != @as(*const anyopaque, self)) return error.InvalidArgument;
         if (comptime storage_engine.enabled) return fence.captureStatement();
         if (!fence.primary.active or !fence.replay.active) return error.InvalidArgument;
-        return self.captureRelationalStatementSnapshot();
+        return self.captureRelationalStatementSnapshotLocal(&.{}, true);
     }
 
     pub fn captureRelationalStatementSnapshot(self: *DB) !RelationalStatementSnapshot {
@@ -4003,6 +4003,10 @@ pub const DB = struct {
 
     pub fn captureRelationalStatementSnapshotWithGraphs(self: *DB, names: []const []const u8) !RelationalStatementSnapshot {
         if (comptime storage_engine.enabled) return RelationalStatementSnapshot.fromIssued(try storage_engine.call("captureRelationalStatementSnapshotWithGraphs", .{ self, names }));
+        return self.captureRelationalStatementSnapshotLocal(names, false);
+    }
+
+    fn captureRelationalStatementSnapshotLocal(self: *DB, names: []const []const u8, capture_indexes: bool) !RelationalStatementSnapshot {
         if (names.len > 64) return error.InvalidQueryRequest;
         // Capturing a visibility cut does not expose row bytes. A protected
         // statement captures only the owner policy epoch; each later scan
@@ -4079,6 +4083,11 @@ pub const DB = struct {
             captured_graphs += 1;
         }
         return .{
+            // Pin the index plan under the same shared apply lock as the
+            // schema and primary read cut. Later SQL pages cannot cross an
+            // index replacement while serving this statement.
+            .index_catalog_captured = capture_indexes,
+            .indexes = if (capture_indexes) self.core.relational_indexes.acquire() else null,
             .graphs = graphs,
             .read_at_ns = capture_time,
             .graph_allocator = self.alloc,

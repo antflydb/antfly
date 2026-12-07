@@ -17,11 +17,13 @@
 const std = @import("std");
 
 const Kind = enum { keyword, integer, boolean, blob };
+pub const Index = struct { name: []const u8, column: []const u8 };
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 
 pub const Schema = struct {
     columns: std.array_hash_map.String(Kind),
+    indexes: []const Index,
 
     pub fn checkPublic(self: Schema, row: std.json.Value, private: []const u8) !void {
         const columns = self.columns;
@@ -64,7 +66,9 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, private: []const u8) !Sche
         error.OutOfMemory => return err,
         else => return error.InvalidProtectedColumnPolicy,
     };
-    const root = try object(value, 4);
+    if (value != .object) return error.InvalidProtectedColumnPolicy;
+    const declared = value.object.get("relational_indexes");
+    const root = try object(value, if (declared == null) 4 else 5);
     const version = try field(root, "version");
     if (version != .integer or version.integer != 1 or !std.mem.eql(u8, try text(root, "storage_mode"), "relational") or
         !std.mem.eql(u8, try text(root, "default_type"), "row")) return error.InvalidProtectedColumnPolicy;
@@ -81,15 +85,38 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, private: []const u8) !Sche
     for (required.array.items) |req| {
         if (req != .string) return error.InvalidProtectedColumnPolicy;
         const name = req.string;
-        if (name.len == 0 or name.len > 63 or !std.ascii.isLower(name[0])) return error.InvalidProtectedColumnPolicy;
-        for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_') return error.InvalidProtectedColumnPolicy;
+        if (!identifier(name)) return error.InvalidProtectedColumnPolicy;
         const column = try object(try field(props.object, name), 1);
         const kind = std.meta.stringToEnum(Kind, try text(column, "type")) orelse return error.InvalidProtectedColumnPolicy;
         if ((kind == .blob) != std.mem.eql(u8, name, private) or columns.contains(name)) return error.InvalidProtectedColumnPolicy;
         try columns.put(a, name, kind);
     }
     if (!columns.contains(private)) return error.InvalidProtectedColumnPolicy;
-    return .{ .columns = columns };
+    var indexes: std.ArrayList(Index) = .empty;
+    if (declared) |list| {
+        if (list != .array or list.array.items.len > 64) return error.InvalidProtectedColumnPolicy;
+        for (list.array.items) |item| {
+            const index = try object(item, 2);
+            const name = try text(index, "name");
+            if (!identifier(name)) return error.InvalidProtectedColumnPolicy;
+            const keys = try field(index, "keys");
+            if (keys != .array or keys.array.items.len != 1) return error.InvalidProtectedColumnPolicy;
+            const column = try text(try object(keys.array.items[0], 1), "column");
+            const kind = columns.get(column) orelse return error.InvalidProtectedColumnPolicy;
+            if (kind == .blob) return error.InvalidProtectedColumnPolicy;
+            for (indexes.items) |prior| {
+                if (std.mem.eql(u8, prior.name, name) or std.mem.eql(u8, prior.column, column)) return error.InvalidProtectedColumnPolicy;
+            }
+            try indexes.append(a, .{ .name = name, .column = column });
+        }
+    }
+    return .{ .columns = columns, .indexes = indexes.items };
+}
+
+fn identifier(name: []const u8) bool {
+    if (name.len == 0 or name.len > 63 or !std.ascii.isLower(name[0])) return false;
+    for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '_') return false;
+    return true;
 }
 
 test "protected relational enrollment rejects nested expressions and ambiguous typed columns" {
@@ -100,6 +127,23 @@ test "protected relational enrollment rejects nested expressions and ambiguous t
         \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visible":{"type":"boolean"},"secret":{"type":"blob"}},"required":["visible","secret"],"additionalProperties":false}}}}
     ;
     _ = try parse(a, schema, "secret");
+    const index = "{\"name\":\"by_visible\",\"keys\":[{\"column\":\"visible\"}]}";
+    const with_index = try std.fmt.allocPrint(a, "{{\"relational_indexes\":[{s}],{s}", .{ index, schema[1..] });
+    const indexed = try parse(a, with_index, "secret");
+    try std.testing.expectEqualStrings("visible", indexed.indexes[0].column);
+    const invalid_indexes = [_][]const u8{
+        "{\"name\":\"by_private\",\"keys\":[{\"column\":\"secret\"}]}",
+        "{\"name\":\"by_visible\",\"keys\":[{\"column\":\"visible\"},{\"column\":\"secret\"}]}",
+        "{\"name\":\"by_visible\",\"keys\":[{\"column\":\"visible\"}],\"include_columns\":[\"secret\"]}",
+        "{\"name\":\"by_visible\",\"keys\":[{\"column\":\"visible\"}],\"where\":[{\"column\":\"secret\",\"op\":\"not_null\"}]}",
+        "{\"name\":\"expr\",\"keys\":[{\"expression\":{\"op\":\"column\",\"column\":\"secret\"}}]}",
+        "{\"name\":\"by_visible\",\"keys\":[{\"column\":\"visible\"}],\"unique\":true}",
+        index ++ "," ++ index,
+    };
+    for (invalid_indexes) |declaration| {
+        const candidate = try std.mem.replaceOwned(u8, a, with_index, index, declaration);
+        try std.testing.expectError(error.InvalidProtectedColumnPolicy, parse(a, candidate, "secret"));
+    }
     const invalid: []const struct { before: []const u8, after: []const u8 } = &.{
         .{ .before = "\"type\":\"blob\"", .after = "\"type\":\"blob\",\"index\":true" },
         .{ .before = "\"type\":\"blob\"", .after = "\"type\":\"blob\",\"default\":\"public\"" },

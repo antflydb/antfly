@@ -69,8 +69,21 @@ pub const Config = struct {
     issuer: []const u8,
     signing_secret: []const u8,
     auth_revision: *const std.atomic.Value(u64),
+    /// Live SQL ACL/membership epoch of the authenticated catalog. Required by
+    /// relational handles. The immutable enrollment epoch is its lower bound.
+    sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
     file_keys: record.KeyProvider,
     field_keys: ?record.KeyProvider,
+
+    /// Statement admission takes the catalog epoch from the SQL ACL snapshot
+    /// that supplied the roles. Recheck it against the live catalog at use.
+    pub fn sqlPrincipalScope(self: Config, access: roles.Access, admitted_epoch: u64) !roles.Scope {
+        const current = self.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;
+        if (current.load(.acquire) != admitted_epoch or admitted_epoch < self.policy.catalog_epoch) return error.Forbidden;
+        var scope = self.policy.principalScope(access);
+        scope.catalog_epoch = admitted_epoch;
+        return scope;
+    }
 };
 
 const FileKeys = struct {
@@ -141,6 +154,8 @@ const State = struct {
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
         var hash = Sha.init(.{});
         if (schema) |bytes| {
+            const live_epoch = cfg.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;
+            if (live_epoch.load(.acquire) < cfg.policy.catalog_epoch) return error.InvalidProtectedColumnPolicy;
             state.column_schema = try ColumnSchema.parse(scratch, bytes, cfg.policy.field);
             state.schema_bytes = try scratch.dupe(u8, bytes);
             inline for (.{ cfg.policy.read_role, cfg.policy.write_role, cfg.policy.decrypt_role }) |role| {
@@ -189,15 +204,40 @@ const State = struct {
     }
 
     fn authorized(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !void {
+        _ = try self.admit(token, access, decrypt);
+    }
+
+    pub const Grant = struct {
+        revision: u64,
+        epoch: u64,
+        expires: i64,
+
+        pub fn check(self: Grant, state: *State) !void {
+            const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
+            if (self.revision != state.config.auth_revision.load(.acquire) or self.expires < now or self.expires > now +| roles.ttl_seconds)
+                return error.Forbidden;
+            if (state.column_schema != null and self.epoch != state.config.sql_catalog_epoch.?.load(.acquire)) return error.Forbidden;
+        }
+    };
+
+    pub fn admit(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !Grant {
         const p = self.config.policy;
         const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
-        var proof = try roles.verify(self.alloc, self.config.signing_secret, self.config.issuer, p.principalScope(access), @intCast(now), token);
+        var scope = p.principalScope(access);
+        if (self.column_schema != null) {
+            scope.catalog_epoch = self.config.sql_catalog_epoch.?.load(.acquire);
+            if (scope.catalog_epoch < p.catalog_epoch) return error.Forbidden;
+        }
+        var proof = try roles.verify(self.alloc, self.config.signing_secret, self.config.issuer, scope, @intCast(now), token);
         defer proof.deinit();
         const user = proof.value;
-        if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null or user.auth_revision != self.config.auth_revision.load(.acquire))
+        if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
             return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role) or (decrypt and !hasRole(grants, p.decrypt_role))) return error.Forbidden;
+        const grant: Grant = .{ .revision = user.auth_revision, .epoch = user.catalog_epoch, .expires = user.expires };
+        try grant.check(self);
+        return grant;
     }
 
     fn secret(self: *State) !*const record.DataKey {
@@ -312,7 +352,14 @@ pub const Table = opaque {
         {
             s.connection = try db.Connection.createWithOptions(a, candidate, true, .{ .file_key_provider = s.file_keys.scoped(), .create_default_full_text_index = false });
             defer s.connection.close();
-            if (s.schema_bytes) |bytes| try s.connection.db.setSchemaJson(a, bytes);
+            if (s.schema_bytes) |bytes| {
+                try s.connection.db.setSchemaJson(a, bytes);
+                for (s.column_schema.?.indexes) |index| {
+                    // A fresh file has zero rows. Finish the durable index job
+                    // before the candidate can become visible to its caller.
+                    try s.connection.db.ensureRelationalIndexesReady(&.{index.name}, .none, null);
+                }
+            }
             try s.setFileIdentity();
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
@@ -479,6 +526,80 @@ pub const ColumnTable = opaque {
         return .{ .public_json = public, .private_value = private };
     }
 
+    /// Query the public relational projection with the ordinary Antfly SQL
+    /// compiler and a single native statement snapshot.
+    pub fn queryPublic(self: *ColumnTable, a: A, token: []const u8, sql: []const u8, parameters: []const std.json.Value) !@import("../../sql/runtime.zig").Result {
+        return @import("protected_column_sql.zig").execute(a, self.table().state(), token, sql, parameters);
+    }
+
+    const RelationalRows = @FieldType(db.Connection, "db").RelationalRows;
+
+    pub const IndexValue = union(enum) { keyword: []const u8, integer: i64, boolean: bool };
+
+    /// A snapshot over one enrolled public equality index. Close before the
+    /// parent table. Each page requires a current read proof for the table.
+    pub const IndexCursor = opaque {
+        const Cursor = struct { state: *State, reader: RelationalRows.Reader };
+
+        fn inner(self: *IndexCursor) *Cursor {
+            return @ptrCast(@alignCast(self));
+        }
+
+        pub fn close(self: *IndexCursor) void {
+            const c = self.inner();
+            c.reader.deinit();
+            c.state.alloc.destroy(c);
+        }
+
+        pub const Page = struct {
+            arena: std.heap.ArenaAllocator,
+            keys: []const []const u8,
+            more: bool,
+
+            pub fn deinit(self: *Page) void {
+                self.arena.deinit();
+                self.* = undefined;
+            }
+        };
+
+        pub fn next(self: *IndexCursor, a: A, token: []const u8, limit: usize) !Page {
+            const c = self.inner();
+            try c.state.authorized(token, .read, false);
+            var native = try c.reader.nextPage(a, c.state.io, .{ .rows = limit });
+            defer native.deinit();
+            var arena = std.heap.ArenaAllocator.init(a);
+            errdefer arena.deinit();
+            const keys = try arena.allocator().alloc([]const u8, native.rows.len);
+            for (native.rows, keys) |row, *key| key.* = try arena.allocator().dupe(u8, row.key);
+            try c.state.authorized(token, .read, false);
+            return .{ .arena = arena, .keys = keys, .more = native.more };
+        }
+    };
+
+    pub fn publicEqual(self: *ColumnTable, token: []const u8, name: []const u8, value: IndexValue) !*IndexCursor {
+        const s = self.table().state();
+        try s.authorized(token, .read, false);
+        const schema = s.column_schema.?;
+        const index = for (schema.indexes) |index| {
+            if (std.mem.eql(u8, name, index.name)) break index;
+        } else return error.IndexNotFound;
+        const bound: RelationalRows.Value = switch (schema.columns.get(index.column).?) {
+            .keyword => if (value == .keyword) .{ .string = value.keyword } else return error.InvalidProtectedIndexValue,
+            .integer => if (value == .integer) .{ .integer = value.integer } else return error.InvalidProtectedIndexValue,
+            .boolean => if (value == .boolean) .{ .boolean = value.boolean } else return error.InvalidProtectedIndexValue,
+            .blob => unreachable,
+        };
+        const c = try s.alloc.create(IndexCursor.Cursor);
+        errdefer s.alloc.destroy(c);
+        c.* = .{ .state = s, .reader = try s.connection.db.beginRelationalRows(s.alloc, .{
+            .index = index.name,
+            .fields = &.{},
+            .lower = .{ .values = &.{bound} },
+            .upper = .{ .values = &.{bound} },
+        }) };
+        return @ptrCast(c);
+    }
+
     pub fn delete(self: *ColumnTable, token: []const u8, row: []const u8) !void {
         try self.table().delete(token, row);
     }
@@ -590,7 +711,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     try std.testing.expectEqualStrings(next, reinserted.bytes);
 }
 
-test "protected Lite relational columns bind SQL grants to encrypted typed rows" {
+test "protected Lite relational columns and public indexes enforce live SQL grants" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -608,7 +729,7 @@ test "protected Lite relational columns bind SQL grants to encrypted typed rows"
     var field: Keyring = .{ .alloc = a, .io = io, .path = try tmp.dir.realPathFileAlloc(io, "private", scratch) };
     const path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "typed.aflite" });
     const schema =
-        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
+        \\{"version":1,"storage_mode":"relational","default_type":"row","relational_indexes":[{"name":"by_visits","keys":[{"column":"visits"}]}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"visits":{"type":"integer"},"notes":{"type":"blob"}},"required":["visits","notes"],"additionalProperties":false}}}}
     ;
     const rdr = "11111111111111111111111111111111";
     const wr = "22222222222222222222222222222222";
@@ -616,7 +737,8 @@ test "protected Lite relational columns bind SQL grants to encrypted typed rows"
     const alias = @import("../../system_catalog/privileges.zig").role_alias_prefix;
     const policy: Policy = .{ .id = @splat(12), .database = "test", .table = "vitals", .table_id = 8, .field = "notes", .generation = 1, .catalog_epoch = 4, .read_role = rdr, .write_role = wr, .decrypt_role = priv };
     var revision: std.atomic.Value(u64) = .init(7);
-    const cfg: Config = .{ .policy = policy, .issuer = "hospital", .signing_secret = "11111111111111111111111111111111", .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider() };
+    var epoch: std.atomic.Value(u64) = .init(policy.catalog_epoch);
+    const cfg: Config = .{ .sql_catalog_epoch = &epoch, .policy = policy, .issuer = "hospital", .signing_secret = "11111111111111111111111111111111", .auth_revision = &revision, .file_keys = disk.provider(), .field_keys = field.provider() };
     const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
     const author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, policy.principalScope(.write), now);
     const doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, policy.principalScope(.read), now);
@@ -675,18 +797,81 @@ test "protected Lite relational columns bind SQL grants to encrypted typed rows"
         try std.testing.expect(public.private_value == null);
         try std.testing.expectError(error.ProtectedFieldKeyRequired, t.get(a, doctor, "one", true));
         try std.testing.expectError(error.ReadOnly, t.delete(author, "one"));
+        try std.testing.expectError(error.Forbidden, t.publicEqual(native, "by_visits", .{ .integer = 3 }));
+        try std.testing.expectError(error.IndexNotFound, t.publicEqual(reader, "notes", .{ .integer = 3 }));
+        try std.testing.expectError(error.InvalidProtectedIndexValue, t.publicEqual(reader, "by_visits", .{ .keyword = "3" }));
+        const matches = try t.publicEqual(reader, "by_visits", .{ .integer = 3 });
+        defer matches.close();
+        var page = try matches.next(a, reader, 128);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 1), page.keys.len);
+        try std.testing.expectEqualStrings("one", page.keys[0]);
+        var sql_rows = try t.queryPublic(a, reader, "SELECT visits FROM vitals WHERE visits = $1", &.{.{ .integer = 3 }});
+        defer sql_rows.deinit();
+        try std.testing.expectEqual(@as(usize, 1), sql_rows.output.rows.len);
+        try std.testing.expectEqual(@import("../../sql/ast.zig").ColumnType.integer, sql_rows.output.columns[0].type);
+        try std.testing.expectEqualStrings("3", sql_rows.output.rows[0][0].string);
+        try std.testing.expectError(error.Forbidden, t.queryPublic(a, native, "SELECT visits FROM vitals", &.{}));
+        try std.testing.expectError(error.UnsupportedProtectedSql, t.queryPublic(a, reader, "DELETE FROM vitals", &.{}));
+        try std.testing.expectError(error.UndefinedColumn, t.queryPublic(a, reader, "SELECT notes FROM vitals", &.{}));
+        try std.testing.expectError(error.UndefinedColumn, t.queryPublic(a, reader, "SELECT visits FROM vitals WHERE notes IS NOT NULL", &.{}));
+        epoch.store(5, .release);
+        try std.testing.expectError(error.Forbidden, matches.next(a, reader, 128));
+        try std.testing.expectError(error.Forbidden, t.get(a, doctor, "one", true));
+        try std.testing.expectError(error.Forbidden, cfg.sqlPrincipalScope(.read, 4));
     }
     const t = try ColumnTable.open(a, io, path, cfg, schema, false);
     defer t.close();
-    var cold = (try t.get(a, doctor, "one", true)).?;
+    const fresh_author = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{alias ++ wr}, .sql_roles = &.{wr}, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.write, 5), now);
+    const fresh_doctor = try roles.sign(scratch, cfg.signing_secret, cfg.issuer, .{ .principal = "alice", .roles = &.{ alias ++ rdr, alias ++ priv }, .sql_roles = &.{ rdr, priv }, .auth_revision = 7 }, try cfg.sqlPrincipalScope(.read, 5), now);
+    var cold = (try t.get(a, fresh_doctor, "one", true)).?;
     defer cold.deinit(a);
     try std.testing.expectEqualSlices(u8, marker, cold.private_value.?.bytes);
-    try t.delete(author, "one");
-    try std.testing.expect((try t.get(a, doctor, "one", true)) == null);
-    try t.put(author, "one", pubrow, "");
-    var empty = (try t.get(a, doctor, "one", true)).?;
+    try t.put(fresh_author, "one", "{\"visits\":4}", marker);
+    {
+        const stale = try t.publicEqual(fresh_doctor, "by_visits", .{ .integer = 3 });
+        defer stale.close();
+        var page = try stale.next(a, fresh_doctor, 1);
+        defer page.deinit();
+        try std.testing.expectEqual(@as(usize, 0), page.keys.len);
+    }
+    try t.delete(fresh_author, "one");
+    try std.testing.expect((try t.get(a, fresh_doctor, "one", true)) == null);
+    try t.put(fresh_author, "one", pubrow, "");
+    var empty = (try t.get(a, fresh_doctor, "one", true)).?;
     defer empty.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), empty.private_value.?.bytes.len);
     revision.store(8, .release);
-    try std.testing.expectError(error.Forbidden, t.get(a, doctor, "one", true));
+    try std.testing.expectError(error.Forbidden, t.get(a, fresh_doctor, "one", true));
+    // Use the same authenticated credential and SQL role signer as pgwire's
+    // catalog admission. A read-limited API key cannot mint a write proof.
+    const mgr = @import("../../usermgr/user_manager.zig");
+    const sql = @import("../../system_catalog/privileges.zig");
+    var store = mgr.MemoryStore.init(a);
+    defer store.deinit();
+    var policies = @import("antfly_casbin").MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try mgr.UserManager.init(a, store.iface(), try mgr.initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var perm = try mgr.Permission.initOwned(a, .table, policy.table, .read);
+    defer perm.deinit(a);
+    var user = try manager.createUser("hospital_reader", "test-password", &.{perm});
+    defer user.deinit(a);
+    var api_key = try manager.createApiKey(user.username, "public", &.{perm}, &.{}, null);
+    defer api_key.deinit(a);
+    var authenticated = try manager.validateApiKey(api_key.key.key_id, api_key.key_secret);
+    defer authenticated.deinit(a);
+    const credential = try std.fmt.allocPrint(scratch, "api-key:{s}", .{api_key.key.key_id});
+    const read_role: sql.Role = .{ .id = 1, .instance = @splat(0x11), .name = "public_reader", .creator = .bootstrap };
+    var grant: mgr.UserManager.SqlDelegation = .{ .principal_instance = authenticated.user_instance_id, .required = sql.Access.bit(.select), .roles = &.{read_role} };
+    revision.store(manager.role_revision, .release);
+    const sql_reader = try manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, cfg.signing_secret, cfg.issuer, try cfg.sqlPrincipalScope(.read, 5), now);
+    const public_index = try t.publicEqual(sql_reader, "by_visits", .{ .integer = 3 });
+    defer public_index.close();
+    var public_keys = try public_index.next(a, sql_reader, 1);
+    defer public_keys.deinit();
+    try std.testing.expectEqualStrings("one", public_keys.keys[0]);
+    try std.testing.expectError(error.Forbidden, t.get(a, sql_reader, "one", true));
+    grant.required = sql.Access.bit(.update);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(scratch, authenticated.username, credential, policy.table, grant, cfg.signing_secret, cfg.issuer, try cfg.sqlPrincipalScope(.write, 5), now));
 }
