@@ -287,8 +287,15 @@ cleanup, four crossed native and portable backups with wrapping-key and
 data-key rotation on replacement volumes, and the six-process distributed
 drill completed in 48.55 seconds. Each replacement endpoint returned the
 write committed with the original leader's volume offline. This run
-qualifies the pinned package. Changes after that revision require their
-own packaged qualification.
+qualifies the pinned package.
+
+A second pinned LinuxKit ARM64 ReleaseFast package from
+`603fb52a3b6c276e101baf55f013a0e6ca7576d6` passed the same 18 cases in
+54.96 seconds. Its SHA-256 was
+`3a56de249ad072122d56cfcae276b12cf606399075daaf5a6550f802a454a653`.
+The six-process recovery drill took 37.23 seconds. The managed Raft row
+and enrollment changes after that revision have separate linked tests.
+Their packaged qualification remains open.
 
 ### Using an AWS KMS wrapping key
 
