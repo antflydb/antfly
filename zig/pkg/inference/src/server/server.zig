@@ -10446,7 +10446,19 @@ pub const Node = struct {
         return scope.result.?;
     }
 
+    const ReadAdmissionFloor = struct {
+        prompt_tokens: usize,
+        required_scratch_bytes: usize,
+        domain_scratch_limit_bytes: usize,
+        shared_scratch_limit_bytes: ?usize,
+        denial: ?runtime.tier.memory.AdmissionAmounts.LimitExceeded,
+    };
+
     fn runLightOnContinuousPage(self: *Node, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !Qwen3VlReadResult {
+        return self.lightOnPageFor(false, model, model_path, image, prompt, max_tokens, control, excluded_epoch);
+    }
+
+    fn lightOnPageFor(self: *Node, comptime preflight: bool, model: *model_manager_mod.LoadedModel, model_path: []const u8, image: []const u8, prompt: []const u8, max_tokens: i32, control: InferenceExecutionControl, excluded_epoch: *?u64) !(if (preflight) ReadAdmissionFloor else Qwen3VlReadResult) {
         try control.check();
         const a = std.heap.smp_allocator;
         var cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedGeneratorProvider;
@@ -10592,6 +10604,10 @@ pub const Node = struct {
         // A matching bank covers the PAGE's KV. The provider checks its
         // actual physical bytes at cold reservation; a cold fallback checks
         // the full PAGE. Both share the same intrinsic generation validator.
+        if (preflight) {
+            const floor = try factory.inspectSolo(if (factory.kv_descriptor != null) 0 else null);
+            return .{ .prompt_tokens = estimate.token_count, .required_scratch_bytes = floor.scratch_bytes, .domain_scratch_limit_bytes = floor.domain_scratch_limit_bytes, .shared_scratch_limit_bytes = floor.shared_scratch_limit_bytes, .denial = floor.denial };
+        }
         factory.validateSolo(if (factory.kv_descriptor != null) 0 else null) catch |err| {
             if (err == error.ResourceLimitExceeded) if (control.admission_failure) |failure| if (failure.snapshot()) |denial| {
                 var detail: [512]u8 = undefined;
@@ -29116,6 +29132,59 @@ pub const Node = struct {
         return try instances.toOwnedSlice(allocator);
     }
 
+    /// Qualify one full image against the deployed continuous reader's own
+    /// singleton planning path. Do not load weights, join an epoch, or decode.
+    pub fn estimateReadPlacement(self: *Node, ctx: *httpx.Context) !httpx.Response {
+        var initial = httpInferenceExecutionControl(self, ctx);
+        try initial.check();
+        const bytes = (try ctx.body()) orelse return ctx.status(400).json(.{ .@"error" = "missing_body" });
+        if (bytes.len > 8 * 1024 * 1024) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        if (try self.acquireSlotUnits(ctx, 1)) |response| return response;
+        defer self.releaseSlotUnits(1);
+        const Request = struct { model: []const u8, image_base64: []const u8, max_tokens: u31, prompt: ?[]const u8 = null, cache_dtype: ?[]const u8 = null };
+        var parsed = std.json.parseFromSlice(Request, ctx.allocator, bytes, .{}) catch
+            return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        defer parsed.deinit();
+        const body = parsed.value;
+        if (body.model.len == 0 or body.max_tokens == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        if (body.cache_dtype) |dtype| initial.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
+        const decoder = std.base64.standard.Decoder;
+        const n = decoder.calcSizeForSlice(body.image_base64) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        if (n == 0) return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        if (n > readInlineSourceByteCap(self)) return ctx.status(413).json(.{ .@"error" = "PLACEMENT_REQUEST_TOO_LARGE" });
+        const image = try ctx.allocator.alloc(u8, n);
+        defer ctx.allocator.free(image);
+        decoder.decode(image, body.image_base64) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        const info = antfly_image.inspectEncoded(image) catch return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+
+        const selected = self.resolveReadRequestModelSelection(ctx.allocator, ctx.io, body.model) catch |err| return requestModelResolutionError(ctx, err);
+        defer ctx.allocator.free(selected.path);
+        if (try rejectDisallowedModel(self, ctx, selected.path)) |res| return res;
+        const control = self.bindModelSelection(selected, initial);
+        var handle = (self.model_manager.acquireCachedObservationFromDirWithControl(selected.path, control) catch |err| return modelLoadFailureResponse(ctx, err)) orelse return ctx.status(409).json(.{ .@"error" = "MODEL_NOT_LOADED" });
+        defer handle.release();
+        const model = handle.get();
+        const backend = model.session.backend();
+        if (!model.manifest.isLightOnOcr3() or !self.lightOnContinuousEnabled(backend) or !platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true)) return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" });
+        const contract = resolvedInferenceExecutorContract(self, "read", &model.manifest) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+        if (contract.batch.mode != .native) return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" });
+        const mime = image_pipeline.mimeEssenceForEncoded(image) orelse return ctx.status(400).json(.{ .@"error" = "INVALID_IMAGE" });
+        if (!manifestAcceptsExecutorMime(&model.manifest, mime)) return inferenceExecutorContractFailureResponse(ctx, error.UnsupportedInferenceMimeType);
+        if (effectiveRequestContentSecurity(self).max_image_dimension) |limit| if (info.width > limit or info.height > limit) return ctx.status(413).json(.{ .@"error" = "IMAGE_DIMENSION_LIMIT" });
+        validateInferenceExecutorInvocation(contract, .{ .item_count = 1, .text_bytes_per_item = if (body.prompt) |prompt| prompt.len else 0, .encoded_media_bytes = image.len, .decoded_pixels = try info.pixels(), .output_tokens_per_item = body.max_tokens, .media_parts_per_item = 1, .has_image = true }) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+        const prompt = resolveGenerativeReadPrompt(&model.manifest, body.prompt) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST" });
+        var excluded_epoch: ?u64 = null;
+        const floor = self.lightOnPageFor(true, model, selected.path, image, prompt, @intCast(body.max_tokens), control, &excluded_epoch) catch |err| switch (err) {
+            error.MemoryBudgetExceeded, error.ResourceLimitExceeded => return ctx.status(422).json(.{
+                .@"error" = "PLACEMENT_PLAN_LIMIT",
+                .message = "A planning or reserved-workspace limit was reached before a full-page estimate was available",
+            }),
+            else => return inferenceFailureResponse(ctx, err),
+        };
+        try control.check();
+        return ctx.json(.{ .version = @as(u8, 1), .backend = @tagName(backend), .width = info.width, .height = info.height, .max_tokens = body.max_tokens, .fits_single_page_floor = floor.denial == null, .floor = floor });
+    }
+
     /// Internal worker scheduling protocol, versioned independently of public
     /// inference schemas. It pins only an already loaded generation, tokenizes
     /// on the CPU and reads cache metadata; it never loads weights or creates KV.
@@ -30149,6 +30218,7 @@ pub const Node = struct {
         try prefixed.get("/_antfarm/readers", httpx.Handler.bind(self, antfarmReaders));
         try prefixed.post("/_antfarm/readers/apple", httpx.Handler.bind(self, antfarmAppleOcr));
         // Private worker scheduling metadata, under inference authentication.
+        try prefixed.post("/_placement/read", httpx.Handler.bind(self, estimateReadPlacement));
         try prefixed.post("/_placement/generate", httpx.Handler.bind(self, estimateGeneratePlacement));
         // Keep the retired endpoint deterministic when inference routes share
         // the standalone public server. Without an explicit tombstone, httpx
@@ -35378,6 +35448,7 @@ fn inferenceHttpRouteAdmission(comptime method: []const u8, comptime path: []con
             std.mem.eql(u8, path, "/generate/batch") or
             std.mem.eql(u8, path, "/models/instances") or
             std.mem.eql(u8, path, "/_antfarm/readers/apple") or
+            std.mem.eql(u8, path, "/_placement/read") or
             std.mem.eql(u8, path, "/_placement/generate") or
             std.mem.eql(u8, path, "/predict") or
             std.mem.eql(u8, path, "/read") or
@@ -61840,4 +61911,39 @@ test "dense ruled form shares one output budget across cell and footer and requi
     try std.testing.expect(partial.truncated and partial.grid == null);
     read = .{ .empty = true };
     try std.testing.expectError(error.DocumentUnresolved, Node.GenerativeRead.form(&read, &prepared));
+}
+
+test "read admission preflight empty request cannot activate the model" {
+    var node = try Node.init(std.testing.allocator, .{});
+    defer node.deinit();
+    var request = try httpx.Request.init(std.testing.allocator, .POST, "/ai/v1/_placement/read");
+    defer request.deinit();
+    var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.estimateReadPlacement(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    try std.testing.expectEqual(InferenceHttpRouteAdmission.inference, inferenceHttpRouteAdmission("POST", "/_placement/read"));
+}
+
+test "read admission preflight rejects invalid images and zero output before model selection" {
+    var node = try Node.init(std.testing.allocator, .{});
+    defer node.deinit();
+    for ([_][]const u8{
+        \\{"model":"absent","image_base64":"AQ==","max_tokens":0}
+        ,
+        \\{"model":"absent","image_base64":"!!!!","max_tokens":32}
+        ,
+        \\{"model":"absent","image_base64":"AQ==","max_tokens":32}
+        ,
+    }) |body| {
+        var request = try httpx.Request.init(std.testing.allocator, .POST, "/ai/v1/_placement/read");
+        defer request.deinit();
+        request.body = body;
+        var ctx = httpx.Context.init(std.testing.allocator, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try node.estimateReadPlacement(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    }
 }

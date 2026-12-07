@@ -908,6 +908,13 @@ fn publishAdmissionFailure(requests: []const AdmissionRequest, err: anyerror, fa
     }
 }
 
+pub const SingleRequestFloor = struct {
+    scratch_bytes: usize,
+    domain_scratch_limit_bytes: usize,
+    shared_scratch_limit_bytes: usize,
+    denial: ?AdmissionAmounts.LimitExceeded,
+};
+
 // Shared by reservation and cumulative request validation, so neither path
 // can omit required residency or confuse an impossible plan with contention.
 const AdmissionPlan = struct {
@@ -932,6 +939,11 @@ const AdmissionPlan = struct {
             plan.amounts = plan.amounts.merge(request.amounts) catch return error.ResourceLimitExceeded;
         }
         return plan;
+    }
+
+    fn validate(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
+        try self.validateDomains(controller, requests, failure);
+        try self.validateShared(requests, shared, failure);
     }
 
     fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
@@ -1778,6 +1790,18 @@ pub const AdmissionController = struct {
         );
     }
 
+    pub fn inspectSingleRequest(self: *AdmissionController, request: AdmissionRequest) !SingleRequestFloor {
+        const requests = [_]AdmissionRequest{request};
+        const plan = try AdmissionPlan.init(&requests);
+        const required = try plan.required.total();
+        const shared = self.sharedLimitsSnapshot();
+        var denial: ?AdmissionAmounts.LimitExceeded = null;
+        plan.validate(self, &requests, shared, &denial) catch |err| {
+            if (denial == null) return err;
+        };
+        return .{ .scratch_bytes = required.scratchTotalBytes(), .domain_scratch_limit_bytes = request.limits.scratch_limit_bytes, .shared_scratch_limit_bytes = shared.scratch_limit_bytes, .denial = denial };
+    }
+
     /// Check an operation's entire owned working set without charging it again.
     /// No live-memory probe or occupancy check belongs in intrinsic feasibility.
     pub fn validateRequests(self: *AdmissionController, requests: []const AdmissionRequest) !void {
@@ -1790,8 +1814,7 @@ pub const AdmissionController = struct {
 
     fn validateRequestPlan(self: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(self, requests, failure);
-        try plan.validateShared(requests, self.sharedLimitsSnapshot(), failure);
+        try plan.validate(self, requests, self.sharedLimitsSnapshot(), failure);
     }
 
     pub fn tryAcquireRequestsWithPressure(
@@ -7117,4 +7140,25 @@ test "device admission drains refills and serves ordered starts without blocking
     controller.dequeueDeviceStart(&admitted_continuation);
     var refilled = try controller.tryAcquireRequests(&.{refill}, false);
     refilled.release();
+}
+
+test "read admission preflight includes required residency and leaves occupancy unchanged" {
+    var controller: AdmissionController = .{};
+    const request = AdmissionRequest{
+        .backend_class = .gpu,
+        .amounts = .{ .backend_scratch_bytes = 8 },
+        .required_residency = .fromAmounts(.cpu, .{ .host_scratch_bytes = 3 }),
+        .limits = .{ .scratch_limit_bytes = 10 },
+    };
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 10 });
+    const refused = try controller.inspectSingleRequest(request);
+    try std.testing.expectEqual(@as(usize, 11), refused.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 10), refused.denial.?.limit_bytes);
+    try std.testing.expectEqual(@as(usize, 11), refused.denial.?.requested_bytes);
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 11 });
+    const accepted = try controller.inspectSingleRequest(request);
+    try std.testing.expect(accepted.denial == null);
+    try controller.validateRequests(&.{request});
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
 }

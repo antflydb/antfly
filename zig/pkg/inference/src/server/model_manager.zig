@@ -2591,6 +2591,14 @@ pub const ModelManager = struct {
         try self.validateGenerationRemainder(remaining[0..requests.len]);
     }
 
+    pub fn inspectGenerationFloor(self: *ModelManager, request: GenerationAdmissionRequest) !runtime.tier.memory.SingleRequestFloor {
+        var remaining: [2]runtime.tier.memory.AdmissionRequest = undefined;
+        _ = try prepareGenerationRequests(&.{request}, &remaining);
+        try self.ensureResourceOwnerReady();
+        self.applyPhysicalRunLimits(remaining[0..1]);
+        return self.admissionController().inspectSingleRequest(remaining[0]);
+    }
+
     fn validateGenerationRemainder(self: *ModelManager, remaining: []runtime.tier.memory.AdmissionRequest) !void {
         try self.ensureResourceOwnerReady();
         self.applyPhysicalRunLimits(remaining);

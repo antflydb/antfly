@@ -205,6 +205,11 @@ inference. For a throughput pilot, pass
 changes the extraction recipe. Use a separate pilot table or corpus before
 promoting it to a production profile. Qualify both sizes on the deployed pool
 and compare extraction quality across representative PDFs before backfill.
+On continuous Metal or CUDA workers, check a representative rendered page with
+the [reader admission preflight](../../docs/reference/inference-runtime.md#qualify-a-lightonocr-gpu-reader-before-indexing)
+before starting the pilot. Use the pilot's model revision, render size and
+output allowance. The reported scratch floor is for one page; measure throughput
+and transcription quality separately.
 The native `/read` contract uses
 an image-only prompt; the extraction producer sends no prompt to readers.
 The profile permits up to 8192 output tokens per page, matching the native
