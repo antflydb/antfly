@@ -193,5 +193,58 @@
       ]
     }
   },
-  "decision": "All three candidates fell below the 15% preliminary prefill improvement threshold. Stopped after one pair each."
+  "decision": "All three candidates fell below the 15% preliminary prefill improvement threshold. Stopped after one pair each.",
+  "attention_comparison": {
+    "case": "870 input, one output, resident Q4_0, M4 Max. Diagnostic llama.cpp build separates Q4, attention, router and other encoder families. Both pinned invocations emitted identical stdout. Native dispatches used one 870-row chunk; pinned used 512 and 358 rows.",
+    "pinned_trace_sha256": "53a17aa9c2ef4013cee0ccdfd65b5aaf376ef3e68b15040f1fee277f01d29306",
+    "pinned_runs": [
+      {
+        "arm": "control",
+        "sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+        "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+        "ms": 673.66
+      },
+      {
+        "arm": "families",
+        "sha256": "9796703e0fa45cb8d60ef55f3f6ecfc832dcb5cb9abec8a576fd46b84a10d3e7",
+        "stdout_sha256": "b28504a8a8903cfaa6377f5d0ff6f6bd887d1bb35c20d9469183a30e48a79d6a",
+        "ms": 718.59
+      }
+    ],
+    "pinned_attention": [
+      {
+        "kernels": [
+          "kernel_flash_attn_ext_blk",
+          "kernel_flash_attn_ext_f16_dk256_dv256"
+        ],
+        "encoder_count": 50,
+        "ms": 20.563
+      },
+      {
+        "kernels": [
+          "kernel_flash_attn_ext_blk",
+          "kernel_flash_attn_ext_f16_dk512_dv512"
+        ],
+        "encoder_count": 10,
+        "ms": 9.466
+      }
+    ],
+    "native_trace_sha256": "420b3a4666ed41f4631c09dac7c05d45348db544f55725546c15b6e2e973c33e",
+    "native_attention_only": [
+      {
+        "kernels": [
+          "termite_paged_attention_kv_1x"
+        ],
+        "encoder_count": 25,
+        "ms": 180.584
+      },
+      {
+        "kernels": [
+          "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1"
+        ],
+        "encoder_count": 5,
+        "ms": 22.957
+      }
+    ]
+  }
 }
