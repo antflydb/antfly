@@ -501,10 +501,19 @@ test "CUDA strict transfer audit rejects downloads before any driver access" {
     try std.testing.expectError(error.InvalidCudaState, (DeviceBuffer{ .ptr = 4096, .len = 2 }).copyToHost(undefined, &bytes));
 }
 
-test "CUDA immutable allocation purpose fits original descriptor and survives checked free failure" {
-    const Original = struct { ptr: driver_mod.CUdeviceptr = 0, len: usize = 0, allocation_bytes: usize = 0, allocation_token: ?allocation_ledger.Token = null, borrowed: bool = false };
-    try std.testing.expectEqual(@sizeOf(Original), @sizeOf(DeviceBuffer));
-    try std.testing.expectEqual(@alignOf(Original), @alignOf(DeviceBuffer));
+test "CUDA immutable allocation purpose fits descriptor padding and survives checked free failure" {
+    const WithoutPurpose = struct {
+        ptr: driver_mod.CUdeviceptr,
+        len: usize,
+        allocation_bytes: usize,
+        allocation_token: ?allocation_ledger.Token,
+        borrowed: bool,
+        periodic_slot: u16,
+        periodic_ticket: u32,
+        observation_epoch: u32,
+    };
+    try std.testing.expectEqual(@sizeOf(WithoutPurpose), @sizeOf(DeviceBuffer));
+    try std.testing.expectEqual(@alignOf(WithoutPurpose), @alignOf(DeviceBuffer));
     const Mock = struct {
         var fail_free: bool = true;
         var fail_alloc: bool = true;

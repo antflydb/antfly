@@ -7130,7 +7130,8 @@ test "video inspection shares timestamps and decode metadata and honors cancella
             try std.testing.expectEqual(actual.len, count.frames);
             try std.testing.expectEqual(@as(usize, 1), scope.count);
             try std.testing.expect(replayed > 0);
-            try std.testing.expectEqual(replayed, entry.source.total_bytes - before_replay);
+            try std.testing.expectEqual(before_replay, entry.source.total_bytes);
+            try std.testing.expectEqual(reads, entry.source.reads);
         }
         try std.testing.expectError(error.Timeout, selectedConfiguredPresentationUs(a, bytes, .{ .deadline_ns = 0 }, configuration));
     }
