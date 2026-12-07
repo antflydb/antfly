@@ -1,0 +1,35 @@
+{
+  "host": "Wolfspider (M4 Max, 36 GiB unified memory)",
+  "model": "google/diffusiongemma-26B-A4B-it BF16",
+  "bundle_sha256": "e7f31d2c3be95fab113bbf7ee6b42241e21e457403de19b84f4efb11f835a066",
+  "projector_sha256": "9e95b371306f61563ea439e16c8faa5539b5daae6a8b2628da53513e43fa337e",
+  "raw_invoice_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+  "binary_sha256": "d0fb9fcb9573072c57992a5e934f43e39c36fa388b650f4695b5b3142dbf4681",
+  "prompt_ids_sha256_le_i32": "e067e82889058a3867f8801bfce780ce23273eb5e0f1df082be0284fab9d7fb2",
+  "output_ids_sha256_le_i32": "fd3ce82c0ec56ec2f6fae383f914e46129431552342ce5ee8f1e7765458d1536",
+  "prompt_tokens": 287,
+  "output_tokens": 15,
+  "committed_blocks": 1,
+  "refinement_passes": 2,
+  "scope": "One fresh antfly inference generate process from the raw PNG. Files were read before timing. Weights were on the external T9 SSD. Built-in MPS arithmetic with compact file-backed expert weights and opt-in grouped activations and projection batching. Process memory reported by /usr/bin/time -l. No concurrent compilation or inference was observed. The fork run is pending.",
+  "measurements": {
+    "engine": "native",
+    "phases": {
+      "media_projection_ns": 4211679000,
+      "prompt_prefill_ns": 53007240000,
+      "request_ns": 141166022000,
+      "refinement_ns": 88157469000,
+      "first_commit_ns": 196927756000,
+      "peak_metal_owned_tensor_bytes": 10332590320
+    },
+    "answer": "The invoice number is 12345.",
+    "first_visible_s": 197.20564729184844,
+    "fresh_s": 197.32174987485632,
+    "peers": [],
+    "peak_rss_bytes": 10079289344,
+    "peak_footprint_bytes": 14093084728,
+    "offloaded_layers": null
+  },
+  "native_timing_sha256": "56e84952ddaf54c626c2984e816d67cb81bf79960fa8492c4b3f6a77e0739e83",
+  "native_trace_sha256": "a015d9f44523e57232dc6fe7d72ad4b48dd43efd12e4c5414a858940dfd00db9"
+}
