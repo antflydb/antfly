@@ -68,7 +68,9 @@ class ResidentQualificationTest(unittest.TestCase):
                     gate = "gate" in active
                     down = "down" in active
                     rms = "rms" in active
-                    ids = output_ids[:-1] + [999] if rms else output_ids
+                    ids = output_ids[: int(command[command.index("--max-tokens") + 1])]
+                    if rms:
+                        ids[-1] = 999
                     timing = dict(
                         prefill_inner=100 if rms else 500,
                         decode_inner=300 if gate and not down else 600,
@@ -162,6 +164,28 @@ class ResidentQualificationTest(unittest.TestCase):
             self.assertEqual(len(list(out.glob("replay-*/receipt.json"))), 6)
             self.assertFalse(list(out.glob("screen-*-attention")))
             self.assertTrue((out / "layer-15-projections.json").is_file())
+            screened = root / "screen-only"
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [*args[:-1], str(screened), "--min-screen-gain-percent", "60"],
+                ),
+                patch.object(qualification.subprocess, "run", side_effect=execute),
+                patch("builtins.print"),
+            ):
+                qualification.main()
+            result = json.loads((screened / "comparison.json").read_text())
+            self.assertEqual(result["status"], "below_screen_threshold")
+            self.assertFalse(list(screened.glob("pair-*")))
+            self.assertFalse(list(screened.glob("combined-correctness")))
+            self.assertEqual(
+                {
+                    json.loads(p.read_text())["output_tokens"]
+                    for p in screened.glob("screen-*/receipt.json")
+                },
+                {1, 64},
+            )
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ from profile_metal_gemma4_a4b import parse_log
 PREFILL = {
     "attention": "TERMITE_METAL_ENABLE_A4B_FLASH_PREFILL_HD256",
     "rms": "ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM",
+    "scalar32": "ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP",
 }
 DECODE = {
     "gate": "ANTFLY_INFERENCE_METAL_ROUTED_GATE_FOUR_SIMDGROUPS",
@@ -85,7 +86,15 @@ def main():
         "out",
     ):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument(
+        "--min-screen-gain-percent",
+        type=float,
+        default=15,
+        help="Minimum phase improvement over the same-package control for full qualification",
+    )
     args = parser.parse_args()
+    if not 0 <= args.min_screen_gain_percent <= 100:
+        parser.error("--min-screen-gain-percent must be between 0 and 100")
     dest = args.out.resolve()
     dest.mkdir(parents=True, exist_ok=False)
     prompt = args.prompt.read_text()
@@ -186,7 +195,9 @@ def main():
     (dest / "inputs.json").write_text(json.dumps(manifest, indent=2))
     switches = PREFILL | DECODE
 
-    def run(label, engine, arm=(), profile=False, verify_dispatch=False):
+    def run(
+        label, engine, arm=(), profile=False, verify_dispatch=False, output_tokens=512
+    ):
         folder = dest / label
         folder.mkdir()
         env = clean.copy()
@@ -194,6 +205,7 @@ def main():
             env.update({switches[key]: "1" for key in arm})
             env["ANTFLY_INFERENCE_JSON_TOKEN_IDS"] = "1"
             cmd = [*native, "--json-timing", str(folder / "timing.json")]
+            cmd[cmd.index("--max-tokens") + 1] = str(output_tokens)
         else:
             binary = args.llama_replay if engine == "fixed" else args.llama
             if profile:
@@ -272,7 +284,8 @@ def main():
         row = dict(
             engine=engine,
             switches=arm,
-            correct=got == expected if got is not None else None,
+            output_tokens=output_tokens,
+            correct=got == expected[:output_tokens] if got is not None else None,
             prefill_s=pre,
             decode_s=dec,
             fresh_s=elapsed,
@@ -285,7 +298,7 @@ def main():
     observed = {}
     for arm in ((), tuple(switches)):
         label = "dispatch-candidates" if arm else "dispatch-default"
-        run(label, "native", arm, verify_dispatch=True)
+        run(label, "native", arm, verify_dispatch=True, output_tokens=2)
         buffers = json.loads((dest / label / "buffers.json").read_text())["buffers"]
         dispatches = [
             d for b in buffers for e in b["encoders"] for d in e["dispatches"]
@@ -309,7 +322,14 @@ def main():
             d[0] == "antfly_paged_attention_prefill_flash_generated_msl_v1"
             for d in dispatches
         )
-        schedules.update(rms=observed_rms, attention=observed_flash)
+        schedules.update(
+            rms=observed_rms,
+            scalar32=any(
+                d[:5] == ["termite_apply_rms_norm_rows", 870, 1, 1, 32]
+                for d in dispatches
+            ),
+            attention=observed_flash,
+        )
         observed[label] = schedules
     (dest / "dispatch.json").write_text(json.dumps(observed, indent=2))
     changed = {
@@ -318,35 +338,51 @@ def main():
         if observed["dispatch-candidates"][key]
         and not observed["dispatch-default"][key]
     }
-    # A runtime can decline a schedule. Keep measuring every available candidate.
-    arms = [
-        arm
-        for arm in dict.fromkeys(configurations(PREFILL) + configurations(DECODE))
-        if set(arm) <= changed
-    ]
-    screens = {arm: [] for arm in arms}
-    for rep, order in enumerate((arms, arms[::-1])):
-        for arm in order:
-            screens[arm].append(
-                run(f"screen-{rep}-{'-'.join(arm) or 'default'}", "native", arm)
-            )
-    if not all(r["correct"] for r in screens[()]):
-        raise ValueError("default package failed frozen-output qualification")
-
-    def winner(group, phase):
+    gains = {}
+    selected = ()
+    improved_phases = []
+    for group, phase, cap in ((PREFILL, "prefill_s", 1), (DECODE, "decode_s", 64)):
+        arms = [arm for arm in configurations(group) if set(arm) <= changed]
+        if len(arms) == 1:
+            continue
+        screens = {arm: [] for arm in arms}
+        for rep, order in enumerate((arms, arms[::-1])):
+            for arm in order:
+                label = f"screen-{phase}-{rep}-{'-'.join(arm) or 'default'}"
+                screens[arm].append(run(label, "native", arm, output_tokens=cap))
+        if not all(r["correct"] for r in screens[()]):
+            raise ValueError("control failed the frozen prefix")
+        control = median_times(screens[()])[phase]
+        if control <= 0:
+            raise ValueError(f"missing {phase} measurement")
         eligible = [
-            arm
-            for arm in configurations(group)
-            if arm in screens and all(r["correct"] for r in screens[arm])
+            arm for arm in arms if arm and all(r["correct"] for r in screens[arm])
         ]
-        return min(eligible, key=lambda arm: median_times(screens[arm])[phase])
+        gains[phase] = {
+            "+".join(arm): 100 * (1 - median_times(screens[arm])[phase] / control)
+            for arm in eligible
+        }
+        if eligible:
+            best = max(eligible, key=lambda a: gains[phase]["+".join(a)])
+            gain = gains[phase]["+".join(best)]
+            if gain > 0 and gain >= args.min_screen_gain_percent:
+                selected += best
+                improved_phases.append(phase)
 
-    selected = winner(PREFILL, "prefill_s") + winner(DECODE, "decode_s")
-    if selected and not run("combined-correctness", "native", selected)["correct"]:
-        selected = min(
-            (a for a in arms if all(r["correct"] for r in screens[a])),
-            key=lambda arm: median_times(screens[arm])["fresh_s"],
-        )
+    screen = dict(
+        selected=selected,
+        gains_percent=gains,
+        min_screen_gain_percent=args.min_screen_gain_percent,
+    )
+
+    def finish_screen(status):
+        screen["status"] = status
+        (dest / "comparison.json").write_text(json.dumps(screen, indent=2))
+        print(json.dumps(screen, indent=2))
+
+    if not selected:
+        finish_screen("below_screen_threshold")
+        return
     pairs = {"native": [], "pinned": []}
     for rep in range(5):
         for engine in ("native", "pinned") if rep % 2 == 0 else ("pinned", "native"):
@@ -354,13 +390,19 @@ def main():
                 f"pair-{rep}-{engine}", engine, selected if engine == "native" else ()
             )
             if engine == "native" and not r["correct"]:
-                raise ValueError(
-                    "selected configuration diverged on an alternating pair"
-                )
+                finish_screen("diverged_at_512")
+                return
             pairs[engine].append(r)
+        if rep == 0 and not any(
+            pairs["native"][0][phase] < pairs["pinned"][0][phase]
+            for phase in improved_phases
+        ):
+            screen["natural"] = paired_gaps(pairs["native"], pairs["pinned"])
+            finish_screen("behind_pinned_on_pilot")
+            return
     med = {k: median_times(v) for k, v in pairs.items()}
     result = dict(
-        selected=selected,
+        **screen,
         natural=paired_gaps(pairs["native"], pairs["pinned"]),
         medians=med,
         median_wins={k: med["native"][k] < med["pinned"][k] for k in PHASES},
