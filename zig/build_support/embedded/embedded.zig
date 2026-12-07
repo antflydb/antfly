@@ -592,6 +592,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi lite open options validate and configure ttl cleanup",
         "capi managed inference connections",
         "capi directory keyring",
+        "capi mounted directory import rechecks",
         "streamed embedded archive verifies",
         "capi directory restore coordinates with open handles and publishes atomically",
         "capi directory restore publishes with derived work drained",

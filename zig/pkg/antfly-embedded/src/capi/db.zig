@@ -4578,7 +4578,7 @@ fn importDatabaseImage(handle: *Handle, source: anytype) capi.ErrorCode {
         // whichever generation the durable publication selected.
         handle.db.close();
         handle.db_live = false;
-        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, archive, true, handle.directory_keys);
+        const restored = restoreDatabaseArchiveToDirectory(handle.alloc, io_impl.io(), path, archive, .import_into_empty, handle.directory_keys);
         var opts = handle.embedded_open_options;
         opts.backend_runtime = null;
         opts.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
@@ -4883,7 +4883,7 @@ pub fn restorePortableBackupToDirectory(
     replace: bool,
 ) !void {
     if (backup.len == 0) return error.InvalidArgument;
-    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, backup, replace, null);
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, backup, if (replace) .replace else .create, null);
 }
 
 fn restoreDatabaseArchiveToDirectory(
@@ -4891,7 +4891,7 @@ fn restoreDatabaseArchiveToDirectory(
     io: std.Io,
     dest_path: []const u8,
     source: anytype,
-    replace: bool,
+    mode: enum { create, replace, import_into_empty },
     directory_keys: ?*@import("directory_keys.zig").Mount,
 ) !void {
     const live_path = std.mem.trimEnd(u8, dest_path, "/");
@@ -4901,11 +4901,22 @@ fn restoreDatabaseArchiveToDirectory(
     // Reconcile an interrupted earlier publication before deciding whether
     // the destination exists.
     try transition.reconcilePublished();
-    if (capiPathExists(io, live_path) and !replace) return error.PathAlreadyExists;
-    if (replace) try @import("directory_keys.zig").verifyReplacement(alloc, io, live_path, directory_keys);
+    switch (mode) {
+        .create => if (capiPathExists(io, live_path)) return error.PathAlreadyExists,
+        .replace => try @import("directory_keys.zig").verifyReplacement(alloc, io, live_path, directory_keys),
+        .import_into_empty => {
+            // The mounted preflight released its read lease. A writer could
+            // have committed and closed before we acquired the exclusive lease.
+            var options: db_mod.OpenOptions = .{ .open_mode = .query_readonly, .exclusive_generation = &transition, .prefer_existing_identity_namespace = true };
+            if (directory_keys) |keys| options.primary_backend.lsm.directory_key = keys.root();
+            var current = try db_mod.DB.open(alloc, live_path, options);
+            defer current.close();
+            if (!try current.isPortableImportTargetEmpty(alloc)) return error.LiteImportTargetNotEmpty;
+        },
+    }
 
-    // A mounted import validates before closing the target. A path restore
-    // validates here after checking admission. Both borrow one catalog.
+    // In-memory callers can reuse a parsed archive. Streaming callers retain
+    // the same catalog while filling the unpublished generation.
     const parse_here = @TypeOf(source) == []const u8;
     var parsed = if (parse_here) try @import("database_backup.zig").parse(alloc, source) else {};
     defer if (parse_here) parsed.deinit();
@@ -4928,6 +4939,25 @@ fn restoreDatabaseArchiveToDirectory(
             return error.DurabilityOutcomeUnknown;
         },
     }
+}
+
+test "capi mounted directory import rechecks writer commits under its publication lease" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("mounted-restore");
+    defer dir.cleanup();
+    {
+        var before = try db_mod.DB.open(a, dir.path(), .{});
+        defer before.close();
+        try std.testing.expect(try before.isPortableImportTargetEmpty(a));
+    }
+    const invalid_archive: []const u8 = "";
+    try std.testing.expectError(error.InvalidBackupRequest, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
+    {
+        var writer = try db_mod.DB.open(a, dir.path(), .{});
+        defer writer.close();
+        try writer.batch(.{ .writes = &.{.{ .key = "concurrent", .value = "{}" }}, .sync_level = .write });
+    }
+    try std.testing.expectError(error.LiteImportTargetNotEmpty, restoreDatabaseArchiveToDirectory(a, std.testing.io, dir.path(), invalid_archive, .import_into_empty, null));
 }
 
 pub fn restorePortableBackupPathToDirectory(
