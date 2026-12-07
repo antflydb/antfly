@@ -52,7 +52,13 @@ def inventory(root):
     return files
 
 
-def trial(root, managed, batches, probes, binary):
+def verify_lookups(db, probes):
+    for key, expected in probes:
+        if db.lookup(key)["value"] != expected:
+            raise ValueError(f"lookup failed for {key}")
+
+
+def trial(root, managed, batches, probes, binary, repeat_reads):
     db_path = root / "db"
     options = {"storage": af.Storage.DIRECTORY}
     owner = "perf-fixture-1"
@@ -71,10 +77,12 @@ def trial(root, managed, batches, probes, binary):
     read_start = time.monotonic_ns()
     with af.open(db_path, mode=af.OpenMode.READONLY, **options) as db:
         reader_ready = time.monotonic_ns()
-        for key, expected in probes:
-            if db.lookup(key)["value"] != expected:
-                raise ValueError(f"lookup failed for {key}")
+        verify_lookups(db, probes)
         read_end = time.monotonic_ns()
+        if repeat_reads:
+            for _ in range(repeat_reads):
+                verify_lookups(db, probes)
+            repeat_end = time.monotonic_ns()
     result = {
         "create_ms": (opened - start) / 1e6,
         "write_close_ms": (closed - opened) / 1e6,
@@ -82,6 +90,10 @@ def trial(root, managed, batches, probes, binary):
         "lookup_ms": (read_end - reader_ready) / 1e6,
         "bytes": size,
     }
+    if repeat_reads:
+        result["repeat_lookup_ms_per_pass"] = (
+            (repeat_end - read_end) / 1e6 / repeat_reads
+        )
     if binary and managed:
         before = inventory(db_path)
         recovery = write_keyring(root / "recovery.json", "recovery")
@@ -109,9 +121,7 @@ def trial(root, managed, batches, probes, binary):
         options["directory_keyring"].unlink()
         options["directory_keyring"] = recovery
         with af.open(db_path, mode=af.OpenMode.READONLY, **options) as db:
-            for key, expected in probes:
-                if db.lookup(key)["value"] != expected:
-                    raise ValueError(f"recovery lookup failed for {key}")
+            verify_lookups(db, probes)
     return result
 
 
@@ -122,12 +132,20 @@ def main():
     parser.add_argument("--lookups", type=int, default=128)
     parser.add_argument("--trials", type=int, default=6)
     parser.add_argument(
+        "--repeat-reads",
+        type=int,
+        default=0,
+        help="additional passes over the same keys after reopen",
+    )
+    parser.add_argument(
         "--binary", type=Path, help="also time and verify a CLI wrapping-key rotation"
     )
     parser.add_argument(
         "--work-dir", type=Path, help="parent filesystem for disposable databases"
     )
     args = parser.parse_args()
+    if args.repeat_reads < 0:
+        parser.error("--repeat-reads must be nonnegative")
     if (
         min(args.rows, args.value_bytes, args.trials, args.lookups) < 1
         or args.lookups > args.rows
@@ -153,6 +171,7 @@ def main():
                         batches,
                         probes,
                         args.binary,
+                        args.repeat_reads,
                     )
                 )
     for mode, trials in results.items():

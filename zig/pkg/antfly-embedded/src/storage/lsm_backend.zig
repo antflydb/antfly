@@ -7723,6 +7723,7 @@ pub const Backend = struct {
         while (self.run_block_cache.items.len >= max_local_cached_run_blocks or self.run_block_cache_bytes > self.options.local_block_cache_bytes - payload.bytes.len) {
             _ = self.evictOldestLocalBlock();
         }
+        payload.wipe_on_release = self.protected_run_reads != null;
         self.run_block_cache.appendAssumeCapacity(.{ .run_id = run_id, .path = cached_path, .block_offset = offset, .block_len = len, .payload = payload, .last_access = self.nextLocalCacheAccess() });
         _ = payload.retain();
         payload.cache_admitted = true;

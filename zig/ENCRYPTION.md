@@ -14,7 +14,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Writable Lite | The native Zig connection and the Lite CLI accept a wrapping provider at create and open. It wraps a fresh file key and authenticates pages at their physical locations. Synchronous commits encrypt redo groups in the writer's assembly buffer. Recovery authenticates the durable journal boundary and its records before serving or appending. Compaction encrypts the new generation during the copy. Inspection authenticates checkpoint candidates and can select a valid predecessor. Each page reserves 40 bytes for a nonce and tag. The writer batches entropy and I/O in runs of up to 64 KiB. [Native storage](pkg/antfly-embedded/src/storage/lite/native.zig) · [Page codec](pkg/antfly-embedded/src/storage/lite/file_cipher.zig) | Extend the indexed-writer trials to longer runs on production filesystems, and qualify mixed-version writers. |
 | Embedded clients | C, Go, Rust, Python and Node clients can create and reopen an encrypted Lite file with a keyring. Each new handle authenticates the file, including a handle that shares a process with a mounted writer. A Python integration test hands writes between two live processes and reads document and SQL records from a physical snapshot in a fresh process. Clients can stream full or table-scoped database archives to an independent keyring and import them into an empty database. The Python recovery test checks named documents and SQL rows after removing the source file and writer key. [Client API](CAPI.md#encrypted-lite-connections) · [Recovery test](../py/packages/embedded/tests/test_file_encryption.py) | Qualify released language packages on each supported platform. |
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
-| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. An embedded native directory store can encrypt primary WAL records, changefeed frames, immutable runs, and live manifest checkpoints and edits. This covers primary key bounds and namespaces during flush, ingest, compaction and split. Embedded directory handles can enroll independent keys for the root and catalog tables. Native checkpoints preserve the wrapped key. | Provision keys through the distributed catalog and cover Raft, history, secondary indexes, artifacts and scratch across engines. |
+| Transparent tables | Encrypted Lite files cover all resident document and relational tables together. Deployment encryption covers directory and distributed storage. An embedded native directory store can encrypt primary WAL records, changefeed frames, immutable runs, and live manifest checkpoints and edits. This covers primary key bounds and namespaces during flush, ingest, compaction and split. Embedded directory handles can enroll independent keys for the root and catalog tables. Native checkpoints preserve the wrapped key. The catalog retains a reserved policy ID. Native transfer tests republish current and frozen checkpoints under independent recipient keys. | Resolve the policy on each node and protect Raft logs, follower installation, history, secondary indexes, artifacts and scratch across engines. |
 | Values and derivatives | Antfly and PostgreSQL 18.7 decrypt each other's text and binary values through pgwire. A relational `bytea` column retains the ciphertext across a restart. The test checks the stopped node's files for the caller's passphrase and plaintext marker. [Interoperability test](e2e/antfly/test_pgcrypto.py) | Implement managed field keys, per-role decrypt grants and authorization of derived data across serving and export paths. |
 | Key lifecycle | Lite files and encrypted backups support independent offline or AWS KMS wrapping keys. A stopped directory primary can rewrap its key in place. The Lite CLI can rotate a physical database copy to a new wrapping key or rewrite it under a fresh file ID and data key. The native tests unwrap both keys and read large documents, catalog values and index artifacts across checkpoint and redo storage modes. S3 can use a provider-held key for object storage. | Qualify recovery under live AWS IAM policies. Implement online wrapping-key rotation, resumable migrations, reader capability gates and fleet-wide reconciliation of retained copies before key retirement. |
 
@@ -354,7 +354,9 @@ remain open. [KMS recovery test](../py/packages/embedded/tests/test_kms_encrypti
 
 A native same-owner checkpoint retains the wrapped key present when the
 checkpoint was pinned. The version 5 primary inventory requires both the
-sealed manifest and the key envelope. A physical restore needs the wrapping
+sealed manifest and the key envelope. Native backup restore checks the length and
+SHA-256 digest of the bytes written into staging against the artifact inventory
+before publication. A same-owner physical restore needs the wrapping
 key for that capture and its original trusted owner. Use a logical export and
 import to give an independent database a fresh encryption identity. A split
 caller supplies the new child's provider and distinct owner through
@@ -380,37 +382,63 @@ indexes, generated files and every deployment that writes plaintext logs,
 Raft records or scratch.
 
 Lake checkpoint publishers carry the wrapped key with the manifest and runs.
-The current NRSP1–3 Raft snapshot formats cannot represent this envelope and
-reject a managed capture before sending bytes. Server table selection still
-needs a replicated policy reference, node-local wrapping credentials and a
-snapshot format gated on follower support. Followers need an independently
-writable store identity and a verified transfer of rows, intents and the
-applied Raft index before publishing the new root. The Raft log and apply
-projection also need protection before a distributed table can promise
-confidentiality across durable copies.
+Production Raft groups using NRSP1–3 reject a managed capture before sending
+bytes. The NRSP4 codec reserves protocol 79 for transferring a bounded wrapped
+key with each current or frozen primary cut. Each recipient needs a trusted
+source owner and provider to authenticate the envelope and sealed manifest.
+The native transfer can then authenticate each run page and write it under a
+fresh destination data key and store ID, preserving the original run contents
+and manifest ordering. A caller must bind the cut to its expected group,
+namespace, range and applied position before installing it.
 
-Six alternating trials per mode used the Python SDK and a macOS ARM64 debug
-library while other builds were running. Each fresh directory received 512
-documents in 32-row batches. Each value contained 512 seeded random bytes
-encoded as hex. The read-only phase verified the same 128 sampled keys after
-closing the writer. Reopen used the warm filesystem cache. Disk bytes count
-the files under the database after writer close.
+The macOS and Linux ARM64 tests transferred both cuts to independent
+recipient keys, reopened their rows and rejected the source credentials.
+A native database test also preserved pending intents, ordered-apply
+receipts, opaque namespace bytes and a deleted row's version. Cancellation,
+corrupt run pages and a competing destination creator left the existing
+destination intact or the new path absent. The outer snapshot still reveals
+frame lengths, run IDs, group and namespace IDs, and optional origin and
+frozen-cut metadata. [Raft transfer](pkg/antfly/src/raft/storage/native_snapshot.zig)
+· [Native checkpoint transfer](pkg/antfly-embedded/src/storage/db/managed_primary_transfer.zig)
 
-| Directory primary | Create | Write and close | Reopen | 128 point reads | Disk bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Plain | 5.13 ms | 132.34 ms | 4.42 ms | 11.98 ms | 687,922 |
-| Managed | 5.67 ms | 157.89 ms | 11.15 ms | 94.86 ms | 691,443 |
+The catalog representation reserves a nonsecret 128-bit
+`storage.primary_key_policy_id`, rendered as 32 lowercase hex digits.
+Catalog read support permits inspection of the policy. Server creation
+and owner admission reject it until nodes can resolve local credentials and
+protect Raft logs, apply storage and follower installation. The group protocol
+advertisement still excludes NRSP4.
 
-These are medians. The point-read ranges were 11.62–14.96 ms and
-94.34–99.87 ms. Key resolution finishes at mount. Qualify point-read
-latency separately in a release build and at larger working-set sizes before
-using these figures for capacity planning. Run the same workload from the
-repository root with Python 3.11 or newer. Set `ANTFLY_LIBRARY` to the built
-library for the platform. [Benchmark](../scripts/bench/directory_primary_encryption.py)
+Managed SDK mounts reuse authenticated, decoded blocks within each physical
+primary. The cache retains up to 2 MiB of payload across 64 entries and admits
+individual blocks up to 256 KiB. The final reader wipes a protected cached block
+when it releases its last reference. A cache miss authenticates every encrypted
+page it reads. The filesystem cache holds ciphertext.
+
+The Python SDK benchmark created a fresh directory per trial, wrote documents
+in 32-row batches, closed the writer, reopened the database read-only and
+verified each sampled value. Each value contained 512 seeded random bytes
+encoded as hex. The first pass starts with an empty application cache and a
+warm filesystem cache. Repeated passes read the same keys on that mount.
+The macOS ARM64 Debug results below are medians in milliseconds per pass.
+Other builds ran on the host during measurement.
+
+| Rows / sampled keys | Mode | First pass before | First pass after | Repeated before | Repeated after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 512 / 128 | Plain | 12.28 | 16.01 | 12.68 | 11.18 |
+| 512 / 128 | Managed | 105.55 | 38.55 | 101.31 | 2.17 |
+| 8,192 / 512 | Plain | 147.42 | 127.59 | 75.03 | 48.84 |
+| 8,192 / 512 | Managed | 675.22 | 563.12 | 519.87 | 281.95 |
+
+The smaller workload used six alternating trials per mode with four repeated
+passes. It occupied 687,922 bytes plain and 691,443 bytes managed after writer
+close. The larger workload used four trials per mode with two repeated passes
+and occupied about 11 MB per directory. Its sampled reads continued to incur
+cache misses. Run from the repository root with Python 3.11 or newer and set
+`ANTFLY_LIBRARY` to the built library. [Benchmark](../scripts/bench/directory_primary_encryption.py)
 
 ```sh
 PYTHONPATH=py/packages/embedded/src python3 scripts/bench/directory_primary_encryption.py \
-  --rows 512 --lookups 128 --trials 6
+  --rows 512 --lookups 128 --trials 6 --repeat-reads 4
 ```
 
 Add `--binary zig/zig-out/bin/antfly` to time a stopped rotation, compare

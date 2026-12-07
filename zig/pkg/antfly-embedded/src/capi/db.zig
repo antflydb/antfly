@@ -3997,7 +3997,12 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     errdefer if (!handle_owns_db) {
         if (keys) |mount| mount.deinit();
     };
-    if (keys) |mount| options.primary_backend.lsm.directory_key = mount.root();
+    if (keys) |mount| {
+        options.primary_backend.lsm.directory_key = mount.root();
+        // The OS caches ciphertext. Reuse authenticated table blocks across
+        // point reads within this mount's bounded cache, including named tables.
+        options.primary_backend.lsm.local_block_cache_enabled = true;
+    }
     options.identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 };
     options.prefer_existing_identity_namespace = true;
     // Restore providers before any generated replay can start. Resolution and
@@ -4174,6 +4179,27 @@ test "capi directory keyring admits the root and named tables and keeps imported
     try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(named, .fromSlice("author"), &value));
     defer antfly_buffer_free(&value);
     try std.testing.expect(std.mem.indexOf(u8, value.ptr.?[0..value.len], "Alice") != null);
+    const hits_before = blk: {
+        const guard = enterHandle(named, .read) orelse return error.TestUnexpectedResult;
+        defer guard.leave();
+        break :blk guard.handle.database().core.primary_store_owner.lsmBackend().?.snapshotReadStats().local_block_cache_hits;
+    };
+    for (0..3) |_| {
+        var again: capi.Buffer = .{};
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_lookup_json(named, .fromSlice("author"), &again));
+        defer antfly_buffer_free(&again);
+        try std.testing.expectEqualSlices(u8, value.ptr.?[0..value.len], again.ptr.?[0..again.len]);
+    }
+    {
+        const guard = enterHandle(named, .read) orelse return error.TestUnexpectedResult;
+        defer guard.leave();
+        const primary = guard.handle.database().core.primary_store_owner.lsmBackend().?;
+        try std.testing.expect(primary.snapshotReadStats().local_block_cache_hits > hits_before);
+        @import("antfly_platform").sync.lockYielding(&primary.mu);
+        defer primary.mu.unlock();
+        try std.testing.expect(primary.run_block_cache_bytes <= primary.options.local_block_cache_bytes);
+        for (primary.run_block_cache.items) |entry| try std.testing.expect(entry.payload.wipe_on_release);
+    }
     antfly_db_close(named);
 
     const record = @import("../common/secret_record.zig");
