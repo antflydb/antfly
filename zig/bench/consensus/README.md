@@ -174,6 +174,27 @@ and a longer run. All 16 clusters recovered all 153 rows on all three voters.
 The columns use the same per-cluster medians as the earlier comparison.
 [Per-trial results with the native WAL change](results/durable-synced-wal-macos-arm64.jsonl).
 
+### Paired payload-size trials
+
+These trials used the same ReleaseSafe replica binaries at both payload sizes on
+a shared Apple M4 Max workstation. Each size had four SIGKILL trials and four
+SIGSTOP trials per protocol. Every voter recovered all 153 expected keys and
+their exact values in all 32 clusters. Each result records the replica binary's
+SHA-256. The table gives medians of the per-cluster measurements.
+
+| Value | Engine | Healthy p50 | Healthy p99 | Healthy writes/s | Gap after SIGKILL | Gap after SIGSTOP | Cold majority | Files across three voters |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 B | Raft | 0.82 ms | 8.40 ms | 709 | 5,258 ms | 3,523 ms | 4,074 ms | 0.36 MiB |
+| 64 B | QuePaxa | 2.80 ms | 6.01 ms | 349 | 10.5 ms | 5.0 ms | 65 ms | 0.70 MiB |
+| 4 KiB | Raft | 1.01 ms | 14.42 ms | 491 | 3,866 ms | 4,524 ms | 4,135 ms | 7.96 MiB |
+| 4 KiB | QuePaxa | 3.59 ms | 12.65 ms | 248 | 12.3 ms | 9.0 ms | 72 ms | 10.95 MiB |
+
+QuePaxa sustained about half of Raft's healthy serial throughput at both sizes.
+The first write after suspending the original proposer took 5–9 ms with QuePaxa
+and 3.5–4.5 s with Raft under this routing policy and election configuration.
+The controller knows which voter it stopped. The timings exclude client failure
+detection and cover a single loopback raw shard. [Per-trial measurements](results/durable-payload-sizes-macos-arm64.jsonl).
+
 ### Cold handoff between engines
 
 From `zig/`, build and run the three-source, three-destination raw shard test with the command below. To exercise the previous Raft reader, also supply its saved `raft-bench-replica` binary.
