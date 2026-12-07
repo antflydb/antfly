@@ -277,15 +277,26 @@ Add `--inspect` to measure offline inventory and verify the document count.
 A macOS arm64 Debug comparison used 64 rows, 16,384 random bytes per row and
 three trials per format per binary. The encrypted archive was 1,414,206 bytes.
 Median encrypted inspection took 0.39 s with the temporary decrypted file
-and 0.88 s with authenticated positional reads. Highest process RSS was
+and 0.88 s with the first sparse positional reader. Highest process RSS was
 100.6 and 101.1 MiB, respectively. Plain AFB inspection medians were 0.43
 and 0.45 s. Other builds were active, and the binaries ran in separate series.
 The measured benefit at this size is eliminating the plaintext scratch file.
 
+Offline inspection now retains authenticated body frames in memory when their
+wire representation fits in 2 MiB. It verifies the terminal frame and EOF before
+reporting an inventory, and clears the cache when the reader closes. Larger
+inputs use sparse positional reads. Five interleaved native Debug trials on
+the same 1,414,206-byte archive returned identical 64-document inventories.
+Median inspection time was 0.856 s with sparse reads and 0.528 s with the
+resident cache.
+
 The server recovery regression also accepts `ANTFLY_RECOVERY_SERVER_BIN` for
 testing a new CLI against an earlier server. It supplies an unusable scratch
 path, checks a wrong key before publication, restores a row, removes the
-archive and its key, restarts the server and reads the row again.
+archive and its key, restarts the server and reads the row again. The same
+CLI and earlier server also passed all four replacement-volume drills on
+encrypted APFS, recovering portable and native backups after both rewrap
+and rekey.
 [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
 For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.

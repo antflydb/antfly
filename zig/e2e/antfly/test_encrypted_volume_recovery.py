@@ -462,6 +462,10 @@ def check_lite_cli_cold_recovery(
         assert row["_source"]["value"] == marker
 
 
+def recovery_server_binary(cli_binary):
+    return resolve_binary_path(os.environ.get("ANTFLY_RECOVERY_SERVER_BIN", cli_binary))
+
+
 def recovery_cli(binary):
     env = {
         **os.environ,
@@ -493,9 +497,7 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
     tmp_path, monkeypatch
 ):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    server_binary = resolve_binary_path(
-        os.environ.get("ANTFLY_RECOVERY_SERVER_BIN", binary)
-    )
+    server_binary = recovery_server_binary(binary)
     cli = recovery_cli(binary)
     key = keyring(tmp_path / "recovery.json", "recovery")
     archive = tmp_path / "retained.afe"
@@ -569,6 +571,7 @@ def test_server_recovers_encrypted_portable_table_without_scratch(
 @pytest.mark.parametrize("rotation", ["rewrap", "rekey"])
 def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotation):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server_binary = recovery_server_binary(binary)
     cli = recovery_cli(binary)
     marker = secrets.token_hex(24)
     with encrypted_image("backup") as backup, encrypted_image("identity") as identity:
@@ -576,7 +579,7 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
         retained = backup / "retained.afe"
         with (
             encrypted_image("source") as source,
-            node_on_volume(source, binary, monkeypatch) as (node, repo),
+            node_on_volume(source, server_binary, monkeypatch) as (node, repo),
         ):
             writer_key = keyring(source / "writer.json", "writer")
             url = node.api_url + "/tables/patients"
@@ -628,7 +631,7 @@ def test_rotated_backup_on_replacement_volume(monkeypatch, backup_format, rotati
         # The source volume, its repository and the writer key are now gone.
         with (
             encrypted_image("replacement") as target,
-            node_on_volume(target, binary, monkeypatch) as (node, repo),
+            node_on_volume(target, server_binary, monkeypatch) as (node, repo),
         ):
 
             def restore(*credentials, archive=retained, check=True):
