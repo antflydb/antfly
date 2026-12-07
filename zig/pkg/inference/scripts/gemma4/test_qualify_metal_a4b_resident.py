@@ -54,6 +54,8 @@ class ResidentQualificationTest(unittest.TestCase):
                 args.extend(["--" + arg, str(path)])
             args.extend(["--out", str(out)])
 
+            pinned_decode_ms = 700
+
             def execute(command, *, env, stderr, **kwargs):
                 engine = Path(command[0]).name
                 if engine == "antfly":
@@ -108,7 +110,7 @@ class ResidentQualificationTest(unittest.TestCase):
                     log = (
                         "common_perf_print: sampling time = 1 ms\n"
                         "common_perf_print: prompt eval time = 600 ms / 870 tokens\n"
-                        "common_perf_print: eval time = 700 ms / 511 runs\n"
+                        f"common_perf_print: eval time = {pinned_decode_ms} ms / 511 runs\n"
                         "common_perf_print: total time = 1301 ms / 1381 tokens\n"
                     )
                     if engine != "llama":
@@ -186,6 +188,19 @@ class ResidentQualificationTest(unittest.TestCase):
                 },
                 {1, 64},
             )
+
+            pilot = root / "behind-pinned"
+            pinned_decode_ms = 250
+            with (
+                patch.object(sys, "argv", [*args[:-1], str(pilot)]),
+                patch.object(qualification.subprocess, "run", side_effect=execute),
+                patch("builtins.print"),
+            ):
+                qualification.main()
+            result = json.loads((pilot / "comparison.json").read_text())
+            self.assertEqual(result["status"], "behind_pinned_on_pilot")
+            self.assertEqual(len(list(pilot.glob("pair-*/receipt.json"))), 2)
+            self.assertFalse(list(pilot.glob("replay-*")))
 
 
 if __name__ == "__main__":
