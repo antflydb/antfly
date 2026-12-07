@@ -8979,9 +8979,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&scale);
         if (!metal_runtime.decoderRuntimeSelectMoeRoutesBufferedDevice(self.provider_impl, request.layer_index, logits, request.total, 128, 8, request.router_logit_scale)) return error.A4bMetalRouteUnavailable;
         var out = try metal_runtime.groupedQ4RoutedFfn(self.provider_impl, .{ gate, up, down }, request.total, request.activation, input, scale);
-        errdefer out.deinit();
+        errdefer self.retireFailedWorkspaceTensor(&out);
         try frame.finish();
-        return self.ctFromOwnedMetalTensor(out);
+        return try self.ctFromOwnedMetalTensor(out);
     }
 
     fn runMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
