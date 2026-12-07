@@ -942,15 +942,15 @@ const AdmissionPlan = struct {
     }
 
     fn validate(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
-        try self.validateDomains(controller, requests, failure);
+        try self.validateDomains(controller, requests, shared, failure);
         try self.validateShared(requests, shared, failure);
     }
 
-    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
+    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: ?SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
         for (0..backend_class_count) |index| {
             if (!self.active_backends[index]) continue;
             if (self.required.by_backend[index].firstLimitExceeded(self.limits_by_backend[index]) catch return error.ResourceLimitExceeded) |exceeded| {
-                const detail = try self.domainFailureDetail(controller, exceeded);
+                const detail = try self.domainFailureDetail(shared orelse controller.sharedLimitsSnapshot(), exceeded);
                 failure.* = detail;
                 for (requests) |request| {
                     if (backendClassIndex(request.backend_class) == index) {
@@ -965,9 +965,8 @@ const AdmissionPlan = struct {
     // One operator cap can apply both to a backend and to the whole process.
     // Report all required residency for that cap even when the backend alone
     // already exceeds it. A separately configured backend cap keeps its scope.
-    fn domainFailureDetail(self: *const AdmissionPlan, controller: *AdmissionController, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
+    fn domainFailureDetail(self: *const AdmissionPlan, shared: SharedAdmissionLimits, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
         if (domain.limit == .backend) return domain;
-        const shared = controller.sharedLimitsSnapshot();
         const single: Limits = switch (domain.limit) {
             .host => .{ .host_limit_bytes = shared.host_limit_bytes },
             .combined => .{ .combined_limit_bytes = shared.unified_limit_bytes },
@@ -1848,7 +1847,7 @@ pub const AdmissionController = struct {
     ) !AdmissionLease {
         pressure.* = null;
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(self, requests, failure);
+        try plan.validateDomains(self, requests, null, failure);
         const amounts_by_backend = plan.amounts_by_backend;
         const limits_by_backend = plan.limits_by_backend;
         const active_backends = plan.active_backends;

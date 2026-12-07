@@ -326,8 +326,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 try self.node.model_manager.validateGenerationResources(&.{try self.pageFloorRequest(page, peaks, bank_bytes, failure)});
             }
 
-            pub fn inspectSolo(self: *Factory, bank_bytes: ?usize) !runtime.tier.memory.SingleRequestFloor {
+            pub fn inspectSolo(self: *Factory) !runtime.tier.memory.SingleRequestFloor {
                 const page = self.creator_page orelse return error.InvalidGenerationAdmission;
+                const bank_bytes = if (self.kv_descriptor) |*bank| try bank.singletonBytes() else null;
                 const request = try self.pageFloorRequest(page, try self.singletonPeaks(page), bank_bytes, null);
                 return self.node.model_manager.inspectGenerationFloor(request);
             }

@@ -76,6 +76,25 @@ pub const Descriptor = struct {
         self.inline_rows[self.row_count] = row;
         self.row_count += 1;
     }
+    /// Indispensable logical storage for one sequence using these provider
+    /// row layouts. Physical allocation rounding and a wider live epoch can
+    /// increase the actual reservation.
+    pub fn singletonBytes(self: *const Descriptor) !usize {
+        var window = self.window;
+        window.live_sequences = 1;
+        const tokens = if (self.mode == .shared_physical_pages) try window.sharedTokens() else try window.privateTokens();
+        const table_bytes = if (self.target == .cuda and self.mode == .shared_physical_pages)
+            try std.math.mul(usize, try window.blocksPerSequence(), @sizeOf(u32))
+        else
+            0;
+        var total: usize = 0;
+        for (self.inline_rows[0..self.row_count]) |row| {
+            const stride = try std.math.add(usize, row.key_row_bytes, row.value_row_bytes);
+            total = try std.math.add(usize, total, try std.math.mul(usize, tokens, stride));
+            total = try std.math.add(usize, total, table_bytes);
+        }
+        return total;
+    }
     pub fn coverage(self: *const Descriptor) Coverage {
         return .{ .target = self.target, .window = self.window, .dtype = self.dtype, .mode = self.mode, .rows = self.inline_rows[0..self.row_count] };
     }
@@ -137,6 +156,8 @@ test "cold KV descriptor owns sparse rows after value placement and matches full
     var draft = Descriptor{ .target = target, .window = window, .dtype = .f16, .mode = .shared_physical_pages };
     const row = EncodedLayer{ .geometry = .{ .index = 1, .num_kv_heads = 2, .head_dim = 64 }, .key_row_bytes = 256, .base_key_row_bytes = 256, .value_row_bytes = 256, .codec_words = .{ 1, 2, 0, 0 } };
     try draft.append(row);
+    // Two pages of four tokens plus the mandatory spare, and two table IDs.
+    try std.testing.expectEqual(@as(usize, 12 * 512 + 8), try draft.singletonBytes());
     var placed = draft;
     // The caller takes a slice only from the final owner, after this copy.
     const available = placed.coverage();

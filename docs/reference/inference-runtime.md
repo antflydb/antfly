@@ -414,6 +414,8 @@ base64 < page.png | tr -d '\n' | jq -Rs --arg model "$MODEL" \
 with the configured limits. A zero limit means that scope imposes no cap.
 A false `fits_single_page_floor` includes the first limiting resource and
 its required and allowed byte counts. A true result still depends on current
-free memory and scheduler capacity at execution time. Qualification does
+free memory and scheduler capacity at execution time. For a prepared KV bank,
+the floor includes the encoded rows for one sequence and its required pages.
+Device allocation rounding and a wider reader epoch can raise the reservation. Qualification does
 prompt preparation without decoding any output tokens or reserving a reader
 epoch. A cold model returns 409. Unsupported execution routes return 422 `PLACEMENT_UNAVAILABLE`. A limit reached during preparation, before the reader can compute its complete floor, returns 422 `PLACEMENT_PLAN_LIMIT`.
