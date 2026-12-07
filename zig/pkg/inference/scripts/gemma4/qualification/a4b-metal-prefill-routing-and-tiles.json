@@ -1139,5 +1139,133 @@
         "matches_frozen": true
       }
     ]
+  },
+  "full_counter_traces": {
+    "separate-prefill-pairs": {
+      "receipt": {
+        "case": "separate-prefill-pairs",
+        "arm": "control",
+        "phase": "trace",
+        "rep": 0,
+        "prefill_ms": 4977.0,
+        "decode_ms": 6567.0,
+        "wall_s": 12.201348750153556,
+        "exact": true
+      },
+      "trace_sha256": "6d7f7be69b0bbdad8b945291e6c8c35d4ad57f79e1d2a5e8094d25147a0395b4",
+      "prefill_encoder_count": 3020,
+      "timestamped_prefill_encoders": 3020,
+      "window": {
+        "first": "0/0",
+        "last": "696/0",
+        "first_kernel": "termite_q6_k_get_rows",
+        "last_kernel": "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1",
+        "window_ms": 4968.411416979507,
+        "exclusive_ms": {
+          "gap between command buffers": 989.5031019113958,
+          "gather": 0.2468747552484274,
+          "other": 284.7745812032372,
+          "unattributed in buffer": 24.302807403728366,
+          "Q4 projection": 1504.1076692286879,
+          "attention": 607.1442465763539,
+          "routing or gather": 75.16099978238344,
+          "mixed encoder": 1483.1711361184716
+        }
+      },
+      "exclusive_single_kernel_ms": {
+        "termite_q6_k_get_rows": 0.24687499999999998,
+        "termite_apply_scale_1x": 0.11524999999999999,
+        "termite_apply_rms_norm_rows": 157.77245299999979,
+        "termite_q4_0_linear_mm_sg": 11.167625999999998,
+        "termite_q4_0_pair_linear": 530.3657160000002,
+        "termite_apply_head_rms_rope": 42.66259000000001,
+        "termite_paged_f16_kv_seed": 4.7651249999999985,
+        "antfly_paged_attention_prefill_flash_generated_msl_v1": 339.49366399999997,
+        "termite_apply_rms_norm_add_scale_rows": 8.574620999999999,
+        "termite_apply_activation_multiply_1x": 4.588956,
+        "termite_apply_linear_multi_row_tiled32_m16_f32": 58.00587400000003,
+        "termite_moe_route_select": 75.16100100000001,
+        "termite_q4_0_linear_mm_sg_aligned": 905.909865999999,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 267.6505829999999,
+        "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 8.289708,
+        "termite_q4_0_linear_mm_sg_aligned_tail": 56.664459000000015
+      },
+      "aligned_projection_threadgroup_grid_ms": {
+        "((64, 28, 1),)": 189.62491300000005,
+        "((44, 28, 1),)": 390.58854099999996,
+        "((33, 28, 1),)": 239.71895399999997,
+        "((128, 28, 1),)": 75.824916,
+        "((16, 28, 1),)": 10.152542
+      },
+      "mixed_ms": {
+        "grouped Q4 and scatter": 1483.1711339999995
+      },
+      "mixed_encoder_counts": {
+        "grouped Q4 and scatter": 150
+      }
+    },
+    "separate-prefill-second-prompt": {
+      "receipt": {
+        "case": "separate-prefill-second-prompt",
+        "arm": "control",
+        "phase": "trace",
+        "rep": 0,
+        "prefill_ms": 4958.0,
+        "decode_ms": 6593.0,
+        "wall_s": 12.110115291783586,
+        "exact": true
+      },
+      "trace_sha256": "666c171e9c52e33a81528f1fac31a79f322ebc05e1a839e77520b40a0bbc75bf",
+      "prefill_encoder_count": 3020,
+      "timestamped_prefill_encoders": 3020,
+      "window": {
+        "first": "0/0",
+        "last": "696/0",
+        "first_kernel": "termite_q6_k_get_rows",
+        "last_kernel": "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1",
+        "window_ms": 4950.034708948806,
+        "exclusive_ms": {
+          "gap between command buffers": 982.8473995439708,
+          "gather": 0.2475408837199211,
+          "unattributed in buffer": 24.16947646997869,
+          "other": 285.0390737876296,
+          "Q4 projection": 1503.6207942757756,
+          "attention": 607.4135398957878,
+          "routing or gather": 75.12717205099761,
+          "mixed encoder": 1471.569712040946
+        }
+      },
+      "exclusive_single_kernel_ms": {
+        "termite_q6_k_get_rows": 0.24754099999999996,
+        "termite_apply_scale_1x": 0.11179299999999999,
+        "termite_apply_rms_norm_rows": 158.05786300000008,
+        "termite_q4_0_linear_mm_sg": 10.788207,
+        "termite_q4_0_pair_linear": 530.5449180000002,
+        "termite_apply_head_rms_rope": 42.55141199999996,
+        "termite_paged_f16_kv_seed": 4.804544000000001,
+        "antfly_paged_attention_prefill_flash_generated_msl_v1": 339.39453999999995,
+        "termite_apply_rms_norm_add_scale_rows": 8.612378999999997,
+        "termite_apply_activation_multiply_1x": 4.583792000000001,
+        "termite_apply_linear_multi_row_tiled32_m16_f32": 58.03579500000002,
+        "termite_moe_route_select": 75.12717199999992,
+        "termite_q4_0_linear_mm_sg_aligned": 905.7492520000006,
+        "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1": 268.01899800000007,
+        "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1": 8.281499,
+        "termite_q4_0_linear_mm_sg_aligned_tail": 56.53841800000005
+      },
+      "aligned_projection_threadgroup_grid_ms": {
+        "((64, 28, 1),)": 189.8079109999999,
+        "((44, 28, 1),)": 390.1175889999998,
+        "((33, 28, 1),)": 239.96125199999994,
+        "((128, 28, 1),)": 75.882708,
+        "((16, 28, 1),)": 9.979791999999998
+      },
+      "mixed_ms": {
+        "grouped Q4 and scatter": 1471.5697119999995
+      },
+      "mixed_encoder_counts": {
+        "grouped Q4 and scatter": 150
+      }
+    }
   }
 }
