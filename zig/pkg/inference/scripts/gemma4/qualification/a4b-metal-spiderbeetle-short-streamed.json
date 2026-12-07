@@ -18,6 +18,12 @@
     {"arm": "antfly", "budget_mib": 4096, "expert_slots": 24, "prefill_ms": 861, "decode_ms": 2310, "fresh_s": 3.705715},
     {"arm": "pinned", "prefill_ms": 5810.69, "decode_ms": 2600.40, "fresh_s": 44.273226}
   ],
+  "reverse_order_runs": [
+    {"arm": "pinned", "prefill_ms": 5967.84, "decode_ms": 1498.67, "fresh_s": 30.932563},
+    {"arm": "antfly", "budget_mib": 4096, "expert_slots": 24, "prefill_ms": 1813, "decode_ms": 2507, "fresh_s": 5.680545},
+    {"arm": "antfly", "budget_mib": 6144, "expert_slots": 45, "prefill_ms": 941, "decode_ms": 2309, "fresh_s": 4.036908}
+  ],
+  "reverse_order_correctness": "Both Antfly runs reproduced all 16 frozen output IDs and the same prompt ID digest. The timed pinned run reproduced the instrumented comparator stdout.",
   "earlier_package": {
     "sha256": "98e142cebbb3793544b14ce4b232299a18496e72c4f8c02e813f2701ccce01e0",
     "exit_code": 86,
