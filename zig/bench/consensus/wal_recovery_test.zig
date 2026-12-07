@@ -279,12 +279,45 @@ test "QuePaxa ordered command bytes survive lost announcements and minority loss
     }
 }
 
+const AppendFailure = enum {
+    disk_full,
+    torn_record,
+    complete_record,
+
+    fn arm(failure: AppendFailure, device: *@import("wal").storage_sim.ModeledDevice) anyerror {
+        if (failure == .disk_full) {
+            device.setCapacityBytes(device.usedBytes());
+            return error.InjectedDeviceFull;
+        }
+        // The physical WAL syncs the chosen number of bytes and simulates a
+        // process crash before it can repair the tail or return success.
+        @import("wal").physical_wal_test.test_append_fault = .{
+            .bytes = if (failure == .torn_record) 7 else std.math.maxInt(usize),
+            .crash = true,
+        };
+        return error.TestCrashAfterPartialAppend;
+    }
+};
+
 test "QuePaxa recovers an exhausted proposer at payload vote and decision writes" {
+    try checkAppendFailure(.disk_full);
+}
+
+test "QuePaxa recovers a torn physical WAL record at payload vote and decision writes" {
+    try checkAppendFailure(.torn_record);
+}
+
+test "QuePaxa recovers a complete unacknowledged WAL record at payload vote and decision writes" {
+    try checkAppendFailure(.complete_record);
+}
+
+fn checkAppendFailure(failure: AppendFailure) !void {
+    defer @import("wal").physical_wal_test.test_append_fault = null;
     const Cluster = ReplicaFiles(3);
     const Log = Cluster.Log;
-    const Fault = enum { payload, vote, decision };
+    const Stage = enum { payload, vote, decision };
     const a = std.testing.allocator;
-    for ([_]Fault{ .payload, .vote, .decision }) |fault| {
+    for ([_]Stage{ .payload, .vote, .decision }) |stage| {
         var device = @import("wal").storage_sim.ModeledDevice.init(a);
         defer device.deinit();
         var cluster = Cluster.init();
@@ -301,29 +334,29 @@ test "QuePaxa recovers an exhausted proposer at payload vote and decision writes
         const command = "uncertain";
         const value = Log.digest(2, command);
         const second = try leader.slot(2);
-        if (fault == .payload) {
-            device.setCapacityBytes(device.usedBytes());
-            try std.testing.expectError(error.InjectedDeviceFull, leader.retain(value, 2, command));
+        if (stage == .payload) {
+            const expected = failure.arm(&device);
+            try std.testing.expectError(expected, leader.retain(value, 2, command));
         } else {
             try leader.retain(value, 2, command);
             var p = try leader.propose(2, value);
             const vote = try p.request(0, rng.random());
-            if (fault == .vote) {
-                device.setCapacityBytes(device.usedBytes());
-                try std.testing.expectError(error.InjectedDeviceFull, leader.record(vote));
+            if (stage == .vote) {
+                const expected = failure.arm(&device);
+                try std.testing.expectError(expected, leader.record(vote));
             } else {
                 const local = try leader.record(vote);
                 try std.testing.expectEqual(.wait, try leader.receive(&p, cluster.members[0], local));
                 const other = &cluster.logs[1].?;
                 try other.retain(value, 2, command);
                 const remote = try other.record(try p.request(1, rng.random()));
-                device.setCapacityBytes(device.usedBytes());
+                const expected = failure.arm(&device);
                 // A majority has recorded the value before the proposer can
-                // persist or announce its decision.
-                try std.testing.expectError(error.InjectedDeviceFull, leader.receive(&p, cluster.members[1], remote));
+                // acknowledge or announce its decision.
+                try std.testing.expectError(expected, leader.receive(&p, cluster.members[1], remote));
             }
         }
-        try std.testing.expect(device.deviceFullFaultsConsumed() > 0);
+        if (failure == .disk_full) try std.testing.expect(device.deviceFullFaultsConsumed() > 0);
         try std.testing.expectError(error.RecoveryRequired, leader.decision(second));
         try device.device().crash();
         for (0..3) |i| cluster.crash(i);
@@ -331,13 +364,24 @@ test "QuePaxa recovers an exhausted proposer at payload vote and decision writes
         const backup = &cluster.logs[1].?;
         try std.testing.expectEqual(@as(?u64, 1), try backup.receipt(1, first));
         const alternate = Log.digest(3, "competing");
-        const candidate = if (fault == .decision) alternate else value;
-        if (fault == .decision) try backup.retain(alternate, 3, "competing") else try backup.retain(value, 2, command);
+        const candidate = if (stage == .decision) alternate else value;
+        if (stage == .decision) try backup.retain(alternate, 3, "competing") else try backup.retain(value, 2, command);
         try std.testing.expectEqual(value, try cluster.decide(1, 2, candidate, rng.random()));
         try cluster.logs[2].?.catchUp(cluster.members[1], second, value, 2, command);
 
         device.setCapacityBytes(null);
         try cluster.open(0, false);
+        const persisted_decision: ?u256 = if (stage == .decision and failure == .complete_record) value else null;
+        try std.testing.expectEqual(persisted_decision, try leader.decision(second));
+        const persisted_vote: ?u256 = if (stage == .decision or
+            (stage == .vote and failure == .complete_record)) value else null;
+        try std.testing.expectEqual(persisted_vote, try leader.recordedValue(second));
+        if (stage != .payload or failure == .complete_record) {
+            const recovered = try leader.fetch(a, value);
+            defer recovered.deinit(a);
+            try std.testing.expectEqual(@as(u128, 2), recovered.request);
+            try std.testing.expectEqualStrings(command, recovered.bytes());
+        } else try std.testing.expectError(error.MissingPayload, leader.fetch(a, value));
         try leader.catchUp(cluster.members[1], second, value, 2, command);
         cluster.crash(0);
         try cluster.open(0, false);
