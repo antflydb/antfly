@@ -378,7 +378,7 @@ pub const SharedBackendContext = struct {
         const budget = @import("../runtime/tier/cache.zig").Budget{ .host_limit_bytes = limits.host_limit_bytes, .backend_limit_bytes = limits.backend_limit_bytes };
         if (metal.weight_store.tier_cache == null) metal.weight_store.tier_cache = @import("../runtime/tier/cache.zig").SharedCache.init(budget);
         const cache = &(metal.weight_store.tier_cache.?);
-        cache.configureHardBudget(budget);
+        try cache.configureHardBudget(budget);
         try cache.configureManagedAdmissionOutsideExecution(controller, backend_class, limits, .{ .host_limit_bytes = resident.host_weight_bytes, .backend_limit_bytes = resident.backend_weight_bytes });
         self.managed_metal_cache.store(cache, .release);
         return true;

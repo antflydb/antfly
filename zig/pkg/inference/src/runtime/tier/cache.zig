@@ -544,9 +544,13 @@ pub const SharedCache = struct {
 
     /// Install process-owner limits before the cache becomes observable by a
     /// request. Zero retains the auto-derived limit for that tier.
-    pub fn configureHardBudget(self: *SharedCache, hard_budget: Budget) void {
-        std.debug.assert(self.host_bytes == 0);
-        std.debug.assert(self.backend_bytes == 0);
+    pub fn configureHardBudget(self: *SharedCache, hard_budget: Budget) !void {
+        // Constructors can import device weights before the serving limits
+        // are bound. Preserve their occupancy and reject the entire update
+        // if either new ceiling cannot contain what is already resident.
+        if ((hard_budget.backend_limit_bytes != 0 and self.backend_bytes > hard_budget.backend_limit_bytes) or
+            (hard_budget.host_limit_bytes != 0 and self.host_bytes > hard_budget.host_limit_bytes))
+            return error.ResourceLimitExceeded;
         self.hard_budget = hard_budget;
         if (hard_budget.host_limit_bytes != 0)
             self.budget.host_limit_bytes = hard_budget.host_limit_bytes;
@@ -1555,6 +1559,10 @@ test "constructor-owned device matrices occupy the model baseline before cache g
     defer model.release();
     var cache = SharedCache.init(.{});
     cache.noteResident(.backend, 80);
+    try std.testing.expectError(error.ResourceLimitExceeded, cache.configureHardBudget(.{ .host_limit_bytes = 32, .backend_limit_bytes = 79 }));
+    try std.testing.expect(cache.hard_budget == null);
+    try std.testing.expectEqual(@as(usize, 0), cache.budget.host_limit_bytes);
+    try cache.configureHardBudget(.{ .backend_limit_bytes = 112 });
     try std.testing.expectError(error.ResourceLimitExceeded, cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .backend_limit_bytes = 79 }));
     try cache.configureAdmission(std.testing.allocator, &controller, .gpu, .{}, .{ .backend_limit_bytes = 100 });
     defer cache.deinitAdmission();
@@ -1649,7 +1657,7 @@ test "hard cache budget bounds architecture floors" {
         .host_limit_bytes = 1024,
         .backend_limit_bytes = 2048,
     });
-    cache.configureHardBudget(.{
+    try cache.configureHardBudget(.{
         .host_limit_bytes = 512,
         .backend_limit_bytes = 768,
     });
