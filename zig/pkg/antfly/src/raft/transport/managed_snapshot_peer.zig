@@ -26,6 +26,29 @@ const signing = local.storage_db_root_signing_identity;
 const A = std.mem.Allocator;
 pub const path = "/raft/v2/snapshot-managed-capability";
 pub const grant_header = "x-antfly-raft-managed-snapshot-grant";
+pub const read_grant_header = "x-antfly-raft-managed-snapshot-reader";
+const artifact_prefix = "managed-79-";
+
+pub const ArtifactId = [artifact_prefix.len + generation.generation_hex_len]u8;
+
+pub fn artifactId(id: generation.Generation) ArtifactId {
+    return artifact_prefix.* ++ generation.encodeGeneration(id);
+}
+
+pub fn isArtifactId(id: []const u8) bool {
+    if (id.len != @sizeOf(ArtifactId) or !std.mem.startsWith(u8, id, artifact_prefix)) return false;
+    for (id[artifact_prefix.len..]) |digit| switch (digit) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
+pub fn artifactGeneration(id: []const u8) !generation.Generation {
+    if (!isArtifactId(id)) return error.ManagedSnapshotPeerRejected;
+    return generation.decodeGeneration(id[artifact_prefix.len..]) catch error.ManagedSnapshotPeerRejected;
+}
+
 pub const limit = 4096;
 const Signature = [64]u8;
 
@@ -36,9 +59,34 @@ pub const Transfer = struct {
     from: u64,
     to: u64,
     generation: generation.Generation,
+    bootstrap_read: bool = false,
+    bootstrap_term: u64 = 0,
+
+    /// Earlier enrolled upload peers use a strict JSON decoder.
+    pub fn jsonStringify(self: Transfer, stream: anytype) !void {
+        try stream.beginObject();
+        inline for (.{ "group", "from", "to", "generation" }) |field| {
+            try stream.objectField(field);
+            try stream.write(@field(self, field));
+        }
+        if (self.bootstrap_read) {
+            try stream.objectField("bootstrap_read");
+            try stream.write(true);
+            try stream.objectField("bootstrap_term");
+            try stream.write(self.bootstrap_term);
+        }
+        try stream.endObject();
+    }
+
+    fn initiator(self: Transfer) Role {
+        return if (self.bootstrap_read) .recipient else .source;
+    }
+    fn responder(self: Transfer) Role {
+        return if (self.bootstrap_read) .source else .recipient;
+    }
 
     fn validate(self: Transfer) !void {
-        if (!local.common_group_ids.isDataGroupId(self.group) or self.from == 0 or self.to == 0 or self.from == self.to or
+        if (self.bootstrap_read != (self.bootstrap_term != 0) or !local.common_group_ids.isDataGroupId(self.group) or self.from == 0 or self.to == 0 or self.from == self.to or
             std.mem.allEqual(u8, &self.generation, 0)) return error.InvalidSnapshotRetention;
     }
 };
@@ -70,6 +118,12 @@ pub const Access = struct {
         std.mem.writeInt(u64, fields[0..8], t.group, .big);
         std.mem.writeInt(u16, fields[8..10], protocol.native_managed_snapshot_protocol_version, .big);
         hash.update(&fields);
+        if (t.bootstrap_read) {
+            hash.update("bootstrap-read");
+            var term: [8]u8 = undefined;
+            std.mem.writeInt(u64, &term, t.bootstrap_term, .big);
+            hash.update(&term);
+        }
         hash.update(&try self.source.digest());
         hash.update(&try self.recipient.digest());
         hash.update(&self.membership);
@@ -82,34 +136,60 @@ pub const Access = struct {
 /// Every resolve checks current membership, administrative enrollment and the
 /// group decoder floor. Never cache a result across a network round trip.
 pub const Authority = struct {
+    local_node_id: u64 = 0,
+    open_checkpoint: ?*const fn (*anyopaque, A, Transfer) anyerror!@import("../storage/snapshot_payload_store.zig").PublishedCheckpoint = null,
     ptr: *anyopaque,
     requires_protection: *const fn (*anyopaque, u64) anyerror!bool,
     resolve: *const fn (*anyopaque, A, Transfer, Role) anyerror!Access,
 
-    pub fn respond(self: Authority, a: A, bytes: []const u8) ![]u8 {
+    pub fn requireLocal(self: Authority, a: A, t: Transfer, role: Role) !void {
+        var access = try self.resolve(self.ptr, a, t, role);
+        defer access.deinit(a);
+        _ = try access.identity(t, role);
+    }
+
+    pub const Answer = struct { body: []u8, read: ?Transfer = null };
+    pub fn respond(self: Authority, a: A, bytes: []const u8) !Answer {
         if (bytes.len > limit) return error.RequestTooLarge;
         var offer = try std.json.parseFromSlice(Offer, a, bytes, .{ .ignore_unknown_fields = false, .max_value_len = limit });
         defer offer.deinit();
         const t = offer.value.transfer;
         try t.validate();
         if (offer.value.version != protocol.native_managed_snapshot_protocol_version or offer.value.capsule.len > 768) return error.SnapshotTransferProtocolUpgradeRequired;
-        var access = try self.resolve(self.ptr, a, t, .recipient);
+        var access = try self.resolve(self.ptr, a, t, t.responder());
         defer access.deinit(a);
-        const scope = try access.identity(t, .recipient);
-        try verify(access.source.public_key, "offer", scope, offer.value.capsule, offer.value.signature);
+        const scope = try access.identity(t, t.responder());
+        try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "offer", scope, offer.value.capsule, offer.value.signature);
         var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = access.io, .path = access.keyring.keyring_path };
         const name = std.fmt.bytesToHex(scope, .lower);
         var challenge = try record.open(a, ring.provider(), capsuleIdentity(&name), offer.value.capsule);
         defer challenge.deinit(a);
         if (challenge.bytes.len != 32) return error.InvalidSnapshotRetention;
-        return a.dupe(u8, &try access.root.sign(&digest("accept", scope, challenge.bytes)));
+        const accepted = try access.root.sign(&digest("accept", scope, challenge.bytes));
+        if (t.bootstrap_read) {
+            // Only an enrolled reader that supplied a valid transfer-key capsule
+            // can obtain the donor's countersignature for this generation.
+            return .{ .body = try a.dupe(u8, &(accepted ++ try access.root.sign(&digest("serve", scope, "")))), .read = t };
+        }
+        return .{ .body = try a.dupe(u8, &accepted) };
     }
 
     pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Signature {
+        if (t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
+        return (try self.negotiateProof(a, executor, uri, t, timeout_ms, cancellation)).signature;
+    }
+
+    const Proof = struct { signature: Signature, receipt: ?Signature };
+    pub fn negotiateRead(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !ReadGrant {
+        if (!t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
+        const proof = try self.negotiateProof(a, executor, uri, t, timeout_ms, cancellation);
+        return ReadGrant.init(t, proof.signature, proof.receipt.?);
+    }
+    fn negotiateProof(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Proof {
         try t.validate();
-        var access = try self.resolve(self.ptr, a, t, .source);
+        var access = try self.resolve(self.ptr, a, t, t.initiator());
         defer access.deinit(a);
-        const scope = try access.identity(t, .source);
+        const scope = try access.identity(t, t.initiator());
         var challenge: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &challenge);
         try access.io.randomSecure(&challenge);
@@ -121,24 +201,60 @@ pub const Authority = struct {
         const body = try std.json.Stringify.valueAlloc(a, offer, .{});
         defer a.free(body);
         if (body.len > limit) return error.RequestTooLarge;
-        var response = try executor.execute(a, .{ .method = .POST, .uri = uri, .source_node_id = t.from, .content_type = "application/json", .body = body, .timeout_ms = timeout_ms, .max_response_bytes = limit, .cancellation = cancellation });
+        var response = try executor.execute(a, .{ .method = .POST, .uri = uri, .source_node_id = if (t.bootstrap_read) t.to else t.from, .content_type = "application/json", .body = body, .timeout_ms = timeout_ms, .max_response_bytes = limit, .cancellation = cancellation });
         defer response.deinit(a);
         if (response.status == 404 or response.status == 405 or response.status == 501) return error.SnapshotTransferProtocolUpgradeRequired;
-        if (response.status != 200 or response.body.len != 64) return error.ManagedSnapshotPeerRejected;
-        try verify(access.recipient.public_key, "accept", scope, &challenge, response.body[0..64].*);
-        var current = try self.resolve(self.ptr, a, t, .source);
+        if (response.status == 503 or response.status == 429) return error.SnapshotAdmissionBackpressure;
+        const expected: usize = if (t.bootstrap_read) 128 else 64;
+        if (response.status != 200 or response.body.len != expected) return error.ManagedSnapshotPeerRejected;
+        try verify(if (t.bootstrap_read) access.source.public_key else access.recipient.public_key, "accept", scope, &challenge, response.body[0..64].*);
+        var current = try self.resolve(self.ptr, a, t, t.initiator());
         defer current.deinit(a);
-        if (!std.mem.eql(u8, &scope, &try current.identity(t, .source))) return error.StoreRootEnrollmentChanged;
-        return current.root.sign(&digest("publish", scope, ""));
+        if (!std.mem.eql(u8, &scope, &try current.identity(t, t.initiator()))) return error.StoreRootEnrollmentChanged;
+        const receipt: ?Signature = if (t.bootstrap_read) response.body[64..128].* else null;
+        if (receipt) |sig| try verify(current.source.public_key, "serve", scope, "", sig);
+        return .{ .signature = try current.root.sign(&digest("publish", scope, "")), .receipt = receipt };
     }
 
     pub fn admit(self: Authority, a: A, t: Transfer, encoded: []const u8) !void {
-        if (encoded.len != 128) return error.ManagedSnapshotPeerRejected;
+        return self.verifyGrant(a, t, encoded, t.responder());
+    }
+
+    /// Verify on the reader again immediately before delivering the recovered cut.
+    pub fn verifyGrant(self: Authority, a: A, t: Transfer, encoded: []const u8, local_role: Role) !void {
+        const expected: usize = if (t.bootstrap_read) 256 else 128;
+        if (encoded.len != expected) return error.ManagedSnapshotPeerRejected;
         var sig: Signature = undefined;
-        _ = std.fmt.hexToBytes(&sig, encoded) catch return error.ManagedSnapshotPeerRejected;
-        var access = try self.resolve(self.ptr, a, t, .recipient);
+        _ = std.fmt.hexToBytes(&sig, encoded[0..128]) catch return error.ManagedSnapshotPeerRejected;
+        var access = try self.resolve(self.ptr, a, t, local_role);
         defer access.deinit(a);
-        try verify(access.source.public_key, "publish", try access.identity(t, .recipient), "", sig);
+        const scope = try access.identity(t, local_role);
+        try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "publish", scope, "", sig);
+        if (t.bootstrap_read) {
+            _ = std.fmt.hexToBytes(&sig, encoded[128..]) catch return error.ManagedSnapshotPeerRejected;
+            try verify(access.source.public_key, "serve", scope, "", sig);
+        }
+    }
+};
+
+pub const ReadGrant = struct {
+    transfer: Transfer,
+    value: [304]u8,
+    pub const proof_offset = 48;
+
+    pub fn init(t: Transfer, signature: Signature, receipt: Signature) ReadGrant {
+        var binding: [24]u8 = undefined;
+        std.mem.writeInt(u64, binding[0..8], t.group, .big);
+        std.mem.writeInt(u64, binding[8..16], t.to, .big);
+        std.mem.writeInt(u64, binding[16..24], t.bootstrap_term, .big);
+        return .{ .transfer = t, .value = std.fmt.bytesToHex(binding, .lower) ++ std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower) };
+    }
+
+    pub fn transferFromHeader(bytes: []const u8, donor: u64, id: generation.Generation) !Transfer {
+        if (bytes.len != 304) return error.ManagedSnapshotPeerRejected;
+        var binding: [24]u8 = undefined;
+        _ = std.fmt.hexToBytes(&binding, bytes[0..proof_offset]) catch return error.ManagedSnapshotPeerRejected;
+        return .{ .group = std.mem.readInt(u64, binding[0..8], .big), .from = donor, .to = std.mem.readInt(u64, binding[8..16], .big), .generation = id, .bootstrap_read = true, .bootstrap_term = std.mem.readInt(u64, binding[16..24], .big) };
     }
 };
 

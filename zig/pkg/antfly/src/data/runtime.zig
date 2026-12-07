@@ -12005,8 +12005,9 @@ pub const DataServer = struct {
         try self.http_server.?.resumeRestoreJobsOnce();
         if (self.data_raft) |raft| {
             if (self.snapshot_key_registry.directory != null and self.primary_key_registry.directory != null and self.store_registration != null) {
-                const authority: ManagedPeer.Authority = .{ .ptr = self, .requires_protection = managedSnapshotGroup, .resolve = resolveManagedPeer };
+                const authority: ManagedPeer.Authority = .{ .local_node_id = self.store_registration.?.node_id, .ptr = self, .requires_protection = managedSnapshotGroup, .resolve = resolveManagedPeer, .open_checkpoint = openManagedPeerCheckpoint };
                 raft.host.http_host.server.cfg.managed_peer_authority = authority;
+                raft.host.http_host.server.cfg.max_managed_checkpoint_bytes = raft.host.http_host.transport_stack.snapshot_transport.cfg.max_snapshot_bytes;
                 raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = authority;
             }
             try raft.start();
@@ -13485,6 +13486,23 @@ pub const DataServer = struct {
         return state.snapshot_keyring != null;
     }
 
+    fn openManagedPeerCheckpoint(ptr: *anyopaque, a: std.mem.Allocator, t: ManagedPeer.Transfer) !@import("../raft/storage/snapshot_payload_store.zig").PublishedCheckpoint {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (!t.bootstrap_read or !self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return error.UnknownGroup;
+        const host = raft.host.http_host.host;
+        if (host.cfg.local_node_id != t.from or !host.isLocalLeader(t.group)) return error.ManagedSnapshotPeerRejected;
+        const provider = raft.host.owned_wal_replica_provider orelse return error.ManagedSnapshotPeerRejected;
+        const state = provider.stateForGroup(t.group) orelse return error.UnknownGroup;
+        const keyring = state.snapshot_keyring orelse return error.ManagedSnapshotPeerRejected;
+        // The listener outlives this read. A group-local I/O owner can retire
+        // after unlocking while the pinned file is still being streamed.
+        const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        return @import("../raft/storage/snapshot_payload_store.zig").PublishedCheckpoint.pin(a, io, state.layout.snapshot_dir, keyring, state.store.snapshot_state.metadata, try state.publishedSnapshotReceipt(state.durable_snapshot));
+    }
+
     fn resolveManagedPeer(ptr: *anyopaque, a: std.mem.Allocator, transfer: ManagedPeer.Transfer, role: ManagedPeer.Role) !ManagedPeer.Access {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const node = if (role == .source) transfer.from else transfer.to;
@@ -13534,8 +13552,13 @@ pub const DataServer = struct {
             for (catalog.placement_intents) |intent| {
                 const record = intent.record;
                 if (record.group_id != transfer.group or record.local_node_id != id) continue;
-                if (assigned != null or intent.store_id != peer.store_id or record.replica_id == 0 or record.snapshot_bootstrap != null or record.backup_restore_bootstrap != null or
-                    record.bootstrap_mode == .fetch_snapshot or intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.serving_state == .retiring or intent.serving_state == .draining)
+                if (transfer.bootstrap_read and id == transfer.to) {
+                    const bootstrap = record.snapshot_bootstrap orelse return error.InvalidPrimaryKeyPolicyBinding;
+                    if (record.bootstrap_mode != .fetch_snapshot or bootstrap.from_node_id != transfer.from or bootstrap.term != transfer.bootstrap_term or bootstrap.effectiveFormat() != .chunked_manifest_v2 or
+                        !std.mem.eql(u8, bootstrap.snapshot_id, &ManagedPeer.artifactId(transfer.generation))) return error.InvalidPrimaryKeyPolicyBinding;
+                } else if (record.bootstrap_mode == .fetch_snapshot or record.snapshot_bootstrap != null) return error.InvalidPrimaryKeyPolicyBinding;
+                if (assigned != null or intent.store_id != peer.store_id or record.replica_id == 0 or record.backup_restore_bootstrap != null or
+                    intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.serving_state == .retiring or intent.serving_state == .draining)
                     return error.InvalidPrimaryKeyPolicyBinding;
                 assigned = intent.peer_node_ids;
             }

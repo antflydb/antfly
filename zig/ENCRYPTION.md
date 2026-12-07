@@ -517,8 +517,19 @@ incorrect transfer key, a replaced root, revocation before commit and unsigned
 or forged requests all failed before installation. The matching receiver
 installed the encrypted projection once. A cold reopen recovered the committed
 row under the recipient’s independent local key.
-Production resolves enrollment and placement through metadata. Full cluster
-qualification, protocol activation and managed bootstrap downloads are pending.
+Production resolves enrollment and placement through metadata.
+
+For a recovering voter, the catalog's v2 bootstrap locator pins the SHA-256
+generation of the donor manifest. Both enrolled stores sign the read grant
+after a transfer-key challenge. The donor verifies the grant before metadata
+or chunk reads. On a cache miss it pins its published encrypted WAL inode,
+checks the portable payload against the requested generation and streams it
+into the bounded artifact store with a 64 KiB buffer. The reader verifies the
+ciphertext digest and rechecks enrollment before installation. A two-listener
+macOS ARM64 test rejected a wrong key and a revocation before install, retried
+the retained artifact and cold-opened the recovered row under the follower key.
+The test supplied enrollment and the WAL handle. Group protocol activation,
+catalog provisioning of a new voter and full-cluster recovery remain pending.
 [Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)
 [Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 

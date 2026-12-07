@@ -575,6 +575,38 @@ pub fn readAlloc(
     return readPayload(alloc, io, snapshot_dir, index, term, null);
 }
 
+/// A descriptor pins the published inode across compaction. Only bounded
+/// metadata is copied under the Raft lock; both payload passes run outside it.
+pub const PublishedCheckpoint = struct {
+    file: std.Io.File,
+    io: std.Io,
+    keys: Keyring,
+    metadata: @import("raft_engine").core.types.SnapshotMetadata,
+    receipt: PayloadReceipt,
+
+    pub fn pin(a: std.mem.Allocator, io: std.Io, dir: []const u8, keyring: Keyring, metadata: @import("raft_engine").core.types.SnapshotMetadata, receipt: PayloadReceipt) !PublishedCheckpoint {
+        if (receipt.identity.index == 0 or receipt.identity.index != metadata.index or receipt.identity.term != metadata.term) return error.SnapshotPayloadIdentityMismatch;
+        const path = try pathAlloc(a, dir, metadata.index, metadata.term);
+        defer a.free(path);
+        var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+        errdefer file.close(io);
+        const keys = try keyring.clone(a);
+        errdefer keys.free(a);
+        return .{ .file = file, .io = io, .keys = keys, .metadata = try metadata.clone(a), .receipt = receipt };
+    }
+
+    pub fn deinit(self: *@This(), a: std.mem.Allocator) void {
+        self.keys.free(a);
+        self.file.close(self.io);
+        self.metadata.deinit(a);
+        self.* = undefined;
+    }
+
+    pub fn reader(self: *const @This(), a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext) !*protected.BodyReader {
+        return protected.BodyReader.initPublished(a, self.file, self.io, self.receipt, self.keys, context);
+    }
+};
+
 pub fn readPayload(alloc: std.mem.Allocator, io: std.Io, snapshot_dir: []const u8, index: u64, term: u64, config: ?Keyring) ![]u8 {
     const path = try pathAlloc(alloc, snapshot_dir, index, term);
     defer alloc.free(path);

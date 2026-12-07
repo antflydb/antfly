@@ -198,6 +198,21 @@ pub const BodyReader = struct {
         const app = try opened.manifest(a);
         defer a.free(app);
         if (!std.mem.eql(u8, app, expected.application_manifest)) return error.SnapshotPayloadIdentityConflict;
+        return fromOpened(a, opened, app, context);
+    }
+
+    pub fn initPublished(a: A, file: File, io: std.Io, receipt: Receipt, config: Config, context: @import("antfly_local_sources").api_operation.RequestContext) !*BodyReader {
+        try context.ensureActive();
+        var opened = try Open.init(a, file, io, receipt.identity.index, receipt.identity.term, config);
+        errdefer opened.deinit();
+        if (!std.meta.eql(opened.h.receipt, receipt)) return error.SnapshotPayloadIdentityConflict;
+        const app = try opened.manifest(a);
+        defer a.free(app);
+        return fromOpened(a, opened, app, context);
+    }
+
+    fn fromOpened(a: A, opened: Open, app: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !*BodyReader {
+        const r = opened.h.receipt;
         const self = try a.create(BodyReader);
         self.* = .{ .allocator = a, .opened = opened, .context = context, .logical = store.logicalHasher(r.identity.index, r.identity.term, r.payload_len, app), .interface = .{ .vtable = &.{ .stream = stream }, .buffer = &self.buffer, .seek = 0, .end = 0 } };
         return self;

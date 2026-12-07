@@ -3231,6 +3231,7 @@ test "http host starts listener and serves health route" {
 test "http host negotiates managed snapshots with enrolled peer roots before live upload" {
     const peer = @import("transport/managed_snapshot_peer.zig");
     const apply = @import("../data/storage/raft_apply_store.zig");
+    const consensus = @import("storage/snapshot_payload_store.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3253,6 +3254,10 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         keys: []const u8,
         wrong_keys: []const u8,
         destination: apply.RaftApplyStoreConfig = undefined,
+        published_dir: []const u8 = "",
+        published_metadata: raft_engine.core.types.SnapshotMetadata = .{},
+        published_receipt: consensus.PayloadReceipt = undefined,
+        opens: std.atomic.Value(u32) = .init(0),
         mode: std.atomic.Value(enum(u8) { normal, wrong_key, replaced, revoke_commit }) = .init(.normal),
         recipient_reads: std.atomic.Value(u32) = .init(0),
         installs: std.atomic.Value(u32) = .init(0),
@@ -3262,7 +3267,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         }
         fn resolve(raw: *anyopaque, alloc: std.mem.Allocator, t: peer.Transfer, role: peer.Role) !peer.Access {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (t.group != 31 or t.from != 1 or t.to != 2) return error.ManagedSnapshotPeerRejected;
+            if (t.group != 31 or t.from != 1 or t.to != 2 or (t.bootstrap_read and t.bootstrap_term != 3)) return error.ManagedSnapshotPeerRejected;
             const mode = self.mode.load(.acquire);
             var recipient = self.roots[1];
             if (role == .recipient) {
@@ -3279,6 +3284,15 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
                 .keyring = .{ .scope = @splat(19), .keyring_path = try alloc.dupe(u8, if (mode == .wrong_key and role == .recipient) self.wrong_keys else self.keys) },
                 .io = std.testing.io,
             };
+        }
+        fn openCheckpoint(raw: *anyopaque, alloc: std.mem.Allocator, t: peer.Transfer) !consensus.PublishedCheckpoint {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (t.group != 31 or t.from != 1 or t.to != 2 or !t.bootstrap_read) return error.InvalidSnapshot;
+            _ = self.opens.fetchAdd(1, .release);
+            return consensus.PublishedCheckpoint.pin(alloc, std.testing.io, self.published_dir, .{ .owner = "donor-wal", .keyring_path = self.keys }, self.published_metadata, self.published_receipt);
+        }
+        fn receive(raw: *anyopaque, req: raft_engine.runtime.snapshot_transport_iface.SnapshotFetchRequest, checkpoint: raft_engine.core.types.Snapshot) !void {
+            return install(raw, .{ .group_id = req.group_id, .from = req.from, .to = 2, .term = req.term, .snapshot = checkpoint });
         }
         fn install(raw: *anyopaque, input: transport.http_server.SnapshotUpload) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3387,6 +3401,71 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try std.testing.expectEqual(@as(usize, 1), restored.len);
     try std.testing.expectEqualStrings("doc", restored[0].key);
     try std.testing.expectEqualStrings(marker, restored[0].value);
+
+    const pull_path = try std.fs.path.join(a, &.{ dir2, "bootstrap-projection" });
+    defer a.free(pull_path);
+    authority.destination.root_dir = pull_path;
+    var donor_auth = configured;
+    donor_auth.local_node_id = 1;
+    donor_auth.open_checkpoint = TestAuthority.openCheckpoint;
+    var recipient_auth = configured;
+    recipient_auth.local_node_id = 2;
+    var donor = try HttpHost.init(a, .{ .host = .{ .local_node_id = 1 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir1 } } }, .{});
+    defer donor.deinit();
+    donor.server.cfg.managed_peer_authority = donor_auth;
+    var recipient = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = dir2, .managed_peer_authority = recipient_auth } } }, .{});
+    defer recipient.deinit();
+    try donor.start();
+    try recipient.start();
+    const meta: raft_engine.core.types.SnapshotMetadata = .{ .index = 7, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2 }) } };
+    authority.published_dir = try std.fs.path.join(arena.allocator(), &.{ dir1, "consensus" });
+    authority.published_metadata = meta;
+    authority.published_receipt = try consensus.writeBytes(a, io, authority.published_dir, meta.index, meta.term, ciphertext, .{ .owner = "donor-wal", .keyring_path = keys });
+    const bootstrap_manifest = try snapshot_transfer.encode(a, .{ .group_id = 31, .from = 0, .to = 1, .request_term = 0, .metadata = meta, .data_len = ciphertext.len, .digest = snapshot_transfer.digest(ciphertext) });
+    defer a.free(bootstrap_manifest);
+    const id = peer.artifactId(try snapshot_transfer.generationFromEncodedManifest(bootstrap_manifest));
+    const base = try donor.baseUri(a);
+    defer a.free(base);
+    const fetch_path = try transport.routes.Routes.snapshotFetchPathV2(a, &id);
+    defer a.free(fetch_path);
+    const uri = try transport.routes.Routes.join(a, base, fetch_path);
+    defer a.free(uri);
+    const fetch: raft_engine.runtime.snapshot_transport_iface.SnapshotFetchRequest = .{ .group_id = 31, .from = 1, .term = 3, .locator = .{ .snapshot_id = &id, .uri = uri, .format = .chunked_manifest_v2 } };
+    const target: raft_engine.runtime.snapshot_transport_iface.SnapshotReceiver = .{ .ptr = &authority, .vtable = &.{ .receive_snapshot = TestAuthority.receive } };
+    var anonymous = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" } } });
+    defer anonymous.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), anonymous.status);
+    try std.testing.expectEqual(@as(u32, 0), authority.opens.load(.acquire));
+    const downloader = recipient.transport_stack.snapshot_transport.transport();
+    var legacy_fetch = fetch;
+    legacy_fetch.locator.format = .legacy_envelope_v1;
+    try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(legacy_fetch, target));
+    var wrong_term = fetch;
+    wrong_term.term = 4;
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(wrong_term, target));
+    authority.mode.store(.wrong_key, .release);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(fetch, target));
+    authority.mode.store(.revoke_commit, .release);
+    authority.recipient_reads.store(0, .release);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, downloader.fetchSnapshot(fetch, target));
+    try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
+    var denied_manifest = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "manifest" } } });
+    defer denied_manifest.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), denied_manifest.status);
+    const encoded_id = snapshot_transfer.encodeGeneration(try peer.artifactGeneration(&id));
+    var denied_release = try recipient.request_executor.execute(a, .{ .method = .DELETE, .uri = uri, .headers = &.{ .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" }, .{ .name = "x-antfly-raft-snapshot-operation", .value = "release" }, .{ .name = "x-antfly-raft-snapshot-generation", .value = &encoded_id } } });
+    defer denied_release.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), denied_release.status);
+    authority.mode.store(.normal, .release);
+    try std.testing.expectEqual(@as(u32, 1), authority.installs.load(.acquire));
+    try downloader.fetchSnapshot(fetch, target);
+    try std.testing.expectEqual(@as(u32, 2), authority.installs.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
+    var recovered = try apply.RaftApplyStore.init(a, authority.destination);
+    defer recovered.deinit();
+    const pulled = try recovered.groupState(arena.allocator(), 31);
+    try std.testing.expectEqual(@as(usize, 1), pulled.len);
+    try std.testing.expectEqualStrings(marker, pulled[0].value);
 }
 
 test "http host reserves service workers through its runtime and rolls back overcommit" {
