@@ -450,7 +450,7 @@ test "QuePaxa HTTP metadata snapshot restores an authenticated cut and fences it
             try std.testing.expectError(error.InvalidMetadataSnapshot, receiver.installSnapshot(snapshot));
             snapshot[offset] ^= 1;
         }
-        try std.testing.expectEqual(null, try store.latestCheckpoint(id));
+        try std.testing.expectEqual(0, (try store.latestCheckpoint(id)).?.commit_index);
         try receiver.installSnapshot(snapshot);
         try receiver.installSnapshot(snapshot);
         const restored = (try store.latestCheckpoint(id)).?;
@@ -488,4 +488,73 @@ test "QuePaxa HTTP metadata snapshot restores an authenticated cut and fences it
     try std.testing.expectError(error.InvalidMetadataSnapshot, donor.installSnapshot(snapshot));
     try std.testing.expectEqual(mine, (try donor.owner()).?);
     try std.testing.expectEqualStrings(done, (try donor.persistence().get(tmp, key)).?);
+}
+
+test "QuePaxa HTTP metadata enrollment fences writers at genesis and after reopen" {
+    const jobs = antfly.metadata.quepaxa_jobs;
+    const Group = jobs.Group(@import("http_cluster.zig").Group);
+    const id = 41;
+    var cluster: Cluster = undefined;
+    try cluster.initWithApplication(id, jobs.history_application_id);
+    defer cluster.deinit();
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/jobs", .{dir.sub_path});
+    defer a.free(path);
+    const foreign_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/foreign", .{dir.sub_path});
+    defer a.free(foreign_path);
+    const key = "documents/agents:research:ownership";
+    const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
+    const command = antfly.metadata.TransitionCommand{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = value } };
+    {
+        var store = try MetadataStore.init(a, .{ .root_dir = foreign_path });
+        defer store.deinit();
+        try store.applyStandaloneCommand(id, command);
+        try std.testing.expectError(error.WrongApplicationHistory, Group.init(&cluster.peers[0], &store));
+        const encoded = try antfly.metadata.encodeTransitionCommand(a, command);
+        defer a.free(encoded);
+        const batch = try sm.encodeCommittedEntries(a, &.{.{ .term = 1, .index = 1, .data = encoded }});
+        defer a.free(batch);
+        const prefix = antfly.metadata.job_state.digest(batch);
+        try std.testing.expectError(error.WrongApplicationHistory, store.applyQuePaxaEntry(id, 1, batch, @splat(0), prefix));
+        const image = try store.snapshotBuilder().buildSnapshot(a, id);
+        defer a.free(image);
+        try std.testing.expectError(error.WrongApplicationHistory, store.installQuePaxaSnapshot(a, id, 1, image, null, prefix));
+        try std.testing.expectEqual(null, try store.latestCheckpoint(id));
+        const row = (try store.getJobState(a, id, key)).?;
+        defer a.free(row);
+        try std.testing.expectEqualStrings(value, row);
+        try std.testing.expectEqual(0, cluster.peers[0].log.committed);
+    }
+    for (0..3) |pass| {
+        var store = try MetadataStore.init(a, .{ .root_dir = path });
+        defer store.deinit();
+        if (pass == 0) {
+            try store.applyStandaloneCommand(id + 1, command);
+        } else {
+            // The role must survive a restart even before the first ballot.
+            try std.testing.expectError(error.WrongApplicationHistory, store.applyStandaloneCommand(id, command));
+        }
+        var group = try Group.init(&cluster.peers[0], &store);
+        const before = try store.latestCheckpoint(id);
+        try std.testing.expectError(error.WrongApplicationHistory, store.applyStandaloneCommand(id, command));
+        try std.testing.expectError(error.WrongApplicationHistory, store.updateStandaloneCatalog(id, 0, .{}));
+        try std.testing.expectError(error.WrongApplicationHistory, store.snapshotBuilder().applyBatch(.{ .group_id = id, .commit_index = before.?.commit_index, .entries_bytes = "" }));
+        try std.testing.expectEqualDeep(before, try store.latestCheckpoint(id));
+        if (pass < 2) try std.testing.expectEqual(0, before.?.commit_index);
+        if (pass == 0) continue;
+        if (pass == 1) {
+            try std.testing.expectEqual(null, try store.getJobState(a, id, key));
+            try group.provisionIncarnation("00000000000000000000000000000001".*);
+            _ = try group.claim(0);
+            const authority = group.workAuthority();
+            try std.testing.expect(try authority.publish(try authority.acquire(), key, null, value));
+        }
+        const row = (try group.persistence().get(a, key)).?;
+        defer a.free(row);
+        try std.testing.expectEqualStrings(value, row);
+        const neighbor = (try store.getJobState(a, id + 1, key)).?;
+        defer a.free(neighbor);
+        try std.testing.expectEqualStrings(value, neighbor);
+    }
 }

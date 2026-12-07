@@ -145,6 +145,10 @@ pub const RaftApplyStore = struct {
         }));
     }
 
+    pub fn enrollQuePaxaGroup(self: *RaftApplyStore, group: u64) !void {
+        try statusToError(abi.antfly_metadata_apply_store_enroll_quepaxa_group(self.handle, &.{ .group_id = group }));
+    }
+
     pub fn applyQuePaxaEntry(self: *RaftApplyStore, group: u64, index: u64, entries: []const u8, prior: [32]u8, next: [32]u8) !void {
         try statusToError(abi.antfly_metadata_apply_store_apply_quepaxa_entry(self.handle, &.{
             .group_id = group,

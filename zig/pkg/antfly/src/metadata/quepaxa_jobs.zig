@@ -106,6 +106,7 @@ pub fn Group(comptime Peer: type) type {
             var self: Self = .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
             try peer.mutex.lock(peer.io);
             defer peer.mutex.unlock(peer.io);
+            if (app == history_application_id) try store.enrollQuePaxaGroup(peer.log.config.group);
             _ = try self.appliedIndex(peer.log.config.group);
             return self;
         }
@@ -117,7 +118,8 @@ pub fn Group(comptime Peer: type) type {
             const cp = try self.store.latestCheckpoint(group) orelse return 0;
             if (self.peer.log.config.application == history_application_id) {
                 const prefix = cp.quepaxa_prefix orelse return error.WrongApplicationHistory;
-                if (!std.meta.eql(prefix, try self.peer.log.prefixHash(cp.commit_index))) return error.WrongApplicationHistory;
+                const expected = if (cp.commit_index == 0) @as([32]u8, @splat(0)) else try self.peer.log.prefixHash(cp.commit_index);
+                if (!std.meta.eql(prefix, expected)) return error.WrongApplicationHistory;
             } else if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
             return cp.commit_index;
         }

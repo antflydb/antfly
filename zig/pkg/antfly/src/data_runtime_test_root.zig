@@ -127,7 +127,14 @@ test "QuePaxa metadata history survives a linked owner restart" {
     for (0..2) |pass| {
         var store = try Store.init(a, .{ .root_dir = root });
         defer store.deinit();
-        if (pass == 0) try store.applyQuePaxaEntry(group, 1, batch, @splat(0), prefix);
+        try store.enrollQuePaxaGroup(group);
+        if (pass == 0) {
+            const reserved = (try store.latestCheckpoint(group)).?;
+            try std.testing.expectEqual(0, reserved.commit_index);
+            try std.testing.expectEqual(@as([32]u8, @splat(0)), reserved.quepaxa_prefix.?);
+            try std.testing.expectError(error.WrongApplicationHistory, store.applyStandaloneCommand(group, .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = "", .value = row } }));
+            try store.applyQuePaxaEntry(group, 1, batch, @splat(0), prefix);
+        }
         const cp = (try store.latestCheckpoint(group)).?;
         try std.testing.expectEqual(1, cp.commit_index);
         try std.testing.expectEqual(prefix, cp.quepaxa_prefix.?);

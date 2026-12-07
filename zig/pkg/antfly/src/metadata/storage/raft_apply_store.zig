@@ -18288,6 +18288,14 @@ test "standalone metadata released JSON replay is atomic exact and checkpoint du
     {
         var store = try RaftApplyStore.init(alloc, .{ .root_dir = root });
         defer store.deinit();
+        {
+            const fenced_root = try std.fmt.allocPrint(scratch, "{s}-quepaxa", .{root});
+            var fenced = try RaftApplyStore.init(alloc, .{ .root_dir = fenced_root });
+            defer fenced.deinit();
+            try fenced.enrollQuePaxaGroup(group);
+            try std.testing.expectError(error.WrongApplicationHistory, fenced.applyHotStandbyRecord(record));
+            try std.testing.expectEqual(@as(u64, 0), try fenced.standaloneRevision());
+        }
         try store.applyHotStandbyRecord(record);
         const revision = try store.standaloneRevision();
         try std.testing.expectEqual(@as(u64, 1), revision);
@@ -18505,6 +18513,16 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
         var first = (try primary.log.entryAt(alloc, 1)).?;
         defer first.deinit(alloc);
         try std.testing.expect(first.record.payload.len < 4096);
+        {
+            const fenced_root = try std.fs.path.join(scratch, &.{ root, "quepaxa" });
+            var fenced = try RaftApplyStore.init(alloc, .{ .root_dir = fenced_root });
+            defer fenced.deinit();
+            try fenced.enrollQuePaxaGroup(group);
+            try std.testing.expectError(error.WrongApplicationHistory, fenced.applyHotStandbyRecord(first.record));
+            try std.testing.expectError(error.WrongApplicationHistory, fenced.migrateStandaloneRestoreJobs(&.{.{ .key = @constCast(logical_key), .value = @constCast(queued) }}));
+            try std.testing.expect((try fenced.getRestoreJobValue(alloc, group, logical_key)) == null);
+            try std.testing.expectEqual(@as(u64, 0), (try fenced.latestCheckpoint(group)).?.commit_index);
+        }
         try target.applyHotStandbyRecord(first.record);
         try target.applyHotStandbyRecord(first.record);
         const actual = (try target.getRestoreJobValue(alloc, group, logical_key)).?;
@@ -19418,6 +19436,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_ids.main_metadata_group_id);
         if (try stagingGet(&txn, metadata_hot_standby.outbox_key) != null) return error.MetadataHAOutboxPending;
         if (try stagingGet(&txn, metadata_hot_standby.replay_key)) |previous| {
             if (previous.len != 40) return error.InvalidMetadataHAEffect;
@@ -19593,6 +19612,7 @@ pub const RaftApplyStore = struct {
         defer self.standby_probe_mutex.unlock(self.io_impl.io());
         var read = try self.store.beginReadTxn();
         defer read.abort();
+        _ = try unboundAppliedIndexTxn(&read, frame.descriptor.group_id);
         // Already applied effects have no staged prefix left. The locked path
         // still checks exact source/digest and timeline before acknowledging.
         if (frame.descriptor.sequence <= try metadataReplaySequenceTxn(&read, frame.descriptor)) return null;
@@ -19672,6 +19692,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, descriptor.group_id);
         const current = try metadataReplaySequenceTxn(&txn, descriptor);
         if (descriptor.sequence <= current) {
             if (descriptor.sequence == current) {
@@ -19948,6 +19969,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_ids.main_metadata_group_id);
         if (try stagingGet(&txn, marker) != null) return;
         for (rows) |row| {
             if (std.mem.endsWith(u8, row.key, restore_inputs.suffix)) continue;
@@ -20178,6 +20200,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_id);
         if (self.hasHotStandbyMirror()) txn.mutation_capture = &capture;
         if (scopeDefinitionCommandOwner(command)) |owner|
             if (try scope_retirement.member(&txn, group_id, .table, owner) != null) return error.TableTransitionActive;
@@ -20575,6 +20598,7 @@ pub const RaftApplyStore = struct {
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
+        _ = try unboundAppliedIndexTxn(&txn, group_id);
         if (self.hasHotStandbyMirror()) txn.mutation_capture = &capture;
         // Restart progress owns only point-addressed authority and bounded
         // retirement pages. Lookup-index reconciliation is a separate reader
@@ -38324,6 +38348,60 @@ pub const RaftApplyStore = struct {
         defer outcome.deinit();
     }
 
+    /// Claim an empty projection before interpreting any application rows.
+    /// A zero checkpoint reserves the group without consuming a consensus slot.
+    pub fn enrollQuePaxaGroup(self: *RaftApplyStore, group: u64) !void {
+        const io = self.io_impl.io();
+        self.apply_mutex.lockUncancelable(io);
+        defer self.apply_mutex.unlock(io);
+        if (try self.ensureLoaded(group)) |cp| {
+            if (cp.quepaxa_prefix == null) return error.WrongApplicationHistory;
+            return;
+        }
+        var txn = try self.store.beginWriteTxn();
+        var committed = false;
+        defer if (!committed) txn.abort();
+        if (try checkpointTxn(&txn, group)) |cp| {
+            if (cp.quepaxa_prefix == null) return error.WrongApplicationHistory;
+            return;
+        }
+        try requireEmptyProjectionTxn(&txn, group);
+        try self.checkpoints.ensureUnusedCapacity(self.alloc, 1);
+        var cp = AppliedMetadataCheckpoint.fromInput(0, .committed_entries, "");
+        cp.quepaxa_prefix = @splat(0);
+        var buf: [128]u8 = undefined;
+        try txn.put(try keyForGroup(&buf, group), &encodeBoundMetadataCheckpoint(cp));
+        try txn.commit();
+        committed = true;
+        self.checkpoints.putAssumeCapacity(group, cp);
+    }
+
+    // Use the same group-scoped registry that defines a portable metadata
+    // snapshot without materializing the group on enrollment.
+    fn requireEmptyProjectionTxn(txn: *docstore.DocStore.Txn, group: u64) !void {
+        var buf: [256]u8 = undefined;
+        for (metadata_snapshot_projections) |descriptor| {
+            const populated = switch (descriptor.key) {
+                .prefix => |key| try txn.hasPrefix(try key(&buf, group)),
+                .point => |key| try stagingGet(txn, try key(&buf, group)) != null,
+            };
+            if (populated) return error.WrongApplicationHistory;
+        }
+        if (try stagingGet(txn, try snapshotInstallKeyForGroup(&buf, group)) != null) return error.WrongApplicationHistory;
+    }
+
+    fn checkpointTxn(txn: *docstore.DocStore.Txn, group: u64) !?AppliedMetadataCheckpoint {
+        var buf: [128]u8 = undefined;
+        const bytes = (try stagingGet(txn, try keyForGroup(&buf, group))) orelse return null;
+        return try decodeMetadataCheckpoint(bytes);
+    }
+
+    fn unboundAppliedIndexTxn(txn: *docstore.DocStore.Txn, group: u64) !u64 {
+        const cp = (try checkpointTxn(txn, group)) orelse return 0;
+        if (cp.quepaxa_prefix != null) return error.WrongApplicationHistory;
+        return cp.commit_index;
+    }
+
     const PrefixAdvance = struct { prior: [32]u8, next: [32]u8 };
 
     fn applyCommittedBatchInternal(
@@ -38337,10 +38415,14 @@ pub const RaftApplyStore = struct {
         var checkpoint = AppliedMetadataCheckpoint.fromInput(commit_index, .committed_entries, entries_bytes);
         if (history) |h| checkpoint.quepaxa_prefix = h.next;
 
-        if (history == null and commit_index <= try self.durableAppliedIndex(group_id)) return .{
-            .alloc = self.alloc,
-            .collect_transition_deltas = collect_transition_deltas,
-        };
+        if (history == null) {
+            var read = try self.store.beginReadTxn();
+            defer read.abort();
+            if (commit_index <= try unboundAppliedIndexTxn(&read, group_id)) return .{
+                .alloc = self.alloc,
+                .collect_transition_deltas = collect_transition_deltas,
+            };
+        }
         // Decoding and source/schema preparation happen outside apply_mutex.
         // Retain one bounded page, not one page per entry in a large batch.
         const decoded: []const raft_state_machine.DecodedCommittedEntry = raft_state_machine.decodeCommittedEntries(self.alloc, entries_bytes) catch |err| switch (err) {
@@ -38402,14 +38484,11 @@ pub const RaftApplyStore = struct {
         defer if (!committed) txn.abort();
         var key_buf: [128]u8 = undefined;
         const key = try keyForGroup(&key_buf, group_id);
-        const stored = txn.get(key) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const previous = if (stored) |bytes| try decodeMetadataCheckpoint(bytes) else null;
+        const previous = try checkpointTxn(&txn, group_id);
         const applied_index = if (previous) |cp| cp.commit_index else 0;
         if (history) |h| {
             if (commit_index == 0) return error.NoncontiguousApplication;
+            if (previous == null) try requireEmptyProjectionTxn(&txn, group_id);
             if (commit_index == applied_index) {
                 if (!std.meta.eql(previous.?.quepaxa_prefix, @as(?[32]u8, h.next))) return error.WrongApplicationHistory;
             } else {
@@ -38541,7 +38620,8 @@ pub const RaftApplyStore = struct {
 
     fn snapshotInstallAlreadyAppliedTxn(txn: *docstore.DocStore.Txn, group: u64, expected: MetadataSnapshotInstallCut, history: ?SnapshotHistory) !bool {
         var buf: [128]u8 = undefined;
-        const previous = if (try stagingGet(txn, try keyForGroup(&buf, group))) |bytes| try decodeMetadataCheckpoint(bytes) else null;
+        const previous = try checkpointTxn(txn, group);
+        if (previous == null and history != null) try requireEmptyProjectionTxn(txn, group);
         const applied = if (previous) |cp| cp.commit_index else 0;
         if (previous) |cp| if ((history != null) != (cp.quepaxa_prefix != null)) return error.WrongApplicationHistory;
         if (try stagingGet(txn, try snapshotInstallKeyForGroup(&buf, group))) |bytes| {
@@ -38555,7 +38635,7 @@ pub const RaftApplyStore = struct {
         // Never roll back a later committed prefix. An equal index without an
         // installation receipt cannot authenticate a different snapshot cut.
         if (applied >= expected.index) return error.InvalidMetadataSnapshot;
-        if (history) |h| if (!std.meta.eql(h.prior, if (previous) |cp| cp.quepaxa_prefix else null)) return error.WrongApplicationHistory;
+        if (history) |h| if (!std.meta.eql(h.prior, if (applied == 0) null else previous.?.quepaxa_prefix)) return error.WrongApplicationHistory;
         return false;
     }
 
