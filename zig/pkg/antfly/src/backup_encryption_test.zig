@@ -238,3 +238,57 @@ test "encrypted backup stream stages bundled companion only after complete authe
         try std.testing.expect(std.mem.indexOf(u8, entry.name, ".partial-") == null);
     }
 }
+
+test "encrypted backup stream supports bounded positional reads on the authenticated generation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring: Keyring = .{ .alloc = a, .io = io, .path = path };
+    const plain = try a.alloc(u8, 800 * 1024);
+    defer a.free(plain);
+    for (plain, 0..) |*b, i| b.* = @truncate(i / 113 + i);
+    var wire: std.Io.Writer.Allocating = .init(a);
+    defer wire.deinit();
+    var sealer = try codec.Sealer.init(a, io, ring.provider(), "manifest", &wire.writer);
+    defer sealer.deinit(a);
+    var i: usize = 0;
+    while (i < 800) : (i += 1) {
+        try sealer.interface.writeAll(plain[i..][0..1]);
+        try sealer.interface.flush();
+    }
+    try sealer.interface.writeAll(plain[i..]);
+    try sealer.finish();
+    const file = try tmp.dir.createFile(io, "archive", .{ .read = true });
+    defer file.close(io);
+    const bytes = wire.written();
+    try file.writePositionalAll(io, bytes, 0);
+    {
+        var indexed = try codec.IndexedFile.init(a, io, file, ring.provider(), bytes.len, plain.len + 8);
+        defer indexed.deinit();
+        try std.testing.expectEqualStrings("manifest", indexed.manifest.bytes);
+        try std.testing.expectEqual(plain.len, indexed.size);
+        try std.testing.expect(indexed.groups.items.len <= 4);
+        try std.testing.expect(indexed.cache.len <= 512 * 1024);
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(plain, &expected, .{});
+        try std.testing.expectEqualSlices(u8, &expected, &indexed.sha256);
+        var out: [8192]u8 = undefined;
+        for ([_]usize{ plain.len - 3, 256 * 1024 - 1, 17, 265000, 530000, plain.len, plain.len + 1 }) |off| {
+            const n = try indexed.readAt(&out, off);
+            try std.testing.expectEqual(@min(out.len, plain.len -| off), n);
+            if (n > 0) try std.testing.expectEqualSlices(u8, plain[off..][0..n], out[0..n]);
+        }
+        const offset = indexed.groups.items[0].wire + 4;
+        try file.writePositionalAll(io, &.{bytes[@intCast(offset)] ^ 1}, offset);
+        try std.testing.expectError(error.InvalidEncryptedBackup, indexed.readAt(&out, 0));
+        try file.writePositionalAll(io, bytes[@intCast(offset)..][0..1], offset);
+    }
+    try file.writePositionalAll(io, "x", bytes.len);
+    try std.testing.expectError(error.InvalidEncryptedBackup, codec.IndexedFile.init(a, io, file, ring.provider(), bytes.len + 1, plain.len + 8));
+}

@@ -362,3 +362,151 @@ fn transferFrames(alloc: Allocator, header: *const Header, input: *std.Io.Reader
     }
     return max_payload_bytes - cursor.remaining;
 }
+
+/// Positional plaintext view over an authenticated, borrowed ciphertext file.
+/// AFB2 reads its trailer before its objects and AFB1 can require additional
+/// passes. Pin the complete stream once, then authenticate each cache refill
+/// against that pass. Group short frames by wire size to bound index growth.
+pub const IndexedFile = struct {
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    const Group = struct {
+        wire: u64,
+        logical: u64,
+        ordinal: u64,
+        len: u32,
+        digest: [32]u8,
+    };
+
+    alloc: Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    initial_stat: std.Io.File.Stat,
+    header: Header,
+    manifest: record.SecretBytes,
+    size: u64 = 0,
+    sha256: [32]u8 = undefined,
+    groups: std.ArrayList(Group) = .empty,
+    frame_buffer: []u8,
+    cache: []u8 = &.{},
+    cached_group: ?usize = null,
+
+    pub fn init(alloc: Allocator, io: std.Io, file: std.Io.File, provider: record.KeyProvider, max_wire: u64, max_plain: u64) !IndexedFile {
+        if (!try file.tryLock(io, .shared)) return error.WriterLocked;
+        errdefer file.unlock(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.InvalidBackupRequest;
+        if (stat.size > max_wire) return error.BackupInputLimitExceeded;
+        var io_buf: [32 * 1024]u8 = undefined;
+        var reader = file.reader(io, &io_buf);
+        var header = try Header.read(alloc, provider, &reader.interface, null);
+        errdefer header.key.deinit(alloc);
+        var manifest = try readManifest(alloc, &header, &reader.interface, null, max_plain);
+        errdefer manifest.deinit(alloc);
+        var self: IndexedFile = .{
+            .alloc = alloc,
+            .io = io,
+            .file = file,
+            .initial_stat = stat,
+            .header = header,
+            .manifest = manifest,
+            .frame_buffer = try alloc.alloc(u8, chunk_bytes),
+        };
+        errdefer {
+            std.crypto.secureZero(u8, self.frame_buffer);
+            alloc.free(self.frame_buffer);
+            self.groups.deinit(alloc);
+        }
+        var cursor: FrameCursor = .{ .remaining = max_plain - manifest.bytes.len };
+        var body_hash = Sha256.init(.{});
+        var max_group: usize = 0;
+        while (!cursor.ended) {
+            const start = reader.logicalPos();
+            const ordinal = cursor.index;
+            var len: u32 = 0;
+            var group_hash = Sha256.init(.{});
+            while (try cursor.next(&self.header, &reader.interface, self.frame_buffer, .verify)) |frame| {
+                len += @intCast(frame.len);
+                body_hash.update(frame);
+                group_hash.update(frame);
+                if (reader.logicalPos() > stat.size) return error.SourceFileChanged;
+                if (reader.logicalPos() - start >= chunk_bytes) break;
+            }
+            if (len != 0) {
+                try self.groups.append(alloc, .{
+                    .wire = start,
+                    .ordinal = ordinal,
+                    .logical = self.size,
+                    .len = len,
+                    .digest = group_hash.finalResult(),
+                });
+                self.size += len;
+                max_group = @max(max_group, len);
+            }
+        }
+        if (reader.logicalPos() != stat.size) return error.SourceFileChanged;
+        try self.checkUnchanged();
+        self.sha256 = body_hash.finalResult();
+        self.cache = try alloc.alloc(u8, max_group);
+        return self;
+    }
+
+    pub fn deinit(self: *IndexedFile) void {
+        self.file.unlock(self.io);
+        self.header.key.deinit(self.alloc);
+        self.manifest.deinit(self.alloc);
+        for ([_][]u8{ self.frame_buffer, self.cache }) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        }
+        self.groups.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    pub fn checkUnchanged(self: *const IndexedFile) !void {
+        const stat = try self.file.stat(self.io);
+        if (stat.size != self.initial_stat.size or !std.meta.eql(stat.mtime, self.initial_stat.mtime) or
+            !std.meta.eql(stat.ctime, self.initial_stat.ctime)) return error.SourceFileChanged;
+    }
+
+    fn loadGroup(self: *IndexedFile, idx: usize) !void {
+        if (self.cached_group == idx) return;
+        self.cached_group = null;
+        errdefer std.crypto.secureZero(u8, self.cache);
+        const group = self.groups.items[idx];
+        var io_buf: [32 * 1024]u8 = undefined;
+        var reader = self.file.reader(self.io, &io_buf);
+        try reader.seekTo(group.wire);
+        var cursor: FrameCursor = .{ .index = group.ordinal, .remaining = group.len };
+        var hash = Sha256.init(.{});
+        while (cursor.remaining > 0) {
+            const at: usize = @intCast(group.len - cursor.remaining);
+            const frame = (try cursor.next(&self.header, &reader.interface, self.frame_buffer, .verify)) orelse return error.SourceFileChanged;
+            hash.update(frame);
+            @memcpy(self.cache[at..][0..frame.len], frame);
+        }
+        if (!std.mem.eql(u8, &group.digest, &hash.finalResult())) return error.SourceFileChanged;
+        self.cached_group = idx;
+    }
+
+    pub fn readAt(self: *IndexedFile, out: []u8, offset: u64) !usize {
+        const n: usize = @intCast(@min(out.len, self.size -| offset));
+        if (n == 0) return 0;
+        const groups = self.groups.items;
+        var low: usize = 0;
+        var high = groups.len;
+        while (low + 1 < high) {
+            const middle = low + (high - low) / 2;
+            if (groups[middle].logical <= offset) low = middle else high = middle;
+        }
+        var written: usize = 0;
+        while (written < n) : (low += 1) {
+            try self.loadGroup(low);
+            const group = groups[low];
+            const start: usize = @intCast(offset + written - group.logical);
+            const count = @min(n - written, group.len - start);
+            @memcpy(out[written..][0..count], self.cache[start..][0..count]);
+            written += count;
+        }
+        return n;
+    }
+};
