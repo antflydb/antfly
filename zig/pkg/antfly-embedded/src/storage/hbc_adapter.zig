@@ -5522,6 +5522,7 @@ pub const HBCIndex = struct {
     }
 
     posting_scope: ?posting_segment_store_mod.DirectoryScope = null,
+    compatibility_key: ?*lsm_backend.WalProtection = null,
     idle_inline_writer: ?*HBCIndex = null,
     /// Borrowed only by private synchronous construction owners. close() joins
     /// any native work before the owner may release this callback.
@@ -6741,7 +6742,19 @@ pub const HBCIndex = struct {
     }
 
     pub fn openWithLsmOptions(alloc: Allocator, path: [*:0]const u8, config: HBCConfig, lsm_options: hbc_backend.LsmOptions) !HBCIndex {
-        var opened = try hbc_backend.openBackendWithLsmOptions(alloc, path, config, lsm_options);
+        var options = lsm_options;
+        var compatibility_key: ?*lsm_backend.WalProtection = null;
+        if (lsm_options.posting_scope) |scope| {
+            if (scope.parent.index_format.includes(.dense_lsm) and config.storage_backend == .lsm) {
+                if (options.backend_options.directory_key != null or options.backend_options.wal_protection != null) return error.InvalidArgument;
+                const child = try alloc.create(lsm_backend.WalProtection);
+                child.* = scope.parent.deriveIndex(&scope.name_hash, "antfly/directory/hbc-compatibility-lsm/v1");
+                compatibility_key = child;
+                options.backend_options.wal_protection = child;
+            }
+        }
+        errdefer releaseCompatibilityKey(alloc, compatibility_key);
+        var opened = try hbc_backend.openBackendWithLsmOptions(alloc, path, config, options);
         errdefer opened.close(alloc);
 
         var store = try openVectorIndexStore(alloc, opened);
@@ -6807,11 +6820,23 @@ pub const HBCIndex = struct {
 
         var idx = try initOwnedRuntime(alloc, std.mem.span(path), config, opened, store, metadata);
         idx.posting_scope = lsm_options.posting_scope;
+        if (opened == .lsm) {
+            idx.compatibility_key = compatibility_key;
+        } else {
+            releaseCompatibilityKey(alloc, compatibility_key);
+        }
         if (lsm_options.retain_native_posting_startup_snapshot) {
             idx.native_posting_startup_snapshot = posting_snapshot;
             posting_snapshot = null;
         }
         return idx;
+    }
+
+    fn releaseCompatibilityKey(alloc: Allocator, key: ?*lsm_backend.WalProtection) void {
+        if (key) |owned| {
+            owned.deinit();
+            alloc.destroy(owned);
+        }
     }
 
     /// A separate dense index runtime owns the queued catalog root, HBC
@@ -8927,6 +8952,7 @@ pub const HBCIndex = struct {
         } else {
             self.env_owner.close(self.alloc);
         }
+        releaseCompatibilityKey(self.alloc, self.compatibility_key);
         self.* = undefined;
     }
 
@@ -13566,6 +13592,8 @@ pub const HBCIndex = struct {
         self.experimental_posting_write_store = null;
         self.store.deinit();
         self.env_owner.lsm.close();
+        releaseCompatibilityKey(self.alloc, self.compatibility_key);
+        self.compatibility_key = null;
         self.env_owner = .{ .native = native };
         self.store = nativeNamespaceStore(self.alloc, native);
         std.log.info("HBC native generation released legacy LSM backend", .{});
@@ -38826,5 +38854,57 @@ test "full effort filtered recall matches eligible cosine oracle across dimensio
                 }
             }
         }
+    }
+}
+
+test "enrolled HBC compatibility LSM replays its own encrypted log after a crash" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try a.dupeSentinel(u8, root, 0);
+    defer a.free(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(109), @splat(41));
+    defer parent.deinit();
+    parent.index_format = .dense_lsm;
+    const scope = posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
+    const options: hbc_backend.LsmOptions = .{ .posting_scope = scope, .backend_options = .{ .flush_threshold = 1 << 20 } };
+    const cfg: HBCConfig = .{ .dims = 2, .metric = .l2_squared, .storage_backend = .lsm };
+    const marker = "secret-patient-vector-measurement";
+    {
+        var live = try HBCIndex.openWithLsmOptions(a, path.ptr, cfg, options);
+        defer live.abandonAfterCrash();
+        try std.testing.expect(live.env_owner == .lsm);
+        try live.insertWithMetadata(7, &.{ 2.5, 7.5 }, marker);
+        // Leave one normal compatibility namespace mutation solely in the
+        // current log, independently of the vector writer's own checkpoints.
+        {
+            var txn = try live.store.beginWrite();
+            errdefer txn.abort();
+            try txn.put(.meta, "compatibility-replay-marker", marker);
+            try txn.commit();
+        }
+        const wal = try tmp.dir.readFileAlloc(io, "wal/00000000000000000001.log", a, .limited(4 * 1024 * 1024));
+        defer a.free(wal);
+        if (wal.len <= marker.len) return error.ExpectedNonemptyCompatibilityWal;
+        try std.testing.expect(std.mem.indexOf(u8, wal, marker) == null);
+    }
+    try std.testing.expectError(error.LsmWalKeyRequired, HBCIndex.open(a, path.ptr, cfg));
+    const other = posting_segment_store_mod.DirectoryScope.init(&parent, "other");
+    try std.testing.expectError(error.AuthenticationFailed, HBCIndex.openWithLsmOptions(a, path.ptr, cfg, .{ .posting_scope = other }));
+    {
+        var cold = try HBCIndex.openWithLsmOptions(a, path.ptr, cfg, options);
+        defer cold.close();
+        {
+            var txn = try cold.store.beginRead();
+            defer txn.abort();
+            try std.testing.expectEqualStrings(marker, try txn.get(.meta, "compatibility-replay-marker"));
+        }
+        var near = try cold.searchWithRequest(.{ .query = &.{ 2.5, 7.5 }, .k = 1 });
+        defer near.deinit();
+        try std.testing.expectEqual(@as(u64, 7), near.items.items[0].vector_id);
+        try std.testing.expectEqualStrings(marker, near.items.items[0].metadata.?);
     }
 }

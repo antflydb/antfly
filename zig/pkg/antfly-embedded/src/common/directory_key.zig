@@ -38,6 +38,7 @@ pub const IndexFormat = enum(u8) {
     vector_blocks = 5,
     posting_segments = 6,
     posting_wal = 7,
+    dense_lsm = 8,
 
     pub fn includes(self: IndexFormat, minimum: IndexFormat) bool {
         return @backingInt(self) >= @backingInt(minimum);

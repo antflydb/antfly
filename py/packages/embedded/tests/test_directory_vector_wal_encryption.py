@@ -78,6 +78,15 @@ def test_exact_vector_wal_and_manifest_recover_across_directory_owners(require_n
         assert all(b.startswith(b"AFVE") for b in logs) is protected
         assert any(key.encode() in b for b in logs) is (not protected)
         assert any(base64.b64decode(vector(i)) in b for b in logs) is (not protected)
+        if directory == target:
+            compatibility_runs = list(segments_dir.parent.glob("runs/*.tbl"))
+            assert compatibility_runs
+            assert any(base_marker.encode() in p.read_bytes() for p in compatibility_runs) is (not protected)
+            files = [p for p in segments_dir.parent.rglob("*") if p.is_file()]
+            if protected:
+                assert all(
+                    key.encode() not in p.read_bytes() and base_marker.encode() not in p.read_bytes() for p in files
+                )
 
     source, target = tmp_path / "src", tmp_path / "dst"
     src, dst = mount("source"), mount("recovery")

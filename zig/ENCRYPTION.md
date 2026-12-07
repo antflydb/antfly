@@ -733,10 +733,13 @@ Recovery authenticates complete frames and repairs an interrupted active
 append. The earlier posting-segment format retains its original WAL and
 checkpoint until an encrypted logical restore into a fresh owner.
 
-HBC compatibility LSM files and lake partition spools still require separate
-storage protection. The separately provisioned
+Fresh directory HBC and LEANN compatibility LSM stores derive a separate
+key for each logical index. This protects their WAL, sorted runs and
+manifest journals, including compatibility projections rebuilt during
+logical restore and the files left by native HBC promotion. Lake partition
+spools require separate storage protection. The separately provisioned
 `source-vectors` payload owner also needs volume encryption. Existing directory
-owners retain their original exact-vector format until migration. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
+owners retain their enrolled index format until logical migration. [Vector storage](pkg/antfly-embedded/src/storage/vector_block_store.zig) · [SDK recovery test](../py/packages/embedded/tests/test_directory_vector_wal_encryption.py)
 
 With 480 rows of 512 dimensions, three interleaved arm64 macOS processes
 per version measured the previous exact-vector format and then encrypted HBC
