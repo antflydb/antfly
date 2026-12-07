@@ -66,8 +66,10 @@ pub const Server = struct {
         in_use: u16,
         open_transactions: u16,
         max_waiters: u16,
+        principal_waiter_limit: u16 = 0,
         waiting: u16,
         rejected: u64,
+        principal_rejected: u64 = 0,
         session_bytes: u64 = 0,
         session_limit_bytes: u64 = 0,
         retained_bytes: u64 = 0,
@@ -88,8 +90,10 @@ pub const Server = struct {
             try append(writer, "antfly_pgwire_transaction_slots_in_use", "gauge", "Slots held by explicit transactions or implicit query cycles", self.in_use);
             try append(writer, "antfly_pgwire_open_transactions", "gauge", "Open explicit transactions including idle and failed transactions", self.open_transactions);
             try append(writer, "antfly_pgwire_transaction_queue_capacity", "gauge", "Maximum clients waiting for a listener transaction slot", self.max_waiters);
+            try append(writer, "antfly_pgwire_transaction_principal_queue_capacity", "gauge", "Maximum queued clients sharing one authenticated principal", self.principal_waiter_limit);
             try append(writer, "antfly_pgwire_transaction_waiters", "gauge", "Clients queued for a listener transaction slot", self.waiting);
-            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by the full transaction queue", self.rejected);
+            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by transaction queue admission", self.rejected);
+            try append(writer, "antfly_pgwire_transaction_principal_rejections_total", "counter", "Requests rejected by the per-principal wait queue limit", self.principal_rejected);
             try append(writer, "antfly_pgwire_session_bytes", "gauge", "Charged session heap, session structures and socket buffer bytes", self.session_bytes);
             try append(writer, "antfly_pgwire_session_limit_bytes", "gauge", "Maximum session bytes including reserved cleanup capacity", self.session_limit_bytes);
             try append(writer, "antfly_pgwire_retained_bytes", "gauge", "Charged prepared statement, portal and cursor bytes", self.retained_bytes);
@@ -118,8 +122,10 @@ pub const Server = struct {
             .in_use = state.pool.used,
             .open_transactions = state.pool.open_transactions,
             .max_waiters = state.pool.max_waiters,
+            .principal_waiter_limit = state.pool.max_waiters_per_principal orelse state.pool.max_waiters,
             .waiting = state.pool.waiting,
             .rejected = state.pool.rejected,
+            .principal_rejected = state.pool.principal_rejected,
             .session_bytes = state.memory.used.load(.monotonic) - state.reserved_control + state.memory.control_used.load(.monotonic),
             .session_limit_bytes = state.config.max_session_bytes,
             .retained_bytes = state.retained.used.load(.monotonic),
@@ -334,6 +340,11 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
         .pool = .{
             .capacity = capacity,
             .max_waiters = config.max_transaction_waiters,
+            // Bound the scan under the admission mutex to 32 waiters.
+            .max_waiters_per_principal = switch (config.max_transaction_waiters) {
+                8...32 => config.max_transaction_waiters - 2,
+                else => null,
+            },
             .wait_timeout_ms = config.transaction_wait_timeout_ms,
         },
         .idle_cleanup = .{ .permits = capacity },

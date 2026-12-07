@@ -1,30 +1,19 @@
-diff --git a/zig/pkg/antfly/src/api/sql/transport/pgwire.zig b/zig/pkg/antfly/src/api/sql/transport/pgwire.zig
-index e3f170af52..f0ac16d416 100644
---- a/zig/pkg/antfly/src/api/sql/transport/pgwire.zig
-+++ b/zig/pkg/antfly/src/api/sql/transport/pgwire.zig
-@@ -1898,7 +1898,7 @@ pub const Adapter = struct {
-         const credential = if (std.mem.eql(u8, username, trusted_principal_username)) blk: {
-             break :blk try Credential.authenticateTrusted(alloc, self.server, manager, password);
-         } else try Credential.authenticate(alloc, manager orelse return error.Unauthorized, username, password);
--        return .{ .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
-+        return .{ .principal = credential.principal, .context = credential, .release = Credential.release, .renewable = credential.trusted_server != null };
-     }
-
-     fn describe(raw: *anyopaque, alloc: std.mem.Allocator, identity: wire.Identity, request: wire.Request) !wire.Description {
 diff --git a/zig/pkg/antfly/src/pgwire/backend.zig b/zig/pkg/antfly/src/pgwire/backend.zig
-index 66bc9ff513..07c3536a16 100644
+index c4fb240..07c3536 100644
 --- a/zig/pkg/antfly/src/pgwire/backend.zig
 +++ b/zig/pkg/antfly/src/pgwire/backend.zig
-@@ -65,6 +65,7 @@ pub fn sameColumnType(a: Column, b: Column) bool {
+@@ -65,8 +65,7 @@ pub fn sameColumnType(a: Column, b: Column) bool {
  pub const TransactionStatus = enum(u8) { idle = 'I', in_transaction = 'T', failed = 'E' };
 
  pub const Identity = struct {
+-    // Borrowed from the authenticated identity until release.
+-    principal: ?[]const u8 = null,
 +    principal: []const u8 = "",
      renewable: bool = false,
      context: *anyopaque,
      release: *const fn (*anyopaque, std.mem.Allocator) void,
 diff --git a/zig/pkg/antfly/src/pgwire/protocol.zig b/zig/pkg/antfly/src/pgwire/protocol.zig
-index 0d5e9da6b7..a8018d1682 100644
+index 34eda3d..a8018d1 100644
 --- a/zig/pkg/antfly/src/pgwire/protocol.zig
 +++ b/zig/pkg/antfly/src/pgwire/protocol.zig
 @@ -504,6 +504,9 @@ pub const Session = struct {
@@ -37,20 +26,30 @@ index 0d5e9da6b7..a8018d1682 100644
                  if (tag == 'Q' or copied_sync) try self.ready();
              };
              // An extended Execute can finish a transaction before Sync. Its
-@@ -600,6 +603,8 @@ pub const Session = struct {
-             try self.writer.flush();
+@@ -601,6 +604,7 @@ pub const Session = struct {
              return false;
          };
-+        self.slot.principal = self.identity.?.principal;
+         self.slot.principal = self.identity.?.principal;
 +        std.crypto.hash.Blake3.hash(self.slot.principal, &self.slot.principal_digest, .{});
          // Credentials and startup frames are complete. Settings and
          // backend enrollment run on the authenticated execution budget.
          self.setDeadline(self.limits.statement_timeout_ms);
 diff --git a/zig/pkg/antfly/src/pgwire/server.zig b/zig/pkg/antfly/src/pgwire/server.zig
-index d6ccbaeb2a..6c0c18400c 100644
+index 0308c9b..6c0c184 100644
 --- a/zig/pkg/antfly/src/pgwire/server.zig
 +++ b/zig/pkg/antfly/src/pgwire/server.zig
-@@ -79,9 +79,23 @@ pub const Server = struct {
+@@ -66,10 +66,8 @@ pub const Server = struct {
+         in_use: u16,
+         open_transactions: u16,
+         max_waiters: u16,
+-        principal_waiter_limit: u16 = 0,
+         waiting: u16,
+         rejected: u64,
+-        principal_rejected: u64 = 0,
+         session_bytes: u64 = 0,
+         session_limit_bytes: u64 = 0,
+         retained_bytes: u64 = 0,
+@@ -81,19 +79,31 @@ pub const Server = struct {
          expired_idle_total: u64 = 0,
          expired_idle_transaction_total: u64 = 0,
          timed_out: u64,
@@ -74,7 +73,18 @@ index d6ccbaeb2a..6c0c18400c 100644
              try append(writer, "antfly_pgwire_connection_limit", "gauge", "Maximum authenticated connections on this listener", self.max_connections);
              try append(writer, "antfly_pgwire_connected_clients", "gauge", "Authenticated clients on this listener", self.connected);
              try append(writer, "antfly_pgwire_transaction_capacity", "gauge", "Concurrent SQL transaction slots on this listener", self.capacity);
-@@ -116,6 +130,13 @@ pub const Server = struct {
+             try append(writer, "antfly_pgwire_transaction_slots_in_use", "gauge", "Slots held by explicit transactions or implicit query cycles", self.in_use);
+             try append(writer, "antfly_pgwire_open_transactions", "gauge", "Open explicit transactions including idle and failed transactions", self.open_transactions);
+             try append(writer, "antfly_pgwire_transaction_queue_capacity", "gauge", "Maximum clients waiting for a listener transaction slot", self.max_waiters);
+-            try append(writer, "antfly_pgwire_transaction_principal_queue_capacity", "gauge", "Maximum queued clients sharing one authenticated principal", self.principal_waiter_limit);
+             try append(writer, "antfly_pgwire_transaction_waiters", "gauge", "Clients queued for a listener transaction slot", self.waiting);
+-            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by transaction queue admission", self.rejected);
+-            try append(writer, "antfly_pgwire_transaction_principal_rejections_total", "counter", "Requests rejected by the per-principal wait queue limit", self.principal_rejected);
++            try append(writer, "antfly_pgwire_transaction_rejections_total", "counter", "Requests rejected by the full transaction queue", self.rejected);
+             try append(writer, "antfly_pgwire_session_bytes", "gauge", "Charged session heap, session structures and socket buffer bytes", self.session_bytes);
+             try append(writer, "antfly_pgwire_session_limit_bytes", "gauge", "Maximum session bytes including reserved cleanup capacity", self.session_limit_bytes);
+             try append(writer, "antfly_pgwire_retained_bytes", "gauge", "Charged prepared statement, portal and cursor bytes", self.retained_bytes);
+@@ -120,12 +130,17 @@ pub const Server = struct {
              .connected = state.sessions.count(),
              .capacity = state.pool.capacity,
              .in_use = state.pool.used,
@@ -87,8 +97,14 @@ index d6ccbaeb2a..6c0c18400c 100644
 +            .bench_principal_rejections = state.pool.principal_rejections,
              .open_transactions = state.pool.open_transactions,
              .max_waiters = state.pool.max_waiters,
+-            .principal_waiter_limit = state.pool.max_waiters_per_principal orelse state.pool.max_waiters,
              .waiting = state.pool.waiting,
-@@ -166,6 +187,8 @@ pub const Server = struct {
+             .rejected = state.pool.rejected,
+-            .principal_rejected = state.pool.principal_rejected,
+             .session_bytes = state.memory.used.load(.monotonic) - state.reserved_control + state.memory.control_used.load(.monotonic),
+             .session_limit_bytes = state.config.max_session_bytes,
+             .retained_bytes = state.retained.used.load(.monotonic),
+@@ -172,6 +187,8 @@ pub const Server = struct {
          std.debug.assert(state.sessions.count() == 0);
          std.debug.assert(state.memory.used.load(.monotonic) == 0 and state.memory.control_used.load(.monotonic) == 0);
          std.debug.assert(state.retained.used.load(.monotonic) == 0);
@@ -97,12 +113,17 @@ index d6ccbaeb2a..6c0c18400c 100644
          state.sessions.deinit(state.alloc);
          state.alloc.destroy(state);
      }
-@@ -333,12 +356,15 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
+@@ -339,17 +356,15 @@ pub fn start(alloc: std.mem.Allocator, config: Config) !Server {
          .control_bytes = control_bytes,
          .pool = .{
              .capacity = capacity,
 +            .policy = if (std.c.getenv("ANTFLY_BENCH_QUEUE_POLICY")) |raw| std.meta.stringToEnum(Pool.BenchPolicy, std.mem.span(raw)) orelse return error.InvalidConfig else .fifo,
              .max_waiters = config.max_transaction_waiters,
+-            // Bound the scan under the admission mutex to 32 waiters.
+-            .max_waiters_per_principal = switch (config.max_transaction_waiters) {
+-                8...32 => config.max_transaction_waiters - 2,
+-                else => null,
+-            },
              .wait_timeout_ms = config.transaction_wait_timeout_ms,
          },
          .idle_cleanup = .{ .permits = capacity },
@@ -114,10 +135,10 @@ index d6ccbaeb2a..6c0c18400c 100644
      errdefer self.tasks.cancel(config.io);
      try self.accept.concurrent(config.io, State.acceptLoop, .{self});
 diff --git a/zig/pkg/antfly/src/pgwire/transaction_pool.zig b/zig/pkg/antfly/src/pgwire/transaction_pool.zig
-index 8332ae37a9..6525d3736c 100644
+index 52225d3..6525d37 100644
 --- a/zig/pkg/antfly/src/pgwire/transaction_pool.zig
 +++ b/zig/pkg/antfly/src/pgwire/transaction_pool.zig
-@@ -18,6 +18,15 @@ const std = @import("std");
+@@ -18,10 +18,18 @@ const std = @import("std");
  /// A listener admits SQL work independently of the number of connected clients.
  /// Each waiting session owns its queue node and event until acquire returns.
  pub const Pool = struct {
@@ -133,17 +154,30 @@ index 8332ae37a9..6525d3736c 100644
      capacity: u16,
      max_waiters: u16,
      wait_timeout_ms: u32,
-@@ -35,6 +44,9 @@ pub const Pool = struct {
+-    max_waiters_per_principal: ?u16 = null,
+     mutex: std.Io.Mutex = .init,
+     queue: std.DoublyLinkedList = .{},
+     used: u16 = 0,
+@@ -29,7 +37,6 @@ pub const Pool = struct {
+     draining: bool = false,
+     open_transactions: u16 = 0,
+     rejected: u64 = 0,
+-    principal_rejected: u64 = 0,
+     timed_out: u64 = 0,
+     waits: u64 = 0,
+     wait_ns: u64 = 0,
+@@ -37,7 +44,9 @@ pub const Pool = struct {
      pub const Slot = struct {
          node: std.DoublyLinkedList.Node = .{},
          wake: std.Io.Event = .unset,
+-        principal: ?[]const u8 = null,
 +        principal: []const u8 = "",
 +        principal_digest: [32]u8 = @splat(0),
 +        acquired_ns: i64 = 0,
          held: bool = false,
          explicit: bool = false,
      };
-@@ -47,32 +59,49 @@ pub const Pool = struct {
+@@ -50,37 +59,49 @@ pub const Pool = struct {
      }
 
      pub fn tryAcquire(self: *Pool, io: std.Io, slot: *Slot) !bool {
@@ -180,11 +214,12 @@ index 8332ae37a9..6525d3736c 100644
              self.rejected += 1;
              return error.TransactionPoolFull;
          }
-+        if (self.principalQueueFull(slot)) {
-+            self.rejected += 1;
+         if (self.principalQueueFull(slot)) {
+             self.rejected += 1;
+-            self.principal_rejected += 1;
 +            self.principal_rejections += 1;
-+            return error.TransactionPoolFull;
-+        }
+             return error.TransactionPoolFull;
+         }
          const start = std.Io.Clock.awake.now(io);
 +        self.addPrincipalWaiter(slot);
          self.queue.append(&slot.node);
@@ -197,7 +232,7 @@ index 8332ae37a9..6525d3736c 100644
              self.queue.remove(&slot.node);
              self.waiting -= 1;
              self.wakeNext(io);
-@@ -85,14 +114,18 @@ pub const Pool = struct {
+@@ -93,14 +114,18 @@ pub const Pool = struct {
                  return error.TransactionPoolTimeout;
              }
              if (self.queue.first == &slot.node and self.used < self.capacity) {
@@ -217,7 +252,7 @@ index 8332ae37a9..6525d3736c 100644
              result catch |err| switch (err) {
                  error.Timeout => {},
                  error.Canceled => return err,
-@@ -100,6 +133,67 @@ pub const Pool = struct {
+@@ -108,22 +133,67 @@ pub const Pool = struct {
          }
      }
 
@@ -247,26 +282,33 @@ index 8332ae37a9..6525d3736c 100644
 +        if (count.* == 0) _ = self.principal_waiters.remove(slot.principal_digest);
 +    }
 +
-+    fn principalQueueFull(self: *Pool, slot: *const Slot) bool {
+     fn principalQueueFull(self: *Pool, slot: *const Slot) bool {
+-        const limit = self.max_waiters_per_principal orelse return false;
 +        const limit = switch (self.policy) {
 +            .fifo, .round_robin => return false,
 +            .admission, .admission_round_robin, .counted => self.max_waiters / 2 + self.max_waiters % 2,
 +            // Preserve at least one usable place on small listeners.
 +            .headroom => @max(1, self.max_waiters -| 2),
 +        };
-+        if (self.waiting < limit) return false;
+         if (self.waiting < limit) return false;
+-        const principal = slot.principal orelse return false;
+-        var matching: u16 = 0;
 +        if (self.policy == .counted) return (self.principal_waiters.get(slot.principal_digest) orelse 0) >= limit;
 +        var count: usize = 0;
-+        var current = self.queue.first;
-+        while (current) |node| : (current = node.next) {
-+            const queued: *Slot = @fieldParentPtr("node", node);
+         var current = self.queue.first;
+         while (current) |node| : (current = node.next) {
+             const queued: *Slot = @fieldParentPtr("node", node);
+-            const queued_principal = queued.principal orelse continue;
+-            if (!std.mem.eql(u8, principal, queued_principal)) continue;
+-            matching += 1;
+-            if (matching == limit) return true;
 +            if (!std.mem.eql(u8, slot.principal, queued.principal)) continue;
 +            count += 1;
 +            if (count == limit) return true;
-+        }
-+        return false;
-+    }
-+
+         }
+         return false;
+     }
+
 +    fn rotatePrincipal(self: *Pool, granted: *Slot) void {
 +        const last = self.queue.last.?;
 +        var current = granted.node.next;
@@ -285,7 +327,7 @@ index 8332ae37a9..6525d3736c 100644
      pub fn beginDrain(self: *Pool, io: std.Io) void {
          self.mutex.lockUncancelable(io);
          defer self.mutex.unlock(io);
-@@ -134,12 +228,103 @@ pub const Pool = struct {
+@@ -158,12 +228,103 @@ pub const Pool = struct {
 
      pub fn release(self: *Pool, io: std.Io, slot: *Slot) void {
          if (!slot.held) return;

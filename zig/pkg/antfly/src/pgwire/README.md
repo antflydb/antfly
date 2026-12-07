@@ -385,7 +385,9 @@ git apply -R zig/e2e/antfly/fixtures/pgwire_turnover.patch
 ```
 
 The patch enables the experimental disciplines and slot-time instrumentation
-in the benchmark binary. A normal build uses the listener's FIFO queue.
+in the benchmark binary. A normal build grants slots in FIFO order.
+When the waiter limit is 8 through 32, no authenticated principal can
+occupy more than the waiter limit minus two places.
 
 Add `--admission-experiment --rounds 3 --queries 12` to compare FIFO, the
 scan-based cap, and an equally sized cap backed by a preallocated waiter

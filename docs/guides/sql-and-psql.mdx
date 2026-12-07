@@ -83,7 +83,7 @@ Tune these fields under `pgwire`:
 | `max_transactions` | 8 | Concurrent SQL slots on this listener, capped by `max_connections`. |
 | `max_session_bytes` | 268435456 | Shared budget for session structures from startup onward, read/write buffers and allocator-managed protocol and backend response state. Includes cleanup headroom. |
 | `max_retained_bytes` | 134217728 | Portion of the shared budget available to prepared statements, portals and cursor storage. |
-| `max_transaction_waiters` | 32 | Maximum queued clients. Set to 0 to reject immediately when all slots are busy. |
+| `max_transaction_waiters` | 32 | Maximum queued clients. At depths from 8 through 32, one authenticated principal can occupy at most this value minus two. Set to 0 to reject immediately when all slots are busy. |
 | `transaction_wait_timeout_ms` | 5000 | Maximum queue time in milliseconds, also bounded by the statement timeout. |
 | `idle_transaction_timeout_ms` | 60000 | Disconnect a client paused in an open or failed transaction, including an implicit extended-query cycle holding a slot before `Sync`, after this many milliseconds. Cleanup releases its slot. The ordinary 60-second connection idle limit also applies. |
 

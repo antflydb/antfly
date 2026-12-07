@@ -600,6 +600,7 @@ pub const Session = struct {
             try self.writer.flush();
             return false;
         };
+        self.slot.principal = self.identity.?.principal;
         // Credentials and startup frames are complete. Settings and
         // backend enrollment run on the authenticated execution budget.
         self.setDeadline(self.limits.statement_timeout_ms);
