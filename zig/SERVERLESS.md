@@ -696,21 +696,19 @@ The listener is configured with:
 - `ANTFLY_SERVERLESS_BIND_PORT`
 - `ANTFLY_SERVERLESS_TICK_INTERVAL_MS`
 
-### Current-version-only storage contract
+### Stored formats and upgrades
 
-Serverless is unreleased and supports only the current version. All readers and
-writers use manifest version 20; graph metric segments use version 10 and graph
-topology segments use version 5. Older
-manifests are rejected, and no legacy writer or two-phase rollout gate is kept.
+The v0.4 serverless runtime reads manifests written by stable v0.3.x releases.
+Both use manifest version 25. The manifest reader rejects other wire versions.
+Graph metric segments use version 10 and packed graph topology segments use version 9.
 Graph metric materialization is enabled by default. Catalog reconciliation
 detects configured metrics without artifacts and schedules their publication.
 The public graph-index create/read contract exposes a typed `metrics` map;
 Go, TypeScript, Python and Zig generated models carry the same configuration.
 Metric objects and edge filters use closed field validation, while metric names
 remain user-defined. Serverless accepts `background`, not `manual`, refresh.
-Any explicit `ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION` must be `20`; other values
-fail startup. All components must run the same current release, and old
-development data must be rebuilt before use.
+Remove `--manifest-write-version` and `ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION`
+from deployment settings before upgrading. The runtime selects the wire version.
 
 Graph topology wire v5 retains adjacency traversal data and adds compact
 per-type local edge runs (two u32 node ordinals per edge), an authenticated type

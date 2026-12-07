@@ -2,6 +2,29 @@
 
 These decisions apply to the v0.4 server, Lite public JSON API where supported, and the SDKs generated from the release contract. With few consumers, v0.4 is a single migration point for the public APIs. Existing Antfly installations move their first-party writers to the new forms before the server upgrade. The supported direct upgrade starts with a released v0.3.x server. Deployments on v0.2 must upgrade to v0.3.x first.
 
+## Stored formats and continuations
+
+- Standby restores chunked seed artifacts v2 and topology-bound artifacts v4. Both were emitted by v0.3.x. Pruning counts supported generations for each slot and leaves retired v1 and v3 objects untouched.
+- Lite upgrades from v0.3.x use a portable backup from the released writer. Restore into a new v0.4 file. Within the v0.4 file, redo records use the salted v2 header and checksum. [Lite upgrade procedure](../guides/lite.mdx#upgrading-lite)
+- Serverless exact-search continuations require state format 2. The signed cursor envelope remains `antfly-exact-v1`. A caller with expired or retired state can start a fresh search.
+- Retain Raft checkpoint and delta readers. A v0.3 host can skip catalog records during descriptor admission. It rewrites a replica's WAL only after opening that replica and validating its durable snapshot payload.
+- Serverless upgrade support starts at v0.3.x. Those releases wrote document-facts root versions 10 through 14. Read all five formats and reject roots 3 through 9. Retention follows each retained manifest to protect shared pages across generations.
+- Stable v0.3.x serverless writers emitted tightly sized v2 flat text segments and base document-fact records of 80, 136, 144, or 184 bytes. Reject v1 text segments, padded v2 segments, and 120-byte packed fact records.
+- Read serverless coordination HEADs as decimal generation numbers, preserving coordination metadata and the whitespace fingerprint used by lease updates. Reject the pre-release JSON body. Distributed SQL reads retry limits from its admission object and rejects the pre-release inline field on mutable v2 records.
+- Serverless manifests use wire version 25. Remove `--manifest-write-version` and `ANTFLY_SERVERLESS_MANIFEST_WRITE_VERSION` from deployments before upgrading.
+- Serverless enrichment resumes from the per-stage `AFESCAN3` record written by v0.3.x. Its checkpoint includes the source head, cursor, and document offset in one compare-and-swap. Retire the independent enrichment offset and head accessors.
+- Distributed SQL resumes the counting and shared tiling phases written by v0.3.x. Retire per-partition tiling. Require the recorded tenant when authorizing a query and its admission object when retrying a task. Cloudflare recovery can authenticate the plan while submission is still creating the query record.
+- Native lake index catalogs require reader protocol 103 for serving publications, pending attempts, and construction checkpoints. A v0.3.x build can resume while its previous publication continues to serve.
+- Distributed SQL requires an explicit expression version of 2 and an explicit key width of 32 bytes in paged WAL cuts. Page bounds remain hexadecimal SHA-256 digests.
+- Indexed serverless WAL HEADs accept formats 2 through 8, including the smaller representation used when the inline tail would exceed the object size limit.
+- Lake row-identity roots accept values formats 2 and 3. Composed-search continuations use v3 and preserve each source’s identity pin even while its total is unknown.
+- Native range snapshots require a v3 descriptor with a routing cover and a generation ID for every range. An expired or retired snapshot requires a fresh query. Lake snapshot leases require an explicit envelope version of 2.
+- Derived index replay uses the change journal (`CJ2`). Iceberg changefeed continuations use v3 for single-table and multi-table feeds. Retired continuations require resynchronization.
+- Crash recovery reads `AFDROP2` table-drop intents and `AFRTRM3` replica-retirement intents. Older headers go to quarantine. Graph ownership restore resumes with `GRC4` within an artifact and a raw scan key between artifacts.
+- External-source inventories use the v20 `AFXS` layout emitted by stable v0.3.x. Both row-identity versions (1 and 2) are valid in that layout.
+- Prepared DAG participant votes use packet v2. The recovering owner applies the adjacency and membership delta saved at prepare time.
+- Index-repair checkpoints accept formats 7 through 13. A v0.3.x server writes format 13 and can carry an older checkpoint through an upgrade without rewriting it.
+
 ## Standby
 
 Use `antfly standby`, the `hot_standby` config section, `--hot-standby-*` standalone flags, and `ANTFLY_STANDBY_ADMIN_URL` and `ANTFLY_STANDBY_ADMIN_TOKEN`. Use the `/admin/v1/standby`, `/standby/v1` and `/internal/v1/standby/replication` routes. Go callers use the Standby names and canonical routes. The old HA interface was unsupported. Remove public route negotiation and duplicate metrics. Keep the internal replication fallback for mixed-version peers through v0.4. The deprecated Go operation constructors forward to canonical Standby paths through v0.4, as promised. Point alerts at `antfly_standby_*`. Colony has no existing customer deployments to migrate. The v0.4 operator supports both released v0.3.x servers and v0.4, including a direct server upgrade between them. It uses the standby admin token and canonical routes on both. Offline seed Jobs run the cluster image and use the identity flags accepted by that binary. v0.3.x requires the `--ha-` prefix for these five flags. v0.4 exposes `--cluster-id`, `--shard-id`, `--table-id`, `--timeline-id` and `--epoch`.
@@ -102,6 +125,22 @@ Colony object listings return `objects`, `prefixes` and `truncated`. Authenticat
 invitation lists return `invitation_id`. Emailed links use the issued bearer token.
 The metering scheduler uses `cloud_meter_resources`. The queue migration renames
 outstanding `cloud_meter_node_hours` jobs before the new workers start.
+
+## Internal RPC and worker formats
+
+Retained SQL row pages use `application/vnd.antfly.sql-page.v2` (ARP2 with
+NCB2 column blocks). Retained-read control replies use JSON. Algebraic
+partials carry binary values in `value_base64`. Coordinators advertise both
+encodings when talking to v0.3.x workers. Run
+`scripts/ci/qualify-v03-server-upgrade.py --rpc-only` with the release and
+candidate binaries to check both coordinator/worker combinations. Internal
+group query and vector-worker requests advertise support for `resolved_indexes`
+with `X-Antfly-Resolved-Indexes: 1`. Workers omit the field for the strict
+v0.3.0 decoder. Public queries continue to report their resolved index names.
+
+Inventory stream checkpoints resume from ASC5, including checkpoints with no
+execution revision. Worker output coverage uses AMO2, which includes diarization
+counters. The earlier ASC4 and AMO1 layouts predate the supported v0.3.x formats.
 
 ## Index observations and query errors
 

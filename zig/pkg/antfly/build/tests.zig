@@ -5070,6 +5070,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db chunked dense enrichment replays cached artifacts after dense reset without re-embedding",
             "db restore dense rebuild publishes mixed progress before worker wait",
             "index repair state root-generation reset atomically rebinds replacement debt",
+            "index repair state reads inherited v7 and v12 checkpoints",
+            "index repair state rejects retired checkpoints with valid checksums",
             "index repair state persists through backend storage",
             "index repair state persists intent and provisional replay pin atomically",
             "index generation manifest is durable and fenced by identity",
@@ -8478,7 +8480,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     antfly_imports.configureEmbedded(b, sql_revision_codec_mod, true);
     antfly_imports.storage_boundary.configureSources(sql_revision_codec_mod, false, false);
-    const sql_revision_codec_filters: []const []const u8 = &.{ "document revision reservation", "public batch rejects every privileged command field", "row policy publication Raft codec", "SQL domain internal preparation handoffs", "time series document revision wire", "time series merge revision floor", "time series staged timestamp wire", "range tracking activation codec", "ordered artifact inventory private batch roundtrip", "artifact publication upload control", "internal batch topology control", "SQL relation lifetime frozen native lock controls" };
+    const sql_revision_codec_filters: []const []const u8 = &.{ "atomic owner batch with a local seed report", "document revision reservation", "public batch rejects every privileged command field", "row policy publication Raft codec", "SQL domain internal preparation handoffs", "time series document revision wire", "time series merge revision floor", "time series staged timestamp wire", "range tracking activation codec", "ordered artifact inventory private batch roundtrip", "artifact publication upload control", "internal batch topology control", "SQL relation lifetime frozen native lock controls" };
     const sql_revision_codec_tests = b.addTest(.{
         .root_module = sql_revision_codec_mod,
         .filters = sql_revision_codec_filters,

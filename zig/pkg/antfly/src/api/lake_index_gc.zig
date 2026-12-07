@@ -781,10 +781,10 @@ test "external lake global frontier native GC retains shared aggregate blocks na
     var logical_pages: page_store.PageStore = .{ .domain = domain, .attempt = scope.attempt, .artifacts = &store, .remaining_read_bytes = &logical_reads, .remaining_write_bytes = &logical_writes };
     const logical_state: logical_rows.logical.State = .{ .id = try logical_rows.logical.keyId(logical_namespace, "row"), .values = @splat(6) };
     var logical_old = old: {
-        var builder = try logical_rows.Builder.init(a, &manager, &.{"nav-a"}, 64 * 1024, .{ .source = "nav-source", .snapshot = "first" });
+        const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &logical_pages, &.{"nav-a"}, null, null, &.{}, "nav-source", "first");
         defer builder.deinit();
         try builder.add(logical_state, .{ .file = 0, .group = 0, .row = 0 });
-        break :old try builder.finish(&logical_pages, "nav-source", "first", logical_namespace.digest(), @splat(1), @splat(2));
+        break :old try builder.finish(logical_namespace.digest(), @splat(1), @splat(2));
     };
     logical_old.artifacts = @splat(7);
     logical_old.current.navigation = nav_old.ref;
@@ -800,10 +800,10 @@ test "external lake global frontier native GC retains shared aggregate blocks na
     const nav_new = try navigation_api.build(a, ca, &store, &nav_provider, nav_old_root, .none);
     logical_pages.attempt = second_scope.attempt;
     var logical_new = rewritten: {
-        var builder = try logical_rows.Builder.init(a, &manager, &.{ "nav-b", "nav-a" }, 64 * 1024, .{ .source = "nav-source", .snapshot = "second" });
+        const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &logical_pages, &.{ "nav-b", "nav-a" }, null, null, &.{}, "nav-source", "second");
         defer builder.deinit();
         try builder.add(logical_state, .{ .file = 0, .group = 7, .row = 9 });
-        break :rewritten try builder.finish(&logical_pages, "nav-source", "second", logical_namespace.digest(), @splat(1), @splat(2));
+        break :rewritten try builder.finish(logical_namespace.digest(), @splat(1), @splat(2));
     };
     logical_new.current.navigation = nav_new.ref;
     try std.testing.expect(try logical_rows.proveReuse(a, &logical_pages, logical_old, &logical_new));

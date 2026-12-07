@@ -77,7 +77,9 @@ include diagnostic work and rolled-back allocation attempts. Benchmark collectio
 is opt-in with `--allocator-diagnostics` and happens after all timed work; status
 reads can themselves refresh runtimes, so they are not passive idle probes.
 
-The owner creates revision-7 files (`AFLITE\x07P`) by default. Writable revision-3
+The following layout describes the released v0.3.x owner. To open the data with v0.4, follow the [Lite portable upgrade procedure](../guides/lite.mdx#upgrading-lite).
+
+The v0.3.x owner creates revision-7 files (`AFLITE\x07P`) by default. Writable revision-3
 owners migrate through an explicitly identified compact image and atomic generation
 adoption. Read-only opens preserve revision 3. Raw native format primitives retain
 their revision-3 default for compatibility; `CreateOptions.indexed_reclamation`

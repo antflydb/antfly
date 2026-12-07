@@ -24,6 +24,7 @@ test {
     _ = @import("serverless/query/lake_parquet_vector.zig");
     _ = @import("serverless/query/lake_parquet_metadata.zig");
     _ = @import("serverless/external_source/mod.zig");
+    _ = @import("serverless/external_source/codec.zig");
     _ = @import("serverless/external_source/lake_catalog/mod.zig");
     _ = @import("serverless/lake_host.zig");
     _ = @import("storage/rowsource/identity.zig");

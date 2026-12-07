@@ -239,9 +239,9 @@ pub fn finish(a: A, writer: *maps.Writer, object: *Object, publication: *catalog
         if (publication.source_navigation) |value| value.artifact_id else null,
         if (publication.row_identity) |value| value.artifact_id else null,
     };
-    for (roots_to_capture) |maybe| if (publication.reader_protocol >= 100) if (maybe) |id| try captureBootstrap(a, writer, &bootstrap, id, token);
+    for (roots_to_capture) |maybe| if (maybe) |id| try captureBootstrap(a, writer, &bootstrap, id, token);
     for (declarations) |declaration| {
-        if (publication.reader_protocol < 100 or bootstrap.items.len == 32) break;
+        if (bootstrap.items.len == 32) break;
         try captureBootstrap(a, writer, &bootstrap, declaration.artifact.artifact_id, token);
     }
     const root = (try writer.finish(token)) orelse return;
@@ -255,7 +255,7 @@ pub fn finish(a: A, writer: *maps.Writer, object: *Object, publication: *catalog
         publication.cloud_generations = null;
     }
     errdefer maps.freeOpeningPages(a, publication.cloud_generations.?.navigation);
-    if (publication.reader_protocol >= 101) {
+    {
         var reader: maps.Reader = .{ .client = object.client, .bucket = object.bucket, .prefix = object.prefix, .io = object.cloud_io, .root = root };
         defer reader.deinit();
         const pages = try maps.collectOpeningPages(&reader, a, token);

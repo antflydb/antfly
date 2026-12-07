@@ -49,6 +49,19 @@ pub const TableListing = struct {
     placement_intents: []raft.PlacementIntent = &.{},
     replication_source_statuses: []metadata.ReplicationSourceStatusRecord = &.{},
 
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            try writer.objectField(field);
+            if (comptime std.mem.eql(u8, field, "stores")) {
+                try writer.beginArray();
+                for (self.stores) |store| try store.writeTableListing(writer);
+                try writer.endArray();
+            } else try writer.write(@field(self, field));
+        }
+        try writer.endObject();
+    }
+
     /// Borrow projection storage and allocate only the table reference array.
     pub fn adminSnapshot(self: @This(), alloc: std.mem.Allocator) !api.AdminSnapshot {
         const tables = try alloc.alloc(metadata.TableRecord, self.entries.len);
@@ -56,6 +69,27 @@ pub const TableListing = struct {
         return .{ .status = .{ .metadata_group_id = 1, .metadata_epoch = self.revision, .metrics = .{} }, .tables = tables, .ranges = self.ranges, .stores = self.stores, .placement_intents = self.placement_intents, .replication_source_statuses = self.replication_source_statuses, .replication_source_action_hints = try api.deriveReplicationSourceActionHints(alloc, tables, self.replication_source_statuses), .split_transitions = &.{}, .merge_transitions = &.{} };
     }
 };
+
+test "table listing omits control-only store and runtime capabilities for released workers" {
+    const a = std.testing.allocator;
+    var runtime = [_]metadata.RuntimeGroupStatusReport{.{ .doc_count = 17, .source_authority = .{ .kind = .native, .namespace = @splat(1) } }};
+    var stores = [_]metadata.StoreRecord{.{ .store_id = 2, .node_id = 2, .schema_reader = metadata.SchemaReaderCapabilities.current, .runtime_statuses = &runtime }};
+    const bytes = try std.json.Stringify.valueAlloc(a, TableListing{ .revision = 3, .entries = &.{}, .stores = &stores }, .{});
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"source_authority\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"schema_reader\"") == null);
+    var listing = try std.json.parseFromSlice(TableListing, a, bytes, .{});
+    defer listing.deinit();
+    try std.testing.expectEqual(@as(u64, 17), listing.value.stores[0].runtime_statuses[0].doc_count);
+    const report = metadata.StoreStatusReport{ .store_id = 2, .runtime_statuses = &runtime };
+    const current = try std.json.Stringify.valueAlloc(a, report, .{});
+    defer a.free(current);
+    try std.testing.expect(std.mem.indexOf(u8, current, "\"source_authority\"") != null);
+    runtime[0].source_authority = null;
+    const released = try std.json.Stringify.valueAlloc(a, report, .{});
+    defer a.free(released);
+    try std.testing.expect(std.mem.indexOf(u8, released, "\"source_authority\"") == null);
+}
 
 /// Portable primary state, with logical identities and physical topology
 /// observed together. Derived indexes are reconstructed by the destination.

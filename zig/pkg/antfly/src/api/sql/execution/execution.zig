@@ -7674,7 +7674,7 @@ test "SQL pgwire native read cursor keeps transported JSON encoded through colum
     const sa = source.allocator();
     const json = try std.json.parseFromSliceLeaky(std.json.Value, sa, "{\"x\":[9007199254740993]}", .{ .parse_numbers = false });
     const layout = try catalog.Row.TypedLayout.init(sa, &.{"j"});
-    const encoded_page = try Payload.encodeVersion(sa, 1, &.{.{ .id = "key", .version = 1, .schema_version = 3, .value = .null, .typed_cells = .{ .layout = layout, .values = &.{Sources.sql_scalar.Datum.json(json)} } }}, null, .v2);
+    const encoded_page = try Payload.encode(sa, 1, &.{.{ .id = "key", .version = 1, .schema_version = 3, .value = .null, .typed_cells = .{ .layout = layout, .values = &.{Sources.sql_scalar.Datum.json(json)} } }}, null);
     var fixture: Fixture = .{ .bytes = encoded_page };
     var adapter: Adapter = undefined;
     adapter.context = .{};

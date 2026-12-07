@@ -265,7 +265,7 @@ pub const IoGuard = struct {
     }
 };
 pub const ArtifactStore = struct {
-    /// Opt-in facts v4 body packs. Other profiles continue writing v3 facts.
+    /// Store document bodies together in immutable packs.
     pack_document_bodies: bool = false,
     inline_point_bodies: bool = false,
     canonical_point_bodies: bool = false,

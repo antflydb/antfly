@@ -4263,6 +4263,7 @@ pub fn resolvedIndexNames(a: std.mem.Allocator, req: db_mod.types.SearchRequest)
 }
 
 fn responseResolvedIndexNames(a: std.mem.Allocator, req: db_mod.types.SearchRequest, meta: QueryResponseMeta) !?[]const []const u8 {
+    if (req.omit_resolved_indexes) return null;
     const selected = meta.resolved_indexes orelse return resolvedIndexNames(a, req);
     var names = std.ArrayListUnmanaged([]const u8).empty;
     for (selected) |name| try appendUniqueOwnedString(a, &names, name);
@@ -4281,6 +4282,13 @@ test "index alias response metadata reports concrete execution sources" {
     try std.testing.expectEqual(@as(usize, 2), names.len);
     try std.testing.expectEqualStrings("model_b", names[0].string);
     try std.testing.expectEqualStrings("text", names[1].string);
+
+    const controls = @import("../storage/query_controls.zig");
+    var worker: db_mod.types.SearchRequest = .{ .index_name = "model_b" };
+    controls.applyExecutionOptions(&worker, controls.executionOptions(.{ .omit_resolved_indexes = true }));
+    var released = try encodeQueryResponses(a, "docs", worker, .{ .resolved_indexes = &selected }, .{ .alloc = a, .hits = &.{}, .total_hits = 0 });
+    defer released.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, released.json, "resolved_indexes") == null);
 }
 
 fn toOpenApiHitForWire(a: std.mem.Allocator, req: db_mod.types.SearchRequest, hit: *db_mod.types.SearchHit, projection: ?*const field_projection.Plan) !metadata_openapi.QueryHit {

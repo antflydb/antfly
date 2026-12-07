@@ -15,6 +15,8 @@
 
 const std = @import("std");
 
+pub const resolved_indexes_header = "X-Antfly-Resolved-Indexes";
+
 pub const sql_max_request_body_bytes: usize = 4 << 20;
 pub const internal_lookup_control_max_body_bytes: usize = 16 << 20;
 

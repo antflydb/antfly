@@ -19,63 +19,11 @@ const local = @import("antfly_local_sources");
 const ingestion = @import("../serverless/lake_ingestion.zig");
 const lookup = @import("lake_sql_cursor.zig").lookupSnapshotRow;
 const A = std.mem.Allocator;
-const Value = std.json.Value;
 const CatalogTable = local.serverless_external_source_mod.lake_catalog.types.Table;
 const Options = @import("../serverless/configured_object_store_support.zig").BindingObjectStoreOpenOptions;
 const Context = local.api_operation.RequestContext;
 const Table = local.sql_catalog.Table;
 const projection = local.api_local_table_writes.table_write_source.changefeed_projection;
-
-pub const Images = struct { key: []const u8, before: ?Value, after: ?Value };
-
-/// The caller supplies schema views bound to the two exact snapshots and an
-/// arena for the resulting images. A finalized source bootstrap is a row
-/// commit here. The consumer's own snapshot bootstrap uses a separate scan.
-pub fn read(a: A, committed: ingestion.CommittedWalGroup, metadata: CatalogTable, before_table: ?Table, after_table: Table, context: Context, options: Options) ![]const Images {
-    const batch = committed.group.batch;
-    const interval = committed.interval;
-    if ((interval.parent != null) != (before_table != null)) return error.ChangefeedResynchronizationRequired;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    var seen: std.StringHashMap(void) = .init(scratch);
-    var output: std.ArrayList(Images) = .empty;
-    for (batch.changes) |change| {
-        try context.ensureActive();
-        const identity = try ingestion.rowId(scratch, batch.key_fields, change.row);
-        const entry = try seen.getOrPut(identity);
-        if (entry.found_existing) continue;
-        const before = if (interval.parent) |parent|
-            try lookup(a, before_table.?, parent, metadata, batch.key_fields, change.row, false, context, options)
-        else
-            null;
-        const after = try lookup(a, after_table, interval.snapshot, metadata, batch.key_fields, change.row, false, context, options);
-        if (before == null and after == null) continue;
-        try output.append(a, .{ .key = try a.dupe(u8, identity), .before = before, .after = after });
-    }
-    return output.toOwnedSlice(a);
-}
-
-pub const Effect = struct { key: []const u8, change: projection.Effect };
-
-/// Public delivery applies policy to both full images before evaluating the
-/// feed selector. The policy and selector are bound to the same table.
-pub fn project(a: A, selector: anytype, mode: projection.Projection, images: []const Images, policy: anytype, context: Context) ![]const Effect {
-    var output: std.ArrayList(Effect) = .empty;
-    errdefer output.deinit(a);
-    for (images) |image| {
-        try context.ensureActive();
-        const authorized = try policy.imagesFor(a, selector.table_id, image.key, image.before, image.after, context);
-        const effect = (try projection.project(a, selector, mode, authorized.before, authorized.after)) orelse continue;
-        try output.append(a, .{ .key = image.key, .change = effect });
-    }
-    return output.toOwnedSlice(a);
-}
-
-pub const Next = struct {
-    position: ingestion.CommittedWalPosition,
-    images: []const Images,
-};
 
 const LookupKey = @import("lake_sql_cursor.zig").LookupKey;
 
@@ -230,21 +178,6 @@ fn loadNext(a: A, binding: local.serverless_external_source_catalog_binding.Bind
     };
 }
 
-pub fn readNext(a: A, binding: local.serverless_external_source_catalog_binding.Binding, options: Options, metadata: CatalogTable, after: ingestion.CommittedWalPosition, schemas: anytype, context: Context) !?Next {
-    const next = (try loadNext(a, binding, options, metadata, after, schemas, context, null, @splat(0))) orelse return null;
-    return .{
-        .position = next.position,
-        .images = try read(a, next.indexed.committed, metadata, next.before_table, next.after_table, context, options),
-    };
-}
-
-const StreamPosition = struct {
-    version: u8 = 1,
-    scope: [32]u8,
-    table_id: u64,
-    position: ingestion.CommittedWalPosition,
-};
-
 fn validatePosition(position: ingestion.CommittedWalPosition) !void {
     if (position.table_uuid.len == 0 or position.table_uuid.len > 128 or !std.unicode.utf8ValidateSlice(position.table_uuid))
         return error.ChangefeedResynchronizationRequired;
@@ -260,22 +193,13 @@ pub fn encodePosition(a: A, scope: [32]u8, table_id: u64, position: ingestion.Co
     return encodeVector(a, scope, &.{.{ .table_id = table_id, .position = position }});
 }
 
-fn encodeLegacyPosition(a: A, scope: [32]u8, table_id: u64, position: ingestion.CommittedWalPosition) ![]const u8 {
-    if (table_id == 0) return error.ChangefeedResynchronizationRequired;
-    try validatePosition(position);
-    const json = try std.json.Stringify.valueAlloc(a, StreamPosition{ .scope = scope, .table_id = table_id, .position = position }, .{});
-    defer a.free(json);
-    const codec = std.base64.url_safe_no_pad.Encoder;
-    return codec.encode(try a.alloc(u8, codec.calcSize(json.len)), json);
-}
-
 pub const TablePosition = struct {
     table_id: u64,
     position: ingestion.CommittedWalPosition,
 };
 
 const StreamVector = struct {
-    version: u8,
+    version: std.json.Value,
     scope: [32]u8,
     tables: []const TablePosition,
 };
@@ -290,12 +214,8 @@ fn validateVector(tables: []const TablePosition) !void {
 }
 
 pub fn encodeVector(a: A, scope: [32]u8, tables: []const TablePosition) ![]const u8 {
-    return encodeVectorVersion(a, scope, tables, 3);
-}
-
-fn encodeVectorVersion(a: A, scope: [32]u8, tables: []const TablePosition, version: u8) ![]const u8 {
     try validateVector(tables);
-    const bytes = try std.json.Stringify.valueAlloc(a, StreamVector{ .version = version, .scope = scope, .tables = tables }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, StreamVector{ .version = .{ .integer = 3 }, .scope = scope, .tables = tables }, .{});
     defer a.free(bytes);
     const codec = std.base64.url_safe_no_pad.Encoder;
     const len = codec.calcSize(bytes.len);
@@ -303,46 +223,25 @@ fn encodeVectorVersion(a: A, scope: [32]u8, tables: []const TablePosition, versi
     return codec.encode(try a.alloc(u8, len), bytes);
 }
 
-fn parseContext(comptime T: type, a: A, bytes: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, a, bytes, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.ChangefeedResynchronizationRequired,
-    };
-}
-
-/// Return a sorted vector for both the original one-table encoding and the
-/// multi-table successor. Persisted cursor bytes remain valid unchanged.
-fn decodeVector(a: A, scope: [32]u8, text: []const u8) !struct { tables: []const TablePosition, version: u8 } {
+fn decodeVector(a: A, scope: [32]u8, text: []const u8) ![]const TablePosition {
     if (text.len == 0 or text.len > control.max_provider_context_bytes) return error.ChangefeedResynchronizationRequired;
     const codec = std.base64.url_safe_no_pad.Decoder;
     const len = codec.calcSizeForSlice(text) catch return error.ChangefeedResynchronizationRequired;
     const bytes = try a.alloc(u8, len);
     codec.decode(bytes, text) catch return error.ChangefeedResynchronizationRequired;
-    const raw = try parseContext(Value, a, bytes);
-    if (raw != .object) return error.ChangefeedResynchronizationRequired;
-    const version = raw.object.get("version") orelse return error.ChangefeedResynchronizationRequired;
-    if (version != .integer) return error.ChangefeedResynchronizationRequired;
-    const tables = switch (version.integer) {
-        1 => blk: {
-            const single = try parseContext(StreamPosition, a, bytes);
-            if (!std.mem.eql(u8, &single.scope, &scope)) return error.ChangefeedResynchronizationRequired;
-            break :blk try a.dupe(TablePosition, &.{.{ .table_id = single.table_id, .position = single.position }});
-        },
-        2, 3 => blk: {
-            const vector = try parseContext(StreamVector, a, bytes);
-            if (!std.mem.eql(u8, &vector.scope, &scope)) return error.ChangefeedResynchronizationRequired;
-            break :blk vector.tables;
-        },
+    const vector = std.json.parseFromSliceLeaky(StreamVector, a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
         else => return error.ChangefeedResynchronizationRequired,
     };
-    try validateVector(tables);
-    return .{ .tables = tables, .version = @intCast(version.integer) };
+    if (vector.version != .integer or vector.version.integer != 3 or !std.mem.eql(u8, &vector.scope, &scope)) return error.ChangefeedResynchronizationRequired;
+    try validateVector(vector.tables);
+    return vector.tables;
 }
 
 pub fn decodePosition(a: A, scope: [32]u8, table_id: u64, text: []const u8) !ingestion.CommittedWalPosition {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    for ((try decodeVector(arena.allocator(), scope, text)).tables) |entry| {
+    for (try decodeVector(arena.allocator(), scope, text)) |entry| {
         if (entry.table_id != table_id) continue;
         var position = entry.position;
         position.table_uuid = try a.dupe(u8, position.table_uuid);
@@ -351,20 +250,15 @@ pub fn decodePosition(a: A, scope: [32]u8, table_id: u64, text: []const u8) !ing
     return error.ChangefeedResynchronizationRequired;
 }
 
-fn advancePosition(a: A, scope: [32]u8, table_id: u64, text: []const u8, position: ingestion.CommittedWalPosition) ![]const u8 {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const scratch = arena.allocator();
-    const decoded = try decodeVector(scratch, scope, text);
-    const tables = try scratch.dupe(TablePosition, decoded.tables);
+fn advancePosition(a: A, scope: [32]u8, table_id: u64, saved: []const TablePosition, position: ingestion.CommittedWalPosition) ![]const u8 {
+    const tables = try a.dupe(TablePosition, saved);
+    defer a.free(tables);
     for (tables) |*entry| {
         if (entry.table_id != table_id) continue;
         if (!std.mem.eql(u8, entry.position.table_uuid, position.table_uuid) or position.through <= entry.position.through)
             return error.ChangefeedResynchronizationRequired;
         entry.position = position;
-        if (decoded.version == 1 or (decoded.version == 2 and tables.len == 1))
-            return encodeLegacyPosition(a, scope, table_id, position);
-        return encodeVectorVersion(a, scope, tables, decoded.version);
+        return encodeVector(a, scope, tables);
     }
     return error.ChangefeedResynchronizationRequired;
 }
@@ -375,55 +269,6 @@ const delivery = @import("../metadata/changefeed_delivery.zig");
 const wire_json = @import("../metadata/changefeed_json.zig");
 
 pub const Page = struct { body: []const u8, events: u32, next_ordinal: u32, complete: bool, proof: control.Digest };
-
-/// Encode a bounded fragment of one committed transaction. A replay supplies
-/// the original ending ordinal, independent of the current request limits.
-pub fn encodePage(a: A, scope: control.Digest, table_id: u64, position: ingestion.CommittedWalPosition, effects: []const Effect, start: u32, replay_end: ?u32, limits: delivery.Limits) !Page {
-    try limits.validate();
-    const end = replay_end orelse std.math.cast(u32, effects.len) orelse return error.ChangefeedBackpressure;
-    if (start > end or end > effects.len) return error.ChangefeedResynchronizationRequired;
-    const transaction = control.hash(.{ .domain = "antfly:iceberg-feed-transaction:v1", .scope = scope, .table_id = table_id, .position = position });
-    const transaction_id = try native.hex(a, transaction);
-    const table = try std.fmt.allocPrint(a, "{d}", .{table_id});
-    const max_overhead = try wire_json.size(native.Envelope{ .events = &.{}, .transaction = .{ .transaction_id = transaction_id, .complete = false } });
-    var events: std.ArrayList(wire_json.Raw) = .empty;
-    var total = max_overhead;
-    var ordinal = start;
-    while (ordinal < end) : (ordinal += 1) {
-        const effect = effects[ordinal];
-        const event: native.Event = .{
-            .event_id = try native.hex(a, control.hash(.{ .domain = "antfly:iceberg-feed-event:v1", .transaction = transaction, .key = effect.key })),
-            .transaction_id = transaction_id,
-            .table_id = table,
-            .key = try native.key(a, effect.key),
-            .operation = effect.change.operation,
-            .version = try native.hex(a, control.hash(.{ .domain = "antfly:iceberg-feed-version:v1", .transaction = transaction, .key = effect.key })),
-            .before = if (effect.change.before) |value| .{ .a = a, .value = value } else null,
-            .after = if (effect.change.after) |value| .{ .a = a, .value = value } else null,
-        };
-        const bytes = try wire_json.size(event);
-        if (events.items.len == limits.events or total +| bytes +| @as(u64, @intFromBool(events.items.len != 0)) > limits.bytes) {
-            if (ordinal == start and max_overhead +| bytes > delivery.max_page_bytes) return error.ChangefeedEventTooLarge;
-            if (replay_end != null or ordinal == start) return error.ChangefeedBackpressure;
-            break;
-        }
-        total += bytes + @intFromBool(events.items.len != 0);
-        try events.append(a, .{ .value = try std.json.Stringify.valueAlloc(a, event, .{}) });
-    }
-    const complete = ordinal == effects.len;
-    const envelope: native.Envelope = .{
-        .events = events.items,
-        .transaction = if (effects.len != 0) .{ .transaction_id = transaction_id, .complete = complete } else null,
-    };
-    if (try wire_json.size(envelope) > limits.bytes) return error.ChangefeedBackpressure;
-    return .{
-        .body = try std.json.Stringify.valueAlloc(a, envelope, .{}),
-        .events = @intCast(events.items.len),
-        .next_ordinal = ordinal,
-        .complete = complete,
-        .proof = control.hash(.{ .domain = "antfly:iceberg-feed-page:v1", .transaction = transaction, .start = start, .end = ordinal, .complete = complete }),
-    };
-}
 
 pub fn feedScope(state: control.State) control.Digest {
     return control.hash(.{ .domain = "antfly:iceberg-feed-scope:v1", .consumer = state.consumerId(), .definition = state.definition.?.identity() });
@@ -686,8 +531,8 @@ pub fn Provider(comptime Schemas: type, comptime Policy: type) type {
             if (selector.contract != .writable_iceberg_rows) return error.ChangefeedResynchronizationRequired;
             const feed = feedScope(state);
             const saved = self.provider_context_override orelse try state.contextAt(before);
-            const decoded = try decodeVector(a, feed, saved);
-            const position = for (decoded.tables) |entry| {
+            const tables = try decodeVector(a, feed, saved);
+            const position = for (tables) |entry| {
                 if (entry.table_id == table_id) break entry.position;
             } else return error.ChangefeedResynchronizationRequired;
             const roots = try state.rootsAt(a, before);
@@ -717,18 +562,10 @@ pub fn Provider(comptime Schemas: type, comptime Policy: type) type {
             };
             defer if (next.cached) |cached| cached.release();
             try limits.validate();
-            const encoded = if (decoded.version >= 3)
-                try self.boundedPage(a, state, selector, next, start, target, limits, request)
-            else legacy: {
-                const mode: projection.Projection = if (definition.projection == .rows) .rows else .keys_and_versions;
-                const images = try read(a, next.indexed.committed, self.metadata, next.before_table, next.after_table, request, self.options);
-                const effects = try project(a, selector, mode, images, self.policy, request);
-                const end = if (target) |bound| if (bound.sequence == start.sequence) bound.event else std.math.cast(u32, effects.len) orelse return error.ChangefeedBackpressure else null;
-                break :legacy try encodePage(a, feed, table_id, next.position, effects, start.event, end, limits);
-            };
+            const encoded = try self.boundedPage(a, state, selector, next, start, target, limits, request);
             const advance: control.Position = if (encoded.complete) .{ .sequence = next.position.through } else .{ .sequence = start.sequence, .event = encoded.next_ordinal };
             if (target) |bound| if (advance.order(bound) != .eq) return error.ChangefeedResynchronizationRequired;
-            const continuation = if (encoded.complete) try advancePosition(a, feed, table_id, saved, next.position) else try a.dupe(u8, saved);
+            const continuation = if (encoded.complete) try advancePosition(a, feed, table_id, tables, next.position) else try a.dupe(u8, saved);
             return .{
                 .body = encoded.body,
                 .events = encoded.events,
@@ -749,9 +586,17 @@ test "external lake filesystem WAL feed context advances one table independently
     const next: ingestion.CommittedWalPosition = .{ .table_uuid = "table-one", .snapshot = 11, .through = 5 };
     const other: ingestion.CommittedWalPosition = .{ .table_uuid = "table-two", .snapshot = 21, .through = 7 };
     const saved = try encodeVector(a, scope, &.{ .{ .table_id = 1, .position = first }, .{ .table_id = 2, .position = other } });
-    const advanced = try advancePosition(a, scope, 1, saved, next);
+    const advanced = try advancePosition(a, scope, 1, try decodeVector(a, scope, saved), next);
     try std.testing.expectEqual(@as(u64, 5), (try decodePosition(a, scope, 1, advanced)).through);
     try std.testing.expectEqual(@as(u64, 7), (try decodePosition(a, scope, 2, advanced)).through);
-    try std.testing.expectError(error.ChangefeedResynchronizationRequired, advancePosition(a, scope, 1, advanced, first));
+    try std.testing.expectError(error.ChangefeedResynchronizationRequired, advancePosition(a, scope, 1, try decodeVector(a, scope, advanced), first));
     try std.testing.expectError(error.ChangefeedResynchronizationRequired, encodeVector(a, scope, &.{ .{ .table_id = 1, .position = first }, .{ .table_id = 1, .position = other } }));
+    const v1 = try std.json.Stringify.valueAlloc(a, .{ .version = 1, .scope = scope, .table_id = 1, .position = first }, .{});
+    const v2 = try std.json.Stringify.valueAlloc(a, StreamVector{ .version = .{ .integer = 2 }, .scope = scope, .tables = &.{.{ .table_id = 1, .position = first }} }, .{});
+    const string_version = try std.json.Stringify.valueAlloc(a, StreamVector{ .version = .{ .string = "3" }, .scope = scope, .tables = &.{.{ .table_id = 1, .position = first }} }, .{});
+    for ([_][]const u8{ v1, v2, string_version }) |bytes| {
+        const codec = std.base64.url_safe_no_pad.Encoder;
+        const retired = codec.encode(try a.alloc(u8, codec.calcSize(bytes.len)), bytes);
+        try std.testing.expectError(error.ChangefeedResynchronizationRequired, decodePosition(a, scope, 1, retired));
+    }
 }
