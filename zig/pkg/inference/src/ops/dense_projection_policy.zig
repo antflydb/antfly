@@ -50,6 +50,22 @@ pub fn f32VendorRows(rows: usize, input_width: usize, output_width: usize, short
     return rows >= 128 or (short_rows and input_width >= minimum_input);
 }
 
+/// Row range keeps decode and unqualified larger chunks on the existing schedule.
+pub fn f32M32N32K32Eligible(rows: usize, input_width: usize, output_width: usize) bool {
+    return rows >= 256 and rows <= 2048 and input_width == 2816 and output_width == 128;
+}
+
+test "F32 M32 N32 K32 schedule selects qualified batched projection geometry" {
+    for ([_]usize{ 256, 678, 1024, 1702, 2048 }) |rows| {
+        try std.testing.expect(f32M32N32K32Eligible(rows, 2816, 128));
+    }
+    for ([_]usize{ 0, 1, 255, 2049 }) |rows| {
+        try std.testing.expect(!f32M32N32K32Eligible(rows, 2816, 128));
+    }
+    try std.testing.expect(!f32M32N32K32Eligible(1024, 2815, 128));
+    try std.testing.expect(!f32M32N32K32Eligible(1024, 2816, 129));
+}
+
 test "F32 vendor admission bounds short-row schedules" {
     try std.testing.expect(f32VendorRows(85, 2560, 10752, true));
     try std.testing.expect(f32VendorRows(1, 2560, 10752, true));

@@ -62,6 +62,17 @@ kernel void termite_spatial_pool_prepare(device const float *input [[buffer(0)]]
     uint channel=i%p.dim, row=i/p.dim, px=p.gx/p.merge, py=p.gy/p.merge;
     uint batch=row/(px*py), y=(row/px)%py, x=row%px;
     uint base=(batch*p.gx*p.gy+y*p.merge*p.gx+x*p.merge)*p.dim+channel;
+    if ((p.flags & 2u) != 0u) {
+        const float fraction = precise::divide(1.0f, float(p.merge * p.merge));
+        float mean = 0.0f;
+        for (uint dy = 0; dy < p.merge; ++dy)
+            for (uint dx = 0; dx < p.merge; ++dx)
+                mean = fma(input[base + (dy * p.gx + dx) * p.dim], fraction, mean);
+        float value = float(bfloat(mean)) * p.factor;
+        if (p.flags & 1u) value = (value - bias[channel]) * scale[channel];
+        output[i] = float(bfloat(value));
+        return;
+    }
     float sum=input[base];
     for (uint dy=0; dy<p.merge; ++dy) for (uint dx=0; dx<p.merge; ++dx) if (dy || dx) sum=sum+input[base+(dy*p.gx+dx)*p.dim];
     float value=sum*p.factor;

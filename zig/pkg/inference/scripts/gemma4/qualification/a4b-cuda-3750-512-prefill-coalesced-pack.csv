@@ -1,0 +1,7 @@
+configuration,case,gpu_samples,wall_s,prefill_ms,decode_ms,output_sha256
+coalesced-planes-2048-lt,0-antfly,53,12.53562117391266,954,7154,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+coalesced-planes-2048-lt,0-llama,50,12.046466113068163,1199.95,7253.59,
+coalesced-planes-2048-lt,1-llama,52,12.41591760609299,1223.28,7266.85,
+coalesced-planes-2048-lt,1-antfly,53,12.713250210043043,949,7143,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+coalesced-planes-2048-lt,2-antfly,53,12.58139647799544,950,7126,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+coalesced-planes-2048-lt,2-llama,50,12.111530730966479,1206.85,7284.47,

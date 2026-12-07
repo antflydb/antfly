@@ -125,15 +125,22 @@ const Options = struct {
     scratch_budget_mb: usize = 0,
     a4b_residency_mode: ops.A4bResidencyMode = .auto,
     a4b_memory_budget_mb: u32 = 0,
+    a4b_kv_budget_mb: u32 = 0,
+    a4b_scratch_reserve_mb: u32 = 0,
     a4b_load_strategy: ops.A4bLoadStrategy = .auto,
     a4b_load_workers: u8 = 0,
     a4b_load_staging_mb: u32 = 0,
     a4b_prepared_pack: ops.A4bPreparedPackMode = .auto,
     a4b_drop_host_cache_after_load: bool = false,
     a4b_options_explicit: bool = false,
+    a4b_metal_long_prefill: bool = false,
     raw_prompt: bool = false,
     no_bos: bool = false,
     raw_decode_bench: bool = false,
+    pipeline_stage: ?[2]u16 = null,
+    stage_expected_gguf: ?[]const u8 = null,
+    stage_forwarded_prompt: bool = false,
+    stage_device_kv: enum { automatic, text, media } = .automatic,
     ignore_eos: bool = false,
     cache_dtype: ?[]const u8 = null,
     cache_compaction_ratio: ?f32 = null,
@@ -293,6 +300,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         printUsage();
         return;
     }
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--a4b-worker")) {
+            return @import("a4b_pipeline_launcher.zig").generate(allocator, io, args);
+        }
+    }
     var opts = try parseArgs(args);
     const file_prompt = if (opts.prompt_file) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024)) else null;
     defer if (file_prompt) |bytes| allocator.free(bytes);
@@ -304,8 +316,20 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and (opts.image_count > 0 or opts.audio_count > 0 or opts.video_path != null)) return error.RawDecodeBenchRequiresTextOnly;
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
+    const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
+    if (opts.stage_expected_gguf != null and !stage_media) return error.InvalidArguments;
+    if (opts.stage_device_kv != .automatic and
+        (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or (opts.stage_device_kv == .media) != stage_media))
+        return error.InvalidArguments;
+    if (opts.stage_forwarded_prompt and (!stage_media or opts.pipeline_stage.?[0] == 0)) return error.InvalidArguments;
+    if (opts.pipeline_stage != null and (opts.backend != .metal or opts.mode != .eager or opts.max_tokens < 1 or
+        opts.temperature != 0 or !opts.ignore_eos or (stage_media and opts.raw_prompt) or opts.draft_model != null or
+        opts.stream or opts.raw_decode_bench or opts.server_url != null or opts.require_server or
+        opts.audio_count != 0))
+        return error.InvalidArguments;
     const require_server = requireWarmServer(opts);
     if (selectedServerUrl(opts, platform.env.getenv("ANTFLY_INFERENCE_SERVER_URL"))) |server_url| {
+        if (opts.pipeline_stage != null) return error.InvalidArguments;
         if (opts.video_path != null) return error.VideoRequiresLocalBackend;
         if (opts.raw_decode_bench) return error.RawDecodeBenchRequiresLocalBackend;
         var server_opts = opts;
@@ -317,6 +341,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         if (!serverGenerateSupportsOptions(opts)) return error.UnsupportedServerGenerateOption;
         return error.WarmInferenceServerUnavailable;
     }
+
+    if (try selectsDiffusionGemma(allocator, opts.model_dir)) return runDiffusionText(allocator, io, opts);
 
     var preflight_draft_gpt_config: ?gpt_mod.Config = null;
     const effective_draft_model = if (opts.speculation_policy == .off) null else if (opts.backend == .metal and opts.speculation_policy == .auto) blk: {
@@ -332,7 +358,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     } else opts.draft_model;
     const started_at = std.Io.Timestamp.now(io, .awake);
 
-    const loaded_video = if (opts.video_path) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) else null;
+    const local_video_path = if (opts.stage_forwarded_prompt) null else opts.video_path;
+    const local_image_count = if (opts.stage_forwarded_prompt) 0 else opts.image_count;
+    const loaded_video = if (local_video_path) |path| try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024)) else null;
     defer if (loaded_video) |bytes| allocator.free(bytes);
     var loaded_images = std.ArrayListUnmanaged([]u8).empty;
     defer {
@@ -351,7 +379,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var content_parts = std.ArrayListUnmanaged(generation.Message.ContentPart).empty;
     defer content_parts.deinit(allocator);
 
-    for (0..opts.image_count) |idx| {
+    for (0..local_image_count) |idx| {
         const image_bytes = try std.Io.Dir.cwd().readFileAlloc(io, opts.image_paths[idx], allocator, .limited(std.math.maxInt(usize)));
         try loaded_images.append(allocator, image_bytes);
         try message_images.append(allocator, image_bytes);
@@ -363,7 +391,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         try message_audio.append(allocator, audio_bytes);
         try content_parts.append(allocator, .{ .audio = idx });
     }
-    if ((opts.image_count > 0 or opts.audio_count > 0) and opts.prompt.len > 0) {
+    if ((local_image_count > 0 or opts.audio_count > 0) and opts.prompt.len > 0) {
         try content_parts.append(allocator, .{ .text = opts.prompt });
     }
 
@@ -446,7 +474,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer load_resources.deinit();
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
-    var load_budget = ModelLoadBudget{ .allocator = allocator, .options = opts, .resources = &load_resources };
+    var load_budget = ModelLoadBudget{ .allocator = allocator, .io = io, .options = opts, .resources = &load_resources };
     try load_budget.configure(&model_manager);
 
     var draft_session_manager = backends.SessionManager.initWithIo(allocator, io);
@@ -463,12 +491,28 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     try load_budget.configure(&draft_model_manager);
 
     generation.gemma4_mtp_debug_override = opts.debug_mtp;
-    try warmInitCudaBeforeLargeModelScan(opts.backend);
     debugGenerateSetup("load model begin dir={s}", .{opts.model_dir});
-    const model = model_manager.loadFromDir(opts.model_dir) catch |err| {
-        debugGenerateSetup("load model failed err={s}", .{@errorName(err)});
-        print("error: failed to load model {s} with backend {s}: {s}\n", .{ opts.model_dir, @tagName(opts.backend), @errorName(err) });
-        return err;
+    const model = load: {
+        // Let CPU model discovery and admission run during cold CUDA startup.
+        // Hold the primary-context reference until the session has acquired its
+        // own. Joining here also fences failed loads before driver teardown.
+        const WarmContext = if (build_options.enable_cuda) cuda_context.CudaContext else void;
+        var pending_context: ?std.Io.Future(?WarmContext) = null;
+        if (comptime build_options.enable_cuda) {
+            if (opts.backend == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT")) {
+                pending_context = io.concurrent(warmInitCudaBeforeLargeModelScan, .{opts.backend}) catch null;
+            }
+        }
+        var warm_context = if (pending_context == null) warmInitCudaBeforeLargeModelScan(opts.backend) else null;
+        defer if (build_options.enable_cuda) {
+            if (pending_context) |*pending| warm_context = pending.await(io);
+            if (warm_context) |*ctx| ctx.deinit();
+        };
+        break :load model_manager.loadFromDir(opts.model_dir) catch |err| {
+            debugGenerateSetup("load model failed err={s}", .{@errorName(err)});
+            print("error: failed to load model {s} with backend {s}: {s}\n", .{ opts.model_dir, @tagName(opts.backend), @errorName(err) });
+            return err;
+        };
     };
     debugGenerateSetup("load model done backend={s}", .{@tagName(model.session.backend())});
     const loaded_model_at = std.Io.Timestamp.now(io, .awake);
@@ -544,7 +588,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     );
     const encoded_prompt_at = std.Io.Timestamp.now(io, .awake);
     defer prompt_encoded.deinit();
-    const prompt_tokens = try generation.estimateNativeGenerationPromptTokenCount(
+    // A suffix consumes projected activations. Admit the actual prefix length
+    // without inspecting the media again or reserving a vision workspace.
+    const pipeline_stage = @import("a4b_pipeline_stage.zig");
+    const forwarded_prompt = if (opts.stage_forwarded_prompt) descriptor: {
+        // The coordinator waits for AFS1 before sending the run mode.
+        var buffer: [40]u8 = undefined;
+        var input = std.Io.File.stdin().readerStreaming(io, &buffer);
+        break :descriptor try pipeline_stage.ForwardedPrompt.read(&input.interface, prompt_token_limit);
+    } else null;
+    const prompt_tokens = if (forwarded_prompt) |descriptor| descriptor.count else try generation.estimateNativeGenerationPromptTokenCount(
         countPromptTokens(prompt_encoded.attention_mask),
         prompt_media_admission.token_allowance,
         gpt_config,
@@ -621,10 +674,15 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt => return error.UnexpectedPjrtBackend,
         .wasm => return error.UnexpectedWasmBackend,
     };
-    const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
-        backend_kind,
-        gpt_config,
-        (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
+    const idle_prefill_ceiling = @import("execution/architecture_session.zig").cudaTextPrefillCeiling(
+        model.session,
+        prompt_tokens,
+        opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
+        decoder_prefill.idleChunkCeiling(
+            backend_kind,
+            gpt_config,
+            (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
+        ),
     );
     const decoder_runtime_scheduler_override = false;
     var native_generate_lease: ?runtime.scheduler.native_generate.Lease = null;
@@ -659,6 +717,34 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         prompt_tokens,
         @intCast(@max(opts.max_tokens, 1)),
     );
+    const a4b_flags = @import("util/a4b_feature_flags.zig");
+    const previous_resident_request = a4b_flags.resident_decode_request;
+    const resident_decode = if (comptime build_options.enable_metal)
+        backend_kind == .metal and kv_dtype == .f16 and opts.mode == .eager and
+            opts.a4b_residency_mode == .resident and opts.pipeline_stage == null and
+            opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
+            draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
+            ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
+                (opts.a4b_metal_long_prefill and qualifiesMetalLongPrefill(opts, prompt_tokens))) and
+            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.isM4Max() and
+            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
+            platform.env.getenv("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE") == null and
+            platform.env.getenv("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE") == null
+    else
+        false;
+    const previous_metal_request = if (comptime build_options.enable_metal) blk: {
+        if (!resident_decode) break :blk false;
+        a4b_flags.resident_decode_request = true;
+        if (opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
+        break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
+    } else false;
+    defer if (comptime build_options.enable_metal) {
+        if (resident_decode) {
+            _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
+            a4b_flags.resident_decode_request = previous_resident_request;
+        }
+    };
     if (opts.print_timing and kv_dtype != requested_kv_dtype) {
         print("cache_dtype_effective: requested={s} effective={s}\n", .{ @tagName(requested_kv_dtype), @tagName(kv_dtype) });
     }
@@ -918,10 +1004,26 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
 
     var kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
     if (explicit_partition_backend == .pjrt or (explicit_partition_backend == .metal and compiled_attachment_target == .whole_model)) kv_pool_config.store_cpu_bytes = false;
+    kv_pool_config.demand_paged_host_blocks = backend_kind == .cuda;
     const pool_id = try kv_manager.addPool(kv_pool_config);
     var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, kv_pool_config);
     defer kv_storage.deinit();
-    try cb.provisionKvDeviceWriteHook(&kv_storage);
+    if (opts.stage_device_kv != .automatic and kv_dtype != .f16) return error.InvalidArguments;
+    if (opts.stage_device_kv != .automatic or @import("a4b_pipeline_stage.zig").usesDeviceKv(opts.pipeline_stage, stage_media, kv_dtype == .f16, gpt_config.num_hidden_layers, getenvBool("TERMITE_METAL_ENABLE_A4B_SUFFIX_DEVICE_KV"))) {
+        try cb.provisionKvDeviceWriteHook(&kv_storage);
+        if (opts.stage_device_kv != .automatic) {
+            if (kv_storage.device_write_hook == null) return error.StageDeviceKvUnavailable;
+            if (comptime build_options.enable_metal) {
+                if (opts.a4b_residency_mode == .streamed) {
+                    // Streamed layers can otherwise enter single-row decode with host
+                    // activations while the preceding prompt KV lives on Metal.
+                    const metal: *@import("ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+                    metal.upload_f32_inputs = true;
+                }
+            }
+            std.log.info("a4b_stage_device_kv: layers={d}:{d}", .{ opts.pipeline_stage.?[0], opts.pipeline_stage.?[1] });
+        }
+    }
 
     var cuda_gemma_prefill_prewarm_ms: u64 = 0;
     if (cudaGemmaPrefillPrewarmEnabled()) {
@@ -947,6 +1049,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     decode_state.kv_storage = &kv_storage;
     const created_decode_state_at = std.Io.Timestamp.now(io, .awake);
     defer decode_state.deinit();
+    if (opts.pipeline_stage) |range| {
+        if (kv_dtype != .f16 or graph_mode or opts.a4b_residency_mode == .auto) return error.InvalidArguments;
+        if (!stage_media) return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, prompt_encoded.ids[0..prompt_tokens], null, null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state, tokenizer);
+        if (forwarded_prompt != null) return pipeline_stage.run(allocator, io, &cb, gpt_config, range, &.{}, null, forwarded_prompt, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state, tokenizer);
+    }
     var draft_kv_manager: ?runtime.kv.manager.KvManager = null;
     defer if (draft_kv_manager) |*manager| manager.deinit();
     var draft_decode_state: ?generation.NativeDecodeState = null;
@@ -1021,6 +1128,23 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt_admission = if (explicit_partition_backend == .pjrt) &pjrt_admission_policy else null,
         .pjrt_plugin_path = pjrt_plugin_path,
     };
+
+    if (opts.pipeline_stage) |range| {
+        if (!@import("architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(gpt_config)) return error.UnsupportedShape;
+        const path = model.manifest.gguf_projector_path orelse return error.MissingModelDirForMultimodal;
+        const limit = try generation.nativeGenerationPromptTokenLimit(gpt_config, null, @intCast(opts.max_tokens), 0, 0);
+        var prepared = try pipeline.prepareGemma4MediaPrompt(allocator, path, rendered_prompt, message_image_slice orelse &.{}, &.{}, loaded_video, limit);
+        defer prepared.deinit(&cb);
+        if (prepared.attn_or_mask != null or prepared.token_ids.len > prompt_tokens) return error.InvalidPreparedPrompt;
+        const stage_ids = try allocator.alloc(i32, prepared.token_ids.len);
+        defer allocator.free(stage_ids);
+        for (prepared.token_ids, stage_ids) |id, *target| target.* = std.math.cast(i32, id) orelse return error.InvalidTokenId;
+        if (range[0] != 0) {
+            if (prepared.input_embeddings) |embeddings| cb.free(embeddings);
+            prepared.input_embeddings = null;
+        }
+        return @import("a4b_pipeline_stage.zig").run(allocator, io, &cb, gpt_config, range, stage_ids, prepared.input_embeddings, null, @intCast(opts.max_tokens), config.prefill_chunk_size, &decode_state, tokenizer);
+    }
 
     const profile_started = if (opts.kernel_jit_profile_out != null)
         try session_factory.beginMetalWorkloadProfile(model.session, .prefill)
@@ -2410,14 +2534,12 @@ fn generateHelpRequested(args: []const []const u8) bool {
     return false;
 }
 
-fn warmInitCudaBeforeLargeModelScan(backend: BackendChoice) !void {
-    if (backend != .cuda) return;
-    if (!build_options.enable_cuda) return;
-    var ctx = cuda_context.CudaContext.initDefault() catch |err| {
+fn warmInitCudaBeforeLargeModelScan(backend: BackendChoice) ?(if (build_options.enable_cuda) cuda_context.CudaContext else void) {
+    if (!build_options.enable_cuda or backend != .cuda) return null;
+    return cuda_context.CudaContext.initDefault() catch |err| {
         std.log.err("CUDA warm init before model load failed: {s}", .{@errorName(err)});
-        return;
+        return null;
     };
-    ctx.deinit();
 }
 
 fn nanosToMillis(nanos: i128) u64 {
@@ -2910,6 +3032,8 @@ fn cudaStatsCompactJson(
         \\"a4b_route_calls":{d},
         \\"a4b_decode_calls":{d},
         \\"a4b_prefill_calls":{d},
+        \\"a4b_prefill_plane_calls":{d},
+        \\"a4b_router_f32_prefill_calls":{d},
         \\"a4b_compact_down_hits":{d},
         \\"a4b_compact_down_fallbacks":{d},
         \\"a4b_exact_lm_head_hits":{d},
@@ -2938,6 +3062,8 @@ fn cudaStatsCompactJson(
             stats.a4b_route_calls,
             stats.a4b_decode_calls,
             stats.a4b_prefill_calls,
+            stats.a4b_prefill_plane_calls,
+            stats.a4b_router_f32_prefill_calls,
             stats.a4b_compact_down_hits,
             stats.a4b_compact_down_fallbacks,
             stats.a4b_exact_lm_head_hits,
@@ -5272,6 +5398,8 @@ fn writeJsonTiming(
                 \\"a4b_route_calls":{d},
                 \\"a4b_decode_calls":{d},
                 \\"a4b_prefill_calls":{d},
+                \\"a4b_prefill_plane_calls":{d},
+                \\"a4b_router_f32_prefill_calls":{d},
                 \\"a4b_compact_down_hits":{d},
                 \\"a4b_compact_down_fallbacks":{d},
                 \\"a4b_exact_lm_head_hits":{d},
@@ -5282,6 +5410,8 @@ fn writeJsonTiming(
                     cuda_stats.a4b_route_calls,
                     cuda_stats.a4b_decode_calls,
                     cuda_stats.a4b_prefill_calls,
+                    cuda_stats.a4b_prefill_plane_calls,
+                    cuda_stats.a4b_router_f32_prefill_calls,
                     cuda_stats.a4b_compact_down_hits,
                     cuda_stats.a4b_compact_down_fallbacks,
                     cuda_stats.a4b_exact_lm_head_hits,
@@ -6359,7 +6489,7 @@ fn liveWholeModelExecutorRequestedForPreparedA4b(
     opts: *const Options,
     prepared_a4b: bool,
 ) bool {
-    if (envFlagEnabled("TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
+    if (opts.pipeline_stage != null or envFlagEnabled("TERMITE_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
     const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
         opts.compiled_target != null and opts.compiled_target.? == .whole_model;
     if (explicit_whole_model and !prepared_a4b) return false;
@@ -6493,6 +6623,8 @@ fn tryRunLiveWholeModelExecutorGenerate(
     encoded_prompt_at: std.Io.Timestamp,
 ) !bool {
     if (!liveWholeModelExecutorRequested(opts, gpt_config)) return false;
+    // Formatted streaming uses the generation pipeline's public-channel projection.
+    if (opts.stream and !opts.raw_prompt) return false;
     if (generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config)) return false;
     if (config.draft_model != null or config.speculation_requested) return false;
     if (opts.image_count > 0 or opts.audio_count > 0 or opts.video_path != null) return false;
@@ -6524,7 +6656,23 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Prewarming and execution must use the same admitted row geometry.
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
-    const prefill_chunk_size = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
+    const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
+    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
+    const long_prefill_enabled = if (comptime build_options.enable_metal)
+        opts.a4b_metal_long_prefill and model.session.backend() == .metal and kv_dtype == .f16 and
+            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
+            gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
+            @import("util/a4b_feature_flags.zig").highMemoryFastPathEnabled() and metal_runtime.isM4Max() and
+            graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
+    else
+        false;
+    defer if (comptime build_options.enable_metal) {
+        if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
+    };
+    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
+    if (opts.a4b_metal_long_prefill and opts.print_timing) {
+        print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
+    }
 
     var warmed_runtime_at = created_runtime_at;
     var runtime_prewarm_ms: u64 = 0;
@@ -6629,6 +6777,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const finished_prefill_at = std.Io.Timestamp.now(io, .awake);
     defer output.deinit(allocator);
 
+    var streamed_bytes: usize = 0;
     var generated: usize = 0;
     var first_token_at: ?std.Io.Timestamp = null;
     while (generated < max_tokens) {
@@ -6675,6 +6824,17 @@ fn tryRunLiveWholeModelExecutorGenerate(
         try all_token_ids.append(allocator, next_token_i64);
         generated += 1;
         if (generated == 1) first_token_at = std.Io.Timestamp.now(io, .awake);
+        if (opts.stream) {
+            const decoded = try tokenizer.decode(allocator, generated_token_ids.items);
+            defer allocator.free(decoded);
+            // Byte-fallback tokens can complete a UTF-8 character on the next
+            // step. Keep the undecided suffix until the tokenizer resolves it.
+            const end = stableRawStreamEnd(decoded, streamed_bytes);
+            if (end > streamed_bytes) {
+                try std.Io.File.stdout().writeStreamingAll(io, decoded[streamed_bytes..end]);
+                streamed_bytes = end;
+            }
+        }
 
         if (liveWholeModelShouldStopOnEos(gpt_config, config.ignore_eos, next_token_i32)) {
             finish_reason = "stop";
@@ -6709,7 +6869,12 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const total_ms = durationMillis(started_at, finished_generate_at);
     const decode_ms = durationMillis(finished_prefill_at, finished_generate_at);
     const first_token_value_at = first_token_at orelse finished_generate_at;
-    print("{s}\n", .{result_text});
+    if (opts.stream) {
+        try std.Io.File.stdout().writeStreamingAll(io, result_text[@min(streamed_bytes, result_text.len)..]);
+        try std.Io.File.stdout().writeStreamingAll(io, "\n");
+    } else {
+        print("{s}\n", .{result_text});
+    }
     if (opts.print_token_ids) {
         print("token_ids:", .{});
         for (result_token_ids) |id| print(" {d}", .{id});
@@ -7042,6 +7207,16 @@ fn tryRunLiveWholeModelExecutorGenerate(
         );
     }
     return true;
+}
+
+const stableRawStreamEnd = @import("pipelines/gemma4_channels.zig").stableRawStreamEnd;
+
+test "raw streaming retains incomplete tokenizer bytes and emits their completed character once" {
+    try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM", 0));
+    try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM��", 3));
+    try std.testing.expectEqual(@as(usize, 3), stableRawStreamEnd("LSM\xe2\x82", 3));
+    try std.testing.expectEqual(@as(usize, 6), stableRawStreamEnd("LSM€", 3));
+    try std.testing.expectEqual(@as(usize, 7), stableRawStreamEnd("LSM�!", 3));
 }
 
 const CliStreamPrinter = struct {
@@ -7411,7 +7586,7 @@ fn serverGenerateSupportsOptions(opts: Options) bool {
         opts.combined_budget_mb == 0 and
         opts.kv_budget_mb == 0 and
         opts.scratch_budget_mb == 0 and
-        !opts.a4b_options_explicit and
+        !opts.a4b_options_explicit and !opts.a4b_metal_long_prefill and
         opts.artifact_dir == null and
         opts.json_timing_path == null and
         !hasLocalKernelJitOptions(opts) and
@@ -7540,6 +7715,21 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.repetition_penalty = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--a4b-text-device-kv")) {
+            opts.stage_device_kv = .text;
+        } else if (std.mem.eql(u8, arg, "--a4b-media-device-kv")) {
+            opts.stage_device_kv = .media;
+        } else if (std.mem.eql(u8, arg, "--a4b-stage-forwarded-prompt")) {
+            opts.stage_forwarded_prompt = true;
+        } else if (std.mem.eql(u8, arg, "--a4b-stage-expected-gguf")) {
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.InvalidArguments;
+            opts.stage_expected_gguf = args[i];
+        } else if (std.mem.eql(u8, arg, "--a4b-pipeline-stage")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            const split = std.mem.indexOfScalar(u8, args[i], ':') orelse return error.InvalidArguments;
+            opts.pipeline_stage = .{ try std.fmt.parseInt(u16, args[i][0..split], 10), try std.fmt.parseInt(u16, args[i][split + 1 ..], 10) };
         } else if (std.mem.eql(u8, arg, "--prefill-chunk-size")) {
             i += 1;
             if (i >= args.len) return error.MissingPrefillChunkSize;
@@ -7704,6 +7894,8 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingScratchBudget;
             opts.scratch_budget_mb = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--a4b-metal-long-prefill")) {
+            opts.a4b_metal_long_prefill = true;
         } else if (std.mem.eql(u8, arg, "--a4b-residency-mode")) {
             i += 1;
             if (i >= args.len) return error.MissingA4bResidencyMode;
@@ -7714,6 +7906,16 @@ fn parseArgs(args: []const []const u8) !Options {
             i += 1;
             if (i >= args.len) return error.MissingA4bMemoryBudget;
             opts.a4b_memory_budget_mb = try std.fmt.parseInt(u32, args[i], 10);
+            opts.a4b_options_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--a4b-kv-budget-mb")) {
+            i += 1;
+            if (i >= args.len) return error.MissingA4bKvBudget;
+            opts.a4b_kv_budget_mb = try std.fmt.parseInt(u32, args[i], 10);
+            opts.a4b_options_explicit = true;
+        } else if (std.mem.eql(u8, arg, "--a4b-scratch-reserve-mb")) {
+            i += 1;
+            if (i >= args.len) return error.MissingA4bScratchReserve;
+            opts.a4b_scratch_reserve_mb = try std.fmt.parseInt(u32, args[i], 10);
             opts.a4b_options_explicit = true;
         } else if (std.mem.eql(u8, arg, "--a4b-load-strategy")) {
             i += 1;
@@ -8018,12 +8220,48 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
     return .{
         .residency_mode = opts.a4b_residency_mode,
         .memory_budget_mb = opts.a4b_memory_budget_mb,
+        .kv_budget_mb = opts.a4b_kv_budget_mb,
+        .scratch_reserve_mb = opts.a4b_scratch_reserve_mb,
         .load_strategy = opts.a4b_load_strategy,
         .load_workers = opts.a4b_load_workers,
         .load_staging_mb = opts.a4b_load_staging_mb,
         .prepared_pack = opts.a4b_prepared_pack,
         .drop_host_cache_after_load = opts.a4b_drop_host_cache_after_load,
     };
+}
+
+const metal_long_prefill_chunk: usize = 896;
+
+fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
+    return opts.mode == .eager and opts.a4b_residency_mode == .resident and
+        opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
+        opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
+        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
+        (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
+}
+
+test "Metal long prefill preserves shorter, streamed and explicit chunk routes" {
+    var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--a4b-residency-mode", "resident", "--raw-prompt", "--max-tokens", "512", "--a4b-metal-long-prefill" });
+    try std.testing.expect(opts.a4b_metal_long_prefill);
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 870));
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 869));
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk - 1));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
+    opts.prefill_chunk_size = 256;
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+    opts.prefill_chunk_size = 0;
+    opts.a4b_residency_mode = .streamed;
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
+    opts.a4b_residency_mode = .resident;
+    opts.max_tokens = 128;
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
+    opts.max_tokens = 16;
+    try std.testing.expect(qualifiesMetalLongPrefill(opts, 4096));
+    opts.max_tokens = 512;
+    opts.pipeline_stage = .{ 0, 1 };
+    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
 }
 
 fn acquireCliGenerationResources(
@@ -8073,6 +8311,7 @@ fn acquireCliGenerationResources(
 
 const ModelLoadBudget = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     options: Options,
     resources: ?*model_manager_mod.ModelManager.SharedResources = null,
 
@@ -8094,12 +8333,498 @@ const ModelLoadBudget = struct {
         const self: *const ModelLoadBudget = @ptrCast(@alignCast(raw));
         var opts = self.options;
         opts.model_dir = model_dir;
+        if (opts.stage_expected_gguf) |expected| try validateWorkerCheckpoint(self.allocator, self.io, manifest, expected);
         return preflightModelLoadBudget(self.allocator, manifest, opts, backend, a4b_request);
     }
 };
 
+fn validateWorkerCheckpoint(allocator: std.mem.Allocator, io: std.Io, manifest: *const manifest_mod.ModelManifest, expected: []const u8) !void {
+    if (!manifest.usesGgufWeights()) return error.A4bWorkerCheckpointMismatch;
+    const selected = manifest.gguf_path orelse return error.A4bWorkerCheckpointMismatch;
+    const expected_path = try std.Io.Dir.cwd().realPathFileAlloc(io, expected, allocator);
+    defer allocator.free(expected_path);
+    const selected_path = try std.Io.Dir.cwd().realPathFileAlloc(io, selected, allocator);
+    defer allocator.free(selected_path);
+    if (!std.mem.eql(u8, expected_path, selected_path)) return error.A4bWorkerCheckpointMismatch;
+}
+
+test "A4B media worker preflight binds directory selection to the verified GGUF" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "verified.gguf", .data = "verified" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected.gguf", .data = "other" });
+    const verified = try tmp.dir.realPathFileAlloc(io, "verified.gguf", a);
+    defer a.free(verified);
+    const selected = try tmp.dir.realPathFileAlloc(io, "selected.gguf", a);
+    defer a.free(selected);
+    const opts = try parseArgs(&.{ "model", "prompt", "--a4b-stage-expected-gguf", verified });
+    var budget = ModelLoadBudget{ .allocator = a, .io = io, .options = opts };
+    try std.testing.expectError(error.A4bWorkerCheckpointMismatch, ModelLoadBudget.check(&budget, "model", &.{ .allocator = a, .gguf_path = selected }, .metal, null));
+    try validateWorkerCheckpoint(a, io, &.{ .allocator = a, .gguf_path = verified }, verified);
+}
+
 fn loadWeightTier(backend: backends.BackendType) runtime.tier.memory.ResidencyTier {
     return if (backend.usesGpuHostedSession()) .backend else .host;
+}
+
+fn selectsDiffusionGemma(allocator: std.mem.Allocator, path: []const u8) !bool {
+    // Use the same weight selection as the loader when an export contains
+    // both a GGUF and safetensors, or a separate vision projector.
+    var listing: ?manifest_mod.ModelManifest = null;
+    defer if (listing) |*manifest| manifest.deinit();
+    const gguf_path = if (std.mem.endsWith(u8, path, ".gguf")) path else blk: {
+        listing = manifest_mod.loadListingFromDir(allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        if (!listing.?.usesGgufWeights()) return false;
+        break :blk listing.?.gguf_path orelse return false;
+    };
+    var region = c_file.MmapRegion.init(allocator, gguf_path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    region.preserveFileCacheOnDeinit();
+    defer region.deinit();
+    const arch = @import("gguf/format.zig").readArchitectureFromPrefix(region.data) orelse return false;
+    return std.mem.eql(u8, arch, "diffusion-gemma");
+}
+
+const DiffusionMediaInputs = struct {
+    const Projector = @import("architectures/gemma4_projector.zig");
+    projector: ?*Projector.ProjectorStore = null,
+    bytes: [8][]const u8 = undefined,
+    rows: [8]usize = undefined,
+    count: usize = 0,
+    video: ?[]const u8 = null,
+    video_allowance: usize = 0,
+    host_bytes: usize = 0,
+    backend_bytes: usize = 0,
+    workspace_bytes: usize = 0,
+
+    fn load(self: *@This(), allocator: std.mem.Allocator, io: std.Io, paths: []const []const u8, video_path: ?[]const u8, path: []const u8, cuda: bool) !void {
+        self.projector = try Projector.ProjectorStore.openDiffusion(allocator, path);
+        const sizes = try @import("pipelines/diffusion_media.zig").projectorMemory(self.projector.?);
+        self.host_bytes = sizes.host;
+        self.backend_bytes = sizes.backend;
+        if (video_path) |clip| {
+            const video = @import("pipelines/gemma4_video.zig");
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, clip, allocator, .limited(256 << 20));
+            self.video = bytes;
+            self.video_allowance = try video.promptAllowance(allocator, bytes, .{}, null);
+            self.host_bytes +|= bytes.len;
+            const plan = try @import("pipelines/diffusion_media.zig").videoPlan(self.projector.?, cuda);
+            self.workspace_bytes +|= plan.workspace;
+            self.host_bytes +|= plan.host;
+        }
+        for (paths) |image_path| {
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, image_path, allocator, .limited(64 << 20));
+            self.bytes[self.count] = data;
+            self.count += 1;
+            const plan = try @import("pipelines/diffusion_media.zig").imagePlan(self.projector.?, data, cuda);
+            self.rows[self.count - 1] = plan.tokens;
+            self.host_bytes +|= plan.host;
+            self.workspace_bytes +|= plan.workspace;
+        }
+    }
+
+    fn addToMemoryPlan(self: *const @This(), plan: *@import("pipelines/block_diffusion.zig").TextMemoryPlan, prompt: usize, width: usize, source_cuda: bool) !void {
+        const projector = self.projector orelse return;
+        const workspace = if (source_cuda)
+            try std.math.mul(usize, try Projector.diffusionSourceVisionWorkspace(projector, self.video != null), if (self.video != null) 1 else self.count)
+        else
+            self.workspace_bytes;
+        plan.host_weights +|= self.host_bytes;
+        plan.backend_weights +|= self.backend_bytes;
+        plan.request.scratch_bytes +|= workspace;
+        plan.request.host_metadata_bytes +|= prompt *| width *| @sizeOf(f32);
+    }
+
+    fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+        if (self.projector) |projector| projector.close();
+        if (self.video) |bytes| allocator.free(bytes);
+        for (self.bytes[0..self.count]) |bytes| allocator.free(bytes);
+    }
+};
+
+const DiffusionPromptEncoding = @import("pipelines/diffusion_media.zig").PromptEncoding;
+
+fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    const pipeline = @import("pipelines/block_diffusion.zig");
+    if (opts.audio_count != 0 or (opts.image_count != 0 and opts.video_path != null)) return error.UnsupportedDiffusionModality;
+    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
+        opts.cache_dtype != null or opts.a4b_options_explicit or opts.a4b_metal_long_prefill or opts.kernel_jit_options_explicit or
+        opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
+    const backend: backends.BackendType = switch (opts.backend) {
+        .cuda => .cuda,
+        .metal => .metal,
+        .auto => if (build_options.enable_cuda) .cuda else if (build_options.enable_metal) .metal else return error.UnsupportedBackend,
+        else => return error.UnsupportedBackend,
+    };
+    const start = platform.time.monotonicNs();
+    const trace = pipeline.model.tracePhase;
+    trace("begin", "cli");
+    defer trace("end", "cli");
+    trace("begin", "manifest");
+    const selection = try @import("registry/model_selection.zig").fromDirectory(allocator, io, opts.model_dir);
+    var construction = try @import("models/session_loader.zig").ComponentConstruction.init(allocator, io, selection, null, null);
+    defer construction.deinit();
+    const path = try construction.artifacts().constructionPath(opts.model_dir);
+    defer allocator.free(path);
+    var manifest = try manifest_mod.loadFromDir(allocator, path);
+    defer manifest.deinit();
+    const artifact_path = manifest.gguf_path orelse return error.MissingCheckpoint;
+    try construction.verifyPath(artifact_path);
+    trace("end", "manifest");
+    trace("begin", "tokenizer");
+    const loader = @import("models/tokenizer_loader.zig");
+    var loaded = try loader.loadSelected(allocator, opts.model_dir, &manifest, try loader.select(allocator, opts.model_dir, manifest), .{ .artifacts = construction.artifacts() });
+    defer loaded.deinit(allocator);
+    const tokenizer = if (loaded.hf) |h| h.tokenizer() else if (loaded.sp) |sp| sp.tokenizer() else return error.NoTokenizerFound;
+    trace("end", "tokenizer");
+    var media_inputs = DiffusionMediaInputs{};
+    defer media_inputs.deinit(allocator);
+    var parts: [9]generation.Message.ContentPart = undefined;
+    if (opts.image_count != 0 or opts.video_path != null) {
+        const projector_path = manifest.gguf_projector_path orelse return error.MissingProjector;
+        try construction.verifyPath(projector_path);
+        try media_inputs.load(allocator, io, opts.image_paths[0..opts.image_count], opts.video_path, projector_path, backend == .cuda);
+        for (0..media_inputs.count) |i| parts[i] = .{ .image = i };
+        parts[media_inputs.count] = .{ .text = opts.prompt };
+    }
+    // The checkpoint template places the first text token immediately after the video marker.
+    const video_content = if (media_inputs.video != null) try std.mem.concat(allocator, u8, &.{ "<|video|>", opts.prompt }) else null;
+    defer if (video_content) |owned| allocator.free(owned);
+    const messages = [_]generation.Message{.{ .role = "user", .content = video_content orelse opts.prompt, .image_bytes = if (media_inputs.count != 0) media_inputs.bytes[0..media_inputs.count] else null, .content_parts = if (media_inputs.count != 0) parts[0 .. media_inputs.count + 1] else null }};
+    const rendered = if (opts.raw_prompt) try allocator.dupe(u8, opts.prompt) else if (opts.no_chat_template) try generation.formatMessages(allocator, &messages) else blk: {
+        var template = try generation.ChatTemplate.init(allocator, manifest.chat_template orelse return error.MissingChatTemplate, manifest.bos_token, manifest.eos_token, manifest.unk_token, manifest.pad_token);
+        defer template.deinit();
+        break :blk try template.applyWithOptions(allocator, &messages, .{ .enable_thinking = opts.enable_thinking });
+    };
+    defer allocator.free(rendered);
+    trace("begin", "gguf");
+    const gguf = try @import("models/tensor_store.zig").GgufStore.initAbsolute(allocator, artifact_path);
+    const store = gguf.tensorStore();
+    defer store.deinit();
+    store.preserveFileCacheOnDeinit();
+    try construction.finish();
+    const cfg = try @import("architectures/model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
+    const limit: usize = @intCast(@max(0, opts.max_tokens));
+    const aligned_output = std.mem.alignForward(usize, limit, pipeline.canvas_length);
+    const expanded = if (media_inputs.count != 0) try @import("architectures/gemma4_multimodal.zig").expandPromptText(allocator, rendered, media_inputs.rows[0..media_inputs.count], &.{}) else null;
+    defer if (expanded) |owned| allocator.free(owned);
+    const encoding = DiffusionPromptEncoding{ .limit = cfg.max_position_embeddings -| aligned_output, .bos = manifest.bos_token, .add_bos = !opts.no_bos and manifest.add_bos_token };
+    const ids = try encoding.tokens(allocator, tokenizer, expanded orelse rendered);
+    defer allocator.free(ids);
+    if (opts.print_chat_template_status) print("chat_template: {s}\n", .{if (opts.raw_prompt or opts.no_chat_template) "disabled" else "applied"});
+    if (opts.print_prompt) print("{s}\n", .{rendered});
+    if (opts.print_prompt_token_ids and media_inputs.video == null) print("prompt_token_ids: {any}\n", .{ids});
+
+    const arithmetic = @import("architectures/diffusion_gemma_arithmetic.zig");
+    const previous_resident = arithmetic.setResidentText(false);
+    defer _ = arithmetic.setResidentText(previous_resident);
+    const reserved_prompt = @min(encoding.limit, try std.math.add(usize, ids.len, media_inputs.video_allowance));
+    var plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
+    if (backend == .metal and source_arithmetic.configuredPath() != null) source_arithmetic.reserveWorkspace(&plan.request, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
+    try media_inputs.addToMemoryPlan(&plan, reserved_prompt, cfg.hidden_size, false);
+    trace("end", "gguf");
+    if (backend == .cuda) {
+        if (comptime build_options.enable_cuda) {
+            trace("begin", "cuda_init");
+            var compute = try @import("ops/cuda/cuda_compute.zig").CudaCompute.init(allocator);
+            defer compute.deinit();
+            trace("end", "cuda_init");
+            trace("begin", "admission");
+            var placement: @TypeOf(compute).Bf16BankPlacement = .{};
+            var device = try compute.deviceMemoryInfo();
+            if (compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1 and
+                cfg.num_hidden_layers == 30 and cfg.num_experts_per_tok == 8 and arithmetic.canSelectResidentText(store))
+            {
+                _ = arithmetic.setResidentText(true);
+                var resident_plan = try pipeline.estimateTextMemory(store, backend, cfg, reserved_prompt, aligned_output);
+                try media_inputs.addToMemoryPlan(&resident_plan, reserved_prompt, cfg.hidden_size, true);
+                const resident_budget: ?runtime.tier.memory.RunBudget = admitDiffusionText(resident_plan, opts, device.total_bytes, false) catch |err| switch (err) {
+                    error.MemoryBudgetExceeded => null,
+                    else => return err,
+                };
+                if (resident_budget) |budget| try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, budget.backendTotalBytes(), &device);
+                if (resident_budget != null and resident_budget.?.backendTotalBytes() <= device.free_bytes) {
+                    if (@import("ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(&compute.computeBackend())) {
+                        plan = resident_plan;
+                        compute.pinned_bf16_file_upload = true;
+                        if (media_inputs.projector) |projector| projector.diffusion_source = true;
+                        std.log.info("diffusion CUDA using resident BF16 text weights and device sampling", .{});
+                    } else |err| {
+                        std.log.info("diffusion CUDA resident BF16 kernels unavailable: {s}", .{@errorName(err)});
+                        _ = arithmetic.setResidentText(false);
+                    }
+                } else {
+                    std.log.info("diffusion CUDA resident BF16 admission declined: plan_admitted={} driver_free_bytes={d}", .{ resident_budget != null, device.free_bytes });
+                    _ = arithmetic.setResidentText(false);
+                }
+            }
+            const decoder = @import("architectures/diffusion_gemma.zig");
+            var admission_plan = plan;
+            const candidate_bytes = if (decoder.cudaMappedBf16ExpertSources() and compute.supportsMappedBf16Banks())
+                try decoder.visitMappedExpertBanks(store, null, &compute)
+            else
+                0;
+            admission_plan.backend_weights = try std.math.sub(usize, admission_plan.backend_weights, candidate_bytes);
+            var budget = try admitDiffusionText(admission_plan, opts, device.total_bytes, true);
+            defer {
+                compute.prepared_bf16_banks = null;
+                placement.clear(&compute);
+                compute.mapped_bf16_funding = null;
+            }
+            if (candidate_bytes != 0) {
+                compute.mapped_bf16_funding = .{ .unplaced = &budget };
+                _ = try decoder.visitMappedExpertBanks(store, &placement, &compute);
+                const upload = try std.math.sub(usize, candidate_bytes, placement.bytes);
+                if (budget.tryReserveWeight(.backend, upload)) |_| {} else |_| {
+                    // Rounded host pages can exhaust a tight combined cap.
+                    // Retry the exact-size ordinary plan before rejecting it.
+                    placement.clear(&compute);
+                    budget = try admitDiffusionText(plan, opts, device.total_bytes, true);
+                }
+                compute.prepared_bf16_banks = &placement;
+                std.log.info("diffusion CUDA expert placement mapped={d} banks/{d} bytes, remaining expert uploads={d} bytes", .{ placement.by_source.count(), placement.bytes, candidate_bytes - placement.bytes });
+            }
+            try reclaimDiffusionUploadPages(&compute, gguf, store, &placement, budget.backendTotalBytes(), &device);
+            if (budget.backendTotalBytes() > device.free_bytes) {
+                std.log.err("diffusion CUDA admission requires {d} bytes on the device, driver reports {d} free of {d}", .{ budget.backendTotalBytes(), device.free_bytes, device.total_bytes });
+                return error.MemoryBudgetExceeded;
+            }
+            trace("end", "admission");
+            return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
+        }
+    } else if (comptime build_options.enable_metal) {
+        var budget = try admitDiffusionText(plan, opts, 0, true);
+        var hosted = @import("ops/gpu_hosted_store.zig").WeightStore{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
+        defer hosted.lazy_weights.deinit(allocator);
+        var compute = try @import("ops/metal_compute.zig").MetalCompute.init(allocator, &hosted, null);
+        defer compute.deinit();
+        return generateDiffusionBlocks(allocator, io, opts, &compute.computeBackend(), store, tokenizer, ids, rendered, start, &media_inputs, encoding, &budget);
+    }
+    return error.UnsupportedBackend;
+}
+
+fn reclaimDiffusionUploadPages(
+    compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute,
+    gguf: *@import("models/tensor_store.zig").GgufStore,
+    store: @import("models/tensor_store.zig").TensorStore,
+    placement: *const @import("ops/cuda/cuda_compute.zig").CudaCompute.Bf16BankPlacement,
+    required: usize,
+    device: *@import("ops/cuda/context.zig").DeviceMemoryInfo,
+) !void {
+    if (required > device.free_bytes and @import("builtin").os.tag == .linux and
+        @import("architectures/diffusion_gemma.zig").cudaResidentBf16ExpertSources() and store.streamedGgufDescriptor() != null and
+        (try compute.ctx.driver.defaultDeviceMemory()).unified)
+    {
+        // On integrated Linux CUDA devices the driver can report MemFree
+        // even when our read-only expert banks are in reclaimable cache.
+        // Release the last banks first to preserve the next upload's pages.
+        var remaining = gguf.parsed.tensors.len;
+        while (remaining > 0 and required > device.free_bytes) {
+            remaining -= 1;
+            const tensor = gguf.parsed.tensors[remaining];
+            if (!std.mem.endsWith(u8, tensor.name, "_exps.weight") or tensor.tensor_type != .known or tensor.tensor_type.known != .BF16) continue;
+            if (placement.by_source.count() != 0) {
+                const primary = store.ggufMappedArtifactBytes() orelse return error.InvalidCheckpoint;
+                if (tensor.data_offset >= primary.len) return error.InvalidCheckpoint;
+                if (placement.by_source.contains(@intFromPtr(primary.ptr + @as(usize, @intCast(tensor.data_offset))))) continue;
+            }
+            gguf.discardTensorFileCache(tensor.name);
+            device.* = try compute.deviceMemoryInfo();
+        }
+    }
+}
+
+fn admitDiffusionText(plan: @import("pipelines/block_diffusion.zig").TextMemoryPlan, opts: Options, device_bytes: usize, report_denial: bool) !runtime.tier.memory.RunBudget {
+    const mem = runtime.tier.memory;
+    const capacity = mem.defaultSharedAdmissionLimits().host_limit_bytes;
+    var limits = mem.limitsForDiscreteDevice(mem.defaultLimitsForBackend(.gpu), device_bytes, 0);
+    // The mapping and device allocations may share physical RAM on either
+    // backend. Bound their sum even when the driver reports separate heaps.
+    limits.host_limit_bytes = capacity;
+    limits.combined_limit_bytes = capacity;
+    limits = try mem.withAutomaticScratchFloor(limits, opts.scratch_budget_mb, plan.request.host_metadata_bytes, plan.request.scratch_bytes);
+    limits = try applyBudgetOverrides(limits, opts);
+    limits = mem.clampDiscreteDeviceLimits(limits, device_bytes, 0);
+    limits = mem.clampUnifiedDeviceLimits(limits, capacity);
+    var budget = mem.RunBudget.init(limits);
+    errdefer if (report_denial and budget.last_denial != null) {
+        var message: [512]u8 = undefined;
+        std.log.err("diffusion admission: {s}", .{budget.lastDenialString(&message) catch "memory budget exceeded"});
+    };
+    _ = try budget.tryReserveWeight(.host, plan.host_weights);
+    _ = try budget.tryReserveWeight(.backend, plan.backend_weights);
+    try budget.reserveEstimate(plan.request);
+    return budget;
+}
+
+fn generateDiffusionBlocks(allocator: std.mem.Allocator, io: std.Io, opts: Options, cb: *const ops.ComputeBackend, store: @import("models/tensor_store.zig").TensorStore, tokenizer: tokenizer_mod.Tokenizer, initial_ids: []const i64, rendered: []const u8, start: u64, media_inputs: *const DiffusionMediaInputs, encoding: DiffusionPromptEncoding, budget: *runtime.tier.memory.RunBudget) !void {
+    const diffusion = @import("pipelines/block_diffusion.zig");
+    const source_arithmetic = @import("architectures/diffusion_gemma_mps_reference.zig");
+    var provider = if (cb.kind() == .metal) try source_arithmetic.Provider.openConfigured(allocator) else null;
+    defer if (provider) |*loaded| loaded.close();
+    if (provider) |*loaded| try loaded.activate();
+    const projection_start = platform.time.monotonicNs();
+    var projected = if (media_inputs.count != 0) try DiffusionMediaInputs.Projector.encodeProjectedImagesWithResample(cb, allocator, media_inputs.projector.?, media_inputs.bytes[0..media_inputs.count], .torchvision_bicubic) else null;
+    defer if (projected) |*rows| rows.deinit();
+    var video = if (media_inputs.video) |bytes| try @import("pipelines/gemma4_video.zig").encode(cb, .{ .run_budget = budget, .explicit_scratch_limit = opts.scratch_budget_mb }, allocator, media_inputs.projector, bytes) else null;
+    defer if (video) |*v| v.deinit();
+    const media_projection_ns = if (projected != null or video != null) platform.time.monotonicNs() - projection_start else 0;
+    const video_ids = if (video) |v| ids: {
+        const prompt = try @import("architectures/gemma4_multimodal.zig").expandDiffusionVideoPrompt(allocator, rendered, v.timestamps_us, v.images.tokens_per_image);
+        defer allocator.free(prompt);
+        break :ids try encoding.tokens(allocator, tokenizer, prompt);
+    } else null;
+    defer if (video_ids) |owned| allocator.free(owned);
+    const ids = video_ids orelse initial_ids;
+    if (video_ids != null) {
+        if (ids.len > initial_ids.len + media_inputs.video_allowance) return error.PromptTooLong;
+        if (opts.print_prompt_token_ids) print("prompt_token_ids: {any}\n", .{ids});
+    }
+    diffusion.model.tracePhase("begin", "weights");
+    const weights = try diffusion.model.TextModel.loadGguf(cb, allocator, store);
+    diffusion.model.tracePhase("end", "weights");
+    defer {
+        diffusion.model.tracePhase("begin", "weight_release");
+        weights.deinit(cb);
+        diffusion.model.tracePhase("end", "weight_release");
+    }
+    const Projection = @import("pipelines/gemma4_channels.zig").Projection;
+    const header = try tokenizer.encode(allocator, "<|channel>thought\n");
+    defer allocator.free(header);
+    const close = try tokenizer.encode(allocator, "<channel|>");
+    defer allocator.free(close);
+    const turn = try tokenizer.encode(allocator, "<turn|>");
+    defer allocator.free(turn);
+    const eos = try tokenizer.encode(allocator, "<eos>");
+    defer allocator.free(eos);
+    const tool = try tokenizer.encode(allocator, "<|tool_response>");
+    defer allocator.free(tool);
+    if (turn.len != 1 or eos.len != 1 or tool.len != 1 or turn[0] < 0 or eos[0] < 0 or tool[0] < 0) return error.InvalidStopTokenizer;
+    const stops = [_]u32{ @intCast(eos[0]), @intCast(turn[0]), @intCast(tool[0]) };
+    const private = generation.canonicalGemma4Prompt(rendered);
+    if (private != null and (header.len < 2 or close.len != 1 or turn.len != 1)) return error.InvalidChannelTokenizer;
+    const Sink = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        ids: std.ArrayList(i64) = .empty,
+        tokenizer: tokenizer_mod.Tokenizer,
+        projection: ?Projection,
+        stream: bool,
+        emitted: usize = 0,
+        first: ?u64 = null,
+        visible: ?u64 = null,
+
+        logit_path: ?[]const u8 = null,
+
+        fn firstRefinement(context: *anyopaque, prompt: []const i64, canvas: *const diffusion.Tokens, logits: []const f32) !void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            try dumpGenerateLogits(self.allocator, self.io, self.logit_path, "diffusion", 0, logits);
+            const path = try std.fmt.allocPrint(self.allocator, "{s}.0.diffusion-ids.json", .{self.logit_path.?});
+            defer self.allocator.free(path);
+            const ids_json = try std.json.Stringify.valueAlloc(self.allocator, .{ .prompt_ids = prompt, .canvas_ids = canvas[0..] }, .{});
+            defer self.allocator.free(ids_json);
+            try std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = ids_json });
+        }
+
+        fn write(self: *@This(), finished: bool) !void {
+            const public = if (self.projection) |projection| projection.publicTokens(self.ids.items) else self.ids.items;
+            const tokens = try self.allocator.alloc(i32, public.len);
+            defer self.allocator.free(tokens);
+            for (tokens, public) |*dst, src| dst.* = @intCast(src);
+            const text = try self.tokenizer.decodeText(self.allocator, tokens);
+            defer self.allocator.free(text);
+            const end = if (finished) text.len else stableRawStreamEnd(text, self.emitted);
+            if (end > self.emitted) {
+                try std.Io.File.stdout().writeStreamingAll(self.io, text[self.emitted..end]);
+                if (self.visible == null) self.visible = platform.time.monotonicNs();
+                self.emitted = end;
+            }
+        }
+
+        fn publish(ptr: *anyopaque, block: []const u32) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.first == null) self.first = platform.time.monotonicNs();
+            for (block) |id| try self.ids.append(self.allocator, id);
+            if (self.projection) |*projection| projection.update(self.ids.items);
+            if (self.stream) try self.write(false);
+        }
+    };
+    var sink = Sink{
+        .allocator = allocator,
+        .io = io,
+        .tokenizer = tokenizer,
+        .logit_path = dumpGenerateLogitsPath(),
+        .stream = opts.stream,
+        .projection = if (private) |starts_in_thought| Projection.init(starts_in_thought, header[0], close[0], turn[0], header) else null,
+    };
+    defer sink.ids.deinit(allocator);
+    const loaded_at = platform.time.monotonicNs();
+    var request = try diffusion.TextRequest.init(allocator, cb, &weights, ids, 17, .{ .context = &sink, .publish = Sink.publish, .first_refinement = if (sink.logit_path != null) Sink.firstRefinement else null });
+    defer request.deinit();
+    if (projected) |rows| if (!std.mem.eql(usize, rows.tokens_per_image, media_inputs.rows[0..media_inputs.count])) return error.ImagePlaceholderCountMismatch;
+    const projected_rows = if (projected) |*rows| rows.promptRows() else if (video) |*v| v.images.promptRows() else null;
+    if (projected_rows) |rows| {
+        const token = @import("architectures/gemma4_multimodal.zig").singleTokenId;
+        request.vision = .{
+            .start_id = try token(allocator, tokenizer, "<|image>"),
+            .soft_id = try token(allocator, tokenizer, if (video != null) "<|video|>" else "<|image|>"),
+            .end_id = try token(allocator, tokenizer, "<image|>"),
+            .rows = rows,
+        };
+    }
+    const result = try diffusion.generate(&request, @intCast(@max(0, opts.max_tokens)), if (opts.ignore_eos) &.{} else &stops, .{});
+    try sink.write(true);
+    try std.Io.File.stdout().writeStreamingAll(io, "\n");
+    if (opts.print_token_ids) print("token_ids: {any}\n", .{sink.ids.items});
+    if (opts.print_token_count) print("tokens: {d}\n", .{result.emitted_tokens});
+    if (opts.print_finish_reason) print("finish_reason: {s}\n", .{@tagName(result.reason)});
+    const finished = platform.time.monotonicNs();
+    if (opts.json_timing_path) |path| {
+        const process = platform.process_memory.pressureSnapshot();
+        const cuda_peak: ?usize = if (build_options.enable_cuda and cb.kind() == .cuda) peak: {
+            const compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            break :peak compute.ctx.device_allocations.snapshot().physical_peak;
+        } else null;
+        const metal_peak: ?u64 = if (build_options.enable_metal and cb.kind() == .metal)
+            @import("backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_peak_live_bytes
+        else
+            null;
+        const timing = .{
+            .peak_cuda_owned_device_buffer_bytes = cuda_peak,
+            .peak_metal_owned_tensor_bytes = metal_peak,
+            .peak_process_rss_bytes = if (process.available) process.peak_resident_bytes else null,
+            .model_dir = opts.model_dir,
+            .architecture = "diffusion-gemma",
+            .prompt_tokens = ids.len,
+            .output_tokens = result.emitted_tokens,
+            .committed_blocks = result.committed_blocks,
+            .decoder_passes = result.decoder_passes,
+            .finish_reason = @tagName(result.reason),
+            .load_and_prompt_ns = loaded_at - start,
+            .media_projection_ns = media_projection_ns,
+            .prompt_prefill_ns = result.prompt_prefill_ns,
+            .refinement_ns = result.refinement_ns,
+            .committed_block_encode_ns = result.committed_block_encode_ns,
+            .request_ns = finished - loaded_at,
+            .total_ns = finished - start,
+            .first_commit_ns = if (sink.first) |at| at - start else null,
+            .first_commit_monotonic_ns = sink.first,
+            .first_visible_ns = if (sink.visible) |at| at - start else null,
+        };
+        const bytes = try std.json.Stringify.valueAlloc(allocator, timing, .{});
+        defer allocator.free(bytes);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+    }
+    if (opts.print_timing) print("diffusion: passes={d} blocks={d} first_commit_ns={?d} total_ns={d}\n", .{ result.decoder_passes, result.committed_blocks, if (sink.first) |at| at - start else null, finished - start });
+    diffusion.model.tracePhase("begin", "teardown");
 }
 
 fn preflightModelLoadBudget(
@@ -8184,7 +8909,7 @@ fn validateVideoOptions(opts: Options) !void {
 test "native generate shares target draft and artifact admission with refunds" {
     const a = std.testing.allocator;
     const mib: usize = 1024 * 1024;
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = "target",
         .prompt = "hello",
         .host_budget_mb = 8,
@@ -8228,7 +8953,7 @@ test "native generate artifact fast path rejects load caps before tokenizer or p
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\",\"hidden_size\":4,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"intermediate_size\":8,\"vocab_size\":16}" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = root,
         .prompt = "hello",
         .backend = .xla,
@@ -8269,7 +8994,7 @@ test "native generate artifact fast path rejects load caps before tokenizer or p
 
 test "native generate installs selective load caps for target and draft managers" {
     const a = std.testing.allocator;
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = "target",
         .prompt = "hello",
         .backend_budget_mb = 8192,
@@ -8338,8 +9063,14 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--a4b-metal-long-prefill] [--a4b-residency-mode auto|streamed|resident] [--a4b-memory-budget-mb N] [--a4b-kv-budget-mb N] [--a4b-scratch-reserve-mb N] [--a4b-load-strategy auto|pipeline|legacy] [--a4b-load-workers N] [--a4b-load-staging-mb N] [--a4b-prepared-pack auto|off|required] [--a4b-drop-host-cache-after-load] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--a4b-pipeline-stage BEGIN:END] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
+        \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
+        \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
+        \\  --a4b-device-kv-stage INDEX keeps FP16 KV on Metal for a noninitial text, image, or video stage. Repeat to select additional stages.
+        \\  --trace-shard-boundaries records per-stage relay traffic and worker timings for a distributed request.
+        \\  --share-media-prompt lets suffix workers consume the first worker's expanded media prompt. --suffix-device-kv keeps KV on Metal for a 1:29 media split.
+        \\  Distributed generation requires Python 3 and greedy sampling. --coordinator-worker INDEX runs the relay on an SSH worker. --coordinator-profile FILE uses a measured SSH placement.
         \\  With --server or ANTFLY_INFERENCE_SERVER_URL, sends the request to an already-running inference server.
         \\  --prompt-file reads up to 16 MiB of text, supporting prompts beyond process argument limits.
         \\  --stream prints generated text incrementally as token deltas arrive.
@@ -8818,6 +9549,10 @@ test "parseArgs builds the explicit A4B residency request" {
         "streamed",
         "--a4b-memory-budget-mb",
         "4096",
+        "--a4b-kv-budget-mb",
+        "768",
+        "--a4b-scratch-reserve-mb",
+        "256",
         "--a4b-load-strategy",
         "pipeline",
         "--a4b-load-workers",
@@ -8831,6 +9566,8 @@ test "parseArgs builds the explicit A4B residency request" {
     const request = a4bInferenceRequest(opts).?;
     try std.testing.expectEqual(ops.A4bResidencyMode.streamed, request.residency_mode);
     try std.testing.expectEqual(@as(u32, 4096), request.memory_budget_mb);
+    try std.testing.expectEqual(@as(u32, 768), request.kv_budget_mb);
+    try std.testing.expectEqual(@as(u32, 256), request.scratch_reserve_mb);
     try std.testing.expectEqual(ops.A4bLoadStrategy.pipeline, request.load_strategy);
     try std.testing.expectEqual(@as(u8, 6), request.load_workers);
     try std.testing.expectEqual(@as(u32, 384), request.load_staging_mb);
@@ -9546,7 +10283,7 @@ test "native generate artifact tokenizer admission rejects oversized parse befor
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tokenizer.json", .data = padded });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = root,
         .prompt = "a",
         .backend = .xla,

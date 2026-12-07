@@ -1,0 +1,165 @@
+{
+  "provenance": {
+    "host": "stinkbug",
+    "native_sha256": "7d6594cb0e06052a8d7af626e9633c8b9991d7793bf29d4e2665099e1894e91b",
+    "pinned_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+    "trace_sha256": "0ebc084bb487459692d507e9aa245826fa4fa0f1cbd7031f92c665b7dba3305f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chip": "Apple M4 Max",
+    "memory_bytes": 38654705664
+  },
+  "arms": {
+    "native": "plain eager resident",
+    "named": "plain with --a4b-metal-long-prefill",
+    "llama": "pinned llama-completion",
+    "trace": "pinned token observer, separate untimed control"
+  },
+  "matching_continuations": [
+    [
+      870,
+      16
+    ],
+    [
+      3750,
+      16
+    ]
+  ],
+  "medians": {
+    "29/16": {
+      "native": {
+        "prefill_s": 0.513,
+        "decode_s": 1.974,
+        "process_s": 2.723212
+      },
+      "named": {
+        "prefill_s": 0.509,
+        "decode_s": 1.98,
+        "process_s": 2.716396
+      },
+      "llama": {
+        "prefill_s": 0.07211,
+        "decode_s": 0.14785,
+        "process_s": 1.053856
+      }
+    },
+    "29/128": {
+      "native": {
+        "prefill_s": 0.51,
+        "decode_s": 16.721,
+        "process_s": 17.462328
+      },
+      "named": {
+        "prefill_s": 0.513,
+        "decode_s": 16.708,
+        "process_s": 17.456039
+      },
+      "llama": {
+        "prefill_s": 0.07049,
+        "decode_s": 1.23892,
+        "process_s": 2.1672
+      }
+    },
+    "29/512": {
+      "native": {
+        "prefill_s": 0.519,
+        "decode_s": 67.38,
+        "process_s": 68.140849
+      },
+      "named": {
+        "prefill_s": 0.507,
+        "decode_s": 67.331,
+        "process_s": 68.076566
+      },
+      "llama": {
+        "prefill_s": 0.07049,
+        "decode_s": 5.0611,
+        "process_s": 6.070296
+      }
+    },
+    "870/16": {
+      "native": {
+        "prefill_s": 3.14,
+        "decode_s": 2.018,
+        "process_s": 5.400003
+      },
+      "named": {
+        "prefill_s": 3.14,
+        "decode_s": 2.011,
+        "process_s": 5.392948
+      },
+      "llama": {
+        "prefill_s": 0.67584,
+        "decode_s": 0.1557,
+        "process_s": 1.676319
+      }
+    },
+    "870/128": {
+      "native": {
+        "prefill_s": 3.14,
+        "decode_s": 16.644,
+        "process_s": 20.015884
+      },
+      "named": {
+        "prefill_s": 3.14,
+        "decode_s": 16.67,
+        "process_s": 20.039952
+      },
+      "llama": {
+        "prefill_s": 0.67956,
+        "decode_s": 1.29838,
+        "process_s": 2.830784
+      }
+    },
+    "870/512": {
+      "native": {
+        "prefill_s": 3.132,
+        "decode_s": 66.766,
+        "process_s": 70.138258
+      },
+      "named": {
+        "prefill_s": 3.133,
+        "decode_s": 65.1,
+        "process_s": 68.489338
+      },
+      "llama": {
+        "prefill_s": 0.67399,
+        "decode_s": 5.29136,
+        "process_s": 6.888315
+      }
+    },
+    "3750/16": {
+      "native": {
+        "prefill_s": 15.566,
+        "decode_s": 2.074,
+        "process_s": 17.910873
+      },
+      "named": {
+        "prefill_s": 15.554,
+        "decode_s": 2.078,
+        "process_s": 17.892337
+      },
+      "llama": {
+        "prefill_s": 2.95258,
+        "decode_s": 0.16346,
+        "process_s": 3.956827
+      }
+    },
+    "3750/128": {
+      "native": {
+        "prefill_s": 15.6,
+        "decode_s": 16.843,
+        "process_s": 32.675386
+      },
+      "named": {
+        "prefill_s": 15.575,
+        "decode_s": 16.878,
+        "process_s": 32.705994
+      },
+      "llama": {
+        "prefill_s": 2.95037,
+        "decode_s": 1.36512,
+        "process_s": 5.218163
+      }
+    }
+  }
+}

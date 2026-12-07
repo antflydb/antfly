@@ -1,0 +1,39 @@
+{
+  "host": "Glowworm",
+  "method": "Transformers CUDA BF16 vision tower with native CUDA probability kernels substituted at every attention call. Input is the invoice PNG or four decoded color frames in the specified order. At each layer, the published BF16 probabilities and value product were checked on every valid query against upstream eager attention. Candidate outputs feed the next layer. Final vision outputs were compared to a separate unmodified tower call. This check excludes the packaged CLI and the language decoder.",
+  "cases": {
+    "forward": {
+      "final_shape": [
+        256,
+        1152
+      ],
+      "final_dtype": "torch.bfloat16",
+      "final_equal": true,
+      "layer_count": 27,
+      "probability_words": 627056640,
+      "mixed_words": 71663616
+    },
+    "reverse": {
+      "final_shape": [
+        256,
+        1152
+      ],
+      "final_dtype": "torch.bfloat16",
+      "final_equal": true,
+      "layer_count": 27,
+      "probability_words": 627056640,
+      "mixed_words": 71663616
+    },
+    "invoice": {
+      "final_shape": [
+        270,
+        1152
+      ],
+      "final_dtype": "torch.bfloat16",
+      "final_equal": true,
+      "layer_count": 27,
+      "probability_words": 2645395200,
+      "mixed_words": 75582720
+    }
+  }
+}

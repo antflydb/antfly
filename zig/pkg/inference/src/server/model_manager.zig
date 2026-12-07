@@ -170,6 +170,16 @@ test "Qwen3-VL projectors are paired only with Qwen3-VL decoders" {
     try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_image, qwen));
 }
 
+test "DiffusionGemma GGUF and config architectures accept the vision projector" {
+    for ([_][]const u8{ "diffusion-gemma", "diffusion_gemma" }) |name| {
+        const decoder = ProjectorDecoderContract{ .family = backend_compatibility.projectorDecoderFamilyForArchitecture(name) };
+        try std.testing.expect(projectorMatchesDecoder(.clip_gemma4_image, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_audio, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_gemma4_image_audio, decoder));
+        try std.testing.expect(!projectorMatchesDecoder(.clip_qwen3vl_image, decoder));
+    }
+}
+
 const validateNativeCompanionsForBackend = backend_compatibility.validateNativeCompanionsForBackend;
 
 const validateClipclapBundleForBackend = backend_compatibility.validateClipclapBundleForBackend;
@@ -9153,6 +9163,38 @@ test "native compatibility rejects unsupported companion GGUF tensor types" {
     )).?;
     try std.testing.expectEqual(model_compatibility.Level.incompatible, summary.level);
     try std.testing.expectEqual(model_compatibility.Code.unsupported_tensor_type, summary.code);
+}
+
+test "DiffusionGemma vision admission checks the GGUF backbone width" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTinyProjectorGgufForModelManagerTest(tmp.dir, a, "mmproj.gguf", .gemma4_image);
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var man = manifest_mod.ModelManifest{
+        .allocator = a,
+        .model_type = .generator,
+        .config_model_arch = try a.dupe(u8, "diffusion-gemma"),
+        .gguf_path = try std.fs.path.join(a, &.{ root, "model.gguf" }),
+        .gguf_projector_path = try std.fs.path.join(a, &.{ root, "mmproj.gguf" }),
+    };
+    defer man.deinit();
+    for ([_]backends.BackendType{ .native, .wasm, .pjrt }) |backend| {
+        try std.testing.expect(backend_compatibility.artifactCandidateForBackend(man, backend) == null);
+    }
+    for ([_]u32{ 4, 8, 0 }) |width| {
+        try writeTinyGgufForModelManagerTest(tmp.dir, a, "model.gguf", &.{
+            .{ .key = "general.architecture", .value = .{ .string = "diffusion-gemma" } },
+            .{ .key = "diffusion-gemma.embedding_length", .value = .{ .u32 = width } },
+        }, .{ .known = .F32 });
+        for ([_]backends.BackendType{ .metal, .cuda }) |backend| {
+            const summary = (try compatibilitySummaryForBackend(a, root, &man, backend)).?;
+            try std.testing.expectEqual(if (width == 4) model_compatibility.Level.compatible else .incompatible, summary.level);
+            if (width == 8) try std.testing.expectEqual(model_compatibility.Code.missing_required_tensor, summary.code);
+            if (width == 0) try std.testing.expectEqual(model_compatibility.Code.artifact_unreadable, summary.code);
+        }
+    }
 }
 
 test "published Gemma 4 E2B decoder and projector pass native admission when configured" {

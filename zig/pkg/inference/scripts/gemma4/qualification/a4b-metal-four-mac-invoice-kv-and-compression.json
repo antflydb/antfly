@@ -1,0 +1,190 @@
+{
+  "fixture": "invoice",
+  "binary_sha256": "bb87b251077ef1634634ed2db3fb155fb7516b60f6d3a755f50ce799ebde1e61",
+  "workers": [
+    "Spiderbeetle",
+    "local",
+    "Stinkbug",
+    "Wolfspider"
+  ],
+  "layer_counts": [
+    1,
+    1,
+    1,
+    27
+  ],
+  "route_to_wolfspider": "Glowworm SSH jump",
+  "local_streamed_mib": 3072,
+  "token_ids": [
+    818,
+    43189,
+    1548,
+    563,
+    236743,
+    236770,
+    236778,
+    236800,
+    236812,
+    236810,
+    236761
+  ],
+  "text": "The invoice number is 12345.",
+  "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+  "media_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+  "prompt_sha256_le_i32": "29bd4beab5b8f50989e94a435a871123dc9ec0ea159888da9ca2df16f75f8315",
+  "device": {
+    "control": {
+      "prefill_seconds": 10.206944708996161,
+      "decode_seconds": 2.8633498750059516,
+      "decode_through_last_output_seconds": 2.6845394160045544,
+      "last_output_to_terminal_seconds": 0.17881045900139725,
+      "verify_through_worker_exit_seconds": 30.73200037499919,
+      "raw_prefill_payload_bytes_by_hop": [
+        3311616,
+        3311616,
+        3311616
+      ],
+      "wire_prefill_payload_bytes_by_hop": [
+        3311616,
+        3311616,
+        3311616
+      ],
+      "worker_compute_readback_ns": {
+        "prefill": [
+          455131000,
+          343097000,
+          227561000,
+          1303688000
+        ],
+        "decode": [
+          196491000,
+          169655000,
+          259529000,
+          1071371000
+        ]
+      },
+      "timing_sha256": "ac33a83f2979d81bfd50db7f8b420b876024926edd7e2d77d2b5388ff094ce55"
+    },
+    "device": {
+      "prefill_seconds": 6.318921375001082,
+      "decode_seconds": 3.3276415420041303,
+      "decode_through_last_output_seconds": 2.889338749999297,
+      "last_output_to_terminal_seconds": 0.43830279200483346,
+      "verify_through_worker_exit_seconds": 25.87996933300019,
+      "raw_prefill_payload_bytes_by_hop": [
+        3311616,
+        3311616,
+        3311616
+      ],
+      "wire_prefill_payload_bytes_by_hop": [
+        3311616,
+        3311616,
+        3311616
+      ],
+      "worker_compute_readback_ns": {
+        "prefill": [
+          439640000,
+          343671000,
+          214922000,
+          1103189000
+        ],
+        "decode": [
+          214771000,
+          119953000,
+          259309000,
+          989764000
+        ]
+      },
+      "timing_sha256": "5e3e8f0b1d6892aba52ff28c1ace82f1b2f45bc285097b41f48fe7dcdd218644"
+    }
+  },
+  "compression_worker_probe": [
+    {
+      "mode": "GEN1",
+      "returncode": 1,
+      "output_bytes": 3311624,
+      "valid_frame": true,
+      "last_log": "antfly inference: startup failed; see the preceding diagnostic for details (error.EndOfStream)"
+    },
+    {
+      "mode": "GEZ1",
+      "returncode": 1,
+      "output_bytes": 0,
+      "valid_frame": false,
+      "last_log": "antfly inference: invalid command-line value; run with --help (error.InvalidArguments)"
+    },
+    {
+      "mode": "RUNZ",
+      "returncode": 1,
+      "output_bytes": 2588330,
+      "valid_frame": true,
+      "last_log": "antfly inference: startup failed; see the preceding diagnostic for details (error.EndOfStream)"
+    }
+  ],
+  "compression_worker_probe_scope": "One 294-row synthetic activation frame on stage 1 with the invoice descriptor. Stdin closes after that frame.",
+  "fixed_length_compression": {
+    "control": {
+      "prefill_seconds": 7.01181691599777,
+      "decode_seconds": 2.715056333996472,
+      "verify_through_worker_exit_seconds": 25.988758999999845,
+      "compress_prefill": false,
+      "prefill_payload_bytes_per_link": [
+        3311616,
+        3311616,
+        3311616
+      ],
+      "timing_sha256": "c2ee11969b278411865a636ada0edd3ad61e7bc5b4c43caeb7666e12a1f3d167"
+    },
+    "compressed": {
+      "prefill_seconds": 15.101936833001673,
+      "decode_seconds": 3.6560619169977144,
+      "verify_through_worker_exit_seconds": 36.24897999999666,
+      "compress_prefill": true,
+      "prefill_payload_bytes_per_link": [
+        2811685,
+        2846295,
+        2873064
+      ],
+      "timing_sha256": "1caf51fea036d1e51c3ee0cd45f96c984642abe9ab766d9c95ce82029f5e5592"
+    }
+  },
+  "repaired_worker_roundtrip": {
+    "host": "Stinkbug",
+    "package_sha256": "96eae4af93c5c2125649f3922bccf9fc0e4e69fb694231d6cc47bb99d2784d14",
+    "scope": "One intermediate layer, forwarded invoice prompt descriptor, 294 rows of 2816 little-endian float32 values set to 0.125. One output token cap terminates the stage after prefill. The compressed modes received encoded input and their responses were independently inflated and unshuffled before hashing. Output byte counts include the 8-byte stage frame header.",
+    "modes": [
+      {
+        "mode": "GEN1",
+        "returncode": 0,
+        "output_bytes": 3311624,
+        "input_payload_bytes": 3311616,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      },
+      {
+        "mode": "GEZ1",
+        "returncode": 0,
+        "output_bytes": 2803962,
+        "input_payload_bytes": 2485948,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      },
+      {
+        "mode": "RUNZ",
+        "returncode": 0,
+        "output_bytes": 2803962,
+        "input_payload_bytes": 2485948,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      },
+      {
+        "mode": "GEZF",
+        "returncode": 0,
+        "output_bytes": 2803962,
+        "input_payload_bytes": 2485948,
+        "valid_frame": true,
+        "activation_sha256": "0199834b00dc73399e6d4909fbccce8f328bdd2bf130d74e066aa5c65d0d4b37"
+      }
+    ]
+  }
+}

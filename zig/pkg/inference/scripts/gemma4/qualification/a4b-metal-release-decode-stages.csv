@@ -1,0 +1,5 @@
+host,fixture,output_tokens,sampled_frames,gpu_ns,attention_ns,ffn_ns,tail_ns,embedding_ns,other_ns
+stinkbug,image,512,8,102344789,35645099,52671785,13986249,41656,0
+stinkbug,video,512,8,101471290,34349762,52962654,14117482,41392,0
+wolfspider,image,512,8,94284873,31823940,48712529,13709743,38661,0
+wolfspider,video,512,8,91780495,30073430,47978955,13689889,38221,0

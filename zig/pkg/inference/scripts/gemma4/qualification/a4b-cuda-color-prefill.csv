@@ -1,0 +1,13 @@
+case,prefill_ms,media_ms,wall_s,first_difference,answer,correct
+red-yellow-green-blue-0-0,808,939,6.184039875864983,,"Red, yellow, green, blue",True
+red-yellow-green-blue-0-1,671,865,5.987204416189343,,"Red, yellow, green, blue",True
+red-yellow-green-blue-1-1,683,926,6.0153311039321125,,"Red, yellow, green, blue",True
+red-yellow-green-blue-1-0,811,888,5.789308276958764,,"Red, yellow, green, blue",True
+red-yellow-green-blue-2-0,808,899,5.982071967096999,,"Red, yellow, green, blue",True
+red-yellow-green-blue-2-1,676,916,5.715342316078022,,"Red, yellow, green, blue",True
+blue-green-yellow-red-0-0,807,913,6.009946291102096,,"Blue, green, yellow, red",True
+blue-green-yellow-red-0-1,675,903,5.889914275845513,2,"Blue, Green, Yellow, Red",True
+blue-green-yellow-red-1-1,666,870,5.740046206861734,2,"Blue, Green, Yellow, Red",True
+blue-green-yellow-red-1-0,805,863,5.936836792854592,,"Blue, green, yellow, red",True
+blue-green-yellow-red-2-0,801,890,5.749228413915262,,"Blue, green, yellow, red",True
+blue-green-yellow-red-2-1,683,914,5.950313430977985,2,"Blue, Green, Yellow, Red",True

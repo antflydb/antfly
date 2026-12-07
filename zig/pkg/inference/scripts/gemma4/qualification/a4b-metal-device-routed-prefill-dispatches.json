@@ -1,0 +1,169 @@
+{
+  "source": "3ce38ce9ea",
+  "host": "Wolfspider",
+  "prompt_tokens": 3750,
+  "output_tokens": 512,
+  "arm": "device routing",
+  "first_decode_buffer": 751,
+  "scope": "Sampled single-dispatch encoders before first single-token decode. Includes prompt logits. Sorted by GPU start time.",
+  "trace_calibration": [
+    1649818958138583,
+    1649818958138583,
+    1649830150787083,
+    1649830150787083,
+    125,
+    3
+  ],
+  "kernels": [
+    {
+      "kernel": "termite_q4_0_linear_mm_sg_aligned",
+      "encoders": 615,
+      "gpu_ms": 905.473841
+    },
+    {
+      "kernel": "q4_0_f32_routed_projection_32x64",
+      "encoders": 300,
+      "gpu_ms": 753.229171
+    },
+    {
+      "kernel": "termite_q4_0_pair_linear",
+      "encoders": 125,
+      "gpu_ms": 667.818798
+    },
+    {
+      "kernel": "q4_0_f32_grouped_projection_32x64",
+      "encoders": 150,
+      "gpu_ms": 373.141127
+    },
+    {
+      "kernel": "antfly_paged_attention_prefill_flash_generated_msl_v1",
+      "encoders": 125,
+      "gpu_ms": 339.7815
+    },
+    {
+      "kernel": "antfly_paged_attention_prefill_flash_hd512_generated_msl_v1",
+      "encoders": 25,
+      "gpu_ms": 267.694374
+    },
+    {
+      "kernel": "termite_apply_rms_norm_rows",
+      "encoders": 1205,
+      "gpu_ms": 252.618095
+    },
+    {
+      "kernel": "termite_apply_linear_multi_row_tiled32_m16_f32",
+      "encoders": 150,
+      "gpu_ms": 57.991841
+    },
+    {
+      "kernel": "termite_q4_0_linear_mm_sg_aligned_tail",
+      "encoders": 155,
+      "gpu_ms": 56.522742
+    },
+    {
+      "kernel": "q4_0_routed_short_pair",
+      "encoders": 140,
+      "gpu_ms": 43.546251
+    },
+    {
+      "kernel": "termite_apply_head_rms_rope",
+      "encoders": 300,
+      "gpu_ms": 42.601164
+    },
+    {
+      "kernel": "termite_apply_multiply_1x",
+      "encoders": 150,
+      "gpu_ms": 36.970912
+    },
+    {
+      "kernel": "termite_apply_activation_1x",
+      "encoders": 150,
+      "gpu_ms": 35.52388
+    },
+    {
+      "kernel": "q4_0_routed_short_projection",
+      "encoders": 140,
+      "gpu_ms": 32.503002
+    },
+    {
+      "kernel": "termite_moe_scatter_add",
+      "encoders": 150,
+      "gpu_ms": 29.050626
+    },
+    {
+      "kernel": "termite_apply_add_1x",
+      "encoders": 300,
+      "gpu_ms": 15.439373
+    },
+    {
+      "kernel": "termite_q4_0_linear_mm_sg",
+      "encoders": 5,
+      "gpu_ms": 10.771374
+    },
+    {
+      "kernel": "termite_apply_rms_norm_add_scale_rows",
+      "encoders": 150,
+      "gpu_ms": 8.474587
+    },
+    {
+      "kernel": "termite_paged_f16_kv_seed",
+      "encoders": 150,
+      "gpu_ms": 4.864452
+    },
+    {
+      "kernel": "termite_apply_activation_multiply_1x",
+      "encoders": 150,
+      "gpu_ms": 4.36691
+    },
+    {
+      "kernel": "termite_moe_route_select_tg_register",
+      "encoders": 150,
+      "gpu_ms": 3.775966
+    },
+    {
+      "kernel": "termite_apply_scale_1x",
+      "encoders": 155,
+      "gpu_ms": 3.641537
+    },
+    {
+      "kernel": "write_q4_projection_directory",
+      "encoders": 150,
+      "gpu_ms": 2.152371
+    },
+    {
+      "kernel": "termite_q6_k_linear_1x_reduce_nbodd_nr4_nsg1",
+      "encoders": 1,
+      "gpu_ms": 1.76525
+    },
+    {
+      "kernel": "compact_expert_runs",
+      "encoders": 150,
+      "gpu_ms": 1.632459
+    },
+    {
+      "kernel": "prepare_eight_route_scatter",
+      "encoders": 150,
+      "gpu_ms": 1.068746
+    },
+    {
+      "kernel": "index_expert_routes",
+      "encoders": 150,
+      "gpu_ms": 0.939095
+    },
+    {
+      "kernel": "scatter_sorted_routes",
+      "encoders": 150,
+      "gpu_ms": 0.42183
+    },
+    {
+      "kernel": "swap_q4_projection_dimensions",
+      "encoders": 150,
+      "gpu_ms": 0.40758
+    },
+    {
+      "kernel": "termite_q6_k_get_rows",
+      "encoders": 5,
+      "gpu_ms": 0.247082
+    }
+  ]
+}

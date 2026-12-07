@@ -1,0 +1,15 @@
+trial,event,count,bytes,sum_event_ms
+compact,host_to_device,18760,59333588096,14705.841
+compact,device_to_host,4597,2169116672,1298.607
+compact,cuMemAlloc_v2,739,,2783.342
+compact,cuMemFree_v2,739,,784.423
+compact,cuMemcpyDtoHAsync_v2,4597,,2199.188
+compact,cuMemcpyHtoDAsync_v2,18760,,29160.687
+compact,cuStreamSynchronize,18686,,39224.749
+resident_two_phase,host_to_device,1250,51051005696,6697.611
+resident_two_phase,device_to_host,182,1988667392,87.772
+resident_two_phase,cuMemAlloc_v2,780,,3174.057
+resident_two_phase,cuMemFree_v2,780,,718.454
+resident_two_phase,cuMemcpyDtoHAsync_v2,182,,1748.206
+resident_two_phase,cuMemcpyHtoDAsync_v2,1250,,21088.345
+resident_two_phase,cuStreamSynchronize,634,,726.97

@@ -1,0 +1,36 @@
+clip,engine,returned_tokens,first_end_turn,first_eos,finish_reason,expanded_ids,prompt_i64le_sha256,returned_sha256,primary_answer_sha256,fixed_length_prefix,decode_ms,process_s,answer_words,answer
+distinct,ordered,226,,,stop,1747,706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3,0e4a474cde0b9ea32357471def9ba5d6dc7aa8749f3e921f32d63029a36a4a2d,5a7aec0d50f544230c89394a8a9f916e650210e3970646fcaf198d00756eff8e,226,4112,16.68091,146,"This video is a 23-second animation featuring a background of vertical color stripes (red, green, yellow, blue, magenta, and cyan). 
+
+A diagonal rainbow-colored line moves across the screen from the top-left to the bottom-right. As the line moves, it interacts with several other elements:
+
+*   **A grid of small squares:** A pattern of small blue and cyan squares appears in the magenta and cyan sections.
+*   **A trail of dots:** A series of small dots (in various colors like magenta, blue, and cyan) moves in a curved or zig-zagging pattern across the right side of the screen.
+*   **A timer and counter:** In the top-left corner, there is a digital timer (counting up from 00:00:00.000 to 00:00:23.000) and a numerical counter that increases as the video progresses.
+
+The overall effect is a colorful, abstract, and rhythmic motion typical of early computer graphics or ""demoscene"" style animations."
+distinct,split,215,,,stop,1747,706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3,b7b12e63494129c48b0a66657eaae7fe1af8bb4f471251ff14c6901cba98e578,cf352752799d42ffa3606ac6b6c920482458449e68c5b0c37305994c0eedfcf7,215,2853,16.60895,137,"This video is a 23-second animation featuring a background of vertical color stripes (red, green, yellow, blue, magenta, and cyan). 
+
+A diagonal rainbow-colored line moves across the screen from the top-left to the bottom-right. As the line moves, it interacts with several other elements:
+
+*   **A grid of small squares:** A pattern of small blue and cyan squares appears and disappears in the magenta and cyan sections.
+*   **A trail of dots:** A series of small dots (in various colors like magenta, blue, and orange) moves in a curved or zig-zagging path across the background.
+*   **A timer and counter:** In the top-left corner, there is a digital timer (counting up from 00:00:00.000 to 00:00:23.000) and a numerical counter that increases as the video progresses.
+
+The overall effect is a rhythmic, abstract motion graphic with high-contrast colors."
+distinct,pinned,191,190,,end_of_generation,1747,706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3,9c8740551bb203a1bd547fb79eb7fe9402c78a9dab90c70d8a0e7a85dfa26d8e,0dd3520106f0306a9a21362dcf890f453b716f432a6eaada067fca1092a5e189,190,2683.137,12.59142,151,"This video is a repetitive, abstract animation featuring a series of colorful vertical stripes (red, green, yellow, blue, magenta, and cyan) as a background.
+
+A thick, rainbow-colored line moves across the screen in a jagged, geometric pattern, bouncing off the edges of the frame. As the line moves, it leaves behind a trail of small, square particles in various colors.
+
+In the background, there are several other elements:
+*   A gray rectangle or cross shape that appears and disappears in different positions.
+*   A grid of small, blue squares that shifts or changes pattern.
+*   A series of small, colored dots that follow a path similar to the main rainbow line.
+
+The video is accompanied by a timer in the top left corner and a counter in the top right, both of which increase steadily as the animation progresses. The overall effect is a rhythmic, psychedelic, and highly stylized visual loop."
+repeat,pinned,59,58,,end_of_generation,1747,706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3,6623e2ca5720a883ce9da04506c4f24f4ba096fb27d69d481a70b57554781258,12fb3a8d0d5fefb72bc5ad624589a031e7169fe0af86a8c2deae68b22568adc0,,818.641,8.00606,53,"The video shows a black and white geometric pattern of diagonal stripes. The stripes are made of small squares, and they appear to be moving or shifting in a way that creates an optical illusion. The pattern is constant throughout the video, but the movement of the stripes creates a sense of motion."
+repeat,split,121,,,stop,1747,706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3,c1311f95c400089afc7a49b6c30af1488e684d24345f4efb9c2a852339f2d507,426f760e2cf6c1f70687b2caa72d662b6621e3723f6ca2e43f0f76dbadb64a7c,,1637,6.91036,98,"This video is a visual illusion known as a ""scintillating"" or ""peripheral drift"" illusion.
+
+It consists of a repeating pattern of black and white diagonal steps. While the image itself is static, the high-contrast, repetitive pattern is designed to trick the human eye and brain. As your eyes move across the screen or even when you try to focus on a single point, the edges of the shapes appear to shift, flicker, or move in a rhythmic, undulating motion. This effect is caused by the way our visual system processes high-contrast edges and motion in our peripheral vision."
+repeat,ordered,119,,,stop,1747,706c15898ef02c2764a517170660ac5a759fe3f575274f474efff10fe0f7fdc3,52d9812bab1844be7f1182bff6c02363c2219c88f4df8ca435cc3e77d96c327d,89f061165c56c915d3cc694fac4418681a770cb9c000958bcc3bd3cd7d7799f7,,2167,10.83025,96,"This video is a visual illusion known as a ""scintillating"" or ""peripheral drift"" illusion.
+
+It consists of a repeating pattern of black and white diagonal steps. While the image itself is static, the high-contrast, repetitive pattern is designed to trick the human eye and brain. As you watch, you will likely perceive the pattern as appearing to move, shimmer, or vibrate, even though the image is not actually changing. This effect is caused by how our eyes process the high-contrast edges and the way our brain interprets the motion of the pattern in our peripheral vision."

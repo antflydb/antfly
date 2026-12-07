@@ -1,0 +1,30 @@
+[
+  {
+    "arm": "default",
+    "case": "long",
+    "fresh": 445.216722216,
+    "loaded": 437.306529009,
+    "first": 212.706555878,
+    "passes": 36,
+    "matched_ids": 31,
+    "blocks": 2,
+    "output_tokens": 512,
+    "peak_rss": 5928103936,
+    "peak_cuda": 14684079344,
+    "storage_read_bytes": 131072
+  },
+  {
+    "arm": "default",
+    "case": "long",
+    "fresh": 444.901701116,
+    "loaded": 437.528064582,
+    "first": 212.45241926,
+    "passes": 36,
+    "matched_ids": 31,
+    "blocks": 2,
+    "output_tokens": 512,
+    "peak_rss": 5928013824,
+    "peak_cuda": 14684079344,
+    "storage_read_bytes": 552960
+  }
+]

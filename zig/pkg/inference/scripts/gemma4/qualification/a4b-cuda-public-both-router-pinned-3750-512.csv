@@ -1,0 +1,7 @@
+output_tokens,rep,engine,wall_s,load_ms,prefill_ms,decode_ms,source_load_ms,samples,int32le_sha256
+512,0,both-router,12.27744,3344,1073,7230,1318.229,94,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+512,0,llama,11.89838,,1217.88,7339.42,,89,
+512,1,llama,11.78063,,1213.31,7357.56,,87,
+512,1,both-router,12.23051,3306,1083,7225,1328.553,95,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+512,2,both-router,12.23599,3283,1080,7243,1331.657,93,a485a08bacffbb5d4132dafabd00b05cd4ac2b22d832cbed450bde2fe68b6bdf
+512,2,llama,11.48287,,1219.85,7352.70,,87,

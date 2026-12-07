@@ -25,3 +25,16 @@ pub fn version() []const u8 {
     const pointer = antfly_build_info_version(&length);
     return pointer[0..length];
 }
+
+/// Metal uses the main bundle identity for its on-disk shader cache. Embed
+/// the identity in standalone macOS executables so it survives CLI renames.
+pub fn embedMacosBundleIdentity(comptime identifier: []const u8) void {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos or builtin.is_test) return;
+    const Info = struct {
+        const plist linksection("__TEXT,__info_plist,regular,no_dead_strip") = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>" ++
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>" ++
+            identifier ++ "</string></dict></plist>").*;
+    };
+    @export(&Info.plist, .{ .name = "antfly_macos_bundle_info" });
+}

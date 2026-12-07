@@ -32,5 +32,11 @@ zig/pkg/grepaf/bench/results/** linguist-generated=true
 # Preserve quoted CRLFs and record endings in the CSV ingestion fixture.
 zig/lib/documents/src/testdata/inventory.csv -text whitespace=cr-at-eol
 
+# Qualification captures retain CSV record endings and exact model output.
+zig/pkg/inference/scripts/gemma4/qualification/*.csv -text whitespace=cr-at-eol
+zig/pkg/inference/scripts/gemma4/qualification/a4b-cuda-video-natural-stop.csv -text whitespace=cr-at-eol,-blank-at-eol
+# Standalone unified diffs carry a space on blank context lines.
+zig/pkg/inference/scripts/gemma4/qualification/*.patch whitespace=-blank-at-eol,-blank-at-eof
+
 # Keep the pinned NVRTC image byte-identical to its qualification digest.
 zig/pkg/inference/src/ops/cuda/artifacts/reduce_contiguous_rows_f32.ptx whitespace=-blank-at-eof

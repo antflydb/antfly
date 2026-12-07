@@ -1,0 +1,834 @@
+{
+  "source_revision": "a3b43fe7af",
+  "device": "Apple M4 Max",
+  "backend": "metal",
+  "setting": "ANTFLY_INFERENCE_METAL_VIDEO_REUSE_BATCHES",
+  "focused_binary_sha256": "4984a6888602f3f9752c9fb93f2d8eb7e7fcb46e5f282486e6fdf6e27a1fb433",
+  "projector_sha256": "a359953a076b877db30c31dbbb4c6d93b4a6e017ee5db5784247e4d4c0dd4f3b",
+  "projection_timing_scope": "Encoded video bytes to full projected FP32 CPU readback; one request per process",
+  "cases": {
+    "repeat": {
+      "clip_sha256": "8796391887e6baa100b8dbcf98f2e972f494abf10998992da6d71696b2751598",
+      "projection": {
+        "sha256": "5b13b39a5fcb8fceefee5d543ce2141cb19e0b469d64bb054d5bc68a4da15653",
+        "hidden": 2816,
+        "rows": 1512,
+        "frames": 24,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000,
+          4000000,
+          5000000,
+          6000000,
+          7000000,
+          8000000,
+          9000000,
+          10000000,
+          11000000,
+          12000000,
+          13000000,
+          14000000,
+          15000000,
+          16000000,
+          17000000,
+          18000000,
+          19000000,
+          20000000,
+          21000000,
+          22000000,
+          23000000
+        ],
+        "rows_per_frame": [
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 7364671000,
+          "footprint": 2760985000
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1174905000,
+          "footprint": 2646149496
+        },
+        {
+          "rep": 1,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1157754000,
+          "footprint": 2646247824
+        },
+        {
+          "rep": 1,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 5008336000,
+          "footprint": 2761181608
+        },
+        {
+          "rep": 2,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4896563000,
+          "footprint": 2753202576
+        },
+        {
+          "rep": 2,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1136542000,
+          "footprint": 2646165880
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 5.008336,
+        "reuse": 1.157754
+      }
+    },
+    "distinct": {
+      "clip_sha256": "50fcfa15492a47dc4938b5f2fab84abcb4e7f7fa262c7fda9d41097f98657d55",
+      "projection": {
+        "sha256": "c6d92de14a60704f163c351cecb98956835a4e4658b4dd51cfec0b0ba3ea211e",
+        "hidden": 2816,
+        "rows": 1512,
+        "frames": 24,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000,
+          4000000,
+          5000000,
+          6000000,
+          7000000,
+          8000000,
+          9000000,
+          10000000,
+          11000000,
+          12000000,
+          13000000,
+          14000000,
+          15000000,
+          16000000,
+          17000000,
+          18000000,
+          19000000,
+          20000000,
+          21000000,
+          22000000,
+          23000000
+        ],
+        "rows_per_frame": [
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63,
+          63
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4997745000,
+          "footprint": 2782988736
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4927919000,
+          "footprint": 2772306320
+        },
+        {
+          "rep": 1,
+          "reuse": true,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4913404000,
+          "footprint": 2715355560
+        },
+        {
+          "rep": 1,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4962528000,
+          "footprint": 2734623144
+        },
+        {
+          "rep": 2,
+          "reuse": false,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4909803000,
+          "footprint": 2772470160
+        },
+        {
+          "rep": 2,
+          "reuse": true,
+          "batches": 6,
+          "max_batch": 4,
+          "ns": 4957061000,
+          "footprint": 2715142544
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 4.962528,
+        "reuse": 4.927919
+      }
+    },
+    "forward": {
+      "clip_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+      "projection": {
+        "sha256": "3fc0804089508466d1a2750ac7cafd71e588f5e29527d31afe2ee7ad79983278",
+        "hidden": 2816,
+        "rows": 256,
+        "frames": 4,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000
+        ],
+        "rows_per_frame": [
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1093068000,
+          "footprint": 2614577480
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1101514000,
+          "footprint": 2614528376
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 1.093068,
+        "reuse": 1.101514
+      }
+    },
+    "reverse": {
+      "clip_sha256": "7740771e7d206bb3a268ad71b9d48ead7d94f92a4c441373d47e5e577c8946cf",
+      "projection": {
+        "sha256": "5dba299085fd7ba4b2802a6e7ac9b877e47b197df52ffa9b2c0d953f9d29f7a8",
+        "hidden": 2816,
+        "rows": 256,
+        "frames": 4,
+        "timestamps_us": [
+          0,
+          1000000,
+          2000000,
+          3000000
+        ],
+        "rows_per_frame": [
+          64,
+          64,
+          64,
+          64
+        ]
+      },
+      "trials": [
+        {
+          "rep": 0,
+          "reuse": false,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1091155000,
+          "footprint": 2614724960
+        },
+        {
+          "rep": 0,
+          "reuse": true,
+          "batches": 1,
+          "max_batch": 4,
+          "ns": 1093674000,
+          "footprint": 2614544760
+        }
+      ],
+      "median_seconds": {
+        "ordinary": 1.091155,
+        "reuse": 1.093674
+      }
+    }
+  },
+  "standalone_generator_sha256": "ee8cc844e6f3a2d9a80e226ea50138ab04cb0ed49eefd49a288fa54ada85cda9",
+  "generator_trials": {
+    "repeat": {
+      "answer": "The video is a repetitive, high-contrast optical illusion. It consists of a",
+      "output_ids": [
+        818,
+        2948,
+        563,
+        496,
+        58148,
+        236764,
+        1494,
+        236772,
+        60819,
+        14285,
+        48526,
+        236761,
+        1030,
+        10594,
+        529,
+        496
+      ],
+      "template_prompt_ids": [
+        2,
+        105,
+        2364,
+        107,
+        258884,
+        54234,
+        1144,
+        9439,
+        528,
+        672,
+        2948,
+        236761,
+        106,
+        107,
+        105,
+        4368,
+        107,
+        100,
+        45518,
+        107,
+        101
+      ],
+      "finish_reason": "length",
+      "trials": [
+        {
+          "reuse": false,
+          "rep": 0,
+          "wall_s": 23.890147459,
+          "timing_ms": {
+            "load_model": 4823,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 18788,
+            "total": 23612,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 7150,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 11417,
+            "decode_inner": 221,
+            "text_decode_inner": 0,
+            "total_inner": 18788
+          },
+          "admission_retries": 0
+        },
+        {
+          "reuse": true,
+          "rep": 0,
+          "wall_s": 9.000420083999998,
+          "timing_ms": {
+            "load_model": 213,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 8498,
+            "total": 8712,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 1225,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7054,
+            "decode_inner": 219,
+            "text_decode_inner": 0,
+            "total_inner": 8498
+          },
+          "admission_retries": 0
+        },
+        {
+          "reuse": true,
+          "rep": 1,
+          "wall_s": 9.380892582999998,
+          "timing_ms": {
+            "load_model": 228,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 8848,
+            "total": 9077,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 1485,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7140,
+            "decode_inner": 223,
+            "text_decode_inner": 0,
+            "total_inner": 8848
+          },
+          "admission_retries": 2
+        },
+        {
+          "reuse": false,
+          "rep": 1,
+          "wall_s": 13.162173707999997,
+          "timing_ms": {
+            "load_model": 224,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 12637,
+            "total": 12863,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 5193,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7225,
+            "decode_inner": 219,
+            "text_decode_inner": 0,
+            "total_inner": 12637
+          },
+          "admission_retries": 2
+        },
+        {
+          "reuse": false,
+          "rep": 2,
+          "wall_s": 13.104471417,
+          "timing_ms": {
+            "load_model": 229,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 12538,
+            "total": 12767,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 5087,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7229,
+            "decode_inner": 221,
+            "text_decode_inner": 0,
+            "total_inner": 12537
+          },
+          "admission_retries": 1
+        },
+        {
+          "reuse": true,
+          "rep": 2,
+          "wall_s": 9.293724874999995,
+          "timing_ms": {
+            "load_model": 216,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 8761,
+            "total": 8978,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 1302,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7239,
+            "decode_inner": 220,
+            "text_decode_inner": 0,
+            "total_inner": 8761
+          },
+          "admission_retries": 0
+        }
+      ]
+    },
+    "distinct": {
+      "answer": "This video is a colorful, abstract animation that appears to be a digital art piece",
+      "output_ids": [
+        2094,
+        2948,
+        563,
+        496,
+        12815,
+        236764,
+        7628,
+        12328,
+        600,
+        7412,
+        531,
+        577,
+        496,
+        5177,
+        1610,
+        6347
+      ],
+      "template_prompt_ids": [
+        2,
+        105,
+        2364,
+        107,
+        258884,
+        54234,
+        1144,
+        9439,
+        528,
+        672,
+        2948,
+        236761,
+        106,
+        107,
+        105,
+        4368,
+        107,
+        100,
+        45518,
+        107,
+        101
+      ],
+      "finish_reason": "length",
+      "trials": [
+        {
+          "reuse": false,
+          "rep": 0,
+          "wall_s": 12.955067125,
+          "timing_ms": {
+            "load_model": 214,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 12422,
+            "total": 12636,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 5075,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7120,
+            "decode_inner": 227,
+            "text_decode_inner": 0,
+            "total_inner": 12422
+          },
+          "admission_retries": 0
+        },
+        {
+          "reuse": true,
+          "rep": 0,
+          "wall_s": 13.138387333000004,
+          "timing_ms": {
+            "load_model": 219,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 12659,
+            "total": 12878,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 5272,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 7166,
+            "decode_inner": 220,
+            "text_decode_inner": 0,
+            "total_inner": 12658
+          },
+          "admission_retries": 0
+        }
+      ]
+    },
+    "forward": {
+      "answer": "The colors in the order they appear are:\n1. Red\n2. Yellow\n3. Green\n4. Blue",
+      "output_ids": [
+        818,
+        7913,
+        528,
+        506,
+        1900,
+        901,
+        3196,
+        659,
+        236787,
+        107,
+        236770,
+        236761,
+        4855,
+        107,
+        236778,
+        236761,
+        24369,
+        107,
+        236800,
+        236761,
+        7086,
+        107,
+        236812,
+        236761,
+        9595
+      ],
+      "template_prompt_ids": [
+        2,
+        105,
+        2364,
+        107,
+        258884,
+        7343,
+        506,
+        7913,
+        528,
+        506,
+        1900,
+        901,
+        3196,
+        236761,
+        106,
+        107,
+        105,
+        4368,
+        107,
+        100,
+        45518,
+        107,
+        101
+      ],
+      "finish_reason": "stop",
+      "trials": [
+        {
+          "reuse": false,
+          "rep": 0,
+          "wall_s": 9.282564791,
+          "timing_ms": {
+            "load_model": 295,
+            "prompt_prep": 1,
+            "scheduler": 0,
+            "backend_setup": 1,
+            "decode_setup": 1,
+            "generate": 8644,
+            "total": 8944,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 4245,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 4067,
+            "decode_inner": 331,
+            "text_decode_inner": 1,
+            "total_inner": 8644
+          },
+          "admission_retries": 0
+        },
+        {
+          "reuse": true,
+          "rep": 0,
+          "wall_s": 3.637043708,
+          "timing_ms": {
+            "load_model": 230,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 3151,
+            "total": 3382,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 1155,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 1671,
+            "decode_inner": 325,
+            "text_decode_inner": 0,
+            "total_inner": 3151
+          },
+          "admission_retries": 1
+        }
+      ]
+    },
+    "reverse": {
+      "answer": "The colors in the order they appear are:\n1. Blue\n2. Green\n3. Yellow\n4. Red",
+      "output_ids": [
+        818,
+        7913,
+        528,
+        506,
+        1900,
+        901,
+        3196,
+        659,
+        236787,
+        107,
+        236770,
+        236761,
+        9595,
+        107,
+        236778,
+        236761,
+        7086,
+        107,
+        236800,
+        236761,
+        24369,
+        107,
+        236812,
+        236761,
+        4855
+      ],
+      "template_prompt_ids": [
+        2,
+        105,
+        2364,
+        107,
+        258884,
+        7343,
+        506,
+        7913,
+        528,
+        506,
+        1900,
+        901,
+        3196,
+        236761,
+        106,
+        107,
+        105,
+        4368,
+        107,
+        100,
+        45518,
+        107,
+        101
+      ],
+      "finish_reason": "stop",
+      "trials": [
+        {
+          "reuse": false,
+          "rep": 0,
+          "wall_s": 3.672363749999999,
+          "timing_ms": {
+            "load_model": 224,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 3148,
+            "total": 3373,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 1268,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 1549,
+            "decode_inner": 331,
+            "text_decode_inner": 0,
+            "total_inner": 3148
+          },
+          "admission_retries": 0
+        },
+        {
+          "reuse": true,
+          "rep": 0,
+          "wall_s": 5.946812792000003,
+          "timing_ms": {
+            "load_model": 248,
+            "prompt_prep": 0,
+            "scheduler": 0,
+            "backend_setup": 0,
+            "decode_setup": 0,
+            "generate": 5383,
+            "total": 5631,
+            "prompt_format_inner": 0,
+            "tokenize_inner": 0,
+            "multimodal_prepare_inner": 3406,
+            "runtime_prepare_inner": 0,
+            "prefill_inner": 1639,
+            "decode_inner": 338,
+            "text_decode_inner": 0,
+            "total_inner": 5383
+          },
+          "admission_retries": 3
+        }
+      ]
+    }
+  },
+  "generation_configuration": {
+    "backend": "metal",
+    "mode": "compiled",
+    "target": "whole-model",
+    "residency": "resident",
+    "weights": "Q4_0",
+    "a4b_memory_mib": 18432,
+    "backend_budget_mib": 24576,
+    "kv_cache": "f16",
+    "temperature": 0,
+    "ignored_eos_for_fixed_16": true,
+    "temporal_max_tokens": 64
+  },
+  "generation_notes": [
+    "The first projection control coincided with CPU compilation.",
+    "The 14500 MiB short-media budget failed A4B admission with 2048 MiB reserved for long-video KV before generation. The measured cohort used 18432 MiB throughout.",
+    "Temporary memory-pressure admission failures were retried after process exit. Recorded wall-clock samples begin at the successful attempt."
+  ]
+}

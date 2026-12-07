@@ -1,0 +1,18 @@
+info: inference_model_load backend=cuda phase=weight_upload weights=598 elapsed_ms=435
+info: cuda_a4b: dense upload complete weights=598 elapsed_ms=435
+info: cuda_a4b: resident upload start sources=60 source_mib=12251 mmap_sources=60 access=offset_sorted_sequential
+info: cuda_a4b: mapped expert weights sources=60 bytes=12846366720
+info: cuda_a4b: resident upload complete sources=60 source_mib=12251 elapsed_ms=1077
+info: cuda_a4b: packed expert prefill planes scope=down bytes=4282122240
+info: cuda_a4b: resident load complete layers=30 sources=60 source_mib=12251 workspace_mib=188 budget_mib=36864 strategy=auto workers=0 staging_mib=0 chunks=0 plan_ms=0 host_stage_worker_ms=0 h2d_wall_ms=0 finalize_ms=1077 total_ms=1087
+info: cuda_a4b: retaining clean checkpoint pages for shared-cache reloads
+info: cuda: attached 205 BF16 prefill weight mirrors (+3138 MiB device memory); ANTFLY_INFERENCE_CUDA_BERT_Q4_0_BF16_PREFILL=0 disables
+info: inference_model_load backend=cuda phase=total elapsed_ms=1867
+info: cuda_execution_capabilities cooperative=false max_active=1 max_rows=1 measured_weight_bytes=0 lazy=false training=false bert_bf16_mirrors=205 profile=gemma4
+info: selected backend cuda for /home/ajroetker/antfly/.benchmark-results/a4b/model/gemma-4-26B_q4_0-it.gguf
+budget: host=16384MiB backend=57344MiB combined=92160MiB
+info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=2048 num_heads=16 num_kv_heads=8 head_dim=256
+info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=2048 kv_seq_len=2048 query_position_offset=0 kv_position_offset=0 total_sequence_len=2048 sliding_window=1024 num_heads=16 num_kv_heads=8 head_dim=256 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=4352
+info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 batch=1 q_seq_len=2048 num_heads=16 num_kv_heads=2 head_dim=512
+info: cuda_gqa_prefill_profile: status=active profile=automatic route=prefill-flash-f16-sm89 reason=qualified-contract compute=12.1 batch=1 q_seq_len=2048 kv_seq_len=2048 query_position_offset=0 kv_position_offset=0 total_sequence_len=2048 sliding_window=0 num_heads=16 num_kv_heads=2 head_dim=512 format=2 value_format=2 block_table_present=false block_count=0 page_size_tokens=16 physical_token_capacity=4352
+error: CUDA driver call failed: CUDA_ERROR_ILLEGAL_ADDRESS (an illegal memory access was encountered)

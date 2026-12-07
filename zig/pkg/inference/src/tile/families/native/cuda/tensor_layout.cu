@@ -626,3 +626,23 @@ extern "C" __global__ void termite_pack_batched_bf16_matrices(
     }
     antfly_source_pack_bf16(input_packed, input, rows, width, input_bf16, flags, low, high);
 }
+// native-program:entry termite_gather_weighted_pairs8_bf16_f32
+extern "C" __global__ void termite_gather_weighted_pairs8_bf16_f32(
+    float* output, const float* grouped, const uint2* routes,
+    unsigned count, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const unsigned row = i / width, column = i - row * width;
+    float sum;
+    #pragma unroll
+    for (unsigned rank = 0; rank < 4; ++rank) {
+        const uint2 a = routes[row * 8 + rank];
+        const uint2 b = routes[row * 8 + rank + 4];
+        const float x = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)a.x * width + column]));
+        const float y = __bfloat162float(__float2bfloat16_rn(grouped[(size_t)b.x * width + column]));
+        const float pair = __fadd_rn(__fmul_rn(x, __uint_as_float(a.y)),
+                                    __fmul_rn(y, __uint_as_float(b.y)));
+        sum = rank == 0 ? pair : __fadd_rn(sum, pair);
+    }
+    output[i] = __bfloat162float(__float2bfloat16_rn(sum));
+}

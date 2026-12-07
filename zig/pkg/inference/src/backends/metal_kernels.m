@@ -1917,6 +1917,9 @@ typedef struct termite_metal_decode_runtime {
     // shape is admitted through the high-memory umbrella with its own rollback.
     // TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED remains the global switch.
     id<MTLComputePipelineState> attention_flash_generated_pipeline;
+    id<MTLComputePipelineState> flash_prefill_hd256_variant;
+    uint32_t flash_prefill_variant_keys;
+    uint8_t flash_prefill_variant_reported;
     // Low-memory generated flash-prefill route for Gemma4's 512-d global heads.
     // Capability-gated at dispatch and independently kill-switchable.
     id<MTLComputePipelineState> attention_flash_hd512_generated_pipeline;
@@ -2065,7 +2068,12 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> q4_0_mm_sg_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_unrolled_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_pipeline;
+    id<MTLComputePipelineState> q4_0_mm_sg_aligned_m64_pipeline;
     id<MTLComputePipelineState> q4_0_mm_sg_aligned_tail_pipeline;
+    id<MTLComputePipelineState> q4_0_grouped_projection_pipeline;
+    id<MTLComputePipelineState> routed_prefill_pipelines[10];
+    id<MTLBuffer> routed_prefill_directory;
+    unsigned routed_prefill_capture_mask;
     id<MTLComputePipelineState> q4_0_small_batch_r2_pipeline;
     id<MTLComputePipelineState> q4_0_small_batch_r4_pipeline;
     id<MTLComputePipelineState> q4_0_small_batch_r8_pipeline;
@@ -2108,6 +2116,9 @@ typedef struct termite_metal_decode_runtime {
     // without changing another model loaded in the same process.
     BOOL a4b_dag_scheduler_requested;
     BOOL a4b_dag_scheduler_enabled;
+    BOOL grouped_flash_prefill;
+    BOOL paired_q4_prefill_schedule;
+    BOOL separate_prefill_encoders;
     BOOL a4b_concurrent_hazard_requested;
     BOOL a4b_concurrent_hazard_enabled;
     BOOL a4b_concurrent_ffn_scope_active;
@@ -2402,8 +2413,13 @@ typedef struct termite_metal_decode_runtime {
     uint64_t mapped_moe_reduce_dispatches;
     uint64_t mapped_moe_broadcast_dispatches;
     uint8_t a4b_specialized_id_reported;
+    bool routed_gate_four_simdgroups;
+    bool routed_down_four_simdgroups;
+    bool resident_ordered_prefill_norm;
+    bool resident_scalar_norm_simdgroup;
     uint8_t a4b_selected_page_moe_reported;
     uint8_t a4b_route_select_tg_reported;
+    uint8_t a4b_prefill_route_select_tg_reported;
     uint8_t a4b_lm_head_nbodd_reported;
     uint8_t a4b_argmax_tg_reported;
     uint8_t a4b_route_slots_fold_valid;
@@ -4467,9 +4483,22 @@ static bool termite_metal_env_flag_truthy(const char *value) {
          strcasecmp(value, "on") == 0);
 }
 
+static _Thread_local bool antfly_metal_resident_decode_request;
+
+bool antfly_metal_set_resident_decode_request(bool enabled) {
+    const bool previous = antfly_metal_resident_decode_request;
+    antfly_metal_resident_decode_request = enabled;
+    return previous;
+}
+
+static bool termite_metal_a4b_expert_run_matmul_enabled(void) {
+    const char *override = getenv("TERMITE_METAL_ENABLE_A4B_EXPERT_RUN_MATMUL");
+    return override != NULL ? termite_metal_env_flag_enabled(override) : antfly_metal_resident_decode_request;
+}
+
 static bool termite_metal_a4b_high_memory_fast_path_enabled(void) {
-    return termite_metal_env_flag_truthy(
-               getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH")) &&
+    return (antfly_metal_resident_decode_request || termite_metal_env_flag_truthy(
+               getenv("TERMITE_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH"))) &&
         !termite_metal_env_flag_truthy(
                getenv("TERMITE_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH"));
 }
@@ -7534,8 +7563,12 @@ TERMITE_METAL_ABI_DECLARE_TAGGED(conv2d_f32)
 // Compatible entry contracts have one source owner. These macros emit the
 // original argument names, buffer slots, types and execution builtins exactly.
 #define TERMITE_MSL_ABI_QUANT_LINEAR_SCALAR(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_linear_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {"
-#define TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant termite_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
-#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant termite_metal_linear_params &p [[buffer(5)]], uint2 tid [[thread_position_in_grid]]) {"
+#define TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_ARGS(Kernel, Extra) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant termite_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]" Extra ") {"
+#define TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(Kernel) TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_ARGS(Kernel, "")
+#define TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(Kernel) TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_ARGS(Kernel, ", ushort groups [[simdgroups_per_threadgroup]]")
+#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(Kernel, Extra) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], constant termite_metal_linear_params &p [[buffer(5)]], uint2 tid [[thread_position_in_grid]]" Extra ") {"
+#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_GRID(Kernel) TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(Kernel, ", uint2 grid [[threads_per_grid]]")
+#define TERMITE_MSL_ABI_QUANT_PAIR_SCALAR(Kernel) TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_ARGS(Kernel, "")
 #define TERMITE_MSL_ABI_QUANT_PAIR_ACTIVATION_SIMD(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_gate [[buffer(1)]], device const uchar *weight_up [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], constant termite_metal_apply_activation_params &ap [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
 #define TERMITE_MSL_ABI_QUANT_PAIR_REDUCE(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight_gate [[buffer(1)]], device const uchar *weight_up [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], constant termite_metal_apply_activation_params &ap [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
 #define TERMITE_MSL_ABI_QUANT_RHS_REDUCE(Kernel) "kernel void " #Kernel "(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device const float *rhs [[buffer(2)]], device float *output [[buffer(3)]], constant termite_metal_linear_params &p [[buffer(4)]], constant termite_metal_apply_activation_params &ap [[buffer(5)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {"
@@ -8479,7 +8512,11 @@ static NSString *termite_metal_tensor_program_source(void) {
     "for (uint dt = 0u; dt < 2u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, " Scale ", " Accumulator "); " Accumulator " = scaled; }"
 
 static NSString *termite_metal_shader_source(void) {
-    return [[[NSString stringWithUTF8String:antfly_msl_depthwise_source] stringByAppendingString:[NSString stringWithUTF8String:antfly_msl_masked_pool_source]] stringByAppendingString:@"#include <metal_stdlib>\n"
+    NSString *shared = [[NSString stringWithUTF8String:antfly_msl_depthwise_source] stringByAppendingString:[NSString stringWithUTF8String:antfly_msl_masked_pool_source]];
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_Q4_HALF_UNPACK"))) {
+        shared = [shared stringByAppendingString:@"\n#define ANTFLY_Q4_HALF_UNPACK 1\n"];
+    }
+    return [shared stringByAppendingString:@"#include <metal_stdlib>\n"
            "using namespace metal;\n"
            "#define TERMITE_FOR_UNROLL(x) _Pragma(\"clang loop unroll(full)\") for (x)\n"
            "struct termite_metal_linear_params { " TERMITE_METAL_LINEAR_FIELDS(TERMITE_METAL_PARAM_MSL, termite_metal_linear_params) "};\n"
@@ -8657,6 +8694,11 @@ static NSString *termite_metal_shader_source(void) {
            "        case 16u: return 1.0f / (1.0f + exp(-x));\n"
            "        case 17u: return termite_gelu_exact(x);\n"
            "        case 18u: return x; // Internal identity epilogue for split bias baselines.\n"
+           "        case 19u: { // Round to BF16 (nearest even), retaining F32 storage.\n"
+           "            uint bits = as_type<uint>(x);\n"
+           "            uint high = (bits & 0x7fffffffu) > 0x7f800000u ? (bits >> 16) | 0x40u : (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;\n"
+           "            return as_type<float>(high << 16);\n"
+           "        }\n"
            "        default: return x;\n"
            "    }\n"
            "}\n"
@@ -8710,12 +8752,24 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint b = 0; b < p.row_blocks; ++b) { uint off = row_offset + b * 18u; ushort bits = (ushort(weight[off + 1]) << 8) | ushort(weight[off]); float d = float(as_type<half>(bits)); const device uchar *qs = weight + off + 2u; uint in_off = r * p.in_dim + b * 32u; for (uint i = 0; i < 16; ++i) { uchar packed = qs[i]; float lo = float(int(packed & 0x0Fu) - 8); acc += input[in_off + i] * (d * lo); } for (uint i = 0; i < 16; ++i) { uchar packed = qs[i]; float hi = float(int((packed >> 4) & 0x0Fu) - 8); acc += input[in_off + 16u + i] * (d * hi); } }\n"
            "    output[gid] = acc;\n"
            "}\n"
-           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(termite_q4_0_linear_id) "\n"
-           "    const uint NR0 = 4u; const uint NSG = 2u; const uint NQ = 16u; const uint NW = 32u; uint first_o = (tg.x * NSG + uint(sgitg)) * NR0; uint r = tg.y; if (r >= p.rows || lane >= NW) return; uint expert = expert_ids[r];\n"
+           "inline void project_q4_indexed_row(device const float *input, device const uchar *weight,\n"
+           "    device float *output, constant termite_metal_linear_id_params &p, uint r, uint input_row,\n"
+           "    uint expert, ushort lane, ushort sgitg, uint3 tg) {\n"
+           "    const uint NR0 = 4u; const uint NSG = 2u; const uint NQ = 16u; const uint NW = 32u; uint first_o = (tg.x * NSG + uint(sgitg)) * NR0; if (r >= p.rows || lane >= NW) return;\n"
            "    if (expert >= p.expert_count) { if (lane == 0u) { uint idx = r * p.out_dim + first_o; TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) if (first_o + row < p.out_dim) output[idx + row] = 0.0f; } return; }\n"
-           "    uint ix = lane / (NW / NQ); uint il = (lane - ix * (NW / NQ)) * 8u; uint ib0 = ix; uint input_row = p.reserved == 0u ? r : r / p.reserved; uint in_row = input_row * p.in_dim; uint expert_row = expert * p.source_out_dim + p.row_offset; float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
+           "    uint ix = lane / (NW / NQ); uint il = (lane - ix * (NW / NQ)) * 8u; uint ib0 = ix; uint in_row = input_row * p.in_dim; uint expert_row = expert * p.source_out_dim + p.row_offset; float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
            "    for (uint b = ib0; b < p.row_blocks; b += NQ) { float yl[16]; float sumy = 0.0f; uint in_off = in_row + b * 32u + il; TERMITE_FOR_UNROLL (uint i = 0u; i < 8u; i += 2u) { float x0 = input[in_off + i]; float x1 = input[in_off + i + 1u]; float x16 = input[in_off + 16u + i]; float x17 = input[in_off + 16u + i + 1u]; sumy += x0 + x1 + x16 + x17; yl[i] = x0; yl[i + 1u] = x1 / 256.0f; yl[i + 8u] = x16 / 16.0f; yl[i + 9u] = x17 / 4096.0f; } TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (o >= p.out_dim) continue; uint off = (expert_row + o) * p.row_blocks * 18u + b * 18u; ushort bits = (ushort(weight[off + 1]) << 8) | ushort(weight[off]); float d = float(as_type<half>(bits)); const device ushort *qs = reinterpret_cast<const device ushort *>(weight + off + 2u) + (il >> 1); float qacc[4] = {0.0f, 0.0f, 0.0f, 0.0f}; TERMITE_FOR_UNROLL (uint i = 0u; i < 8u; i += 2u) { uint packed = uint(qs[i >> 1]); qacc[0] += yl[i] * float(packed & 0x000Fu); qacc[1] += yl[i + 1u] * float(packed & 0x0F00u); qacc[2] += yl[i + 8u] * float(packed & 0x00F0u); qacc[3] += yl[i + 9u] * float(packed & 0xF000u); } acc[row] += d * (qacc[0] + qacc[1] + qacc[2] + qacc[3] - 8.0f * sumy); } }\n"
            "    TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) acc[row] = simd_sum(acc[row]); if (lane == 0u) { uint idx = r * p.out_dim + first_o; TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) if (first_o + row < p.out_dim) output[idx + row] = acc[row]; }\n"
+           "}\n"
+           "\n"
+           "kernel void termite_q4_0_linear_id(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint *expert_ids [[buffer(3)]], constant termite_metal_linear_id_params &p [[buffer(4)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    if (tg.y >= p.rows) return;\n"
+           "    project_q4_indexed_row(input, weight, output, p, tg.y, p.reserved ? tg.y / p.reserved : tg.y, expert_ids[tg.y], lane, sgitg, tg);\n"
+           "}\n"
+           "\n"
+           "kernel void q4_0_routed_short_projection(device const float *input [[buffer(0)]], device const uchar *weight [[buffer(1)]], device float *output [[buffer(2)]], device const uint2 *short_rows [[buffer(3)]], constant termite_metal_linear_id_params &p [[buffer(4)]], device const uint *routes [[buffer(5)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    const uint2 pair = short_rows[tg.y];\n"
+           "    project_q4_indexed_row(input, weight, output, p, pair.x, p.reserved ? routes[pair.x] / p.reserved : pair.x, pair.y, lane, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end quant_metal.gemv_q1_0.0 family
            // Exact Gemma4 26B-A4B decode shapes. Keeping the route count,
@@ -8724,19 +8778,19 @@ static NSString *termite_metal_shader_source(void) {
            // bandwidth-dominant MUL_MV_ID dispatches. These kernels are
            // selected only by the high-memory A4B feature gate and retain the
            // generic kernel as an immediate rollback.
-           "template<uint ROW_BLOCKS, uint OUT_DIM, bool PerRouteInput> __attribute__((always_inline)) inline void termite_q4_0_a4b_projection_impl(device const float *input, device const uchar *weight, device float *output, device const uint *expert_ids, constant termite_metal_linear_id_params &p, ushort lane, ushort sgitg, uint3 tg) {\n"
-           "    const uint NR0 = 4u; const uint NSG = 2u; const uint NQ = 16u; const uint NW = 32u; const uint EXPERTS = 128u; uint first_o = (tg.x * NSG + uint(sgitg)) * NR0; uint route = tg.y; if (route >= 8u || lane >= NW) return; uint expert = expert_ids[route];\n"
+           "template<uint ROW_BLOCKS, uint OUT_DIM, bool PerRouteInput> __attribute__((always_inline)) inline void termite_q4_0_a4b_projection_impl(device const float *input, device const uchar *weight, device float *output, device const uint *expert_ids, constant termite_metal_linear_id_params &p, ushort lane, ushort sgitg, uint3 tg, uint groups) {\n"
+           "    const uint NR0 = 4u; const uint NQ = 16u; const uint NW = 32u; const uint EXPERTS = 128u; uint first_o = (tg.x * groups + uint(sgitg)) * NR0; uint route = tg.y; if (route >= 8u || lane >= NW) return; uint expert = expert_ids[route];\n"
            "    if (expert >= EXPERTS) { if (lane == 0u) { uint idx = route * OUT_DIM + first_o; TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) output[idx + row] = 0.0f; } return; }\n"
            "    uint ix = lane / (NW / NQ); uint il = (lane - ix * (NW / NQ)) * 8u; uint expert_row = expert * OUT_DIM; float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
            "    for (uint b = ix; b < ROW_BLOCKS; b += NQ) { float yl[16]; float sumy = 0.0f; uint in_off = (PerRouteInput ? route * ROW_BLOCKS * 32u : 0u) + b * 32u + il; TERMITE_FOR_UNROLL (uint i = 0u; i < 8u; i += 2u) { float x0 = input[in_off + i]; float x1 = input[in_off + i + 1u]; float x16 = input[in_off + 16u + i]; float x17 = input[in_off + 16u + i + 1u]; sumy += x0 + x1 + x16 + x17; yl[i] = x0; yl[i + 1u] = x1 / 256.0f; yl[i + 8u] = x16 / 16.0f; yl[i + 9u] = x17 / 4096.0f; } TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) { uint off = (expert_row + first_o + row) * (ROW_BLOCKS * 18u) + b * 18u; ushort bits = (ushort(weight[off + 1u]) << 8) | ushort(weight[off]); float d = float(as_type<half>(bits)); const device ushort *qs = reinterpret_cast<const device ushort *>(weight + off + 2u) + (il >> 1); float qacc[4] = {0.0f, 0.0f, 0.0f, 0.0f}; TERMITE_FOR_UNROLL (uint i = 0u; i < 8u; i += 2u) { uint packed = uint(qs[i >> 1]); qacc[0] += yl[i] * float(packed & 0x000Fu); qacc[1] += yl[i + 1u] * float(packed & 0x0F00u); qacc[2] += yl[i + 8u] * float(packed & 0x00F0u); qacc[3] += yl[i + 9u] * float(packed & 0xF000u); } acc[row] += d * (qacc[0] + qacc[1] + qacc[2] + qacc[3] - 8.0f * sumy); } }\n"
            "    TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) acc[row] = simd_sum(acc[row]); if (lane == 0u) { uint idx = route * OUT_DIM + first_o; TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) output[idx + row] = acc[row]; }\n"
            "}\n"
            // tile-codegen:begin quant_metal.gemv_q1_0.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(termite_q4_0_linear_id_a4b_gate_up) "\n"
-           "    termite_q4_0_a4b_projection_impl<88u, 1408u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg);\n"
+           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(termite_q4_0_linear_id_a4b_gate_up) "\n"
+           "    termite_q4_0_a4b_projection_impl<88u, 1408u, false>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
            "}\n"
-           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD(termite_q4_0_linear_id_a4b_down) "\n"
-           "    termite_q4_0_a4b_projection_impl<22u, 2816u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg);\n"
+           TERMITE_MSL_ABI_QUANT_EXPERT_SIMD_GROUPS(termite_q4_0_linear_id_a4b_down) "\n"
+           "    termite_q4_0_a4b_projection_impl<22u, 2816u, true>(input, weight, output, expert_ids, p, lane, sgitg, tg, groups);\n"
            "}\n"
            // tile-codegen:end quant_metal.gemv_q1_0.1 family
            // NQ8 distributes each 32-value Q4_0 block across four lanes and
@@ -8769,14 +8823,22 @@ static NSString *termite_metal_shader_source(void) {
            "    if (lane == 0u) { TERMITE_FOR_UNROLL (uint row = 0u; row < NR0; ++row) { float value = 0.0f; TERMITE_FOR_UNROLL (uint route = 0u; route < 8u; ++route) { uint expert = expert_ids[route]; float scale = p.has_expert_scale != 0u ? expert_scale[expert] : 1.0f; value += (route_values[(uint(sgitg) * NR0 + row) * 8u + route] * scale) * route_weights[route]; } output[first_o + row] = value; } }\n"
            "    }\n"
            "}\n"
-           "kernel void termite_q4_0_pair_linear_id(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], device const uint *expert_ids [[buffer(5)]], constant termite_metal_linear_pair_id_params &pair [[buffer(6)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
-           "    constant termite_metal_linear_id_params &pa = pair.first; constant termite_metal_linear_id_params &pb = pair.second; const uint NR0 = 4u; const uint NSG = 2u; const uint NQ = 16u; const uint NW = 32u; uint first_o = (tg.x * NSG + uint(sgitg)) * NR0; uint r = tg.y; if (r >= pa.rows || lane >= NW) return; uint expert = expert_ids[r];\n"
+           "inline void project_q4_pair_row(device const float *input, device const uchar *weight_a, device const uchar *weight_b, device float *output_a, device float *output_b, uint r, uint input_row, uint expert, constant termite_metal_linear_pair_id_params &pair, ushort lane, ushort sgitg, uint3 tg) {\n"
+           "    constant termite_metal_linear_id_params &pa = pair.first; constant termite_metal_linear_id_params &pb = pair.second; const uint NR0 = 4u; const uint NSG = 2u; const uint NQ = 16u; const uint NW = 32u; uint first_o = (tg.x * NSG + uint(sgitg)) * NR0; if (r >= pa.rows || lane >= NW) return;\n"
            "    if (expert >= pa.expert_count || expert >= pb.expert_count) { if (lane == 0u) { uint idx = r * pa.out_dim + first_o; for (uint row = 0u; row < NR0; ++row) if (first_o + row < pa.out_dim) { output_a[idx + row] = 0.0f; output_b[idx + row] = 0.0f; } } return; }\n"
-           "    uint ix = lane / (NW / NQ); uint il = (lane - ix * (NW / NQ)) * 8u; uint ib0 = ix; uint in_row = r * pa.in_dim; uint expert_row_a = expert * pa.source_out_dim + pa.row_offset; uint expert_row_b = expert * pb.source_out_dim + pb.row_offset; float acc_a[4] = {0.0f, 0.0f, 0.0f, 0.0f}; float acc_b[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
+           "    uint ix = lane / (NW / NQ); uint il = (lane - ix * (NW / NQ)) * 8u; uint ib0 = ix; uint in_row = input_row * pa.in_dim; uint expert_row_a = expert * pa.source_out_dim + pa.row_offset; uint expert_row_b = expert * pb.source_out_dim + pb.row_offset; float acc_a[4] = {0.0f, 0.0f, 0.0f, 0.0f}; float acc_b[4] = {0.0f, 0.0f, 0.0f, 0.0f};\n"
            "    for (uint block = ib0; block < pa.row_blocks; block += NQ) { float yl[16]; float sumy = 0.0f; uint in_off = in_row + block * 32u + il; "
            TERMITE_MSL_Q4_YL16("for")
            " for (uint row = 0u; row < NR0; ++row) { uint o = first_o + row; if (o >= pa.out_dim) continue; uint off_a = (expert_row_a + o) * pa.row_blocks * 18u + block * 18u; uint off_b = (expert_row_b + o) * pb.row_blocks * 18u + block * 18u; ushort bits_a = (ushort(weight_a[off_a + 1]) << 8) | ushort(weight_a[off_a]); ushort bits_b = (ushort(weight_b[off_b + 1]) << 8) | ushort(weight_b[off_b]); float d_a = float(as_type<half>(bits_a)); float d_b = float(as_type<half>(bits_b)); const device ushort *qs_a = reinterpret_cast<const device ushort *>(weight_a + off_a + 2u) + (il >> 1); const device ushort *qs_b = reinterpret_cast<const device ushort *>(weight_b + off_b + 2u) + (il >> 1); float qacc_a = 0.0f; float qacc_b = 0.0f; for (uint i = 0u; i < 8u; i += 2u) { uint qa = uint(qs_a[i >> 1]); uint qb = uint(qs_b[i >> 1]); qacc_a += yl[i] * float(qa & 0x000Fu); qacc_a += yl[i + 1u] * float(qa & 0x0F00u); qacc_a += yl[i + 8u] * float(qa & 0x00F0u); qacc_a += yl[i + 9u] * float(qa & 0xF000u); qacc_b += yl[i] * float(qb & 0x000Fu); qacc_b += yl[i + 1u] * float(qb & 0x0F00u); qacc_b += yl[i + 8u] * float(qb & 0x00F0u); qacc_b += yl[i + 9u] * float(qb & 0xF000u); } acc_a[row] += d_a * (qacc_a - 8.0f * sumy); acc_b[row] += d_b * (qacc_b - 8.0f * sumy); } }\n"
            "    for (uint row = 0u; row < NR0; ++row) { acc_a[row] = simd_sum(acc_a[row]); acc_b[row] = simd_sum(acc_b[row]); } if (lane == 0u) { uint idx = r * pa.out_dim + first_o; for (uint row = 0u; row < NR0; ++row) if (first_o + row < pa.out_dim) { output_a[idx + row] = acc_a[row]; output_b[idx + row] = acc_b[row]; } }\n"
+           "}\n"
+           "kernel void termite_q4_0_pair_linear_id(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], device const uint *expert_ids [[buffer(5)]], constant termite_metal_linear_pair_id_params &pair [[buffer(6)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    if (tg.y >= pair.first.rows) return;\n"
+           "    project_q4_pair_row(input, weight_a, weight_b, output_a, output_b, tg.y, tg.y, expert_ids[tg.y], pair, lane, sgitg, tg);\n"
+           "}\n"
+           "kernel void q4_0_routed_short_pair(device const float *input [[buffer(0)]], device const uchar *weight_a [[buffer(1)]], device const uchar *weight_b [[buffer(2)]], device float *output_a [[buffer(3)]], device float *output_b [[buffer(4)]], device const uint2 *short_rows [[buffer(5)]], constant termite_metal_linear_pair_id_params &pair [[buffer(6)]], device const uint *forward [[buffer(7)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    uint2 row = short_rows[tg.y];\n"
+           "    project_q4_pair_row(input, weight_a, weight_b, output_a, output_b, row.x, forward[row.x] / 8u, row.y, pair, lane, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_id.0 family
            // A4B decode specialization. The route index selects the expert but
@@ -8800,12 +8862,79 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end expert.projection.direct.0 family
            // tile-codegen:begin expert.projection.direct.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void termite_moe_scatter_add(device const float *base [[buffer(0)]], device const float *updates [[buffer(1)]], device const uint *row_ids [[buffer(2)]], device const float *route_weights [[buffer(3)]], device float *output [[buffer(4)]], constant termite_metal_moe_scatter_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = base[gid]; for (uint route = 0u; route < p.route_rows; ++route) { if (row_ids[route] == row) value += route_weights[route] * updates[route * p.dim + col]; } output[gid] = value;\n"
+           "kernel void termite_moe_scatter_add(device const float *base [[buffer(0)]], device const float *updates [[buffer(1)]], device const uint *route_table [[buffer(2)]], device const float *route_weights [[buffer(3)]], device float *output [[buffer(4)]], constant termite_metal_moe_scatter_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    uint total = p.base_rows * p.dim; if (gid >= total) return; uint row = gid / p.dim; uint col = gid % p.dim; float value = p.zero_base ? 0.0f : base[gid];\n"
+           "    device const uint *routes = route_table + p.base_rows + 1u;\n"
+           "    for (uint i = route_table[row]; i < route_table[row + 1u]; ++i) { uint route = routes[i]; value += route_weights[route] * updates[route * p.dim + col]; }\n"
+           "    output[gid] = value;\n"
            "}\n"
            // tile-codegen:end expert.projection.direct.1 family
            // tile-codegen:begin projection.direct.abi.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           TERMITE_MSL_ABI_QUANT_PAIR_SCALAR(termite_q4_0_pair_linear) "\n"
+           TERMITE_MSL_ABI_QUANT_PAIR_SCALAR_GRID(termite_q4_0_pair_linear) "\n"
+           "    if (p.rows >= 8u && grid.y == (p.rows + 3u) / 4u) {\n"
+           "        const uint o = tid.x, r = 4u * tid.y;\n"
+           "        if (o >= p.out_dim || r >= p.rows) return;\n"
+           "        const uint second = min(r + 1u, p.rows - 1u);\n"
+           "        const uint third = min(r + 2u, p.rows - 1u);\n"
+           "        const uint fourth = min(r + 3u, p.rows - 1u);\n"
+           "        float4 acc_a = 0.0f, acc_b = 0.0f;\n"
+           "        for (uint b = 0; b < p.row_blocks; ++b) {\n"
+           "            const uint off = (o * p.row_blocks + b) * 18u;\n"
+           "            const float da = float(as_type<half>(ushort(ushort(weight_a[off]) | (ushort(weight_a[off + 1u]) << 8))));\n"
+           "            const float db = float(as_type<half>(ushort(ushort(weight_b[off]) | (ushort(weight_b[off + 1u]) << 8))));\n"
+           "            const device float *x = input + r * p.in_dim + b * 32u;\n"
+           "            const device float *y = input + second * p.in_dim + b * 32u;\n"
+           "            const device float *z = input + third * p.in_dim + b * 32u;\n"
+           "            const device float *w = input + fourth * p.in_dim + b * 32u;\n"
+           "            for (uint i = 0; i < 16u; ++i) {\n"
+           "                const uchar qa = weight_a[off + 2u + i], qb = weight_b[off + 2u + i];\n"
+           "                const float4 lo(x[i], y[i], z[i], w[i]), hi(x[i + 16u], y[i + 16u], z[i + 16u], w[i + 16u]);\n"
+           "                acc_a += lo * (da * float(int(qa & 15u) - 8)) + hi * (da * float(int(qa >> 4) - 8));\n"
+           "                acc_b += lo * (db * float(int(qb & 15u) - 8)) + hi * (db * float(int(qb >> 4) - 8));\n"
+           "            }\n"
+           "        }\n"
+           "        output_a[r * p.out_dim + o] = acc_a.x;\n"
+           "        output_b[r * p.out_dim + o] = acc_b.x;\n"
+           "        if (second != r) {\n"
+           "            output_a[second * p.out_dim + o] = acc_a.y;\n"
+           "            output_b[second * p.out_dim + o] = acc_b.y;\n"
+           "        }\n"
+           "        if (third > second) {\n"
+           "            output_a[third * p.out_dim + o] = acc_a.z;\n"
+           "            output_b[third * p.out_dim + o] = acc_b.z;\n"
+           "        }\n"
+           "        if (fourth > third) {\n"
+           "            output_a[fourth * p.out_dim + o] = acc_a.w;\n"
+           "            output_b[fourth * p.out_dim + o] = acc_b.w;\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
+           "    if (grid.y < p.rows) {\n"
+           "        const uint o = tid.x, r = 2u * tid.y;\n"
+           "        if (o >= p.out_dim || r >= p.rows) return;\n"
+           "        const uint second = min(r + 1u, p.rows - 1u);\n"
+           "        float2 acc_a = 0.0f, acc_b = 0.0f;\n"
+           "        for (uint b = 0; b < p.row_blocks; ++b) {\n"
+           "            const uint off = (o * p.row_blocks + b) * 18u;\n"
+           "            const float da = float(as_type<half>(ushort(ushort(weight_a[off]) | (ushort(weight_a[off + 1u]) << 8))));\n"
+           "            const float db = float(as_type<half>(ushort(ushort(weight_b[off]) | (ushort(weight_b[off + 1u]) << 8))));\n"
+           "            const device float *x = input + r * p.in_dim + b * 32u;\n"
+           "            const device float *y = input + second * p.in_dim + b * 32u;\n"
+           "            for (uint i = 0; i < 16u; ++i) {\n"
+           "                const uchar qa = weight_a[off + 2u + i], qb = weight_b[off + 2u + i];\n"
+           "                const float2 lo(x[i], y[i]), hi(x[i + 16u], y[i + 16u]);\n"
+           "                acc_a += lo * (da * float(int(qa & 15u) - 8)) + hi * (da * float(int(qa >> 4) - 8));\n"
+           "                acc_b += lo * (db * float(int(qb & 15u) - 8)) + hi * (db * float(int(qb >> 4) - 8));\n"
+           "            }\n"
+           "        }\n"
+           "        output_a[r * p.out_dim + o] = acc_a.x;\n"
+           "        output_b[r * p.out_dim + o] = acc_b.x;\n"
+           "        if (second != r) {\n"
+           "            output_a[second * p.out_dim + o] = acc_a.y;\n"
+           "            output_b[second * p.out_dim + o] = acc_b.y;\n"
+           "        }\n"
+           "        return;\n"
+           "    }\n"
            "    uint o = tid.x; uint r = tid.y; if (o >= p.out_dim || r >= p.rows) return; uint row_offset = o * p.row_blocks * 18u; float acc_a = 0.0f; float acc_b = 0.0f;\n"
            "    for (uint b = 0; b < p.row_blocks; ++b) { uint off = row_offset + b * 18u; ushort bits_a = (ushort(weight_a[off + 1]) << 8) | ushort(weight_a[off]); ushort bits_b = (ushort(weight_b[off + 1]) << 8) | ushort(weight_b[off]); float d_a = float(as_type<half>(bits_a)); float d_b = float(as_type<half>(bits_b)); const device uchar *qs_a = weight_a + off + 2u; const device uchar *qs_b = weight_b + off + 2u; uint in_off = r * p.in_dim + b * 32u; for (uint i = 0; i < 16; ++i) { float x_lo = input[in_off + i]; float x_hi = input[in_off + 16u + i]; uchar packed_a = qs_a[i]; uchar packed_b = qs_b[i]; float lo_a = float(int(packed_a & 0x0Fu) - 8); float hi_a = float(int((packed_a >> 4) & 0x0Fu) - 8); float lo_b = float(int(packed_b & 0x0Fu) - 8); float hi_b = float(int((packed_b >> 4) & 0x0Fu) - 8); acc_a += x_lo * (d_a * lo_a) + x_hi * (d_a * hi_a); acc_b += x_lo * (d_b * lo_b) + x_hi * (d_b * hi_b); } }\n"
            "    output_a[r * p.out_dim + o] = acc_a;\n"
@@ -9871,10 +10000,18 @@ static NSString *termite_metal_shader_source(void) {
            "__attribute__((always_inline)) inline void antfly_paged_decode_body(device const float *q , device const uchar *encoded_key , device const uchar *v_bytes , device const uint *block_table , device const float *sinks , device float *output , constant Params &p , threadgroup float *shmem , ushort tid , ushort lane , ushort sgitg , uint2 tg) {\n"
            "    uint qi = tg.x; uint h = tg.y; if (qi >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || p.num_kv_heads == 0u) return;\n"
            "    const uint NW = 32u; const uint NSG = NT / 32u; const float scale = rsqrt(float(p.head_dim)); uint heads_per_group = p.num_heads / p.num_kv_heads; uint kv_h = h / heads_per_group; uint q_stride = p.num_heads * p.head_dim; uint q_base = qi * q_stride + h * p.head_dim; uint out_base = qi * q_stride + h * p.head_dim; uint kv_head_base = kv_h * p.head_dim; uint query_pos = p.query_position_offset + qi; uint oldest_delta = query_pos - p.kv_position_offset; bool all_tokens_allowed = p.kv_tokens != 0u && query_pos >= p.kv_position_offset && oldest_delta >= p.kv_tokens - 1u && (p.sliding_window == 0u || oldest_delta < p.sliding_window); threadgroup float *scores = shmem; threadgroup float *partials = shmem + p.kv_tokens; threadgroup float *phys_tokens = shmem + p.kv_tokens + NT; const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
-           "    for (uint base = 0u; base < p.kv_tokens; base += NSG) { uint ki = base + uint(sgitg); bool allowed = ki < p.kv_tokens && all_tokens_allowed; if (ki < p.kv_tokens && !allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } uint physical_token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; if (physical_token == 0xffffffffu) allowed = false; float acc = 0.0f; if (allowed) { const device half *k_half = reinterpret_cast<const device half *>(encoded_key + physical_token * p.key_row_bytes); for (uint d = uint(lane); d < p.head_dim; d += NW) acc += q[q_base + d] * float(k_half[kv_head_base + d]); } float score = allowed ? simd_sum(acc) * scale : -3.402823466e+38f; if (!isfinite(score)) score = -3.402823466e+38f; if (lane == 0u && ki < p.kv_tokens) { scores[ki] = score; phys_tokens[ki] = as_type<float>(allowed ? physical_token : 0u); } }\n"
+           "    // Skip causal zeros while keeping each visible key in its original\n"
+           "    // softmax reduction lane and preserving chronological value accumulation.\n"
+           "    const bool clip = NT == 256u && p.q_len > 1u && p.head_dim == 256u &&\n"
+           "        p.num_heads == 16u && p.num_kv_heads == 8u && p.sliding_window == 1024u;\n"
+           "    const uint end = !clip ? p.kv_tokens : query_pos < p.kv_position_offset ? 0u :\n"
+           "        uint(min(ulong(p.kv_tokens), ulong(oldest_delta) + 1ul));\n"
+           "    const uint begin = !clip || oldest_delta < p.sliding_window ? 0u : min(end, oldest_delta - p.sliding_window + 1u);\n"
+           "    const uint aligned = (begin / NT) * NT;\n"
+           "    for (uint base = aligned; base < end; base += NSG) { uint ki = base + uint(sgitg); bool allowed = ki < end && all_tokens_allowed; if (ki < end && !allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } uint physical_token = allowed ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; if (physical_token == 0xffffffffu) allowed = false; float acc = 0.0f; if (allowed) { const device half *k_half = reinterpret_cast<const device half *>(encoded_key + physical_token * p.key_row_bytes); for (uint d = uint(lane); d < p.head_dim; d += NW) acc += q[q_base + d] * float(k_half[kv_head_base + d]); } float score = allowed ? simd_sum(acc) * scale : -3.402823466e+38f; if (!isfinite(score)) score = -3.402823466e+38f; if (lane == 0u && ki < end) { scores[ki] = score; phys_tokens[ki] = as_type<float>(allowed ? physical_token : 0u); } }\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    float local_best = -3.402823466e+38f;\n"
-           "    for (uint ki = uint(tid); ki < p.kv_tokens; ki += NT) {\n"
+           "    for (uint ki = aligned + uint(tid); ki < end; ki += NT) {\n"
            "        float score = scores[ki]; local_best = score > local_best ? score : local_best;\n"
            "    }\n"
            "    // Only the maximum changes reduction topology. All inputs are finite\n"
@@ -9885,9 +10022,34 @@ static NSString *termite_metal_shader_source(void) {
            "    const float best = simd_max(uint(lane) < NSG ? partials[lane] : -3.402823466e+38f);\n"
            "    // Every SIMD group must load the maximum before partials[0] is reused.\n"
            "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    float local_sum = 0.0f; for (uint ki = uint(tid); ki < p.kv_tokens; ki += NT) { float score = scores[ki]; float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f; e = isfinite(e) ? e : 0.0f; scores[ki] = e; local_sum += e; } partials[tid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = NT >> 1u; stride > 0u; stride >>= 1u) { if (uint(tid) < stride) partials[tid] += partials[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); } const float inv_sum = partials[0] > 0.0f ? 1.0f / partials[0] : 0.0f;\n"
-           "    for (uint ki = uint(tid); ki < p.kv_tokens; ki += NT) scores[ki] *= inv_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "    for (uint d = uint(tid); d < p.head_dim; d += NT) { const device half *v_col = v_half + kv_head_base + d; float value = 0.0f; for (uint ki = 0u; ki < p.kv_tokens; ++ki) { float weight = scores[ki]; value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f); } output[out_base + d] = value; }\n"
+           "    float local_sum = 0.0f; for (uint ki = aligned + uint(tid); ki < end; ki += NT) { float score = scores[ki]; float e = (best > -3.0e+38f && score > -3.0e+38f) ? exp(score - best) : 0.0f; e = isfinite(e) ? e : 0.0f; scores[ki] = e; local_sum += e; } partials[tid] = local_sum; threadgroup_barrier(mem_flags::mem_threadgroup); for (uint stride = NT >> 1u; stride > 0u; stride >>= 1u) { if (uint(tid) < stride) partials[tid] += partials[tid + stride]; threadgroup_barrier(mem_flags::mem_threadgroup); } const float inv_sum = partials[0] > 0.0f ? 1.0f / partials[0] : 0.0f;\n"
+           "    for (uint ki = aligned + uint(tid); ki < end; ki += NT) scores[ki] *= inv_sum; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint d = uint(tid); d < p.head_dim; d += NT) {\n"
+           "        const device half *v_col = v_half + kv_head_base + d;\n"
+           "        float value = 0.0f;\n"
+           "        uint ki = begin;\n"
+           "#if defined(ANTFLY_PAGED_PREFILL_FOUR_VALUES)\n"
+           "        if (clip) {\n"
+           "            // Load four independent values, then accumulate in the original key order.\n"
+           "            for (; end - ki >= 4u; ki += 4u) {\n"
+           "                float4 weights, values;\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (uint j = 0; j < 4u; ++j) {\n"
+           "                    weights[j] = scores[ki + j];\n"
+           "                    values[j] = float(v_col[as_type<uint>(phys_tokens[ki + j]) * p.v_row_stride]);\n"
+           "                }\n"
+           "                #pragma clang loop unroll(full)\n"
+           "                for (uint j = 0; j < 4u; ++j)\n"
+           "                    value += weights[j] * select(values[j], 0.0f, weights[j] == 0.0f);\n"
+           "            }\n"
+           "        }\n"
+           "#endif\n"
+           "        for (; ki < end; ++ki) {\n"
+           "            float weight = scores[ki];\n"
+           "            value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki]) * p.v_row_stride]), 0.0f, weight == 0.0f);\n"
+           "        }\n"
+           "        output[out_base + d] = value;\n"
+           "    }\n"
            "}\n"
            "// Copyright 2026 Antfly, Inc.\n"
            "// SPDX-License-Identifier: Apache-2.0\n"
@@ -10267,6 +10429,131 @@ static NSString *termite_metal_shader_source(void) {
            "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 512u + dslice + dt * 8u, q_stride); return; }\n"
            "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 8u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 256u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 512u + owner * 64u + d] = so[i]; } }\n"
            "}\n"
+           "kernel void paged_attention_f16kv_hd256_q8_k64(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n"
+           "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n"
+           "    const float scale = rsqrt(256.0f); const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_head_base = (h / heads_per_group) * 256u;\n"
+           "    const uint q_stride = p.num_heads * 256u; const uint k_row_halfs = p.key_row_bytes / 2u;\n"
+           "    threadgroup half *sq = (threadgroup half *)shmem;\n"
+           "    threadgroup char *fb = shmem + 8u * 256u * 2u;\n"
+           "    threadgroup float *ss = (threadgroup float *)fb;\n"
+           "    threadgroup half *sp = (threadgroup half *)(fb + 2048u);\n"
+           "    threadgroup uint *sphys = (threadgroup uint *)(fb + 3072u);\n"
+           "    threadgroup float *sM = (threadgroup float *)(fb + 3328u);\n"
+           "    threadgroup float *sS = (threadgroup float *)(fb + 3360u);\n"
+           "    threadgroup float *sdiag = (threadgroup float *)(fb + 3424u);\n"
+           "    threadgroup float *so = (threadgroup float *)(fb + 3680u);\n"
+           "    const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
+           "    const device half *k_half = reinterpret_cast<const device half *>(encoded_key);\n"
+           "    for (uint i = uint(tid); i < 8u * 256u; i += 128u) { uint j = i / 256u; uint d = i - j * 256u; uint qi = q0 + j; sq[i] = qi < p.q_len ? half(q[qi * q_stride + h * 256u + d] * scale) : half(0.0f); }\n"
+           "    if (tid < 8u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; }\n"
+           "    if (tid < 64u) sdiag[tid] = 0.0f;\n"
+           "    const uint dslice = uint(sgitg) * 64u;\n"
+           "    simdgroup_float8x8 mo[8];\n"
+           "    for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    const uint q_last = min(q0 + 7u, p.q_len - 1u); const uint tile_first_q = p.query_position_offset + q0; const uint tile_last_q = p.query_position_offset + q_last;\n"
+           "    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) { const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) { const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / 64u) * 64u; } }\n"
+           "    for (uint kc = kc_start; kc < p.kv_tokens; kc += 64u) {\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + 63u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n"
+           "        if (tid < 64u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint kt = 0u; kt < 2u; ++kt) {\n"
+           "            uint ktile = uint(sgitg) + kt * 4u;\n"
+           "            simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "            uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n"
+           "            simdgroup_store(ms, ss + ktile * 8u, 64u, 0, false);\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint jj = 0u; jj < 2u; ++jj) {\n"
+           "            uint j = uint(sgitg) + jj * 4u; uint qi = q0 + j; uint query_pos = p.query_position_offset + qi;\n"
+           "            float m_old = sM[j]; float row_max = -3.402823466e+38f; float scs[2];\n"
+           "            for (uint kl = 0u; kl < 2u; ++kl) {\n"
+           "                uint kk = uint(lane) + kl * 32u; uint ki = kc + kk;\n"
+           "                bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;\n"
+           "                if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; }\n"
+           "                float sc = allowed ? ss[j * 64u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f;\n"
+           "                scs[kl] = sc; row_max = max(row_max, sc);\n"
+           "            }\n"
+           "            row_max = simd_max(row_max); float m_new = max(m_old, row_max); float corr = 1.0f;\n"
+           "            if (m_new > -3.0e+38f) corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f;\n"
+           "            float row_sum_local = 0.0f;\n"
+           "            for (uint kl = 0u; kl < 2u; ++kl) {\n"
+           "                uint kk = uint(lane) + kl * 32u; float sc = scs[kl]; float e = (m_new > -3.0e+38f && sc > -3.0e+38f) ? exp(sc - m_new) : 0.0f;\n"
+           "                sp[j * 64u + kk] = half(e); row_sum_local += e;\n"
+           "            }\n"
+           "            float row_sum = simd_sum(row_sum_local);\n"
+           "            if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u);\n"
+           "        for (uint i = 0u; i < 8u; ++i) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[i]); mo[i] = scaled; }\n"
+           "        for (uint kk8 = 0u; kk8 < 8u; ++kk8) { uint phys = sphys[kk8 * 8u]; simdgroup_half8x8 mp; simdgroup_load(mp, sp + kk8 * 8u, 64u); for (uint dt = 0u; dt < 8u; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_half8x8 mv; if (kc + kk8 * 8u + 8u <= p.kv_tokens) { const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(mo[dt], mp, mv, mo[dt]); } }\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (tid < 8u) { float denom = sS[tid]; sdiag[uint(tid) * 8u + uint(tid)] = denom > 0.0f ? 1.0f / denom : 0.0f; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    simdgroup_float8x8 minv; simdgroup_load(minv, sdiag, 8u);\n"
+           "    for (uint dt = 0u; dt < 8u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, minv, mo[dt]); mo[dt] = scaled; }\n"
+           "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 256u + dslice + dt * 8u, q_stride); return; }\n"
+           "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 4u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 128u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 256u + owner * 64u + d] = so[i]; } }\n"
+           "}\n"
+           "kernel void paged_attention_f16kv_hd256_q8_k32_skip_rescale(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant antfly_paged_attention_1x_params &p [[buffer(6)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
+           "    const uint q0 = tg.x * 8u; const uint h = tg.y;\n"
+           "    if (q0 >= p.q_len || h >= p.num_heads || p.format != 3u || p.page_size == 0u || (p.page_size & 7u) != 0u || p.num_kv_heads == 0u || p.num_heads % p.num_kv_heads != 0u || p.head_dim != 256u) return;\n"
+           "    const float scale = rsqrt(256.0f); const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_head_base = (h / heads_per_group) * 256u;\n"
+           "    const uint q_stride = p.num_heads * 256u; const uint k_row_halfs = p.key_row_bytes / 2u;\n"
+           "    threadgroup half *sq = (threadgroup half *)shmem;\n"
+           "    threadgroup char *fb = shmem + 8u * 256u * 2u;\n"
+           "    threadgroup float *ss = (threadgroup float *)fb;\n"
+           "    threadgroup half *sp = (threadgroup half *)(fb + 1024u);\n"
+           "    threadgroup uint *sphys = (threadgroup uint *)(fb + 1536u);\n"
+           "    threadgroup float *sM = (threadgroup float *)(fb + 1664u);\n"
+           "    threadgroup float *sS = (threadgroup float *)(fb + 1696u);\n"
+           "    threadgroup atomic_uint *schanged = (threadgroup atomic_uint *)(fb + 1728u);\n"
+           "    threadgroup float *sdiag = (threadgroup float *)(fb + 1760u);\n"
+           "    threadgroup float *so = (threadgroup float *)(fb + 2016u);\n"
+           "    const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n"
+           "    const device half *k_half = reinterpret_cast<const device half *>(encoded_key);\n"
+           "    for (uint i = uint(tid); i < 8u * 256u; i += 128u) { uint j = i / 256u; uint d = i - j * 256u; uint qi = q0 + j; sq[i] = qi < p.q_len ? half(q[qi * q_stride + h * 256u + d] * scale) : half(0.0f); }\n"
+           "    if (tid < 8u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; }\n"
+           "    if (tid < 64u) sdiag[tid] = 0.0f;\n"
+           "    const uint dslice = uint(sgitg) * 64u;\n"
+           "    simdgroup_float8x8 mo[8];\n"
+           "    for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    const uint q_last = min(q0 + 7u, p.q_len - 1u); const uint tile_first_q = p.query_position_offset + q0; const uint tile_last_q = p.query_position_offset + q_last;\n"
+           "    uint kc_start = 0u; if (p.swa_scan_clamp != 0u && p.sliding_window != 0u) { const uint window_minus_one = p.sliding_window - 1u; const uint earliest_live_key = tile_first_q >= window_minus_one ? tile_first_q - window_minus_one : 0u; if (earliest_live_key > p.kv_position_offset) { const uint earliest_logical_key = earliest_live_key - p.kv_position_offset; kc_start = (earliest_logical_key / 32u) * 32u; } }\n"
+           "    for (uint kc = kc_start; kc < p.kv_tokens; kc += 32u) {\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        uint key_first = p.kv_position_offset + kc; uint key_last = p.kv_position_offset + min(kc + 31u, p.kv_tokens - 1u); bool wholly_future = key_first > tile_last_q; bool wholly_expired = p.sliding_window != 0u && tile_first_q >= key_last && tile_first_q - key_last >= p.sliding_window; if (wholly_future) break; if (wholly_expired) continue;\n"
+           "        if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? antfly_paged_attention_1x_page_token(block_table, p, ki) : 0xffffffffu; }\n"
+           "        if (tid == 0u) atomic_store_explicit(schanged, 0u, memory_order_relaxed);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        uint phys = sphys[uint(sgitg) * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; for (uint d = 0u; d < 256u; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, 256u); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); }\n"
+           "        simdgroup_store(ms, ss + uint(sgitg) * 8u, 32u, 0, false);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint jj = 0u; jj < 2u; ++jj) {\n"
+           "            uint j = uint(sgitg) + jj * 4u; uint qi = q0 + j; uint query_pos = p.query_position_offset + qi; uint kk = uint(lane); uint ki = kc + kk;\n"
+           "            bool allowed = ki < p.kv_tokens && qi < p.q_len && sphys[kk] != 0xffffffffu;\n"
+           "            if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; }\n"
+           "            float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f;\n"
+           "            float m_old; float m_new; float corr; float row_sum;\n"
+           "            antfly_attention_online_row32(sc, sM, j, sp, j * 32u + kk, m_old, m_new, corr, row_sum);\n"
+           "            if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; if (m_new > m_old) atomic_fetch_or_explicit(schanged, 1u, memory_order_relaxed); }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        if (atomic_load_explicit(schanged, memory_order_relaxed) != 0u) { simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u); for (uint i = 0u; i < 8u; ++i) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[i]); mo[i] = scaled; } }\n"
+           "        for (uint kk8 = 0u; kk8 < 4u; ++kk8) { uint phys = sphys[kk8 * 8u]; simdgroup_half8x8 mp; simdgroup_load(mp, sp + kk8 * 8u, 32u); for (uint dt = 0u; dt < 8u; ++dt) { uint d8 = dslice + dt * 8u; simdgroup_half8x8 mv; if (kc + kk8 * 8u + 8u <= p.kv_tokens) { const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(mo[dt], mp, mv, mo[dt]); } }\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (tid < 8u) { float denom = sS[tid]; sdiag[uint(tid) * 8u + uint(tid)] = denom > 0.0f ? 1.0f / denom : 0.0f; }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    simdgroup_float8x8 minv; simdgroup_load(minv, sdiag, 8u);\n"
+           "    for (uint dt = 0u; dt < 8u; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, minv, mo[dt]); mo[dt] = scaled; }\n"
+           "    if (q0 + 8u <= p.q_len) { for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], output + q0 * q_stride + h * 256u + dslice + dt * 8u, q_stride); return; }\n"
+           "    const uint valid_rows = p.q_len - q0; for (uint owner = 0u; owner < 4u; ++owner) { threadgroup_barrier(mem_flags::mem_threadgroup); if (uint(sgitg) == owner) for (uint dt = 0u; dt < 8u; ++dt) simdgroup_store(mo[dt], so + dt * 8u, 64u); threadgroup_barrier(mem_flags::mem_threadgroup); for (uint i = uint(tid); i < valid_rows * 64u; i += 128u) { uint j = i / 64u; uint d = i - j * 64u; output[(q0 + j) * q_stride + h * 256u + owner * 64u + d] = so[i]; } }\n"
+           "}\n"
            "kernel void termite_florence_q4_k_mm_nr4(device const float *input [[buffer(0)]], device const uchar *weight_q4_k [[buffer(1)]], device float *output [[buffer(2)]], constant int &rows [[buffer(3)]], constant int &in_dim [[buffer(4)]], constant int &out_dim [[buffer(5)]], ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]) {\n"
            "    antfly_projection_k_tile<antfly_projection_decode_q4_k, antfly_projection_plain, 4u, 4u, 4u>(input, weight_q4_k, nullptr, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n"
            "}\n"
@@ -10339,6 +10626,15 @@ static NSString *termite_metal_shader_source(void) {
            // tile-codegen:end quant_metal.q4_0_linear_r_ext4 family
            "struct termite_block_q4_0 { half d; uchar qs[16]; };\n"
            "inline void termite_dequantize_q4_0_4x4_half(device const termite_block_q4_0 *xb, short il, thread half4x4 &reg) {\n"
+           "#if defined(ANTFLY_Q4_HALF_UNPACK)\n"
+           "    const ushort shift = il ? 4u : 0u;\n"
+           "    device const packed_uchar4 *qs = reinterpret_cast<device const packed_uchar4 *>(xb->qs);\n"
+           "    for (ushort i = 0; i < 4; ++i) {\n"
+           "        const uchar4 packed = uchar4(qs[i]);\n"
+           "        const short4 centered = short4((packed >> shift) & uchar4(15u)) - short4(8);\n"
+           "        reg[i] = select(half4(centered) * xb->d, half4(0.0h), (centered == short4(0)) | bool4(xb->d == 0.0h));\n"
+           "    }\n"
+           "#else\n"
            "    device const ushort *qs = reinterpret_cast<device const ushort *>(&xb->qs[0]);\n"
            "    const float d1 = il ? (float(xb->d) / 16.0f) : float(xb->d);\n"
            "    const float d2 = d1 / 256.0f;\n"
@@ -10346,6 +10642,7 @@ static NSString *termite_metal_shader_source(void) {
            "    const ushort mask0 = il ? ushort(0x00F0) : ushort(0x000F);\n"
            "    const ushort mask1 = mask0 << 8;\n"
            "    for (short i = 0; i < 8; ++i) { reg[i / 2][2 * (i % 2) + 0] = half(d1 * float(qs[i] & mask0) + md); reg[i / 2][2 * (i % 2) + 1] = half(d2 * float(qs[i] & mask1) + md); }\n"
+           "#endif\n"
            "}\n"
            "struct termite_block_q8_0 { half d; char qs[32]; };\n"
            "inline void termite_dequantize_q8_0_4x4_half(device const termite_block_q8_0 *xb, short il, thread half4x4 &reg) {\n"
@@ -10383,33 +10680,33 @@ static NSString *termite_metal_shader_source(void) {
            "    termite_quant_linear_mm_sg<termite_block_q4_0, 18u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_mm_sg.0 family
-           "template<uint Mode> inline void termite_q4_0_matrix_aligned_impl(device const float *input, device const uchar *weight, device float *output, constant termite_metal_linear_params &p, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg) {\n"
-           "    const bool Tail = Mode != 0u; const bool Unrolled = Mode == 2u;\n"
+           "template<uint Mode, bool Routed = false> inline void termite_q4_0_matrix_aligned_impl(device const float *input, device const uchar *weight, device float *output, constant termite_metal_linear_params &p, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg, device const uint *route_rows = nullptr) {\n"
+           "    const bool Wide = Mode == 3u; const bool Unrolled = Mode == 2u; const bool Tail = Mode == 1u || Unrolled;\n"
            "    weight += p.weight_offset;\n"
            "    threadgroup half *sa = (threadgroup half *)(shmem); threadgroup half *sb = (threadgroup half *)(shmem + 4096u);\n"
-           "    const short NR0 = 64; const short NR1 = 32; const short NK = 32; const short NL0 = 2; const short NL1 = 4;\n"
+           "    const short NR0 = 64; const short NR1 = Wide ? 64 : 32; const short NK = 32; const short NL0 = 2; const short NL1 = 4;\n"
            "    const int r0 = int(tg.x) * NR0; const int r1 = int(tg.y) * NR1; if (Unrolled ? (r0 >= int(p.out_dim) || r1 >= int(p.rows)) : (Tail && r1 >= int(p.rows))) return;\n"
            "    const short nr0 = Unrolled ? short(min(uint(NR0), p.out_dim - uint(r0))) : NR0; const short nr1 = Tail ? short(min(uint(NR1), p.rows - uint(r1))) : NR1;\n"
-           "    const short lr0 = Unrolled ? short(min(int(tiitg) / int(NL0), int(nr0) - 1)) : short(tiitg) / NL0; const short lr1 = Tail ? short(min(int(tiitg) / int(NL1), int(nr1) - 1)) : short(tiitg) / NL1; const short il0 = short(tiitg) % NL0; short il = il0;\n"
+           "    const short lr0 = Unrolled ? short(min(int(tiitg) / int(NL0), int(nr0) - 1)) : short(tiitg % 128u) / NL0; const short lr1 = Tail ? short(min(int(tiitg) / int(NL1), int(nr1) - 1)) : short(tiitg) / NL1; const short il0 = short(tiitg) % NL0; short il = il0;\n"
            "    device const termite_block_q4_0 *x = (device const termite_block_q4_0 *)(weight + (uint(r0 + lr0) * p.row_blocks * 18u)); const short iy = 8 * (short(tiitg) % NL1);\n"
-           "    device const float *y = input + uint(r1 + lr1) * p.in_dim + uint(iy);\n"
+           "    const uint input_row = Routed ? route_rows[uint(r1 + lr1)] / 8u : uint(r1 + lr1); device const float *y = input + input_row * p.in_dim + uint(iy);\n"
            "    simdgroup_half8x8 ma[4]; simdgroup_half8x8 mb[2]; simdgroup_float8x8 mc[8];\n"
            "    for (short i = 0; i < 8; ++i) mc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
            "    for (uint loop_k = 0u; loop_k < p.in_dim; loop_k += uint(NK)) {\n"
-           "        half4x4 temp_a; termite_dequantize_q4_0_4x4_half(x, il, temp_a); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-           "        TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) { " ANTFLY_MSL_QUANT_SWIZZLE16("", "", "8", "temp_a") " }\n"
+           "        half4x4 temp_a; if (!Wide || tiitg < 128u) termite_dequantize_q4_0_4x4_half(x, il, temp_a); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        if (!Wide || tiitg < 128u) { TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) { " ANTFLY_MSL_QUANT_SWIZZLE16("", "", "8", "temp_a") " } }\n"
            "        if (Unrolled) {\n"
            "        TERMITE_FOR_UNROLL" ANTFLY_MSL_QUANT_SCALAR_INPUT8() "\n"
            "        } else {\n"
-           "        const short sx = short(tiitg) % NL1; const short sy = (short(tiitg) / NL1) / 8; const short ly = (short(tiitg) / NL1) % 8; const short ib = 4 * sx + sy;\n"
+           "        const short sx = short(tiitg) % NL1; const short sy = (short(tiitg) / NL1) / 8; const short ly = (short(tiitg) / NL1) % 8; const short ib = (Wide ? 8 : 4) * sx + sy;\n"
            "        *(threadgroup half2x4 *)(sb + 64 * ib + 8 * ly) = (half2x4)(*((device const float2x4 *)y));\n"
            "        }\n"
            "        x = x + 1; if (!Unrolled) y += uint(NK); threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "        threadgroup const half *lsma = sa + 4 * 64 * (uint(sgitg) % 2u); threadgroup const half *lsmb = sb + 2 * 64 * (uint(sgitg) / 2u);\n"
-           "        " ANTFLY_MSL_MATRIX_4X2_MMA("TERMITE_FOR_UNROLL", "simdgroup_barrier(mem_flags::mem_none); ", "lsma", "lsmb", "mc", "4") "\n"
+           "        " ANTFLY_MSL_MATRIX_4X2_MMA("TERMITE_FOR_UNROLL", "simdgroup_barrier(mem_flags::mem_none); ", "lsma", "lsmb", "mc", "(Wide ? 8 : 4)") "\n"
            "    }\n"
            "    if ((!Unrolled || r0 + NR0 <= int(p.out_dim)) && (!Tail || r1 + NR1 <= int(p.rows))) { device float *C = output + uint(r1) * p.out_dim + uint(r0) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * p.out_dim; " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "C", "p.out_dim") " }\n"
-           "    else { threadgroup_barrier(mem_flags::mem_threadgroup); threadgroup float *temp_str = ((threadgroup float *)shmem) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * uint(NR0); " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "temp_str", "uint(NR0)") " threadgroup_barrier(mem_flags::mem_threadgroup); if (sgitg == 0) { for (int j = int(tiitg); j < int(nr1); j += NR1) { device float *D = output + uint(r1 + j) * p.out_dim + uint(r0); threadgroup float *C = ((threadgroup float *)shmem) + uint(j) * uint(NR0); for (uint i = 0u; i < uint(Unrolled ? nr0 : NR0); ++i) D[i] = C[i]; } } }\n"
+           "    else { threadgroup_barrier(mem_flags::mem_threadgroup); threadgroup float *temp_str = ((threadgroup float *)shmem) + 32u * (uint(sgitg) & 1u) + 16u * (uint(sgitg) >> 1u) * uint(NR0); " ANTFLY_MSL_MATRIX_4X2_STORE("for ", "mc", "temp_str", "uint(NR0)") " threadgroup_barrier(mem_flags::mem_threadgroup); const uint columns = uint(Unrolled ? nr0 : NR0); for (uint index = uint(tiitg); index < uint(nr1) * columns; index += 128u) { const uint row = index / columns, col = index % columns; output[(uint(r1) + row) * p.out_dim + uint(r0) + col] = ((threadgroup float *)shmem)[row * uint(NR0) + col]; } }\n"
            "}\n"
            // tile-codegen:begin quant_metal.q4_0_mm_sg.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_unrolled) "\n"
@@ -10420,6 +10717,333 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            TERMITE_MSL_ABI_QUANT_MATRIX(termite_q4_0_linear_mm_sg_aligned_tail) "\n"
            "    termite_q4_0_matrix_aligned_impl<1u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+           "}\n"
+           TERMITE_MSL_ABI_QUANT_MATRIX(q4_0_f32_dense_projection_64x64) "\n"
+           "    termite_q4_0_matrix_aligned_impl<3u>(input, weight, output, p, shmem, tiitg, sgitg, tg);\n"
+           "}\n"
+           "struct q4_0_grouped_plane {\n"
+           "    termite_metal_linear_params linear;\n"
+           "    uint first_row;\n"
+           "    uint expert;\n"
+           "};\n"
+           "\n"
+           "template<bool Routed> inline void grouped_q4_project(\n"
+           "    device const float *input, device const uchar *weights, device float *output,\n"
+           "    constant q4_0_grouped_plane *planes, device const uint2 *tiles, uint expert_bytes,\n"
+           "    device const uint *route_rows, threadgroup char *scratch, ushort thread_id,\n"
+           "    ushort simd_group, uint3 group) {\n"
+           "    const uint2 tile = tiles[group.y];\n"
+           "    constant q4_0_grouped_plane &plane = planes[tile.x];\n"
+           "    if (Routed) route_rows += plane.first_row;\n"
+           "    else input += ulong(plane.first_row) * plane.linear.in_dim;\n"
+           "    output += ulong(plane.first_row) * plane.linear.out_dim;\n"
+           "    weights += ulong(plane.expert) * expert_bytes;\n"
+           "    const uint3 position(group.x, tile.y, 0);\n"
+           "    if ((plane.linear.rows & 31u) != 0) {\n"
+           "        termite_q4_0_matrix_aligned_impl<1, Routed>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position, route_rows);\n"
+           "    } else {\n"
+           "        termite_q4_0_matrix_aligned_impl<0, Routed>(input, weights, output, plane.linear, scratch, thread_id, simd_group, position, route_rows);\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           "kernel void q4_0_f32_grouped_projection_32x64(\n"
+           "    device const float *input [[buffer(0)]],\n"
+           "    device const uchar *weights [[buffer(1)]],\n"
+           "    device float *output [[buffer(2)]],\n"
+           "    constant q4_0_grouped_plane *planes [[buffer(3)]],\n"
+           "    device const uint2 *tiles [[buffer(4)]],\n"
+           "    constant uint &expert_bytes [[buffer(5)]],\n"
+           "    threadgroup char *scratch [[threadgroup(0)]],\n"
+           "    ushort thread_id [[thread_index_in_threadgroup]],\n"
+           "    ushort simd_group [[simdgroup_index_in_threadgroup]],\n"
+           "    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    grouped_q4_project<false>(input, weights, output, planes, tiles, expert_bytes, nullptr, scratch, thread_id, simd_group, group);\n"
+           "}\n"
+           "\n"
+           "kernel void q4_0_f32_routed_projection_32x64(\n"
+           "    device const float *input [[buffer(0)]],\n"
+           "    device const uchar *weights [[buffer(1)]],\n"
+           "    device float *output [[buffer(2)]],\n"
+           "    constant q4_0_grouped_plane *planes [[buffer(3)]],\n"
+           "    device const uint2 *tiles [[buffer(4)]],\n"
+           "    constant uint &expert_bytes [[buffer(5)]],\n"
+           "    device const uint *route_rows [[buffer(6)]],\n"
+           "    threadgroup char *scratch [[threadgroup(0)]],\n"
+           "    ushort thread_id [[thread_index_in_threadgroup]],\n"
+           "    ushort simd_group [[simdgroup_index_in_threadgroup]],\n"
+           "    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    grouped_q4_project<true>(input, weights, output, planes, tiles, expert_bytes, route_rows, scratch, thread_id, simd_group, group);\n"
+           "}\n"
+           "\n"
+           "// Each of four SIMD groups consumes the same routed input tile for both\n"
+           "// projections. The two packed banks have independent strides and FP32 sums.\n"
+           "inline void store_q4_projection_tile(thread simdgroup_float8x8 *values,\n"
+           "    device float *out, threadgroup float *scratch, uint first_row, uint first_column,\n"
+           "    uint rows, uint pitch, ushort thread_id, ushort simd_group) {\n"
+           "    const uint x = 32u * (simd_group & 1u);\n"
+           "    const uint y = 16u * (simd_group >> 1u);\n"
+           "    device float *base = out + first_row * pitch + first_column;\n"
+           "    if (rows == 32u) {\n"
+           "        for (ushort i = 0; i < 8; ++i)\n"
+           "            simdgroup_store(values[i], base + x + 8u * (i % 4u) + (y + 8u * (i / 4u)) * pitch, pitch);\n"
+           "        return;\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (ushort i = 0; i < 8; ++i)\n"
+           "        simdgroup_store(values[i], scratch + x + 8u * (i % 4u) + (y + 8u * (i / 4u)) * 64u, 64u);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint index = thread_id; index < rows * 64u; index += 128u)\n"
+           "        base[(index / 64u) * pitch + index % 64u] = scratch[index];\n"
+           "}\n"
+           "\n"
+           "kernel void q4_0_f32_routed_pair_32x64(\n"
+           "    device const float *input [[buffer(0)]], device const uchar *first [[buffer(1)]],\n"
+           "    device float *first_output [[buffer(2)]], constant q4_0_grouped_plane *planes [[buffer(3)]],\n"
+           "    device const uint2 *tiles [[buffer(4)]], constant uint &first_stride [[buffer(5)]],\n"
+           "    device const uint *route_rows [[buffer(6)]], constant uint &second_stride [[buffer(7)]],\n"
+           "    device const uchar *second [[buffer(8)]], device float *second_output [[buffer(9)]],\n"
+           "    threadgroup char *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]],\n"
+           "    ushort simd [[simdgroup_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    const uint2 tile = tiles[group.y];\n"
+           "    constant q4_0_grouped_plane &plane = planes[tile.x];\n"
+           "    const uint row = 32u * tile.y, col = 64u * group.x;\n"
+           "    const uint nr = min(32u, plane.linear.rows - row);\n"
+           "    const uint first_row = plane.first_row + row;\n"
+           "    const uint src = route_rows[first_row + min(uint(tid / 4u), nr - 1u)] / 8u;\n"
+           "    device const float *input_lane = input + src * plane.linear.in_dim + 8u * (tid % 4u);\n"
+           "    const uint offset = (col + tid / 2u) * plane.linear.row_blocks * 18u;\n"
+           "    device const termite_block_q4_0 *a = (device const termite_block_q4_0 *)(first + ulong(plane.expert) * first_stride + offset);\n"
+           "    device const termite_block_q4_0 *b = (device const termite_block_q4_0 *)(second + ulong(plane.expert) * second_stride + offset);\n"
+           "    threadgroup half *wa = (threadgroup half *)scratch;\n"
+           "    threadgroup half *xx = (threadgroup half *)(scratch + 4096);\n"
+           "    threadgroup half *wb = (threadgroup half *)(scratch + 8192);\n"
+           "    simdgroup_float8x8 acc_a[8], acc_b[8];\n"
+           "    for (ushort i = 0; i < 8; ++i) {\n"
+           "        acc_a[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "        acc_b[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n"
+           "    }\n"
+           "    const short il = short(tid % 2u);\n"
+           "    for (uint block = 0; block < plane.linear.row_blocks; ++block) {\n"
+           "        half4x4 da, db;\n"
+           "        termite_dequantize_q4_0_4x4_half(a + block, il, da);\n"
+           "        termite_dequantize_q4_0_4x4_half(b + block, il, db);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        TERMITE_FOR_UNROLL(short i = 0; i < 16; ++i) {\n"
+           "            const uint slot = 64u * (8u * (2u * il + i / 8) + tid / 16u) + 8u * (i % 8) + (tid / 2u) % 8u;\n"
+           "            wa[slot] = da[i / 4][i % 4];\n"
+           "            wb[slot] = db[i / 4][i % 4];\n"
+           "        }\n"
+           "        const uint input_slot = 64u * (4u * (tid % 4u) + tid / 32u) + 8u * ((tid / 4u) % 8u);\n"
+           "        *(threadgroup half2x4 *)(xx + input_slot) = (half2x4)(*(device const float2x4 *)(input_lane + block * 32u));\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        TERMITE_FOR_UNROLL(short k = 0; k < 4; ++k) {\n"
+           "            simdgroup_half8x8 w[4], x[2];\n"
+           "            const uint wslot = 512u * k + 256u * (simd % 2u);\n"
+           "            const uint xslot = 256u * k + 128u * (simd / 2u);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wa + wslot + 64u * i, 8);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 2; ++i) simdgroup_load(x[i], xx + xslot + 64u * i, 8);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_a[i], x[i / 4], w[i % 4], acc_a[i]);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 4; ++i) simdgroup_load(w[i], wb + wslot + 64u * i, 8);\n"
+           "            simdgroup_barrier(mem_flags::mem_none);\n"
+           "            TERMITE_FOR_UNROLL(short i = 0; i < 8; ++i) simdgroup_multiply_accumulate(acc_b[i], x[i / 4], w[i % 4], acc_b[i]);\n"
+           "        }\n"
+           "    }\n"
+           "    store_q4_projection_tile(acc_a, first_output, (threadgroup float *)scratch, first_row, col, nr, plane.linear.out_dim, tid, simd);\n"
+           "    store_q4_projection_tile(acc_b, second_output, (threadgroup float *)scratch, first_row, col, nr, plane.linear.out_dim, tid, simd);\n"
+           "}\n"
+           "struct RouteShape { uint rows, experts, top_k, tile_rows; };\n"
+           "struct ExpertRun { uint start, count, tile_start, tiles; };\n"
+           "\n"
+           "// Each route block writes its expert histogram and each route's stable local\n"
+           "// rank. SIMD-group-local counters avoid contention across the threadgroup.\n"
+           "kernel void index_expert_routes(device const uint *ids [[buffer(0)]],\n"
+           "                                device uint *ranks [[buffer(1)]],\n"
+           "                                device uint *histogram [[buffer(2)]],\n"
+           "                                constant RouteShape &s [[buffer(3)]],\n"
+           "                                uint block [[threadgroup_position_in_grid]],\n"
+           "                                uint tid [[thread_index_in_threadgroup]],\n"
+           "                                uint lane [[thread_index_in_simdgroup]],\n"
+           "                                uint simd [[simdgroup_index_in_threadgroup]]) {\n"
+           "    // The validated shape has 128 experts, four 32-lane SIMD groups per block.\n"
+           "    threadgroup atomic_uint counts[4][128];\n"
+           "    threadgroup atomic_uint first_lane[128];\n"
+           "    atomic_store_explicit(&first_lane[tid], 128u, memory_order_relaxed);\n"
+           "    for (uint group = 0; group < 4; ++group) atomic_store_explicit(&counts[group][tid], 0u, memory_order_relaxed);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    const uint route = block * 128u + tid;\n"
+           "    const uint id = route < s.rows * s.top_k ? ids[route] : 128u;\n"
+           "    if (id < 128u) {\n"
+           "        atomic_fetch_add_explicit(&counts[simd][id], 1u, memory_order_relaxed);\n"
+           "        atomic_fetch_min_explicit(&first_lane[id], tid, memory_order_relaxed);\n"
+           "    }\n"
+           "    uint before = 0;\n"
+           "    for (ushort j = 0; j < 32; ++j) {\n"
+           "        const uint peer = simd_shuffle(id, j);\n"
+           "        before += uint(j < lane && peer == id);\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    if (id < 128u) {\n"
+           "        for (uint prior = 0; prior < simd; ++prior) before += atomic_load_explicit(&counts[prior][id], memory_order_relaxed);\n"
+           "        ranks[route] = before;\n"
+           "    }\n"
+           "    uint count = 0;\n"
+           "    for (uint group = 0; group < 4; ++group) count += atomic_load_explicit(&counts[group][tid], memory_order_relaxed);\n"
+           "    histogram[block * 128u + tid] = count | (atomic_load_explicit(&first_lane[tid], memory_order_relaxed) << 8);\n"
+           "}\n"
+           "\n"
+           "// A lane owns one expert. The request runtime visits active experts in order\n"
+           "// of first selection. Keep that order through projection and scatter-add.\n"
+           "kernel void compact_expert_runs(device uint *histogram [[buffer(0)]],\n"
+           "                                device ExpertRun *runs [[buffer(1)]],\n"
+           "                                device uint2 *tiles [[buffer(2)]],\n"
+           "                                constant RouteShape &s [[buffer(3)]],\n"
+           "                                uint expert [[thread_index_in_threadgroup]]) {\n"
+           "    const uint blocks = (s.rows * s.top_k + 127u) / 128u;\n"
+           "    uint count = 0;\n"
+           "    uint first = s.rows * s.top_k + expert;\n"
+           "    for (uint block = 0; block < blocks; ++block) {\n"
+           "        const uint ix = block * 128u + expert;\n"
+           "        const uint entry = histogram[ix];\n"
+           "        const uint n = entry & 255u;\n"
+           "        if (n && !count) first = block * 128u + (entry >> 8);\n"
+           "        histogram[ix] = count;\n"
+           "        count += n;\n"
+           "    }\n"
+           "    const uint nt = count > 8 ? (count + s.tile_rows - 1) / s.tile_rows : 0;\n"
+           "    threadgroup uint3 contributions[128];\n"
+           "    contributions[expert] = uint3(first, count, nt);\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    uint start = 0, tile = 0;\n"
+           "    for (uint other = 0; other < 128; ++other) {\n"
+           "        uint3 peer = contributions[other];\n"
+           "        if (peer.x < first) { start += peer.y; tile += peer.z; }\n"
+           "    }\n"
+           "    runs[expert] = {start, count, tile, nt};\n"
+           "    for (uint t = 0; t < nt; ++t) tiles[tile+t] = uint2(expert, t*s.tile_rows);\n"
+           "}\n"
+           "\n"
+           "kernel void scatter_sorted_routes(device const uint *ids [[buffer(0)]],\n"
+           "                                  device const uint *ranks [[buffer(1)]],\n"
+           "                                  device const uint *offsets [[buffer(2)]],\n"
+           "                                  device const ExpertRun *runs [[buffer(3)]],\n"
+           "                                  device uint *forward [[buffer(4)]],\n"
+           "                                  device uint *inverse [[buffer(5)]],\n"
+           "                                  constant RouteShape &s [[buffer(6)]],\n"
+           "                                  uint route [[thread_position_in_grid]]) {\n"
+           "    if (route >= s.rows * s.top_k) return;\n"
+           "    const uint expert = ids[route];\n"
+           "    const uint sorted = runs[expert].start + offsets[(route/128u)*128u + expert] + ranks[route];\n"
+           "    forward[sorted] = route; inverse[route] = sorted;\n"
+           "}\n"
+           "\n"
+           "// Consume the stable order with the actual Gemma 4 A4B FP32 input row width.\n"
+           "kernel void gather_expert_inputs(device const uint *forward [[buffer(0)]],\n"
+           "                                 device const uint4 *input [[buffer(1)]],\n"
+           "                                 device uint4 *packed [[buffer(2)]],\n"
+           "                                 constant RouteShape &s [[buffer(3)]],\n"
+           "                                 uint gid [[thread_position_in_grid]]) {\n"
+           "    const uint width4 = 2816u / 4u;\n"
+           "    if (gid >= s.rows*s.top_k*width4) return;\n"
+           "    const uint route = forward[gid/width4];\n"
+           "    packed[gid] = input[(route/s.top_k)*width4 + gid%width4];\n"
+           "}\n"
+           "\n"
+           "// Publish the packed eight-word plane ABI used by q4_0_f32_grouped_projection_32x64.\n"
+           "// The x/y/z indirect grid is written by the last nonempty run in first-use order.\n"
+           "kernel void write_q4_projection_directory(device const ExpertRun *runs [[buffer(0)]],\n"
+           "                                          device uint *planes [[buffer(1)]],\n"
+           "                                          device uint2 *projection_tiles [[buffer(2)]],\n"
+           "                                          device uint *grid [[buffer(3)]],\n"
+           "                                          device uint2 *short_rows [[buffer(4)]],\n"
+           "                                          constant uint4 &shape [[buffer(5)]],\n"
+           "                                          uint expert [[thread_position_in_grid]]) {\n"
+           "    const ExpertRun run = runs[expert];\n"
+           "    device uint *plane = planes + 8u * expert;\n"
+           "    plane[0] = run.count;\n"
+           "    plane[1] = run.count ? shape.x : 0;\n"
+           "    plane[2] = run.count ? shape.y : 0;\n"
+           "    plane[3] = plane[1] / 32u;\n"
+           "    plane[4] = plane[5] = 0;\n"
+           "    plane[6] = run.count ? run.start : 0;\n"
+           "    plane[7] = run.count ? expert : 0;\n"
+           "    for (uint i = 0; i < run.tiles; ++i)\n"
+           "        projection_tiles[run.tile_start + i] = uint2(expert, i);\n"
+           "    const bool last = run.count && run.start + run.count == shape.z;\n"
+           "    uint short_start = 0;\n"
+           "    if (last || (run.count && run.count <= 8)) {\n"
+           "        for (uint i = 0; i < 128; ++i) {\n"
+           "            const ExpertRun other = runs[i];\n"
+           "            if (other.count <= 8 && other.start < run.start) short_start += other.count;\n"
+           "        }\n"
+           "        if (run.count <= 8) {\n"
+           "            for (uint row = 0; row < run.count; ++row)\n"
+           "                short_rows[short_start + row] = uint2(run.start + row, expert);\n"
+           "        }\n"
+           "    }\n"
+           "    if (last) {\n"
+           "        grid[3] = shape.y / 8u;\n"
+           "        grid[4] = short_start + (run.count <= 8 ? run.count : 0);\n"
+           "        grid[5] = 1;\n"
+           "        grid[0] = shape.y / 64u;\n"
+           "        grid[1] = run.tile_start + run.tiles;\n"
+           "        grid[2] = 1;\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           "kernel void gather_projection_rows(device const uint *forward [[buffer(0)]],\n"
+           "                                   device const uint4 *input [[buffer(1)]],\n"
+           "                                   device uint4 *packed [[buffer(2)]],\n"
+           "                                   constant uint4 &shape [[buffer(3)]],\n"
+           "                                   uint gid [[thread_position_in_grid]]) {\n"
+           "    const uint width = shape.x / 4u;\n"
+           "    if (gid >= shape.z * width) return;\n"
+           "    const uint source = forward[gid / width] / shape.w;\n"
+           "    packed[gid] = input[source * width + gid % width];\n"
+           "}\n"
+           "\n"
+           "// In the runtime the scatter table is built by walking the grouped projections\n"
+           "// in increasing row order. Sorting each token's eight inverse positions gives\n"
+           "// that same addition order, including when expert IDs are non-monotonic.\n"
+           "kernel void prepare_eight_route_scatter(device const uint *inverse [[buffer(0)]],\n"
+           "                                        device const uint *ids [[buffer(1)]],\n"
+           "                                        device const float *weights [[buffer(2)]],\n"
+           "                                        device const float *expert_scales [[buffer(3)]],\n"
+           "                                        device uint *table [[buffer(4)]],\n"
+           "                                        device float *grouped_weights [[buffer(5)]],\n"
+           "                                        constant uint &rows [[buffer(6)]],\n"
+           "                                        uint row [[thread_position_in_grid]]) {\n"
+           "    if (row >= rows) return;\n"
+           "    uint sorted[8];\n"
+           "    for (uint k = 0; k < 8; ++k) {\n"
+           "        uint slot = 8 * row + k;\n"
+           "        uint position = inverse[slot];\n"
+           "        grouped_weights[position] = weights[slot] * expert_scales[ids[slot]];\n"
+           "        uint i = k;\n"
+           "        while (i && sorted[i - 1] > position) {\n"
+           "            sorted[i] = sorted[i - 1];\n"
+           "            --i;\n"
+           "        }\n"
+           "        sorted[i] = position;\n"
+           "    }\n"
+           "    table[row] = 8 * row;\n"
+           "    if (row + 1 == rows) table[rows] = 8 * rows;\n"
+           "    for (uint k = 0; k < 8; ++k) table[rows + 1 + 8 * row + k] = sorted[k];\n"
+           "}\n"
+           "\n"
+           "kernel void swap_q4_projection_dimensions(device const uint *gate [[buffer(0)]],\n"
+           "                                          device uint *down [[buffer(1)]],\n"
+           "                                          device const uint *gate_grid [[buffer(2)]],\n"
+           "                                          device uint *down_grid [[buffer(3)]],\n"
+           "                                          uint expert [[thread_position_in_grid]]) {\n"
+           "    const uint base = 8u * expert;\n"
+           "    for (uint i = 0; i < 8; ++i) down[base+i] = gate[base+i];\n"
+           "    down[base+1] = gate[base+2];\n"
+           "    down[base+2] = gate[base+1];\n"
+           "    down[base+3] = gate[base+2] / 32u;\n"
+           "    if (expert < 6u) down_grid[expert] = gate_grid[expert] * ((expert == 0u || expert == 3u) ? 4u : 1u);\n"
            "}\n"
            // tile-codegen:end quant_metal.q4_0_mm_sg.1 family
            "inline void termite_q4_0_pair_activation_mm_m32_n64_impl(device const float *input, device const uchar *weight_gate, device const uchar *weight_up, device float *output, constant termite_metal_linear_params &p, constant termite_metal_apply_activation_params &ap, threadgroup char *shmem, ushort tiitg, ushort sgitg, uint3 tg, bool tail) {\n"
@@ -11069,15 +11693,45 @@ static NSString *termite_metal_shader_source(void) {
            "    if (tid == 0u) inv_scale[0] = inv_rms;\n"
            "}\n"
 
-           "kernel void termite_apply_rms_norm_rows(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_apply_row_norm_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    if (gid >= p.rows) return;\n"
-           "    if (p.hidden_size == 0) return;\n"
-           "    uint row_base = gid * p.hidden_size;\n"
+           "kernel void termite_apply_rms_norm_rows(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_apply_row_norm_params &p [[buffer(3)]], uint2 gid [[thread_position_in_grid]], uint2 grid [[threads_per_grid]]) {\n"
+           "    const bool cooperative = grid.y > 1u;\n"
+           "    const uint row = cooperative ? gid.y : gid.x;\n"
+           "    const uint lane = cooperative ? gid.x : 0u;\n"
+           "    if (row >= p.rows || p.hidden_size == 0u) return;\n"
+           "    const uint row_base = row * p.hidden_size;\n"
+           "#if defined(ANTFLY_PACKED_ROW_RMS)\n"
+           "    if (p.hidden_size == 2816u && p.rows > 32u && p.rows <= 896u) {\n"
+           "        device const packed_float4 *values = (device const packed_float4 *)(input + row_base);\n"
+           "        device const packed_float4 *weights = (device const packed_float4 *)weight;\n"
+           "        device packed_float4 *results = (device packed_float4 *)(output + row_base);\n"
+           "        const uint vectors = p.hidden_size / 4u;\n"
+           "        float inv_rms = 0.0f;\n"
+           "        if (lane == 0u) {\n"
+           "            float sum = 0.0f;\n"
+           "            for (uint i = 0; i < vectors; ++i) {\n"
+           "                float4 x = values[i];\n"
+           "                sum += x.x * x.x;\n"
+           "                sum += x.y * x.y;\n"
+           "                sum += x.z * x.z;\n"
+           "                sum += x.w * x.w;\n"
+           "            }\n"
+           "            inv_rms = rsqrt(sum / float(p.hidden_size) + p.eps);\n"
+           "        }\n"
+           "        if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n"
+           "        for (uint i = lane; i < vectors; i += cooperative ? grid.x : 1u)\n"
+           "            results[i] = float4(values[i]) * inv_rms * float4(weights[i]);\n"
+           "        return;\n"
+           "    }\n"
+           "#endif\n"
+           "    float inv_rms = 0.0f;\n"
+           "    if (lane == 0u) {\n"
            "    float mean_square = 0.0f;\n"
            "    for (uint i = 0; i < p.hidden_size; ++i) { float x = input[row_base + i]; mean_square += x * x; }\n"
            "    mean_square /= float(p.hidden_size);\n"
-           "    float inv_rms = rsqrt(mean_square + p.eps);\n"
-           "    for (uint i = 0; i < p.hidden_size; ++i) output[row_base + i] = input[row_base + i] * inv_rms * weight[i];\n"
+           "    inv_rms = rsqrt(mean_square + p.eps);\n"
+           "    }\n"
+           "    if (cooperative) inv_rms = simd_broadcast_first(inv_rms);\n"
+           "    for (uint i = lane; i < p.hidden_size; i += cooperative ? grid.x : 1u) output[row_base + i] = input[row_base + i] * inv_rms * weight[i];\n"
            "}\n"
            "kernel void termite_apply_rms_norm_rows_reduce(device const float *input [[buffer(0)]], device const float *weight [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_apply_row_norm_params &p [[buffer(3)]], threadgroup float *shmem [[threadgroup(0)]], uint tid [[thread_index_in_threadgroup]], uint tpg [[threads_per_threadgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
            "    if (row >= p.rows) return; termite_rms_norm_tree<false, false>(input, weight, input, output, shmem, row * p.hidden_size, p.hidden_size, p.eps, 1.0f, tid, tpg);\n"
@@ -15728,6 +16382,17 @@ static NSString *termite_metal_shader_source(void) {
            "    uint channel=i%p.dim, row=i/p.dim, px=p.gx/p.merge, py=p.gy/p.merge;\n"
            "    uint batch=row/(px*py), y=(row/px)%py, x=row%px;\n"
            "    uint base=(batch*p.gx*p.gy+y*p.merge*p.gx+x*p.merge)*p.dim+channel;\n"
+           "    if ((p.flags & 2u) != 0u) {\n"
+           "        const float fraction = precise::divide(1.0f, float(p.merge * p.merge));\n"
+           "        float mean = 0.0f;\n"
+           "        for (uint dy = 0; dy < p.merge; ++dy)\n"
+           "            for (uint dx = 0; dx < p.merge; ++dx)\n"
+           "                mean = fma(input[base + (dy * p.gx + dx) * p.dim], fraction, mean);\n"
+           "        float value = float(bfloat(mean)) * p.factor;\n"
+           "        if (p.flags & 1u) value = (value - bias[channel]) * scale[channel];\n"
+           "        output[i] = float(bfloat(value));\n"
+           "        return;\n"
+           "    }\n"
            "    float sum=input[base];\n"
            "    for (uint dy=0; dy<p.merge; ++dy) for (uint dx=0; dx<p.merge; ++dx) if (dy || dx) sum=sum+input[base+(dy*p.gx+dx)*p.dim];\n"
            "    float value=sum*p.factor;\n"
@@ -18053,6 +18718,141 @@ static NSString *termite_metal_shader_source(void) {
            "    if (q0 + 32u <= p.seq_len) { for (uint qp = 0u; qp < 2u; ++qp) { const uint qgroup = qgroup_base + qp * 2u; const uint output_base = (b * p.seq_len + q0 + qgroup * 8u) * hidden + h * 64u + dslice; for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[qp][dt], output + output_base + dt * 8u, hidden); } return; }\n"
            "    for (uint qp = 0u; qp < 2u; ++qp) for (uint dt = 0u; dt < 2u; ++dt) simdgroup_store(mo[qp][dt], so + (uint(sgitg) + qp * 8u) * 128u + dt * 8u, 16u); " ANTFLY_MSL_VISION64_TAIL() "\n"
            "}\n"
+           // tile-codegen:begin attention.sdpa_f32_hd72_q8.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "// Four SIMD groups accumulate each eight-query tile. All query tiles share\n"
+           "// the same 32 keys and value columns across the full threadgroup.\n"
+           "template <uint Rows> struct antfly_sdpa_hd72_workspace {\n"
+           "    float queries[Rows * 72], block[32 * 72], scores[Rows * 32], probs[Rows * 32];\n"
+           "    float diag[Rows * 8], peaks[Rows], totals[Rows];\n"
+           "};\n"
+           "\n"
+           "template <uint Rows>\n"
+           "inline void antfly_sdpa_hd72_rows(device const float *q, device const float *k,\n"
+           "                                 device const float *v, device float *out,\n"
+           "                                 constant termite_metal_sdpa_f32_params &p,\n"
+           "                                 uint tid, ushort sg, ushort lane, uint3 group,\n"
+           "                                 threadgroup antfly_sdpa_hd72_workspace<Rows> &work) {\n"
+           "    constexpr uint D = 72;\n"
+           "    const uint n = p.seq_len, heads = p.num_heads, head = group.y % heads, first = Rows * group.x;\n"
+           "    const uint query_tile = sg / 4, column_group = sg % 4;\n"
+           "    const uint batch_offset = (group.y / heads) * n * heads * D;\n"
+           "    q += batch_offset;\n"
+           "    k += batch_offset;\n"
+           "    v += batch_offset;\n"
+           "    out += batch_offset;\n"
+           "    for (uint i = tid; i < Rows * D; i += Rows * 16) {\n"
+           "        uint row = first + i / D;\n"
+           "        work.queries[i] = row < n ? q[(row * heads + head) * D + i % D] * rsqrt(float(D)) : 0.f;\n"
+           "    }\n"
+           "    if (tid < Rows * 8)\n"
+           "        work.diag[tid] = 0.f;\n"
+           "    if (tid < Rows) {\n"
+           "        work.peaks[tid] = -INFINITY;\n"
+           "        work.totals[tid] = 0.f;\n"
+           "    }\n"
+           "    simdgroup_float8x8 result[3];\n"
+           "    for (uint i = 0; i < 3; ++i)\n"
+           "        result[i] = make_filled_simdgroup_matrix<float, 8>(0.f);\n"
+           "    for (uint start = 0; start < n; start += 32) {\n"
+           "        for (uint i = tid; i < 32 * D; i += Rows * 16) {\n"
+           "            uint row = start + i / D;\n"
+           "            work.block[i] = row < n ? k[(row * heads + head) * D + i % D] : 0.f;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 score = make_filled_simdgroup_matrix<float, 8>(0.f);\n"
+           "        for (uint d = 0; d < D; d += 8) {\n"
+           "            simdgroup_float8x8 a, b;\n"
+           "            simdgroup_load(a, work.queries + query_tile * 8 * D + d, D);\n"
+           "            simdgroup_load(b, work.block + column_group * 8 * D + d, D, 0, true);\n"
+           "            simdgroup_multiply_accumulate(score, a, b, score);\n"
+           "        }\n"
+           "        simdgroup_store(score, work.scores + query_tile * 8 * 32 + 8 * column_group, 32);\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        for (uint row = sg; row < Rows; row += Rows / 2) {\n"
+           "            float x = start + lane < n ? work.scores[row * 32 + lane] : -INFINITY;\n"
+           "            float m = max(work.peaks[row], simd_max(x)), alpha = exp(work.peaks[row] - m);\n"
+           "            float weight = exp(x - m);\n"
+           "            work.probs[row * 32 + lane] = weight;\n"
+           "            float sum = simd_sum(weight);\n"
+           "            if (!lane) {\n"
+           "                work.diag[(row / 8) * 64 + (row % 8) * 9] = alpha;\n"
+           "                work.totals[row] = alpha * work.totals[row] + sum;\n"
+           "                work.peaks[row] = m;\n"
+           "            }\n"
+           "        }\n"
+           "        for (uint i = tid; i < 32 * D; i += Rows * 16) {\n"
+           "            uint row = start + i / D;\n"
+           "            work.block[i] = row < n ? v[(row * heads + head) * D + i % D] : 0.f;\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "        simdgroup_float8x8 alpha;\n"
+           "        simdgroup_load(alpha, work.diag + query_tile * 64, 8);\n"
+           "        for (uint t = 0; t < 3; ++t) {\n"
+           "            uint col = (column_group + 4 * t) * 8;\n"
+           "            if (col >= D)\n"
+           "                break;\n"
+           "            simdgroup_float8x8 scaled;\n"
+           "            simdgroup_multiply(scaled, alpha, result[t]);\n"
+           "            result[t] = scaled;\n"
+           "            for (uint r = 0; r < 32; r += 8) {\n"
+           "                simdgroup_float8x8 a, b;\n"
+           "                simdgroup_load(a, work.probs + query_tile * 8 * 32 + r, 32);\n"
+           "                simdgroup_load(b, work.block + r * D + col, D);\n"
+           "                simdgroup_multiply_accumulate(result[t], a, b, result[t]);\n"
+           "            }\n"
+           "        }\n"
+           "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    }\n"
+           "    for (uint t = 0; t < 3; ++t) {\n"
+           "        uint col = (column_group + 4 * t) * 8;\n"
+           "        if (col < D)\n"
+           "            simdgroup_store(result[t], work.queries + query_tile * 8 * D + col, D);\n"
+           "    }\n"
+           "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    for (uint i = tid; i < Rows * D; i += Rows * 16) {\n"
+           "        uint row = first + i / D;\n"
+           "        if (row < n)\n"
+           "            out[(row * heads + head) * D + i % D] = work.queries[i] / work.totals[i / D];\n"
+           "    }\n"
+           "}\n"
+           "\n"
+           "kernel void antfly_sdpa_f32_hd72_q8(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
+           "                                    uint tid [[thread_index_in_threadgroup]],\n"
+           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_hd72_workspace<8> work;\n"
+           "    antfly_sdpa_hd72_rows<8>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end attention.sdpa_f32_hd72_q8.0 family
+           // tile-codegen:begin attention.sdpa_f32_hd72_q8.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_sdpa_f32_hd72_q16(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
+           "                                    uint tid [[thread_index_in_threadgroup]],\n"
+           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_hd72_workspace<16> work;\n"
+           "    antfly_sdpa_hd72_rows<16>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           "\n"
+           // tile-codegen:end attention.sdpa_f32_hd72_q8.1 family
+           // tile-codegen:begin attention.sdpa_f32_hd72_q8.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_sdpa_f32_hd72_q24(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],\n"
+           "                                    device const float *v [[buffer(2)]], device float *out [[buffer(5)]],\n"
+           "                                    constant termite_metal_sdpa_f32_params &p [[buffer(6)]],\n"
+           "                                    uint tid [[thread_index_in_threadgroup]],\n"
+           "                                    ushort sg [[simdgroup_index_in_threadgroup]],\n"
+           "                                    ushort lane [[thread_index_in_simdgroup]],\n"
+           "                                    uint3 group [[threadgroup_position_in_grid]]) {\n"
+           "    threadgroup antfly_sdpa_hd72_workspace<24> work;\n"
+           "    antfly_sdpa_hd72_rows<24>(q, k, v, out, p, tid, sg, lane, group, work);\n"
+           "}\n"
+           // tile-codegen:end attention.sdpa_f32_hd72_q8.2 family
            // tile-codegen:begin attention.vision_flash_q32.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            TERMITE_MSL_ABI_VISION_SDPA(termite_sdpa_f32_vision_hd64_flash_q32) "\n"
            "    threadgroup half sq[2048]; threadgroup half skv[2048]; threadgroup float ss[1024]; threadgroup half sp[1024]; threadgroup float sM[32]; threadgroup float sS[32]; threadgroup float sdiag[256]; threadgroup float so[2048];\n"
@@ -22932,6 +23732,7 @@ static int termite_metal_decode_runtime_prepare_planned_dense_linear_accesses(
 static bool termite_metal_should_coalesce_planned_compute_encoder(termite_metal_decode_runtime *runtime) {
     return runtime != NULL &&
         runtime->active_frame_cb != nil &&
+        !(runtime->separate_prefill_encoders && runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_PREFILL) &&
         termite_metal_coalesce_planned_compute_encoders_enabled();
 }
 
@@ -23458,6 +24259,45 @@ int termite_metal_decode_runtime_set_concurrent_planned_dispatch(
     if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -2;
     runtime->concurrent_planned_dispatch_requested = requested != 0;
     termite_metal_refresh_concurrent_planned_dispatch_policy(runtime);
+    return 0;
+}
+
+static id<MTLComputePipelineState> termite_metal_make_pipeline(id<MTLDevice> device, id<MTLLibrary> library, NSString *name);
+
+static void termite_metal_prepare_grouped_q4_projection(termite_metal_decode_runtime *runtime) {
+    if (runtime->q4_0_mm_sg_aligned_tail_pipeline != nil &&
+        runtime->q4_0_grouped_projection_pipeline == nil) {
+        const char *setting = getenv("ANTFLY_INFERENCE_METAL_GROUPED_Q4_PROJECTION");
+        const bool use_grouped = setting != NULL
+            ? termite_metal_env_flag_enabled(setting)
+            : [runtime->device.name isEqualToString:@"Apple M4 Max"];
+        if (use_grouped) {
+            runtime->q4_0_grouped_projection_pipeline = termite_metal_make_pipeline(
+                runtime->device, runtime->library, @"q4_0_f32_grouped_projection_32x64");
+        }
+    }
+}
+
+int antfly_metal_configure_grouped_flash_prefill(termite_metal_decode_runtime *runtime, int enable) {
+    if (runtime == NULL) return -1;
+    if (enable && (runtime->attention_flash_generated_pipeline == nil ||
+        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_FLASH_PREFILL_GENERATED")) ||
+        termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_FLASH_PREFILL_HD256")))) return -1;
+    if (enable) termite_metal_prepare_grouped_q4_projection(runtime);
+    if (enable && runtime->q4_0_mm_sg_aligned_pipeline && !runtime->q4_0_mm_sg_aligned_m64_pipeline &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DENSE_Q4_ROWS64"))) {
+        id<MTLComputePipelineState> wide = termite_metal_make_pipeline(
+            runtime->device, runtime->library, @"q4_0_f32_dense_projection_64x64");
+        if (wide.threadExecutionWidth == 32 && wide.maxTotalThreadsPerThreadgroup >= 256 &&
+            runtime->device.maxThreadgroupMemoryLength >= wide.staticThreadgroupMemoryLength + 8192)
+            runtime->q4_0_mm_sg_aligned_m64_pipeline = wide;
+    }
+    runtime->grouped_flash_prefill = enable != 0;
+    runtime->paired_q4_prefill_schedule = enable != 0 && [runtime->device.name isEqualToString:@"Apple M4 Max"];
+    const char *encoder_setting = getenv("ANTFLY_INFERENCE_METAL_SEPARATE_PREFILL_ENCODERS");
+    runtime->separate_prefill_encoders = enable != 0 && (encoder_setting != NULL
+        ? termite_metal_env_flag_enabled(encoder_setting)
+        : [runtime->device.name isEqualToString:@"Apple M4 Max"]);
     return 0;
 }
 
@@ -25331,6 +26171,12 @@ static id<MTLLibrary> termite_metal_make_library(id<MTLDevice> device, BOOL prec
         if (options == nil || ![options respondsToSelector:@selector(setMathMode:)]) return nil;
         options.mathMode = MTLMathModeSafe;
         if (options.mathMode != MTLMathModeSafe) return nil;
+    }
+    if (precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_FOUR_VALUES"))) {
+        options.preprocessorMacros = @{ @"ANTFLY_PAGED_PREFILL_FOUR_VALUES": @1 };
+    }
+    if (!precise_math && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_PREFILL_PACKED_RMS"))) {
+        options.preprocessorMacros = @{ @"ANTFLY_PACKED_ROW_RMS": @1 };
     }
     id<MTLLibrary> library = [device newLibraryWithSource:termite_metal_shader_source() options:options error:&error];
     if (library == nil && error != nil) {
@@ -27417,7 +28263,32 @@ static int termite_metal_encode_quant_matmul_generic_pair_on_encoder(
         NSUInteger thread_width = pipeline.maxTotalThreadsPerThreadgroup;
         if (thread_width == 0) thread_width = 32;
         if (thread_width > descriptor->out_dim && descriptor->out_dim > 0) thread_width = descriptor->out_dim;
-        antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, descriptor->rows, 1), MTLSizeMake(thread_width, 1, 1));
+        MTLSize group = MTLSizeMake(thread_width, 1, 1);
+        NSUInteger dispatch_rows = descriptor->rows;
+        if (pipeline == runtime->q4_0_pair_pipeline && descriptor->rows >= 8) {
+            const char *group_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_2D_GROUP");
+            const char *rows_setting = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_TWO_ROWS");
+            const char *four_rows = getenv("ANTFLY_INFERENCE_METAL_Q4_PAIR_FOUR_ROWS");
+            BOOL resident_four_rows = NO;
+            if (!four_rows && !rows_setting && !group_setting && descriptor->rows == 870 &&
+                antfly_metal_resident_decode_request && !runtime->grouped_flash_prefill && thread_width >= 64) {
+                const char *routing = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
+                resident_four_rows = !routing || termite_metal_env_flag_enabled(routing);
+            }
+            if (thread_width >= 64 && (group_setting ? termite_metal_env_flag_enabled(group_setting) :
+                (resident_four_rows || runtime->paired_q4_prefill_schedule))) {
+                group = MTLSizeMake(8, 8, 1);
+            }
+            const BOOL four_row_default = resident_four_rows || (!rows_setting && !group_setting &&
+                runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
+                (descriptor->rows == 896 || descriptor->rows == 166));
+            if (four_rows ? termite_metal_env_flag_enabled(four_rows) : four_row_default) {
+                dispatch_rows = (dispatch_rows + 3) / 4;
+            } else if (rows_setting ? termite_metal_env_flag_enabled(rows_setting) : runtime->paired_q4_prefill_schedule) {
+                dispatch_rows = (dispatch_rows + 1) / 2;
+            }
+        }
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(descriptor->out_dim, dispatch_rows, 1), group);
     } else {
         const size_t total = descriptor->rows * descriptor->out_dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(pipeline, total), 1, 1));
@@ -29248,6 +30119,14 @@ static int termite_metal_encode_quant_matmul_generic_none_on_encoder(
                     (descriptor->rows + 31u) / 32u,
                     1);
                 reduce_threads = MTLSizeMake(128, 1, 1);
+                if (use_q4_0_mm_sg_aligned && runtime->grouped_flash_prefill &&
+                    descriptor->rows % 64u == 0 && runtime->q4_0_mm_sg_aligned_m64_pipeline) {
+                    // Eight SIMD groups share one weight tile across 64 prompt rows.
+                    pipeline = runtime->q4_0_mm_sg_aligned_m64_pipeline;
+                    reduce_shmem_floats = 2048u;
+                    reduce_threadgroups.height = descriptor->rows / 64u;
+                    reduce_threads.width = 256u;
+                }
             } else if (descriptor->rows == 1 && use_sumsq && use_f16_input && runtime->q4_0_reduce_f16_input_sumsq_pipeline != nil) {
                 pipeline = runtime->q4_0_reduce_f16_input_sumsq_pipeline;
                 use_reduce = YES;
@@ -29394,10 +30273,10 @@ static int termite_metal_encode_quant_matmul_generic_none_on_encoder(
                     termite_metal_a4b_high_memory_feature_enabled(
                         "TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG1",
                         "TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG1");
-                const bool use_nr4_nsg2 = !use_nr4_nsg1 &&
+                const bool use_nr4_nsg2 = !use_nr8_nsg1 && !use_nr6_nsg1 && !use_nr4_nsg1 &&
                     termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR4_NSG2")) &&
                     !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR4_NSG2"));
-                const bool use_nr1 = !use_nr4_nsg2 &&
+                const bool use_nr1 = !use_nr8_nsg1 && !use_nr6_nsg1 && !use_nr4_nsg1 && !use_nr4_nsg2 &&
                     termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_A4B_LM_HEAD_NR1")) &&
                     !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_A4B_LM_HEAD_NR1"));
                 id<MTLComputePipelineState> nbodd_pipeline = use_nr8_nsg1
@@ -31592,6 +32471,7 @@ static bool termite_metal_e2b_flash_prefill_hd256_shape(
 }
 
 static bool termite_metal_generated_flash_prefill_shape_enabled(
+    const termite_metal_decode_runtime *runtime,
     size_t num_heads,
     size_t num_kv_heads,
     size_t head_dim,
@@ -31603,7 +32483,7 @@ static bool termite_metal_generated_flash_prefill_shape_enabled(
         // The A4B-specific rollback wins over the broad generated-kernel opt-in
         // so production can isolate this exact geometry without disabling the
         // already-qualified E4B lane.
-        return termite_metal_a4b_flash_prefill_hd256_enabled();
+        return runtime->grouped_flash_prefill || termite_metal_a4b_flash_prefill_hd256_enabled();
     }
     if (termite_metal_e2b_flash_prefill_hd256_shape(
             num_heads, num_kv_heads, head_dim, sliding_window)) {
@@ -31611,6 +32491,29 @@ static bool termite_metal_generated_flash_prefill_shape_enabled(
     }
     return termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_FLASH_PREFILL_GENERATED")) ||
         (num_heads == 8u && num_kv_heads == 2u && sliding_window == 512u);
+}
+
+static id<MTLComputePipelineState> antfly_select_flash_prefill_pipeline(
+    termite_metal_decode_runtime *runtime, size_t num_heads, size_t num_kv_heads,
+    size_t head_dim, size_t sliding_window, size_t *memory_bytes
+) {
+    *memory_bytes = TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim);
+    id<MTLComputePipelineState> variant = runtime->flash_prefill_hd256_variant;
+    if (variant == nil || !runtime->grouped_flash_prefill ||
+        !termite_metal_a4b_flash_prefill_hd256_shape(num_heads, num_kv_heads, head_dim, sliding_window))
+        return runtime->attention_flash_generated_pipeline;
+    // The renderer allocates 52 bytes per key for its shared scores,
+    // probabilities, physical indices, and softmax workspace.
+    const size_t scratch = *memory_bytes + 52u * (runtime->flash_prefill_variant_keys - TERMITE_METAL_GENERATED_FLASH_KEY_CHUNK);
+    if (variant.threadExecutionWidth != 32 || variant.maxTotalThreadsPerThreadgroup < TERMITE_METAL_GENERATED_FLASH_THREADS ||
+        runtime->device.maxThreadgroupMemoryLength < scratch) return runtime->attention_flash_generated_pipeline;
+    *memory_bytes = scratch;
+    if (!runtime->flash_prefill_variant_reported) {
+        fprintf(stderr, "metal_hd256_flash_variant: query_tile=8 key_tile=%u skip_rescale=%d scratch_bytes=%zu\n",
+            runtime->flash_prefill_variant_keys, runtime->flash_prefill_variant_keys == 32u, scratch);
+        runtime->flash_prefill_variant_reported = 1u;
+    }
+    return variant;
 }
 
 static bool termite_metal_generated_flash_prefill_eligible(
@@ -31633,7 +32536,7 @@ static bool termite_metal_generated_flash_prefill_eligible(
         q_len >= 8u &&
         page_size % 8u == 0u &&
         num_heads % num_kv_heads == 0u &&
-        termite_metal_generated_flash_prefill_shape_enabled(num_heads, num_kv_heads, head_dim, sliding_window) &&
+        termite_metal_generated_flash_prefill_shape_enabled(runtime, num_heads, num_kv_heads, head_dim, sliding_window) &&
         pipeline.maxTotalThreadsPerThreadgroup >= TERMITE_METAL_GENERATED_FLASH_THREADS &&
         pipeline.threadExecutionWidth == 32u &&
         runtime->device.maxThreadgroupMemoryLength >= TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim);
@@ -32782,8 +33685,9 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         sliding_window,
         softcap,
         sinks);
+    size_t selected_flash_memory = 0;
     id<MTLComputePipelineState> prefill_sg_pipeline = generated_prefill_sg
-        ? runtime->attention_flash_generated_pipeline
+        ? antfly_select_flash_prefill_pipeline(runtime, num_heads, num_kv_heads, head_dim, sliding_window, &selected_flash_memory)
         : runtime->attention_paged_prefill_sg_pipeline;
     id<MTLComputePipelineState> prefill_hd512_pipeline = runtime->attention_flash_hd512_generated_pipeline;
     const bool use_prefill_hd512 = format == 3u &&
@@ -32862,7 +33766,7 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         const size_t prefill_sg_memory_bytes = generated_prefill_sg
-            ? TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim)
+            ? selected_flash_memory
             : TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim);
         [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(prefill_sg_memory_bytes) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
@@ -35144,6 +36048,11 @@ static bool termite_metal_a4b_simd4_rms_norm_rows_preferred(
             "TERMITE_METAL_ENABLE_A4B_PARALLEL_RMS_NORM",
             "TERMITE_METAL_DISABLE_A4B_PARALLEL_RMS_NORM");
     }
+    // The qualified long-prompt profile can exercise the same SIMD reduction
+    // on wide prefill rows. Keep the changed FP32 summation order opt-in.
+    if (enabled == 1 && runtime->grouped_flash_prefill && hidden_size == 2816u &&
+        rows > 32u && rows <= 896u &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_A4B_PREFILL_RMS_SIMD"))) return true;
     return enabled == 1 && rows >= 1u && rows <= 32u && hidden_size >= 128u && (hidden_size % 4u) == 0u;
 }
 
@@ -35349,6 +36258,33 @@ static uint32_t termite_metal_lightonocr3_prefill_norm_threads(
     return 0;
 }
 
+static bool termite_metal_ordered_scalar_norm_rows(termite_metal_decode_runtime *runtime, size_t rows, size_t hidden_size, bool grouped_prefill) {
+    const bool resident_pilot = rows == 870 && antfly_metal_resident_decode_request;
+    return (grouped_prefill || (resident_pilot && runtime->resident_ordered_prefill_norm)) &&
+        hidden_size == 2816u && rows > 32u && rows <= 896u &&
+        runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u &&
+        !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DISABLE_A4B_PREFILL_RMS_ORDERED"));
+}
+
+// The scalar shader supports a whole row per thread or a row per SIMD group.
+static void termite_metal_dispatch_scalar_norm_rows(
+    termite_metal_decode_runtime *runtime,
+    id<MTLComputeCommandEncoder> encoder,
+    size_t rows,
+    size_t hidden_size,
+    bool grouped_prefill
+) {
+    if (termite_metal_ordered_scalar_norm_rows(runtime, rows, hidden_size, grouped_prefill)) {
+        // Lane zero preserves the scalar sum order. All lanes publish the row.
+        antfly_metal_dispatch_threads(encoder, MTLSizeMake(32, rows, 1), MTLSizeMake(32, 1, 1));
+        return;
+    }
+    const NSUInteger width = runtime->resident_scalar_norm_simdgroup && rows == 870 && antfly_metal_resident_decode_request &&
+        runtime->rms_norm_rows_pipeline.threadExecutionWidth == 32u
+        ? 32u : termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows);
+    antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(width, 1, 1));
+}
+
 static void termite_metal_dispatch_rms_norm_rows(
     termite_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder,
@@ -35376,14 +36312,15 @@ static void termite_metal_dispatch_rms_norm_rows(
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(threads, 1, 1));
         return;
     }
-    if (termite_metal_rms_norm_rows_reduce_preferred(runtime, rows, hidden_size)) {
+    if (!termite_metal_ordered_scalar_norm_rows(runtime, rows, hidden_size, runtime->grouped_flash_prefill) &&
+        termite_metal_rms_norm_rows_reduce_preferred(runtime, rows, hidden_size)) {
         antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_reduce_pipeline));
         [encoder setThreadgroupMemoryLength:256u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(256, 1, 1));
         return;
     }
     antfly_metal_set_compute_pipeline(encoder, (runtime->rms_norm_rows_pipeline));
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+    termite_metal_dispatch_scalar_norm_rows(runtime, encoder, rows, hidden_size, runtime->grouped_flash_prefill);
 }
 
 static int termite_metal_encode_rms_norm_rows(
@@ -36013,6 +36950,13 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
              decode_gqa_split_global_override_value != NULL);
         runtime->prepared_frame_diagnostics_forced = termite_metal_prepared_frame_diagnostics_enabled();
         termite_metal_stage_timing_initialize(runtime);
+        runtime->routed_gate_four_simdgroups = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_GATE_FOUR_SIMDGROUPS"));
+        runtime->routed_down_four_simdgroups = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_DOWN_FOUR_SIMDGROUPS"));
+        runtime->resident_ordered_prefill_norm = termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RESIDENT_ORDERED_PREFILL_NORM"));
+        const char *scalar_norm_group = getenv("ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP");
+        runtime->resident_scalar_norm_simdgroup = scalar_norm_group != NULL
+            ? termite_metal_env_flag_enabled(scalar_norm_group)
+            : [device.name isEqualToString:@"Apple M4 Max"];
         runtime->q4_0_mmv_portfolio_disabled =
             termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO"));
         runtime->q4_0_small_reduce_disabled =
@@ -36024,11 +36968,6 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->q4_0_mmv_variant_override = (uint8_t)termite_metal_q4_0_mmv_variant_parse(
             q4_0_mmv_override_value,
             &q4_0_mmv_override_valid);
-        if (runtime->q4_0_mmv_variant_override == TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO &&
-            termite_metal_a4b_high_memory_fast_path_enabled())
-        {
-            runtime->q4_0_mmv_variant_override = TERMITE_METAL_Q4_0_MMV_VARIANT_NR4_NSG4;
-        }
         if (!q4_0_mmv_override_valid) {
             fprintf(
                 stderr,
@@ -36055,6 +36994,16 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             runtime,
             TERMITE_METAL_Q4_0_MMV_WORKLOAD_TAIL,
             "TERMITE_METAL_Q4_0_MMV_TAIL_VARIANT");
+        // The high-memory schedule is a default for otherwise unconfigured
+        // workloads. An explicit global override still takes precedence in
+        // the selector, including when several workloads share a descriptor.
+        if (runtime->q4_0_mmv_variant_override == TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO &&
+            termite_metal_a4b_high_memory_fast_path_enabled()) {
+            for (unsigned workload = 0; workload < TERMITE_METAL_Q4_0_MMV_WORKLOAD_COUNT; ++workload) {
+                if (runtime->q4_0_mmv_workload_variant_overrides[workload] == TERMITE_METAL_Q4_0_MMV_VARIANT_AUTO)
+                    runtime->q4_0_mmv_workload_variant_overrides[workload] = TERMITE_METAL_Q4_0_MMV_VARIANT_NR4_NSG4;
+            }
+        }
         // Default-on for compatible Apple GPUs: interleaved A/B measured
         // a repeatable win with bit-identical tokens on E2B and E4B, and the
         // fusion removes ~84 dispatches/frame (2 matvecs + activation-multiply
@@ -36218,6 +37167,14 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         // hand-written route; the disable flag is the production kill switch.
         if (!termite_metal_generated_flash_prefill_disabled()) {
             runtime->attention_flash_generated_pipeline = termite_metal_make_pipeline(device, precise_library, @"antfly_paged_attention_prefill_flash_generated_msl_v1");
+            const char *variant = getenv("ANTFLY_INFERENCE_METAL_HD256_FLASH");
+            if (variant != NULL && strcmp(variant, "k64") == 0) {
+                runtime->flash_prefill_variant_keys = 64u;
+                runtime->flash_prefill_hd256_variant = termite_metal_make_pipeline(device, precise_library, @"paged_attention_f16kv_hd256_q8_k64");
+            } else if (variant != NULL && strcmp(variant, "k32-skip-rescale") == 0) {
+                runtime->flash_prefill_variant_keys = 32u;
+                runtime->flash_prefill_hd256_variant = termite_metal_make_pipeline(device, precise_library, @"paged_attention_f16kv_hd256_q8_k32_skip_rescale");
+            }
         }
         if (!termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_PREFILL_FLASH_HD512")))
         {
@@ -36399,6 +37356,7 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_gated_delta_strict_columns4_pipeline, 1);
         if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS")))
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sum_rms_rows_pipeline, 1);
+        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_sdpa_f32_hd72_q8_pipeline, 3);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -36692,6 +37650,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_attention_paged_1x_pipeline, antfly_metal_clear_index_attention_paged_1x_pipeline - antfly_metal_clear_index_attention_paged_1x_pipeline + 1u);
     runtime->attention_1x_generated_pipeline = nil;
     runtime->attention_flash_generated_pipeline = nil;
+    runtime->flash_prefill_hd256_variant = nil;
     runtime->attention_flash_hd512_generated_pipeline = nil;
     runtime->attention_decode_gqa_split_stage_pipeline = nil;
     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
@@ -36745,7 +37704,11 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->q4_0_mm_sg_pipeline = nil;
     runtime->q4_0_mm_sg_unrolled_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_pipeline = nil;
+    runtime->q4_0_mm_sg_aligned_m64_pipeline = nil;
     runtime->q4_0_mm_sg_aligned_tail_pipeline = nil;
+    runtime->q4_0_grouped_projection_pipeline = nil;
+    for (size_t i = 0; i < 10; ++i) runtime->routed_prefill_pipelines[i] = nil;
+    runtime->routed_prefill_directory = nil;
     runtime->q4_0_small_batch_r2_pipeline = nil;
     runtime->q4_0_small_batch_r4_pipeline = nil;
     runtime->q4_0_small_batch_r8_pipeline = nil;
@@ -36980,7 +37943,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sum_rms_rows_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_sdpa_f32_hd72_q24_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;
@@ -41170,7 +42133,16 @@ int termite_metal_decode_runtime_apply_attention_f32(
         if (command_buffer == nil) return -10;
         id<MTLComputeCommandEncoder> encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION);
         if (encoder == nil) return -11;
-        const BOOL use_prefill_tiled = (runtime->attention_f32_prefill_pipeline != nil && q_len >= 1 && kv_len <= 2048u && head_dim <= 1024u);
+        // One-row grouped decode otherwise assigns an entire long attention head
+        // to one thread. Reuse the existing tiled reduction for this measured
+        // contiguous F32 layout, within the device's threadgroup storage limit.
+        const BOOL long_grouped_decode = q_len == 1 && kv_len > 2048u && kv_len <= 4261u &&
+            num_heads == 16 && num_kv_heads == 2 && head_dim == 512 &&
+            query_position_offset == kv_len - 1 && kv_position_offset == 0 && sliding_window == 0 &&
+            bias == NULL && mask == NULL &&
+            termite_metal_threadgroup_memory_16((kv_len + 256u) * sizeof(float)) <= runtime->device.maxThreadgroupMemoryLength;
+        const BOOL use_prefill_tiled = runtime->attention_f32_prefill_pipeline != nil && q_len >= 1 &&
+            head_dim <= 1024u && (kv_len <= 2048u || long_grouped_decode);
         antfly_metal_set_compute_pipeline(encoder, ((use_prefill_tiled ? runtime->attention_f32_prefill_pipeline : runtime->attention_f32_pipeline)));
         termite_metal_bind_four_buffers_only(encoder, q_buffer, 0, k_buffer, 0, v_buffer, 0, output_buffer, 0);
         if (bias_buffer != nil) {
@@ -42505,6 +43477,15 @@ int termite_metal_decode_runtime_apply_layer_norm(
     }
 }
 
+// Resident prefill can keep the owned F32 snapshots directly in unified
+// memory. Each private upload otherwise ends in a synchronous command buffer.
+static bool antfly_metal_shared_resident_prefill_slot(termite_metal_decode_runtime *runtime) {
+    return antfly_metal_resident_decode_request &&
+        runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_PREFILL &&
+        runtime->device.hasUnifiedMemory &&
+        termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_SHARED_PREFILL_SLOTS"));
+}
+
 static int termite_metal_decode_runtime_prepare_rms_norm_storage(
     termite_metal_decode_runtime *runtime,
     size_t slot,
@@ -42518,7 +43499,8 @@ static int termite_metal_decode_runtime_prepare_rms_norm_storage(
     size_t bytes = 0;
     if (!termite_metal_size_mul(hidden_size, sizeof(float), &bytes) || bytes > runtime->device.maxBufferLength) return -3;
     @autoreleasepool {
-        const bool use_shared = owned_shared_if_unified && runtime->device.hasUnifiedMemory;
+        const bool use_shared = (owned_shared_if_unified && runtime->device.hasUnifiedMemory) ||
+            (bytes <= 11264u && antfly_metal_shared_resident_prefill_slot(runtime));
         // Always take an owned snapshot. Shared storage avoids a synchronous
         // upload for small encoder constants without borrowing caller memory.
         id<MTLBuffer> weight_buffer = use_shared
@@ -44242,6 +45224,22 @@ bool antfly_metal_residual_layer_norm_available(termite_metal_decode_runtime *ru
 }
 
 static id<MTLBuffer> termite_metal_decode_runtime_zero_bias_buffer(termite_metal_decode_runtime *runtime, size_t out_dim);
+
+static bool antfly_metal_bias_is_positive_zero(const float *bias, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        if (bias[i] != 0.0f || signbit(bias[i])) return false;
+    }
+    return true;
+}
+
+static id<MTLBuffer> antfly_metal_snapshot_linear_bias(termite_metal_decode_runtime *runtime,
+                                                       const float *bias, size_t out_dim, size_t bytes) {
+    if (antfly_metal_bias_is_positive_zero(bias, out_dim)) {
+        id<MTLBuffer> cached = termite_metal_decode_runtime_zero_bias_buffer(runtime, out_dim);
+        if (cached != nil) return cached;
+    }
+    return termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bytes);
+}
 static bool termite_metal_decode_runtime_linear_bias_is_zero(termite_metal_decode_runtime *runtime, size_t slot, size_t out_dim);
 
 static int termite_metal_decode_runtime_prepare_linear_storage(
@@ -44268,7 +45266,8 @@ static int termite_metal_decode_runtime_prepare_linear_storage(
         weight_bytes > runtime->device.maxBufferLength || bias_bytes > runtime->device.maxBufferLength) return -3;
     if (bf16_weight != NULL && (widen_bf16 == NULL || bf16_bytes < weight_bytes / 2)) return -3;
     @autoreleasepool {
-        const bool use_shared = owned_shared_if_unified && runtime->device.hasUnifiedMemory;
+        const bool use_shared = (owned_shared_if_unified && runtime->device.hasUnifiedMemory) ||
+            (in_dim == 2816u && out_dim == 128u && antfly_metal_shared_resident_prefill_slot(runtime));
         if (bf16_weight != NULL && !use_shared) return -2;
         // Both representations own a snapshot of the caller's bytes. Shared
         // storage avoids two upload command buffers for short-lived slots on
@@ -44296,9 +45295,8 @@ static int termite_metal_decode_runtime_prepare_linear_storage(
                 : termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, weight, weight_bytes);
             if (weight_buffer == nil) return -4;
         }
-        bool zero_bias = true;
-        // Generated bias-free projections use the same positive-zero cache without a host staging array.
-        for (size_t i = 0; bias != NULL && i < out_dim && zero_bias; ++i) zero_bias = bias[i] == 0.0f && !signbit(bias[i]);
+        // A null bias here denotes a generated bias-free projection.
+        const bool zero_bias = bias == NULL || antfly_metal_bias_is_positive_zero(bias, out_dim);
         id<MTLBuffer> bias_buffer = zero_bias
             ? termite_metal_decode_runtime_zero_bias_buffer(runtime, out_dim)
             : use_shared
@@ -44515,7 +45513,7 @@ int termite_metal_decode_runtime_prepare_linear_bf16(
     size_t in_dim,
     size_t out_dim
 ) {
-    if (runtime == NULL || weight == NULL || bias == NULL) return -1;
+    if (runtime == NULL || bias == NULL || weight == NULL || bias == NULL) return -1;
     if (runtime->device == nil || runtime->queue == nil || runtime->library == nil) return -2;
     if (slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim == 0) return -3;
     const size_t expected_weight_bytes = in_dim * out_dim * sizeof(uint16_t);
@@ -44523,7 +45521,7 @@ int termite_metal_decode_runtime_prepare_linear_bf16(
     @autoreleasepool {
         const size_t bias_bytes = out_dim * sizeof(float);
         id<MTLBuffer> weight_buffer = termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, weight, expected_weight_bytes);
-        id<MTLBuffer> bias_buffer = termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bias_bytes);
+        id<MTLBuffer> bias_buffer = antfly_metal_snapshot_linear_bias(runtime, bias, out_dim, bias_bytes);
         if (weight_buffer == nil || bias_buffer == nil) return -5;
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
@@ -44580,10 +45578,7 @@ static int antfly_metal_prepare_borrowed_bf16_linear(
         // reference. A fresh private copy would commit and wait on its own
         // blit for every slot; the shared buffer also lets dense paths skip
         // their bias pass.
-        bool zero_bias = true;
-        for (size_t i = 0; i < out_dim && zero_bias; i++) zero_bias = bias[i] == 0.0f && !signbit(bias[i]);
-        id<MTLBuffer> bias_buffer = zero_bias ? termite_metal_decode_runtime_zero_bias_buffer(runtime, out_dim) : nil;
-        if (bias_buffer == nil) bias_buffer = termite_metal_make_private_buffer_with_bytes(runtime->device, runtime->queue, bias, bias_bytes);
+        id<MTLBuffer> bias_buffer = antfly_metal_snapshot_linear_bias(runtime, bias, out_dim, bias_bytes);
         if (bias_buffer == nil) return -6;
         if (antfly_metal_prepare_packed_slot_mutation(runtime, slot) != 0) return -20;
         antfly_metal_binding_generation_advance(runtime,1,slot);
@@ -48762,6 +49757,25 @@ static id<MTLBuffer> termite_metal_make_shared_subbuffer(
     return result;
 }
 
+static bool termite_metal_resident_expert_ranges_enabled(const termite_metal_decode_runtime *runtime) {
+    const char *override = getenv("ANTFLY_INFERENCE_METAL_RESIDENT_EXPERT_RANGES");
+    return override == NULL ? runtime->grouped_flash_prefill : termite_metal_env_flag_enabled(override);
+}
+
+// Long grouped prefill visits most experts. When the original allocation
+// is resident, binding its byte range avoids creating an alias per expert.
+static id<MTLBuffer> termite_metal_grouped_expert_view(
+    termite_metal_decode_runtime *runtime, bool use_resident_range, id<MTLBuffer> parent,
+    size_t offset, size_t length, size_t *buffer_offset
+) {
+    if (!use_resident_range) {
+        return termite_metal_make_shared_subbuffer(runtime, parent, offset, length, buffer_offset);
+    }
+    if (offset > parent.length || length > parent.length - offset) return nil;
+    *buffer_offset = offset;
+    return parent;
+}
+
 int termite_metal_decode_runtime_expert_subbuffer_cache_snapshot(
     const termite_metal_decode_runtime *runtime,
     uint64_t *hits,
@@ -48881,6 +49895,182 @@ int termite_metal_decode_runtime_prewarm_mapped_moe_layer0(
     }
 }
 
+// A short prefill routes only a few inputs to each expert. A resident model
+// can dispatch all those inputs together without publishing per-expert views.
+static bool termite_metal_batch_resident_experts(
+    const termite_metal_decode_runtime *runtime, size_t routes, size_t in_dim, size_t out_dim
+) {
+    const bool a4b_projection = (in_dim == 2816u && out_dim == 704u) ||
+        (in_dim == 704u && out_dim == 2816u);
+    return runtime->mapped_model_buffer != nil && a4b_projection && routes >= 128u && routes <= 256u &&
+        termite_metal_a4b_high_memory_feature_enabled(
+            "TERMITE_METAL_ENABLE_A4B_BATCH_RESIDENT_EXPERTS", "TERMITE_METAL_DISABLE_A4B_BATCH_RESIDENT_EXPERTS");
+}
+
+typedef struct {
+    termite_metal_linear_params linear;
+    uint32_t first_row;
+    uint32_t expert;
+} antfly_q4_grouped_plane;
+
+typedef struct {
+    uint32_t plane;
+    uint32_t row_tile;
+} antfly_q4_grouped_tile;
+
+_Static_assert(sizeof(antfly_q4_grouped_plane) == 32 && sizeof(antfly_q4_grouped_tile) == 8, "grouped Q4 projection ABI");
+
+// Consecutive short expert runs share the same indexed shader and output layout.
+// Rebase IDs to the first expert's resident range so one dispatch covers them.
+static size_t termite_metal_join_short_expert_runs(
+    const uint32_t *ids, size_t rows, size_t start, size_t end,
+    size_t expert_limit, uint32_t *local_ids, size_t *span
+) {
+    const uint32_t first = ids[start];
+    uint32_t last = first;
+    while (end < rows) {
+        const uint32_t expert = ids[end];
+        if (expert <= last || expert >= expert_limit) break;
+        size_t next = end + 1;
+        while (next < rows && ids[next] == expert && next - end < 9) ++next;
+        if (next - end >= 9) break;
+        for (size_t r = end; r < next; ++r) local_ids[r] = expert - first;
+        last = expert;
+        end = next;
+    }
+    *span = (size_t)last - first + 1;
+    return end;
+}
+
+static bool antfly_metal_join_short_expert_runs(const termite_metal_decode_runtime *runtime) {
+    const char *override = getenv("ANTFLY_INFERENCE_METAL_JOIN_SHORT_EXPERT_RUNS");
+    return override == NULL ? runtime->grouped_flash_prefill : termite_metal_env_flag_enabled(override);
+}
+
+static id<MTLBuffer> antfly_metal_q4_grouped_directory(
+    termite_metal_decode_runtime *runtime, const uint32_t *ids, size_t rows,
+    size_t experts, size_t in_dim, size_t out_dim, size_t input_offset, size_t *tile_count
+) {
+    *tile_count = 0;
+    if (runtime->q4_0_grouped_projection_pipeline == nil || !runtime->grouped_flash_prefill || experts != 128 || rows > 896u * 8u ||
+        input_offset % 16 != 0 || !((in_dim == 2816 && out_dim == 704) || (in_dim == 704 && out_dim == 2816))) return nil;
+    // One stable entry per expert. The directory covers only the matrix runs;
+    // runs of at most eight rows keep their ID projection.
+    antfly_q4_grouped_plane planes[128] = {};
+    antfly_q4_grouped_tile tiles[896u * 8u / 32u + 128u];
+    size_t n = 0;
+    for (size_t first = 0; first < rows;) {
+        const uint32_t expert = ids[first];
+        // The runtime appends each expert when first selected, so its runs
+        // are contiguous but their IDs need not be numerically ordered.
+        if (expert >= experts || planes[expert].linear.rows != 0) return nil;
+        size_t end = first + 1;
+        while (end < rows && ids[end] == expert) ++end;
+        const size_t count = end - first;
+        planes[expert] = (antfly_q4_grouped_plane){
+            .linear = {.rows = (uint32_t)count, .in_dim = (uint32_t)in_dim, .out_dim = (uint32_t)out_dim, .row_blocks = (uint32_t)(in_dim / 32)},
+            .first_row = (uint32_t)first, .expert = expert,
+        };
+        if (count >= 9) {
+            for (uint32_t t = 0; t < (count + 31) / 32; ++t) tiles[n++] = (antfly_q4_grouped_tile){expert, t};
+        }
+        first = end;
+    }
+    if (n == 0) return nil;
+    id<MTLBuffer> directory = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(planes) + n * sizeof(tiles[0])
+        options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+    if (directory.contents == NULL) return nil;
+    memcpy(directory.contents, planes, sizeof(planes));
+    memcpy((uint8_t *)directory.contents + sizeof(planes), tiles, n * sizeof(tiles[0]));
+    *tile_count = n;
+    return directory;
+}
+
+// Validation only: snapshot the first full and final partial chunk in command
+// order, before the next layer can overwrite the shared route buffers.
+static int antfly_metal_capture_routed_prefill(
+    termite_metal_decode_runtime *runtime, id<MTLCommandBuffer> command, size_t rows,
+    id<MTLBuffer> grouped_weights, size_t weight_offset, id<MTLBuffer> output, size_t output_offset
+) {
+    const char *dir = getenv("ANTFLY_INFERENCE_METAL_PREFILL_ROUTE_DUMP");
+    if (!dir || !*dir || (rows != 896 && rows != 166 && rows != 870)) return 0;
+    const unsigned bit = rows == 896 ? 1u : (rows == 166 ? 2u : 4u);
+    if (runtime->routed_prefill_capture_mask & bit) return 0;
+    const size_t vector = rows * 8 * sizeof(uint32_t), activation = rows * 2816 * sizeof(float);
+    id<MTLBuffer> ids = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT];
+    id<MTLBuffer> weights = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT];
+    if (ids.length < vector || weights.length < vector) return -1;
+    id<MTLBuffer> snapshot = [runtime->device newBufferWithLength:3 * vector + activation options:MTLResourceStorageModeShared];
+    if (!snapshot) return -1;
+    termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return -1;
+    [blit copyFromBuffer:ids sourceOffset:0 toBuffer:snapshot destinationOffset:0 size:vector];
+    [blit copyFromBuffer:weights sourceOffset:0 toBuffer:snapshot destinationOffset:vector size:vector];
+    [blit copyFromBuffer:grouped_weights sourceOffset:weight_offset toBuffer:snapshot destinationOffset:2 * vector size:vector];
+    [blit copyFromBuffer:output sourceOffset:output_offset toBuffer:snapshot destinationOffset:3 * vector size:activation];
+    [blit endEncoding];
+    NSString *path = [NSString stringWithFormat:@"%s/%zu.bin", dir, rows];
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status == MTLCommandBufferStatusCompleted) {
+            NSData *bytes = [NSData dataWithBytesNoCopy:snapshot.contents length:snapshot.length freeWhenDone:NO];
+            if (![bytes writeToFile:path atomically:YES]) fprintf(stderr, "could not save prefill route snapshot %s\n",path.UTF8String);
+        }
+    }];
+    runtime->routed_prefill_capture_mask |= bit;
+    return 0;
+}
+
+static int antfly_metal_encode_q4_grouped_projection(
+    termite_metal_decode_runtime *runtime, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> directory,
+    size_t tile_count, size_t rows, size_t in_dim, size_t out_dim, id<MTLBuffer> input, size_t input_offset,
+    id<MTLBuffer> weights, size_t base, size_t expert_bytes, size_t row_bytes,
+    id<MTLBuffer> output, size_t output_offset
+) {
+    // The dispatch binds the enrolled parent once. Validate the complete bank
+    // and the requested projection within each expert before publishing offsets.
+    if (expert_bytes > UINT32_MAX || base > weights.length || expert_bytes > (weights.length - base) / 128u ||
+        row_bytes > expert_bytes || out_dim * (in_dim / 32u) * 18u > expert_bytes - row_bytes) return -15;
+    termite_metal_planned_encoder_range accesses[4];
+    if (termite_metal_planned_range_make(input, input_offset, rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) ||
+        termite_metal_planned_range_make(weights, base, 128u * expert_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) ||
+        termite_metal_planned_range_make(output, output_offset, rows * out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], -15) ||
+        termite_metal_planned_range_make(directory, 0, directory.length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -15) ||
+        termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, -15)) return -15;
+    antfly_metal_set_compute_pipeline(encoder, runtime->q4_0_grouped_projection_pipeline);
+    const uint32_t stride = (uint32_t)expert_bytes;
+    termite_metal_bind_five_buffers_only(encoder, input, input_offset, weights, base + row_bytes, output, output_offset,
+        directory, 0, directory, 128u * sizeof(antfly_q4_grouped_plane));
+    [encoder setBytes:&stride length:sizeof(stride) atIndex:5];
+    [encoder setThreadgroupMemoryLength:8192 atIndex:0];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(out_dim / 64u, tile_count, 1), MTLSizeMake(128, 1, 1));
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_TRACE_GROUPED_Q4_PROJECTION"))) {
+        fprintf(stderr, "metal_grouped_q4_projection: rows=%zu in=%zu out=%zu weight_row_bytes=%zu tiles=%zu\n",
+            rows, in_dim, out_dim, row_bytes, tile_count);
+    }
+    return 0;
+}
+
+static int termite_metal_encode_expert_q4_0_matmul(
+    termite_metal_decode_runtime *runtime, id<MTLComputeCommandEncoder> encoder,
+    id<MTLBuffer> input, size_t input_offset, id<MTLBuffer> weight, size_t weight_offset,
+    id<MTLBuffer> output, size_t output_offset, size_t slot, size_t rows, size_t in_dim, size_t out_dim
+) {
+    termite_metal_quant_matmul_descriptor descriptor = {
+        .slot = slot, .format = TERMITE_METAL_QUANT_FORMAT_Q4_0,
+        .activation_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
+        .input_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
+        .output_dtype = TERMITE_METAL_QUANT_MATMUL_ACTIVATION_F32,
+        .epilogue = TERMITE_METAL_QUANT_MATMUL_EPILOGUE_NONE,
+        .input_buffer = input, .input_offset = input_offset,
+        .weight_buffer = weight, .weight_offset = weight_offset,
+        .output_buffer = output, .output_offset = output_offset,
+        .rows = rows, .in_dim = in_dim, .out_dim = out_dim,
+        .values_per_block = 32u, .bytes_per_block = 18u, .failure_code = -15,
+    };
+    return termite_metal_encode_quant_matmul_generic_none_on_encoder(runtime, encoder, &descriptor);
+}
+
 int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
     termite_metal_decode_runtime *runtime,
     uint32_t format,
@@ -48930,15 +50120,16 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
         // the shader addresses only the routed rows. The route list is grouped
         // by expert, so publish one page-aligned no-copy sub-buffer per run and
         // encode all runs into the same command buffer.
-        if (weight_buffer.contents != NULL) {
+        const bool batch_resident_experts = termite_metal_batch_resident_experts(runtime, rows, in_dim, out_dim);
+        if (!batch_resident_experts && weight_buffer.contents != NULL) {
             const size_t row_stride = runtime->quant_linear_row_stride_bytes[slot];
             if (row_stride == 0 || source_out_dim > SIZE_MAX / row_stride) return -12;
             const size_t expert_bytes = source_out_dim * row_stride;
-            id<MTLBuffer> zero_id_buffer = antfly_observe_metal_buffer([runtime->device
+            id<MTLBuffer> run_id_buffer = antfly_observe_metal_buffer([runtime->device
                 newBufferWithLength:rows * sizeof(uint32_t)
                           options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (zero_id_buffer == nil || zero_id_buffer.contents == NULL) return -12;
-            memset(zero_id_buffer.contents, 0, rows * sizeof(uint32_t));
+            if (run_id_buffer == nil || run_id_buffer.contents == NULL) return -12;
+            memset(run_id_buffer.contents, 0, rows * sizeof(uint32_t));
             bool frame_owned = true;
             id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
             if (command_buffer == nil) return -13;
@@ -48948,23 +50139,46 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                 encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             }
             if (encoder == nil) return -14;
-            antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
+            const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
+                (runtime->grouped_flash_prefill || termite_metal_a4b_expert_run_matmul_enabled());
+            const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot] != 0 &&
+                termite_metal_resident_expert_ranges_enabled(runtime);
+            size_t grouped_tiles = 0;
+            id<MTLBuffer> directory = use_resident_range && command_buffer.retainedReferences && row_stride == (in_dim / 32u) * 18u ? antfly_metal_q4_grouped_directory(
+                runtime, expert_ids, rows, expert_count, in_dim, out_dim, input_offset, &grouped_tiles) : nil;
+            if (directory != nil && antfly_metal_encode_q4_grouped_projection(
+                runtime, encoder, directory, grouped_tiles, rows, in_dim, out_dim, input_buffer, input_offset,
+                weight_buffer, runtime->quant_linear_weight_offsets[slot], expert_bytes, row_offset * row_stride,
+                output_buffer, output_offset) != 0) return -15;
+            const bool join_short_runs = directory != nil &&
+                antfly_metal_join_short_expert_runs(runtime);
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
                 if ((size_t)expert >= expert_count || (size_t)expert > SIZE_MAX / expert_bytes) return -15;
                 size_t run_end = run_start + 1;
                 while (run_end < rows && expert_ids[run_end] == expert) run_end += 1;
+                if (directory != nil && run_end - run_start >= 9) {
+                    run_start = run_end;
+                    continue;
+                }
+                size_t span = 1;
+                const size_t id_offset = join_short_runs ? run_start * sizeof(uint32_t) : 0;
+                if (join_short_runs) {
+                    run_end = termite_metal_join_short_expert_runs(expert_ids, rows, run_start, run_end,
+                        expert_count, run_id_buffer.contents, &span);
+                }
                 const size_t run_rows = run_end - run_start;
+                if (span > SIZE_MAX / expert_bytes) return -15;
                 const size_t expert_relative = (size_t)expert * expert_bytes;
                 const size_t weight_base_offset = runtime->quant_linear_weight_offsets[slot];
                 if (expert_relative > SIZE_MAX - weight_base_offset) return -15;
                 size_t expert_buffer_offset = 0;
-                id<MTLBuffer> expert_buffer = termite_metal_make_shared_subbuffer(
-                    runtime,
+                id<MTLBuffer> expert_buffer = termite_metal_grouped_expert_view(
+                    runtime, use_resident_range,
                     weight_buffer,
                     weight_base_offset + expert_relative,
-                    expert_bytes,
+                    expert_bytes * span,
                     &expert_buffer_offset);
                 if (expert_buffer == nil) return -15;
                 termite_metal_linear_id_params run_params = {
@@ -48974,17 +50188,24 @@ int termite_metal_decode_runtime_apply_quantized_linear_id_slot_device(
                     .row_blocks = (uint32_t)(in_dim / 32u),
                     .source_out_dim = (uint32_t)source_out_dim,
                     .row_offset = (uint32_t)row_offset,
-                    .expert_count = 1u,
+                    .expert_count = (uint32_t)span,
                 };
                 const size_t run_input_offset = input_offset + run_start * in_dim * sizeof(float);
                 const size_t run_output_offset = output_offset + run_start * out_dim * sizeof(float);
+                if (span == 1 && expert_matmul && run_rows >= 9u) {
+                    if (termite_metal_encode_expert_q4_0_matmul(runtime, encoder, input_buffer, run_input_offset,
+                        expert_buffer, expert_buffer_offset + row_offset * row_stride, output_buffer, run_output_offset, slot, run_rows, in_dim, out_dim) != 0) return -15;
+                    run_start = run_end;
+                    continue;
+                }
+                antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
                 termite_metal_planned_encoder_range accesses[4];
                 if (termite_metal_planned_range_make(input_buffer, run_input_offset, run_rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) != 0 ||
-                    termite_metal_planned_range_make(expert_buffer, expert_buffer_offset, expert_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
-                    termite_metal_planned_range_make(zero_id_buffer, 0, run_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -15) != 0 ||
+                    termite_metal_planned_range_make(expert_buffer, expert_buffer_offset, expert_bytes * span, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
+                    termite_metal_planned_range_make(run_id_buffer, id_offset, run_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -15) != 0 ||
                     termite_metal_planned_range_make(output_buffer, run_output_offset, run_rows * out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], -15) != 0 ||
                     termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, -15) != 0) return -15;
-                termite_metal_bind_four_buffers(encoder, input_buffer, run_input_offset, expert_buffer, expert_buffer_offset, output_buffer, run_output_offset, zero_id_buffer, 0, &run_params, sizeof(run_params));
+                termite_metal_bind_four_buffers(encoder, input_buffer, run_input_offset, expert_buffer, expert_buffer_offset, output_buffer, run_output_offset, run_id_buffer, id_offset, &run_params, sizeof(run_params));
                 antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 7u) / 8u, run_rows, 1), MTLSizeMake(64, 1, 1));
                 run_start = run_end;
             }
@@ -49092,7 +50313,8 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             output_a_offset > output_a_buffer.length || output_bytes > output_a_buffer.length - output_a_offset ||
             output_b_offset > output_b_buffer.length || output_bytes > output_b_buffer.length - output_b_offset) return -11;
 
-        if (weight_a_buffer.contents != NULL && weight_b_buffer.contents != NULL) {
+        const bool batch_resident_experts = termite_metal_batch_resident_experts(runtime, rows, in_dim, out_dim);
+        if (!batch_resident_experts && weight_a_buffer.contents != NULL && weight_b_buffer.contents != NULL) {
             const size_t row_stride_a = runtime->quant_linear_row_stride_bytes[slot_a];
             const size_t row_stride_b = runtime->quant_linear_row_stride_bytes[slot_b];
             if (row_stride_a == 0 || row_stride_b == 0 ||
@@ -49100,11 +50322,11 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                 source_out_dim_b > SIZE_MAX / row_stride_b) return -12;
             const size_t expert_bytes_a = source_out_dim_a * row_stride_a;
             const size_t expert_bytes_b = source_out_dim_b * row_stride_b;
-            id<MTLBuffer> zero_id_buffer = antfly_observe_metal_buffer([runtime->device
+            id<MTLBuffer> run_id_buffer = antfly_observe_metal_buffer([runtime->device
                 newBufferWithLength:rows * sizeof(uint32_t)
                           options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (zero_id_buffer == nil || zero_id_buffer.contents == NULL) return -12;
-            memset(zero_id_buffer.contents, 0, rows * sizeof(uint32_t));
+            if (run_id_buffer == nil || run_id_buffer.contents == NULL) return -12;
+            memset(run_id_buffer.contents, 0, rows * sizeof(uint32_t));
             bool frame_owned = true;
             id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
             if (command_buffer == nil) return -13;
@@ -49112,7 +50334,24 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
             const BOOL planned_encoder = encoder != nil;
             if (!planned_encoder) encoder = termite_metal_tracked_compute_command_encoder_for(command_buffer, TERMITE_METAL_COMPUTE_SOURCE_QUANT_LINEAR);
             if (encoder == nil) return -14;
-            antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_pair_id_pipeline));
+            const bool expert_matmul = rows >= 512u && runtime->mapped_model_buffer != nil &&
+                (runtime->grouped_flash_prefill || termite_metal_a4b_expert_run_matmul_enabled());
+            const bool use_resident_range = expert_matmul && runtime->mapped_moe_residency_slots_added[slot_a] != 0 && runtime->mapped_moe_residency_slots_added[slot_b] != 0 &&
+                termite_metal_resident_expert_ranges_enabled(runtime);
+            size_t grouped_tiles = 0;
+            id<MTLBuffer> directory = use_resident_range && command_buffer.retainedReferences && expert_count_a == expert_count_b &&
+                row_stride_a == (in_dim / 32u) * 18u && row_stride_b == row_stride_a ? antfly_metal_q4_grouped_directory(
+                runtime, expert_ids, rows, expert_count_a, in_dim, out_dim, input_offset, &grouped_tiles) : nil;
+            if (directory != nil) {
+                if (antfly_metal_encode_q4_grouped_projection(runtime, encoder, directory, grouped_tiles, rows, in_dim, out_dim,
+                    input_buffer, input_offset, weight_a_buffer, weight_a_offset, expert_bytes_a, row_offset_a * row_stride_a,
+                    output_a_buffer, output_a_offset) != 0 ||
+                    antfly_metal_encode_q4_grouped_projection(runtime, encoder, directory, grouped_tiles, rows, in_dim, out_dim,
+                    input_buffer, input_offset, weight_b_buffer, weight_b_offset, expert_bytes_b, row_offset_b * row_stride_b,
+                    output_b_buffer, output_b_offset) != 0) return -15;
+            }
+            const bool join_short_runs = directory != nil &&
+                antfly_metal_join_short_expert_runs(runtime);
             size_t run_start = 0;
             while (run_start < rows) {
                 const uint32_t expert = expert_ids[run_start];
@@ -49121,14 +50360,26 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                     (size_t)expert > SIZE_MAX / expert_bytes_b) return -15;
                 size_t run_end = run_start + 1;
                 while (run_end < rows && expert_ids[run_end] == expert) run_end += 1;
+                if (directory != nil && run_end - run_start >= 9) {
+                    run_start = run_end;
+                    continue;
+                }
+                size_t span = 1;
+                const size_t id_offset = join_short_runs ? run_start * sizeof(uint32_t) : 0;
+                if (join_short_runs) {
+                    run_end = termite_metal_join_short_expert_runs(expert_ids, rows, run_start, run_end,
+                        MIN(expert_count_a, expert_count_b), run_id_buffer.contents, &span);
+                }
                 const size_t run_rows = run_end - run_start;
+                if (span > SIZE_MAX / expert_bytes_a) return -15;
+                if (span > SIZE_MAX / expert_bytes_b) return -15;
                 const size_t relative_a = (size_t)expert * expert_bytes_a;
                 const size_t relative_b = (size_t)expert * expert_bytes_b;
                 if (relative_a > SIZE_MAX - weight_a_offset || relative_b > SIZE_MAX - weight_b_offset) return -15;
                 size_t expert_offset_a = 0;
                 size_t expert_offset_b = 0;
-                id<MTLBuffer> expert_buffer_a = termite_metal_make_shared_subbuffer(runtime, weight_a_buffer, weight_a_offset + relative_a, expert_bytes_a, &expert_offset_a);
-                id<MTLBuffer> expert_buffer_b = termite_metal_make_shared_subbuffer(runtime, weight_b_buffer, weight_b_offset + relative_b, expert_bytes_b, &expert_offset_b);
+                id<MTLBuffer> expert_buffer_a = termite_metal_grouped_expert_view(runtime, use_resident_range, weight_a_buffer, weight_a_offset + relative_a, expert_bytes_a * span, &expert_offset_a);
+                id<MTLBuffer> expert_buffer_b = termite_metal_grouped_expert_view(runtime, use_resident_range, weight_b_buffer, weight_b_offset + relative_b, expert_bytes_b * span, &expert_offset_b);
                 if (expert_buffer_a == nil || expert_buffer_b == nil) return -15;
                 termite_metal_linear_pair_id_params run_params = {
                     .first = {
@@ -49138,7 +50389,7 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                         .row_blocks = (uint32_t)(in_dim / 32u),
                         .source_out_dim = (uint32_t)source_out_dim_a,
                         .row_offset = (uint32_t)row_offset_a,
-                        .expert_count = 1u,
+                        .expert_count = (uint32_t)span,
                     },
                     .second = {
                         .rows = (uint32_t)run_rows,
@@ -49147,21 +50398,30 @@ int termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
                         .row_blocks = (uint32_t)(in_dim / 32u),
                         .source_out_dim = (uint32_t)source_out_dim_b,
                         .row_offset = (uint32_t)row_offset_b,
-                        .expert_count = 1u,
+                        .expert_count = (uint32_t)span,
                     },
                 };
                 const size_t run_input_offset = input_offset + run_start * in_dim * sizeof(float);
                 const size_t run_output_a_offset = output_a_offset + run_start * out_dim * sizeof(float);
                 const size_t run_output_b_offset = output_b_offset + run_start * out_dim * sizeof(float);
+                if (span == 1 && expert_matmul && run_rows >= 9u) {
+                    if (termite_metal_encode_expert_q4_0_matmul(runtime, encoder, input_buffer, run_input_offset,
+                        expert_buffer_a, expert_offset_a + row_offset_a * row_stride_a, output_a_buffer, run_output_a_offset, slot_a, run_rows, in_dim, out_dim) != 0) return -15;
+                    if (termite_metal_encode_expert_q4_0_matmul(runtime, encoder, input_buffer, run_input_offset,
+                        expert_buffer_b, expert_offset_b + row_offset_b * row_stride_b, output_b_buffer, run_output_b_offset, slot_b, run_rows, in_dim, out_dim) != 0) return -15;
+                    run_start = run_end;
+                    continue;
+                }
+                antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_pair_id_pipeline));
                 termite_metal_planned_encoder_range accesses[6];
                 if (termite_metal_planned_range_make(input_buffer, run_input_offset, run_rows * in_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -15) != 0 ||
-                    termite_metal_planned_range_make(expert_buffer_a, expert_offset_a, expert_bytes_a, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
-                    termite_metal_planned_range_make(expert_buffer_b, expert_offset_b, expert_bytes_b, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -15) != 0 ||
-                    termite_metal_planned_range_make(zero_id_buffer, 0, run_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -15) != 0 ||
+                    termite_metal_planned_range_make(expert_buffer_a, expert_offset_a, expert_bytes_a * span, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -15) != 0 ||
+                    termite_metal_planned_range_make(expert_buffer_b, expert_offset_b, expert_bytes_b * span, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -15) != 0 ||
+                    termite_metal_planned_range_make(run_id_buffer, id_offset, run_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -15) != 0 ||
                     termite_metal_planned_range_make(output_a_buffer, run_output_a_offset, run_rows * out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -15) != 0 ||
                     termite_metal_planned_range_make(output_b_buffer, run_output_b_offset, run_rows * out_dim * sizeof(float), TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[5], -15) != 0 ||
                     termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 6, -15) != 0) return -15;
-                termite_metal_bind_six_buffers_only(encoder, input_buffer, run_input_offset, expert_buffer_a, expert_offset_a, expert_buffer_b, expert_offset_b, output_a_buffer, run_output_a_offset, output_b_buffer, run_output_b_offset, zero_id_buffer, 0);
+                termite_metal_bind_six_buffers_only(encoder, input_buffer, run_input_offset, expert_buffer_a, expert_offset_a, expert_buffer_b, expert_offset_b, output_a_buffer, run_output_a_offset, output_b_buffer, run_output_b_offset, run_id_buffer, id_offset);
                 [encoder setBytes:&run_params length:sizeof(run_params) atIndex:6];
                 antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((out_dim + 7u) / 8u, run_rows, 1), MTLSizeMake(64, 1, 1));
                 run_start = run_end;
@@ -49250,9 +50510,24 @@ int termite_metal_decode_runtime_moe_scatter_add_device(
         if (base_offset > base_buffer.length || base_bytes > base_buffer.length - base_offset ||
             updates_offset > updates_buffer.length || updates_bytes > updates_buffer.length - updates_offset ||
             output_offset > output_buffer.length || base_bytes > output_buffer.length - output_offset) return -5;
-        id<MTLBuffer> row_id_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:row_ids length:route_rows * sizeof(uint32_t) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        // Index each output row's routes once, retaining their original addition order.
+        const size_t table_bytes = (base_rows + 1 + route_rows) * sizeof(uint32_t);
+        id<MTLBuffer> route_table = antfly_observe_metal_buffer([runtime->device newBufferWithLength:table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+        if (route_table == nil || route_table.contents == NULL) return -6;
+        uint32_t *offsets = route_table.contents;
+        uint32_t *routes = offsets + base_rows + 1;
+        memset(offsets, 0, (base_rows + 1) * sizeof(*offsets));
+        for (size_t route = 0; route < route_rows; ++route) {
+            if (row_ids[route] >= base_rows) return -3;
+            ++offsets[row_ids[route]];
+        }
+        for (size_t row = 1; row < base_rows; ++row) offsets[row] += offsets[row - 1];
+        offsets[base_rows] = (uint32_t)route_rows;
+        for (size_t i = route_rows; i > 0; --i) {
+            routes[--offsets[row_ids[i - 1]]] = (uint32_t)(i - 1);
+        }
         id<MTLBuffer> route_weight_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:route_weights length:route_rows * sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
-        if (row_id_buffer == nil || route_weight_buffer == nil) return -6;
+        if (route_weight_buffer == nil) return -6;
         termite_metal_moe_scatter_params params = {
             .base_rows = (uint32_t)base_rows,
             .route_rows = (uint32_t)route_rows,
@@ -49268,15 +50543,16 @@ int termite_metal_decode_runtime_moe_scatter_add_device(
         termite_metal_planned_encoder_range accesses[5];
         if (termite_metal_planned_range_make(base_buffer, base_offset, base_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], -9) != 0 ||
             termite_metal_planned_range_make(updates_buffer, updates_offset, updates_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], -9) != 0 ||
-            termite_metal_planned_range_make(row_id_buffer, 0, route_rows * sizeof(uint32_t), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -9) != 0 ||
+            termite_metal_planned_range_make(route_table, 0, table_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[2], -9) != 0 ||
             termite_metal_planned_range_make(route_weight_buffer, 0, route_rows * sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -9) != 0 ||
             termite_metal_planned_range_make(output_buffer, output_offset, base_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[4], -9) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 5, -9) != 0) return -9;
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_scatter_add_pipeline));
-        termite_metal_bind_five_buffers(encoder, base_buffer, base_offset, updates_buffer, updates_offset, row_id_buffer, 0, route_weight_buffer, 0, output_buffer, output_offset, &params, sizeof(params));
+        termite_metal_bind_five_buffers(encoder, base_buffer, base_offset, updates_buffer, updates_offset, route_table, 0, route_weight_buffer, 0, output_buffer, output_offset, &params, sizeof(params));
         const size_t total = base_rows * dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_scatter_add_pipeline, total), 1, 1));
         if (!planned_encoder) [encoder endEncoding];
+        if (dim == 2816 && route_rows == 8 * base_rows && antfly_metal_capture_routed_prefill(runtime, command_buffer, base_rows, route_weight_buffer, 0, output_buffer, output_offset)) return -10;
         return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -10);
     }
 }
@@ -50317,6 +51593,7 @@ static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
     uint32_t kv_format,
     size_t q_slot,
     size_t k_slot,
+    size_t v_slot,
     id<MTLBuffer> input_buffer,
     size_t input_offset,
     size_t rows,
@@ -50956,6 +52233,7 @@ int antfly_metal_encode_quantized_qkv(
                     k_format,
                     q_slot,
                     k_slot,
+                    v_slot,
                     input_buffer,
                     input_offset,
                     rows,
@@ -52182,6 +53460,7 @@ static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
     uint32_t kv_format,
     size_t q_slot,
     size_t k_slot,
+    size_t v_slot,
     id<MTLBuffer> input_buffer,
     size_t input_offset,
     size_t rows,
@@ -52250,6 +53529,31 @@ static int termite_metal_encode_quant_q_plus_kv_pair_descriptors(
         .failure_code = q_failure_code,
     };
     if (termite_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &q_descriptor) != 0) return q_failure_code;
+
+    // Sliding attention shares the input activation across its K/V projections.
+    // Large prefill batches can use the same tiled Q4_0 GEMM selected for Q.
+    if (runtime->grouped_flash_prefill && kv_format == TERMITE_METAL_QUANT_FORMAT_Q4_0 &&
+        rows >= 64u && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_TILED_KV_PROJECTIONS"))) {
+        const termite_metal_quant_linear_slot_view *views[2] = { k_view, v_view };
+        id<MTLBuffer> outputs[2] = { k_output_buffer, v_output_buffer };
+        const size_t offsets[2] = { k_output_offset, v_output_offset };
+        for (size_t index = 0; index < 2; ++index) {
+            termite_metal_quant_matmul_descriptor projection = q_descriptor;
+            projection.slot = index == 0 ? k_slot : v_slot;
+            projection.format = kv_format;
+            projection.fallback_pipeline = views[index]->pipeline;
+            projection.weight_buffer = views[index]->weight_buffer;
+            projection.weight_offset = views[index]->weight_offset;
+            projection.output_buffer = outputs[index];
+            projection.output_offset = offsets[index];
+            projection.out_dim = kv_out_dim;
+            projection.values_per_block = views[index]->values_per_block;
+            projection.bytes_per_block = views[index]->bytes_per_block;
+            projection.failure_code = kv_failure_code;
+            if (termite_metal_encode_quant_matmul_descriptor(runtime, command_buffer, &projection) != 0) return kv_failure_code;
+        }
+        return 0;
+    }
 
     termite_metal_quant_matmul_descriptor kv_descriptor = {
         .slot = k_slot,
@@ -52347,6 +53651,7 @@ int termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
             kv_format,
             q_slot,
             k_slot,
+            v_slot,
             input_buffer,
             0,
             rows,
@@ -52428,6 +53733,7 @@ static int termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slo
             kv_format,
             q_slot,
             k_slot,
+            v_slot,
             input_buffer,
             input_offset,
             rows,
@@ -56224,6 +57530,332 @@ static bool termite_metal_decode_runtime_request_mapped_moe_residency(
     return false;
 }
 
+int termite_metal_decode_runtime_retain_active_frame_buffer(termite_metal_decode_runtime *, void *);
+
+// The resident 870-row request uses the ordinary attention schedule. The
+// two long-prompt chunk sizes were qualified with separate prefill encoders.
+int antfly_metal_use_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime, size_t rows) {
+    if (!runtime) return 0;
+    const char *setting = getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES");
+    if (setting != NULL) return termite_metal_env_flag_enabled(setting);
+    if (rows == 870 && !runtime->grouped_flash_prefill) return antfly_metal_resident_decode_request;
+    return runtime->paired_q4_prefill_schedule && runtime->separate_prefill_encoders &&
+        (rows == 896 || rows == 166);
+}
+
+// The two projection shapes share first-use expert order, tile indices, row
+// ranges and short-row descriptors. Only the projection widths differ.
+int antfly_metal_supports_grouped_q4_routed_prefill(termite_metal_decode_runtime *runtime) {
+    if (!runtime) return 0;
+    if (!runtime->grouped_flash_prefill) {
+        // The ordinary path keeps its attention and RMS schedules. Explicit
+        // opt-in also permits streamed requests to bind the current layer's
+        // packed expert banks using their no-copy mappings.
+        if (!antfly_metal_resident_decode_request &&
+            !termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_DEVICE_PREFILL_ROUTES"))) return 0;
+        termite_metal_prepare_grouped_q4_projection(runtime);
+    }
+    return runtime->q4_0_grouped_projection_pipeline &&
+        runtime->activation_pipeline && runtime->multiply_pipeline && runtime->moe_scatter_add_pipeline;
+}
+
+int antfly_metal_grouped_q4_routed_ffn(termite_metal_decode_runtime *runtime, size_t rows,
+                                       const size_t *slots, const size_t *source_dims,
+                                       const size_t *row_offsets, uint32_t activation_kind,
+                                       void *input_handle, size_t input_offset, void *scale_handle,
+                                       size_t scale_offset,
+                                       void *out_handle, size_t out_offset) {
+    if (!antfly_metal_supports_grouped_q4_routed_prefill(runtime) || !runtime->active_frame_cb || rows < 2 || rows > 896 || !input_handle || !scale_handle ||
+        !out_handle)
+        return -1;
+    id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle, scale = (__bridge id<MTLBuffer>)scale_handle;
+    id<MTLBuffer> out = (__bridge id<MTLBuffer>)out_handle;
+    const size_t token_bytes = rows * 2816 * sizeof(float), routes = rows * 8;
+    if (input_offset > input.length || token_bytes > input.length - input_offset ||
+        out_offset > out.length ||
+        token_bytes > out.length - out_offset || scale_offset > scale.length ||
+        128 * sizeof(float) > scale.length - scale_offset)
+        return -2;
+    id<MTLBuffer> weights[3];
+    size_t offsets[3];
+    uint32_t bank_strides[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        const size_t slot = slots[i], in_dim = i == 2 ? 704 : 2816, out_dim = i == 2 ? 2816 : 704,
+                     row_bytes = (in_dim / 32) * 18;
+        if (slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || source_dims[i] < out_dim ||
+            source_dims[i] > 2 * out_dim || row_offsets[i] > source_dims[i] - out_dim ||
+            runtime->quant_linear_formats[slot] != TERMITE_METAL_QUANT_FORMAT_Q4_0 ||
+            runtime->quant_linear_in_dims[slot] != in_dim ||
+            runtime->quant_linear_out_dims[slot] != source_dims[i] * 128 ||
+            runtime->quant_linear_row_stride_bytes[slot] != row_bytes)
+            return -3;
+        weights[i] = runtime->quant_linear_weight_buffers[slot];
+        const size_t base = runtime->quant_linear_weight_offsets[slot];
+        bank_strides[i] = (uint32_t)(source_dims[i] * row_bytes);
+        if (!weights[i] || base > weights[i].length || 128ull * bank_strides[i] > weights[i].length - base)
+            return -4;
+        offsets[i] = base + row_offsets[i] * row_bytes;
+    }
+    enum { Index, Compact, Scatter, Publish, Dimensions, PrepareWeights, Matrix, Short, ShortPair, PairedMatrix, PipelineCount };
+    NSString *names[PipelineCount] = {@"index_expert_routes",
+                                      @"compact_expert_runs",
+                                      @"scatter_sorted_routes",
+                                      @"write_q4_projection_directory",
+                                      @"swap_q4_projection_dimensions",
+                                      @"prepare_eight_route_scatter",
+                                      @"q4_0_f32_routed_projection_32x64",
+                                      @"q4_0_routed_short_projection",
+                                      @"q4_0_routed_short_pair",
+                                      @"q4_0_f32_routed_pair_32x64"};
+    for (unsigned i = 0; i < PairedMatrix; ++i) {
+        if (!runtime->routed_prefill_pipelines[i])
+            runtime->routed_prefill_pipelines[i] =
+                termite_metal_make_pipeline(runtime->device, runtime->library, names[i]);
+        if (!runtime->routed_prefill_pipelines[i])
+            return -5;
+    }
+    bool paired_matrix = false;
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR")) &&
+        runtime->device.maxThreadgroupMemoryLength >= 12288) {
+        if (!runtime->routed_prefill_pipelines[PairedMatrix])
+            runtime->routed_prefill_pipelines[PairedMatrix] =
+                termite_metal_make_pipeline(runtime->device, runtime->library, names[PairedMatrix]);
+        id<MTLComputePipelineState> pair = runtime->routed_prefill_pipelines[PairedMatrix];
+        paired_matrix = pair && pair.threadExecutionWidth == 32 && pair.maxTotalThreadsPerThreadgroup >= 128 &&
+            pair.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength - 12288;
+    }
+    const size_t intermediate = routes * 704 * sizeof(float);
+    if (!termite_metal_reserve_routed_workspace(runtime, intermediate, intermediate,
+                                                routes * 2816 * sizeof(float)))
+        return -6;
+    id<MTLBuffer> gate = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT];
+    id<MTLBuffer> up = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT];
+    id<MTLBuffer> down = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT];
+    id<MTLBuffer> ids = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT];
+    id<MTLBuffer> probabilities =
+        runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_WEIGHTS_SLOT];
+    if (ids.length < routes * 4 || probabilities.length < routes * 4)
+        return -7;
+    const size_t blocks = (routes + 127) / 128, tiles = (routes / 32 + 128) * 8;
+    enum {
+        Rank,
+        Histogram,
+        Runs,
+        Tile,
+        Forward,
+        Inverse,
+        GatePlane,
+        DownPlane,
+        Grid,
+        DownGrid,
+        Small,
+        Table,
+        Scaled,
+        Regions
+    };
+    const size_t sizes[Regions] = {
+        routes * 4, blocks * 128 * 4, 128 * 16, tiles, routes * 4,  routes * 4,
+        128 * 32,   128 * 32,         24,       24,    128 * 8 * 8, (rows + 1 + routes) * 4,
+        routes * 4};
+    size_t pos[Regions], bytes = 0;
+    for (unsigned i = 0; i < Regions; ++i) {
+        pos[i] = bytes;
+        bytes += (sizes[i] + 255) & ~(size_t)255;
+    }
+    id<MTLBuffer> arena = runtime->routed_prefill_directory;
+    if (!arena || arena.length < bytes) {
+        arena =
+            antfly_observe_metal_buffer([runtime->device newBufferWithLength:bytes
+                                                                     options:MTLResourceStorageModePrivate],
+                                        ANTFLY_BUFFER_OWNED);
+        if (!arena)
+            return -8;
+        runtime->routed_prefill_directory = arena;
+    }
+    if (!runtime->active_frame_cb.retainedReferences &&
+        termite_metal_decode_runtime_retain_active_frame_buffer(runtime, (__bridge void *)arena) != 0)
+        return -9;
+    id<MTLComputeCommandEncoder> borrowed = runtime->active_planned_compute_encoder;
+    if (borrowed)
+        [borrowed memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    id<MTLComputeCommandEncoder> (^begin)(void) = ^{
+        return borrowed ?: termite_metal_tracked_compute_command_encoder_for(
+            runtime->active_frame_cb, TERMITE_METAL_COMPUTE_SOURCE_FFN);
+    };
+    void (^end)(id<MTLComputeCommandEncoder>) = ^(id<MTLComputeCommandEncoder> e) {
+      if (borrowed)
+          [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+      else
+          [e endEncoding];
+    };
+    uint32_t shape[4] = {(uint32_t)rows, 128, 8, 32}, projection[4] = {2816, 704, (uint32_t)routes, 8};
+    const MTLSize group = MTLSizeMake(128, 1, 1);
+    // Each stage reads the preceding stage's buffers on this frame.
+    id<MTLComputeCommandEncoder> e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->routed_prefill_pipelines[Index]];
+    [e setBuffer:ids offset:0 atIndex:0];
+    [e setBuffer:arena offset:pos[Rank] atIndex:1];
+    [e setBuffer:arena offset:pos[Histogram] atIndex:2];
+    [e setBytes:shape length:16 atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->routed_prefill_pipelines[Compact]];
+    [e setBuffer:arena offset:pos[Histogram] atIndex:0];
+    [e setBuffer:arena offset:pos[Runs] atIndex:1];
+    [e setBuffer:arena offset:pos[Tile] atIndex:2];
+    [e setBytes:shape length:16 atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->routed_prefill_pipelines[Scatter]];
+    [e setBuffer:ids offset:0 atIndex:0];
+    [e setBuffer:arena offset:pos[Rank] atIndex:1];
+    [e setBuffer:arena offset:pos[Histogram] atIndex:2];
+    [e setBuffer:arena offset:pos[Runs] atIndex:3];
+    [e setBuffer:arena offset:pos[Forward] atIndex:4];
+    [e setBuffer:arena offset:pos[Inverse] atIndex:5];
+    [e setBytes:shape length:16 atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(blocks, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->routed_prefill_pipelines[Publish]];
+    [e setBuffer:arena offset:pos[Runs] atIndex:0];
+    [e setBuffer:arena offset:pos[GatePlane] atIndex:1];
+    [e setBuffer:arena offset:pos[Tile] atIndex:2];
+    [e setBuffer:arena offset:pos[Grid] atIndex:3];
+    [e setBuffer:arena offset:pos[Small] atIndex:4];
+    [e setBytes:projection length:16 atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->routed_prefill_pipelines[Dimensions]];
+    [e setBuffer:arena offset:pos[GatePlane] atIndex:0];
+    [e setBuffer:arena offset:pos[DownPlane] atIndex:1];
+    [e setBuffer:arena offset:pos[Grid] atIndex:2];
+    [e setBuffer:arena offset:pos[DownGrid] atIndex:3];
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->routed_prefill_pipelines[PrepareWeights]];
+    [e setBuffer:arena offset:pos[Inverse] atIndex:0];
+    [e setBuffer:ids offset:0 atIndex:1];
+    [e setBuffer:probabilities offset:0 atIndex:2];
+    [e setBuffer:scale offset:scale_offset atIndex:3];
+    [e setBuffer:arena offset:pos[Table] atIndex:4];
+    [e setBuffer:arena offset:pos[Scaled] atIndex:5];
+    [e setBytes:shape length:4 atIndex:6];
+    [e dispatchThreads:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    for (unsigned i = 0; i < 3; ++i) {
+        const bool grouped_input = i == 2;
+        if (grouped_input) {
+            e = begin();
+            if (!e)
+                return -10;
+            [e setComputePipelineState:runtime->activation_pipeline];
+            termite_metal_apply_activation_params p = {
+                .activation_kind = activation_kind, .rows = (uint32_t)routes, .dim = 704};
+            termite_metal_bind_two_buffers(e, gate, 0, gate, 0, &p, sizeof(p));
+            [e dispatchThreads:MTLSizeMake(routes * 704, 1, 1) threadsPerThreadgroup:group];
+            end(e);
+            e = begin();
+            if (!e) return -10;
+            [e setComputePipelineState:runtime->multiply_pipeline];
+            termite_metal_apply_add_params mp = {.rows = (uint32_t)routes, .dim = 704};
+            termite_metal_bind_three_buffers(e, gate, 0, up, 0, gate, 0, &mp, sizeof(mp));
+            [e dispatchThreads:MTLSizeMake(routes * 704, 1, 1) threadsPerThreadgroup:group];
+            end(e);
+        }
+        id<MTLBuffer> x = grouped_input ? gate : input, y = i == 2 ? down : (i == 1 ? up : gate);
+        const size_t xo = grouped_input ? 0 : input_offset, grid = pos[grouped_input ? DownGrid : Grid];
+        if (!(paired_matrix && i == 1)) {
+            e = begin();
+            if (!e)
+                return -10;
+            [e setComputePipelineState:grouped_input ? runtime->q4_0_grouped_projection_pipeline
+                                                     : runtime->routed_prefill_pipelines[paired_matrix ? PairedMatrix : Matrix]];
+            [e setBuffer:x offset:xo atIndex:0];
+            [e setBuffer:weights[i] offset:offsets[i] atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBuffer:arena offset:pos[grouped_input ? DownPlane : GatePlane] atIndex:3];
+            [e setBuffer:arena offset:pos[Tile] atIndex:4];
+            [e setBytes:&bank_strides[i] length:4 atIndex:5];
+            if (!grouped_input)
+                [e setBuffer:arena offset:pos[Forward] atIndex:6];
+            if (paired_matrix && !grouped_input) {
+                [e setBytes:&bank_strides[1] length:4 atIndex:7];
+                [e setBuffer:weights[1] offset:offsets[1] atIndex:8];
+                [e setBuffer:up offset:0 atIndex:9];
+            }
+            [e setThreadgroupMemoryLength:paired_matrix && !grouped_input ? 12288 : 8192 atIndex:0];
+            [e dispatchThreadgroupsWithIndirectBuffer:arena
+                                 indirectBufferOffset:grid
+                                threadsPerThreadgroup:group];
+            end(e);
+        }
+        if (i == 0) continue;  // The short gate and up projections share one dispatch below.
+        e = begin();
+        if (!e)
+            return -10;
+        if (i == 1) {
+            termite_metal_linear_pair_id_params pair = {
+                .first = {(uint32_t)routes, 2816, 704, 88, (uint32_t)source_dims[0], 0, 128, 0},
+                .second = {(uint32_t)routes, 2816, 704, 88, (uint32_t)source_dims[1], 0, 128, 0},
+            };
+            [e setComputePipelineState:runtime->routed_prefill_pipelines[ShortPair]];
+            [e setBuffer:input offset:input_offset atIndex:0];
+            [e setBuffer:weights[0] offset:offsets[0] atIndex:1];
+            [e setBuffer:weights[1] offset:offsets[1] atIndex:2];
+            [e setBuffer:gate offset:0 atIndex:3];
+            [e setBuffer:up offset:0 atIndex:4];
+            [e setBuffer:arena offset:pos[Small] atIndex:5];
+            [e setBytes:&pair length:sizeof(pair) atIndex:6];
+            [e setBuffer:arena offset:pos[Forward] atIndex:7];
+        } else {
+            [e setComputePipelineState:runtime->routed_prefill_pipelines[Short]];
+            termite_metal_linear_id_params p = {
+                .rows = (uint32_t)routes, .in_dim = 704, .out_dim = 2816,
+                .row_blocks = 22, .source_out_dim = (uint32_t)source_dims[2], .expert_count = 128,
+            };
+            [e setBuffer:x offset:xo atIndex:0];
+            [e setBuffer:weights[i] offset:offsets[i] atIndex:1];
+            [e setBuffer:y offset:0 atIndex:2];
+            [e setBuffer:arena offset:pos[Small] atIndex:3];
+            [e setBytes:&p length:sizeof(p) atIndex:4];
+            [e setBuffer:arena offset:pos[Forward] atIndex:5];
+        }
+        [e dispatchThreadgroupsWithIndirectBuffer:arena
+                             indirectBufferOffset:grid + 12
+                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        end(e);
+    }
+    e = begin();
+    if (!e)
+        return -10;
+    [e setComputePipelineState:runtime->moe_scatter_add_pipeline];
+    termite_metal_moe_scatter_params sp = {
+        .base_rows = (uint32_t)rows, .route_rows = (uint32_t)routes, .dim = 2816, .zero_base = 1};
+    // The zero-base mode ignores the input at slot zero. Bind a valid span for Metal validation.
+    termite_metal_bind_five_buffers(e, input, input_offset, down, 0, arena, pos[Table], arena, pos[Scaled], out,
+                                    out_offset, &sp, sizeof(sp));
+    [e dispatchThreads:MTLSizeMake(rows * 2816, 1, 1) threadsPerThreadgroup:group];
+    end(e);
+    return antfly_metal_capture_routed_prefill(runtime, runtime->active_frame_cb, rows, arena, pos[Scaled], out, out_offset);
+}
+
 int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
     termite_metal_decode_runtime *runtime,
     size_t layer_index,
@@ -56553,10 +58185,10 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 ? runtime->q4_0_id_a4b_gate_up_pipeline
                 : runtime->q4_0_id_pipeline));
             termite_metal_bind_four_buffers(encoder, input, input_offset, gate_weight, weight_view_offsets[0], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, &gate_up, sizeof(gate_up));
+            const size_t gate_groups = use_a4b_specialized_id && runtime->routed_gate_four_simdgroups &&
+                runtime->q4_0_id_a4b_gate_up_pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 4 : 2;
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
-                    (inter_size * 2u + 7u) / 8u,
-                    route_rows,
-                    1), MTLSizeMake(64, 1, 1));
+                (inter_size * 2u + 4 * gate_groups - 1) / (4 * gate_groups), route_rows, 1), MTLSizeMake(32 * gate_groups, 1, 1));
             termite_metal_concurrent_planned_dependency_barrier_resource(
                 runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]);
 
@@ -56737,10 +58369,10 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             ? runtime->q4_0_id_a4b_down_pipeline
             : runtime->q4_0_id_pipeline));
         termite_metal_bind_four_buffers(encoder, (merged_gate_up ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] : runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]), 0, down_weight, weight_view_offsets[2], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_IDS_SLOT], 0, &down, sizeof(down));
+        const size_t down_groups = use_a4b_specialized_id && runtime->routed_down_four_simdgroups &&
+            runtime->q4_0_id_a4b_down_pipeline.maxTotalThreadsPerThreadgroup >= 128 ? 4 : 2;
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
-                (hidden_size + 7u) / 8u,
-                route_rows,
-                1), MTLSizeMake(64, 1, 1));
+            (hidden_size + 4 * down_groups - 1) / (4 * down_groups), route_rows, 1), MTLSizeMake(32 * down_groups, 1, 1));
         runtime->mapped_moe_down_dispatches = termite_metal_u64_saturating_add(
             runtime->mapped_moe_down_dispatches, 1);
         termite_metal_concurrent_planned_dependency_barrier_resource(
@@ -56915,8 +58547,15 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
         (rows != 1 ||
          runtime->moe_checkpoint_layer_miss_buffer == nil ||
          layer_index >= runtime->moe_checkpoint_layer_count)) return -3;
+    // Each SIMD group selects the eight routes of one independent prompt
+    // row. It keeps the scalar denominator and tie-breaking order.
+    const char *grouped_route_override = getenv("ANTFLY_INFERENCE_METAL_GROUPED_PREFILL_ROUTE_SELECT");
+    const bool grouped_prefill_routes = rows >= 128u && rows <= 896u &&
+        (runtime->grouped_flash_prefill || (device_only && antfly_metal_resident_decode_request &&
+            runtime->q4_0_grouped_projection_pipeline != nil)) &&
+        (grouped_route_override == NULL || termite_metal_env_flag_enabled(grouped_route_override));
     const bool use_a4b_route_select_tg =
-        rows == 1u && num_experts == 128u && top_k == 8u &&
+        (rows == 1u || grouped_prefill_routes) && num_experts == 128u && top_k == 8u &&
         termite_metal_a4b_high_memory_feature_enabled(
             "TERMITE_METAL_ENABLE_A4B_ROUTE_SELECT_TG",
             "TERMITE_METAL_DISABLE_A4B_ROUTE_SELECT_TG");
@@ -57008,6 +58647,11 @@ static int termite_metal_decode_runtime_select_moe_routes_device_impl(
             [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_MISS_ROWS_SLOT] offset:0 atIndex:6];
         }
         if (use_a4b_route_select_tg) {
+            if (grouped_prefill_routes && !runtime->a4b_prefill_route_select_tg_reported) {
+                fprintf(stderr, "metal_a4b_prefill_route_select: rows=%zu experts=128 top_k=8 register=%d\n",
+                    rows, use_a4b_route_select_register);
+                runtime->a4b_prefill_route_select_tg_reported = 1u;
+            }
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1u, 1u), MTLSizeMake(32u, 1u, 1u));
         } else {
             NSUInteger width = runtime->moe_route_select_pipeline.maxTotalThreadsPerThreadgroup;
@@ -58306,6 +59950,19 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_vision_hd64_q32_pipeline.threadExecutionWidth == 32u &&
             runtime->sdpa_f32_vision_hd64_q32_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
             termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_VISION_SDPA_HD64_Q32"));
+        const BOOL use_hd72 = qwen3vl_vision_flash == 2u && !bias_mode && !has_mask && layout == 1u &&
+            head_dim == 72u && seq_len >= 256u && seq_len <= 4096u &&
+            !termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_HD72_Q8"));
+        const BOOL use_hd72_q24 = use_hd72 && runtime->sdpa_f32_hd72_q24_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_hd72_q24_pipeline.maxTotalThreadsPerThreadgroup >= 384u &&
+            runtime->sdpa_f32_hd72_q24_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength &&
+            !termite_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_SDPA_HD72_Q24"));
+        const BOOL use_hd72_q16 = use_hd72 && runtime->sdpa_f32_hd72_q16_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_hd72_q16_pipeline.maxTotalThreadsPerThreadgroup >= 256u &&
+            runtime->sdpa_f32_hd72_q16_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength;
+        const BOOL use_hd72_q8 = use_hd72 && runtime->sdpa_f32_hd72_q8_pipeline.threadExecutionWidth == 32u &&
+            runtime->sdpa_f32_hd72_q8_pipeline.maxTotalThreadsPerThreadgroup >= 128u &&
+            runtime->sdpa_f32_hd72_q8_pipeline.staticThreadgroupMemoryLength <= runtime->device.maxThreadgroupMemoryLength;
         const BOOL use_vision_hd64_flash_q16 = qwen3vl_vision_flash != 3u && bias_mode == 0u && has_mask == 0u && layout == 1u &&
             head_dim == 64u && seq_len > 256u && seq_len <= 4096u &&
             runtime->sdpa_f32_vision_hd64_flash_q16_pipeline != nil &&
@@ -58340,7 +59997,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             runtime->sdpa_f32_florence_window_parallel_pipeline != nil &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.threadExecutionWidth == 32 &&
             runtime->sdpa_f32_florence_window_parallel_pipeline.maxTotalThreadsPerThreadgroup >= 32;
-        if (!use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("TERMITE_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
+        if (!use_hd72_q24 && !use_hd72_q16 && !use_hd72_q8 && !use_florence_window_hd32 && !use_bert_prefill_q8 && !use_vision_hd64_flash_q32 && !use_vision_hd64_flash_q16 && !use_vision_hd64_q32 && !use_vision_hd64_q8 && !use_nomic_q8 && !use_tg && getenv("TERMITE_METAL_REQUIRE_SDPA_TG") != NULL) return -18;
         id<MTLComputePipelineState> pipeline = use_florence_window_hd32
             ? (use_florence_window_parallel ? runtime->sdpa_f32_florence_window_parallel_pipeline : runtime->sdpa_f32_florence_window_hd32_pipeline)
             : (use_bert_prefill_q8
@@ -58357,6 +60014,9 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             ? runtime->sdpa_f32_nomic_q8_pipeline
             : (use_tg ? runtime->sdpa_f32_tg_pipeline : runtime->sdpa_f32_pipeline)))))));
         if (use_florence_window_hd32) runtime->florence_window_sdpa_dispatches += 1;
+        if (use_hd72_q24) pipeline = runtime->sdpa_f32_hd72_q24_pipeline;
+        else if (use_hd72_q16) pipeline = runtime->sdpa_f32_hd72_q16_pipeline;
+        else if (use_hd72_q8) pipeline = runtime->sdpa_f32_hd72_q8_pipeline;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u) runtime->qwen3vl_vision_flash_q32_dispatches += 1;
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 3u) termite_metal_telemetry_add(TERMITE_METAL_VISION_F32_FLASH_DISPATCHES, 1);
         bool frame_owned = true;
@@ -58421,7 +60081,10 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         antfly_metal_set_compute_pipeline(encoder, (pipeline));
         termite_metal_bind_six_buffers_only(encoder, q_buffer, q_offset, k_buffer, k_offset, v_buffer, v_offset, bias_buffer, bias_offset, mask_buffer, mask_offset, output_buffer, output_offset);
         [encoder setBytes:&params length:sizeof(params) atIndex:6];
-        if (use_florence_window_hd32) {
+        if (use_hd72_q24 || use_hd72_q16 || use_hd72_q8) {
+            const uint32_t rows = use_hd72_q24 ? 24u : (use_hd72_q16 ? 16u : 8u);
+            antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((seq_len + rows - 1u) / rows, batch * num_heads, 1), MTLSizeMake(rows * 16u, 1, 1));
+        } else if (use_florence_window_hd32) {
             [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((seq_len + 1u) * sizeof(float)) atIndex:0];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch * num_heads * seq_len, 1, 1), MTLSizeMake(32u, 1, 1));
         } else if (use_bert_prefill_q8) {
@@ -64140,7 +65803,7 @@ int termite_metal_decode_runtime_norm_residual_device(
 typedef struct { uint32_t total, gx, gy, merge, dim, flags; float factor; } termite_spatial_pool_params;
 int termite_metal_decode_runtime_spatial_pool_prepare_device(
     termite_metal_decode_runtime *runtime, void *input, size_t input_offset,
-    size_t total, uint32_t gx, uint32_t gy, uint32_t merge, uint32_t dim,
+    size_t total, uint32_t source_bf16, uint32_t gx, uint32_t gy, uint32_t merge, uint32_t dim,
     void *bias, size_t bias_offset, void *scale, size_t scale_offset,
     void *output, size_t output_offset
 ) {
@@ -64155,7 +65818,8 @@ int termite_metal_decode_runtime_spatial_pool_prepare_device(
         { (__bridge id<MTLBuffer>)(scale ? scale : input), scale ? scale_offset : input_offset, dim*sizeof(float), false },
         { (__bridge id<MTLBuffer>)output, output_offset, total*sizeof(float), true },
     };
-    const termite_spatial_pool_params params = { (uint32_t)total, gx, gy, merge, dim, bias != NULL, sqrtf((float)dim)/(float)((uint64_t)merge*merge) };
+    const float factor = source_bf16 ? sqrtf((float)dim) : sqrtf((float)dim)/(float)((uint64_t)merge*merge);
+    const termite_spatial_pool_params params = { (uint32_t)total, gx, gy, merge, dim, (bias != NULL) | (source_bf16 ? 2u : 0u), factor };
     return termite_metal_decode_runtime_gemma4_audio_dispatch(runtime, runtime->spatial_pool_prepare_pipeline, bindings, 4, &params, sizeof(params), total, 0, 0, __func__);
 }
 
@@ -66009,7 +67673,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_i2_s_slots(
             [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
             [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
             [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
             [rms_encoder endEncoding];
             down_input_buffer = normed_gated_buffer;
         }
@@ -66191,7 +67855,7 @@ static __attribute__((always_inline)) inline int termite_metal_apply_host_gated_
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 [rms_encoder endEncoding];
             }
             down_input_buffer = normed_gated_buffer;
@@ -66237,7 +67901,7 @@ static __attribute__((always_inline)) inline int termite_metal_apply_host_gated_
             [post_down_encoder setBuffer:runtime->rms_norm_weight_buffers[post_down_rms_norm_slot] offset:0 atIndex:1];
             [post_down_encoder setBuffer:post_down_buffer offset:0 atIndex:2];
             [post_down_encoder setBytes:&post_down_rms_params length:sizeof(post_down_rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(post_down_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, post_down_encoder, rows, hidden_size, false);
             [post_down_encoder endEncoding];
             add_input_buffer = post_down_buffer;
         }
@@ -66726,7 +68390,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_sl
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 [rms_encoder endEncoding];
                 down_input_buffer = normed_gated_buffer;
             }
@@ -66756,7 +68420,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_pair_q8_0_down_sl
             [post_down_encoder setBuffer:runtime->rms_norm_weight_buffers[post_down_rms_norm_slot] offset:0 atIndex:1];
             [post_down_encoder setBuffer:post_down_buffer offset:0 atIndex:2];
             [post_down_encoder setBytes:&post_down_rms_params length:sizeof(post_down_rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(post_down_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, post_down_encoder, rows, hidden_size, false);
             [post_down_encoder endEncoding];
             add_lhs_buffer = post_down_buffer;
         }
@@ -66978,7 +68642,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 [rms_encoder endEncoding];
                 down_input_buffer = normed_gated_buffer;
             }
@@ -67008,7 +68672,7 @@ int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots(
             [post_down_encoder setBuffer:runtime->rms_norm_weight_buffers[post_down_rms_norm_slot] offset:0 atIndex:1];
             [post_down_encoder setBuffer:post_down_buffer offset:0 atIndex:2];
             [post_down_encoder setBytes:&post_down_rms_params length:sizeof(post_down_rms_params) atIndex:3];
-            antfly_metal_dispatch_threads(post_down_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+            termite_metal_dispatch_scalar_norm_rows(runtime, post_down_encoder, rows, hidden_size, false);
             [post_down_encoder endEncoding];
             add_lhs_buffer = post_down_buffer;
         }
@@ -67659,7 +69323,7 @@ static int termite_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_devi
                 [rms_encoder setBuffer:runtime->rms_norm_weight_buffers[post_gate_rms_norm_slot] offset:0 atIndex:1];
                 [rms_encoder setBuffer:normed_gated_buffer offset:0 atIndex:2];
                 [rms_encoder setBytes:&rms_params length:sizeof(rms_params) atIndex:3];
-                antfly_metal_dispatch_threads(rms_encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->rms_norm_rows_pipeline, rows), 1, 1));
+                termite_metal_dispatch_scalar_norm_rows(runtime, rms_encoder, rows, intermediate_size, false);
                 termite_metal_end_scoped_compute_encoder(rms_encoder, rms_encoder_owned);
                 down_input_buffer = normed_gated_buffer;
             }
@@ -69719,8 +71383,9 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         sliding_window,
         softcap,
         sinks);
+    size_t selected_flash_memory = 0;
     id<MTLComputePipelineState> prefill_sg_pipeline = generated_prefill_sg
-        ? runtime->attention_flash_generated_pipeline
+        ? antfly_select_flash_prefill_pipeline(runtime, num_heads, num_kv_heads, head_dim, sliding_window, &selected_flash_memory)
         : runtime->attention_paged_prefill_sg_pipeline;
     id<MTLComputePipelineState> prefill_hd512_pipeline = runtime->attention_flash_hd512_generated_pipeline;
     const bool use_prefill_hd512 = !has_explicit_positions && format == 3u &&
@@ -69797,7 +71462,7 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         if (generated_prefill_sg) runtime->generated_attention_flash_prefill_calls += 1;
         termite_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv);
         const size_t prefill_sg_memory_bytes = generated_prefill_sg
-            ? TERMITE_METAL_GENERATED_FLASH_MEMORY_BYTES(head_dim)
+            ? selected_flash_memory
             : TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim);
         [encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16(prefill_sg_memory_bytes) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((q_len + 7u) / 8u, num_heads, 1), MTLSizeMake(TERMITE_METAL_GENERATED_FLASH_THREADS, 1, 1));
@@ -74005,6 +75670,9 @@ int termite_metal_decode_runtime_set_active_frame_regime(
     if (runtime->active_frame_cb == nil) return -2;
     if (regime > TERMITE_METAL_FRAME_REGIME_DECODE) return -3;
     if (runtime->active_frame_regime == regime) return 0;
+    if (runtime->separate_prefill_encoders && regime == TERMITE_METAL_FRAME_REGIME_PREFILL &&
+        runtime->active_planned_compute_encoder != nil)
+        termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
     if (!runtime->stage_timing.enabled || !runtime->stage_timing.supported) {
         runtime->active_frame_regime = regime;
         return 0;

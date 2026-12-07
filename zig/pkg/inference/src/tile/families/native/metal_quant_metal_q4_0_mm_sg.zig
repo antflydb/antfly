@@ -31,4 +31,12 @@ pub const source_0 =
     \\
 ;
 
-pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned_tail", .literal_0 = "1u" }) });
+const grouped_projection = @import("std").mem.cutPrefix(
+    u8,
+    @embedFile("metal/grouped_q4_0_projection.metal"),
+    @import("../../source_boundary.zig").apache_header,
+).?;
+
+const directory = @import("std").mem.cutPrefix(u8, @embedFile("metal/grouped_route_directory.metal"), @import("../../source_boundary.zig").apache_header).?;
+
+pub const source_1 = program.join(&.{ program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_unrolled", .literal_0 = "2u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned", .literal_0 = "0u" }), program.render(program_0, .{ .name = "termite_q4_0_linear_mm_sg_aligned_tail", .literal_0 = "1u" }), program.render(program_0, .{ .name = "q4_0_f32_dense_projection_64x64", .literal_0 = "3u" }), program.metal(grouped_projection), program.metal(directory) });

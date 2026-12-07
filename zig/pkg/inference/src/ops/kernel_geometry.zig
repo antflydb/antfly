@@ -244,7 +244,7 @@ pub const RmsReductionLaunch = struct {
             // scalar loads below it, and power-of-two block-x reductions.
             // Admit only independently compared widths, not arbitrary shapes.
             switch (width) {
-                64, 256, 512, 768, 1024, 1536 => {},
+                64, 72, 256, 512, 768, 1024, 1152, 1536, 2816 => {},
                 else => return error.UnsupportedShape,
             }
             const source_height = std.math.floorPowerOfTwo(u32, @min(reference_rows, 16));
@@ -314,7 +314,7 @@ test "source RMS launch distinguishes scalar input from vector4 and rounds block
     try std.testing.expectEqual([3]u32{ 2, 1, 1 }, source_padded.grid);
     const single_source_padded = try RmsReductionLaunch.init(.source_contiguous, 1, 2520, 64);
     try std.testing.expectEqual([3]u32{ 32, 1, 1 }, single_source_padded.block);
-    for ([_]u32{ 64, 256, 512, 768, 1024, 1536 }) |width| {
+    for ([_]u32{ 64, 72, 256, 512, 768, 1024, 1152, 1536, 2816 }) |width| {
         const padded = try RmsReductionLaunch.init(.source_contiguous, 192, 145, width);
         const original = try RmsReductionLaunch.init(.source_contiguous, 145, 145, width);
         try std.testing.expectEqual(original.block, padded.block);

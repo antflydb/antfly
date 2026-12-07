@@ -1,0 +1,161 @@
+{
+  "model": "google/diffusiongemma-26B-A4B-it",
+  "source_revision": "cd40195554d3cfcb56f34b9adfb66efc790ed5b6",
+  "device": "NVIDIA GB10",
+  "input": "red-yellow-green-blue.mp4",
+  "input_sha256": "3a7febb0d6093d44910618959be574f6c93ac6153c4b8a7de023bfba145551a4",
+  "source_arithmetic": "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1",
+  "implementation_commit": "0f1592df13",
+  "same_input_replay": {
+    "source": "Native layer 26 output equals all 2654208 valid upstream values across four 24 x 24 grids. Append 54 zero rows per frame. Upstream weights are transposed token-major FP32 one-hot positions divided by nine. Multiply in FP32, publish the mean in BF16, scale by sqrt(1152), subtract and multiply source standardization vectors in FP32, and cast to BF16. Compare all 294912 standardized values after widening to F32.",
+    "matrix_shape": {
+      "batches": 4,
+      "valid_input_rows": 576,
+      "physical_input_rows": 630,
+      "valid_output_rows": 64,
+      "physical_output_rows": 70,
+      "hidden_size": 1152
+    },
+    "published_comparison": {
+      "batch4": {
+        "different_upstream": 0,
+        "different_native": 305,
+        "published_sha256": "e6ae8e432a975b5743d72f8ea395e37b260c6e847cb4288c2c6944a08b10ed28"
+      },
+      "per_image_gemm": {
+        "different_upstream": 305,
+        "different_native": 0,
+        "published_sha256": "b13a4701d4055a6b40e53c493ada35be5f01b4ab03f350ed8e4f274f044c4068"
+      },
+      "native_upstream_difference": 305
+    },
+    "timing_scope": "PyTorch CUDA events, FP32 pooling matrix multiply only, preallocated outputs, twenty warmups followed by nine alternating trials of one hundred four-frame reductions.",
+    "cuda_event_ms_per_four_frames": {
+      "batch4": {
+        "trials": [
+          0.061543359756469726,
+          0.06155903816223145,
+          0.061585922241210934,
+          0.06151648044586182,
+          0.0657535982131958,
+          0.061550078392028806,
+          0.061502079963684085,
+          0.06257952213287353,
+          0.061536641120910646
+        ],
+        "median": 0.061550078392028806
+      },
+      "per_image_gemm": {
+        "trials": [
+          0.11788000106811523,
+          0.11737119674682617,
+          0.11463104248046875,
+          0.12064831733703613,
+          0.11622912406921387,
+          0.1205519962310791,
+          0.12053376197814941,
+          0.11973055839538574,
+          0.12094335556030274
+        ],
+        "median": 0.11973055839538574
+      }
+    },
+    "explicit_cublas_abi": {
+      "symbol": "cublasSgemmStridedBatched",
+      "library": "libcublas.so.13",
+      "math_mode": 0,
+      "workspace_bytes": 33554432,
+      "ops": [
+        "N",
+        "T"
+      ],
+      "mnk": [
+        1152,
+        70,
+        630
+      ],
+      "leading_dimensions": [
+        1152,
+        70,
+        1152
+      ],
+      "stride_elements": [
+        725760,
+        44100,
+        80640
+      ],
+      "batches": 4,
+      "different_upstream": 0,
+      "different_native": 305,
+      "published_sha256": "e6ae8e432a975b5743d72f8ea395e37b260c6e847cb4288c2c6944a08b10ed28"
+    }
+  },
+  "native_qualification": {
+    "production_commit": "0f1592df13",
+    "source_arithmetic": "ANTFLY_DIFFUSIONGEMMA_CUDA_REFERENCE=1",
+    "device": "NVIDIA GB10",
+    "qualification_scope": "Focused native path, original PNG and MP4 inputs, one 256-position first refinement, same CUDA upstream fixtures as the v5 matrix. Process elapsed and RSS include checkpoint loading and comparison.",
+    "fixtures": {
+      "invoice": {
+        "projector": {},
+        "first_refinement": {}
+      },
+      "forward": {
+        "projector": {
+          "count": 720896,
+          "different_words": 0,
+          "native_sha256": "580fad995be0ee7adc0802a48b081908843c4bdcc77acd61cb96f01780716f94",
+          "upstream_sha256": "580fad995be0ee7adc0802a48b081908843c4bdcc77acd61cb96f01780716f94",
+          "relative_l2": 0.0,
+          "elapsed_s": 5.5,
+          "peak_rss_kib": 1784584,
+          "passed": true
+        },
+        "first_refinement": {
+          "load_ms": 6035,
+          "prefill_ms": 23855,
+          "refine_ms": 17919,
+          "elements": 67108864,
+          "differing_elements": 0,
+          "max_abs": 0.0,
+          "relative_l2": 0.0,
+          "elapsed_s": 83.24,
+          "peak_rss_kib": 6054792,
+          "matching_argmax": 256,
+          "actual_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+          "reference_sha256": "3e93f2c2d31497bd723330328e998e39dfb67e691df396a12fac633c55179af8",
+          "passed": true
+        }
+      },
+      "reverse": {
+        "projector": {
+          "count": 720896,
+          "different_words": 0,
+          "native_sha256": "14fee55ee2fde060c02899dc49b07a54c9196c8afdd0750b4808c8243307f71e",
+          "upstream_sha256": "14fee55ee2fde060c02899dc49b07a54c9196c8afdd0750b4808c8243307f71e",
+          "relative_l2": 0.0,
+          "elapsed_s": 5.82,
+          "peak_rss_kib": 1784152,
+          "passed": true
+        },
+        "first_refinement": {
+          "load_ms": 5935,
+          "prefill_ms": 25816,
+          "refine_ms": 19409,
+          "elements": 67108864,
+          "differing_elements": 0,
+          "max_abs": 0.0,
+          "relative_l2": 0.0,
+          "elapsed_s": 89.04,
+          "peak_rss_kib": 6054844,
+          "matching_argmax": 256,
+          "actual_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+          "reference_sha256": "0df95d3878de81359f7702ffbd3caeba570fca09db8d7ab8266406f973b17d55",
+          "passed": true
+        }
+      }
+    },
+    "executable_sha256": "00cdfa351f6d3960b0be645fbb44e3f4aa5d72a432fb29af0c8d7ee54ac034bc",
+    "four_frame_layout_unit_test": "1 selected; 1 passed; 0 skipped."
+  }
+}

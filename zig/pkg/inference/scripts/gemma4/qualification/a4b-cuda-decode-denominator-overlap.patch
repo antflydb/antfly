@@ -1,0 +1,43 @@
+--- a/src/graph/templates/cuda_gqa_score_prework_f32.cuh
++++ b/src/graph/templates/cuda_gqa_score_prework_f32.cuh
+@@ -177,7 +177,7 @@
+     const unsigned int head = blockIdx.x;
+     const unsigned int output_tile = blockIdx.y;
+     if (batch != 1u || q_seq_len != 1u || head >= num_heads ||
+-        head_dim != HeadDim || blockDim.x != Threads ||
++        head_dim != HeadDim || blockDim.x != Threads + 32u ||
+         (Tiled && output_tile >= head_dim / 64u) || value_row_bytes == 0u ||
+         (value_format != 0u && value_format != 2u) || score_capacity == 0u || score_capacity > MaxScores || num_kv_heads == 0u ||
+         num_heads == 0u || (num_heads % num_kv_heads) != 0u ||
+@@ -205,12 +205,12 @@
+     const unsigned int groups = (count + 31u) / 32u;
+     const bool parallel = !Tiled && count <= 2560u && scratch_bytes >= (count + groups) * sizeof(unsigned int);
+     if (parallel) {
+-        for (unsigned int i = tile_lane; i < count; i += Threads)
++        for (unsigned int i = tile_lane; i < count; i += blockDim.x)
+             score_scratch[i] = termite_tq_physical_token(key_start + i, block_table, block_count, page_size_tokens, physical_token_capacity);
+         __syncthreads();
+         antfly_gqa_online_coefficients(scores + (size_t)head * score_capacity, score_scratch, count,
+             reinterpret_cast<float*>(score_scratch + count), shared_alpha, shared_beta);
+-        if (tile_lane == 0u) {
++        if (tile_lane == Threads) {
+             float denom = 0.0f;
+             for (unsigned int i = 0u; i < count; ++i)
+                 denom = __fmaf_rn(denom, shared_alpha[i], shared_beta[i]);
+@@ -236,7 +236,7 @@
+             }
+         }
+     }
+-    __syncthreads();
++    if (!parallel) __syncthreads();
+     float acc = 0.0f;
+     if (lane < head_dim) {
+         unsigned int ki = key_start;
+@@ -281,6 +281,7 @@
+             }
+         }
+     }
++    __syncthreads();
+     if (lane < head_dim) dst[head * head_dim + lane] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;
+     (void)total_sequence_len;
+ }

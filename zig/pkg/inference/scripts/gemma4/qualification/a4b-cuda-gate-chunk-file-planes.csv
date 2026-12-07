@@ -1,0 +1,7 @@
+input,outputs,mode,load_ms,prefill_ms,decode_ms,wall_s,native_matching_ids,router_calls,prefix,layer_mask,chunk_mask
+3750,512,per_layer,3446,1131,7226,12.41957,512,120,512,0x3fffffff,0x7
+3750,512,mapped_file,2885,1146,7239,11.8168,512,120,512,0x3fffffff,0x7
+3750,512,mapped_file,3058,1134,7224,11.9413,512,120,512,0x3fffffff,0x7
+3750,512,per_layer,3333,1126,7240,12.33041,512,120,512,0x3fffffff,0x7
+3750,512,per_layer,3276,1128,7251,12.28777,512,120,512,0x3fffffff,0x7
+3750,512,mapped_file,2916,1140,7211,11.7884,512,120,512,0x3fffffff,0x7

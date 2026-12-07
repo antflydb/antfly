@@ -1,0 +1,5 @@
+clip,compact,multimodal_prepare_ms,prefill_ms,decode_ms,wall_s,ids_sha256,control_prefix,control_matching,tokens
+repeat,0,5315,742,306,10.084,001d93cf14ed44a490af8b22806cfbf173e5bab89c9b2bc9b5d0ed7a0de826d4,16,16,16
+repeat,1,4679,665,306,9.54,001d93cf14ed44a490af8b22806cfbf173e5bab89c9b2bc9b5d0ed7a0de826d4,16,16,16
+distinct,0,5494,743,307,10.603,b2e18f9a3200b539ce73269cda7eefd7f48bddb3629f6420881781a281f9e381,16,16,16
+distinct,1,4691,671,304,9.545,5c8beb276754fcb9bd6f62617b20b5d7faded9a63c1a08b5ccf322dc7a8c2796,4,4,16

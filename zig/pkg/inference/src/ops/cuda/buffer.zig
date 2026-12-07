@@ -240,7 +240,15 @@ pub const DeviceBuffer = struct {
     pub fn alloc(ctx: *context_mod.CudaContext, len: usize) driver_mod.Error!DeviceBuffer {
         return allocWithPurpose(ctx, len, .unclassified);
     }
-    pub fn allocWithPurpose(ctx: *context_mod.CudaContext, len: usize, purpose: @import("allocation_budget.zig").OwnedPurpose) driver_mod.Error!DeviceBuffer {
+    pub fn allocWithPurpose(ctx: *context_mod.CudaContext, len: usize, purpose: Purpose) driver_mod.Error!DeviceBuffer {
+        return allocStorage(ctx, len, purpose, .device);
+    }
+
+    pub fn allocManagedWeight(ctx: *context_mod.CudaContext, len: usize) driver_mod.Error!DeviceBuffer {
+        return allocStorage(ctx, len, .model_cache, .managed);
+    }
+
+    fn allocStorage(ctx: *context_mod.CudaContext, len: usize, purpose: Purpose, comptime storage: enum { device, managed }) driver_mod.Error!DeviceBuffer {
         if (len == 0) return .{};
         try ctx.makeCurrent();
         try ctx.device_allocations.reserve(len);
@@ -249,17 +257,23 @@ pub const DeviceBuffer = struct {
             return error.CudaMemoryLimitExceeded;
         errdefer allocation_ledger.process.release(token);
         var ptr: driver_mod.CUdeviceptr = 0;
-        const result = ctx.driver.fns.cuMemAlloc(&ptr, len);
+        const result = switch (storage) {
+            .device => ctx.driver.fns.cuMemAlloc(&ptr, len),
+            // CU_MEM_ATTACH_GLOBAL permits device kernels to consume the same
+            // allocation that received the checkpoint bytes via positional I/O.
+            .managed => (ctx.driver.fns.cuMemAllocManaged orelse return error.CudaSymbolMissing)(&ptr, len, 1),
+        };
         if (result != driver_mod.CUDA_SUCCESS) {
+            const api = if (storage == .managed) "cuMemAllocManaged" else "cuMemAlloc";
             // Physical exhaustion (including other resident GPU runtimes)
             // follows the same bounded retry path as our allocation quota.
             if (result == driver_mod.CUDA_ERROR_OUT_OF_MEMORY) {
                 // Keep physical exhaustion distinguishable from our quota even
                 // though both use the same bounded retry/error contract.
-                std.log.warn("CUDA cuMemAlloc failed: bytes={d} error=CUDA_ERROR_OUT_OF_MEMORY", .{len});
+                std.log.warn("CUDA {s} failed: bytes={d} error=CUDA_ERROR_OUT_OF_MEMORY", .{ api, len });
                 return error.CudaMemoryLimitExceeded;
             }
-            std.log.err("CUDA cuMemAlloc failed: bytes={d} error={s} ({s})", .{ len, ctx.driver.errorName(result), ctx.driver.errorString(result) });
+            std.log.err("CUDA {s} failed: bytes={d} error={s} ({s})", .{ api, len, ctx.driver.errorName(result), ctx.driver.errorString(result) });
             return error.CudaDriverError;
         }
         allocation_ledger.process.publish(token, ptr, purpose);
@@ -487,10 +501,19 @@ test "CUDA strict transfer audit rejects downloads before any driver access" {
     try std.testing.expectError(error.InvalidCudaState, (DeviceBuffer{ .ptr = 4096, .len = 2 }).copyToHost(undefined, &bytes));
 }
 
-test "CUDA immutable allocation purpose fits original descriptor and survives checked free failure" {
-    const Original = struct { ptr: driver_mod.CUdeviceptr = 0, len: usize = 0, allocation_bytes: usize = 0, allocation_token: ?allocation_ledger.Token = null, borrowed: bool = false };
-    try std.testing.expectEqual(@sizeOf(Original), @sizeOf(DeviceBuffer));
-    try std.testing.expectEqual(@alignOf(Original), @alignOf(DeviceBuffer));
+test "CUDA immutable allocation purpose fits descriptor padding and survives checked free failure" {
+    const WithoutPurpose = struct {
+        ptr: driver_mod.CUdeviceptr,
+        len: usize,
+        allocation_bytes: usize,
+        allocation_token: ?allocation_ledger.Token,
+        borrowed: bool,
+        periodic_slot: u16,
+        periodic_ticket: u32,
+        observation_epoch: u32,
+    };
+    try std.testing.expectEqual(@sizeOf(WithoutPurpose), @sizeOf(DeviceBuffer));
+    try std.testing.expectEqual(@alignOf(WithoutPurpose), @alignOf(DeviceBuffer));
     const Mock = struct {
         var fail_free: bool = true;
         var fail_alloc: bool = true;

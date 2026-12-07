@@ -1,0 +1,107 @@
+{
+  "hardware": "local M4 Max",
+  "binary": "Wolfspider-built registered rotary development CLI",
+  "binary_sha256": "3f129de8943ec366c7a0f8f3d305667bf84be0011e0a87b85d088bc163e5b571",
+  "provider_sha256": "bfe1234aaceb62d20c50f570b862668137e8561c94d667077909a4b64621dd75",
+  "input_sha256": "23050ef19787ebc8f5386ffd5a6c322e6001855a108c4c65639cce465262754e",
+  "runs": [
+    {
+      "phase": "gate",
+      "compact_read": false,
+      "compact_expert_products": 0,
+      "fresh_s": 123.74724866699944,
+      "first_commit_s": 123.094613,
+      "prefill_s": 38.190095,
+      "refinement_s": 60.948047,
+      "peak_process_rss_bytes": 8681226240,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "same_native_ids": true,
+      "output_tokens": 15,
+      "logits_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+      "proof": {
+        "count": 67108864,
+        "different_words": 56981691,
+        "relative_l2": 1.8139437964993292e-07,
+        "max_abs": 3.814697265625e-06,
+        "argmax_matches": 256,
+        "passed": true,
+        "threshold": 0.03
+      }
+    },
+    {
+      "phase": "timing0",
+      "compact_read": false,
+      "compact_expert_products": 0,
+      "fresh_s": 177.2567241250017,
+      "first_commit_s": 176.563072,
+      "prefill_s": 44.147651,
+      "refinement_s": 98.745143,
+      "peak_process_rss_bytes": 6273351680,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "same_native_ids": true,
+      "output_tokens": 15
+    },
+    {
+      "phase": "timing1",
+      "compact_read": false,
+      "compact_expert_products": 0,
+      "fresh_s": 124.31053179199989,
+      "first_commit_s": 123.764953,
+      "prefill_s": 39.721149,
+      "refinement_s": 56.177841,
+      "peak_process_rss_bytes": 7147487232,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "same_native_ids": true,
+      "output_tokens": 15
+    },
+    {
+      "phase": "gate",
+      "compact_read": true,
+      "compact_expert_products": 10692,
+      "fresh_s": 114.04964199999995,
+      "first_commit_s": 113.50543,
+      "prefill_s": 33.165105,
+      "refinement_s": 51.357196,
+      "peak_process_rss_bytes": 6896402432,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "same_native_ids": true,
+      "output_tokens": 15,
+      "logits_sha256": "773ac06c23b35a3552157379a00816c0154e7353c595a70d35a1b6d5de26d534",
+      "proof": {
+        "count": 67108864,
+        "different_words": 56981691,
+        "relative_l2": 1.8139437964993292e-07,
+        "max_abs": 3.814697265625e-06,
+        "argmax_matches": 256,
+        "passed": true,
+        "threshold": 0.03
+      }
+    },
+    {
+      "phase": "timing0",
+      "compact_read": true,
+      "compact_expert_products": 10692,
+      "fresh_s": 140.56053041700034,
+      "first_commit_s": 139.690014,
+      "prefill_s": 39.300125,
+      "refinement_s": 61.395834,
+      "peak_process_rss_bytes": 5643567104,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "same_native_ids": true,
+      "output_tokens": 15
+    },
+    {
+      "phase": "timing1",
+      "compact_read": true,
+      "compact_expert_products": 10692,
+      "fresh_s": 123.61149112499879,
+      "first_commit_s": 123.174344,
+      "prefill_s": 33.997756,
+      "refinement_s": 49.574731,
+      "peak_process_rss_bytes": 5899763712,
+      "peak_metal_owned_tensor_bytes": 10335473904,
+      "same_native_ids": true,
+      "output_tokens": 15
+    }
+  ]
+}

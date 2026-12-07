@@ -1,6 +1,26 @@
 # Multi-Device Inference
 
-Antfly inference supports splitting model execution across multiple compute devices (CPU+GPU, multiple GPUs, or networked machines). This builds on the graph partitioning system described in [GRAPH.md](GRAPH.md).
+Antfly’s graph executor can split a graph across compute backends supplied by the caller in the same process. The experimental Gemma 4 A4B Metal benchmark also runs contiguous layer ranges on separate hosts over SSH. The executor builds on the partitioning system described in [GRAPH.md](GRAPH.md).
+
+## A4B over SSH
+
+The [A4B pipeline benchmark](scripts/gemma4/benchmark_a4b_pipeline.py) launches a native generation process on each Mac. The first stage embeds the prompt and subsequent token IDs. Each stage executes its assigned layers and retains its own paged KV state. The last stage applies the final norm and language-model head and returns the greedy token. Each boundary carries FP32 hidden rows in binary over stdio. The coordinator verifies the checkpoint digest, tokenized prompt, stage boundaries and frame positions.
+
+Each host needs a local copy of the same Q4_0 checkpoint. Workers use resident weights by default. To stream experts on a memory-constrained Mac, pass `--streamed-stage INDEX MIB` with the zero-based worker index and its memory budget. Use repeatable `--stage-memory-limit INDEX POOL MIB` to override a shared host, backend, combined, kv or scratch limit on one worker. The timing receipt records the explicit limits for each worker. The coordinator runs one fixed-length greedy request with F16 KV. It accepts text, an image or a video. For media, supply one path per host in worker order and install the matching vision projector alongside the decoder on each host. The directory must select the GGUF supplied for that worker so the loaded decoder matches the verified file. With `--share-media-prompt`, the first worker prepares the visual embeddings and sends the expanded prompt length and digest to the other workers.
+
+For a two-Mac 15/15 split, supply absolute paths valid on each named host. Use a fresh output directory for each run.
+
+```sh
+python3 scripts/gemma4/benchmark_a4b_pipeline.py \
+  --worker local "$LOCAL_ANTFLY" "$LOCAL_GGUF" 15 \
+  --worker stinkbug "$REMOTE_ANTFLY" "$REMOTE_GGUF" 30 \
+  --prompt 'Explain in two concise sentences why LSM trees are useful for write-heavy databases.' \
+  --tokens 128 --out-dir results/a4b-two-mac
+```
+
+A single worker ending at layer 30 supplies the unpartitioned eager control. The JSON result records token IDs, checkpoint verification, startup, prefill and decode wall time. Compare token IDs across placements before interpreting throughput.
+
+For the verified four-Mac placement, list Spiderbeetle, the local Mac, Stinkbug and Wolfspider in that order, with exclusive end layers `1`, `11`, `21` and `30`. Add `--streamed-stage 0 6144` to fit the first stage on 16 GiB Spiderbeetle. Worker binaries can be the standalone inference executable or the packaged CLI named `antfly`. This placement reproduced all 16 unpartitioned output IDs in the short text fixture. [Worker configuration and token IDs](scripts/gemma4/qualification/a4b-metal-four-host-29-16.json)
 
 ## Architecture
 

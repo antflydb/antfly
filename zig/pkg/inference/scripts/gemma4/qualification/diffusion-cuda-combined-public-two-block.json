@@ -1,0 +1,67 @@
+{
+  "executable": "goal-public-combined-79a8",
+  "executable_sha256": "51949f7daa250bd76eb2905d07e344306db3b205bda277157b69604fea4d1b7c",
+  "backend": "cuda",
+  "host": "glowworm",
+  "checkpoint": "text-bf16.gguf",
+  "prompt": "Write a detailed 500-word explanation of how a log-structured merge tree handles writes, flushes, compaction, reads and tombstones. Use complete sentences.",
+  "prompt_tokens": 45,
+  "prompt_sha256_le_u32": "15132a898f72091a99c9fe852617e17319f510376c58154c1fb50f475ea09bdf",
+  "output_tokens": 512,
+  "output_sha256_le_u32": "0ba9663728db0420c2849b0dea32bad1b947bfcac5d278b1667e00d0085a3d58",
+  "block_sha256_le_u32": [
+    "05033495fbf6b20e9592caf592d69c6c7e75f31bfaee8cb4621e567f76fce86f",
+    "9f0044d53ff2cf6d06f7df17ee057ee699726c905397245d3cf57bc6e6886d03"
+  ],
+  "finish_reason": "length",
+  "passes": 36,
+  "blocks": 2,
+  "first_commit_ns": 265156945392,
+  "total_ns": 496114929647,
+  "wall_seconds": 496.622,
+  "peak_process_rss_kib": 5833164,
+  "exit_status": 0,
+  "matches_previous_public_run": {
+    "prompt_tokens": true,
+    "prompt_sha256_le_u32": true,
+    "output_tokens": true,
+    "output_sha256_le_u32": true,
+    "block_sha256_le_u32": true,
+    "finish_reason": true,
+    "passes": true,
+    "blocks": true
+  },
+  "source_revision": "79a8a88839",
+  "timing": {
+    "peak_process_rss_bytes": 5973159936,
+    "model_dir": "/home/ajroetker/antfly/.benchmark-results/diffusiongemma/text-bf16.gguf",
+    "architecture": "diffusion-gemma",
+    "prompt_tokens": 45,
+    "output_tokens": 512,
+    "committed_blocks": 2,
+    "decoder_passes": 36,
+    "finish_reason": "length",
+    "load_and_prompt_ns": 14978222652,
+    "media_projection_ns": 0,
+    "prompt_prefill_ns": 30536591669,
+    "refinement_ns": 444291433225,
+    "committed_block_encode_ns": 6308221833,
+    "request_ns": 481136706995,
+    "total_ns": 496114929647,
+    "first_commit_ns": 265156945392,
+    "first_visible_ns": 265157151998
+  },
+  "streamed_stdout_events": [
+    {
+      "bytes": 1156,
+      "seconds_from_stdout_open": 265.16027,
+      "sha256": "adb43c15419767d6b07c53ef73d6fd1a22a6e744dbb595f1a5b1daf642d72db1"
+    },
+    {
+      "bytes": 2457,
+      "seconds_from_stdout_open": 496.117947,
+      "sha256": "e725b0ac609b45b2d1856d8c3adedbe50fec6c731a0e5f093d63936c82c4e544"
+    }
+  ],
+  "complete_stdout_matches_previous_public_run": true
+}

@@ -1,0 +1,678 @@
+{
+  "host": "Glowworm",
+  "method": "Packaged antfly inference generate, ordinary resident defaults, alternating five pairs by workload. Warm files and explicit equal text model. Short Paris request terminates at five native IDs; long request uses 45 input and 512 output tokens. Fresh times include launch and exit. Each native run verifies its entire frozen output; the separate oracle enables first-pass and per-refinement dumps. Fork natural output differs on the long request.",
+  "experiments": {
+    "resident-rotary": {
+      "native_sha256": "c0e02ff8e5c74468f1c7805c75fb08d30b283e97454f607089a4c51f5cfdd0bb",
+      "oracle": {
+        "passes": 29,
+        "fingerprints_checked": 29,
+        "matched_ids": 512,
+        "blocks": 2,
+        "exact_first_pass_words": 67108864
+      },
+      "cases": {
+        "short": {
+          "pairs": [
+            {
+              "default": {
+                "fresh": 16.275935748,
+                "loaded": 0.951156899,
+                "first": 15.517090607,
+                "outside": 15.324778848999998,
+                "launch_ns": 1990868143316150,
+                "exit_ns": 1990884419251898,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 9.558114482,
+                "loaded": 0.973976357,
+                "first": 8.600577006,
+                "outside": 8.584138125,
+                "launch_ns": 1991032739447848,
+                "exit_ns": 1991042297562330,
+                "peak_rss": 4874641408,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 7.410146398,
+                "loaded": 0.894743551,
+                "first": 6.665154068,
+                "outside": 6.515402847,
+                "launch_ns": 1991057903032830,
+                "exit_ns": 1991065313179228,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 9.912629723,
+                "loaded": 1.491531481,
+                "first": 8.930430088,
+                "outside": 8.421098242,
+                "launch_ns": 1991044998368892,
+                "exit_ns": 1991054910998615,
+                "peak_rss": 4874166272,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 7.37777199,
+                "loaded": 0.882479814,
+                "first": 6.623051721,
+                "outside": 6.495292176,
+                "launch_ns": 1991068297538718,
+                "exit_ns": 1991075675310708,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.790519198,
+                "loaded": 0.956218589,
+                "first": 7.785683824,
+                "outside": 7.8343006090000005,
+                "launch_ns": 1991078664807840,
+                "exit_ns": 1991087455327038,
+                "peak_rss": 4874227712,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 7.421706554,
+                "loaded": 0.881889791,
+                "first": 6.670264791,
+                "outside": 6.539816763,
+                "launch_ns": 1991102169621904,
+                "exit_ns": 1991109591328458,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.738922481,
+                "loaded": 0.947085633,
+                "first": 7.748419624,
+                "outside": 7.791836847999999,
+                "launch_ns": 1991090447424695,
+                "exit_ns": 1991099186347176,
+                "peak_rss": 4874133504,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 7.396008457,
+                "loaded": 0.887851311,
+                "first": 6.642554379,
+                "outside": 6.508157145999999,
+                "launch_ns": 1991112571494819,
+                "exit_ns": 1991119967503276,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.776426174,
+                "loaded": 0.961242202,
+                "first": 7.77310343,
+                "outside": 7.815183971999999,
+                "launch_ns": 1991122948967985,
+                "exit_ns": 1991131725394159,
+                "peak_rss": 4874321920,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            }
+          ],
+          "medians": {
+            "default": {
+              "fresh": 7.410146398,
+              "loaded": 0.887851311,
+              "first": 6.665154068,
+              "outside": 6.515402847,
+              "peak_rss": 924446720,
+              "sampled_gpu_peak_bytes": 52102742016
+            },
+            "fork": {
+              "fresh": 8.790519198,
+              "loaded": 0.961242202,
+              "first": 7.785683824,
+              "outside": 7.8343006090000005,
+              "peak_rss": 4874227712,
+              "sampled_gpu_peak_bytes": 53050589184
+            }
+          }
+        },
+        "long": {
+          "pairs": [
+            {
+              "default": {
+                "fresh": 17.1799403,
+                "loaded": 9.96714882,
+                "first": 10.999140305,
+                "outside": 7.212791479999998,
+                "launch_ns": 1991134719024247,
+                "exit_ns": 1991151898964547,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 17.515495051,
+                "loaded": 9.720159737,
+                "first": 11.852167275,
+                "outside": 7.795335313999999,
+                "launch_ns": 1991154891466357,
+                "exit_ns": 1991172406961408,
+                "peak_rss": 4874047488,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 17.010048582,
+                "loaded": 9.832262521,
+                "first": 10.967402344,
+                "outside": 7.177786060999999,
+                "launch_ns": 1991195606780039,
+                "exit_ns": 1991212616828621,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 17.548599899,
+                "loaded": 9.736784421,
+                "first": 11.890988569,
+                "outside": 7.811815478,
+                "launch_ns": 1991175392802050,
+                "exit_ns": 1991192941401949,
+                "peak_rss": 4873678848,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 16.264791861,
+                "loaded": 9.827733362,
+                "first": 10.168291054,
+                "outside": 6.437058498999999,
+                "launch_ns": 1991215207297813,
+                "exit_ns": 1991231472089674,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 17.845806006,
+                "loaded": 9.730479547,
+                "first": 12.222432548,
+                "outside": 8.115326459,
+                "launch_ns": 1991234131562679,
+                "exit_ns": 1991251977368685,
+                "peak_rss": 4873621504,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 17.14136441,
+                "loaded": 9.925152581,
+                "first": 10.977740511,
+                "outside": 7.216211829000001,
+                "launch_ns": 1991275689771306,
+                "exit_ns": 1991292831135716,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 18.079382849,
+                "loaded": 9.692787366,
+                "first": 12.498626182,
+                "outside": 8.386595483000002,
+                "launch_ns": 1991254932313682,
+                "exit_ns": 1991273011696531,
+                "peak_rss": 4873482240,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 17.129651201,
+                "loaded": 9.938639462,
+                "first": 10.962693588,
+                "outside": 7.191011739000002,
+                "launch_ns": 1991295510558775,
+                "exit_ns": 1991312640209976,
+                "peak_rss": 924446720,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 18.191602626,
+                "loaded": 9.709772842,
+                "first": 12.561218305,
+                "outside": 8.481829784000002,
+                "launch_ns": 1991315319961900,
+                "exit_ns": 1991333511564526,
+                "peak_rss": 4873330688,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            }
+          ],
+          "medians": {
+            "default": {
+              "fresh": 17.129651201,
+              "loaded": 9.925152581,
+              "first": 10.967402344,
+              "outside": 7.191011739000002,
+              "peak_rss": 924446720,
+              "sampled_gpu_peak_bytes": 52560773120
+            },
+            "fork": {
+              "fresh": 17.845806006,
+              "loaded": 9.720159737,
+              "first": 12.222432548,
+              "outside": 8.115326459,
+              "peak_rss": 4873621504,
+              "sampled_gpu_peak_bytes": 53176287232
+            }
+          }
+        }
+      }
+    },
+    "compact-router": {
+      "native_sha256": "d2a5c659d2cc33f69f6f13f28fdad5fdf53e1123b7e23fb0423119614e086ebf",
+      "oracle": {
+        "passes": 29,
+        "fingerprints_checked": 29,
+        "matched_ids": 512,
+        "blocks": 2,
+        "exact_first_pass_words": 67108864
+      },
+      "cases": {
+        "short": {
+          "pairs": [
+            {
+              "default": {
+                "fresh": 7.942580489,
+                "loaded": 0.88965876,
+                "first": 7.201328814,
+                "outside": 7.052921729,
+                "launch_ns": 1990926437826999,
+                "exit_ns": 1990934380407488,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.464991092,
+                "loaded": 1.026109862,
+                "first": 7.503067245,
+                "outside": 7.43888123,
+                "launch_ns": 1990937412641140,
+                "exit_ns": 1990945877632232,
+                "peak_rss": 4875169792,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 8.032956986,
+                "loaded": 0.891501709,
+                "first": 7.277963465,
+                "outside": 7.141455277,
+                "launch_ns": 1990960293524444,
+                "exit_ns": 1990968326481430,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.728907433,
+                "loaded": 0.950286225,
+                "first": 7.725921774,
+                "outside": 7.778621208,
+                "launch_ns": 1990948924930056,
+                "exit_ns": 1990957653837489,
+                "peak_rss": 4874907648,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 8.074317624,
+                "loaded": 0.884980074,
+                "first": 7.311390979,
+                "outside": 7.189337550000001,
+                "launch_ns": 1991336513641629,
+                "exit_ns": 1991344587959253,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.71262554,
+                "loaded": 0.949967659,
+                "first": 7.711913862,
+                "outside": 7.762657880999999,
+                "launch_ns": 1991347536694619,
+                "exit_ns": 1991356249320159,
+                "peak_rss": 4873482240,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 8.082099744,
+                "loaded": 0.888699609,
+                "first": 7.324615922,
+                "outside": 7.193400135000001,
+                "launch_ns": 1991370785767641,
+                "exit_ns": 1991378867867385,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 8.613367076,
+                "loaded": 0.961280156,
+                "first": 7.595868921,
+                "outside": 7.6520869199999995,
+                "launch_ns": 1991359215896548,
+                "exit_ns": 1991367829263624,
+                "peak_rss": 4873482240,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 8.105515997,
+                "loaded": 0.889058185,
+                "first": 7.340235144,
+                "outside": 7.216457812,
+                "launch_ns": 1991381818465663,
+                "exit_ns": 1991389923981660,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52102742016,
+                "passes": 2,
+                "correct": true,
+                "matched_ids": 5,
+                "blocks": 1
+              },
+              "fork": {
+                "fresh": 9.398370929,
+                "loaded": 0.953788312,
+                "first": 8.400036156,
+                "outside": 8.444582617,
+                "launch_ns": 1991392874476013,
+                "exit_ns": 1991402272846942,
+                "peak_rss": 4873482240,
+                "sampled_gpu_peak_bytes": 53050589184,
+                "passes": 2,
+                "correct": true
+              }
+            }
+          ],
+          "medians": {
+            "default": {
+              "fresh": 8.074317624,
+              "loaded": 0.889058185,
+              "first": 7.311390979,
+              "outside": 7.189337550000001,
+              "peak_rss": 925093888,
+              "sampled_gpu_peak_bytes": 52102742016
+            },
+            "fork": {
+              "fresh": 8.71262554,
+              "loaded": 0.953788312,
+              "first": 7.711913862,
+              "outside": 7.762657880999999,
+              "peak_rss": 4873482240,
+              "sampled_gpu_peak_bytes": 53050589184
+            }
+          }
+        },
+        "long": {
+          "pairs": [
+            {
+              "default": {
+                "fresh": 17.18658735,
+                "loaded": 9.921988458,
+                "first": 11.048739332,
+                "outside": 7.264598892,
+                "launch_ns": 1991404918758691,
+                "exit_ns": 1991422105346041,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 18.111935209,
+                "loaded": 9.693722846,
+                "first": 12.487174825,
+                "outside": 8.418212362999999,
+                "launch_ns": 1991424744356449,
+                "exit_ns": 1991442856291658,
+                "peak_rss": 4873371648,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 17.10914604,
+                "loaded": 9.889742802,
+                "first": 10.980992267,
+                "outside": 7.219403237999998,
+                "launch_ns": 1991466618496426,
+                "exit_ns": 1991483727642466,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 18.098631148,
+                "loaded": 9.702396802,
+                "first": 12.505828357,
+                "outside": 8.396234345999998,
+                "launch_ns": 1991445846988461,
+                "exit_ns": 1991463945619609,
+                "peak_rss": 4873482240,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 17.141619596,
+                "loaded": 9.909064929,
+                "first": 10.963065532,
+                "outside": 7.232554667000002,
+                "launch_ns": 1991486407193062,
+                "exit_ns": 1991503548812658,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 18.074441777,
+                "loaded": 9.70574656,
+                "first": 12.46998001,
+                "outside": 8.368695217,
+                "launch_ns": 1991506225881931,
+                "exit_ns": 1991524300323708,
+                "peak_rss": 4873338880,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 16.371108886,
+                "loaded": 9.864901454,
+                "first": 10.243984799,
+                "outside": 6.506207431999998,
+                "launch_ns": 1991547541095890,
+                "exit_ns": 1991563912204776,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 17.855060241,
+                "loaded": 9.769026946,
+                "first": 12.206934329,
+                "outside": 8.086033295,
+                "launch_ns": 1991526973378648,
+                "exit_ns": 1991544828438889,
+                "peak_rss": 4873371648,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            },
+            {
+              "default": {
+                "fresh": 17.170350143,
+                "loaded": 9.896433656,
+                "first": 11.02757643,
+                "outside": 7.273916487000001,
+                "launch_ns": 1991566606943136,
+                "exit_ns": 1991583777293279,
+                "peak_rss": 925093888,
+                "sampled_gpu_peak_bytes": 52560773120,
+                "passes": 29,
+                "correct": true,
+                "matched_ids": 512,
+                "blocks": 2
+              },
+              "fork": {
+                "fresh": 18.267460168,
+                "loaded": 9.758215323,
+                "first": 12.64556547,
+                "outside": 8.509244845,
+                "launch_ns": 1991586471031589,
+                "exit_ns": 1991604738491757,
+                "peak_rss": 4873486336,
+                "sampled_gpu_peak_bytes": 53176287232,
+                "passes": 29,
+                "correct": true
+              }
+            }
+          ],
+          "medians": {
+            "default": {
+              "fresh": 17.141619596,
+              "loaded": 9.896433656,
+              "first": 10.980992267,
+              "outside": 7.232554667000002,
+              "peak_rss": 925093888,
+              "sampled_gpu_peak_bytes": 52560773120
+            },
+            "fork": {
+              "fresh": 18.098631148,
+              "loaded": 9.70574656,
+              "first": 12.487174825,
+              "outside": 8.396234345999998,
+              "peak_rss": 4873371648,
+              "sampled_gpu_peak_bytes": 53176287232
+            }
+          }
+        }
+      }
+    }
+  }
+}

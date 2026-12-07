@@ -95,7 +95,7 @@ class CudaError(RuntimeError):
 class Cuda:
     """Small CUDA Driver API binding; the harness intentionally has no deps."""
 
-    def __init__(self) -> None:
+    def __init__(self, required_capability: str = "8.9") -> None:
         self.lib = ctypes.CDLL("libcuda.so.1")
         self._bind()
         self.check(self.cuInit(0), "cuInit")
@@ -122,9 +122,9 @@ class Cuda:
             "cuDeviceGetAttribute(compute-minor)",
         )
         self.compute_capability = f"{major.value}.{minor.value}"
-        if major.value != 8 or minor.value != 9:
+        if self.compute_capability != required_capability:
             raise CudaError(
-                f"prototype is qualified only on SM89; found {self.compute_capability}"
+                f"expected CUDA capability {required_capability}; found {self.compute_capability}"
             )
         context = ctypes.c_void_p()
         self.check(self.cuCtxCreate(ctypes.byref(context), 0, device), "cuCtxCreate_v2")
@@ -271,6 +271,7 @@ class Cuda:
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
         arguments: Iterable[ctypes._SimpleCData],
+        shared_bytes: int = 0,
     ) -> None:
         values = list(arguments)
         params = (ctypes.c_void_p * len(values))(
@@ -281,7 +282,7 @@ class Cuda:
                 function,
                 *grid,
                 *block,
-                0,
+                shared_bytes,
                 None,
                 params,
                 None,

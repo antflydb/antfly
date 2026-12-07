@@ -476,6 +476,7 @@ required_symbols=(
   termite_gemma4_mtp_masked_select_f32
   termite_gemma4_mtp_centroid_scores_hidden_f32
   termite_gemma4_mtp_centroid_topk_u32
+  termite_probability_top8_f32_128
   termite_gemma4_mtp_restricted_lm_head_scores_f32
   termite_gemma4_mtp_reduce_token_scores_f32
   termite_gemma4_mtp_masked_argmax_f32

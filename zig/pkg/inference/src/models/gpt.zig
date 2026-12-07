@@ -1409,8 +1409,20 @@ pub fn parseGgufMetadata(view: gguf_metadata.View) ?Config {
     const arch = view.getString("general.architecture") orelse return null;
     if (!isGenerativeModel(arch)) return null;
 
+    return parseBackboneGgufMetadata(view, arch, detectFamily(arch));
+}
+
+/// The diffusion scheduler shares Gemma backbone geometry with the causal
+/// runtime and reads its weights under the diffusion GGUF metadata prefix.
+pub fn parseDiffusionGemmaBackboneMetadata(view: gguf_metadata.View) ?Config {
+    const arch = view.getString("general.architecture") orelse return null;
+    if (!std.mem.eql(u8, arch, "diffusion-gemma")) return null;
+    return parseBackboneGgufMetadata(view, arch, .gemma);
+}
+
+fn parseBackboneGgufMetadata(view: gguf_metadata.View, arch: []const u8, family: ModelFamily) ?Config {
     var config = Config{
-        .family = detectFamily(arch),
+        .family = family,
         .gemma4_channel_protocol = isGemma4ModelType(arch),
         .gemma4_mtp_assistant = std.mem.eql(u8, arch, "gemma4_assistant") or
             std.mem.eql(u8, arch, "gemma4_unified_assistant") or

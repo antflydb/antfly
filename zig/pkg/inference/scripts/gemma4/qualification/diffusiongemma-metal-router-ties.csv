@@ -1,0 +1,5 @@
+fixture,rows,boundary_tie_rows,mps_cpu_set_changes,mps_low_index_set_changes,mps_cpu_order_changes,torch,macos
+decoder_full_attention,256,64,33,0,124,2.14.1,27.0.1
+decoder_sliding_attention,256,43,19,0,86,2.14.1,27.0.1
+encoder_full_attention,11,0,0,0,3,2.14.1,27.0.1
+encoder_sliding_attention,11,1,1,0,2,2.14.1,27.0.1

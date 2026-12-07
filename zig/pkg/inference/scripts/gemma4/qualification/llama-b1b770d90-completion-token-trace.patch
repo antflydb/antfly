@@ -1,0 +1,20 @@
+--- a/tools/completion/completion.cpp
++++ b/tools/completion/completion.cpp
+@@ -284,6 +284,9 @@
+ 
+         LOG_DBG("prompt: \"%s\"\n", prompt.c_str());
+         LOG_DBG("tokens: %s\n", string_from(ctx, embd_inp).c_str());
++        fprintf(stderr, "qualification_prompt_ids:");
++        for (auto token : embd_inp) fprintf(stderr, " %d", (int) token);
++        fprintf(stderr, "\n");
+     }
+ 
+     // Should not run without any tokens
+@@ -665,6 +668,7 @@
+         if ((int) embd_inp.size() <= n_consumed && !is_interacting) {
+ 
+             const llama_token id = common_sampler_sample(smpl, ctx, -1);
++            fprintf(stderr, "\nqualification_output_id %d\n", (int) id);
+ 
+             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
+ 

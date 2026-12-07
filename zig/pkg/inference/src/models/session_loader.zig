@@ -64,6 +64,19 @@ pub const Host = struct {
 /// artifact once, with a typed construction policy matching the winning lease.
 /// No numerical submission, environment mutation or budget widening occurs.
 fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntime, limits: runtime.tier.memory.Limits, plan: *load_plan.ModelLoadAdmissionPlan, allow_automatic: *bool, failure: ?*runtime.tier.memory.AdmissionFailure) !Reservation {
+    if (plan.bf16_source_bytes != 0) {
+        const mapped = try plan.mappedBf16Plan();
+        // Reserve the complete selected placement atomically before model
+        // construction. A host-cap denial leaves the ordinary GPU plan intact.
+        if (host.reserve_fn(host.context, path, backend, limits, mapped, host.required_residency, null)) |reservation| {
+            plan.* = mapped;
+            allow_automatic.* = false;
+            return reservation;
+        } else |err| switch (err) {
+            error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {},
+            else => return err,
+        }
+    }
     var capture = runtime.tier.memory.AdmissionFailure.Capture.init(failure);
     const optional = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0;
     const reservation = host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, capture.sink()) catch |err| {
@@ -393,6 +406,8 @@ fn loadPreferredWithArtifactsImpl(
             resident_amounts = admission_plan.resident;
             serving_floor = admission_plan.serving_floor;
             resource_lease = reservation.lease;
+            backend_session_manager.cuda_load_options.plane_host_admission = .{ .controller = reservation.lease.controller, .limits = admission_limits };
+            backend_session_manager.cuda_load_options.bf16_host_funded = admission_plan.bf16_host_funded;
             host_weight_lease = reservation.host_lease;
             mapped_host_bytes = if (host_weight_lease) |held| held.amounts.host_weight_bytes else 0;
         }
@@ -604,6 +619,8 @@ fn loadComponentImpl(
             };
             resident_amounts = admission_plan.resident;
             resource_lease = reservation.lease;
+            session_manager.cuda_load_options.plane_host_admission = .{ .controller = reservation.lease.controller, .limits = admission_limits };
+            session_manager.cuda_load_options.bf16_host_funded = admission_plan.bf16_host_funded;
             host_weight_lease = reservation.host_lease;
             mapped_host_bytes = if (host_weight_lease) |held| held.amounts.host_weight_bytes else 0;
         }
@@ -1058,38 +1075,69 @@ pub fn validateSessionConstruction(control: ?InferenceExecutionControl, backend_
     }
 }
 
+const TestLoadAdmissionProbe = struct {
+    const Memory = runtime.tier.memory;
+    controller: Memory.AdmissionController = .{},
+    calls: usize = 0,
+    fail: bool = false,
+    fn unhealthy(_: *anyopaque, _: []const u8, _: backends.BackendType) bool {
+        unreachable;
+    }
+    fn limits(_: *anyopaque, _: ModelSource, _: backends.BackendRuntime, _: Memory.Limits) !Memory.Limits {
+        unreachable;
+    }
+    fn reserve(raw: *anyopaque, _: []const u8, _: backends.BackendRuntime, cap: Memory.Limits, plan: load_plan.ModelLoadAdmissionPlan, _: Memory.Residency, failure: ?*Memory.AdmissionFailure) !Reservation {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        if (self.fail) return error.Cancelled;
+        if (try plan.peak.firstLimitExceeded(cap)) |denial| {
+            if (failure) |sink| sink.record(denial);
+            return error.ResourceLimitExceeded;
+        }
+        return .{ .lease = try self.controller.tryAcquire(.gpu, cap, plan.peak, false), .resident = plan.resident, .serving_floor = plan.serving_floor };
+    }
+    fn protect(_: *anyopaque, _: backends.BackendRuntime) !?backends.Session.CloseProtection {
+        unreachable;
+    }
+    fn attach(_: *anyopaque, _: *backends.Session, _: backends.BackendRuntime, _: Memory.AdmissionAmounts, _: ?*const manifest_mod.ModelManifest) !void {
+        unreachable;
+    }
+    fn host(self: *@This()) Host {
+        return .{ .context = self, .admission_enabled = true, .unhealthy_fn = unhealthy, .limits_fn = limits, .reserve_fn = reserve, .protect_close_fn = protect, .attach_admission_fn = attach };
+    }
+};
+
+test "CUDA read-only BF16 bank managed admission chooses a funded placement before loading" {
+    const plan_base = load_plan.ModelLoadAdmissionPlan{
+        .peak = .{ .host_weight_bytes = 10, .backend_weight_bytes = 100 },
+        .resident = .{ .host_weight_bytes = 8, .backend_weight_bytes = 90 },
+        .bf16_source_bytes = 64,
+        .bf16_source_pages = 70,
+    };
+    for ([_]bool{ true, false }) |mapped| {
+        var probe: TestLoadAdmissionProbe = .{};
+        var plan = plan_base;
+        var automatic = false;
+        // Each arm would exceed the opposite physical tier's explicit cap.
+        const limits: runtime.tier.memory.Limits = if (mapped)
+            .{ .host_limit_bytes = 80, .backend_limit_bytes = 36, .combined_limit_bytes = 116 }
+        else
+            .{ .host_limit_bytes = 10, .backend_limit_bytes = 100, .combined_limit_bytes = 110 };
+        var reserved = try reserveLoadPlan(probe.host(), "unused", .{ .backend = .cuda }, limits, &plan, &automatic, null);
+        try std.testing.expectEqual(mapped, plan.bf16_host_funded);
+        try std.testing.expectEqual(@as(usize, if (mapped) 1 else 2), probe.calls);
+        try reserved.lease.retain(plan.resident);
+        try std.testing.expectEqual(@as(usize, if (mapped) 78 else 8), probe.controller.snapshot().host_weight_bytes);
+        try std.testing.expectEqual(@as(usize, if (mapped) 26 else 90), probe.controller.snapshot().backend_weight_bytes);
+        reserved.lease.release();
+        try std.testing.expectEqual(@as(usize, 0), probe.controller.snapshot().host_weight_bytes);
+        try std.testing.expectEqual(@as(usize, 0), probe.controller.snapshot().backend_weight_bytes);
+    }
+}
+
 test "prepared optional CUDA mirrors retry mandatory admission before construction" {
     const Memory = runtime.tier.memory;
-    const Probe = struct {
-        controller: Memory.AdmissionController = .{},
-        calls: usize = 0,
-        fail: bool = false,
-        fn unhealthy(_: *anyopaque, _: []const u8, _: backends.BackendType) bool {
-            unreachable;
-        }
-        fn limits(_: *anyopaque, _: ModelSource, _: backends.BackendRuntime, _: Memory.Limits) !Memory.Limits {
-            unreachable;
-        }
-        fn reserve(raw: *anyopaque, _: []const u8, _: backends.BackendRuntime, cap: Memory.Limits, plan: load_plan.ModelLoadAdmissionPlan, _: Memory.Residency, failure: ?*Memory.AdmissionFailure) !Reservation {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            if (self.fail) return error.Cancelled;
-            if (try plan.peak.firstLimitExceeded(cap)) |denial| {
-                if (failure) |sink| sink.record(denial);
-                return error.ResourceLimitExceeded;
-            }
-            return .{ .lease = try self.controller.tryAcquire(.gpu, cap, plan.peak, false), .resident = plan.resident, .serving_floor = plan.serving_floor };
-        }
-        fn protect(_: *anyopaque, _: backends.BackendRuntime) !?backends.Session.CloseProtection {
-            unreachable;
-        }
-        fn attach(_: *anyopaque, _: *backends.Session, _: backends.BackendRuntime, _: Memory.AdmissionAmounts, _: ?*const manifest_mod.ModelManifest) !void {
-            unreachable;
-        }
-        fn host(self: *@This()) Host {
-            return .{ .context = self, .admission_enabled = true, .unhealthy_fn = unhealthy, .limits_fn = limits, .reserve_fn = reserve, .protect_close_fn = protect, .attach_admission_fn = attach };
-        }
-    };
+    const Probe = TestLoadAdmissionProbe;
     const original = load_plan.ModelLoadAdmissionPlan{
         .peak = .{ .backend_weight_bytes = 600 },
         .resident = .{ .backend_weight_bytes = 500 },
