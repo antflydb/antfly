@@ -255,7 +255,10 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
             if (size != 64) return error.LsmProtectionModeMismatch;
             var tag: [64]u8 = undefined;
             try storage.readFileRangeInto(allocator, marker_path, 0, &tag);
-            if (!std.crypto.timing_safe.eql([64]u8, tag, key.runMarker())) return error.AuthenticationFailed;
+            if (!std.crypto.timing_safe.eql([64]u8, tag, key.runMarker())) {
+                if (std.crypto.timing_safe.eql([64]u8, tag, key.legacyRunMarker())) return error.LsmManifestMigrationRequired;
+                return error.AuthenticationFailed;
+            }
         } else {
             if (size == 64) return error.LsmProtectionModeMismatch;
             if (size != 32) return error.CorruptLsmWalIndex;
@@ -279,6 +282,7 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
                 defer allocator.free(runs);
                 if (!try emptyForEnrollment(storage, allocator, runs, false)) return error.LsmRunMigrationRequired;
             }
+            if (key.runs != null and marker_size != null and !restored_cut) return error.LsmWalProtectionMissing;
             const legacy = try legacyPathAlloc(allocator, root_dir);
             defer allocator.free(legacy);
             const legacy_size: ?u64 = storage.fileSize(legacy) catch |e| switch (e) {
@@ -297,6 +301,18 @@ pub fn admitForOpen(storage: storage_io.Storage, allocator: Allocator, root_dir:
             if (mode == .check_create) return if (restored_cut) .standalone else .journal;
             try storage.createDirPath(dir);
             try storage.syncParentAbsolute(dir);
+            if (key.runs != null and !restored_cut) {
+                // An enrolled directory always has an authoritative manifest,
+                // even before its first flush. Publishing the empty cut first
+                // also makes an interrupted first enrollment resumable.
+                const manifest_path = try std.fs.path.join(allocator, &.{ root_dir, "manifest.bin" });
+                defer allocator.free(manifest_path);
+                const empty = try @import("../lsm/manifest.zig").encodeAlloc(allocator, .{ .next_run_id = 1, .runs = &.{} });
+                defer allocator.free(empty);
+                const initial = try @import("wal_checkpoint.zig").seal(allocator, key, empty);
+                defer allocator.free(initial);
+                try replaceFileAtomically(storage, allocator, manifest_path, initial);
+            }
             if (marker_size == null) try replaceFileAtomically(storage, allocator, marker_path, if (key.runs != null) &key.runMarker() else &key.indexTag(0, 0));
             try writeBoundCurrentSegment(storage, allocator, root_dir, 1, 0, key);
             return .journal;

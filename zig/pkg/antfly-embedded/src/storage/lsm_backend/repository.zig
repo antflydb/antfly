@@ -31,6 +31,9 @@ pub const ObsoleteLedger = @import("obsolete_ledger.zig").Ledger;
 
 const max_run_file_read_bytes = 512 * 1024 * 1024;
 const wal_checkpoint = @import("wal_checkpoint.zig");
+const WalProtection = @import("wal_cipher.zig").Protection;
+const manifest_checkpoint_cipher = @import("manifest_checkpoint_cipher.zig");
+const manifest_edit_cipher = @import("manifest_edit_cipher.zig");
 const max_manifest_read_bytes = wal_checkpoint.max_manifest_bytes;
 const table_write_buffer_size = 256 * 1024;
 const table_builder_accounting_step_bytes: u64 = 64 * 1024;
@@ -424,13 +427,16 @@ pub fn loadManifestWithProtection(
     runs: *std.ArrayListUnmanaged(Run),
     obsolete_paths: anytype,
     recovery: ?*?@import("manifest_replay.zig").RecoveryState,
-    protection: ?*const @import("wal_cipher.zig").Protection,
+    protection: ?*const WalProtection,
 ) !bool {
     const manifest_path = try joinPath(allocator, root_dir, "manifest.bin");
     defer allocator.free(manifest_path);
 
-    if (try readStreamingManifestIfPresent(storage, allocator, root_dir, manifest_path)) |loaded| {
-        var catalog = loaded;
+    const scope = manifest_set.directoryScope(protection);
+    const result = try readStreamingManifest(storage, allocator, root_dir, manifest_path, scope);
+    if (result == .absent) return false;
+    if (result == .live) {
+        var catalog = result.live;
         defer catalog.deinit(allocator);
         next_run_id.* = catalog.next_run_id;
         try runs.ensureUnusedCapacity(allocator, catalog.runs.count());
@@ -473,26 +479,23 @@ pub fn loadManifestWithProtection(
         return true;
     }
 
-    var manifest_file_high_water: u64 = 0;
-    var raw_manifest = readManifestWithHighWater(storage, allocator, root_dir, &manifest_file_high_water) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return false,
-        else => {
-            logReadFileFailure(storage, manifest_path, max_manifest_read_bytes, "loadManifestIfPresentWithStorage", err);
-            return err;
-        },
-    };
+    var raw_manifest = result.standalone;
     var raw_manifest_owned = true;
     errdefer if (raw_manifest_owned) allocator.free(raw_manifest);
     if (wal_checkpoint.version(raw_manifest) != 1) {
         const plain = try wal_checkpoint.open(allocator, protection, raw_manifest);
         allocator.free(raw_manifest);
         raw_manifest = plain;
+    } else if (scope != null) {
+        // The only standalone format accepted by a directory-encrypted
+        // owner is an authenticated native checkpoint for the same scope.
+        return error.LsmManifestMigrationRequired;
     }
     var decoded = try lsm_manifest.decodeBorrowedOwnedAlloc(allocator, raw_manifest);
     raw_manifest_owned = false;
     defer decoded.deinit(allocator);
 
-    next_run_id.* = @max(decoded.next_run_id, manifest_file_high_water);
+    next_run_id.* = decoded.next_run_id;
     try runs.ensureTotalCapacity(allocator, decoded.runs.len);
     for (decoded.runs) |*meta| {
         const owned_path = try runPath(allocator, root_dir, meta.id);
@@ -538,16 +541,22 @@ pub fn readManifestAllocWithStorage(storage: storage_io.Storage, allocator: Allo
     return readManifestWithHighWater(storage, allocator, root_dir, &high_water);
 }
 
-fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Allocator, root: []const u8, path: []const u8) !?@import("manifest_replay.zig").Catalog {
+const ManifestContents = union(enum) {
+    absent,
+    standalone: []u8,
+    live: @import("manifest_replay.zig").Catalog,
+};
+
+fn readStreamingManifest(storage: storage_io.Storage, allocator: Allocator, root: []const u8, path: []const u8, scope: ?*const WalProtection) !ManifestContents {
     for (0..8) |_| {
         const raw = storage.readFileAlloc(allocator, path, max_manifest_read_bytes) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return null,
+            error.FileNotFound, error.NotDir => return .absent,
             else => return err,
         };
+        if (!manifest_set.isDescriptor(raw)) return .{ .standalone = raw };
         defer allocator.free(raw);
-        if (!std.mem.startsWith(u8, raw, manifest_set.magic)) return null;
-        const descriptor = try manifest_set.Descriptor.decode(raw);
-        var result = @import("manifest_replay.zig").load(allocator, storage, root, descriptor, max_manifest_read_bytes);
+        const descriptor = try manifest_set.decodeDescriptor(raw, scope);
+        var result = @import("manifest_replay.zig").loadScoped(allocator, storage, root, descriptor, max_manifest_read_bytes, scope);
         var transferred = false;
         defer if (!transferred) {
             if (result) |*catalog| catalog.deinit(allocator) else |_| {}
@@ -560,7 +569,7 @@ fn readStreamingManifestIfPresent(storage: storage_io.Storage, allocator: Alloca
         const high_water = std.math.add(u64, @max(descriptor.checkpoint, catalog.active_segment), 1) catch return error.InvalidManifest;
         catalog.next_run_id = @max(catalog.next_run_id, high_water);
         transferred = true;
-        return catalog.*;
+        return .{ .live = catalog.* };
     }
     return error.ManifestChangedDuringOpen;
 }
@@ -572,11 +581,11 @@ fn readManifestWithHighWater(storage: storage_io.Storage, allocator: Allocator, 
         const raw = try storage.readFileAlloc(allocator, path, max_manifest_read_bytes);
         var owned = true;
         defer if (owned) allocator.free(raw);
-        if (!std.mem.startsWith(u8, raw, manifest_set.magic)) {
+        if (!manifest_set.isDescriptor(raw)) {
             owned = false;
             return raw;
         }
-        const descriptor = try manifest_set.Descriptor.decode(raw);
+        const descriptor = try manifest_set.decodeDescriptor(raw, null);
         const result = manifest_set.load(allocator, storage, root_dir, descriptor, max_manifest_read_bytes);
         // A concurrent checkpoint may retire the descriptor's old files while
         // a read-only opener is loading them. Retry a changed descriptor; a
@@ -961,7 +970,11 @@ pub const ManifestJournal = struct {
         defer allocator.free(pointer_path);
         const pointer = try storage.readFileRangeAlloc(allocator, pointer_path, 0, 8);
         defer allocator.free(pointer);
-        if (!std.mem.eql(u8, pointer, manifest_set.magic)) return;
+        if (!manifest_set.isDescriptor(pointer)) return;
+        // Encrypted sets recover physical frame boundaries exclusively through
+        // streaming replay. Reconstructing offsets from decoded bytes is unsafe.
+        if (manifest_set.directoryScope(backend.options.wal_protection) != null or std.mem.eql(u8, pointer, manifest_set.protected_magic))
+            return error.InvalidManifest;
         const raw_descriptor = try storage.readFileAlloc(allocator, pointer_path, 37);
         defer allocator.free(raw_descriptor);
         const descriptor = try manifest_set.Descriptor.decode(raw_descriptor);
@@ -1058,8 +1071,10 @@ pub const ManifestJournal = struct {
     /// descriptor installation are serialized; walking/encoding/fsyncing the
     /// immutable checkpoint runs without the backend mutex.
     pub fn runCheckpoint(self: *@This(), backend: anytype) !bool {
+        const scope = manifest_set.directoryScope(backend.options.wal_protection);
+        const charged_header: usize = if (scope != null) manifest_set.segmentHeaderLen(scope) else 0;
         if (backend.manifest_publish_in_flight or backend.manifest_checkpoint_build_in_flight or self.sequence == null or self.descriptor == null or backend.manifest_directory == null) return false;
-        if (self.segment_count == manifest_set.max_segments) {
+        if (self.segment_count == manifest_set.max_segments or charged_header > max_manifest_read_bytes -| self.bytes) {
             // Repeated failed builders can consume the linked-segment bound.
             // Once storage recovers, allow a fenced replacement to settle the
             // debt instead of rejecting every future checkpoint forever.
@@ -1084,7 +1099,7 @@ pub const ManifestJournal = struct {
             // Native sinks stream, but the generic host fallback buffers the
             // full atomic file. Account its geometric buffer as well.
             const sink_bytes = if (storage.vtable.begin_atomic_write == null) self.bytes * 2 else 0;
-            reservation = try manager.reserve(.lsm_table_builder_working_set, 64 * 1024 + sink_bytes + retired_count * (root.len + 128) * 3);
+            reservation = try manager.reserve(.lsm_table_builder_working_set, 64 * 1024 + checkpointCipherScratch(scope) + sink_bytes + retired_count * (root.len + 128) * 3);
         }
         defer {
             backend.syncTrackedInMemoryStateUsageCurrentLocked();
@@ -1118,7 +1133,7 @@ pub const ManifestJournal = struct {
         const unlock_io = @import("builtin").os.tag != .freestanding and !(@import("builtin").is_test and publication_test_keep_backend_locked);
         const rotate_started = backend.writeStatsNowNs();
         if (unlock_io) runtime.unlockBackend(BackendType, backend, true);
-        const rotated = manifest_set.rotate(allocator, storage, root, self.active_segment, id, sequence + 1);
+        const rotated = manifest_set.rotateScoped(allocator, storage, root, self.active_segment, id, sequence + 1, scope);
         if (unlock_io) {
             _ = runtime.lockBackend(BackendType, backend);
             backend.write_stats.manifest_io_unlocked_ns +|= backend.writeStatsElapsedNs(rotate_started);
@@ -1132,7 +1147,9 @@ pub const ManifestJournal = struct {
         self.segment_count += 1;
         handoff.deinit();
         handoff_held = false;
-        backend.write_stats.manifest_bytes += 2 * manifest_set.header_len;
+        self.bytes += charged_header;
+        self.edit_bytes += charged_header;
+        backend.write_stats.manifest_bytes += 2 * manifest_set.segmentHeaderLen(scope);
         backend.manifest_checkpoint_build_in_flight = true;
         defer backend.manifest_checkpoint_build_in_flight = false;
         backend.manifest_checkpoint_build_id = id;
@@ -1172,7 +1189,7 @@ pub const ManifestJournal = struct {
         runtime.unlockBackend(BackendType, backend, true);
         const built = blk: {
             if (@import("builtin").is_test) if (checkpoint_test_hook) |hook| hook.run(hook.context) catch |err| break :blk @as(anyerror!usize, err);
-            break :blk manifest_set.writeCheckpoint(allocator, storage, root, id, sequence, next_run_id, &source, max_manifest_read_bytes);
+            break :blk manifest_set.writeCheckpointScoped(allocator, storage, root, id, sequence, next_run_id, &source, max_manifest_read_bytes - charged_header, scope);
         };
         _ = runtime.lockBackend(BackendType, backend);
         const checkpoint_bytes = try built;
@@ -1215,7 +1232,7 @@ pub const ManifestJournal = struct {
         backend.obsolete_manifest_dirty = true;
         const descriptor_started = backend.writeStatsNowNs();
         if (unlock_io) runtime.unlockBackend(BackendType, backend, true);
-        const published = manifest_set.publish(allocator, storage, root, descriptor);
+        const published = manifest_set.publishScoped(allocator, storage, root, descriptor, scope);
         if (unlock_io) {
             _ = runtime.lockBackend(BackendType, backend);
             backend.write_stats.manifest_io_unlocked_ns +|= backend.writeStatsElapsedNs(descriptor_started);
@@ -1235,7 +1252,7 @@ pub const ManifestJournal = struct {
         backend.current_manifest_bytes = self.bytes;
         backend.write_stats.manifest_checkpoints += 1;
         backend.write_stats.manifest_writes += 1;
-        backend.write_stats.manifest_bytes += checkpoint_bytes + descriptor.encode().len;
+        backend.write_stats.manifest_bytes += checkpoint_bytes + manifest_set.descriptorLen(scope);
         return true;
     }
 
@@ -1254,6 +1271,8 @@ pub const ManifestJournal = struct {
     /// Cold/fenced replacement has the same immutable capture boundary as an
     /// edit. Never encode all live runs into a temporary frame under the mutex.
     fn persistCheckpointPinned(self: *@This(), backend: anytype, root: []const u8, current: *const @import("run_directory.zig").Directory) !Result {
+        const scope = manifest_set.directoryScope(backend.options.wal_protection);
+        const charged_header: usize = if (scope != null) manifest_set.segmentHeaderLen(scope) else 0;
         const allocator = backend.allocator;
         const storage = backend.storage.?;
         errdefer self.sequence = null;
@@ -1265,7 +1284,7 @@ pub const ManifestJournal = struct {
         const retired_count = self.retiredFileCount();
         const prepared_paths = try std.math.add(usize, backend.obsolete_paths.spare.items.len, retired_count);
         if (backend.options.resource_manager) |manager| {
-            const bound = try std.math.add(u64, 64 * 1024 + retired_count * (root.len + 128) * 2, try backend.obsolete_paths.prepareMemoryBound(prepared_paths));
+            const bound = try std.math.add(u64, 64 * 1024 + checkpointCipherScratch(scope) + retired_count * (root.len + 128) * 2, try backend.obsolete_paths.prepareMemoryBound(prepared_paths));
             reservation = try manager.reserve(.lsm_table_builder_working_set, bound);
         }
         const directory = try current.fork(allocator);
@@ -1334,9 +1353,9 @@ pub const ManifestJournal = struct {
             }
             if (@import("builtin").is_test and unlocked) if (publication_test_hook) |hook| hook.run(hook.context) catch |err| break :blk @as(anyerror!usize, err);
             ensureOpenDirsWithStorage(storage, root) catch |err| break :blk @as(anyerror!usize, err);
-            const bytes = manifest_set.writeCheckpoint(allocator, storage, root, id, 0, next_run_id, &source, max_manifest_read_bytes) catch |err| break :blk @as(anyerror!usize, err);
-            manifest_set.createSegment(allocator, storage, root, id, 1) catch |err| break :blk @as(anyerror!usize, err);
-            manifest_set.publish(allocator, storage, root, descriptor) catch |err| break :blk @as(anyerror!usize, err);
+            const bytes = manifest_set.writeCheckpointScoped(allocator, storage, root, id, 0, next_run_id, &source, max_manifest_read_bytes - charged_header, scope) catch |err| break :blk @as(anyerror!usize, err);
+            manifest_set.createSegmentScoped(allocator, storage, root, id, 1, scope) catch |err| break :blk @as(anyerror!usize, err);
+            manifest_set.publishScoped(allocator, storage, root, descriptor, scope) catch |err| break :blk @as(anyerror!usize, err);
             break :blk @as(anyerror!usize, bytes);
         };
         if (unlocked) {
@@ -1351,14 +1370,15 @@ pub const ManifestJournal = struct {
         self.segment_count = 1;
         self.sequence = 0;
         self.checkpoint_sequence = 0;
-        self.bytes = bytes;
-        self.edit_bytes = 0;
+        self.bytes = bytes + charged_header;
+        self.edit_bytes = charged_header;
         self.next_run_id = next_run_id;
         backend.publishManifestDirectory(directory);
-        return .{ .written = bytes + 36 + manifest_set.header_len, .total = bytes, .checkpoint = true };
+        return .{ .written = bytes + manifest_set.descriptorLen(scope) + manifest_set.segmentHeaderLen(scope), .total = self.bytes, .checkpoint = true };
     }
 
     fn persistAttempt(self: *@This(), backend: anytype, root_dir: []const u8, runs: []const Run) !Result {
+        const scope = manifest_set.directoryScope(backend.options.wal_protection);
         const allocator = backend.allocator;
         const current = if (backend.manifest_publish_allow_concurrency and !backend.run_directory_dirty) backend.run_directory else null;
         // Count suffix bytes, not the checkpoint itself: large stores must
@@ -1393,7 +1413,7 @@ pub const ManifestJournal = struct {
             } else try backend.obsolete_paths.changesSince(&self.obsolete, &path_measure);
             // Three framed encoding buffers, geometric growth, descriptor
             // scratch, and path-map rehashing are admitted before allocation.
-            const bound = measure.wire_bytes * 8 + measure.rows * @sizeOf(lsm_manifest.RunMeta) * 2;
+            const bound = measure.wire_bytes * 8 + measure.rows * @sizeOf(lsm_manifest.RunMeta) * 2 + (if (checkpoint) checkpointCipherScratch(scope) else 0);
             // Encoding is transient builder work, not retained memtable/run
             // metadata. Charging it to retained state can prevent a pressured
             // memtable from flushing precisely when publication frees memory.
@@ -1491,14 +1511,19 @@ pub const ManifestJournal = struct {
             .obsolete_paths = added_paths.items,
         });
         defer allocator.free(encoded);
-        const total = if (checkpoint) encoded.len else self.bytes + encoded.len;
+        const wire_len = if (scope == null) encoded.len else if (checkpoint)
+            try manifest_checkpoint_cipher.physicalSize(encoded.len)
+        else
+            try manifest_edit_cipher.sealedSize(encoded.len);
+        const charged_header: usize = if (checkpoint and scope != null) manifest_set.segmentHeaderLen(scope) else 0;
+        const total = if (checkpoint) wire_len + charged_header else self.bytes + wire_len;
         if (total > max_manifest_read_bytes) return if (checkpoint) error.FileTooBig else error.ManifestEditTooLarge;
         const unlocked = current != null and @import("builtin").os.tag != .freestanding and !(@import("builtin").is_test and publication_test_keep_backend_locked);
         const io_started = backend.writeStatsNowNs();
         if (unlocked) @import("runtime.zig").unlockBackend(@TypeOf(backend.*), backend, true);
         const written = blk: {
             if (@import("builtin").is_test and unlocked) if (publication_test_hook) |hook| hook.run(hook.context) catch |err| break :blk @as(anyerror!?manifest_set.Descriptor, err);
-            break :blk writePublicationFiles(allocator, backend.storage.?, root_dir, file_id, checkpoint, encoded);
+            break :blk writePublicationFiles(allocator, backend.storage.?, root_dir, file_id, sequence, checkpoint, encoded, scope);
         };
         if (unlocked) {
             _ = @import("runtime.zig").lockBackend(@TypeOf(backend.*), backend);
@@ -1514,25 +1539,31 @@ pub const ManifestJournal = struct {
         self.sequence = sequence;
         std.mem.swap(ObsoleteLedger, &self.obsolete, next_obsolete);
         self.bytes = total;
-        self.edit_bytes = if (checkpoint) 0 else self.edit_bytes + encoded.len;
+        self.edit_bytes = if (checkpoint) charged_header else self.edit_bytes + wire_len;
         self.next_run_id = next_run_id;
         backend.publishManifestDirectory(next_directory);
-        return .{ .written = encoded.len + (if (checkpoint) @as(usize, 36 + manifest_set.header_len) else 0), .total = total, .checkpoint = checkpoint };
+        return .{ .written = wire_len + (if (checkpoint) manifest_set.descriptorLen(scope) + manifest_set.segmentHeaderLen(scope) else 0), .total = total, .checkpoint = checkpoint };
     }
 };
 
-fn writePublicationFiles(allocator: Allocator, storage: storage_io.Storage, root: []const u8, file_id: u64, checkpoint: bool, encoded: []const u8) !?manifest_set.Descriptor {
+fn checkpointCipherScratch(scope: ?*const WalProtection) u64 {
+    return if (scope != null) @sizeOf(manifest_checkpoint_cipher.Writer) else 0;
+}
+
+fn writePublicationFiles(allocator: Allocator, storage: storage_io.Storage, root: []const u8, file_id: u64, sequence: u64, checkpoint: bool, encoded: []const u8, scope: ?*const WalProtection) !?manifest_set.Descriptor {
     try ensureOpenDirsWithStorage(storage, root);
     const path = try manifest_set.pathAlloc(allocator, root, file_id, if (checkpoint) .checkpoint else .journal);
     defer allocator.free(path);
     if (!checkpoint) {
-        try storage.appendFileAbsolute(allocator, path, encoded, true);
+        const sealed = if (scope) |key| try manifest_edit_cipher.sealAlloc(allocator, key, file_id, sequence, encoded) else null;
+        defer if (sealed) |bytes| allocator.free(bytes);
+        try storage.appendFileAbsolute(allocator, path, sealed orelse encoded, true);
         return null;
     }
-    try replaceFileAtomicallyAbsolute(storage, path, encoded);
-    try manifest_set.createSegment(allocator, storage, root, file_id, 1);
+    _ = try manifest_set.writeEncodedCheckpoint(allocator, storage, path, file_id, sequence, encoded, scope);
+    try manifest_set.createSegmentScoped(allocator, storage, root, file_id, 1, scope);
     const descriptor = manifest_set.Descriptor{ .checkpoint = file_id, .first_segment = file_id, .sequence = 0 };
-    try manifest_set.publish(allocator, storage, root, descriptor);
+    try manifest_set.publishScoped(allocator, storage, root, descriptor, scope);
     return descriptor;
 }
 

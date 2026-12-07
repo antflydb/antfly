@@ -19,11 +19,48 @@
 const std = @import("std");
 const storage_io = @import("storage_io.zig");
 const manifest = @import("../lsm/manifest.zig");
+const checkpoint_cipher = @import("manifest_checkpoint_cipher.zig");
+const Protection = @import("wal_cipher.zig").Protection;
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
 const Storage = storage_io.Storage;
 
 pub const magic = "ALSMSET1";
+pub const protected_magic = "AFDMSET1";
+const protected_segment_magic = "AFDMSEG1";
+const protected_link_magic = "AFDMNXT1";
+const mac_len = 32;
+
+pub fn directoryScope(protection: ?*const Protection) ?*const Protection {
+    if (protection) |scope| if (scope.runs != null) return scope;
+    return null;
+}
+
+pub fn segmentHeaderLen(scope: ?*const Protection) usize {
+    return if (directoryScope(scope) != null) 24 + mac_len else header_len;
+}
+
+pub fn descriptorLen(scope: ?*const Protection) usize {
+    return if (directoryScope(scope) != null) 32 + mac_len else 36;
+}
+
+pub fn isDescriptor(raw: []const u8) bool {
+    return std.mem.startsWith(u8, raw, magic) or std.mem.startsWith(u8, raw, protected_magic);
+}
+
+fn controlMac(scope: *const Protection, payload: []const u8) [mac_len]u8 {
+    var key = scope.manifestKey("antfly/directory/manifest/control-key/v1");
+    defer std.crypto.secureZero(u8, &key);
+    var tag: [mac_len]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&tag, payload, &key);
+    return tag;
+}
+
+fn verifyControl(scope: *const Protection, raw: []const u8, comptime expected_magic: *const [8]u8, comptime data_len: usize) !void {
+    if (raw.len != data_len + mac_len or !std.mem.eql(u8, raw[0..8], expected_magic)) return error.InvalidManifest;
+    if (!std.crypto.timing_safe.eql([mac_len]u8, raw[data_len..][0..mac_len].*, controlMac(scope, raw[0..data_len]))) return error.AuthenticationFailed;
+}
+
 const segment_magic = "ALSMSEG1";
 const link_magic = "ALSMNXT1";
 pub const header_len = 28;
@@ -55,6 +92,22 @@ pub const Descriptor = struct {
         return out;
     }
 };
+
+pub fn decodeDescriptor(raw: []const u8, protection: ?*const Protection) !Descriptor {
+    if (directoryScope(protection)) |scope| {
+        if (std.mem.startsWith(u8, raw, magic)) return error.LsmManifestMigrationRequired;
+        try verifyControl(scope, raw, protected_magic, 32);
+        const descriptor = Descriptor{
+            .checkpoint = std.mem.readInt(u64, raw[8..16], .little),
+            .first_segment = std.mem.readInt(u64, raw[16..24], .little),
+            .sequence = std.mem.readInt(u64, raw[24..32], .little),
+        };
+        if (descriptor.checkpoint == 0 or descriptor.first_segment == 0) return error.InvalidManifest;
+        return descriptor;
+    }
+    if (std.mem.startsWith(u8, raw, protected_magic)) return error.LsmWalKeyRequired;
+    return Descriptor.decode(raw);
+}
 
 pub const Kind = enum { checkpoint, journal, next };
 
@@ -99,17 +152,51 @@ fn parseHeader(raw: []const u8, tag: *const [8]u8, id: u64) !u64 {
 }
 
 pub fn nextSegment(allocator: Allocator, storage: Storage, root: []const u8, id: u64) !?u64 {
+    return nextSegmentScoped(allocator, storage, root, id, null);
+}
+
+pub fn nextSegmentScoped(allocator: Allocator, storage: Storage, root: []const u8, id: u64, scope: ?*const Protection) !?u64 {
     const path = try pathAlloc(allocator, root, id, .next);
     defer allocator.free(path);
-    const raw = storage.readFileAlloc(allocator, path, header_len + 1) catch |err| switch (err) {
+    const len = segmentHeaderLen(scope);
+    const raw = storage.readFileAlloc(allocator, path, len + 1) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     defer allocator.free(raw);
-    if (raw.len != header_len) return error.InvalidManifest;
-    const next = try parseHeader(raw, link_magic, id);
+    if (raw.len != len) return error.InvalidManifest;
+    const next = try decodeHeader(raw, link_magic, protected_link_magic, id, scope);
     if (next <= id) return error.InvalidManifest;
     return next;
+}
+
+fn decodeHeader(raw: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, protection: ?*const Protection) !u64 {
+    if (directoryScope(protection)) |scope| {
+        try verifyControl(scope, raw, keyed_magic, 24);
+        if (std.mem.readInt(u64, raw[8..16], .little) != id) return error.InvalidManifest;
+        return std.mem.readInt(u64, raw[16..24], .little);
+    }
+    return parseHeader(raw, plain_magic, id);
+}
+
+pub fn readSegmentHeader(allocator: Allocator, storage: Storage, path: []const u8, id: u64, expected_sequence: u64, scope: ?*const Protection) !usize {
+    var bytes: [24 + mac_len]u8 = undefined;
+    const raw = bytes[0..segmentHeaderLen(scope)];
+    try storage.readFileRangeInto(allocator, path, 0, raw);
+    if (try decodeHeader(raw, segment_magic, protected_segment_magic, id, scope) != expected_sequence) return error.InvalidManifest;
+    return raw.len;
+}
+
+fn writeHeader(allocator: Allocator, storage: Storage, path: []const u8, comptime plain_magic: *const [8]u8, comptime keyed_magic: *const [8]u8, id: u64, sequence: u64, protection: ?*const Protection) !void {
+    if (directoryScope(protection)) |scope| {
+        var raw: [24 + mac_len]u8 = undefined;
+        @memcpy(raw[0..8], keyed_magic);
+        std.mem.writeInt(u64, raw[8..16], id, .little);
+        std.mem.writeInt(u64, raw[16..24], sequence, .little);
+        raw[24..].* = controlMac(scope, raw[0..24]);
+        return replace(allocator, storage, path, &raw);
+    }
+    return replace(allocator, storage, path, &header(plain_magic, id, sequence));
 }
 
 pub fn replace(allocator: Allocator, storage: Storage, path: []const u8, bytes: []const u8) !void {
@@ -122,39 +209,77 @@ pub fn replace(allocator: Allocator, storage: Storage, path: []const u8, bytes: 
 }
 
 pub fn createSegment(allocator: Allocator, storage: Storage, root: []const u8, id: u64, first_sequence: u64) !void {
+    return createSegmentScoped(allocator, storage, root, id, first_sequence, null);
+}
+
+pub fn createSegmentScoped(allocator: Allocator, storage: Storage, root: []const u8, id: u64, first_sequence: u64, protection: ?*const Protection) !void {
     const path = try pathAlloc(allocator, root, id, .journal);
     defer allocator.free(path);
-    try replace(allocator, storage, path, &header(segment_magic, id, first_sequence));
+    try writeHeader(allocator, storage, path, segment_magic, protected_segment_magic, id, first_sequence, protection);
 }
 
 /// The caller serializes this handoff with appends. A failed or ambiguous
 /// handoff must fence further appends until recovery or a new set publication.
 pub fn rotate(allocator: Allocator, storage: Storage, root: []const u8, previous: u64, next: u64, first_sequence: u64) !void {
+    return rotateScoped(allocator, storage, root, previous, next, first_sequence, null);
+}
+
+pub fn rotateScoped(allocator: Allocator, storage: Storage, root: []const u8, previous: u64, next: u64, first_sequence: u64, protection: ?*const Protection) !void {
     if (next <= previous) return error.InvalidManifest;
-    try createSegment(allocator, storage, root, next, first_sequence);
+    try createSegmentScoped(allocator, storage, root, next, first_sequence, protection);
     const path = try pathAlloc(allocator, root, previous, .next);
     defer allocator.free(path);
-    try replace(allocator, storage, path, &header(link_magic, previous, next));
+    try writeHeader(allocator, storage, path, link_magic, protected_link_magic, previous, next, protection);
 }
 
 pub fn publish(allocator: Allocator, storage: Storage, root: []const u8, descriptor: Descriptor) !void {
+    return publishScoped(allocator, storage, root, descriptor, null);
+}
+
+pub fn publishScoped(allocator: Allocator, storage: Storage, root: []const u8, descriptor: Descriptor, protection: ?*const Protection) !void {
     const path = try std.fs.path.join(allocator, &.{ root, "manifest.bin" });
     defer allocator.free(path);
+    if (directoryScope(protection)) |scope| {
+        var raw: [32 + mac_len]u8 = undefined;
+        @memcpy(raw[0..8], protected_magic);
+        std.mem.writeInt(u64, raw[8..16], descriptor.checkpoint, .little);
+        std.mem.writeInt(u64, raw[16..24], descriptor.first_segment, .little);
+        std.mem.writeInt(u64, raw[24..32], descriptor.sequence, .little);
+        raw[32..].* = controlMac(scope, raw[0..32]);
+        return replace(allocator, storage, path, &raw);
+    }
     try replace(allocator, storage, path, &descriptor.encode());
 }
 
 /// One pass over pinned metadata, with fixed scratch independent of SST count
 /// or key length. The framing header is patched before the atomic sink finishes.
 pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8, id: u64, sequence: u64, next_run_id: u64, source: anytype, limit: usize) !usize {
+    return writeCheckpointScoped(allocator, storage, root, id, sequence, next_run_id, source, limit, null);
+}
+
+pub fn writeCheckpointScoped(allocator: Allocator, storage: Storage, root: []const u8, id: u64, sequence: u64, next_run_id: u64, source: anytype, limit: usize, scope: ?*const Protection) !usize {
+    const logical_limit = if (scope != null) try checkpoint_cipher.logicalLimit(limit) else limit;
     const path = try pathAlloc(allocator, root, id, .checkpoint);
     defer allocator.free(path);
     var sink = try storage.beginAtomicWrite(allocator, path);
     var owned = true;
     errdefer if (owned) sink.abort();
+    const encryption = if (scope) |key| blk: {
+        const cipher = try allocator.create(checkpoint_cipher.Writer);
+        errdefer allocator.destroy(cipher);
+        try cipher.init(&sink, key, id, sequence);
+        break :blk cipher;
+    } else null;
+    defer if (encryption) |cipher| {
+        cipher.deinit();
+        allocator.destroy(cipher);
+    };
     const buffer = try allocator.alloc(u8, 64 * 1024);
     defer allocator.free(buffer);
+    defer if (encryption != null) std.crypto.secureZero(u8, buffer);
     const Writer = struct {
         sink: *storage_io.AtomicWriteSink,
+        encryption: ?*checkpoint_cipher.Writer,
         buffer: []u8,
         used: usize = 0,
         total: usize = 0,
@@ -175,7 +300,9 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
             }
         }
         fn flush(self: *@This()) !void {
-            try self.sink.appendSlice(self.buffer[0..self.used]);
+            if (self.encryption) |cipher| {
+                try cipher.append(self.buffer[0..self.used]);
+            } else try self.sink.appendSlice(self.buffer[0..self.used]);
             self.used = 0;
         }
         fn body(self: *@This(), bytes: []const u8) !void {
@@ -187,8 +314,10 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
             try self.body(bytes);
         }
     };
-    var writer = Writer{ .sink = &sink, .buffer = buffer, .limit = limit };
-    try writer.append(&(@as([32]u8, @splat(0))));
+    var writer = Writer{ .sink = &sink, .encryption = encryption, .buffer = buffer, .limit = logical_limit };
+    if (encryption != null) {
+        writer.total = checkpoint_cipher.header_len;
+    } else try writer.append(&(@as([32]u8, @splat(0))));
     try writer.body(&(@as([8]u8, @splat(0))));
     var inner_header: [28]u8 = undefined;
     @memcpy(inner_header[0..8], manifest.magic);
@@ -230,10 +359,34 @@ pub fn writeCheckpoint(allocator: Allocator, storage: Storage, root: []const u8,
     std.mem.writeInt(u64, frame_header[16..24], sequence, .little);
     std.mem.writeInt(u32, frame_header[24..28], 1, .little);
     std.mem.writeInt(u32, frame_header[28..32], Crc32.hash(frame_header[8..28]), .little);
-    try sink.writeAt(0, &frame_header);
+    if (encryption) |cipher| {
+        try cipher.finish(&frame_header);
+    } else try sink.writeAt(0, &frame_header);
+    const physical = sink.len();
     owned = false;
     try sink.finish();
-    return writer.total;
+    return physical;
+}
+
+pub fn writeEncodedCheckpoint(allocator: Allocator, storage: Storage, path: []const u8, id: u64, sequence: u64, encoded: []const u8, scope: ?*const Protection) !usize {
+    const key = scope orelse {
+        try replace(allocator, storage, path, encoded);
+        return encoded.len;
+    };
+    if (encoded.len < checkpoint_cipher.header_len) return error.InvalidManifest;
+    var sink = try storage.beginAtomicWrite(allocator, path);
+    var owned = true;
+    errdefer if (owned) sink.abort();
+    const cipher = try allocator.create(checkpoint_cipher.Writer);
+    defer allocator.destroy(cipher);
+    try cipher.init(&sink, key, id, sequence);
+    defer cipher.deinit();
+    try cipher.append(encoded[checkpoint_cipher.header_len..]);
+    try cipher.finish(encoded[0..checkpoint_cipher.header_len]);
+    const physical = sink.len();
+    owned = false;
+    try sink.finish();
+    return physical;
 }
 
 pub const Loaded = struct {
@@ -378,4 +531,104 @@ test "manifest set checkpoint handoff preserves the advancing suffix from either
     try rotate(allocator, storage, root, 2, 3, 3);
     try std.testing.expectError(error.InvalidManifest, load(allocator, storage, root, current, 4096));
     try std.testing.expectError(error.InvalidManifest, @import("manifest_replay.zig").load(allocator, storage, root, current, 4096));
+}
+
+test "protected live manifest checkpoint streams and authenticates header body and publication" {
+    const a = std.testing.allocator;
+    var memory = storage_io.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    const root = "/manifest-checkpoint-cipher";
+    try storage.createDirPath(root);
+    var scope = Protection.initForDirectory(std.testing.io, &@splat(0x21), @splat(8));
+    defer scope.deinit();
+    var sibling = Protection.initForDirectory(std.testing.io, &@splat(0x21), @splat(9));
+    defer sibling.deinit();
+    const bound = try a.alloc(u8, 145 * 1024 + 7);
+    defer a.free(bound);
+    @memset(bound, 'z');
+    const meta: manifest.RunMeta = .{
+        .id = 2,
+        .level = 0,
+        .size_bytes = 100,
+        .path = "runs/2.tbl",
+        .smallest_namespace_name = "private metadata namespace",
+        .smallest_key = "private lower row key",
+        .largest_namespace_name = "private metadata namespace",
+        .largest_key = bound,
+        .entry_count = 2,
+    };
+    const Source = struct {
+        entry: manifest.RunMeta,
+        available: bool = true,
+        pub fn runCount(_: *@This()) usize {
+            return 1;
+        }
+        pub fn obsoleteCount(_: *@This()) usize {
+            return 0;
+        }
+        pub fn nextRun(self: *@This()) ?manifest.RunMeta {
+            if (!self.available) return null;
+            self.available = false;
+            return self.entry;
+        }
+        pub fn nextObsolete(_: *@This()) ?manifest.ObsoletePathMeta {
+            return null;
+        }
+    };
+    var source: Source = .{ .entry = meta };
+    const plain = try manifest.encodeJournalFrameAlloc(a, 11, true, &.{}, &.{}, .{ .next_run_id = 13, .runs = &.{meta} });
+    defer a.free(plain);
+    const limit = try checkpoint_cipher.physicalSize(plain.len);
+    try std.testing.expectEqual(plain.len, try checkpoint_cipher.logicalLimit(limit));
+    const path = try pathAlloc(a, root, 12, .checkpoint);
+    defer a.free(path);
+    try std.testing.expectEqual(limit, try writeCheckpointScoped(a, storage, root, 12, 11, 13, &source, limit, &scope));
+    const streamed = try storage.readFileAlloc(a, path, limit);
+    defer a.free(streamed);
+    try std.testing.expect(std.mem.indexOf(u8, streamed, "private lower row key") == null);
+    try std.testing.expect(std.mem.indexOf(u8, streamed, "private metadata namespace") == null);
+    try std.testing.expect(std.mem.indexOf(u8, streamed, bound[0..64]) == null);
+    source.available = true;
+    try std.testing.expectError(error.FileTooBig, writeCheckpointScoped(a, storage, root, 12, 11, 13, &source, limit - 1, &scope));
+    {
+        const preserved = try storage.readFileAlloc(a, path, limit);
+        defer a.free(preserved);
+        try std.testing.expectEqualSlices(u8, streamed, preserved);
+    }
+
+    const out = try a.alloc(u8, plain.len);
+    defer a.free(out);
+    for (0..2) |attempt| {
+        if (attempt == 1) {
+            try std.testing.expectEqual(limit, try writeEncodedCheckpoint(a, storage, path, 12, 11, plain, &scope));
+            const republished = try storage.readFileAlloc(a, path, limit);
+            defer a.free(republished);
+            try std.testing.expect(!std.mem.eql(u8, streamed, republished));
+        }
+        var reader = try checkpoint_cipher.Reader.open(a, storage, path, 12, 11, &scope, limit);
+        defer reader.deinit();
+        try std.testing.expectEqual(@as(u64, plain.len), reader.length);
+        try reader.readInto(0, out[0..13]);
+        try reader.readInto(13, out[13..70532]);
+        try reader.readInto(70532, out[70532..]);
+        try std.testing.expectEqualSlices(u8, plain, out);
+        try std.testing.expectError(error.EndOfStream, reader.readInto(plain.len, out[0..1]));
+    }
+    try std.testing.expectError(error.AuthenticationFailed, checkpoint_cipher.Reader.open(a, storage, path, 12, 11, &sibling, limit));
+    try std.testing.expectError(error.AuthenticationFailed, checkpoint_cipher.Reader.open(a, storage, path, 13, 11, &scope, limit));
+    try std.testing.expectError(error.AuthenticationFailed, checkpoint_cipher.Reader.open(a, storage, path, 12, 12, &scope, limit));
+
+    // A modified page near the front doesn't affect discovery of the header,
+    // which the writer appended at the end. Its first logical read must fail.
+    streamed[0] ^= 1;
+    try storage.writeFileAbsolute(path, streamed);
+    var damaged = try checkpoint_cipher.Reader.open(a, storage, path, 12, 11, &scope, limit);
+    defer damaged.deinit();
+    try std.testing.expectError(error.AuthenticationFailed, damaged.readInto(0, out));
+    try std.testing.expect(std.mem.allEqual(u8, out, 0));
+    streamed[0] ^= 1;
+    streamed[streamed.len - 1] ^= 1;
+    try storage.writeFileAbsolute(path, streamed);
+    try std.testing.expectError(error.AuthenticationFailed, checkpoint_cipher.Reader.open(a, storage, path, 12, 11, &scope, limit));
 }

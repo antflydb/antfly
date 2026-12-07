@@ -101648,7 +101648,7 @@ test "db directory primary WAL protects document and relational values across re
             defer a.free(inventory);
             var decoded_inventory = try native_backup.parseManifestBytes(a, inventory);
             defer decoded_inventory.deinit();
-            try std.testing.expectEqual(@as(u32, if (protect_runs) 3 else 2), decoded_inventory.value().primary.artifact_version);
+            try std.testing.expectEqual(@as(u32, if (protect_runs) 4 else 2), decoded_inventory.value().primary.artifact_version);
             if (protect_runs) {
                 var files: usize = 0;
                 for (decoded_inventory.value().artifacts) |artifact| {

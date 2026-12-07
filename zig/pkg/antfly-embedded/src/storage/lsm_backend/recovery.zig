@@ -150,6 +150,9 @@ pub fn openInto(comptime BackendType: type, backend: *BackendType, allocator: Al
             if (@hasField(BackendType, "recovered_manifest")) &backend.recovered_manifest else null,
             if (@hasField(@TypeOf(backend.options), "wal_protection")) backend.options.wal_protection else null,
         );
+        if (!loaded and @hasField(@TypeOf(backend.options), "wal_protection")) {
+            if (backend.options.wal_protection) |scope| if (scope.runs != null) return error.LsmManifestMissing;
+        }
         try compaction_mod.appendOwnedRuns(&backend.runs, allocator, &loaded_runs);
         break :blk loaded;
     };

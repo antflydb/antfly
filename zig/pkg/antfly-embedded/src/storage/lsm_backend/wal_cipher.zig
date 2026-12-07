@@ -56,16 +56,30 @@ pub const Protection = struct {
     }
 
     pub fn runMarker(self: *const Protection) [64]u8 {
+        return self.directoryMarker("antfly/directory/required-mode/v2", "wal-runs-and-manifests");
+    }
+
+    pub fn legacyRunMarker(self: *const Protection) [64]u8 {
+        return self.directoryMarker("antfly/directory/required-mode/v1", "wal-and-runs");
+    }
+
+    fn directoryMarker(self: *const Protection, comptime label: []const u8, comptime mode: []const u8) [64]u8 {
         var result: [64]u8 = undefined;
-        result[0..32].* = self.controlTag("antfly/directory/required-mode/v1", "wal-and-runs");
+        result[0..32].* = self.controlTag(label, mode);
         result[32..].* = self.controlTag("antfly/directory-wal/required-run-key/v1", &self.runs.?.key);
         return result;
+    }
+
+    /// Live manifest lanes require both subkeys enrolled in the directory.
+    pub fn manifestKey(self: *const Protection, comptime domain_label: []const u8) [32]u8 {
+        return self.controlTag(domain_label, &self.runs.?.key);
     }
 
     pub fn indexTag(self: *const Protection, segment: u64, size: u64) [32]u8 {
         var encoded: [16]u8 = undefined;
         std.mem.writeInt(u64, encoded[0..8], segment, .little);
         std.mem.writeInt(u64, encoded[8..16], size, .little);
+        if (self.runs != null) return self.controlTag("antfly/directory/manifest-mode/current-segment/v1", &encoded);
         return self.controlTag("antfly/directory-wal/current-segment/v2", &encoded);
     }
 

@@ -5811,7 +5811,7 @@ pub const Backend = struct {
 
         const reclaimable_obsolete_paths = self.hasReclaimableObsoletePathsLocked();
         const clean_publish = !self.manifest_dirty and !self.obsolete_manifest_dirty and !reclaimable_obsolete_paths;
-        if (clean_publish and self.durableManifestHasNewerRunIdLocked(root_dir)) return;
+        if (clean_publish and try self.durableManifestHasNewerRunIdLocked(root_dir)) return;
 
         try self.writeManifestSnapshotLocked(root_dir, start_ns);
 
@@ -5822,7 +5822,7 @@ pub const Backend = struct {
         }
     }
 
-    fn durableManifestHasNewerRunIdLocked(self: *Backend, root_dir: []const u8) bool {
+    fn durableManifestHasNewerRunIdLocked(self: *Backend, root_dir: []const u8) !bool {
         // A mounted set behind an exclusive native writer lock cannot have
         // been advanced by another writer. Clean sync is O(1), not a complete
         // checkpoint/journal replay under the backend mutex.
@@ -5843,7 +5843,7 @@ pub const Backend = struct {
             durable_obsolete.deinit(self.allocator);
         }
 
-        const found = repository_mod.loadManifestIfPresentWithStorage(
+        const found = repository_mod.loadManifestWithProtection(
             storage,
             self.allocator,
             root_dir,
@@ -5851,7 +5851,12 @@ pub const Backend = struct {
             &durable_next_run_id,
             &durable_runs,
             &durable_obsolete,
-        ) catch return false;
+            null,
+            self.options.wal_protection,
+        ) catch |err| {
+            if (self.options.wal_protection != null) return err;
+            return false;
+        };
         return found and durable_next_run_id > self.next_run_id;
     }
 
@@ -5957,19 +5962,30 @@ pub const Backend = struct {
         if (self.options.resource_manager) |manager| {
             var budget = resource_manager_mod.BudgetedAllocator.init(manager, .lsm_table_builder_working_set, self.allocator, 1);
             defer budget.deinit();
-            return @import("lsm_backend/manifest_credit.zig").estimate(budget.allocator(), self.options, self.root_dir.?.len, incoming, bulk) catch |err| {
+            const plain = @import("lsm_backend/manifest_credit.zig").estimate(budget.allocator(), self.options, self.root_dir.?.len, incoming, bulk) catch |err| {
                 if (budget.budget_denied) return error.ResourceBudgetExceeded;
                 return err;
             };
+            return self.manifestEditCredit(plain);
         }
-        return @import("lsm_backend/manifest_credit.zig").estimate(self.allocator, self.options, self.root_dir.?.len, incoming, bulk);
+        return self.manifestEditCredit(try @import("lsm_backend/manifest_credit.zig").estimate(self.allocator, self.options, self.root_dir.?.len, incoming, bulk));
+    }
+
+    fn manifestEditCredit(self: *const Backend, plain: u64) !u64 {
+        if (plain == 0 or repository_mod.manifest_set.directoryScope(self.options.wal_protection) == null) return plain;
+        const bytes = std.math.cast(usize, plain) orelse return error.ResourceBudgetExceeded;
+        return @import("lsm_backend/manifest_edit_cipher.zig").sealedSize(bytes) catch error.ResourceBudgetExceeded;
     }
 
     fn manifestCreditFits(self: *const Backend, extra: u64) bool {
         if (self.root_dir == null) return true;
         if (self.manifest_journal.segment_count >= @import("lsm_backend/manifest_set.zig").max_segments - 1) return false;
         const lifecycle = 4096 + 3 * 64 * (self.root_dir.?.len + 128);
-        const checkpoint = 76 +| self.runs.manifestBytes() +| self.obsolete_paths.manifestBytes();
+        const logical = 76 +| self.runs.manifestBytes() +| self.obsolete_paths.manifestBytes();
+        const checkpoint = if (repository_mod.manifest_set.directoryScope(self.options.wal_protection)) |scope|
+            (@import("lsm_backend/manifest_checkpoint_cipher.zig").physicalSize(std.math.cast(usize, logical) orelse return false) catch return false) +| repository_mod.manifest_set.segmentHeaderLen(scope)
+        else
+            logical;
         const frontier = @max(self.manifest_journal.bytes, checkpoint +| self.manifest_journal.edit_bytes);
         const committed = frontier +| lifecycle +| self.manifest_unpublished_wire_bytes +| self.manifest_pending_mutation_bytes;
         const reserved = self.manifest_admitted_wire_bytes +| self.manifest_reserved_mutation_bytes +| extra;
@@ -5996,9 +6012,10 @@ pub const Backend = struct {
         }
     };
 
-    pub fn reserveGcMetadata(self: *Backend, bytes: u64) !u64 {
+    pub fn reserveGcMetadata(self: *Backend, plain: u64) !u64 {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
-        if (self.root_dir == null or bytes == 0) return 0;
+        if (self.root_dir == null or plain == 0) return 0;
+        const bytes = try self.manifestEditCredit(plain);
         self.reconcileManifestCredit();
         if (!self.manifestCreditFits(bytes)) return error.ResourceBudgetExceeded;
         self.manifest_reserved_mutation_bytes += bytes;
@@ -6017,9 +6034,10 @@ pub const Backend = struct {
         return self.admitCompactionMetadataBytes(wire);
     }
 
-    pub fn admitCompactionMetadataBytes(self: *Backend, wire: u64) !MetadataCredit {
+    pub fn admitCompactionMetadataBytes(self: *Backend, plain: u64) !MetadataCredit {
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         if (self.root_dir == null) return .{ .backend = self, .bytes = 0 };
+        const wire = try self.manifestEditCredit(plain);
         self.reconcileManifestCredit();
         if (!self.manifestCreditFits(wire)) return error.ResourceBudgetExceeded;
         self.manifest_reserved_mutation_bytes += wire;
@@ -11766,6 +11784,127 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings(marker, try read.get(.{}, "protected-doc"));
         }
 
+        test "protected live manifest recovers an interrupted encrypted edit before the next append" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const set = repository_mod.manifest_set;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            var scope = WalProtection.initForDirectory(io, &@splat(13), @splat(21));
+            defer scope.deinit();
+            const opts: Options = .{ .wal_protection = &scope };
+            var id: u64 = undefined;
+            var sequence: u64 = undefined;
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.abandonAfterCrash();
+                try db.ingestSortedTableEntries(&.{.{ .key = "first", .value = "before interrupted append" }});
+                try db.ingestSortedTableEntries(&.{.{ .key = "second", .value = "previous complete edit" }});
+                id = db.manifest_journal.active_segment;
+                sequence = db.manifest_journal.sequence.? + 1;
+            }
+            const name = try set.pathAlloc(a, root, id, .journal);
+            defer a.free(name);
+            const codec = @import("lsm_backend/manifest_edit_cipher.zig");
+            const wire = try codec.sealAlloc(a, &scope, id, sequence, "partial body that must never reach replay");
+            defer a.free(wire);
+            const saved_size: u64 = blk: {
+                const f = try std.Io.Dir.cwd().openFile(io, name, .{ .mode = .read_write });
+                defer f.close(io);
+                const size = (try f.stat(io)).size;
+                try f.writePositionalAll(io, wire[0 .. codec.header_len + 4], size);
+                try f.sync(io);
+                break :blk size;
+            };
+            var ro = opts;
+            ro.backend.read_only = true;
+            {
+                var db = try Backend.open(a, root, ro);
+                defer db.close();
+                try std.testing.expectEqual(saved_size + codec.header_len + 4, try db.storage.?.fileSize(name));
+                var txn = try db.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("previous complete edit", try txn.get(.{}, "second"));
+            }
+            {
+                var db = try Backend.open(a, root, opts);
+                defer db.close();
+                try std.testing.expectEqual(saved_size, try db.storage.?.fileSize(name));
+                try db.ingestSortedTableEntries(&.{.{ .key = "third", .value = "complete retry" }});
+            }
+            var db = try Backend.open(a, root, ro);
+            defer db.close();
+            var txn = try db.beginRead();
+            defer txn.abort();
+            try std.testing.expectEqualStrings("before interrupted append", try txn.get(.{}, "first"));
+            try std.testing.expectEqualStrings("previous complete edit", try txn.get(.{}, "second"));
+            try std.testing.expectEqualStrings("complete retry", try txn.get(.{}, "third"));
+        }
+
+        test "protected live manifest hides key bounds and rejects damaged missing or downgraded controls" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            var scope = WalProtection.initForDirectory(io, &@splat(0x24), @splat(0x52));
+            defer scope.deinit();
+            const options: Options = .{ .wal_protection = &scope, .compact_threshold_runs = 32 };
+            const ns = "private-namespace-for-manifest";
+            const first = "private-lower-bound-for-manifest";
+            const last = "private-upper-bound-for-manifest";
+            const set = repository_mod.manifest_set;
+            {
+                var db = try Backend.open(a, root, options);
+                defer db.close();
+                for ([_][]const u8{ first, last }) |key| {
+                    try db.ingestSortedTableEntries(&.{.{ .namespace_name = ns, .key = key, .value = "stored" }});
+                }
+                const names = try db.storage.?.listFileNamesAlloc(a, root);
+                defer storage_io.Storage.freeFileNames(a, names);
+                var checkpoints: usize = 0;
+                var edits: usize = 0;
+                for (names) |name| {
+                    const item = set.identify(name);
+                    if (item == null and !std.mem.eql(u8, name, "manifest.bin")) continue;
+                    const raw = try tmp.dir.readFileAlloc(io, name, a, .limited(1 << 20));
+                    defer a.free(raw);
+                    for ([_][]const u8{ ns, first, last }) |marker| try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+                    if (item) |file| switch (file.kind) {
+                        .checkpoint => checkpoints += 1,
+                        .journal => edits += @intFromBool(raw.len > set.segmentHeaderLen(&scope)),
+                        .next => {},
+                    };
+                }
+                try std.testing.expect(checkpoints > 0 and edits > 0);
+            }
+            const descriptor = try tmp.dir.readFileAlloc(io, "manifest.bin", a, .limited(1024));
+            defer a.free(descriptor);
+            const original = try set.decodeDescriptor(descriptor, &scope);
+            try std.testing.expectError(error.InvalidManifest, set.Descriptor.decode(descriptor));
+            descriptor[descriptor.len - 1] ^= 1;
+            try tmp.dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = descriptor });
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, options));
+            descriptor[descriptor.len - 1] ^= 1;
+            const ordinary = original.encode();
+            try tmp.dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = &ordinary });
+            try std.testing.expectError(error.LsmManifestMigrationRequired, Backend.open(a, root, options));
+            try tmp.dir.deleteFile(io, "manifest.bin");
+            try std.testing.expectError(error.LsmManifestMissing, Backend.open(a, root, options));
+            try tmp.dir.writeFile(io, .{ .sub_path = "manifest.bin", .data = descriptor });
+            try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = &scope.legacyRunMarker() });
+            try std.testing.expectError(error.LsmManifestMigrationRequired, Backend.open(a, root, options));
+            try tmp.dir.writeFile(io, .{ .sub_path = "wal.protection", .data = &scope.runMarker() });
+            var cold = try Backend.open(a, root, options);
+            defer cold.close();
+            var txn = try cold.beginRead();
+            defer txn.abort();
+            for ([_][]const u8{ first, last }) |key| try std.testing.expectEqualStrings("stored", try txn.get(.{ .name = ns }, key));
+        }
+
         test "directory encryption flushes compacts restores and reopens live sorted runs" {
             const a = std.testing.allocator;
             const io = std.testing.io;
@@ -11826,7 +11965,7 @@ fn implementationTests() type {
                 }
                 var cut = try db.pinNativeCheckpoint();
                 defer cut.deinit();
-                try std.testing.expectEqual(@as(u32, 3), cut.artifactVersion());
+                try std.testing.expectEqual(@as(u32, 4), cut.artifactVersion());
                 try std.testing.expectError(error.LsmRunRekeyRequired, cut.rebindRestoredWal(&scope, &wal_only));
                 _ = try cut.materialize(io, dest, .none);
             }
@@ -12010,6 +12149,76 @@ fn implementationTests() type {
             try std.testing.expectError(error.NotFound, read.get(.{}, "previous"));
             for ([_][]const u8{ "right-first", "right-second" }) |key|
                 try std.testing.expectEqualStrings(key, try read.get(.{}, key));
+        }
+
+        test "directory encryption opens a version 3 standalone checkpoint and reexports version 4" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            // Captured at 3a6e7b3631 by the native "directory encryption
+            // flushes compacts restores and reopens live sorted runs" test.
+            // These are its materialized AFDRCK01 manifest and four AFSR runs.
+            const fixture = @embedFile("lsm_backend/fixtures/directory-checkpoint-v3.fixture");
+            try tmp.dir.createDir(io, "runs", .default_dir);
+            const files = [_]struct { path: []const u8, size: usize }{
+                .{ .path = "manifest.bin", .size = 1358 },
+                .{ .path = "runs/9.tbl", .size = 472 },
+                .{ .path = "runs/11.tbl", .size = 701 },
+                .{ .path = "runs/18.tbl", .size = 472 },
+                .{ .path = "runs/20.tbl", .size = 500 },
+            };
+            var pos: usize = 0;
+            for (files) |file| {
+                try tmp.dir.writeFile(io, .{ .sub_path = file.path, .data = fixture[pos..][0..file.size] });
+                pos += file.size;
+            }
+            try std.testing.expectEqual(fixture.len, pos);
+            var scope = WalProtection.initForDirectory(io, &@splat(5), @splat(6));
+            defer scope.deinit();
+            var wrong = WalProtection.initForDirectory(io, &@splat(4), @splat(6));
+            defer wrong.deinit();
+            try std.testing.expectError(error.AuthenticationFailed, Backend.open(a, root, .{ .wal_protection = &wrong }));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "wal.protection", .{}));
+            {
+                var reader = try Backend.open(a, root, .{ .wal_protection = &scope, .backend = .{ .read_only = true, .create_if_missing = false } });
+                defer reader.close();
+                var txn = try reader.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("value-never-written-clear-in-a-sorted-run", try txn.get(.{}, "bulk-private-row"));
+                try std.testing.expectEqualStrings("private-row-5", try txn.get(.{}, "updated"));
+                try std.testing.expectError(error.NotFound, txn.get(.{}, "private-row-1"));
+            }
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "wal.protection", .{}));
+            const copy = try std.fs.path.join(a, &.{ root, "export-v4" });
+            defer a.free(copy);
+            const options: Options = .{ .wal_protection = &scope, .flush_threshold = 1, .backend = .{ .create_if_missing = false } };
+            {
+                var writer = try Backend.open(a, root, options);
+                defer writer.close();
+                var txn = try writer.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "after-migration", "first version 4 value");
+                try txn.commit();
+                try writer.finalizeDeferredStorageWork();
+                var snap = try writer.pinNativeCheckpoint();
+                defer snap.deinit();
+                try std.testing.expectEqual(@as(u32, 4), snap.artifactVersion());
+                try std.testing.expect(std.mem.startsWith(u8, snap.manifest_bytes, "AFDMCK01"));
+                _ = try snap.materialize(io, copy, .none);
+            }
+            for ([_][]const u8{ root, copy }) |path| {
+                var reopened = try Backend.open(a, path, options);
+                defer reopened.close();
+                var txn = try reopened.beginRead();
+                defer txn.abort();
+                try std.testing.expectEqualStrings("value-never-written-clear-in-a-sorted-run", try txn.get(.{}, "bulk-private-row"));
+                try std.testing.expectEqualStrings("private-row-5", try txn.get(.{}, "updated"));
+                try std.testing.expectError(error.NotFound, txn.get(.{}, "private-row-1"));
+                try std.testing.expectEqualStrings("first version 4 value", try txn.get(.{}, "after-migration"));
+            }
         }
 
         test "lsm wal protected standalone checkpoint restores a scoped writer and a read-only cut" {
@@ -24937,6 +25146,89 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings("new", (try write_cursor.first()).?.value);
             }
             try std.testing.expectEqual(builds, backend.read_version_builds);
+        }
+
+        test "protected live manifest rollover retains a concurrent suffix through retirement" {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const set = repository_mod.manifest_set;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+            defer a.free(root);
+            var key = WalProtection.initForDirectory(io, &@splat(0x51), @splat(0x37));
+            defer key.deinit();
+            const options = Options{ .wal_protection = &key, .flush_threshold = 1, .compact_threshold_runs = 1000, .obsolete_retention_ns = 0 };
+            var backend = try Backend.open(a, root, options);
+            var mounted = true;
+            defer if (mounted) backend.close();
+            {
+                var txn = try backend.beginWrite();
+                defer txn.abort();
+                try txn.put(.{}, "private-base-key", "base");
+                try txn.commit();
+                try backend.sync(true);
+            }
+            const before = backend.manifest_journal.descriptor.?;
+            const Hook = struct {
+                fn writeDuringCheckpoint(context: *anyopaque) !void {
+                    const db: *Backend = @ptrCast(@alignCast(context));
+                    try std.testing.expect(db.mu.tryLock());
+                    db.mu.unlock();
+                    var txn = try db.beginWrite();
+                    defer txn.abort();
+                    try txn.put(.{}, "private-suffix-key", "suffix");
+                    try txn.commit();
+                    try db.sync(true);
+                }
+            };
+            {
+                const locked = runtime_mod.lockBackend(Backend, &backend);
+                defer runtime_mod.unlockBackend(Backend, &backend, locked);
+                repository_mod.checkpoint_test_hook = .{ .context = &backend, .run = Hook.writeDuringCheckpoint };
+                defer repository_mod.checkpoint_test_hook = null;
+                try std.testing.expect(try backend.manifest_journal.runCheckpoint(&backend));
+            }
+            const after = backend.manifest_journal.descriptor.?;
+            try std.testing.expect(after.first_segment != before.first_segment);
+            const storage = backend.storage.?;
+            for ([_]set.Descriptor{ before, after }) |descriptor| {
+                var catalog = try @import("lsm_backend/manifest_replay.zig").loadScoped(a, storage, root, descriptor, repository_mod.maxManifestReadBytes(), &key);
+                defer catalog.deinit(a);
+                try std.testing.expectEqual(after.first_segment, catalog.active_segment);
+                try std.testing.expectEqual(backend.manifest_journal.sequence.?, catalog.recovery.?.last_sequence);
+                try std.testing.expectEqual(@as(usize, 2), catalog.runs.count());
+                var entries = catalog.runs.valueIterator();
+                var found_base = false;
+                var found_suffix = false;
+                while (entries.next()) |run| {
+                    found_base = found_base or std.mem.eql(u8, run.smallest_key, "private-base-key");
+                    found_suffix = found_suffix or std.mem.eql(u8, run.smallest_key, "private-suffix-key");
+                }
+                try std.testing.expect(found_base and found_suffix);
+                if (descriptor.checkpoint == after.checkpoint) {
+                    try std.testing.expectEqual(backend.manifest_journal.bytes, catalog.recovery.?.valid_bytes);
+                    try std.testing.expectEqual(backend.manifest_journal.edit_bytes, catalog.recovery.?.valid_bytes - catalog.recovery.?.checkpoint_bytes);
+                }
+            }
+            const old_path = try set.pathAlloc(a, root, before.checkpoint, .checkpoint);
+            defer a.free(old_path);
+            for (0..128) |_| {
+                _ = storage.fileSize(old_path) catch |err| switch (err) {
+                    error.FileNotFound => break,
+                    else => return err,
+                };
+                _ = try backend.runMaintenanceStep();
+            }
+            try std.testing.expectError(error.FileNotFound, storage.fileSize(old_path));
+            backend.close();
+            mounted = false;
+            var cold = try Backend.open(a, root, options);
+            defer cold.close();
+            var txn = try cold.beginRead();
+            defer txn.abort();
+            try std.testing.expectEqualStrings("base", try txn.get(.{}, "private-base-key"));
+            try std.testing.expectEqualStrings("suffix", try txn.get(.{}, "private-suffix-key"));
         }
 
         test "lsm checkpoint handoff keeps concurrent edits and rejects a replaced lineage" {
