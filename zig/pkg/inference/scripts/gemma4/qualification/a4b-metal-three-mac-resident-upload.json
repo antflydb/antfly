@@ -3,7 +3,10 @@
   "worker_sha256": "b175bfb0cdf25a92a4178d08c5634515c4fae7e8869efb5c29e6b9b6d75ef414",
   "prompt_tokens": 3750,
   "prompt_ids_sha256_le_i32": "6984bffb636c193125edce6e79690b53667106ad813b3de666b6389ab138b355",
-  "output_tokens": 128,
+  "output_tokens": [
+    128,
+    512
+  ],
   "layer_counts": {
     "Spiderbeetle": 1,
     "Stinkbug": 14,
@@ -19,7 +22,7 @@
   ],
   "coordinator": "caller Mac",
   "candidate": "Set TERMITE_METAL_UPLOAD_FLOAT32_INPUTS=1 only on the two resident workers.",
-  "scope": "One serial pilot pair with the same workers, weights, placement, budgets and frozen native output history. Each run launched fresh workers. Compilation on the caller overlapped both arms. Stage spans include compute and transport. This worker did not expose separate compute counters. The test compares native configurations.",
+  "scope": "One serial pilot pair per output cap with the same workers, weights, placement, budgets and frozen native output history. The 512-token pair reversed the 128-token order. Each run launched fresh workers. Unrelated compilation on the caller varied across runs. Stage spans include compute and transport. This worker did not expose separate compute counters. The test compares native configurations.",
   "runs": [
     {
       "cap": 128,
@@ -42,7 +45,17 @@
         null
       ],
       "local_cpu_compiler_count_at_start": 4,
-      "local_cpu_compiler_count_at_end": 3
+      "local_cpu_compiler_count_at_end": 3,
+      "decode_worker_to_coordinator_bytes": [
+        1431544,
+        1431544,
+        1524
+      ],
+      "decode_coordinator_to_next_bytes": [
+        1431544,
+        1431544,
+        504
+      ]
     },
     {
       "cap": 128,
@@ -65,7 +78,83 @@
         null
       ],
       "local_cpu_compiler_count_at_start": 3,
-      "local_cpu_compiler_count_at_end": 4
+      "local_cpu_compiler_count_at_end": 4,
+      "decode_worker_to_coordinator_bytes": [
+        1431544,
+        1431544,
+        1524
+      ],
+      "decode_coordinator_to_next_bytes": [
+        1431544,
+        1431544,
+        504
+      ]
+    },
+    {
+      "cap": 512,
+      "arm": "upload",
+      "exact_ids": 512,
+      "matching_prefix": 512,
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "prefill_s": 22.741641415999993,
+      "decode_s": 84.19392666700003,
+      "fresh_s": 114.479429208,
+      "decode_stage_and_transport_s": [
+        20.0316469600005,
+        30.383106598999518,
+        33.77917310800001
+      ],
+      "resident_stage_and_transport_s": 64.16227970699953,
+      "worker_compute_s": [
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 4,
+      "local_cpu_compiler_count_at_end": 6,
+      "decode_worker_to_coordinator_bytes": [
+        5759992,
+        5759992,
+        6132
+      ],
+      "decode_coordinator_to_next_bytes": [
+        5759992,
+        5759992,
+        2040
+      ]
+    },
+    {
+      "cap": 512,
+      "arm": "control",
+      "exact_ids": 512,
+      "matching_prefix": 512,
+      "output_ids_sha256_le_i32": "724a55b067711fca73cec9c6c1bf0c16aac475d80fc72364efe80364a6e142b9",
+      "prefill_s": 66.109637583,
+      "decode_s": 181.35043337500002,
+      "fresh_s": 254.99612312499994,
+      "decode_stage_and_transport_s": [
+        29.761941791998822,
+        75.8364520370007,
+        75.7520395460005
+      ],
+      "resident_stage_and_transport_s": 151.5884915830012,
+      "worker_compute_s": [
+        null,
+        null,
+        null
+      ],
+      "local_cpu_compiler_count_at_start": 6,
+      "local_cpu_compiler_count_at_end": 2,
+      "decode_worker_to_coordinator_bytes": [
+        5759992,
+        5759992,
+        6132
+      ],
+      "decode_coordinator_to_next_bytes": [
+        5759992,
+        5759992,
+        2040
+      ]
     }
   ]
 }
