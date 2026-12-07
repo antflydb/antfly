@@ -24,16 +24,26 @@ def expect(actual, expected):
 
 
 class Replica:
-    def __init__(self, binary, root, node, group=162, *, peer_timeout_ms=2000):
+    def __init__(
+        self,
+        binary,
+        root,
+        node,
+        group=162,
+        *,
+        peer_timeout_ms=2000,
+        max_response_bytes=65536,
+    ):
         self.binary = binary
         self.root = root / str(node)
         self.root.mkdir()
         self.group = group
         self.peer_timeout_ms = peer_timeout_ms
+        self.max_response_bytes = max_response_bytes
         self.node = node
         self.process = None
         self.url = None
-        self.buffer = b""
+        self.buffer = bytearray()
 
     def start(self, mode=None, extra=(), cut=None):
         port = urlsplit(self.url).port if self.url else 0
@@ -57,7 +67,7 @@ class Replica:
                 "ANTFLY_TEST_PEER_TIMEOUT_MS": str(self.peer_timeout_ms),
             },
         )
-        self.buffer = b""
+        self.buffer = bytearray()
         ready = self.receive()
         if cut is not None:
             expect(ready, f"cut {cut}")
@@ -76,7 +86,8 @@ class Replica:
     def receive(self):
         fd = self.process.stdout.fileno()
         deadline = time.monotonic() + 30
-        while b"\n" not in self.buffer:
+        newline = self.buffer.find(b"\n")
+        while newline < 0:
             left = deadline - time.monotonic()
             if left <= 0 or not select.select([fd], [], [], left)[0]:
                 raise TimeoutError(
@@ -87,10 +98,14 @@ class Replica:
                 raise RuntimeError(
                     f"replica {self.node} closed stdout with {self.buffer!r}"
                 )
-            self.buffer += chunk
-            if len(self.buffer) > 65536:
+            start = len(self.buffer)
+            self.buffer.extend(chunk)
+            newline = self.buffer.find(b"\n", start)
+            line_bytes = len(self.buffer) if newline < 0 else newline
+            if line_bytes > self.max_response_bytes:
                 raise ValueError(f"replica {self.node} exceeded response limit")
-        line, self.buffer = self.buffer.split(b"\n", 1)
+        line = self.buffer[:newline]
+        del self.buffer[: newline + 1]
         return line.decode()
 
     def request(self, command, *, retry_writer=False):

@@ -92,7 +92,11 @@ timeout, a 30-second controller deadline, and subsequent writes and rejoin.
 From `zig/`, run `zig build shard-consensus-durable-bench -Doptimize=ReleaseSafe`.
 The target emits one JSON row per cluster. It runs four paired trials per
 fault, alternating protocol and fault order. Use `-- --fault pause --trials 2`
-to select the suspended-process case. Each cluster starts three independent processes on loopback
+to select the suspended-process case. The default value is a zero-padded
+64-byte hexadecimal counter. Pass `-- --value-bytes 4096` to use distinct
+4 KiB hexadecimal values derived from each key. Both engines receive the same
+bytes and the controller checks every recovered value on every voter. Each
+cluster starts three independent processes on loopback
 with its own directories, consensus WALs and fully synchronized Antfly shard
 projections. Both use the production consensus listener with up to 32 concurrent
 connections per voter. Both use the same ordered `put` command bytes and
@@ -103,8 +107,7 @@ in the accepting term. This workload uses unique keys and does not retry an
 ambiguous write.
 
 Each trial warms up with eight writes and waits for the rows to appear on
-all three local projections. It measures 128 writes of distinct 64-byte
-values. Latency includes the client round trip. Throughput includes command
+all three local projections. It measures 128 writes to distinct keys. Latency includes the client round trip. Throughput includes command
 generation and receipt checking. Immediately after the last measured receipt, the controller sends SIGKILL
 or suspends the initial writer with SIGSTOP. A suspended writer keeps its TCP
 connections open throughout failover. The elapsed gap ends at the first

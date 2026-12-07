@@ -2,6 +2,7 @@
 """Compare local applied-write receipts on independent three-process shards."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -52,8 +53,14 @@ def verify(nodes, voters, protocol, expected):
             time.sleep(0.01)
 
 
-def run_cluster(binary, protocol, root, writes, fault):
-    nodes = [Replica(binary, root, voter) for voter in range(3)]
+def run_cluster(binary, protocol, root, writes, fault, value_bytes):
+    # Both inspect paths return every acknowledged value in one JSON line.
+    # Include the warmup and failover rows, keys, and response framing.
+    response_bytes = max(65536, (writes + 25) * (value_bytes + 128))
+    nodes = [
+        Replica(binary, root, voter, max_response_bytes=response_bytes)
+        for voter in range(3)
+    ]
     expected = {}
     last_index = 0
 
@@ -61,7 +68,13 @@ def run_cluster(binary, protocol, root, writes, fault):
         nonlocal last_index
         number = len(expected) + 1
         key = f"doc:{number:08d}"
-        value = f"{number:064x}"
+        # Preserve the original small-value workload. The larger values are
+        # deterministic across engines and contain independently varying bytes.
+        value = (
+            f"{number:064x}"
+            if value_bytes == 64
+            else hashlib.shake_256(key.encode()).hexdigest(value_bytes // 2)
+        )
         command = f"write {number} 256 put:{key}={value}"
         begin = time.monotonic_ns()
         reply = nodes[voter].request(command)
@@ -140,6 +153,7 @@ def run_cluster(binary, protocol, root, writes, fault):
             "protocol": protocol,
             "fault": fault,
             "writes": writes,
+            "value_bytes": value_bytes,
             "p50_ms": round(ordered[math.ceil(0.50 * writes) - 1] / 1e6, 3),
             "p99_ms": round(ordered[math.ceil(0.99 * writes) - 1] / 1e6, 3),
             "writes_per_s": round(writes * 1e9 / (end - begin), 2),
@@ -160,6 +174,7 @@ def main():
     parser.add_argument(
         "--writes", type=int, default=128, choices=range(1, 257), metavar="1..256"
     )
+    parser.add_argument("--value-bytes", type=int, choices=(64, 4096), default=64)
     parser.add_argument("--trials", type=int, default=4)
     parser.add_argument("--fault", choices=("kill", "pause", "both"), default="both")
     args = parser.parse_args()
@@ -181,6 +196,7 @@ def main():
                         Path(root),
                         args.writes,
                         fault,
+                        args.value_bytes,
                     )
                     print(json.dumps({"trial": trial, **result}), flush=True)
         protocols.reverse()
