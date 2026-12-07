@@ -1689,6 +1689,26 @@ def exercise_mixed_votes(binary, previous, directory):
         # The previous proposer sends legacy votes to the new decoder.
         b.check(update, "ok")
         state(c, 11)
+
+        # Force the candidate follower to commit grouped WAL records, then
+        # reopen that follower and recover the acknowledged writes with the
+        # previous decoder on both surviving nodes.
+        start(a)
+        b.kill()
+        state(a, 11)
+        before = int(c.request("wal-triples"))
+        for _ in range(4):
+            a.check(update, "ok")
+        if int(c.request("wal-triples")) <= before:
+            raise AssertionError(
+                "the candidate follower did not commit grouped WAL records"
+            )
+        a.kill()
+        c.kill()
+        c.binary = previous
+        start(b, c)
+        state(b, 15)
+        state(c, 15)
     finally:
         for node in nodes:
             node.kill(verify=False)

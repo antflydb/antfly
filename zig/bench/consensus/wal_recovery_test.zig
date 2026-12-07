@@ -187,6 +187,10 @@ test "QuePaxa commits the predecessor decision and next vote in one transaction"
             try std.testing.expectError(error.MissingPredecessorPayload, log.recordWithPredecessor(1, vote, second, first.value));
             _ = try log.recordWithContent(cmd.request(1, first.value), first);
             try std.testing.expectError(error.UnknownVoter, log.recordWithPredecessor(99, vote, second, first.value));
+            var corrupted = second;
+            corrupted.bytes = "different";
+            try std.testing.expectError(error.PayloadDigestMismatch, log.recordWithPredecessor(1, vote, corrupted, first.value));
+            try std.testing.expectEqual(@as(u64, 0), log.committed);
             try std.testing.expectEqual(@as(u64, 3), wal.lastLsn());
             const commits = wal.statsSnapshot().physical_commits;
             const reply = try log.recordWithPredecessor(1, vote, second, first.value);

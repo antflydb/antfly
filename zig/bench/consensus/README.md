@@ -361,3 +361,24 @@ Six interleaved trials per workload compared the predecessor digest with the pai
 Median matched throughput gains over the paired-WAL baseline were 14.1% for one-row inserts, 13.4% for one-row updates, 9.9% for eight-row inserts, and 15.7% for eight-row updates.
 
 A four-pair repeat verified another 10,368 documents. The repeat's median matched gains were 8.4% for one-row inserts, 6.4% for one-row updates, 9.8% for eight-row inserts, and 11.1% for eight-row updates. Every matched operation and batch size improved in the repeat. [Repeat results and executable digests](results/native-rows-predecessor-digest-repeat-macos-arm64.jsonl)
+
+#### Grouped follower WAL commits
+
+A follower that already holds the predecessor payload can commit its decision together with the new payload and vote in one durable WAL transaction. The transaction preserves the three logical records in that order. The follower updates its committed prefix and acknowledges the vote after the transaction is durable. The modeled crash test checks that all the records in an acknowledged group survive, and that recovery resolves a failed durability barrier before the follower votes again.
+
+The native row benchmark counts grouped appends on the followers alongside paired appends on the writer. The mixed-version process test also lets the previous executable reopen the follower that persisted grouped records.
+
+Six interleaved trials per workload compared grouped follower commits with the predecessor-digest build and the same Raft fixture. Both followers used a grouped commit for every timed candidate write. The cold majorities verified 15,552 documents across 36 trials. The table reports median rows per second. [Per-trial results and executable digests](results/native-rows-grouped-follower-wal-macos-arm64.jsonl)
+
+| Rows per batch | Engine | Inserts/s | Updates/s |
+| ---: | --- | ---: | ---: |
+| 1 | Raft | 422.1 | 433.0 |
+| 1 | QuePaxa with predecessor digest | 262.0 | 243.6 |
+| 1 | QuePaxa with grouped follower WAL | 279.7 | 276.2 |
+| 8 | Raft | 2,577.7 | 2,648.7 |
+| 8 | QuePaxa with predecessor digest | 1,750.9 | 1,765.3 |
+| 8 | QuePaxa with grouped follower WAL | 1,934.9 | 1,974.3 |
+
+Median matched throughput gains were 6.6% for one-row inserts, 10.1% for one-row updates, 7.0% for eight-row inserts, and 14.4% for eight-row updates.
+
+A four-pair repeat verified another 10,368 documents. Both followers again used grouped commits for every timed candidate write. The repeat's median matched gains were 12.5% for one-row inserts, 16.1% for one-row updates, 1.8% for eight-row inserts, and 6.0% for eight-row updates. [Repeat results and executable digests](results/native-rows-grouped-follower-wal-repeat-macos-arm64.jsonl)
