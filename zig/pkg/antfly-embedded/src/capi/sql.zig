@@ -149,7 +149,7 @@ pub fn Adapter(comptime native: type) type {
             const tables = @import("tables.zig");
             const authority = handle.protected_authority orelse return error.Forbidden;
             try tables.loadCatalog(handle);
-            const id = handle.embedded_next_table_id;
+            const id = if (handle.pending_enrollments.get(create.name.table)) |reserved| reserved.value.protection.policy.table_id else handle.embedded_next_table_id;
             // Allocate the complete client receipt before submitting CREATE.
             var receipt = try catalog.DdlReceipt.initPending(a, authority.options.database, "public", create.name.table, id, 0);
             errdefer {

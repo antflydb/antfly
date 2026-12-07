@@ -99,7 +99,15 @@ pub fn pathAlloc(a: A, base: []const u8, record: catalog.Record) ![]u8 {
     return std.fmt.allocPrint(a, "{s}/embedded/tables/{d}.aflite", .{ base, record.id });
 }
 
-pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: enum { create, open }) !Owner {
+pub fn reserve(handle: *h.Handle, protection: catalog.Protection) !catalog.Reservation {
+    const authority = handle.protected_authority orelse return error.Forbidden;
+    const cfg = try authority.config(protection);
+    const io = authority.io.io();
+    try values.validateEnrollment(handle.alloc, io, cfg, protection.relational_schema);
+    return .{ .protection = protection, .reservation = try values.EnrollmentReservation.create(handle.alloc, io, cfg.policy, cfg.issuer, protection.relational_schema, cfg.signing_secret) };
+}
+
+pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) { provision: values.EnrollmentReservation, open }) !Owner {
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
     const protection = record.protection orelse return error.InvalidEmbeddedTableCatalog;
@@ -107,16 +115,16 @@ pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: enum { create
     const io = authority.io.io();
     const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, record);
     defer handle.alloc.free(path);
-    if (mode == .create) {
-        cfg.enrollment = .issue;
+    if (mode == .provision) {
+        cfg.enrollment = .{ .reserved = mode.provision };
         const dir = std.fs.path.dirname(path).?;
         const embedded = std.fs.path.dirname(dir).?;
         const fs = @import("antfly_runtime_fs").fs_paths;
         try std.Io.Dir.cwd().createDirPath(io, dir);
         try fs.syncDirPortable(io, embedded);
         try fs.syncDirPortable(io, handle.embedded_path.?);
-        if (protection.relational_schema) |schema| return .{ .relational = try values.ColumnTable.create(handle.alloc, io, path, cfg, schema) };
-        return .{ .document = try values.Table.create(handle.alloc, io, path, cfg) };
+        if (protection.relational_schema) |schema| return .{ .relational = try values.ColumnTable.provision(handle.alloc, io, path, cfg, schema) };
+        return .{ .document = try values.Table.provision(handle.alloc, io, path, cfg) };
     }
     const readonly = !h.liteOpenModeCanWrite(handle.open_mode);
     if (protection.relational_schema) |schema| return .{ .relational = try values.ColumnTable.open(handle.alloc, io, path, cfg, schema, readonly) };

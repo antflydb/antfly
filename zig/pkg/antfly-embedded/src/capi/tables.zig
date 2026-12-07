@@ -103,6 +103,10 @@ pub fn closeAll(handle: *h.Handle) void {
 }
 
 fn clearCatalogRecords(handle: *h.Handle) void {
+    var pending = handle.pending_enrollments.valueIterator();
+    while (pending.next()) |record| record.deinit();
+    handle.pending_enrollments.deinit(handle.alloc);
+    handle.pending_enrollments = .empty;
     var records = handle.protected_records.valueIterator();
     while (records.next()) |record| record.deinit();
     handle.protected_records.deinit(handle.alloc);
@@ -130,6 +134,11 @@ pub fn loadCatalog(handle: *h.Handle) !void {
     const parsed = try catalog.decode(handle.alloc, bytes);
     defer parsed.deinit();
     errdefer clearCatalogRecords(handle);
+    for (parsed.value.reservations) |reservation| {
+        const owned = try reservation.clone(handle.alloc);
+        errdefer owned.deinit();
+        try handle.pending_enrollments.putNoClobber(handle.alloc, owned.value.protection.policy.table, owned);
+    }
     for (parsed.value.tables) |record| {
         if (record.protection) |policy| {
             const owned = try policy.clone(handle.alloc);
@@ -148,7 +157,7 @@ pub fn loadCatalog(handle: *h.Handle) !void {
 /// and point access do not require unrelated tables to be healthy.
 pub fn load(handle: *h.Handle) !void {
     try loadCatalog(handle);
-    if (handle.protected_records.count() != 0) return error.Forbidden;
+    if (handle.protected_records.count() != 0 or handle.pending_enrollments.count() != 0) return error.Forbidden;
     try loadOrdinary(handle);
 }
 
@@ -206,7 +215,16 @@ fn persist(handle: *h.Handle) !void {
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.less);
-    const bytes = try catalog.encode(handle.alloc, .{ .next_id = handle.embedded_next_table_id, .tables = records });
+    const reservations = try handle.alloc.alloc(catalog.Reservation, handle.pending_enrollments.count());
+    defer handle.alloc.free(reservations);
+    var pending = handle.pending_enrollments.valueIterator();
+    for (reservations) |*reserved| reserved.* = pending.next().?.value;
+    std.mem.sort(catalog.Reservation, reservations, {}, struct {
+        fn less(_: void, left: catalog.Reservation, right: catalog.Reservation) bool {
+            return left.protection.policy.table_id < right.protection.policy.table_id;
+        }
+    }.less);
+    const bytes = try catalog.encode(handle.alloc, .{ .next_id = handle.embedded_next_table_id, .tables = records, .reservations = reservations });
     defer handle.alloc.free(bytes);
     var write = try handle.db.core.store.beginWriteTxn();
     errdefer write.abort();
@@ -297,6 +315,10 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
     defer enrollment.deinit();
     try loadCatalog(handle);
     const declaration = try protected.declaration(enrollment.allocator(), handle, name, handle.embedded_next_table_id, schema);
+    if (handle.pending_enrollments.get(name)) |pending| {
+        if (!pending.value.matches(declaration orelse return error.TableAlreadyExists)) return error.TableAlreadyExists;
+        return finishProtected(handle, pending.value);
+    }
     if (std.mem.eql(u8, name, "default") or handle.embedded_table_records.contains(name)) {
         if (if_not_exists) {
             if (declaration != null) return error.TableAlreadyExists;
@@ -346,13 +368,26 @@ pub fn create(handle: *h.Handle, name: []const u8, schema: []const u8, if_not_ex
 }
 
 fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
-    const id = handle.embedded_next_table_id;
-    handle.embedded_next_table_id = std.math.add(u64, id, 1) catch return error.SqlProgramLimitExceeded;
-    // Reserve the generation before touching the filesystem. An interrupted
-    // create can leave an unreferenced encrypted file, never a reusable ID.
-    try persist(handle);
+    const reservation = try protected.reserve(handle, description);
+    {
+        const owned = try reservation.clone(handle.alloc);
+        errdefer owned.deinit();
+        try handle.pending_enrollments.putNoClobber(handle.alloc, owned.value.protection.policy.table, owned);
+        errdefer _ = handle.pending_enrollments.remove(description.policy.table);
+        handle.embedded_next_table_id = std.math.add(u64, description.policy.table_id, 1) catch return error.SqlProgramLimitExceeded;
+        errdefer handle.embedded_next_table_id = description.policy.table_id;
+        // The name, both identities and exact policy become durable together.
+        // Pending names stay outside the map used to list and open tables.
+        try persist(handle);
+    }
+    return finishProtected(handle, reservation);
+}
+
+fn finishProtected(handle: *h.Handle, reservation: catalog.Reservation) !void {
+    const description = reservation.protection;
+    const id = description.policy.table_id;
     const record: Record = .{ .id = id, .name = description.policy.table, .protection = description };
-    const owner = try protected.mountNamed(handle, record, .create);
+    const owner = try protected.mountNamed(handle, record, .{ .provision = reservation.reservation });
     errdefer owner.close();
     var confirmed = description;
     const secret = handle.protected_authority.?.secret;
@@ -372,7 +407,10 @@ fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
     errdefer _ = handle.protected_records.remove(id);
     try handle.embedded_table_records.putNoClobber(handle.alloc, name, id);
     errdefer _ = handle.embedded_table_records.remove(name);
+    const pending = handle.pending_enrollments.fetchRemove(name).?;
+    errdefer handle.pending_enrollments.putAssumeCapacity(pending.key, pending.value);
     try persist(handle);
+    pending.value.deinit();
 }
 
 /// Called with the root handle guard. Protected owners cannot escape through
@@ -438,7 +476,9 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
 /// its logical table becomes visible in the durable catalog.
 pub fn recoverCreate(handle: *h.Handle, name: []const u8, id: u64) !void {
     try loadOrdinary(handle);
-    if (handle.protected_records.contains(id)) return error.Forbidden;
+    if (handle.protected_records.contains(id) or handle.pending_enrollments.contains(name)) return error.Forbidden;
+    var pending = handle.pending_enrollments.valueIterator();
+    while (pending.next()) |entry| if (entry.value.protection.policy.table_id == id) return error.Forbidden;
     if (handle.embedded_table_records.get(name)) |current| if (handle.protected_records.contains(current)) return error.Forbidden;
     if (handle.embedded_tables.get(name)) |existing| {
         if (existing.id != id) return error.IdentityNamespaceMismatch;

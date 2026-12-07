@@ -57,6 +57,7 @@ pub fn exportTables(handle: *h.Handle, out: *std.ArrayList(u8), selected: ?[]con
 fn exportTablesToWriter(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []const u8, encrypted_output: ?[]const u8) !void {
     try tables.requireDatabase(handle);
     try tables.loadCatalog(handle);
+    if (selected == null and handle.pending_enrollments.count() != 0) return error.Forbidden;
     var requested: std.StringHashMapUnmanaged(void) = .empty;
     defer requested.deinit(handle.alloc);
     if (selected) |names| {

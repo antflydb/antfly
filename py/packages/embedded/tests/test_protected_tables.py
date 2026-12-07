@@ -19,7 +19,11 @@ import hmac
 import json
 import os
 import secrets
+import shutil
+import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -171,6 +175,98 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             table.put(renewed, "after-revision", public, private_bytes=value)
         else:
             table.put(renewed, "after-revision", {**public, "notes": value})
+
+
+def test_named_enrollment_resumes_reserved_ids_after_cold_interruption(require_native, tmp_path):
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    root = tmp_path / "source"
+    recovery = tmp_path / "interrupted"
+    file_keys = tmp_path / "disk.keys"
+    field_keys = write_ring(tmp_path / "field.keys")
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(file_keys),
+        "field_keyring": str(field_keys),
+    }
+    grants = {"field": "notes", "read_role": "reader", "write_role": "writer", "decrypt_role": "doctor"}
+    statement = f"""CREATE TABLE reports() WITH (antfly.storage_mode='protected_document',
+        antfly.managed_encryption='{json.dumps(grants)}')"""
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        # The file provider is temporarily unavailable after durable reservation.
+        with pytest.raises(SQLStateError):
+            db.sql(statement)
+        assert db.list_tables() == ["default"]
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(tmp_path / "incomplete.afe", keyring=field_keys)
+        assert not (tmp_path / "incomplete.afe").exists()
+        # An unrelated table can still publish, advancing the allocator.
+        db.create_table("other", {"storage_mode": "document"})
+        selected = tmp_path / "ordinary.afe"
+        db.backup_to_file(selected, tables=["other"], keyring=field_keys)
+    shutil.copytree(root, recovery)
+    # Older releases must not create a same-name ordinary table over a
+    # reservation that their catalog schema cannot represent.
+    baseline = os.environ.get("ANTFLY_BASELINE_LIBRARY")
+    if baseline:
+        check_old_catalog = """
+import sys
+import antfly_embedded as af
+try:
+    with af.open(sys.argv[1], storage=af.Storage.DIRECTORY) as db:
+        db.create_table("reports", {"storage_mode": "document"})
+except af.errors.AntflyError:
+    pass
+else:
+    raise AssertionError("legacy reader reclaimed a pending managed name")
+"""
+        subprocess.run(
+            [sys.executable, "-c", check_old_catalog, str(recovery)],
+            env={**os.environ, "ANTFLY_LIBRARY": str(Path(baseline).resolve())},
+            check=True,
+            timeout=60,
+        )
+    write_ring(file_keys)
+    with af.open(root, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            db.import_encrypted_file(selected, keyring=field_keys)
+        with pytest.raises(af.errors.AntflyError):
+            db.create_table("reports", {"storage_mode": "document"})
+        with pytest.raises(SQLStateError):
+            db.sql(statement.replace("doctor", "other-role"))
+        receipt = db.sql(statement)["ddl_receipt"]
+        assert receipt["state"] == "ready"
+        assert int(receipt["table_id"]) == 2
+        enrolled = db.protected_table("reports").policy()
+        assert receipt["enrolled_file_id"] == bytes(enrolled["enrolled_file_id"]).hex()
+        # A second genuine child has valid providers, but a different reservation.
+        db.create_table("alternate", {"storage_mode": "protected_document", "managed_encryption": grants})
+        alternate_id = db.protected_table("alternate").policy()["policy"]["table_id"]
+    installed = root / "embedded" / "tables" / "2.aflite"
+    interrupted = recovery / "embedded" / "tables" / "2.aflite"
+    shutil.copyfile(installed.with_name(f"{alternate_id}.aflite"), interrupted)
+    with af.open(recovery, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        with pytest.raises(SQLStateError):
+            db.sql(statement)
+        assert db.list_tables() == ["default", "other"]
+    shutil.copyfile(installed, interrupted)
+    # The child is now durable, while the root still holds its exact reservation.
+    with af.open(recovery, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secrets.token_bytes(32))
+        with pytest.raises(SQLStateError):
+            db.sql(statement)
+    with af.open(recovery, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        assert db.sql(statement)["ddl_receipt"] == receipt
+        assert db.protected_table("reports").policy() == enrolled
+        assert db.list_tables() == ["default", "other", "reports"]
 
 
 def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_native, tmp_path):

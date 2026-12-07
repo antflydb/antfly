@@ -67,6 +67,21 @@ pub const Policy = struct {
 };
 
 const enrollment_record = "\x00antfly/protected-table/enrollment/v1";
+/// Catalog reservation and installed receipts use independent MAC domains.
+pub const EnrollmentReservation = struct {
+    file_id: [16]u8,
+    tag: [32]u8,
+
+    pub fn create(a: A, io: std.Io, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !EnrollmentReservation {
+        if (secret.len < 32) return error.Forbidden;
+        var file_id: [16]u8 = undefined;
+        try io.randomSecure(&file_id);
+        const description = try std.json.Stringify.valueAlloc(a, policy, .{});
+        defer a.free(description);
+        return .{ .file_id = file_id, .tag = enrollmentTag(.reservation, secret, policyBinding(description, issuer, schema), file_id) };
+    }
+};
+
 pub const EnrollmentReceipt = struct {
     file_id: [16]u8,
     tag: [32]u8,
@@ -85,8 +100,15 @@ pub const EnrollmentReceipt = struct {
 };
 
 fn signEnrollment(secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
+    return enrollmentTag(.installed, secret, binding, file_id);
+}
+
+fn enrollmentTag(purpose: enum { reservation, installed }, secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
     var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
-    mac.update("antfly/protected-table/file-enrollment/v1\x00");
+    mac.update(switch (purpose) {
+        .installed => "antfly/protected-table/file-enrollment/v1\x00",
+        .reservation => "antfly/protected-table/file-reservation/v1\x00",
+    });
     mac.update(&binding);
     mac.update(&file_id);
     var tag: [32]u8 = undefined;
@@ -121,7 +143,7 @@ pub const Config = struct {
     field_keys: ?record.KeyProvider,
     file_wrapping_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
-    enrollment: union(enum) { legacy, issue, confirmed: [32]u8 } = .legacy,
+    enrollment: union(enum) { legacy, issue, reserved: EnrollmentReservation, confirmed: [32]u8 } = .legacy,
 
     /// Statement admission takes the catalog epoch from the SQL ACL snapshot
     /// that supplied the roles. Recheck it against the live catalog at use.
@@ -133,6 +155,12 @@ pub const Config = struct {
         return scope;
     }
 };
+
+pub fn validateEnrollment(a: A, io: std.Io, config: Config, schema: ?[]const u8) !void {
+    if (config.field_keys == null) return error.ProtectedFieldKeyRequired;
+    const state = try State.allocate(a, io, config, schema);
+    state.destroy();
+}
 
 const FileKeys = struct {
     provider: record.KeyProvider,
@@ -247,6 +275,13 @@ const State = struct {
             }
         }
         state.file_keys.binding = policyBinding(description, cfg.issuer, schema);
+        if (cfg.enrollment == .reserved) {
+            if (cfg.enrolled_file_id != null) return error.InvalidProtectedFieldPolicy;
+            const reserved = cfg.enrollment.reserved;
+            const tag = enrollmentTag(.reservation, cfg.signing_secret, state.file_keys.binding, reserved.file_id);
+            if (!std.crypto.timing_safe.eql([32]u8, tag, reserved.tag)) return error.Forbidden;
+            state.file_keys.enrolled_file_id = reserved.file_id;
+        }
         if (cfg.enrollment == .confirmed) {
             const receipt: EnrollmentReceipt = .{ .file_id = cfg.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy, .tag = cfg.enrollment.confirmed };
             try receipt.verifyBinding(cfg.signing_secret, state.file_keys.binding);
@@ -534,6 +569,33 @@ pub const Table = opaque {
         return createWithSchema(a, io, path, config, null);
     }
 
+    /// Retrying a catalog reservation reads the already installed child. Only
+    /// a missing path may create a fresh wrapped key and unpublished file.
+    pub fn provision(a: A, io: std.Io, path: []const u8, config: Config) !*Table {
+        return provisionWithSchema(a, io, path, config, null);
+    }
+
+    fn provisionWithSchema(a: A, io: std.Io, path: []const u8, config: Config, schema: ?[]const u8) !*Table {
+        if (config.enrollment != .reserved) return error.InvalidProtectedFieldPolicy;
+        std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (createWithSchema(a, io, path, config, schema)) |created| return created else |create_err| {
+                    if (create_err != error.PathAlreadyExists) return create_err;
+                }
+            },
+            else => return err,
+        };
+        const s = try State.allocate(a, io, config, schema);
+        errdefer s.destroy();
+        const id = config.enrollment.reserved.file_id;
+        s.config.enrolled_file_id = id;
+        s.config.enrollment = .{ .confirmed = signEnrollment(config.signing_secret, s.file_keys.binding, id) };
+        const opened = try mount(s, path, false);
+        errdefer s.connection.close();
+        _ = try opened.confirmEnrollment(config.signing_secret);
+        return opened;
+    }
+
     fn createWithSchema(a: A, io: std.Io, path: []const u8, config: Config, schema: ?[]const u8) !*Table {
         // Creation always starts a fresh identity. An admitted identity can
         // reopen a previous create, but cannot authorize a replacement.
@@ -546,7 +608,16 @@ pub const Table = opaque {
         defer staging.deinit();
         const candidate = staging.path;
         {
-            s.connection = try db.Connection.createWithOptions(a, candidate, true, .{ .file_key_provider = s.file_keys.scoped(), .create_default_full_text_index = false });
+            if (config.enrollment == .reserved) {
+                // A catalog assigns the file ID, while the native owner always
+                // generates a fresh data key locally and immediately wraps it.
+                var generation: @import("native.zig").GenerationKey = .{ .cipher = .{ .file_id = config.enrollment.reserved.file_id, .key = undefined }, .envelope = undefined };
+                defer generation.cipher.deinit();
+                try io.randomSecure(&generation.cipher.key);
+                generation.envelope = try generation.cipher.wrap(a, io, s.file_keys.scoped());
+                defer a.free(generation.envelope);
+                s.connection = try db.Connection.createGeneration(a, candidate, true, .{ .create_default_full_text_index = false }, &generation);
+            } else s.connection = try db.Connection.createWithOptions(a, candidate, true, .{ .file_key_provider = s.file_keys.scoped(), .create_default_full_text_index = false });
             defer s.connection.close();
             if (s.schema_bytes) |bytes| {
                 try s.connection.db.setSchemaJson(a, bytes);
@@ -557,7 +628,7 @@ pub const Table = opaque {
                 }
             }
             try s.setFileIdentity();
-            if (s.config.enrollment == .issue) {
+            if (s.config.enrollment == .issue or s.config.enrollment == .reserved) {
                 const tag = signEnrollment(s.config.signing_secret, s.file_keys.binding, s.config.enrolled_file_id.?);
                 try s.connection.backend.native_docstore.?.putCatalogRecord(enrollment_record, &tag);
                 s.config.enrollment = .{ .confirmed = tag };
@@ -580,7 +651,7 @@ pub const Table = opaque {
     }
 
     fn openWithSchema(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool, schema: ?[]const u8) !*Table {
-        if (config.enrollment == .issue) return error.InvalidProtectedFieldPolicy;
+        if (config.enrollment == .issue or config.enrollment == .reserved) return error.InvalidProtectedFieldPolicy;
         const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
         return try mount(s, path, read_only);
@@ -933,6 +1004,10 @@ pub const ColumnTable = opaque {
         return @ptrCast(try Table.createWithSchema(a, io, path, cfg, schema));
     }
 
+    pub fn provision(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8) !*ColumnTable {
+        return @ptrCast(try Table.provisionWithSchema(a, io, path, cfg, schema));
+    }
+
     pub fn open(a: A, io: std.Io, path: []const u8, cfg: Config, schema: []const u8, read_only: bool) !*ColumnTable {
         return @ptrCast(try Table.openWithSchema(a, io, path, cfg, read_only, schema));
     }
@@ -1167,6 +1242,28 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             signed_cfg.field_keys = null;
             const signed_reader = try Table.open(a, io, signed_path, signed_cfg, true);
             signed_reader.close();
+            const reserved_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "reserved.aflite" });
+            var reserved_cfg = cfg;
+            const reservation = try EnrollmentReservation.create(a, io, cfg.policy, cfg.issuer, null, signing);
+            reserved_cfg.enrollment = .{ .reserved = reservation };
+            const initialized = try Table.provision(a, io, reserved_path, reserved_cfg);
+            const installed = try initialized.signedEnrollment(signing);
+            initialized.close();
+            try std.testing.expectEqual(reservation.file_id, installed.file_id);
+            try std.testing.expect(!std.mem.eql(u8, &reservation.tag, &installed.tag));
+            const resumed = try Table.provision(a, io, reserved_path, reserved_cfg);
+            try std.testing.expectEqual(installed, try resumed.signedEnrollment(signing));
+            resumed.close();
+            // A different valid signed reservation for the same schema and
+            // keys cannot claim this file. A ready tag cannot reserve an ID.
+            const separate = try EnrollmentReservation.create(a, io, cfg.policy, cfg.issuer, null, signing);
+            reserved_cfg.enrollment = .{ .reserved = separate };
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.provision(a, io, reserved_path, reserved_cfg));
+            reserved_cfg.enrollment = .{ .reserved = .{ .file_id = installed.file_id, .tag = installed.tag } };
+            try std.testing.expectError(error.Forbidden, Table.provision(a, io, reserved_path, reserved_cfg));
+            reserved_cfg.enrollment = .{ .reserved = reservation };
+            reserved_cfg.field_keys = null;
+            try std.testing.expectError(error.ProtectedFieldKeyRequired, Table.provision(a, io, reserved_path, reserved_cfg));
             const snapshot = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "pinned.aflite" });
             try table.copyArchiveSnapshot(signing, snapshot);
             pinned.field_keys = null;

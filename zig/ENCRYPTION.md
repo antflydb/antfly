@@ -531,6 +531,17 @@ WITH (
 
 Use the SQL catalog’s immutable role IDs for the three relational grants. The private column must be `BYTEA`. Public columns can be `TEXT`, `BIGINT`, or `BOOLEAN`, and all columns must be `NOT NULL`. For documents, use an empty column list, `protected_document`, and the document role names. Both forms publish the same protected catalog entry as `create_table`. Subsequent reads and writes use the proof-bearing table API. This DDL accepts fresh permanent tables without constraints, defaults, or generated columns. Standalone and clustered SQL owners reject the declaration.
 
+Before provisioning a fresh embedded named table, the catalog durably reserves
+its logical table ID, physical file ID and policy. The signing authority binds
+these values to the issuer and schema. A reservation stays out of the visible
+table list. If the process stops or a provider is unavailable during CREATE,
+restore access to both providers and retry the same declaration. The storage
+owner initializes the reserved file or reopens the matching installed child.
+The file and field data keys are generated at the storage owner. A conflicting
+declaration or an unrelated encrypted file cannot claim the reservation.
+While it is pending, whole-database export and replacement refuse to proceed.
+[Cold recovery test](../py/packages/embedded/tests/test_protected_tables.py)
+
 On a fresh named CREATE the storage owner reopens both key envelopes and
 returns the authenticated 128-bit Lite file ID. The catalog records this ID
 with the verified policy before acknowledging creation. The SQL CREATE result

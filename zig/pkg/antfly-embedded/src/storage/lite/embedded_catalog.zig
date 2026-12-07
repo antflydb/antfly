@@ -66,13 +66,47 @@ pub const Record = struct {
         return writer.write(.{ .name = self.name, .id = self.id });
     }
 };
-pub const Catalog = struct { next_id: u64 = 2, tables: []const Record = &.{} };
+pub const Reservation = struct {
+    protection: Protection,
+    reservation: @import("protected_documents.zig").EnrollmentReservation,
+
+    pub fn clone(self: Reservation, a: A) !std.json.Parsed(Reservation) {
+        const bytes = try std.json.Stringify.valueAlloc(a, self, .{});
+        defer a.free(bytes);
+        return std.json.parseFromSlice(Reservation, a, bytes, .{ .allocate = .alloc_always });
+    }
+
+    pub fn matches(self: Reservation, desired: Protection) bool {
+        const previous = self.protection;
+        inline for (.{ "issuer", "relational_schema" }) |field_name| {
+            const left: ?[]const u8 = @field(previous, field_name);
+            const right: ?[]const u8 = @field(desired, field_name);
+            if ((left == null) != (right == null) or (left != null and !std.mem.eql(u8, left.?, right.?))) return false;
+        }
+        inline for (.{ "database", "table", "field", "read_role", "write_role", "decrypt_role" }) |field_name| {
+            if (!std.mem.eql(u8, @field(previous.policy, field_name), @field(desired.policy, field_name))) return false;
+        }
+        return previous.policy.catalog_epoch <= desired.policy.catalog_epoch;
+    }
+};
+
+pub const Catalog = struct {
+    next_id: u64 = 2,
+    tables: []const Record = &.{},
+    reservations: []const Reservation = &.{},
+
+    pub fn jsonStringify(self: Catalog, writer: anytype) !void {
+        if (self.reservations.len == 0) return writer.write(.{ .next_id = self.next_id, .tables = self.tables });
+        return writer.write(.{ .next_id = self.next_id, .tables = self.tables, .reservations = self.reservations });
+    }
+};
 
 pub fn isProtectedCatalog(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes, protected_prefix);
 }
 
 fn hasProtection(c: Catalog) bool {
+    if (c.reservations.len != 0) return true;
     for (c.tables) |r| if (r.protection != null) return true;
     return false;
 }
@@ -106,7 +140,13 @@ pub fn validate(a: A, catalog: Catalog) !void {
     defer ids.deinit(a);
     var names: std.StringHashMapUnmanaged(void) = .empty;
     defer names.deinit(a);
-    for (catalog.tables) |record| {
+    for (0..catalog.tables.len + catalog.reservations.len) |i| {
+        const record: Record = if (i < catalog.tables.len) catalog.tables[i] else pending: {
+            const reserved = catalog.reservations[i - catalog.tables.len];
+            const protection = reserved.protection;
+            if (protection.enrolled_file_id != null or protection.enrollment_tag != null or protection.file_rotation != null) return error.InvalidEmbeddedTableCatalog;
+            break :pending .{ .name = protection.policy.table, .id = protection.policy.table_id, .protection = protection };
+        };
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
         if (record.protection) |protection| {
             if (protection.enrollment_tag != null and protection.enrolled_file_id == null) return error.InvalidEmbeddedTableCatalog;
@@ -144,7 +184,7 @@ pub fn hasNamedTables(alloc: std.mem.Allocator, txn: *@import("../docstore.zig")
     };
     const parsed = try decode(alloc, raw);
     defer parsed.deinit();
-    return parsed.value.tables.len != 0;
+    return parsed.value.tables.len != 0 or parsed.value.reservations.len != 0;
 }
 
 test "managed embedded catalog fences legacy readers and retains ordinary encoding" {

@@ -103,6 +103,7 @@ pub const Handle = struct {
     embedded_open_options: db_mod.OpenOptions = .{},
     directory_keys: ?*@import("directory_keys.zig").Mount = null,
     protected_authority: ?*@import("protected_tables.zig").Mount = null,
+    pending_enrollments: std.StringHashMapUnmanaged(std.json.Parsed(@import("../storage/lite/embedded_catalog.zig").Reservation)) = .empty,
     protected_records: std.AutoHashMapUnmanaged(u64, std.json.Parsed(@import("../storage/lite/embedded_catalog.zig").Protection)) = .empty,
     protected_owners: std.AutoHashMapUnmanaged(u64, @import("protected_tables.zig").Owner) = .empty,
     embedded_tables: std.StringHashMapUnmanaged(*@import("tables.zig").Table) = .empty,
