@@ -43,12 +43,17 @@ pub const Scope = struct {
 };
 
 pub const Mount = struct {
-    binding: jobs.FencedAgentGroup,
+    context: *anyopaque,
     identify: *const fn (*anyopaque) anyerror!Scope,
+    resolve_source: *const fn (*anyopaque, @import("agent_placement_record.zig").Grant) anyerror!jobs.FencedAgentGroup,
     mode: Mode = .recover,
 
+    pub fn resolve(self: Mount, grant: @import("agent_placement_record.zig").Grant) !jobs.FencedAgentGroup {
+        return self.resolve_source(self.context, grant);
+    }
+
     pub fn scope(self: Mount) !Scope {
-        return self.identify(self.binding.persistence.context);
+        return self.identify(self.context);
     }
 };
 pub const Mode = enum { provision, recover };

@@ -25,6 +25,8 @@ const Mode = enum {
     @"ordered-recover",
     join,
     @"successor-recover",
+    @"bound-metadata-create",
+    @"bound-metadata-recover",
     @"metadata-create",
     @"metadata-recover",
     @"table-create",
@@ -524,7 +526,8 @@ pub fn main(init: std.process.Init) !void {
     const installed = mode == .@"successor-recover" or mode == .@"document-successor-recover";
     const migrated = mode == .@"raft-install" or mode == .@"raft-recover";
     const voters = if (join or installed or migrated) successor else members;
-    const metadata_mode = mode == .@"metadata-create" or mode == .@"metadata-recover";
+    const bound_metadata = mode == .@"bound-metadata-create" or mode == .@"bound-metadata-recover";
+    const metadata_mode = bound_metadata or mode == .@"metadata-create" or mode == .@"metadata-recover";
     const replacement_catalog = if (table_mode or metadata_mode) blk: {
         const identity = args.next() orelse break :blk false;
         if (args.next() != null) return error.InvalidTableBinding;
@@ -538,12 +541,12 @@ pub fn main(init: std.process.Init) !void {
         .metadata_group = 1,
         .metadata_incarnation = if (replacement_catalog) "22222222222222222222222222222222".* else doc.fixture_incarnation,
     };
-    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .incarnation = if (metadata_mode) (if (replacement_catalog) "22222222222222222222222222222222".* else "0123456789abcdef0123456789abcdef".*) else null, .application = if (metadata_mode) antfly.metadata.quepaxa_jobs.history_application_id else if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
+    const cfg: Log.Config = .{ .node = voters[node], .group = group, .epoch = if (join or installed) 2 else 1, .members = voters, .incarnation = if (metadata_mode) (if (replacement_catalog) "22222222222222222222222222222222".* else "0123456789abcdef0123456789abcdef".*) else null, .application = if (bound_metadata) antfly.metadata.quepaxa_jobs.bound_application_id else if (metadata_mode) antfly.metadata.quepaxa_jobs.history_application_id else if (table_mode) try table_binding.applicationId() else if (documents_enabled) 0x444f435332 else 0, .ordered_membership = mode != .create and mode != .recover };
     const Genesis = antfly.raft.storage.QuePaxaGenesis(Log);
     var genesis: ?Genesis = if (table_mode or metadata_mode) blk: {
         const parent = try std.Io.Dir.cwd().openDir(init.io, std.fs.path.dirname(root) orelse ".", .{});
         defer parent.close(init.io);
-        const action: Genesis.Mode = if (mode == .@"table-create" or mode == .@"metadata-create") .provision else .recover;
+        const action: Genesis.Mode = if (mode == .@"table-create" or mode == .@"metadata-create" or mode == .@"bound-metadata-create") .provision else .recover;
         const name = std.fs.path.basename(root);
         if (metadata_mode) break :blk try MetadataVoter.openDirectory(init.io, parent, name, cfg, action);
         break :blk try Genesis.open(init.io, parent, name, cfg, action);
@@ -710,7 +713,8 @@ fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.st
     defer registration.unmount() catch unreachable;
     var api = PublicApi.init(a, .{ .deployment_mode = .distributed }, .{ .ptr = &voter, .vtable = &.{ .status = unavailableMetadataStatus } }, null, null);
     defer api.deinit();
-    try api.attachAgentJobGroup(voter.agentJobGroup());
+    if (log.config.application != antfly.metadata.quepaxa_jobs.bound_application_id)
+        try api.attachAgentJobGroup(try voter.agentJobGroup());
     try fault.visit(.genesis_ready);
     var listener = transport.StdHttpListener.init(a, antfly.raft.httpListenerConfig("127.0.0.1", port), router.executor());
     defer listener.deinit();
@@ -724,16 +728,45 @@ fn runMetadata(io: std.Io, root: []const u8, port: u16, genesis: *antfly.raft.st
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {
-        metadataCommand(&voter.jobs, &api, line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
+        metadataCommand(&voter.jobs, &api, root, line, out) catch |err| try out.print("error {s}\n", .{@errorName(err)});
         try out.flush();
     }
 }
 
-fn metadataCommand(jobs: *MetadataGroup, api: *PublicApi, line: []const u8, out: *std.Io.Writer) !void {
+fn metadataCommand(jobs: *MetadataGroup, api: *PublicApi, root: []const u8, line: []const u8, out: *std.Io.Writer) !void {
     const job_id = "rsj_0123456789abcdef0123456789abcdef";
     const key = "documents/agents:research:" ++ job_id;
     var words = std.mem.tokenizeScalar(u8, line, ' ');
     const verb = words.next() orelse return error.InvalidCommand;
+    if (std.mem.eql(u8, verb, "learn-source")) {
+        const from = try std.fmt.parseInt(usize, words.next() orelse return error.InvalidCommand, 10);
+        if (from >= jobs.peer.log.config.members.len) return error.UnknownVoter;
+        if (!try jobs.peer.catchUp(from, 1)) return error.MissingAgentSource;
+        return out.writeAll("ok\n");
+    }
+    if (std.mem.eql(u8, verb, "export-source-snapshot") or std.mem.eql(u8, verb, "install-source-snapshot")) {
+        const path = try std.fs.path.join(a, &.{ root, "source.snapshot" });
+        defer a.free(path);
+        if (std.mem.eql(u8, verb, "export-source-snapshot")) {
+            const snapshot = try jobs.exportSnapshot(a);
+            defer a.free(snapshot);
+            try std.Io.Dir.cwd().writeFile(jobs.peer.io, .{ .sub_path = path, .data = snapshot });
+        } else {
+            const snapshot = try std.Io.Dir.cwd().readFileAlloc(jobs.peer.io, path, a, .limited(1 << 20));
+            defer a.free(snapshot);
+            try jobs.installSnapshot(snapshot);
+        }
+        return out.writeAll("ok\n");
+    }
+    if (std.mem.eql(u8, verb, "bind") or std.mem.eql(u8, verb, "verify")) {
+        const source = try std.fmt.parseInt(u64, words.next() orelse return error.InvalidCommand, 10);
+        const id = words.next() orelse return error.InvalidCommand;
+        if (id.len != 32 or words.next() != null) return error.InvalidCommand;
+        const cfg = jobs.peer.log.config;
+        const grant: antfly.metadata.quepaxa_jobs.SourceGrant = .{ .metadata_group = source, .metadata_incarnation = id[0..32].*, .agent_group = cfg.group, .agent_incarnation = cfg.incarnation.? };
+        if (std.mem.eql(u8, verb, "bind")) try jobs.provisionSource(grant) else try jobs.verifySource(grant);
+        return out.writeAll("ok\n");
+    }
     if (std.mem.eql(u8, verb, "incarnation")) {
         const id = words.next() orelse return error.InvalidCommand;
         if (id.len != 32) return error.InvalidCommand;

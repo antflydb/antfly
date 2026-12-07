@@ -11192,16 +11192,30 @@ pub const MetadataHttpService = struct {
     /// Placement is immutable. Any member may verify its locally applied
     /// grant, including a follower during a subsequent metadata election.
     pub fn confirmedAgentGroup(self: *MetadataHttpService) !@import("job_state.zig").FencedAgentGroup {
-        self.lockRuntime();
-        defer self.unlockRuntime();
         const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
         const scope = try mount.scope();
-        const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const id = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.MissingMetadataIncarnation;
-        if (!std.meta.eql(id, grant.metadata_incarnation) or grant.agent_group != scope.group or
-            !std.meta.eql(grant.agent_incarnation, scope.incarnation)) return error.AgentPlacementMismatch;
-        return mount.binding;
+        const grant = blk: {
+            self.lockRuntime();
+            defer self.unlockRuntime();
+            const grant = try self.agentPlacement() orelse return error.MissingAgentPlacement;
+            const store = self.projectedStore() orelse return error.MissingMetadataStore;
+            const id = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.MissingMetadataIncarnation;
+            if (!std.meta.eql(id, grant.metadata_incarnation) or grant.agent_group != scope.group or
+                !std.meta.eql(grant.agent_incarnation, scope.incarnation)) return error.AgentPlacementMismatch;
+            break :blk grant;
+        };
+        // A lagging destination voter may need a quorum read. Release the
+        // source runtime lock before recovering its immutable first decision.
+        return mount.resolve(grant);
+    }
+
+    /// Supply the exact source and destination identities to the destination
+    /// provisioner. Reading the request grants no authority on either group.
+    pub fn requestedAgentPlacement(self: *MetadataHttpService) !AgentGrant {
+        const mount = self.agent_job_mount orelse return error.MissingAgentPlacement;
+        const scope = try mount.scope();
+        const id = try self.metadataIncarnation() orelse return error.MissingMetadataIncarnation;
+        return .{ .metadata_group = self.metadata_group_id, .metadata_incarnation = id, .agent_group = scope.group, .agent_incarnation = scope.incarnation };
     }
 
     /// Only explicit provisioning can reserve an empty source namespace.
@@ -11214,16 +11228,11 @@ pub const MetadataHttpService = struct {
             error.MissingAgentPlacement => {},
             else => return err,
         }
-        const scope = try mount.scope();
-        const id = try self.metadataIncarnation() orelse return error.MissingMetadataIncarnation;
         const term = self.localMetadataLeadershipTerm() orelse return error.NotLeader;
-        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.agent_placement_version);
-        _ = try self.proposeTransitionCommandAndWaitAppliedInTerm(.{ .reserve_agent_placement = .{
-            .metadata_group = self.metadata_group_id,
-            .metadata_incarnation = id,
-            .agent_group = scope.group,
-            .agent_incarnation = scope.incarnation,
-        } }, term);
+        const grant = try self.requestedAgentPlacement();
+        _ = try mount.resolve(grant);
+        _ = try self.ensureTableTopologyProtocolReadyWithContext(.{}, metadata_topology_protocol.bound_agent_placement_version);
+        _ = try self.proposeTransitionCommandAndWaitAppliedInTerm(.{ .reserve_agent_placement = grant }, term);
         _ = try self.confirmedAgentGroup();
     }
 

@@ -29,7 +29,15 @@ const A = std.mem.Allocator;
 pub const application_id = std.mem.readInt(u64, "AFMJOBS1", .big);
 pub const fenced_application_id = std.mem.readInt(u64, "AFMJOBS2", .big);
 pub const history_application_id = std.mem.readInt(u64, "AFMJOBS3", .big);
+pub const bound_application_id = std.mem.readInt(u64, "AFMJOBS4", .big);
+pub const SourceGrant = @import("agent_placement_record.zig").Grant;
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
+const source_magic = "AFMJSRC1";
+
+fn verifiedHistory(app: u64) bool {
+    return app == history_application_id or app == bound_application_id;
+}
+
 const owner_key = "quepaxa/job-owner-v1";
 
 // The native snapshot is followed by its authenticated cut. Appending this
@@ -96,6 +104,9 @@ pub fn Group(comptime Peer: type) type {
         store: *storage.ApplyStore,
         mutex: std.Io.Mutex = .init,
         machine: sm.MetadataStateMachine,
+        // Populated only from the first committed slot of a verified prefix.
+        // Access is serialized with peer.mutex, including application and reopen.
+        source_grant: ?SourceGrant = null,
         max_rounds: usize = 128,
         max_entries: usize = 128,
         max_attempts: usize = 16,
@@ -109,12 +120,14 @@ pub fn Group(comptime Peer: type) type {
 
         fn openProjection(peer: *Peer, store: *storage.ApplyStore, enroll: bool) !Self {
             const app = peer.log.config.application;
-            if (app != application_id and app != fenced_application_id and app != history_application_id) return error.WrongJobApplication;
+            if (app != application_id and app != fenced_application_id and !verifiedHistory(app)) return error.WrongJobApplication;
+            if (app == bound_application_id and peer.log.config.incarnation == null) return error.InvalidConfiguration;
             var self: Self = .{ .peer = peer, .store = store, .machine = .{ .alloc = peer.alloc, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() } };
             try peer.mutex.lock(peer.io);
             defer peer.mutex.unlock(peer.io);
-            if (app == history_application_id and enroll) try store.enrollQuePaxaGroup(peer.log.config.group);
-            _ = try self.appliedIndex(peer.log.config.group);
+            if (verifiedHistory(app) and enroll) try store.enrollQuePaxaGroup(peer.log.config.group);
+            const applied = try self.appliedIndex(peer.log.config.group);
+            if (applied > 0 and app == bound_application_id) try self.recoverSourceLocked();
             return self;
         }
 
@@ -122,7 +135,7 @@ pub fn Group(comptime Peer: type) type {
         // delivers the next entry. The log and its prefix anchors are stable.
         pub fn appliedIndex(self: *Self, group: u64) !u64 {
             if (group != self.peer.log.config.group) return error.WrongApplicationCheckpoint;
-            const history = self.peer.log.config.application == history_application_id;
+            const history = verifiedHistory(self.peer.log.config.application);
             const cp = try self.store.latestCheckpoint(group) orelse return if (history) error.MissingMetadataCheckpoint else 0;
             if (history) {
                 const prefix = cp.quepaxa_prefix orelse return error.WrongApplicationHistory;
@@ -134,10 +147,24 @@ pub fn Group(comptime Peer: type) type {
 
         pub fn applyEntry(self: *Self, entry: anytype) !void {
             var machine = self.machine;
-            if (self.peer.log.config.application == history_application_id) {
+            if (verifiedHistory(self.peer.log.config.application)) {
                 machine.snapshot_builder = .{ .ptr = self, .vtable = &.{ .apply_batch = applyVerifiedBatch, .build_snapshot = buildSnapshot } };
             }
-            try @import("../raft/state_machine/quepaxa_apply.zig").deliver(machine.stateMachine(), entry);
+            const adapter = @import("../raft/state_machine/quepaxa_apply.zig");
+            if (self.peer.log.config.application == bound_application_id and entry.slot.index == 1) {
+                const grant = try self.decodeSourceEntry(entry);
+                // The first decision establishes the destination incarnation
+                // in the existing metadata state machine. Its checkpoint
+                // hashes the full, source-bound command in the replica log.
+                const initialize = try storage.encodeTransitionCommand(self.peer.alloc, .{ .initialize_metadata_incarnation = grant.agent_incarnation });
+                defer self.peer.alloc.free(initialize);
+                var command = adapter.committedEntry(entry);
+                command.data = initialize;
+                try machine.stateMachine().applyReady(entry.slot.group, null, &.{command}, &.{});
+                self.source_grant = grant;
+                return;
+            }
+            try adapter.deliver(machine.stateMachine(), entry);
         }
 
         fn applyVerifiedBatch(raw: *anyopaque, batch: sm.ApplyBatch) !void {
@@ -157,7 +184,7 @@ pub fn Group(comptime Peer: type) type {
         /// pins the exact applied rows before we release the consensus lock.
         pub fn exportSnapshot(self: *Self, a: A) ![]u8 {
             const cfg = self.peer.log.config;
-            if (cfg.application != history_application_id) return error.WrongJobApplication;
+            if (!verifiedHistory(cfg.application)) return error.WrongJobApplication;
             const cut = blk: {
                 try self.peer.mutex.lock(self.peer.io);
                 defer self.peer.mutex.unlock(self.peer.io);
@@ -183,7 +210,7 @@ pub fn Group(comptime Peer: type) type {
         /// log. Normal quorum barriers still run before subsequent work.
         pub fn installSnapshot(self: *Self, bytes: []const u8) !void {
             const cfg = self.peer.log.config;
-            if (cfg.application != history_application_id) return error.WrongJobApplication;
+            if (!verifiedHistory(cfg.application)) return error.WrongJobApplication;
             const snapshot = try Snapshot.open(bytes, cfg.group, cfg.peerKey(self.peer.config.key));
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
@@ -231,6 +258,10 @@ pub fn Group(comptime Peer: type) type {
         fn append(self: *Self, prefix: u64, command: storage.TransitionCommand) !bool {
             const bytes = try storage.encodeTransitionCommand(self.peer.alloc, command);
             defer self.peer.alloc.free(bytes);
+            return self.appendBytes(prefix, bytes);
+        }
+
+        fn appendBytes(self: *Self, prefix: u64, bytes: []const u8) !bool {
             const source: std.Random.IoSource = .{ .io = self.peer.io };
             const random = source.interface();
             const index = self.peer.submitAfter(prefix, random.int(u128), bytes, random, self.max_rounds) catch |err| switch (err) {
@@ -239,6 +270,67 @@ pub fn Group(comptime Peer: type) type {
             };
             try self.peer.applyThrough(index, self, self.max_entries);
             return true;
+        }
+
+        fn checkDestination(self: *Self, grant: SourceGrant) !void {
+            const cfg = self.peer.log.config;
+            if (cfg.application != bound_application_id) return error.WrongJobApplication;
+            if (grant.agent_group != cfg.group or !std.meta.eql(grant.agent_incarnation, cfg.incarnation orelse return error.InvalidConfiguration)) return error.AgentPlacementMismatch;
+        }
+
+        fn decodeSourceEntry(self: *Self, entry: anytype) !SourceGrant {
+            const raw = entry.content.bytes();
+            if (entry.slot.index != 1 or entry.disposition != .execute or !std.mem.startsWith(u8, raw, source_magic)) return error.InvalidAgentPlacement;
+            const grant = try SourceGrant.decode(raw[source_magic.len..]);
+            try self.checkDestination(grant);
+            return grant;
+        }
+
+        fn recoverSourceLocked(self: *Self) !void {
+            const first = try self.peer.log.next(self.peer.alloc, 0) orelse return error.MissingAgentSource;
+            defer first.content.deinit(self.peer.alloc);
+            const grant = try self.decodeSourceEntry(first);
+            const id = try self.store.getMetadataIncarnation(grant.agent_group) orelse return error.MissingMetadataIncarnation;
+            if (!std.meta.eql(id, grant.agent_incarnation)) return error.ConflictingIncarnation;
+            self.source_grant = grant;
+        }
+
+        fn appliedSource(self: *Self) !?SourceGrant {
+            try self.peer.mutex.lock(self.peer.io);
+            defer self.peer.mutex.unlock(self.peer.io);
+            if (self.source_grant == null and try self.appliedIndex(self.peer.log.config.group) != 0) try self.recoverSourceLocked();
+            return self.source_grant;
+        }
+
+        /// Provision a fresh destination for exactly one source history. An
+        /// interrupted operation can retry the same grant on any voter.
+        pub fn provisionSource(self: *Self, grant: SourceGrant) !void {
+            try self.checkDestination(grant);
+            const bytes = source_magic.* ++ try grant.encode();
+            try self.mutex.lock(self.peer.io);
+            defer self.mutex.unlock(self.peer.io);
+            for (0..self.max_attempts) |_| {
+                if (try self.appliedSource()) |winner| {
+                    if (!std.meta.eql(winner, grant)) return error.AgentPlacementMismatch;
+                    return;
+                }
+                if (try self.readPrefix() == 0 and !try self.appendBytes(0, &bytes)) continue;
+                const winner = try self.appliedSource() orelse return error.MissingAgentSource;
+                if (!std.meta.eql(winner, grant)) return error.AgentPlacementMismatch;
+                return;
+            }
+            return error.ProposalBudgetExhausted;
+        }
+
+        pub fn verifySource(self: *Self, grant: SourceGrant) !void {
+            try self.checkDestination(grant);
+            const actual = try self.appliedSource() orelse blk: {
+                try self.mutex.lock(self.peer.io);
+                defer self.mutex.unlock(self.peer.io);
+                _ = try self.readPrefix();
+                break :blk try self.appliedSource() orelse return error.MissingAgentSource;
+            };
+            if (!std.meta.eql(actual, grant)) return error.AgentPlacementMismatch;
         }
 
         /// Capture a new generation for this member. Retry a lost response
@@ -271,6 +363,7 @@ pub fn Group(comptime Peer: type) type {
         /// The control plane chooses a unique identity for a new history.
         /// All members read it from the same replicated metadata projection.
         pub fn provisionIncarnation(self: *Self, expected: incarnation.MetadataClusterIncarnation) !void {
+            if (self.peer.log.config.application == bound_application_id) return error.AgentSourceBindingRequired;
             if (self.peer.log.config.application == application_id or !incarnation.isValid(expected)) return error.InvalidConfiguration;
             if (self.peer.log.config.incarnation) |id| if (!std.meta.eql(expected, id)) return error.ConflictingIncarnation;
             try self.mutex.lock(self.peer.io);
@@ -434,31 +527,44 @@ pub fn Voter(comptime Peer: type) type {
 
         pub fn openDirectory(io: std.Io, parent: std.Io.Dir, name: []const u8, cfg: Log.Config, mode: Genesis.Mode) !Genesis {
             const id = cfg.incarnation orelse return error.InvalidConfiguration;
-            if (!incarnation.isValid(id) or cfg.application != history_application_id) return error.InvalidConfiguration;
+            if (!incarnation.isValid(id) or !verifiedHistory(cfg.application)) return error.InvalidConfiguration;
             return Genesis.open(io, parent, name, cfg, mode);
         }
 
         pub fn init(self: *Self, a: A, genesis: *const Genesis, log: *Log, store: *storage.ApplyStore, executor: @FieldType(Peer, "transport"), config: Peer.Config) !void {
             const id = genesis.config.incarnation orelse return error.InvalidReplicaEnrollment;
-            if (!incarnation.isValid(id) or log.config.application != history_application_id or !std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
+            if (!incarnation.isValid(id) or !verifiedHistory(log.config.application) or !std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
             if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
             self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
             self.jobs = try Group(Peer).openProjection(&self.peer, store, genesis.pending);
             if (try store.getMetadataIncarnation(log.config.group)) |actual| if (!std.meta.eql(actual, id)) return error.ConflictingIncarnation;
         }
 
-        pub fn agentJobGroup(self: *Self) jobs.FencedAgentGroup {
-            return .{ .persistence = self.jobs.persistence(), .work_methods = self.jobs.workAuthority().methods };
+        /// Older applications expose a detached job capability. A bound
+        /// group requires the source metadata decision before exposing one.
+        pub fn agentJobGroup(self: *Self) !jobs.FencedAgentGroup {
+            if (self.peer.log.config.application == bound_application_id) return error.AgentSourceBindingRequired;
+            return groupCapability(&self.jobs);
+        }
+
+        fn groupCapability(group: *Group(Peer)) jobs.FencedAgentGroup {
+            return .{ .persistence = group.persistence(), .work_methods = group.workAuthority().methods };
         }
 
         pub fn metadataHostMount(self: *Self, mode: @import("agent_placement.zig").Mode) @import("agent_placement.zig").Mount {
-            return .{ .binding = self.agentJobGroup(), .identify = identifyHostGroup, .mode = mode };
+            return .{ .context = &self.jobs, .identify = identifyHostGroup, .resolve_source = resolveHostSource, .mode = mode };
+        }
+
+        fn resolveHostSource(raw: *anyopaque, grant: SourceGrant) !jobs.FencedAgentGroup {
+            const group: *Group(Peer) = @ptrCast(@alignCast(raw));
+            try group.verifySource(grant);
+            return groupCapability(group);
         }
 
         fn identifyHostGroup(raw: *anyopaque) !@import("agent_placement.zig").Scope {
             const group: *Group(Peer) = @ptrCast(@alignCast(raw));
             const cfg = group.peer.log.config;
-            if (cfg.application != history_application_id) return error.WrongJobApplication;
+            if (cfg.application != bound_application_id) return error.WrongJobApplication;
             return .{ .group = cfg.group, .incarnation = cfg.incarnation orelse return error.InvalidAgentPlacement };
         }
 
@@ -468,7 +574,7 @@ pub fn Voter(comptime Peer: type) type {
             try self.peer.mutex.lock(self.peer.io);
             defer self.peer.mutex.unlock(self.peer.io);
             const index = try self.jobs.appliedIndex(genesis.config.group);
-            try genesis.finishAt(self.peer.log, history_application_id, index);
+            try genesis.finishAt(self.peer.log, genesis.config.application, index);
             return router.mount(&self.peer);
         }
     };

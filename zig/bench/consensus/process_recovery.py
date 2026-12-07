@@ -793,6 +793,89 @@ def exercise_host_placement(binary, directory):
                 child.communicate(timeout=10)
 
 
+def exercise_metadata_source_binding(binary, directory):
+    source = "41 " + "1" * 32
+    competing = "41 " + "2" * 32
+    mismatch = "error AgentPlacementMismatch"
+    for crash in (False, True):
+        root = directory / ("source-crash" if crash else "source-race")
+        root.mkdir()
+        nodes = [Replica(binary, root, i, group=901) for i in range(3)]
+        a, b, c = nodes
+
+        def start(*peers):
+            for peer in peers:
+                fresh = peer.url is None
+                cut = ("decision",) if fresh and crash and peer is a else ()
+                peer.start(
+                    "bound-metadata-create" if fresh else "bound-metadata-recover",
+                    extra=cut,
+                )
+            for peer in peers:
+                peer.check(" ".join(node.url for node in nodes), "configured")
+
+        try:
+            start(*nodes)
+            a.check(f"verify {source}", "error MissingAgentSource")
+            a.check("claim 0", "error MissingMetadataIncarnation")
+            a.check("incarnation " + "1" * 32, "error AgentSourceBindingRequired")
+            a.send(f"bind {source}")
+            if crash:
+                # A majority voted for A, but the decision has not been
+                # announced and the submitting process cannot acknowledge it.
+                expect(a.receive(), "cut decision")
+                a.kill()
+                b.check(f"bind {competing}", mismatch)
+                winner, loser = source, competing
+                start(a)
+            else:
+                b.send(f"bind {competing}")
+                outcomes = [a.receive(), b.receive()]
+                expect(sorted(outcomes), sorted(["ok", mismatch]))
+                winner, loser = (
+                    (source, competing) if outcomes[0] == "ok" else (competing, source)
+                )
+            # Install the first projection on a voter that has learned the
+            # decision in its WAL but has never applied the binding command.
+            b.check(f"verify {winner}", "ok")
+            b.check("export-source-snapshot", "ok")
+            c.check("learn-source 1", "ok")
+            c.check("export-source-snapshot", "error MissingMetadataSnapshot")
+            earlier = directory / "first-source.snapshot"
+            if crash:
+                shutil.copyfile(earlier, c.root / "source.snapshot")
+                c.check("install-source-snapshot", "error WrongApplicationHistory")
+            else:
+                shutil.copyfile(b.root / "source.snapshot", earlier)
+            shutil.copyfile(b.root / "source.snapshot", c.root / "source.snapshot")
+            c.check("install-source-snapshot", "ok")
+            a.kill()
+            b.kill()
+            c.check(f"verify {loser}", mismatch)
+            c.check(f"verify {winner}", "ok")
+            c.check("claim 0", "error QuorumUnavailable")
+            start(a, b)
+            for peer in nodes:
+                peer.check(f"verify {winner}", "ok")
+                peer.check(f"bind {loser}", mismatch)
+                peer.check(f"bind {winner}", "ok")
+                peer.check("verify 42 " + winner.split()[1], mismatch)
+            a.check("claim 0", "owner 11 2")
+            for peer in nodes:
+                peer.kill()
+            reject_start(a, "metadata-recover", "ReplicaManifestMismatch")
+            start(*nodes)
+            for peer in nodes:
+                peer.check(f"verify {loser}", mismatch)
+                peer.check(f"verify {winner}", "ok")
+            a.check("claim 0", "owner 11 2")
+            # Give the second history the losing source from the first race.
+            source, competing = loser, winner
+        finally:
+            for peer in nodes:
+                peer.kill(verify=False)
+
+
 def exercise_metadata_voters(binary, directory):
     root = directory / "metadata-voters"
     root.mkdir()
@@ -1584,10 +1667,11 @@ if __name__ == "__main__":
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
         exercise_host_placement(binary, directory)
+        exercise_metadata_source_binding(binary, directory)
         exercise_metadata_voters(binary, directory)
         exercise_routed_table(binary, directory)
         exercise_table_reads(binary, directory)
         exercise_cross_shard(binary, directory)
     print(
-        "Process recovery passed at metadata host placement, metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
+        "Process recovery passed at reciprocal agent placement, metadata host placement, metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )

@@ -2774,7 +2774,7 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
     const transport = raft_transport;
     const Log = qp.ReplicaLog(1, wal.WAL);
     const Voter = @import("quepaxa_jobs.zig").Voter(transport.QuePaxaPeer(Log));
-    const cfg = Log.Config{ .group = 901, .node = 11, .members = .{11}, .epoch = 1, .ordered_membership = true, .application = @import("quepaxa_jobs.zig").history_application_id, .incarnation = "0123456789abcdef0123456789abcdef".* };
+    const cfg = Log.Config{ .group = 901, .node = 11, .members = .{11}, .epoch = 1, .ordered_membership = true, .application = @import("quepaxa_jobs.zig").bound_application_id, .incarnation = "0123456789abcdef0123456789abcdef".* };
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2798,7 +2798,7 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
     defer router.deinit();
     const mount = try voter.mount(&genesis, &router);
     defer mount.unmount() catch unreachable;
-    try voter.jobs.provisionIncarnation(cfg.incarnation.?);
+    try std.testing.expectError(error.AgentSourceBindingRequired, voter.jobs.provisionIncarnation(cfg.incarnation.?));
 
     const runtime = @import("runtime.zig");
     var host_cfg: runtime.ServerConfig = .{
@@ -2816,20 +2816,26 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
         const api = server.server.owned_public_http_server.?;
         try std.testing.expectEqual(null, server.server.svc.localMetadataLeadershipTerm());
         try std.testing.expect(!api.agentJobDriverPermitted());
-        try std.testing.expectError(error.Conflict, api.attachAgentJobGroup(voter.agentJobGroup()));
+        try std.testing.expectError(error.AgentSourceBindingRequired, voter.agentJobGroup());
         const job_id = "rsj_0123456789abcdef0123456789abcdef";
         const uri = try std.fmt.allocPrint(scratch, "{s}/db/v1/agents/research/jobs/{s}", .{ try server.adminBaseUri(scratch), job_id });
-        _ = try voter.jobs.claim(0);
+        try std.testing.expectError(error.MissingMetadataIncarnation, voter.jobs.claim(0));
         try std.testing.expect(!api.agentJobDriverPermitted());
         var unavailable = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
         defer unavailable.deinit(a);
-        try std.testing.expect(unavailable.status >= 500);
+        try std.testing.expectEqual(503, unavailable.status);
         try server.bootstrapLocal(server.server.svc.metadata_group_id, 1);
         var driver = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
         try driver.start();
         defer driver.deinit();
         _ = try server.server.svc.proposeTransitionCommandAndWaitApplied(.{ .initialize_metadata_incarnation = "123456789abcdef0123456789abcdef0".* });
+        const owner = try server.server.svc.requestedAgentPlacement();
+        try std.testing.expectError(error.MissingAgentSource, server.server.svc.reserveAgentPlacement());
         const retired = try server.server.svc.acquireJobWork();
+        try voter.jobs.provisionSource(owner);
+        try std.testing.expectError(error.Conflict, api.attachAgentJobGroup(try voter.metadataHostMount(.recover).resolve(owner)));
+        _ = try voter.jobs.claim(0);
+        try std.testing.expect(!api.agentJobDriverPermitted());
         try server.server.svc.reserveAgentPlacement();
         try server.server.svc.reserveAgentPlacement();
         try std.testing.expectError(error.NotLeader, server.server.svc.acquireJobWork());
@@ -2884,7 +2890,7 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
     try std.testing.expectEqual(.succeeded, resumed.state);
 
     // A different metadata host has a valid local binding to this serving
-    // voter, but its metadata quorum selected another agent incarnation.
+    // voter, but its metadata quorum has a different source incarnation.
     // Even a terminal row present on the mounted voter must be inaccessible.
     var mistaken_cfg = host_cfg;
     mistaken_cfg.agent_job_group = voter.metadataHostMount(.provision);
@@ -2900,17 +2906,21 @@ test "QuePaxa HTTP public metadata server requires committed placement before in
     try progress.start();
     defer progress.deinit();
     _ = try source.proposeTransitionCommandAndWaitApplied(.{ .initialize_metadata_incarnation = @splat('4') });
+    // The ordinary provisioning API must preserve this cluster's Raft jobs
+    // when the destination already belongs to the original metadata history.
+    try std.testing.expectError(error.AgentPlacementMismatch, source.reserveAgentPlacement());
+    _ = try source.acquireJobWork();
     _ = try source.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").agent_placement_version);
     _ = try source.proposeTransitionCommandAndWaitApplied(.{ .reserve_agent_placement = .{
         .metadata_group = source.metadata_group_id,
         .metadata_incarnation = (try source.metadataIncarnation()).?,
         .agent_group = cfg.group,
-        .agent_incarnation = @splat('9'),
+        .agent_incarnation = cfg.incarnation.?,
     } });
     try std.testing.expectError(error.AgentPlacementMismatch, source.reserveAgentPlacement());
     try std.testing.expect(!mistaken.server.owned_public_http_server.?.agentJobDriverPermitted());
     const wrong_uri = try std.fmt.allocPrint(scratch, "{s}/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef", .{try mistaken.adminBaseUri(scratch)});
     var rejected = try http.executor().execute(a, .{ .method = .GET, .uri = wrong_uri });
     defer rejected.deinit(a);
-    try std.testing.expect(rejected.status >= 500);
+    try std.testing.expectEqual(503, rejected.status);
 }
