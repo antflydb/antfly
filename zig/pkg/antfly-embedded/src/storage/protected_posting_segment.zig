@@ -22,6 +22,7 @@ const pages = @import("protected_text_segment.zig");
 const Source = @import("../segment_source.zig").Source;
 const wal = @import("lsm_backend/wal_cipher.zig");
 const Storage = @import("lsm_backend/storage_io.zig").Storage;
+const quantized = @import("antfly_vectorindex").quantized_directory;
 const posting = @import("antfly_vectorindex").posting_segment;
 
 pub const max_generation_bytes: usize = 64 * 1024 * 1024;
@@ -50,8 +51,8 @@ pub const Scope = struct {
     }
 };
 
-pub fn publish(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, bytes: []const u8) !void {
-    if (bytes.len > max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
+pub fn publish(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, bytes: []const u8, max_bytes: usize) !void {
+    if (bytes.len > max_bytes) return error.ProtectedPostingGenerationTooLarge;
     var source = try pages.publish(a, storage, path, protection, id, bytes);
     source.close();
 }
@@ -79,21 +80,50 @@ pub const Segment = struct {
     values: []CachedValue,
     mutex: std.Io.Mutex = .init,
     scope_hash: [32]u8,
+    paged_format: bool,
+    retained_bytes: usize = 0,
+    nested: ?quantized.VerifiedReader = null,
+    scoped_index: ?usize = null,
 
     const CachedValue = struct {
         address: std.atomic.Value(?[*]align(64) u8) = .init(null),
         len: usize = 0,
     };
 
-    pub fn open(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, max_bytes: u64) !*Segment {
+    pub fn open(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, max_bytes: u64, paged_format: bool, is_base: bool, max_segment: usize) !*Segment {
         const self = try a.create(Segment);
         errdefer a.destroy(self);
-        self.* = .{ .alloc = a, .io = protection.io, .source = try pages.open(a, storage, path, protection, id), .scope_hash = undefined, .reader = undefined, .values = undefined };
+        self.* = .{ .alloc = a, .io = protection.io, .source = try pages.open(a, storage, path, protection, id), .paged_format = paged_format, .scope_hash = undefined, .reader = undefined, .values = undefined };
         errdefer self.source.close();
-        if (self.source.len() > max_bytes) return error.ProtectedPostingGenerationTooLarge;
+        if (self.source.len() > if (paged_format and is_base) max_segment else max_bytes) return error.ProtectedPostingGenerationTooLarge;
         std.crypto.hash.sha2.Sha256.hash(&protection.key, &self.scope_hash, .{});
-        self.reader = try posting.Reader.initRange(a, .{ .context = self, .length = @intCast(self.source.len()), .read_into = read, .borrow_value = borrow });
-        errdefer a.free(self.reader.data);
+        self.reader = try posting.Reader.initRange(a, .{ .context = self, .length = @intCast(self.source.len()), .read_into = read, .max_index_bytes = @intCast(max_bytes), .borrow_value = borrow });
+        errdefer {
+            std.crypto.secureZero(u8, @constCast(self.reader.data));
+            a.free(self.reader.data);
+        }
+        self.retained_bytes = @intCast(self.source.len());
+        errdefer if (self.nested) |*nested| nested.deinit();
+        if (paged_format) {
+            const budget: usize = @intCast(max_bytes);
+            var charged = self.reader.data.len +| self.reader.entry_count *| (@sizeOf(CachedValue) + 1);
+            if (charged > budget) return error.ProtectedPostingGenerationTooLarge;
+            var verified = try posting.VerifiedReader.initFromReader(a, self.reader);
+            defer verified.deinit();
+            var keys = verified.keys();
+            while (try keys.next()) |entry| {
+                if (is_base and entry.id == 0 and entry.kind == .quantized_directory) {
+                    if (self.scoped_index != null) return error.CorruptedPostingSegment;
+                    self.scoped_index = entry.index;
+                    const range = (try verified.nestedValueRange(0, .quantized_directory)).?;
+                    self.nested = try quantized.VerifiedReader.initRange(a, range, budget - charged);
+                    const nested = &self.nested.?;
+                    charged += nested.owned_index.?.len + nested.verification.len + nested.projection_offsets.len * @sizeOf(usize);
+                } else charged +|= entry.payload_len;
+                if (charged > budget) return error.ProtectedPostingGenerationTooLarge;
+            }
+            self.retained_bytes = charged;
+        }
         self.values = try a.alloc(CachedValue, self.reader.entry_count);
         @memset(self.values, .{});
         return self;
@@ -113,7 +143,8 @@ pub const Segment = struct {
         return crc.final();
     }
 
-    pub fn matches(self: *const Segment, protection: *const Protection) bool {
+    pub fn matches(self: *const Segment, protection: *const Protection, paged_format: bool) bool {
+        if (self.paged_format != paged_format) return false;
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(&protection.key, &hash, .{});
         return std.mem.eql(u8, &self.scope_hash, &hash);
@@ -124,6 +155,7 @@ pub const Segment = struct {
     }
     fn borrow(ptr: *anyopaque, index: usize, offset: usize, len: usize) ![]const u8 {
         const self: *Segment = @ptrCast(@alignCast(ptr));
+        if (self.scoped_index == index) return error.QuantizedEntryRequiresLease;
         if (len == 0) return &.{};
         const slot = &self.values[index];
         if (slot.address.load(.acquire)) |cached| return cached[0..len];
@@ -142,6 +174,7 @@ pub const Segment = struct {
     }
 
     pub fn deinit(self: *Segment) void {
+        if (self.nested) |*nested| nested.deinit();
         for (self.values) |*slot| if (slot.address.load(.monotonic)) |address| {
             const bytes = address[0..slot.len];
             std.crypto.secureZero(u8, bytes);

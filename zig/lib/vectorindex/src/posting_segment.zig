@@ -454,6 +454,7 @@ pub const Reader = struct {
         context: *anyopaque,
         length: usize,
         read_into: *const fn (*anyopaque, usize, []u8) anyerror!void,
+        max_index_bytes: usize = std.math.maxInt(usize),
         borrow_value: *const fn (*anyopaque, usize, usize, usize) anyerror![]const u8,
     };
 
@@ -465,6 +466,7 @@ pub const Reader = struct {
         try range.read_into(range.context, range.length - footer_size, &footer);
         if (readU32(footer[24..28]) != Crc32.hash(footer[0..24])) return error.PostingSegmentChecksumMismatch;
         const region = checked_region.exactTail(range.length, footer_size, 0, readU64(footer[0..8]), readU64(footer[8..16]), index_entry_size) catch return error.CorruptedPostingSegment;
+        if (region.len + footer_size > range.max_index_bytes) return error.ProtectedPostingGenerationTooLarge;
         const data = try alloc.alloc(u8, region.len + footer_size);
         errdefer {
             std.crypto.secureZero(u8, data);
@@ -769,6 +771,32 @@ pub const VerifiedReader = struct {
     /// point lookups refault the binary-search index.
     pub fn payloadBytes(self: *const VerifiedReader) []const u8 {
         return self.reader.data[0..self.reader.directory_offset];
+    }
+
+    pub const ValueRange = struct {
+        source: Reader,
+        offset: usize,
+        len: usize,
+
+        /// The outer index has already authenticated this value's extent. A
+        /// nested reader can never address bytes from the next posting.
+        pub fn readInto(self: ValueRange, relative: usize, out: []u8) !void {
+            if (relative > self.len or out.len > self.len - relative) return error.CorruptedPostingSegment;
+            const start = try std.math.add(usize, self.offset, relative);
+            if (self.source.range) |range| return range.read_into(range.context, start, out);
+            @memcpy(out, self.source.data[start..][0..out.len]);
+        }
+    };
+
+    pub fn nestedValueRange(self: *const VerifiedReader, id: PostingId, kind: EntryKind) !?ValueRange {
+        if (kind != .quantized_directory and kind != .vector_directory) return error.NotNestedPostingContainer;
+        const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        return try self.valueRangeAt(index);
+    }
+
+    fn valueRangeAt(self: *const VerifiedReader, index: usize) !ValueRange {
+        const entry = try self.reader.indexEntry(index);
+        return .{ .source = self.reader, .offset = entry.offset, .len = entry.len };
     }
 
     /// Returns a nested container without checksumming its complete payload.

@@ -172,10 +172,26 @@ pub const RetainedSegment = union(enum) {
         };
     }
 
-    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection) bool {
+    pub fn quantizedDirectory(self: RetainedSegment) ?@import("antfly_vectorindex").quantized_directory.VerifiedReader {
         return switch (self) {
-            .paged => |segment| if (key) |*scope| segment.matches(scope) else false,
-            .shared => |shared| shared.payload.matchesProtection(key),
+            .paged => |segment| if (segment.nested) |nested| nested.borrow() else null,
+            .shared => |shared| shared.payload.quantizedDirectory(),
+            else => null,
+        };
+    }
+
+    fn retainedBytes(self: RetainedSegment) usize {
+        return switch (self) {
+            .paged => |segment| segment.retained_bytes,
+            .shared => |shared| shared.payload.retainedBytes(),
+            else => self.len(),
+        };
+    }
+
+    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection, paged_format: bool) bool {
+        return switch (self) {
+            .paged => |segment| if (key) |*scope| segment.matches(scope, paged_format) else false,
+            .shared => |shared| shared.payload.matchesProtection(key, paged_format),
             else => key == null,
         };
     }
@@ -338,6 +354,7 @@ pub const StagedCheckpointWriter = struct {
     path: []u8,
     output_sink: ?lsm_backend.storage_io.AtomicWriteSink,
     sealed: bool = false,
+    max_bytes: usize = protected.max_generation_bytes,
 
     pub fn output(self: *StagedCheckpointWriter) *lsm_backend.storage_io.AtomicWriteSink {
         return &self.output_sink.?;
@@ -346,7 +363,7 @@ pub const StagedCheckpointWriter = struct {
     pub fn finish(self: *StagedCheckpointWriter, admission_checksum: u32) !StagedCheckpointSegment {
         var sink = self.output_sink orelse return error.CheckpointWriterFinished;
         const bytes: u64 = @intCast(sink.len());
-        if (self.sealed and bytes > protected.max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
+        if (self.sealed and bytes > self.max_bytes) return error.ProtectedPostingGenerationTooLarge;
         const checksum = if (admission_checksum == 0)
             try sink.crc32Prefix(sink.len())
         else
@@ -587,6 +604,9 @@ fn replayHasStateRecords(replay: *const posting_wal.Replay) bool {
 }
 
 pub const Store = struct {
+    paged_quantized: bool = false,
+    base_retained_bytes: u64 = 0,
+    generation_retained_bytes: u64 = 0,
     protection: ?protected.Protection = null,
     wal_protection: ?lsm_backend.WalProtection = null,
     read_only: bool = false,
@@ -669,6 +689,7 @@ pub const Store = struct {
 
         var store: Store = .{
             .read_only = read_only,
+            .paged_quantized = if (scope) |key| key.parent.index_format.includes(.paged_postings) else false,
             .protection = if (scope) |key| key.derive() else null,
             .wal_protection = if (scope) |key| key.walOwner() else null,
             .alloc = alloc,
@@ -728,11 +749,15 @@ pub const Store = struct {
             alloc.free(retained);
         }
         for (0..checkpoint.segmentCount()) |index| {
-            retained[index] = try store.readSegmentLimit(checkpoint.segment(index), protected.max_generation_bytes -| store.segment_bytes);
+            retained[index] = try store.readSegmentLimit(checkpoint.segment(index), protected.max_generation_bytes -| store.generation_retained_bytes, index == 0);
             retained_count += 1;
             store.segment_bytes = std.math.add(u64, store.segment_bytes, retained[index].len()) catch
                 return error.PostingSegmentTooLarge;
-            if (store.protection != null and store.segment_bytes > protected.max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
+            if (store.protection != null) {
+                const charged = retained[index].retainedBytes();
+                if (index == 0) store.base_retained_bytes = charged;
+                store.generation_retained_bytes += charged;
+            }
         }
         var recovered = try store.recoverWal();
         var recovered_owned = true;
@@ -1078,7 +1103,7 @@ pub const Store = struct {
     }
 
     fn writeSegment(self: *Store, path: []const u8, generation: u64, bytes: []const u8) !void {
-        if (self.protection) |*scope| return protected.publish(self.alloc, self.storage, path, scope, generation, bytes);
+        if (self.protection) |*scope| return protected.publish(self.alloc, self.storage, path, scope, generation, bytes, if (self.paged_quantized) max_segment_bytes else protected.max_generation_bytes);
         return generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
     }
 
@@ -1105,6 +1130,7 @@ pub const Store = struct {
             .path = path,
             .output_sink = output_sink,
             .sealed = self.protection != null,
+            .max_bytes = if (self.paged_quantized) max_segment_bytes else protected.max_generation_bytes,
         };
     }
 
@@ -1279,14 +1305,20 @@ pub const Store = struct {
             for (segments[0..count]) |*segment| segment.deinit(alloc);
             alloc.free(segments);
         }
+        var remaining: u64 = protected.max_generation_bytes;
         for (segments, 0..) |*segment, index| {
             const wanted = checkpoint.segment(index);
             segment.* = reuse: {
-                for (previous) |retained| if (retained.matchesProtection(next.protection)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
+                for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
                     break :reuse shared;
-                break :reuse try next.readSegmentRetainedFor(wanted);
+                break :reuse try next.readSegmentLimit(wanted, remaining, index == 0);
             };
             count += 1;
+            if (next.protection != null) {
+                const charged = segment.retainedBytes();
+                if (charged > remaining) return error.ProtectedPostingGenerationTooLarge;
+                remaining -= charged;
+            }
         }
         return .{ .store = next, .segments = segments };
     }
@@ -1331,7 +1363,7 @@ pub const Store = struct {
             for (segments, 0..) |*segment, index| {
                 const descriptor = checkpoint.segment(index);
                 segment.* = reuse: {
-                    for (previous) |retained| if (retained.matchesProtection(next.protection)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
+                    for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
                         break :reuse shared;
                     break :reuse try next.readSegmentRetainedFor(descriptor);
                 };
@@ -1624,7 +1656,25 @@ pub const Store = struct {
         const next_segment_bytes: u64 =
             std.math.add(u64, retained_segment_bytes, published_segment_bytes) catch
                 return error.PostingSegmentTooLarge;
-        if (self.protection != null and next_segment_bytes > protected.max_generation_bytes) return error.ProtectedPostingGenerationTooLarge;
+        var base_cost = self.base_retained_bytes;
+        var total_cost: u64 = 0;
+        if (self.protection != null) {
+            const retained = switch (mode) {
+                .full => 0,
+                .delta => self.generation_retained_bytes,
+                .compact_deltas => base_cost,
+            };
+            const remaining = protected.max_generation_bytes -| retained;
+            const cost = if (self.paged_quantized) cost: {
+                const descriptor = next_checkpoint.segment(next_checkpoint.segmentCount() - 1);
+                var candidate = try self.readSegmentLimit(descriptor, remaining, mode == .full);
+                defer candidate.deinit(self.alloc);
+                break :cost candidate.retainedBytes();
+            } else published_segment_bytes;
+            if (cost > remaining) return error.ProtectedPostingGenerationTooLarge;
+            if (mode == .full) base_cost = cost;
+            total_cost = retained + cost;
+        }
         const encoded = next_checkpoint.encode();
         const current_path = try self.currentPathAlloc();
         errdefer self.alloc.free(current_path);
@@ -1637,6 +1687,8 @@ pub const Store = struct {
         next.last_committed_batch = tail_last_committed_batch;
         next.covered_source_sequence = tail_covered_source_sequence;
         next.segment_bytes = next_segment_bytes;
+        next.base_retained_bytes = base_cost;
+        next.generation_retained_bytes = total_cost;
         return .{
             .next = next,
             .encoded = encoded,
@@ -1796,14 +1848,14 @@ pub const Store = struct {
     }
 
     fn readSegmentRetainedFor(self: *Store, descriptor: posting_wal.Checkpoint.Segment) !RetainedSegment {
-        return self.readSegmentLimit(descriptor, protected.max_generation_bytes);
+        return self.readSegmentLimit(descriptor, protected.max_generation_bytes, if (self.checkpoint) |cp| cp.segment_generation == descriptor.generation else false);
     }
 
-    fn readSegmentLimit(self: *Store, descriptor: posting_wal.Checkpoint.Segment, max_bytes: u64) !RetainedSegment {
+    fn readSegmentLimit(self: *Store, descriptor: posting_wal.Checkpoint.Segment, max_bytes: u64, is_base: bool) !RetainedSegment {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
         if (self.protection) |*scope| {
-            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes);
+            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes, self.paged_quantized, is_base, max_segment_bytes);
             errdefer segment.deinit();
             if (descriptor.admission_checksum != 0) {
                 if (segment.reader.admissionChecksum() != descriptor.admission_checksum) return error.PostingSegmentChecksumMismatch;
@@ -1853,6 +1905,8 @@ pub const Store = struct {
         self.checkpoint = null;
         self.covered_source_sequence = 0;
         self.segment_bytes = 0;
+        self.generation_retained_bytes = 0;
+        self.base_retained_bytes = 0;
     }
 
     fn currentPathAlloc(self: *const Store) ![]u8 {

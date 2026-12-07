@@ -2547,15 +2547,36 @@ const PostingPatchEntry = struct {
     }
 };
 
+const PostingLeaseSlot = ?vectorindex_store.NamespaceReadTxn.ReadLease;
+
 const PostingValueReadLease = struct {
     alloc: Allocator,
     entries: std.AutoHashMapUnmanaged(u128, *PostingPatchEntry) = .empty,
+    quantized: vectorindex_quantized_directory.QueryViews = .{},
+
+    fn acquire(alloc: Allocator, slot: *PostingLeaseSlot) !*PostingValueReadLease {
+        if (slot.*) |held| {
+            if (held.release != releaseOpaque) return error.InvalidPostingReadLease;
+            return @ptrCast(@alignCast(held.ptr));
+        }
+        const values = try alloc.create(PostingValueReadLease);
+        values.* = .{ .alloc = alloc };
+        slot.* = .{ .ptr = values, .release = releaseOpaque };
+        return values;
+    }
+
+    fn view(alloc: Allocator, slot: ?*PostingLeaseSlot, reader: *vectorindex_quantized_directory.VerifiedReader, id: u64) !?vectorindex_quantized_directory.View {
+        if (reader.range == null) return reader.get(id);
+        const values = try acquire(alloc, slot orelse return error.QuantizedEntryRequiresLease);
+        return values.quantized.get(alloc, reader, id);
+    }
 
     fn releaseOpaque(ptr: *anyopaque) void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         var entries = self.entries.valueIterator();
         while (entries.next()) |entry| entry.*.release();
         self.entries.deinit(self.alloc);
+        self.quantized.deinit(self.alloc);
         self.alloc.destroy(self);
     }
     /// Consumes one entry reference, including on failure and duplicate hits.
@@ -2770,7 +2791,7 @@ const ExperimentalPostingReadState = struct {
                 if (try self.segments[index].getValue(posting_id, patch)) |_| return true;
         }
         if (kind == .quantized_checkpoint) if (self.quantized_directory) |*directory|
-            return (try directory.get(posting_id)) != null;
+            return if (directory.range != null) directory.resolveIndex(posting_id) != null else (try directory.get(posting_id)) != null;
         return false;
     }
 
@@ -2848,14 +2869,9 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn adoptPatch(self: *ExperimentalPostingReadState, lease: *?vectorindex_store.NamespaceReadTxn.ReadLease, key: u128, entry: *PostingPatchEntry) ![]const u8 {
-        const values: *PostingValueReadLease = if (lease.*) |held| @ptrCast(@alignCast(held.ptr)) else blk: {
-            const values = self.alloc.create(PostingValueReadLease) catch |err| {
-                entry.release();
-                return err;
-            };
-            values.* = .{ .alloc = self.alloc };
-            lease.* = .{ .ptr = values, .release = PostingValueReadLease.releaseOpaque };
-            break :blk values;
+        const values = PostingValueReadLease.acquire(self.alloc, lease) catch |err| {
+            entry.release();
+            return err;
         };
         return try values.adopt(key, entry);
     }
@@ -2875,8 +2891,10 @@ const ExperimentalPostingReadState = struct {
                 bytes = try std.math.add(u64, bytes, std.mem.readInt(u32, patch[12..16], .big));
             }
         }
+        var local_lease: PostingLeaseSlot = null;
+        defer if (local_lease) |held| held.release(held.ptr);
         if (kind == .quantized_checkpoint and (try self.segments[0].getValue(posting_id, full_kind)) == null) {
-            if (self.quantized_directory) |*directory| if (try directory.get(posting_id)) |view| {
+            if (self.quantized_directory) |*directory| if (try PostingValueReadLease.view(self.alloc, &local_lease, directory, posting_id)) |view| {
                 var borrowed = view.asProto();
                 bytes = try std.math.add(u64, bytes, borrowed.encodedLen());
                 bytes = try std.math.add(u64, bytes, view.canonicalScratchBytes());
@@ -2892,7 +2910,10 @@ const ExperimentalPostingReadState = struct {
         self.patch_cache_reclaimer = reclaimer;
         self.patch_cache_accounting.attach(manager);
         self.patch_cache_manager = manager;
-        if (manager.dense_compact_subgroup_routing and self.compact_subgroup_budget == null) {
+        // Compact hints key on a generation-stable center address. A paged
+        // row's address lives only until its query releases the leaf.
+        const stable_centers = if (self.quantized_directory) |directory| directory.range == null else true;
+        if (stable_centers and manager.dense_compact_subgroup_routing and self.compact_subgroup_budget == null) {
             self.compact_subgroup_budget = resource_manager_mod.BudgetedAllocator.init(manager, .hbc_node_metadata_cache, self.alloc, 1);
             var count: usize = if (self.quantized_directory) |directory| directory.reader.posting_count else 0;
             var directories = self.delta_scan_blocks.valueIterator();
@@ -2938,11 +2959,11 @@ const ExperimentalPostingReadState = struct {
         return true;
     }
 
-    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !?vectorindex_quantized_directory.View {
-        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return try directory.get(posting_id);
+    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadState, posting_id: u64, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
+        if (try self.deltaScanBlockIfCurrent(posting_id)) |directory| return try PostingValueReadLease.view(self.alloc, slot, directory, posting_id);
         if (!try self.quantizedEntryUnmodified(posting_id)) return null;
         const directory = if (self.quantized_directory) |*stored_directory| stored_directory else return null;
-        return try directory.get(posting_id);
+        return try PostingValueReadLease.view(self.alloc, slot, directory, posting_id);
     }
 
     fn leafScanEntryUnmodified(self: *ExperimentalPostingReadState, posting_id: u64) !bool {
@@ -3001,8 +3022,12 @@ const ExperimentalPostingReadState = struct {
     }
 
     fn leafScanViewDiagnosed(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        return self.leafScanViewScoped(posting_id, reason, null);
+    }
+
+    fn leafScanViewScoped(self: *ExperimentalPostingReadState, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
         const directory = (try self.resolveLeafScanDirectory(posting_id, reason)) orelse return null;
-        const view = (try directory.get(posting_id)) orelse {
+        const view = (try PostingValueReadLease.view(self.alloc, slot, directory, posting_id)) orelse {
             reason.* = .no_row;
             return null;
         };
@@ -3389,6 +3414,8 @@ const ExperimentalPostingReadState = struct {
             else => {},
         };
 
+        var local_lease: PostingLeaseSlot = null;
+        defer if (local_lease) |held| held.release(held.ptr);
         // Full native checkpoints keep non-root quantized payloads only in
         // their compact mmap directory. Replacement patches remain encoded
         // against the logical protobuf value, so reconstruct that value only
@@ -3397,7 +3424,7 @@ const ExperimentalPostingReadState = struct {
         // pay this serialization cost.
         if (kind == .quantized_checkpoint) {
             if (self.quantized_directory) |*directory| {
-                if (try directory.get(posting_id)) |view| {
+                if (try PostingValueReadLease.view(alloc, &local_lease, directory, posting_id)) |view| {
                     var canonical = try view.canonical(alloc);
                     defer canonical.deinit(alloc);
                     const encoded = try canonical.value.encode(alloc);
@@ -4475,12 +4502,12 @@ const ExperimentalPostingReadGeneration = struct {
         return error.Corrupted;
     }
 
-    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64) !?vectorindex_quantized_directory.View {
+    fn quantizedViewIfUnmodified(self: *ExperimentalPostingReadGeneration, posting_id: u64, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
         const key = experimentalPostingValueKey(posting_id, .quantized_checkpoint);
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
             if (current.values.contains(key)) return null;
-            if (current.root) |state| return try state.quantizedViewIfUnmodified(posting_id);
+            if (current.root) |state| return try state.quantizedViewIfUnmodified(posting_id, slot);
         }
         return error.Corrupted;
     }
@@ -4501,13 +4528,17 @@ const ExperimentalPostingReadGeneration = struct {
     }
 
     fn leafScanViewDiagnosed(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss) !?vectorindex_quantized_directory.View {
+        return self.leafScanViewScoped(posting_id, reason, null);
+    }
+
+    fn leafScanViewScoped(self: *ExperimentalPostingReadGeneration, posting_id: u64, reason: *vectorindex_search_types.NativeLeafMiss, slot: ?*PostingLeaseSlot) !?vectorindex_quantized_directory.View {
         if (!try self.leafScanEntryUnmodified(posting_id)) {
             reason.* = .overlay;
             return null;
         }
         var generation: ?*ExperimentalPostingReadGeneration = self;
         while (generation) |current| : (generation = current.parent) {
-            if (current.root) |state| return try state.leafScanViewDiagnosed(posting_id, reason);
+            if (current.root) |state| return try state.leafScanViewScoped(posting_id, reason, slot);
         }
         return error.Corrupted;
     }
@@ -9052,6 +9083,12 @@ pub const HBCIndex = struct {
         return generation.covered_source_sequence.load(.acquire);
     }
 
+    fn postingLeaseSlot(self: *HBCIndex, txn: anytype) *PostingLeaseSlot {
+        const Txn = comptime txnLikeChild(@TypeOf(txn));
+        if (comptime @hasField(Txn, "value_lease")) return &@constCast(txn).value_lease;
+        return &self.experimental_posting_mutation_value_lease;
+    }
+
     fn experimentalPostingGenerationFromTxn(txn: anytype) ?*ExperimentalPostingReadGeneration {
         const Txn = comptime txnLikeChild(@TypeOf(txn));
         if (comptime !@hasField(Txn, "read_lease")) return null;
@@ -12094,6 +12131,8 @@ pub const HBCIndex = struct {
 
         node_id = 1;
         while (node_id <= metadata.node_count) : (node_id = std.math.add(u64, node_id, 1) catch break) {
+            var leaf_lease: PostingLeaseSlot = null;
+            defer if (leaf_lease) |held| held.release(held.ptr);
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
@@ -12218,7 +12257,7 @@ pub const HBCIndex = struct {
                     leaf_projections,
                 );
                 quantized_directory_entry_written = true;
-            } else if (try generation.quantizedViewIfUnmodified(node_id)) |view| {
+            } else if (try generation.quantizedViewIfUnmodified(node_id, &leaf_lease)) |view| {
                 var canonical = try view.canonical(alloc);
                 defer canonical.deinit(alloc);
                 const borrowed_quantized = canonical.value;
@@ -12428,6 +12467,9 @@ pub const HBCIndex = struct {
         defer payload.deinit(alloc);
         var ids = changed.keyIterator();
         while (ids.next()) |id| {
+            var leaf_lease: PostingLeaseSlot = null;
+            defer if (leaf_lease) |held| held.release(held.ptr);
+            var miss: vectorindex_search_types.NativeLeafMiss = .no_row;
             try yieldExperimentalCheckpointForForeground(manager, pacing);
             if (try generation.rowView(id.*)) |_| continue;
             // A folded suffix retires its old files. Copy only a still-current
@@ -12436,7 +12478,7 @@ pub const HBCIndex = struct {
             // never certify a newer membership or payload revision.
             const retained_row = retained: {
                 if (!reuse_delta_rows) break :retained null;
-                const view = (try generation.leafScanViewIfUnmodified(id.*)) orelse break :retained null;
+                const view = (try generation.leafScanViewScoped(id.*, &miss, &leaf_lease)) orelse break :retained null;
                 const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
                 const directory = (try root.deltaScanBlockIfCurrent(id.*)) orelse break :retained null;
                 break :retained .{ .bytes = directory.reader.data, .has_projection = view.projections != null };
@@ -12471,7 +12513,7 @@ pub const HBCIndex = struct {
                 defer if (owned_quantized) |*set| set.deinit(alloc);
                 var canonical_quantized: ?vectorindex_quantized_directory.View.CanonicalRead = null;
                 defer if (canonical_quantized) |*canonical| canonical.deinit(alloc);
-                var quantized = if (try generation.quantizedViewIfUnmodified(id.*)) |view| blk: {
+                var quantized = if (try generation.quantizedViewIfUnmodified(id.*, &leaf_lease)) |view| blk: {
                     canonical_quantized = try view.canonical(alloc);
                     break :blk canonical_quantized.?.value;
                 } else blk: {
@@ -12509,7 +12551,7 @@ pub const HBCIndex = struct {
                 // An unchanged, already-current quantized row is not improved by
                 // rewriting it without the same missing projection. New/dirty
                 // rows still publish their useful quantized-only acceleration.
-                if (leaf_projections.len == 0 and (try generation.leafScanViewIfUnmodified(id.*)) != null) break :rebuild;
+                if (leaf_projections.len == 0 and (try generation.leafScanViewScoped(id.*, &miss, &leaf_lease)) != null) break :rebuild;
                 var directory = try vectorindex_quantized_directory.Writer.init(alloc, metadata.dims, metadata.metric);
                 defer directory.deinit();
                 try appendExperimentalLeafDirectory(alloc, manager, source, &directory, null, id.*, &quantized, node.ids_bytes, leaf_projections);
@@ -13397,7 +13439,9 @@ pub const HBCIndex = struct {
             null;
         var vector_directory_owned = vector_directory != null;
         errdefer if (vector_directory_owned) if (vector_directory) |*directory| directory.deinit();
-        var quantized_directory = if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
+        var quantized_directory = if (opened.store.paged_quantized)
+            opened.segments[0].quantizedDirectory()
+        else if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
         else
             null;
@@ -18788,7 +18832,7 @@ pub const HBCIndex = struct {
         {
             return null;
         }
-        const view = (try generation.quantizedViewIfUnmodified(node_id)) orelse return null;
+        const view = (try generation.quantizedViewIfUnmodified(node_id, self.postingLeaseSlot(txn))) orelse return null;
         // General node/patch consumers use canonical membership order. A
         // permuted scan row is borrowed only together with its leased IDs by
         // nativeLeafScanView; fall back to canonical reconstruction here.
@@ -18839,7 +18883,7 @@ pub const HBCIndex = struct {
                 }
             }
         }
-        if (try generation.leafScanViewDiagnosed(node_id, reason)) |view| return try self.nativeLeafScanView(view);
+        if (try generation.leafScanViewScoped(node_id, reason, self.postingLeaseSlot(txn))) |view| return try self.nativeLeafScanView(view);
         if (try generation.rowView(node_id)) |rows| return .{
             .member_ids = rows.members,
             .quantized = .{ .rabit = .{} },
@@ -18852,6 +18896,11 @@ pub const HBCIndex = struct {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        if (directory.range != null) {
+            if (directory.resolveIndex(node_id) != handle.entry_index) return error.InvalidQuantizedDirectory;
+            const view = (try PostingValueReadLease.view(self.alloc, self.postingLeaseSlot(txn), directory, node_id)) orelse return error.InvalidQuantizedDirectory;
+            return try self.nativeLeafScanView(view);
+        }
         return try self.nativeLeafScanView(try directory.getAt(handle.entry_index, node_id));
     }
 
@@ -38907,4 +38956,150 @@ test "enrolled HBC compatibility LSM replays its own encrypted log after a crash
         try std.testing.expectEqual(@as(u64, 7), near.items.items[0].vector_id);
         try std.testing.expectEqualStrings(marker, near.items.items[0].metadata.?);
     }
+}
+
+test "enrolled large quantized posting directory cold-opens and leases individual scan rows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(24));
+    owner.index_format = .paged_postings;
+    defer owner.deinit();
+    const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
+    const leaves = 144;
+    const dims = 512;
+    const count = 6000;
+    var tp: TestPath = .{};
+    const index_path = tp.init();
+    defer tp.cleanup();
+    var idx = try HBCIndex.open(a, index_path, .{ .dims = dims, .use_quantization = true });
+    defer idx.close();
+    var length: usize = 0;
+    {
+        var store = try posting_segment_store_mod.Store.openScoped(a, native.storage(), root, false, scope);
+        defer store.deinit();
+        var staged = try store.beginStagedCheckpointSegment(1);
+        defer staged.deinit();
+        var outer = vectorindex_posting_segment.StreamingWriter.init(a);
+        defer outer.deinit();
+        var metadata_buf: [IndexMetadata.encoded_size]u8 = undefined;
+        try outer.appendValueAt(staged.output(), 0, .index_metadata, 1, idx.metadata.encode(&metadata_buf));
+        try outer.alignForValue(staged.output(), .quantized_directory);
+        var nested = try vectorindex_quantized_directory.StreamingWriter.init(a, staged.output(), dims, idx.metadata.metric);
+        defer nested.deinit();
+        var centroid: [dims]f32 = @splat(0.125);
+        const codes = try a.alloc(u64, count * (dims / 64));
+        defer a.free(codes);
+        @memset(codes, 7);
+        const code_counts = try a.alloc(u32, count);
+        defer a.free(code_counts);
+        @memset(code_counts, 3);
+        const distances = try a.alloc(f32, count);
+        defer a.free(distances);
+        @memset(distances, 0.5);
+        const members = try a.alloc(u64, count);
+        defer a.free(members);
+        const set: proto.RaBitQuantizedVectorSet = .{
+            .metric = .l2_squared,
+            .centroid = &centroid,
+            .codes = .{ .count = count, .width = dims / 64, .data = codes },
+            .code_counts = code_counts,
+            .centroid_distances = distances,
+            .quantized_dot_products = distances,
+            .centroid_dot_products = distances,
+        };
+        for (1..leaves + 1) |id| {
+            for (members, 0..) |*member, row| member.* = id * count + row;
+            try nested.appendWithLeafPlanes(staged.output(), id, &set, std.mem.sliceAsBytes(members), &.{});
+        }
+        const body = try nested.finish(staged.output());
+        try outer.appendWrittenValueAt(staged.output(), 0, .quantized_directory, 1, body.offset, body.len, body.outer_checksum);
+        const finish = try outer.finish(staged.output());
+        length = staged.output().len();
+        try std.testing.expect(length > vectorindex_quantized_directory.max_query_bytes);
+        const receipt = try staged.finish(finish.admission_checksum);
+        var prepared = try store.prepareStagedCheckpoint(1, 1, receipt);
+        defer prepared.deinit();
+        try store.commitPrepared(&prepared);
+        try std.testing.expect(store.generation_retained_bytes < 16 * 1024);
+        // Oversized ordinary entries in a later delta still fail admission.
+        var delta = try store.beginStagedCheckpointSegment(2);
+        defer delta.deinit();
+        var delta_index = vectorindex_posting_segment.StreamingWriter.init(a);
+        defer delta_index.deinit();
+        const chunk = try a.alloc(u8, 1024 * 1024);
+        defer a.free(chunk);
+        @memset(chunk, 23);
+        for (0..64) |id| try delta_index.appendValueAt(delta.output(), id, .base, 2, chunk);
+        const delta_end = try delta_index.finish(delta.output());
+        const delta_receipt = try delta.finish(delta_end.admission_checksum);
+        try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, store.openStagedReadersReusing(a, delta_receipt, 2, .delta, &.{}));
+        try std.testing.expectEqual(@as(u64, 1), store.checkpoint.?.segment_generation);
+    }
+    const start = std.Io.Clock.awake.now(io).nanoseconds;
+    const opened = try posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, scope);
+    const charged = opened.store.generation_retained_bytes;
+    const state = try idx.loadExperimentalPostingStateFromOpened(opened, 1);
+    const generation = try ExperimentalPostingReadGeneration.createRoot(a, state);
+    idx.installExperimentalPostingReadGeneration(generation);
+    const activated = std.Io.Clock.awake.now(io).nanoseconds;
+    const range = state.quantized_directory.?.range.?;
+    var edge: [1]u8 = undefined;
+    try std.testing.expectError(error.CorruptedPostingSegment, range.readInto(range.len, &edge));
+    try std.testing.expectError(error.QuantizedEntryRequiresLease, state.segments[0].getNestedContainer(0, .quantized_directory));
+    {
+        var txn = try idx.beginRuntimeSearchTxnForCoverage(false);
+        defer txn.abort();
+        const handle = (try generation.resolveLeafScanHandle(37)).?;
+        const first = (try idx.loadNativeLeafScanViewFromHandle(&txn, 37, handle)).?;
+        const cold = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectEqual(@as(u64, 37 * count), first.member_ids[0]);
+        const lease: *PostingValueReadLease = @ptrCast(@alignCast(txn.value_lease.?.ptr));
+        const one = lease.quantized.resident_bytes;
+        try std.testing.expect(one < 1024 * 1024);
+        for (0..100) |_| {
+            const warm = (try idx.loadNativeLeafScanViewFromHandle(&txn, 37, handle)).?;
+            try std.testing.expectEqual(first.member_ids.ptr, warm.member_ids.ptr);
+        }
+        const warmed = std.Io.Clock.awake.now(io).nanoseconds;
+        try std.testing.expectEqual(one, lease.quantized.resident_bytes);
+        try std.testing.expectError(error.InvalidQuantizedDirectory, idx.loadNativeLeafScanViewFromHandle(&txn, 38, handle));
+        var other = try idx.beginRuntimeSearchTxnForCoverage(false);
+        defer other.abort();
+        const late = (try idx.loadNativeLeafScanView(&other, leaves)).?;
+        try std.testing.expectEqual(@as(u64, leaves * count), late.member_ids[0]);
+        try std.testing.expectEqual(@as(u64, 37 * count), first.member_ids[0]);
+        // The borrow contract keeps earlier rows stable up to the query budget.
+        var hits: usize = 0;
+        for (1..leaves + 1) |id| {
+            _ = idx.loadNativeLeafScanView(&txn, id) catch |err| {
+                try std.testing.expectEqual(error.ResourceBudgetExceeded, err);
+                break;
+            };
+            hits += 1;
+        }
+        try std.testing.expect(hits > 100 and hits < leaves);
+        try std.testing.expect(lease.quantized.resident_bytes <= vectorindex_quantized_directory.max_query_bytes);
+        try std.testing.expectEqual(@as(u64, 37 * count), first.member_ids[0]);
+        if (@import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE")) std.debug.print("encrypted posting bytes={} retained={} query={} activation_ns={} first_ns={} warm_ns={}\n", .{ length, charged, one, activated - start, cold - activated, @divTrunc(warmed - cold, 100) });
+    }
+    // A fresh query authenticates the on-disk page again. Earlier successful
+    // rows and another leaf's intact ciphertext cannot bless a changed leaf.
+    const file = try tmp.dir.openFile(io, "segment-1.afps", .{ .mode = .read_write });
+    defer file.close(io);
+    var changed: [1]u8 = undefined;
+    const position = 128 * 1024;
+    try std.testing.expectEqual(@as(usize, 1), try file.readPositionalAll(io, &changed, position));
+    changed[0] ^= 1;
+    try file.writePositionalAll(io, &changed, position);
+    try file.sync(io);
+    var txn = try idx.beginRuntimeSearchTxnForCoverage(false);
+    defer txn.abort();
+    try std.testing.expectError(error.AuthenticationFailed, idx.loadNativeLeafScanView(&txn, 1));
+    try std.testing.expectEqual(@as(u64, 37 * count), (try idx.loadNativeLeafScanView(&txn, 37)).?.member_ids[0]);
 }

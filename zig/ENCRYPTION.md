@@ -768,13 +768,30 @@ shard, offset and captured length before sorting.
 Fresh HBC indexes encrypt immutable base and delta posting segments (`.afps`)
 under per-index keys. Checkpoint builders patch and checksum an encrypted
 scratch file before publishing immutable authenticated pages. A cold reader
-retains the fixed entry directory and decrypts individual posting values when
-a query or maintenance operation requests them. The returned values stay
-valid until the last generation lease releases them. The current publication
-bound is 64 MiB of serialized posting data across the base and all live
-deltas. A checkpoint above that bound returns
-`ProtectedPostingGenerationTooLarge` before replacing `CURRENT`. Larger
-generations need query-scoped reads for the nested posting directories.
+retains the fixed entry directory. For a freshly enrolled directory (v13),
+the base quantized posting directory authenticates its compact index at open.
+A query reads only the leaves it selects and verifies their membership,
+quantized values and projection checksums. It can reuse those rows until the
+transaction ends, when the owner clears their plaintext. Each transaction
+has a 64 MiB limit for its quantized rows and lookup table. Checkpoint
+maintenance releases each leaf before advancing.
+
+On 64-bit systems, an encrypted HBC base segment can span up to 4 GiB.
+Publication checks a separate 64 MiB aggregate limit for retained posting
+indexes, other base values and live deltas before replacing `CURRENT`.
+The nested vector metadata directory and row chunk values still count toward
+this limit. Formats v9 through v12 retain their 64 MiB serialized generation
+limit. An encrypted logical restore into a fresh owner adopts v13.
+
+In three arm64 macOS debug runs, a 72.8 MiB checkpoint with 144 quantized
+leaves and 864,000 membership entries took a median 6.89 ms to cold-open
+and activate. The first 6,000-member leaf took 21.6 ms to select and verify.
+Repeated same-transaction handle lookups averaged 0.66 µs at the median.
+The posting generation charged 9,024 bytes for its retained indexes and
+metadata, and one selected leaf occupied 530,228 bytes in the query. These
+measurements used a warm filesystem cache and fresh processes.
+[Native HBC qualification](pkg/antfly-embedded/src/storage/hbc_adapter.zig)
+
 New directory owners also protect active and sealed HBC posting WALs
 (`.afpw`) and the posting checkpoint (`CURRENT`). Each 64 KiB frame
 authenticates its index, WAL generation and logical offset. The `AUTHORITY`
