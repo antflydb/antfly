@@ -189,6 +189,9 @@ def _luks_disk(name):
             "open",
             "--type",
             "luks2",
+            # Keep this disposable key in the dm-crypt target. A container
+            # can own its mapping without access to kernel keyring syscalls.
+            "--disable-keyring",
             "--key-file",
             "-",
             image,

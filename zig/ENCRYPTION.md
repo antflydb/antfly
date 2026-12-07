@@ -273,7 +273,12 @@ the disk was offline. The macOS arm64 run passed in 69 seconds with the
 Raft bootstrap fix in `70d72bb3c5`. Fixture tests also exercised a live APFS
 detach and reopen after writing a sentinel. Injected failures covered the
 Linux setup and cleanup paths, wrong-key result handling, and rejection of
-unrelated mappings. The LUKS2 recovery drills still need a live Linux run.
+unrelated mappings. All 12 fixture tests passed on ARM64 LinuxKit 7.0.14.
+The live LUKS2 case verified wrong-key refusal, wrote an ext4 sentinel,
+detached and reopened the mapping, read the sentinel, and removed the mount
+and image. The test keeps the disposable volume key in the dm-crypt target
+so containers can run it with kernel keyring syscalls restricted. Linux
+replacement-cluster and database recovery are separate qualification steps.
 
 ### Using an AWS KMS wrapping key
 
