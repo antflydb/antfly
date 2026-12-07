@@ -82,8 +82,26 @@ fn applyRunPartition(key: []const u8) []const u8 {
     return key[0 .. second + 1];
 }
 
+/// Stable physical-node identity and wrapping provider selected by trusted
+/// host configuration. The provider and I/O implementation outlive the store.
+pub const ManagedApplyKeys = struct {
+    node_scope: [16]u8,
+    io: std.Io,
+    provider: @import("antfly_local_sources").common_secret_record.KeyProvider,
+
+    fn directory(self: @This(), alloc: std.mem.Allocator, group: ?u64) !lsm_backend.DirectoryKey {
+        if (std.mem.allEqual(u8, &self.node_scope, 0)) return error.InvalidManagedApplyIdentity;
+        const owner = if (group) |id|
+            try std.fmt.allocPrint(alloc, "antfly/data-raft/apply/v1/{x}/group-{d}", .{ &self.node_scope, id })
+        else
+            try std.fmt.allocPrint(alloc, "antfly/data-raft/apply/v1/{x}/root", .{&self.node_scope});
+        return .{ .io = self.io, .provider = self.provider, .owner = owner };
+    }
+};
+
 pub const RaftApplyStoreConfig = struct {
     root_dir: []const u8,
+    managed_keys: ?ManagedApplyKeys = null,
     /// Trusted host construction only: a native document delegate must apply
     /// source controls before the shared Raft applied watermark can advance.
     native_source_delegate: bool = false,
@@ -107,6 +125,8 @@ pub const RaftApplyStore = struct {
     root_dir: []u8,
     path: []u8,
     groups_root: []u8,
+    managed_keys: ?ManagedApplyKeys,
+    root_key_owner: ?[]const u8,
     no_sync: bool,
     native_source_delegate: bool,
     read_only: bool,
@@ -136,21 +156,16 @@ pub const RaftApplyStore = struct {
     const GroupStore = struct {
         alloc: std.mem.Allocator,
         path: []u8,
+        key_owner: ?[]const u8,
         backend: lsm_backend.BackendHandle,
         store: docstore.DocStore,
         owner_reservation: ?resource_manager_mod.Reservation = null,
         last_access: u64,
 
-        fn open(
-            alloc: std.mem.Allocator,
-            path: []const u8,
-            no_sync: bool,
-            read_only: bool,
-            resource_manager: ?*resource_manager_mod.ResourceManager,
-            runtime: ?*background_runtime.BackendRuntime,
-            last_access: u64,
-        ) !*GroupStore {
-            var owner_reservation = if (resource_manager) |manager|
+        fn open(parent: *RaftApplyStore, group_id: u64, path: []const u8, read_only: bool) !*GroupStore {
+            const alloc = parent.alloc;
+            const last_access = parent.nextGroupStoreAccess();
+            var owner_reservation = if (parent.resource_manager) |manager|
                 try manager.reserve(.lsm_in_memory_state, group_store_owner_accounting_bytes)
             else
                 null;
@@ -159,13 +174,16 @@ pub const RaftApplyStore = struct {
             errdefer alloc.destroy(owned);
             const owned_path = try alloc.dupe(u8, path);
             errdefer alloc.free(owned_path);
-            const executor: ?lsm_backend.BackgroundExecutor = if (runtime) |shared|
+            const executor: ?lsm_backend.BackgroundExecutor = if (parent.backend_runtime) |shared|
                 lsm_backend.BackgroundExecutor.init(shared, try shared.allocOwnerId())
             else
                 null;
+            const managed = if (parent.managed_keys) |cfg| try cfg.directory(alloc, group_id) else null;
+            errdefer if (managed) |key| alloc.free(key.owner);
             var backend = try lsm_backend.BackendHandle.open(alloc, path, .{
+                .directory_key = managed,
                 .backend = .{
-                    .durability = if (no_sync) .none else .full,
+                    .durability = if (parent.no_sync) .none else .full,
                     .read_only = read_only,
                     .create_if_missing = !read_only,
                 },
@@ -189,7 +207,7 @@ pub const RaftApplyStore = struct {
                 .wal_hard_limit_bytes = 512 * 1024 * 1024,
                 .foreground_soft_wal_checkpoint = true,
                 .background_executor = if (executor) |*value| value else null,
-                .resource_manager = resource_manager,
+                .resource_manager = parent.resource_manager,
             });
             errdefer backend.close();
             var runtime_store = try backend.backend.runtimeStore(alloc, .{ .name = "data-apply-group" });
@@ -197,6 +215,7 @@ pub const RaftApplyStore = struct {
             owned.* = .{
                 .alloc = alloc,
                 .path = owned_path,
+                .key_owner = if (managed) |key| key.owner else null,
                 .backend = backend,
                 .store = try docstore.DocStore.openRuntime(alloc, runtime_store),
                 .owner_reservation = owner_reservation,
@@ -210,6 +229,7 @@ pub const RaftApplyStore = struct {
             const alloc = self.alloc;
             self.store.close();
             self.backend.close();
+            if (self.key_owner) |owner| alloc.free(owner);
             if (self.owner_reservation) |*reservation| reservation.release();
             alloc.free(self.path);
             alloc.destroy(self);
@@ -240,11 +260,25 @@ pub const RaftApplyStore = struct {
         errdefer alloc.free(groups_root);
         if (!cfg.read_only) try fs_paths.createDirPathPortable(io, groups_root);
 
+        const managed = if (cfg.managed_keys) |keys| try keys.directory(alloc, null) else null;
+        errdefer if (managed) |key| alloc.free(key.owner);
+        // An existing set of groups must retain its original sentinel. In
+        // particular, a missing sentinel envelope does not enroll a new key
+        // over historical plaintext groups or an incompletely restored root.
+        const create_root = create: {
+            if (cfg.read_only) break :create false;
+            if (managed == null) break :create true;
+            const groups = try std.Io.Dir.cwd().openDir(io, groups_root, .{ .iterate = true });
+            defer groups.close(io);
+            var entries = groups.iterate();
+            break :create try entries.next(io) == null;
+        };
         var backend = try lsm_backend.BackendHandle.open(alloc, path, .{
+            .directory_key = managed,
             .backend = .{
                 .durability = if (cfg.no_sync) .none else .full,
                 .read_only = cfg.read_only,
-                .create_if_missing = !cfg.read_only,
+                .create_if_missing = create_root,
             },
             .flush_threshold = 1,
         });
@@ -264,6 +298,8 @@ pub const RaftApplyStore = struct {
             .root_dir = root_dir,
             .path = path,
             .groups_root = groups_root,
+            .managed_keys = cfg.managed_keys,
+            .root_key_owner = if (managed) |key| key.owner else null,
             .no_sync = cfg.no_sync,
             .native_source_delegate = cfg.native_source_delegate,
             .read_only = cfg.read_only,
@@ -470,6 +506,7 @@ pub const RaftApplyStore = struct {
             shard.mutex.unlock(io);
         }
         self.backend.close();
+        if (self.root_key_owner) |owner| self.alloc.free(owner);
         self.alloc.free(self.groups_root);
         self.alloc.free(self.path);
         self.alloc.free(self.root_dir);
@@ -551,15 +588,7 @@ pub const RaftApplyStore = struct {
             while (shard.stores.count() >= self.max_cached_group_stores_per_shard) {
                 if (!self.evictOldestGroupStoreLocked(shard, null)) return error.ApplyStoreOwnerCachePinned;
             }
-            const store = GroupStore.open(
-                self.alloc,
-                path,
-                self.no_sync,
-                self.read_only,
-                self.resource_manager,
-                self.backend_runtime,
-                self.nextGroupStoreAccess(),
-            ) catch |err| switch (err) {
+            const store = GroupStore.open(self, group_id, path, self.read_only) catch |err| switch (err) {
                 error.ResourceBudgetExceeded => {
                     if (self.evictOldestGroupStoreLocked(shard, null)) continue;
                     return err;
@@ -846,15 +875,7 @@ pub const RaftApplyStore = struct {
         var staged = try preparation.beginStaging();
         defer staged.deinit();
         {
-            const candidate = try GroupStore.open(
-                self.alloc,
-                staged.path(),
-                self.no_sync,
-                false,
-                self.resource_manager,
-                self.backend_runtime,
-                self.nextGroupStoreAccess(),
-            );
+            const candidate = try GroupStore.open(self, group_id, staged.path(), false);
             defer candidate.close();
             const metadata_writes = [_]docstore.KVPair{
                 .{ .key = key, .value = value },
@@ -1562,6 +1583,8 @@ pub const RaftApplyStore = struct {
 
     fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        // The legacy caller may persist these logical bytes as a Raft payload.
+        if (self.managed_keys != null) return error.ManagedApplySnapshotProtectionRequired;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1713,6 +1736,9 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn prepareSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
+        // A native primary may already be encrypted, while the projection
+        // prefix still contains user data and is written to snapshot-spool.
+        if (self.managed_keys != null) return error.ManagedApplySnapshotProtectionRequired;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -2997,6 +3023,126 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const receiver_membership = try store.observeMergeMembership(alloc, group);
     try std.testing.expectEqual(@as(u64, 18), receiver_membership.applied_index);
     try std.testing.expectEqual(@as(u64, 120), receiver_membership.receiver.?.transition_id);
+}
+
+test "data raft apply store managed keys protect groups replay and staged installs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const cfg: RaftApplyStoreConfig = .{
+        .root_dir = root,
+        .io = io,
+        .managed_keys = .{ .node_scope = @splat(0x37), .io = io, .provider = ring.provider() },
+        .max_cached_group_stores_per_shard = 1,
+    };
+    const marker = "apply-private-value-8162";
+    const encoded = try raft_state_machine.encodeCommittedEntries(a, &.{.{
+        .term = 2,
+        .index = 14,
+        .entry_type = .normal,
+        .data = @constCast("put:original=" ++ marker),
+    }});
+    defer a.free(encoded);
+    var previous: [16]u8 = undefined;
+    {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        for ([_]u64{ 31, 95 }) |id| {
+            try store.snapshotBuilder().applyBatch(.{ .group_id = id, .commit_index = 14, .entries_bytes = encoded });
+            const group = store.batchShard(id).stores.get(id).?;
+            const scope = group.backend.backend.options.wal_protection.?.scope_id;
+            if (id == 31) {
+                previous = scope;
+            } else try std.testing.expect(!std.mem.eql(u8, &scope, &previous));
+            try std.testing.expect(!std.mem.eql(u8, &scope, &store.backend.backend.options.wal_protection.?.scope_id));
+            const wal_path = try std.fs.path.join(a, &.{ group.path, "wal", "00000000000000000001.log" });
+            defer a.free(wal_path);
+            const wal_bytes = try std.Io.Dir.cwd().readFileAlloc(io, wal_path, a, .limited(1 << 20));
+            defer a.free(wal_bytes);
+            try std.testing.expect(wal_bytes.len > 60);
+            try std.testing.expect(std.mem.indexOf(u8, wal_bytes, marker) == null);
+            var cut = try group.backend.backend.pinNativeCheckpoint();
+            defer cut.deinit();
+            try std.testing.expectEqual(@as(u32, 5), cut.artifactVersion());
+            try std.testing.expect(cut.run_paths.len > 0);
+            for (cut.run_paths) |run| {
+                const bytes = try std.Io.Dir.cwd().readFileAlloc(io, run, a, .limited(1 << 20));
+                defer a.free(bytes);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+            }
+        }
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, store.prepareSnapshotHandle(31, 14));
+        try std.testing.expectError(error.ManagedApplySnapshotProtectionRequired, store.snapshotBuilder().buildSnapshot(a, 31));
+        const spool = try tmp.dir.openDir(io, "snapshot-spool", .{ .iterate = true });
+        defer spool.close(io);
+        var files = spool.iterate();
+        try std.testing.expect((try files.next(io)) == null);
+        // A mounted group keeps its data key across writes, including when a
+        // fresh KMS/keyring request would fail.
+        try tmp.dir.rename("keys.json", tmp.dir, "offline.json", io);
+        const suffix = try raft_state_machine.encodeCommittedEntries(a, &.{.{
+            .term = 2,
+            .index = 15,
+            .entry_type = .normal,
+            .data = @constCast("put:next=durable"),
+        }});
+        defer a.free(suffix);
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 95, .commit_index = 15, .entries_bytes = suffix });
+        try tmp.dir.rename("offline.json", tmp.dir, "keys.json", io);
+        try std.testing.expectEqual(@as(u64, 14), (try store.latestBatch(31)).?.commit_index);
+    }
+    try std.testing.expectError(error.LsmDirectoryKeyRequired, RaftApplyStore.init(a, .{ .root_dir = root, .io = io }));
+    var different = cfg;
+    different.managed_keys.?.node_scope[0] ^= 1;
+    try std.testing.expectError(error.CorruptInput, RaftApplyStore.init(a, different));
+
+    const source_root = try std.fs.path.join(a, &.{ root, "source" });
+    defer a.free(source_root);
+    const snapshot = snapshot: {
+        var source = try RaftApplyStore.init(a, .{ .root_dir = source_root });
+        defer source.deinit();
+        try std.testing.expect(try source.seedGroupSnapshotIfAbsent(a, 31, 1, .{ .start = "d:", .end = "e:" }, &.{.{ .key = "d:a", .value = marker }}));
+        break :snapshot try source.snapshotBuilder().buildSnapshot(a, 31);
+    };
+    defer a.free(snapshot);
+    var legacy_cfg = cfg;
+    legacy_cfg.root_dir = source_root;
+    try std.testing.expectError(error.LsmDirectoryKeyMissing, RaftApplyStore.init(a, legacy_cfg));
+    {
+        var store = try RaftApplyStore.init(a, cfg);
+        defer store.deinit();
+        try store.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = 14, .entries_bytes = encoded });
+        try store.installSnapshot(a, 31, 50, snapshot);
+        try std.testing.expectEqual(@as(u64, 15), (try store.latestBatch(95)).?.commit_index);
+    }
+    var read = cfg;
+    read.read_only = true;
+    {
+        var store = try RaftApplyStore.init(a, read);
+        defer store.deinit();
+        const data = try store.groupState(a, 31);
+        defer shard_state_store.freeGroupStateEntries(a, data);
+        try std.testing.expectEqual(@as(usize, 1), data.len);
+        try std.testing.expectEqualStrings(marker, data[0].value);
+        const installed = store.batchShard(31).stores.get(31).?;
+        try std.testing.expect(!std.mem.eql(u8, &previous, &installed.backend.backend.options.wal_protection.?.scope_id));
+        try std.testing.expectEqual(@as(u64, 50), (try store.latestBatch(31)).?.commit_index);
+    }
+    const swapped = try tmp.dir.readFileAlloc(io, "data-apply-groups/group-95/directory.key", a, .limited(1 << 20));
+    defer a.free(swapped);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data-apply-groups/group-31/directory.key", .data = swapped });
+    var store = try RaftApplyStore.init(a, read);
+    defer store.deinit();
+    try std.testing.expectError(error.CorruptInput, store.latestBatch(31));
 }
 
 test "data raft apply store persists batches across reopen" {
