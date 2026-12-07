@@ -622,6 +622,177 @@ def reject_start(peer, mode, error, *extra, voter=None):
         raise AssertionError(f"{mode} expected {error}: {result.stderr!r}")
 
 
+def exercise_host_placement(binary, directory):
+    root = directory / "host-placement"
+    root.mkdir()
+    expected_id = "1" * 32
+    foreign_id = "2" * 32
+
+    def command(path, role, incarnation=expected_id, metadata=41, group=901, cut=None):
+        args = [binary, "placement", path, role, str(metadata), str(group), incarnation]
+        return args + ([cut] if cut else [])
+
+    def check(path, role, result, **kwargs):
+        done = subprocess.run(
+            command(path, role, **kwargs),
+            input=b"go\n",
+            capture_output=True,
+            timeout=20,
+            check=True,
+        )
+        expect(done.stdout.splitlines(), [b"ready", result.encode()])
+
+    def line(proc):
+        if not select.select([proc.stdout], [], [], 20)[0]:
+            raise AssertionError("placement process timed out")
+        return proc.stdout.readline().decode().strip()
+
+    def start(*args, **kwargs):
+        return subprocess.Popen(
+            command(*args, **kwargs),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        )
+
+    for cut in ("prepared", "published"):
+        path = root / cut
+        path.mkdir()
+        proc = start(path, "provision", cut=cut)
+        try:
+            expect(line(proc), "ready")
+            proc.stdin.write(b"go\n")
+            expect(line(proc), f"cut {cut}")
+        finally:
+            proc.kill()
+            proc.communicate(timeout=10)
+        expect(proc.returncode, -signal.SIGKILL)
+        if cut == "prepared":
+            check(path, "recover", "error MissingAgentPlacement")
+            (candidate,) = path.glob(".antfly-agent-setup-*")
+            unrelated = candidate / "retained-data"
+            unrelated.write_bytes(b"keep")
+            check(path, "provision", "error AgentPlacementStorageOccupied")
+            expect((path / "replicas").exists(), False)
+            expect(unrelated.read_bytes(), b"keep")
+            unrelated.unlink()
+            check(path, "provision", "ok")
+            # A retry completes the interrupted candidate in place.
+            expect(list(path.glob(".antfly-agent-setup-*")), [])
+        check(path, "recover", "ok")
+        check(path, "provision", "ok")
+        check(path, "raft", "error AgentPlacementMismatch")
+        for role in ("recover", "provision"):
+            for changed in (
+                dict(incarnation=foreign_id),
+                dict(metadata=42),
+                dict(group=902),
+            ):
+                check(path, role, "error AgentPlacementMismatch", **changed)
+        (seal,) = (path / "replicas" / "antfly-agent-placement").iterdir()
+        seal.write_bytes(b"damaged")
+        check(path, "recover", "error InvalidAgentPlacement")
+        seal.unlink()
+        check(path, "raft", "error AgentPlacementMismatch")
+        check(path, "recover", "error InvalidAgentPlacement")
+        check(path, "provision", "error InvalidAgentPlacement")
+
+    for existing in ("legacy", "empty", "catalog", "snapshots"):
+        path = root / existing
+        path.mkdir()
+        if existing in ("legacy", "empty"):
+            (path / "replicas").mkdir()
+            if existing == "legacy":
+                (path / "replicas" / "retained-history").write_bytes(b"raft")
+            check(path, "raft", "ok")
+            check(path, "provision", "error MissingAgentPlacement")
+        else:
+            if existing == "catalog":
+                (path / "catalog").write_bytes(b"retained-catalog")
+            else:
+                (path / "snapshots").mkdir()
+                (path / "snapshots" / "checkpoint").write_bytes(b"raft-cut")
+            check(path, "provision", "error AgentPlacementStorageOccupied")
+            expect((path / "replicas").exists(), False)
+
+    # Hold a contender immediately before the no-replace rename. Another
+    # host starts serving first; resuming the stale installer must preserve
+    # the published root and its data, even when both shared a staging path.
+    for winner in ("raft", "same", "foreign"):
+        path = root / f"delayed-{winner}"
+        path.mkdir()
+        paused = start(path, "provision", cut="prepared")
+        try:
+            expect(line(paused), "ready")
+            paused.stdin.write(b"go\n")
+            expect(line(paused), "cut prepared")
+            role = "raft" if winner == "raft" else "provision"
+            ident = foreign_id if winner == "foreign" else expected_id
+            check(path, role, "ok", incarnation=ident)
+            row = path / "replicas" / "serving-data"
+            row.write_bytes(b"live")
+            paused.stdin.write(b"resume\n")
+            expected = {
+                "raft": "error MissingAgentPlacement",
+                "same": "ok",
+                "foreign": "error AgentPlacementMismatch",
+            }
+            expect(line(paused), expected[winner])
+            expect(paused.wait(timeout=10), 0)
+            expect(row.read_bytes(), b"live")
+            check(
+                path, "raft" if winner == "raft" else "recover", "ok", incarnation=ident
+            )
+        finally:
+            paused.kill()
+            paused.communicate(timeout=10)
+
+    # Release live contenders only after each has opened its input pipe.
+    for trial, roles in enumerate(
+        (("provision", "provision"), ("provision", "foreign"), ("raft", "provision"))
+    ):
+        path = root / f"race-{trial}"
+        path.mkdir()
+        children = []
+        try:
+            for role in roles:
+                args = (
+                    ("provision", foreign_id)
+                    if role == "foreign"
+                    else (role, expected_id)
+                )
+                children.append(start(path, *args))
+            for child in children:
+                expect(line(child), "ready")
+            for child in children:
+                child.stdin.write(b"go\n")
+            results = [line(child) for child in children]
+            for child in children:
+                expect(child.wait(timeout=10), 0)
+            expect(results.count("ok"), 2 if roles[0] == roles[1] else 1)
+            winner = roles[results.index("ok")]
+            check(
+                path,
+                "raft",
+                "ok" if winner == "raft" else "error AgentPlacementMismatch",
+            )
+            for ident in (expected_id, foreign_id):
+                wanted = (
+                    "error MissingAgentPlacement"
+                    if winner == "raft"
+                    else (
+                        "ok"
+                        if (ident == foreign_id) == (winner == "foreign")
+                        else "error AgentPlacementMismatch"
+                    )
+                )
+                check(path, "recover", wanted, incarnation=ident)
+        finally:
+            for child in children:
+                child.kill()
+                child.communicate(timeout=10)
+
+
 def exercise_metadata_voters(binary, directory):
     root = directory / "metadata-voters"
     root.mkdir()
@@ -1412,10 +1583,11 @@ if __name__ == "__main__":
         exercise_followers(binary, directory)
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
+        exercise_host_placement(binary, directory)
         exercise_metadata_voters(binary, directory)
         exercise_routed_table(binary, directory)
         exercise_table_reads(binary, directory)
         exercise_cross_shard(binary, directory)
     print(
-        "Process recovery passed at metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
+        "Process recovery passed at metadata host placement, metadata and table voter enrollment, fenced metadata publication, vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
     )

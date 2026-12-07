@@ -456,10 +456,54 @@ const ParticipantIngress = struct {
     }
 };
 
+fn placementCommand(io: std.Io, args: *std.process.Args.Iterator) !void {
+    const placement = antfly.metadata.agent_placement;
+    const root = args.next() orelse return error.MissingRoot;
+    const role = args.next() orelse return error.MissingMode;
+    const metadata_group = try std.fmt.parseInt(u64, args.next() orelse return error.MissingGroup, 10);
+    const group = try std.fmt.parseInt(u64, args.next() orelse return error.MissingGroup, 10);
+    const id = args.next() orelse return error.MissingIncarnation;
+    if (id.len != 32) return error.InvalidIncarnation;
+    const mode = std.meta.stringToEnum(placement.Mode, role) orelse if (std.mem.eql(u8, role, "raft")) placement.Mode.recover else return error.InvalidMode;
+    const Gate = struct {
+        stop: ?placement.Cut,
+        in: *std.Io.Reader,
+        out: *std.Io.Writer,
+        pub fn hit(self: *@This(), cut: placement.Cut) !void {
+            if (self.stop != cut) return;
+            try self.out.print("cut {s}\n", .{@tagName(cut)});
+            try self.out.flush();
+            _ = try self.in.takeDelimiter('\n') orelse return error.EndOfStream;
+        }
+    };
+    var input_buffer: [64]u8 = undefined;
+    var output_buffer: [256]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(io, &input_buffer);
+    var output = std.Io.File.stdout().writerStreaming(io, &output_buffer);
+    var gate = Gate{ .stop = if (args.next()) |name| std.meta.stringToEnum(placement.Cut, name) orelse return error.InvalidCut else null, .in = &input.interface, .out = &output.interface };
+    try gate.out.writeAll("ready\n");
+    try gate.out.flush();
+    _ = try gate.in.takeDelimiter('\n') orelse return error.EndOfStream;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const paths = placement.Paths{
+        .root = try std.fs.path.join(scratch, &.{ root, "replicas" }),
+        .catalog = try std.fs.path.join(scratch, &.{ root, "catalog" }),
+        .snapshots = try std.fs.path.join(scratch, &.{ root, "snapshots" }),
+    };
+    if (placement.openObserved(scratch, io, paths, metadata_group, if (std.mem.eql(u8, role, "raft")) null else placement.Scope{ .group = group, .incarnation = id[0..32].* }, mode, &gate)) |_| {
+        try gate.out.writeAll("ok\n");
+    } else |err| try gate.out.print("error {s}\n", .{@errorName(err)});
+    try gate.out.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.skip();
-    const node = try std.fmt.parseInt(usize, args.next() orelse return error.MissingNode, 10);
+    const first = args.next() orelse return error.MissingNode;
+    if (std.mem.eql(u8, first, "placement")) return placementCommand(init.io, &args);
+    const node = try std.fmt.parseInt(usize, first, 10);
     if (node >= members.len) return error.UnknownVoter;
     const mode = std.meta.stringToEnum(Mode, args.next() orelse return error.MissingMode) orelse return error.InvalidMode;
     const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);

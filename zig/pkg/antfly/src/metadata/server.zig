@@ -65,7 +65,7 @@ pub const MetadataServerConfig = struct {
 pub const MetadataServerDeps = struct {
     /// Optional, separately provisioned group for a fresh agent job namespace.
     /// The caller mounts all voting peers and outlives the public server.
-    agent_job_group: ?@import("job_state.zig").FencedAgentGroup = null,
+    agent_job_group: ?@import("agent_placement.zig").Mount = null,
     /// When online merge is available, an injected request executor
     /// must honor the private online-I/O 32MiB response limit. The owned shared
     /// executor is configured automatically by MetadataServer.init.
@@ -181,6 +181,17 @@ pub const MetadataServer = struct {
         deps: MetadataServerDeps,
     ) !MetadataServer {
         const online_capabilities = try onlineMergeCapabilities(cfg);
+        const host = cfg.http.http.host;
+        const metadata_group = host.metadata_group_id orelse return error.MissingMetadataGroupId;
+        if (host.replica_root_dir) |root| {
+            var startup_io = std.Io.Threaded.init(alloc, .{});
+            defer startup_io.deinit();
+            try @import("agent_placement.zig").open(alloc, startup_io.io(), .{
+                .root = root,
+                .catalog = host.replica_catalog_path,
+                .snapshots = cfg.http.http.transport.snapshot.root_dir,
+            }, metadata_group, if (deps.agent_job_group) |group| try group.scope() else null, if (deps.agent_job_group) |group| group.mode else .recover);
+        } else if (deps.agent_job_group != null) return error.MissingAgentPlacement;
         const svc = try alloc.create(service.MetadataHttpService);
         errdefer alloc.destroy(svc);
         var service_cfg = cfg.service;
@@ -492,7 +503,7 @@ pub const MetadataServer = struct {
                 if (storage.connection != null and storage.bucket != null)
                     svc.installCdcLakeOwner(.{ .ptr = public_http_server, .resolve = resolveCdcLakeOptions });
             }
-            if (deps.agent_job_group) |group| try public_http_server.attachAgentJobGroup(group);
+            if (deps.agent_job_group) |group| try public_http_server.attachAgentJobGroup(group.binding);
             try public_http_server.attachReplicatedRestoreJobStore(metadataRestoreJobPersistence(svc));
             public_http_server.bindIncomingGraphRoutes(public_read_source.source());
 
@@ -2689,52 +2700,70 @@ test "QuePaxa HTTP public metadata server uses the provisioned agent group while
     defer mount.unmount() catch unreachable;
     try voter.jobs.provisionIncarnation(cfg.incarnation.?);
 
-    var server = try @import("runtime.zig").Server.init(a, .{
+    const runtime = @import("runtime.zig");
+    var host_cfg: runtime.ServerConfig = .{
         .replica_root_dir = try std.fmt.allocPrint(scratch, "{s}/raft", .{root}),
         .replica_catalog_path = try std.fmt.allocPrint(scratch, "{s}/catalog", .{root}),
         .snapshot_root_dir = try std.fmt.allocPrint(scratch, "{s}/snapshots", .{root}),
         .api_server_cfg = .{ .deployment_mode = .distributed },
-        .agent_job_group = voter.agentJobGroup(),
+        .agent_job_group = voter.metadataHostMount(.provision),
         .observe_local_replica_root = false,
-    });
-    defer server.deinit();
-    try server.start();
-    const api = server.server.owned_public_http_server.?;
-    try std.testing.expectEqual(null, server.server.svc.localMetadataLeadershipTerm());
-    try std.testing.expect(!api.agentJobDriverPermitted());
-    try std.testing.expectError(error.Conflict, api.attachAgentJobGroup(voter.agentJobGroup()));
-    const job_id = "rsj_0123456789abcdef0123456789abcdef";
-    const uri = try std.fmt.allocPrint(scratch, "{s}/db/v1/agents/research/jobs/{s}", .{ try server.adminBaseUri(scratch), job_id });
-    var absent = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
-    defer absent.deinit(a);
-    try std.testing.expectEqual(404, absent.status);
-    _ = try voter.jobs.claim(0);
-    try std.testing.expect(api.agentJobDriverPermitted());
-    _ = try api.research_job_store.create(scratch, job_id, "", "question", "{}");
-    _ = try api.retrieval_job_store.create(scratch, job_id, "", "retrieve", "{}");
-    const started = (try api.research_job_store.begin(scratch, job_id, "", std.time.ms_per_day)).?.started;
-    try std.testing.expectEqual(try voter.jobs.workAuthority().acquire(), started.lease_token.?);
-    // A restore transition on this node must not change the agent's generation.
-    try server.bootstrapLocal(server.server.svc.metadata_group_id, 1);
-    var driver = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
-    try driver.start();
-    defer driver.deinit();
-    const raft_term = server.server.svc.localMetadataLeadershipTerm() orelse return error.ElectionTimedOut;
-    try api.prepareRestoreLeadership(raft_term);
-    try std.testing.expectEqual(raft_term, api.restore_leadership_term.load(.acquire));
-    try std.testing.expect(try api.research_job_store.hasActiveLease(started, 0));
-    _ = try api.research_job_store.finish(scratch, started, .{ .state = .succeeded, .phase = "done", .request = started.request, .result = "{}" });
-    var response = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
-    defer response.deinit(a);
-    try std.testing.expectEqual(200, response.status);
-    const row = try std.json.parseFromSliceLeaky(std.json.Value, scratch, response.body, .{});
-    try std.testing.expectEqualStrings("succeeded", row.object.get("state").?.string);
-    const retrieval = (try api.loadAgentJob(.retrieval, scratch, job_id, null)).?;
-    try std.testing.expectEqualStrings("retrieve", retrieval.query);
-    try std.testing.expectEqual(.queued, retrieval.state);
-    const restore_store = server.server.svc.projectedStore() orelse return error.MissingMetadataStore;
-    for ([_][]const u8{ "documents/agents:research:" ++ job_id, "documents/agents:retrieval:" ++ job_id }) |key| {
-        try std.testing.expect((try projection.getJobState(scratch, cfg.group, key)) != null);
-        try std.testing.expectEqual(null, try restore_store.getJobState(scratch, server.server.svc.metadata_group_id, key));
+    };
+    {
+        var server = try runtime.Server.init(a, host_cfg);
+        defer server.deinit();
+        try server.start();
+        const api = server.server.owned_public_http_server.?;
+        try std.testing.expectEqual(null, server.server.svc.localMetadataLeadershipTerm());
+        try std.testing.expect(!api.agentJobDriverPermitted());
+        try std.testing.expectError(error.Conflict, api.attachAgentJobGroup(voter.agentJobGroup()));
+        const job_id = "rsj_0123456789abcdef0123456789abcdef";
+        const uri = try std.fmt.allocPrint(scratch, "{s}/db/v1/agents/research/jobs/{s}", .{ try server.adminBaseUri(scratch), job_id });
+        var absent = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
+        defer absent.deinit(a);
+        try std.testing.expectEqual(404, absent.status);
+        _ = try voter.jobs.claim(0);
+        try std.testing.expect(api.agentJobDriverPermitted());
+        _ = try api.research_job_store.create(scratch, job_id, "", "question", "{}");
+        _ = try api.retrieval_job_store.create(scratch, job_id, "", "retrieve", "{}");
+        const started = (try api.research_job_store.begin(scratch, job_id, "", std.time.ms_per_day)).?.started;
+        try std.testing.expectEqual(try voter.jobs.workAuthority().acquire(), started.lease_token.?);
+        // A restore transition on this node must not change the agent's generation.
+        try server.bootstrapLocal(server.server.svc.metadata_group_id, 1);
+        var driver = @import("../raft/runtime_loop.zig").ManagedProgressDriver.init(io, server.raftProgressSource(), 20 * std.time.ns_per_ms);
+        try driver.start();
+        defer driver.deinit();
+        const raft_term = server.server.svc.localMetadataLeadershipTerm() orelse return error.ElectionTimedOut;
+        try api.prepareRestoreLeadership(raft_term);
+        try std.testing.expectEqual(raft_term, api.restore_leadership_term.load(.acquire));
+        try std.testing.expect(try api.research_job_store.hasActiveLease(started, 0));
+        _ = try api.research_job_store.finish(scratch, started, .{ .state = .succeeded, .phase = "done", .request = started.request, .result = "{}" });
+        var response = try http.executor().execute(a, .{ .method = .GET, .uri = uri });
+        defer response.deinit(a);
+        try std.testing.expectEqual(200, response.status);
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, scratch, response.body, .{});
+        try std.testing.expectEqualStrings("succeeded", row.object.get("state").?.string);
+        const retrieval = (try api.loadAgentJob(.retrieval, scratch, job_id, null)).?;
+        try std.testing.expectEqualStrings("retrieve", retrieval.query);
+        try std.testing.expectEqual(.queued, retrieval.state);
+        const restore_store = server.server.svc.projectedStore() orelse return error.MissingMetadataStore;
+        for ([_][]const u8{ "documents/agents:research:" ++ job_id, "documents/agents:retrieval:" ++ job_id }) |key| {
+            try std.testing.expect((try projection.getJobState(scratch, cfg.group, key)) != null);
+            try std.testing.expectEqual(null, try restore_store.getJobState(scratch, server.server.svc.metadata_group_id, key));
+        }
     }
+
+    // The public server is fully drained. Reopening without the assignment
+    // must fail before the ordinary Raft job namespace can serve requests.
+    host_cfg.agent_job_group = null;
+    try std.testing.expectError(error.AgentPlacementMismatch, runtime.Server.init(a, host_cfg));
+    host_cfg.agent_job_group = voter.metadataHostMount(.recover);
+    host_cfg.metadata_group_id += 1;
+    try std.testing.expectError(error.AgentPlacementMismatch, runtime.Server.init(a, host_cfg));
+    host_cfg.metadata_group_id -= 1;
+    var reopened = try runtime.Server.init(a, host_cfg);
+    defer reopened.deinit();
+    try reopened.start();
+    const resumed = (try reopened.server.owned_public_http_server.?.loadAgentJob(.research, scratch, "rsj_0123456789abcdef0123456789abcdef", null)).?;
+    try std.testing.expectEqual(.succeeded, resumed.state);
 }

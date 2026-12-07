@@ -512,7 +512,7 @@ pub const ServerConfig = struct {
     secret_store: ?*antfly.common.secrets.FileStore = null,
     api_server_cfg: antfly.public_api.http_server.ApiHttpServerConfig = .{},
     /// Borrowed, already provisioned group for this host's agent namespace.
-    agent_job_group: ?@import("job_state.zig").FencedAgentGroup = null,
+    agent_job_group: ?@import("agent_placement.zig").Mount = null,
     storage_context: ?*anyopaque = null,
 };
 

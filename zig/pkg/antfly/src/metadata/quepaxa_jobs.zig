@@ -451,6 +451,17 @@ pub fn Voter(comptime Peer: type) type {
             return .{ .persistence = self.jobs.persistence(), .work_methods = self.jobs.workAuthority().methods };
         }
 
+        pub fn metadataHostMount(self: *Self, mode: @import("agent_placement.zig").Mode) @import("agent_placement.zig").Mount {
+            return .{ .binding = self.agentJobGroup(), .identify = identifyHostGroup, .mode = mode };
+        }
+
+        fn identifyHostGroup(raw: *anyopaque) !@import("agent_placement.zig").Scope {
+            const group: *Group(Peer) = @ptrCast(@alignCast(raw));
+            const cfg = group.peer.log.config;
+            if (cfg.application != history_application_id) return error.WrongJobApplication;
+            return .{ .group = cfg.group, .incarnation = cfg.incarnation orelse return error.InvalidAgentPlacement };
+        }
+
         /// No inbound RPC can reach the peer before its history and serving
         /// marker are durable. Retire the returned registration on shutdown.
         pub fn mount(self: *Self, genesis: *Genesis, router: anytype) !@TypeOf(router.*).Registration {
