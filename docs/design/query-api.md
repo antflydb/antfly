@@ -30,7 +30,7 @@ the same stage model.
   pseudo-columns for the single-parent case. Reading a document's units or an artifact's
   members is a one-hop ordered traversal, or equivalently a filter on `_hierarchy.parent`
   ordered by `_hierarchy.position`;
-  `hierarchy.children` and the v0.2 keys become aliases. `group_by` becomes collapse on a
+  `hierarchy.children` becomes an alias. `group_by` becomes collapse on a
   field; `ancestors` stays.
 - `analyses` and `document_renderer` leave `QueryRequest`.
 
@@ -61,7 +61,7 @@ clauses in `must` move to the filter bucket. `filter` and `must_not` become
 Neither language has search operators. Each has one escape hatch that takes a JSON
 `QueryRequest` body and calls `parsePublicQueryRequest`:
 
-- SQL (embedded only): `antfly_search('t', text_or_json, n)` (`sql/compiler.zig:2310`).
+- SQL (embedded only): `antfly_search('t', text_or_json, n)` (`sql/compiler.zig`, the `antfly_search` table function).
   Plain text becomes `{"full_text_search":{"query":text}}`. Rows expose `_id`, `score`
   and `_highlights`. Server SQL rejects it with SQLSTATE 0A000.
 - Cypher (server only): `CALL antfly.search(t, {query: $q, mode: 'text'|'semantic'|'hybrid'})
@@ -77,54 +77,60 @@ counterparts in the JSON DSL but no shared lowering.
 
 ### The ranking pipeline
 
-The stage order is hard-coded and differs by path. Paths are relative to `zig/`;
-TR is `pkg/antfly/src/api/table_reads.zig`, SE is
-`pkg/antfly-embedded/src/storage/db/query/search_exec.zig`, DB is
-`pkg/antfly-embedded/src/storage/db/db.zig`.
+The stage order is hard-coded and differs by path. TR is
+`zig/pkg/antfly/src/api/table_reads.zig`, SE is
+`zig/pkg/antfly-embedded/src/storage/db/query/search_exec.zig`, DB is
+`zig/pkg/antfly-embedded/src/storage/db/db.zig`. Citations name functions because
+these files change daily.
 
-Distributed coordinator (`queryAttempt`, TR:5488 and TR:8254):
+Distributed coordinator (both TR `queryAttempt` implementations):
 
 1. Admission parses JSON into `SearchRequest`. Row and authorization filters are
    conjoined into `filter_query_json`, which stays a JSON string until shard time.
 2. Shard requests widen `limit` to the candidate window with `offset` 0 and strip
-   `reranker`, `pruner` and `evaluate` (`distributedSearchShardRequest`, TR:10076).
+   `reranker`, `pruner` and `evaluate` (TR `distributedSearchShardRequest`).
    `graph_metric_rerank` stays on the shard.
-3. On each shard (`searchComposed`, SE:1080): the filter is parsed and resolved once
-   (SE:1114), then full-text, dense and sparse retrieval run in that order, each
-   pre-filtered (SE:1163-1312).
-4. Fusion (`fuse_named_sets`, SE:1325) registers `$fused_results` and `$query_results`
-   as the fused, pre-rerank set.
-5. Shard-local `graph_queries` read that pre-rerank set (SE:1347), unless the
-   coordinator graph path is taken.
-6. Grouped matches, then `graph_metric_rerank` (DB:53166, which pages its own window),
-   then highlighting (DB:53167).
+3. On each shard (SE `searchComposed`): the filter is parsed and resolved once, then
+   full-text, dense and sparse retrieval run in that order, each pre-filtered.
+4. Fusion (`fuse_named_sets`) registers `$fused_results` and `$query_results` as the
+   fused, pre-rerank set.
+5. Shard-local `graph_queries` read that pre-rerank set, unless the coordinator graph
+   path is taken.
+6. In DB `searchLockedWithExecutionContextRaw`: grouped matches
+   (`populateCanonicalGroupedMatches`), then `applyGraphMetricRerank` (which pages its
+   own window), then `attachSearchHighlights`.
 7. The coordinator merges shard results (`mergeSearchResultsWithRuntimeSchema`), applying
    the public page unless a reranker, pruner or evaluate is present, and hydrates the
    window, where storage-eligible `select` runs.
-8. Without graph queries: aggregations (TR:5676), then either `evaluate` or `reranker`,
-   `pruner` and the final page (`applyQueryPostProcessing`,
-   `query_post_processing.zig:61`).
-9. With coordinator graph queries (TR:10597): reranker, pruner and the page run first,
-   then the cross-range graph over that page, then aggregations, then graph-scoped
-   evaluate (TR:5572-5655).
+8. Without coordinator graph queries: aggregations (over the merged window, or a
+   separate `aggregationOnlyCollectionRequest`), then `applyQueryPostProcessing`
+   (`query_post_processing.zig`): either `evaluate`, or `reranker`, `pruner` and the
+   final page.
+9. With coordinator graph queries: `applyHitPostProcessing` (reranker, pruner, page)
+   runs first, then the cross-range graph over that page, then aggregations, then
+   graph-scoped evaluate.
 10. Encoding applies any remaining `select`. `join` runs outermost, on the encoded page
-    (`http_server.zig:17483`).
+    (`api/http_server.zig` with `distributed_join.zig`).
 
 Embedded and single-bound-DB paths run steps 3-6 inside the DB, then aggregations,
-then encoding (`local_query_provider.zig:147`). Embedded has no reranker, pruner or
-evaluate call site.
+then encoding (`antfly/src/storage/local_query_provider.zig` `executeSearch`). The
+single-retriever DB path differs from step 6: highlights, then graph metric queries,
+then `applyGraphMetricRerank`, then `executeGraphQueries` over the reranked hits.
 
 Inconsistencies this design removes:
 
-- `$query_results` is the fused pre-rerank set on shards (SE:1338) but the reranked,
-  pruned page on the coordinator graph path (TR:5616).
+- `$query_results` is the fused pre-rerank set on shards but the reranked, pruned page
+  on the coordinator graph path.
 - Aggregations run before reranking without graph queries and after graph queries with
   them.
-- Composed search runs `graph_queries` before `graph_metric_rerank` (SE:1347, DB:53166);
-  the single-retriever path runs them after (DB:53215, DB:53222), and highlights first.
-- Embedded parses `reranker` and `pruner`, widens the fusion window for them
-  (`paging_plan.zig:29`), then never applies them. The response is the widened window.
-  This is probably a bug; it has not been reproduced at runtime.
+- Composed search runs `graph_queries` before `graph_metric_rerank`; the
+  single-retriever path runs them after, and highlights first.
+
+Embedded storage queries parsed `reranker` and `pruner`, widened the fusion window for
+them (`paging_plan.zig` `componentPaging`; `composedFusionRequest` also drops the pruner
+for the coordinator), and never applied them, returning the widened, unranked window.
+The PR that adds this document makes embedded entry points reject both stages, as they
+already rejected `evaluate`.
 
 Graph signals reach scores two ways today. `graph_metric_rerank` adds
 `weight * metric` to `base_weight * score`, including query-time personalized PageRank
@@ -141,10 +147,10 @@ and equal weights (`docs/plans/composed-query-sources.md`).
 
 `hierarchy.children` is already a separate operation that shares the `/query` route:
 
-- The parser applies its own top-level allowlist (`applyPublicHierarchyControls`,
-  `api/query_contract.zig:13182`).
+- The parser applies its own top-level allowlist (`applyPublicHierarchyControls` in
+  `api/query_contract.zig`).
 - A compile-time audit classifies every `SearchRequest` field and rejects about 60
-  (`storage/db/types.zig:2676`).
+  (`canonicalHierarchyChildrenRequestIsValid` in `storage/db/types.zig`).
 - Storage returns before any search code (`db.zig` `searchLockedWithExecutionContextRaw`
   calls `navigateHierarchyChildren`). Unit traversal reads the navigation summary and
   128-unit blocks from primary KV; member traversal seeks producer prefixes.
@@ -152,22 +158,22 @@ and equal weights (`docs/plans/composed-query-sources.md`).
   `hierarchy_cursor_stale`) and one legal `order_by`, which callers must restate.
 - The only reused search machinery is visibility filtering, projection, hydration,
   retained cuts, group fan-out, and (member traversal with `filter_query`) a
-  search-backed parent admission phase (`table_reads.zig:11887`).
+  search-backed parent admission phase (TR `memberParentAdmissionRequest`).
 
-Callers: antfly grep (`antfly-grep/src/indexed.zig:1333`), `examples/grepstein`,
+Callers: antfly grep (`zig/pkg/grepaf/src/indexed.zig`), `examples/grepstein`,
 `go/pkg/sources` integration tests, colony (`go/pkg/colony/cloud/connected_source_native_test.go`,
 `infra/showcases/simple_file_search/audit.py`), the MCP describe example and
 `index-documents.mdx`. SDKs only re-export generated types and the stale-cursor error.
 
-searchaf never uses `children`; it reads whole documents through search with the
-undocumented v0.2 hierarchy keys (`return_level`, `rollup`, `include`,
-`max_children_per_parent`), which the parser still accepts
-(`query_contract.zig:13079`):
+searchaf never uses `children`; it reads whole documents through search with the v0.2
+hierarchy keys (`return_level`, `rollup`, `include`, `max_children_per_parent`). Those
+keys were retired on 2026-12-04 (`5994afe321`) and now return 400 naming the
+replacement, so searchaf breaks when it picks up current Antfly:
 
-- MCP `read_document` (`searchaf/internal/app/mcp_tools.go:1101`) sends `match_all`, a
+- MCP `read_document` (`searchaf/internal/app/mcp_tools.go` `mcpOfficeContent`) sends `match_all`, a
   `path` filter, `rollup: "source"` and `max_children_per_parent: 500`. With no cursor,
   documents over 500 chunks are truncated.
-- Document artifacts (`searchaf/internal/app/document_artifacts.go:127`) send `match_all`
+- Document artifacts (`searchaf/internal/app/document_artifacts.go`, via `hierarchyQueryBodyForDocument`) send `match_all`
   with `filter_prefix` set to the parent key (the prefix is compared with the parent's key,
   not the chunk's), then select level, parent and artifact on the client.
 
@@ -183,11 +189,11 @@ appear.
 
 | Feature | Stage | Language | Output | Restrictions |
 |---|---|---|---|---|
-| `select` + `params` | after final ranking and paging; lazy on owners in 64-row windows | JSON lowered to SQL `ast.Scalar`, run on the SQL scalar VM (`api/field_projection.zig`) | `_computed` | pure functions only; cannot see `evaluate` names |
-| `evaluate` | after fusion, before offset/limit; replaces rerank, prune and paging (`query_post_processing.zig:81`) | hand-written JSON interpreter (`functions/expressions.zig`); calls limited to `ai_decide`, `ai_choice`, `ai_score`, `ai_probability` | `_computed`, `evaluation` | no cursors, reranker, pruner or ordinary aggregations; rejected on embedded storage |
+| `select` + `params` | after final ranking and paging; lazy on owners in 64-row windows | JSON lowered to SQL `ast.Scalar`, run on the SQL scalar VM (`api/field_projection.zig` `Compiler.expression`) | `_computed` | pure functions only; cannot see `evaluate` names |
+| `evaluate` | after fusion, before offset/limit; replaces rerank, prune and paging (`applyHitPostProcessing`) | hand-written JSON interpreter (`functions/expressions.zig`); calls limited to `ai_decide`, `ai_choice`, `ai_score`, `ai_probability` | `_computed`, `evaluation` | no cursors, reranker, pruner or ordinary aggregations; rejected on embedded storage |
 | `aggregations` | shard level over the full match set | field-based `AggregationRequest` | `aggregations` | no expression inputs; excluded with `evaluate` |
 | `evaluate.aggregations` | inside evaluate, after `where` | evaluate expressions | `evaluation.aggregations` | `terms`, `avg`, `sum`, `count` only |
-| `analyses` | none | none | `analyses` | always rejected (`query_contract.zig:3226`); no PCA or t-SNE code exists |
+| `analyses` | none | none | `analyses` | always rejected (`parseQueryRequestWithDeadlineCore`); no PCA or t-SNE code exists |
 
 SQL already has the decision calls as functions (`sql/scalar.zig` `ai_*`, executed by
 `sql/decision_eval.zig`). The `evaluate` restrictions are intentional
@@ -254,7 +260,7 @@ Leaves, with their SQL and Cypher counterparts:
 | `match`, `match_phrase` (membership only) | `@@` | none |
 | `similar` (`threshold`) | `emb <=> v < t` | none |
 | `geo_*` | none | none |
-| `traverse` bounded by depth and edge type | `GRAPH_TABLE` semijoin | `MATCH` |
+| `reachable` (from `start` within `max_depth` over `edge_types`) | `GRAPH_TABLE` semijoin | `MATCH` |
 
 Field addressing:
 
@@ -299,19 +305,37 @@ Alias mapping: `full_text_search` and scoring `query` clauses become
 These are the names `merge_config.weights` and `_index_scores` already use, so existing
 weights keep working.
 
-Graph membership tests belong in `query`; graph lists that rank belong in `retrievers`;
+Graph membership tests (`reachable`) belong in `query`; graph lists that rank (`traverse`)
+belong in `retrievers`;
 graph features that adjust existing scores belong in `rerank`.
 
 ### `fusion`
 
 `fusion` replaces `merge_config`: `strategy` becomes `method` (`rrf`, `rsf`),
-`rank_constant` becomes `k`, `window_size` becomes `window`, and `weights` is keyed by
-retriever name. "Merge" already names the sync write (`scoped_merge`,
-`last_merged_id`) and SQL `MERGE`.
+`rank_constant` becomes `k`, and `weights` is keyed by retriever name. `window_size`
+keeps its name; "window" alone is already the distributed candidate window. "Merge"
+already names the sync write (`scoped_merge`, `last_merged_id`) and SQL `MERGE`. The
+graph resolver's `fusion_combine`, `fusion_trust` and `fusion_prior` are entity-evidence
+fusion, a different concept; the reference docs should say so where both appear.
 
 Global `source_ranking: "rrf"` becomes `fusion` over composed sources. Composition still
 chooses the input relation (`source` is the `FROM` clause) and retrievers rank within it;
 `composed-query-sources.md` keeps those concepts separate, and this design does too.
+
+### Scores and ordering
+
+- `_score` is the output of the last stage that scores: the retriever's score with one
+  retriever, the fused score with several, and each `rerank` stage's output after it.
+  `_index_scores` keeps each retriever's own score.
+- A request with no retrievers has no scores, as a SQL query without `ORDER BY` has
+  none. Hits omit `_score`, the default order is `_id` ascending, and
+  `order_by: _score` is a 400. Today such requests run as a constant-score `match_all`;
+  the alias keeps that and adds a deprecation.
+- `order_by` on a field with retrievers sorts the fused candidates (`window_size`, or
+  `limit` + `offset`) by that field and keeps `_score` for display, as ES `sort` with
+  `track_scores` does. A field order combined with `rerank` stages is a 400, because
+  reranking defines the order.
+- Retriever `k` bounds one list; `limit` and `offset` page the final hits.
 
 ### `rerank`
 
@@ -319,8 +343,10 @@ An ordered list. Each entry is one stage over the fused window:
 
 - `{"graph_metric": {...}}`: today's `graph_metric_rerank` blend.
 - `{"model": {...}}`: today's `reranker` (`candidate_count` stays on the stage).
-- `{"evaluate": {"window": ..., "compute": {...}, "where": ..., "order_by": [...]}}`: the
-  inference half of `evaluate`, now one stage among others instead of replacing them.
+- `{"evaluate": {"scope": "candidates", "candidate_count": 200}}`: the inference half of
+  `evaluate`, now one stage among others instead of replacing them. It keeps today's
+  `scope`, `candidate_count` and `max_rows`; `candidate_count` means the same thing on
+  every stage.
 
 `pruner` stays after `rerank`. Aliased fields keep today's order: `graph_metric_rerank`,
 then `reranker`, or `evaluate` alone. A `graph_metric` stage that follows a `model` stage
@@ -338,12 +364,12 @@ Each value is pre-page or post-page, decided by use, as SQL already does
 (`zig/FUNCTIONS.md:187-189`):
 
 - A value referenced by `post_filter`, `order_by`, an aggregation or a `rerank` stage is
-  computed over the evaluation window before paging. Inference calls are allowed and
-  require an explicit window.
+  computed over the candidates before paging. Inference calls are allowed only there, and
+  require an `evaluate` stage that bounds the candidates.
 - Any other value is projection only, computed lazily after paging.
 
 ```json
-"rerank": [{"evaluate": {"window": {"scope": "candidates", "size": 200}}}],
+"rerank": [{"evaluate": {"scope": "candidates", "candidate_count": 200}}],
 "computed": {
   "relevant": {"call": "ai_decide", "args": [{"field": "body"}, {"literal": "Is this about Raft?"}]},
   "title_lc": {"call": "lower", "args": [{"field": "title"}]}
@@ -359,10 +385,12 @@ Expression nodes keep the `select` grammar (`literal`, `field`, `ref`, `param`, 
 same addressing rule as predicates: a declared column, with `path` for a JSON pointer;
 today's dotted logical paths in `select` are aliases.
 
-`post_filter` is `evaluate.where` (ES `post_filter`): it runs after ranking and does not
-affect retrieval. `aggregations` gain an `expression` input; results carry their scope
-(`matches` or `candidates`) so window-scoped counts are never presented as table-wide.
-`evaluate.aggregations` becomes this.
+`post_filter` is `evaluate.where`, with Elasticsearch semantics: it runs after ranking
+and after aggregations, so facets count the unfiltered candidates. `aggregations` gain an
+`expression` input; results carry their scope (`matches` or `candidates`) so
+window-scoped counts are never presented as table-wide. `evaluate.aggregations` counted
+only rows accepted by `where`; its alias lowers to a `filter` aggregation over the same
+predicate, which preserves today's numbers.
 
 Cursor restrictions stay where they are principled: cursors over inference-derived order
 need retained evaluated membership. `params` binds anywhere an expression or predicate
@@ -466,10 +494,9 @@ Aliases through v0.4:
 
 - `hierarchy.children` with `level: unit` lowers to the unit predicates above; with
   `level: member`, to the member predicates; `parent.id`/`ids` to `_hierarchy.parent`.
-- The v0.2 keys lower to the same model: `return_level` to `_hierarchy.level`,
-  `rollup: "source"` to collapse on `_hierarchy.source`, `max_children_per_parent` to
-  `group_by.matches.limit`, `include` to `ancestors`. These keys are not in the spec today
-  and should be documented as deprecated aliases.
+- The v0.2 keys (`return_level`, `rollup`, `include`, `max_children_per_parent`) are
+  already retired and stay retired. Their 400 already names `group_by`, `children` and
+  `ancestors`; it should name the `_hierarchy` columns once they exist.
 
 Lowering `children` into predicates removes the 30-entry `not.anyOf` in `QueryRequest`,
 the separate parser allowlist and the `SearchRequest` audit; their rules become the
@@ -504,7 +531,6 @@ planner's selection rule.
 | `count: true` | `limit: 0` |
 | `timeout_ms`, `profile` | `execution.*` |
 | `hierarchy.children` | `_hierarchy.parent` and `_hierarchy.level` predicates ordered by `_hierarchy.position` |
-| `hierarchy.return_level`, `rollup`, `include`, `max_children_per_parent` (v0.2) | `_hierarchy.level`, `group_by`, `ancestors`, `group_by.matches.limit` |
 | `hierarchy.group_by.level` | `hierarchy.group_by.field` |
 | `analyses`, `document_renderer` | removed |
 
@@ -560,15 +586,17 @@ three shared layers:
      -> Fuse(method, weights)
      -> Rerank(graph_metric | model | evaluate)*
      -> Prune
-     -> PostFilter(expr) -> Aggregate(scope) -> Sort -> Page -> Project(computed)
-     -> Graph(name, op, start = ref)*
+     -> Aggregate(scope) -> PostFilter(expr) -> Sort -> Page -> Project(computed)
    ```
 
    Named sets are explicit: `$retrievers.<n>` after retrieval, `$fused` after fusion,
-   `$hits` after paging. A graph operation names the set it starts from, which fixes
-   the `$query_results` ambiguity, and the planner decides which operators run on
-   shards (filter, retrieve, fuse within the window, shard-local graph metrics) and
-   which on the coordinator.
+   `$hits` after paging. `Graph(name, op, start = ref)` operators have no fixed slot:
+   each runs as soon as the set it starts from exists, so a graph operation on
+   `$fused` runs before reranking (on shards when it can) and one on `$hits` runs after
+   paging. A `traverse` retriever is the same operator feeding fusion. This replaces
+   the per-path placement that makes `$query_results` ambiguous today. The planner
+   decides which operators run on shards (filter, retrieve, fuse within the candidate
+   window, shard-local graph metrics) and which on the coordinator.
 
 The JSON request is the search plan's literal syntax. SQL `antfly_search` and the native
 syntax in "SQL and Cypher" produce the same plan as a relation leaf with pushed
@@ -593,15 +621,14 @@ follow-up `zig/CYPHER.md:533-540` describes, and is out of scope here.
 
 ## Order of work
 
-0. Fix embedded `reranker` and `pruner` being parsed but not applied, or reject them
-   there, after confirming at runtime.
+0. Migrate searchaf off the retired v0.2 hierarchy keys before it picks up current
+   Antfly: `read_document` and document artifacts become `hierarchy.children` reads
+   with cursors, and search keeps `group_by`.
 1. Spec cleanups with no behavior change: remove `analyses` and `document_renderer`;
    `computed`, `fusion`, `graph` and `$` reference aliases; `filter_prefix` as a
-   predicate; `execution` grouping; fix the spec drift below.
+   predicate; `execution` grouping; structured examples.
 2. `_hierarchy.*` pseudo-columns over the `_contains` edge and the navigation-scan
-   planner rule; lower
-   `hierarchy.children` and the v0.2 keys onto them. Migrate searchaf `read_document`
-   and document artifacts to position-ordered reads with cursors.
+   planner rule; lower `hierarchy.children` onto them.
 3. Canonical `query` grammar: field and path addressing, typed `range`, null semantics.
 4. `retrievers` over the existing named-list executor; `fusion` weights by name.
 5. `rerank` list with today's order as the default; one stage order on every path,
@@ -612,17 +639,22 @@ follow-up `zig/CYPHER.md:533-540` describes, and is out of scope here.
    and cursors for `traverse`, which exposes `_contains` in the graph view and Cypher.
 8. SQL and Cypher pushdown and native syntax.
 
-## Spec drift to fix regardless
+## Spec drift
 
-- The spec permits `read_requirements`, `table_target`, `select` and `params` with
-  `hierarchy.children`; the parser rejects them. The spec also permits
-  `include_all_fields` for unit traversal, which storage rejects.
+Fixed in the PR that adds this document:
+
+- The spec permitted `read_requirements`, `table_target`, `select` and `params` with
+  `hierarchy.children`; the parser rejects them. The spec now excludes them.
 - `select` accepts `modulo`, `like`, `ilike`, `json_get` and `json_text`
-  (`field_projection.zig:644` parses any `ast.Scalar.Binary`); the spec lists fewer.
-- `evaluate` enforces an undocumented 64 MiB budget.
-- `MergeStrategy` says fusion applies only to `semantic_search` with `full_text_search`.
-- Most `QueryRequest` examples use Lucene strings in `filter_query` and
+  (`field_projection.zig` maps binary nodes onto `ast.Scalar.Binary`); the spec now
+  lists them.
+- `evaluate`'s 64 MiB working-memory bound is now documented.
+- `MergeStrategy` no longer says fusion applies only to `semantic_search` with
   `full_text_search`.
+- `reranker` and `pruner` document that embedded storage queries reject them.
+
+Remaining: most `QueryRequest` examples use Lucene strings in `filter_query` and
+`full_text_search`; they move to structured queries with step 1.
 
 ## Open questions
 
@@ -633,4 +665,6 @@ follow-up `zig/CYPHER.md:533-540` describes, and is out of scope here.
 - Whether `traverse` scoring should be fixed rules or a `computed` expression over depth
   and edge weights.
 - Whether a `retrievers.text` with one entry should be spellable inline as
-  `"retrievers": {"text": "raft snapshots"}`.
+  `"retrievers": {"text": "raft snapshots"}`. Context sources already accept `text` and
+  `vector` shorthands; any new shorthand should reuse that spelling rather than add a
+  third.
