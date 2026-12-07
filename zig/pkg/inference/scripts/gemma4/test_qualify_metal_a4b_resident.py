@@ -68,6 +68,7 @@ class ResidentQualificationTest(unittest.TestCase):
             }
             late_prefill_mismatch = False
             pinned_decode_ms = 700
+            pinned_pair_times = {}
 
             def execute(command, *, env, stderr, **kwargs):
                 engine = Path(command[0]).name
@@ -127,10 +128,13 @@ class ResidentQualificationTest(unittest.TestCase):
                     encoders = [dict(dispatches=dispatch)]
                 else:
                     cap = int(command[command.index("-n") + 1])
+                    decode_ms = pinned_pair_times.get(
+                        Path(stderr.name).parent.name, pinned_decode_ms
+                    )
                     log = (
                         "common_perf_print: sampling time = 1 ms\n"
                         "common_perf_print: prompt eval time = 600 ms / 870 tokens\n"
-                        f"common_perf_print: eval time = {pinned_decode_ms} ms / {cap - 1} runs\n"
+                        f"common_perf_print: eval time = {decode_ms} ms / {cap - 1} runs\n"
                         "common_perf_print: total time = 1301 ms / 1381 tokens\n"
                     )
                     if engine != "llama":
@@ -277,6 +281,19 @@ class ResidentQualificationTest(unittest.TestCase):
             self.assertEqual(result["status"], "behind_pinned_on_pilot")
             self.assertEqual(len(list(pilot.glob("pair-*/receipt.json"))), 2)
             self.assertFalse(list(pilot.glob("replay-*")))
+
+            lost_majority = root / "lost-majority"
+            pinned_pair_times["pair-0-pinned"] = 700
+            with (
+                patch.object(sys, "argv", [*args[:-1], str(lost_majority)]),
+                patch.object(qualification.subprocess, "run", side_effect=execute),
+                patch("builtins.print"),
+            ):
+                qualification.main()
+            result = json.loads((lost_majority / "comparison.json").read_text())
+            self.assertEqual(result["status"], "no_target_phase_can_win_majority")
+            self.assertEqual(len(list(lost_majority.glob("pair-*/receipt.json"))), 8)
+            self.assertFalse(list(lost_majority.glob("replay-*")))
 
 
 if __name__ == "__main__":

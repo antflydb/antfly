@@ -519,6 +519,15 @@ def main():
             screen["natural"] = paired_gaps(pairs["native"], pairs["pinned"])
             finish_screen("behind_pinned_on_pilot")
             return
+        # Three losses put a majority win out of reach in a five-pair trial.
+        if all(
+            sum(a[phase] >= b[phase] for a, b in zip(pairs["native"], pairs["pinned"]))
+            >= 3
+            for phase in improved_phases
+        ):
+            screen["natural"] = paired_gaps(pairs["native"], pairs["pinned"])
+            finish_screen("no_target_phase_can_win_majority")
+            return
     med = {k: median_times(v) for k, v in pairs.items()}
     result = dict(
         **screen,
