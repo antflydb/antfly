@@ -51,7 +51,6 @@ pub fn Slot(comptime Value: type, comptime voters: usize) type {
         @compileError("expected an unsigned value identifier");
     return struct {
         const high = std.math.maxInt(u32);
-        const initial_step = 4;
         const quorum = voters / 2 + 1;
         // Membership is ordered and immutable for the configuration. Every
         // replica derives the same fast proposer even across restarts.
@@ -113,7 +112,7 @@ pub fn Slot(comptime Value: type, comptime voters: usize) type {
         pub const Action = union(enum) { wait, broadcast, decide: Value };
         pub const Proposer = struct {
             slot: SlotId,
-            step: u64 = initial_step,
+            step: u64 = 4,
             proposal: Proposal,
             preferred: bool,
             seen: [voters]bool = @splat(false),
@@ -132,22 +131,14 @@ pub fn Slot(comptime Value: type, comptime voters: usize) type {
             pub fn init(slot: SlotId, id: u8, value: Value, store: anytype) !Proposer {
                 if (id >= voters) return error.UnknownVoter;
                 const initial = if (id == preferred_voter) try store.bind(slot, value) else value;
-                return .{ .slot = slot, .preferred = id == preferred_voter, .proposal = initialProposal(id, initial) };
-            }
-
-            fn initialProposal(id: u8, value: Value) Proposal {
-                return .{ .priority = high, .author = id, .value = value };
-            }
-
-            pub fn preferredInitialRequest(slot: SlotId, value: Value) Request {
-                return .{ .slot = slot, .step = initial_step, .proposal = initialProposal(preferred_voter, value) };
+                return .{ .slot = slot, .preferred = id == preferred_voter, .proposal = .{ .priority = high, .author = id, .value = initial } };
             }
 
             pub fn request(self: *Proposer, to: usize, random: std.Random) !Request {
                 if (to >= voters) return error.UnknownVoter;
                 if (self.decided != null) return error.AlreadyDecided;
                 var proposal = self.proposal;
-                if (self.step % 4 == 0 and (self.step != initial_step or !self.preferred)) {
+                if (self.step % 4 == 0 and (self.step != 4 or !self.preferred)) {
                     // Retransmission to one recorder retains that step's priority.
                     const priority = self.priorities[to] orelse random.intRangeLessThan(u32, 1, high);
                     proposal.priority = priority;

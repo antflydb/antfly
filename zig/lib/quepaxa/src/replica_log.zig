@@ -371,16 +371,6 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// Durably retain the bytes and bind a preferred proposal before it
         /// can be sent to any recorder.
         pub fn proposeWithPayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8) !Proposal {
-            return self.proposePayload(index, value, request, data, false);
-        }
-
-        /// The preferred proposer can persist its initial local vote with
-        /// the payload and binding before dispatching the first round.
-        pub fn proposeAndVoteWithPayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8) !Proposal {
-            return self.proposePayload(index, value, request, data, true);
-        }
-
-        fn proposePayload(self: *Self, index: u64, value: u256, request: u128, data: []const u8, record_vote: bool) !Proposal {
             try self.checkReady();
             const id = try self.slot(index);
             try self.checkFrontier(index);
@@ -388,13 +378,10 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                 var prepared = pending;
                 defer self.store.a.free(prepared.frame);
                 try self.checkPayloadSlot(prepared.payload, index);
-                if (self.local == Core.preferred_voter) {
-                    const result = try self.store.bindAfterPayload(id, value, prepared.frame, record_vote);
-                    prepared.payload.lsn = result.lsn;
-                    if (result.voted) self.highest_observed = @max(self.highest_observed, index);
-                } else {
-                    prepared.payload.lsn = try self.store.appendFrame(prepared.frame);
-                }
+                prepared.payload.lsn = if (self.local == Core.preferred_voter)
+                    try self.store.bindAfterPayload(id, value, prepared.frame)
+                else
+                    try self.store.appendFrame(prepared.frame);
                 self.payloads.putAssumeCapacity(value, prepared.payload);
             } else {
                 _ = try self.nativePayload(value, index);

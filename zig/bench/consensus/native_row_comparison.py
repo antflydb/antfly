@@ -53,7 +53,7 @@ def wal_pair_count(node):
 def wal_triple_count(node):
     response = node.request("wal-triples")
     if not response.isdecimal():
-        raise RuntimeError(f"grouped WAL counter unavailable: {response}")
+        raise RuntimeError(f"grouped follower WAL counter unavailable: {response}")
     return int(response)
 
 
@@ -64,7 +64,6 @@ def trial(
     count,
     rows_per_batch,
     require_paired_wal,
-    require_proposer_wal,
     require_follower_wal,
 ):
     nodes = [Replica(binary, root, i) for i in range(3)]
@@ -101,7 +100,6 @@ def trial(
         write(nodes[0], {"inserts": {"a-warmup": {"count": 0}}})
         write(nodes[0], {"inserts": {"a-warmup": {"count": 1}}})
         pairs_before = wal_pair_count(nodes[0]) if require_paired_wal else None
-        proposer_before = wal_triple_count(nodes[0]) if require_proposer_wal else None
         triples_before = (
             [wal_triple_count(node) for node in nodes[1:]]
             if require_follower_wal
@@ -113,11 +111,6 @@ def trial(
         if pairs_before is not None:
             timed_wal_pairs = wal_pair_count(nodes[0]) - pairs_before
             expect(timed_wal_pairs, 2 * count)
-
-        timed_proposer_triples = None
-        if proposer_before is not None:
-            timed_proposer_triples = wal_triple_count(nodes[0]) - proposer_before
-            expect(timed_proposer_triples, 2 * count)
 
         timed_wal_triples = None
         if triples_before is not None:
@@ -166,11 +159,6 @@ def trial(
                 else {}
             ),
             **(
-                {"timed_proposer_wal_triples": timed_proposer_triples}
-                if timed_proposer_triples is not None
-                else {}
-            ),
-            **(
                 {"timed_follower_wal_triples": timed_wal_triples}
                 if timed_wal_triples is not None
                 else {}
@@ -190,7 +178,6 @@ def main():
     parser.add_argument("--raft", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--require-paired-wal", action="store_true")
-    parser.add_argument("--require-proposer-wal", action="store_true")
     parser.add_argument("--require-follower-wal", action="store_true")
     parser.add_argument("--batches", type=int, default=96)
     parser.add_argument("--rows-per-batch", type=int, nargs="+", default=[1, 8])
@@ -226,7 +213,6 @@ def main():
                         args.batches,
                         size,
                         args.require_paired_wal and binary == candidate,
-                        args.require_proposer_wal and binary == candidate,
                         args.require_follower_wal and binary == candidate,
                     )
                 print(

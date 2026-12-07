@@ -1676,16 +1676,11 @@ def exercise_mixed_votes(binary, previous, directory):
         start(a, b, c)
         c.kill()
         # The new proposer needs the previous decoder for every quorum.
-        before = int(a.request("wal-triples"))
         a.check(
             'batch docs {"inserts":{"document":{"count":0}},"sync_level":"write"}', "ok"
         )
         for _ in range(10):
             a.check(update, "ok")
-        if int(a.request("wal-triples")) <= before:
-            raise AssertionError(
-                "the candidate proposer did not commit grouped WAL records"
-            )
         a.kill()
         b.kill()
         start(b, c)
@@ -1694,14 +1689,6 @@ def exercise_mixed_votes(binary, previous, directory):
         # The previous proposer sends legacy votes to the new decoder.
         b.check(update, "ok")
         state(c, 11)
-
-        # Reopen the proposer's grouped binding and vote with the previous
-        # executable before restoring the candidate for the next phase.
-        a.binary = previous
-        start(a)
-        state(a, 11)
-        a.kill()
-        a.binary = binary
 
         # Force the candidate follower to commit grouped WAL records, then
         # reopen that follower and recover the acknowledged writes with the

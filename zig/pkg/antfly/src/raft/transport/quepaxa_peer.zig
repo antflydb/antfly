@@ -243,10 +243,10 @@ pub fn Peer(comptime Log: type) type {
         pub const Start = union(enum) { committed: u64, proposal: Log.Proposal };
 
         pub fn start(self: *Self, request_id: u128, bytes: []const u8) !Start {
-            return self.startAfter(null, request_id, bytes, false, false);
+            return self.startAfter(null, request_id, bytes, false);
         }
 
-        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool, will_vote: bool) !Start {
+        fn startAfter(self: *Self, prefix: ?u64, request_id: u128, bytes: []const u8, control: bool) !Start {
             if (self.config.max_frame_bytes < @max(Wire.vote_frame_size, Wire.record_with_content_overhead) or bytes.len > self.config.max_frame_bytes - Wire.record_with_content_overhead)
                 return error.FrameTooLarge;
             const value = if (control) Log.sealDigest(bytes) else Log.digest(request_id, bytes);
@@ -266,8 +266,6 @@ pub fn Peer(comptime Log: type) type {
             if (prefix) |expected| if (self.log.committed != expected) return error.PrefixChanged;
             if (self.log.sealed != null) return error.ConfigurationSealed;
             const index = try std.math.add(u64, self.log.committed, 1);
-            if (will_vote and !control and self.log.config.ordered_membership)
-                return .{ .proposal = try self.log.proposeAndVoteWithPayload(index, value, request_id, bytes) };
             return .{ .proposal = try self.log.proposeWithPayload(index, value, request_id, bytes) };
         }
 
@@ -444,7 +442,7 @@ pub fn Peer(comptime Log: type) type {
         fn submitValue(self: *Self, request_id: u128, bytes: []const u8, random: std.Random, step_budget: usize, control: bool) !u64 {
             var steps: usize = 0;
             while (true) {
-                var p = switch (try self.startAfter(null, request_id, bytes, control, steps < step_budget)) {
+                var p = switch (try self.startAfter(null, request_id, bytes, control)) {
                     .committed => |index| return index,
                     .proposal => |p| p,
                 };
@@ -470,7 +468,7 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn submitValueAfter(self: *Self, prefix: u64, request_id: u128, bytes: []const u8, random: std.Random, max_rounds: usize, control: bool) !u64 {
-            var proposal = switch (try self.startAfter(prefix, request_id, bytes, control, max_rounds != 0)) {
+            var proposal = switch (try self.startAfter(prefix, request_id, bytes, control)) {
                 .committed => |index| return index,
                 .proposal => |p| p,
             };
