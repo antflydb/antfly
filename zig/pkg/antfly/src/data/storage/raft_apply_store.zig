@@ -636,6 +636,7 @@ pub const RaftApplyStore = struct {
         group_id: u64,
         snapshot_index: u64,
         handoff_hash: ?[32]u8,
+        incoming_return: ?[]const u8,
     ) !bool {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -657,6 +658,16 @@ pub const RaftApplyStore = struct {
                 defer self.alloc.free(path);
                 try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
                 return false;
+            }
+            const previous = (try self.readableGroupStoreLocked(shard, group_id)) orelse return error.MissingHandoffOrigin;
+            const retained: ?[]u8 = previous.store.get(self.alloc, return_receipts.manifest_key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (retained) |manifest| {
+                defer self.alloc.free(manifest);
+                if (!std.mem.eql(u8, manifest, incoming_return orelse return error.ConflictingHandoff))
+                    return error.ConflictingHandoff;
             }
             if (current.commit_index > snapshot_index or current.last_entry_index > snapshot_index)
                 return false;
@@ -856,7 +867,7 @@ pub const RaftApplyStore = struct {
             break :blk try Log.create(alloc, wal, config);
         } else try Log.recover(alloc, wal, config);
         errdefer log.deinit();
-        try self.installSnapshotInternal(alloc, plan.group, plan.index, snapshot, null, origin, &.{});
+        try self.installSnapshotInternal(alloc, plan.group, plan.index, snapshot, null, origin, null);
         const mounted = try self.latestBatch(plan.group) orelse return error.MissingHandoffOrigin;
         if (mounted.commit_index > log.committed) return error.AppliedIndexAheadOfLog;
         return log;
@@ -869,7 +880,7 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null, null, &.{});
+        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null, null, null);
     }
 
     pub fn installSnapshotWithNativeSource(
@@ -880,20 +891,11 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: *docstore.DocStore,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null, &.{});
+        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source, null, null);
     }
 
     const consensus_handoff = raft_storage_mod.quepaxa_handoff;
-    const return_receipt_prefix = "\x00\x00__metadata__:raft_return_receipt_v1:";
-    const ReturnReceiptKey = [return_receipt_prefix.len + 16]u8;
-    const return_receipt_header_len = 8 + 32;
-
-    fn returnReceiptKey(request: u128) ReturnReceiptKey {
-        var key: ReturnReceiptKey = undefined;
-        key[0..return_receipt_prefix.len].* = return_receipt_prefix.*;
-        std.mem.writeInt(u128, key[return_receipt_prefix.len..], request, .big);
-        return key;
-    }
+    const return_receipts = @import("raft_return_receipts.zig");
 
     /// Install the authenticated raw image and original receipts as one
     /// unpublished generation. Raft startup separately guards this import.
@@ -924,12 +926,12 @@ pub const RaftApplyStore = struct {
         defer shard.mutex.unlock(io);
         try self.waitForGenerationPreparationLocked(shard, group_id);
         const owner = (try self.readableGroupStoreLocked(shard, group_id)) orelse return null;
-        const bytes = owner.store.get(alloc, &returnReceiptKey(request)) catch |err| switch (err) {
+        const bytes = owner.store.get(alloc, &return_receipts.keyFor(request)) catch |err| switch (err) {
             error.NotFound => return null,
             else => return err,
         };
         errdefer alloc.free(bytes);
-        if (bytes.len < return_receipt_header_len) return error.ConflictingHandoff;
+        if (bytes.len < return_receipts.receipt_header_len) return error.ConflictingHandoff;
         if (std.mem.readInt(u256, bytes[8..40], .big) != value) return error.RequestConflict;
         return .{ .index = std.mem.readInt(u64, bytes[0..8], .little), .encoded = bytes };
     }
@@ -939,7 +941,7 @@ pub const RaftApplyStore = struct {
         encoded: []u8,
 
         pub fn outcome(self: ReturnReceipt) []const u8 {
-            return self.encoded[return_receipt_header_len..];
+            return self.encoded[return_receipts.receipt_header_len..];
         }
 
         pub fn deinit(self: ReturnReceipt, alloc: std.mem.Allocator) void {
@@ -955,10 +957,20 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: ?*docstore.DocStore,
         handoff_hash: ?[32]u8,
-        receipts: []const consensus_handoff.ReplayReceipt,
+        receipts: ?[]const consensus_handoff.ReplayReceipt,
     ) !void {
         const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
         if ((snapshot.native_primary != null) != (native_source != null)) return error.NativeSnapshotRequired;
+        var controls = snapshot.controls();
+        var manifest_bytes: ?[]const u8 = null;
+        while (try controls.next()) |control| {
+            if (std.mem.eql(u8, control.key, return_receipts.manifest_key)) {
+                const incoming = try return_receipts.Manifest.decode(control.value);
+                if (receipts != null or incoming.cut > commit_index) return error.ConflictingHandoff;
+                manifest_bytes = control.value;
+                break;
+            }
+        }
         const empty_batch = try raft_state_machine.encodeCommittedEntries(alloc, &.{});
         defer alloc.free(empty_batch);
         var key_buf: [128]u8 = undefined;
@@ -973,7 +985,7 @@ pub const RaftApplyStore = struct {
         var coverage_value: [8]u8 = undefined;
         std.mem.writeInt(u64, &coverage_value, coverage_start, .little);
 
-        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash)) return;
+        if (!try self.beginSnapshotGenerationPreparation(group_id, commit_index, handoff_hash, manifest_bytes)) return;
         var preparation_active = true;
         defer if (preparation_active) self.cancelGenerationPreparation(group_id);
         if (builtin.is_test and test_block_snapshot_staging.load(.acquire)) {
@@ -1010,15 +1022,32 @@ pub const RaftApplyStore = struct {
             } else {
                 try shard_state_store.installSnapshotStreamIntoEmptyStore(&candidate.store, alloc, group_id, snapshot, metadata_writes);
             }
-            if (receipts.len != 0) {
-                for (receipts) |receipt| {
-                    const record = try alloc.alloc(u8, try std.math.add(usize, return_receipt_header_len, receipt.outcome.len));
+            if (receipts) |rows| {
+                const ordered = try alloc.dupe(consensus_handoff.ReplayReceipt, rows);
+                defer alloc.free(ordered);
+                std.mem.sortUnstable(consensus_handoff.ReplayReceipt, ordered, {}, struct {
+                    fn lessThan(_: void, left: consensus_handoff.ReplayReceipt, right: consensus_handoff.ReplayReceipt) bool {
+                        return left.request < right.request;
+                    }
+                }.lessThan);
+                var stream = return_receipts.Stream.init();
+                for (ordered) |receipt| {
+                    const record = try alloc.alloc(u8, try std.math.add(usize, return_receipts.receipt_header_len, receipt.outcome.len));
                     defer alloc.free(record);
                     std.mem.writeInt(u64, record[0..8], receipt.index, .little);
                     std.mem.writeInt(u256, record[8..40], receipt.value, .big);
-                    @memcpy(record[return_receipt_header_len..], receipt.outcome);
-                    try candidate.store.put(&returnReceiptKey(receipt.request), record);
+                    @memcpy(record[return_receipts.receipt_header_len..], receipt.outcome);
+                    const receipt_key = return_receipts.keyFor(receipt.request);
+                    try stream.add(commit_index, &receipt_key, record);
+                    try candidate.store.put(&receipt_key, record);
                 }
+                const manifest: return_receipts.Manifest = .{
+                    .plan = handoff_hash orelse return error.MissingHandoffOrigin,
+                    .cut = commit_index,
+                    .count = stream.count,
+                    .digest = stream.finish(),
+                };
+                try candidate.store.put(return_receipts.manifest_key, &manifest.encode());
                 try candidate.store.sync(true);
             }
         }

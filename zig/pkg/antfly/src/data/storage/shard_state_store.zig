@@ -1168,6 +1168,8 @@ fn validateGroupStateSnapshotEntryBounds(
     var spool_seen_manifest = false;
     var spool_assembly: ?@import("antfly_local_sources").storage_db_merge_page_contract.Assembly = null;
     var protocol_version: u16 = 0;
+    var return_manifest: ?return_receipts.Manifest = null;
+    var receipt_stream = return_receipts.Stream.init();
     var controls = controls_iterator;
     while (try controls.next()) |control| {
         try validateGroupControlEntry(alloc, group_id, control);
@@ -1184,9 +1186,11 @@ fn validateGroupStateSnapshotEntryBounds(
             .online_topology => 8,
             .delta => 9,
             .merge_spool_slot, .merge_spool_manifest => 10,
+            .return_manifest => 11,
+            .return_receipt => 12,
         };
         if (previous_control_order) |previous| {
-            if (control_order < previous or (control_order == previous and control_order != 9 and control_order != 10))
+            if (control_order < previous or (control_order == previous and control_order != 9 and control_order != 10 and control_order != 12))
                 return error.InvalidGroupStateSnapshot;
         }
         previous_control_order = control_order;
@@ -1196,6 +1200,12 @@ fn validateGroupStateSnapshotEntryBounds(
             .delta_sequence => sequence = std.mem.readInt(u64, control.value[0..8], .little),
             .acknowledgement => acknowledgement_entry = control,
             .terminal => terminal_entry = control,
+            .return_manifest => return_manifest = try return_receipts.Manifest.decode(control.value),
+            .return_receipt => try receipt_stream.add(
+                (return_manifest orelse return error.InvalidGroupStateSnapshot).cut,
+                control.key,
+                control.value,
+            ),
             .merge_source => {},
             .merge_receiver => {},
             .online_topology => if (protocol_version < data_raft_protocol.batch_native_snapshot_protocol_version) return error.InvalidGroupStateSnapshot,
@@ -1225,6 +1235,7 @@ fn validateGroupStateSnapshotEntryBounds(
         }
     }
 
+    if (return_manifest) |manifest| try receipt_stream.validate(manifest);
     const source_sequence = sequence orelse 0;
     if (spool_count != (spool_manifest orelse 0)) return error.InvalidGroupStateSnapshot;
     if ((spool_count != 0 or spool_assembly != null) and protocol_version < data_raft_protocol.batch_merge_chunk_protocol_version) return error.InvalidGroupStateSnapshot;
@@ -1311,6 +1322,8 @@ fn validateGroupStateSnapshotEntryBounds(
     }
 }
 
+const return_receipts = @import("raft_return_receipts.zig");
+
 const GroupControlKind = union(enum) {
     raft_batch_protocol,
     split_state,
@@ -1323,10 +1336,14 @@ const GroupControlKind = union(enum) {
     online_topology,
     merge_spool_slot: u32,
     merge_spool_manifest,
+    return_manifest,
+    return_receipt,
     delta: u64,
 };
 
 fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
+    if (std.mem.eql(u8, key, return_receipts.manifest_key)) return .return_manifest;
+    if (key.len == @sizeOf(return_receipts.Key) and std.mem.startsWith(u8, key, return_receipts.receipt_prefix)) return .return_receipt;
     var buf: [160]u8 = undefined;
     const protocol_key = std.fmt.bufPrint(&buf, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id}) catch return null;
     if (std.mem.eql(u8, protocol_key, key)) return .raft_batch_protocol;
@@ -1360,6 +1377,7 @@ fn groupControlKind(group_id: u64, key: []const u8) ?GroupControlKind {
 fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: AppliedDataKV) !void {
     const kind = groupControlKind(group_id, entry.key) orelse return error.InvalidGroupStateSnapshot;
     switch (kind) {
+        .return_manifest, .return_receipt => {}, // The snapshot validator checks the set together.
         .online_topology => {
             const reservation = @import("online_topology_arbitration.zig").Reservation.decode(entry.value) catch return error.InvalidGroupStateSnapshot;
             if (reservation.scope.fence.owner_group_id != group_id) return error.InvalidGroupStateSnapshot;
@@ -1576,6 +1594,14 @@ fn visitGroupControlsTxn(
     const spool_prefix = try groupMergeChunkKey(alloc, group_id, "");
     defer alloc.free(spool_prefix);
     try visitGroupControlPrefixTxn(txn, spool_prefix, cancelled, sink);
+    const manifest: ?[]const u8 = txn.get(return_receipts.manifest_key) catch |err| switch (err) {
+        error.NotFound => null,
+        else => return err,
+    };
+    if (manifest) |bytes| {
+        try sink.append(.{ .key = return_receipts.manifest_key, .value = bytes });
+    }
+    try visitGroupControlPrefixTxn(txn, return_receipts.receipt_prefix, cancelled, sink);
 }
 
 fn visitGroupControlPrefixTxn(
@@ -1587,7 +1613,7 @@ fn visitGroupControlPrefixTxn(
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
     var cursor = try txn.openCursor();
     defer cursor.close();
-    // Both control families end in ':' and have a fixed, bounded metadata
+    // These control families end in ':' and have a fixed, bounded metadata
     // prefix. Bound the cursor so it never decodes an adjacent family's value.
     var upper_buf: [128]u8 = undefined;
     std.debug.assert(prefix.len > 0 and prefix.len <= upper_buf.len and prefix[prefix.len - 1] == ':');

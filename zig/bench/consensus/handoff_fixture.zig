@@ -151,4 +151,39 @@ test "Raft return stages the raw image and replay receipts behind a durable star
         try std.testing.expectError(error.RequestConflict, store.raftReturnReceipt(a, group, 7, Log.digest(7, "different")));
         try std.testing.expectError(error.RaftReplicaSealed, State.init(a, layout, .{}));
     }
+
+    var returned = try Store.init(a, .{ .root_dir = projection });
+    defer returned.deinit();
+    const raft_image = try returned.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(raft_image);
+    // A newer image without the original replay receipts cannot supersede
+    // the live returned projection.
+    try std.testing.expectError(error.ConflictingHandoff, returned.installSnapshot(a, group, 3, snapshot));
+
+    const follower_root = try std.fmt.allocPrint(a, "{s}/follower", .{root});
+    defer a.free(follower_root);
+    {
+        var follower = try Store.init(a, .{ .root_dir = follower_root });
+        defer follower.deinit();
+        const parsed = try antfly.data.storage.shard_state_store.GroupStateSnapshotStream.init(raft_image);
+        var controls = parsed.controls();
+        const manifest = while (try controls.next()) |entry| {
+            if (std.mem.endsWith(u8, entry.key, "raft_return_manifest_v1")) break entry;
+        } else return error.MissingHandoffOrigin;
+        const incomplete = try antfly.data.storage.shard_state_store.encodeGroupStateSnapshot(
+            a,
+            .{ .start = "", .end = "" },
+            &.{},
+            &.{manifest},
+        );
+        defer a.free(incomplete);
+        try std.testing.expectError(error.InvalidGroupStateSnapshot, follower.installSnapshot(a, group, 2, incomplete));
+        try follower.installSnapshot(a, group, 2, raft_image);
+    }
+    var follower = try Store.init(a, .{ .root_dir = follower_root });
+    defer follower.deinit();
+    const receipt = (try follower.raftReturnReceipt(a, group, 7, value)).?;
+    defer receipt.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), receipt.index);
+    try std.testing.expectEqualStrings("ok", receipt.outcome());
 }
