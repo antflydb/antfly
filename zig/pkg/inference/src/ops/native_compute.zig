@@ -9637,6 +9637,12 @@ fn validateQuantLinearPlan(plan: ops.OperatorPlan, storage: *const QuantizedStor
 /// the session prepacks matrices and the shape suits the panel GEMM; packs
 /// `source` (rows of `W`) on first use. False leaves the call to the caller.
 fn prepackedLinearFor(self: *NativeCompute, encoding: linalg.PanelEncoding, source: []const u8, input: []const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
+    return prepackedLinearBiasFor(self, encoding, source, input, null, output, rows, in_dim, out_dim);
+}
+
+/// As `prepackedLinearFor`, adding `bias` to every output row. `source` must
+/// be model-owned weight bytes that stay at their address for the session.
+fn prepackedLinearBiasFor(self: *NativeCompute, encoding: linalg.PanelEncoding, source: []const u8, input: []const f32, bias: ?[]const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize) !bool {
     if (!self.prepack_matrix_weights or !linalg.transBPanelsPreferred(rows, out_dim, in_dim)) return false;
     const bytes = linalg.prepackedBytes(encoding, out_dim, in_dim) orelse return false;
     const row_bytes = encoding.rowBytes(in_dim) orelse return false;
@@ -9651,7 +9657,9 @@ fn prepackedLinearFor(self: *NativeCompute, encoding: linalg.PanelEncoding, sour
         entry.value_ptr.* = packed_bytes;
     }
     if (entry.value_ptr.len != bytes) return false;
-    linalg.sgemmTransBPrepacked(self.io, encoding, rows, out_dim, in_dim, 1, input, entry.value_ptr.*, 0, output[0 .. rows * out_dim]) catch |err| switch (err) {
+    const out = output[0 .. rows * out_dim];
+    if (bias) |values| for (0..rows) |row| @memcpy(out[row * out_dim ..][0..out_dim], values[0..out_dim]);
+    linalg.sgemmTransBPrepacked(self.io, encoding, rows, out_dim, in_dim, 1, input, entry.value_ptr.*, if (bias != null) 1 else 0, out) catch |err| switch (err) {
         error.InvalidTensorShape => return false,
         else => |e| return e,
     };
@@ -9689,8 +9697,9 @@ fn panelQuantizedLinear(request: QuantLinearRequest) !bool {
     if (!linalg.transBPanelsPreferred(request.rows, request.out_dim, request.in_dim)) return false;
     const encoding = panelEncoding(request.storage_a, request.in_dim, request.out_dim) orelse return false;
     const output = request.output_a[0 .. request.rows * request.out_dim];
-    if (request.kind == .single_no_bias and (encoding == .f32 or encoding == .f16)) {
-        if (try prepackedLinearFor(request.compute, encoding, request.storage_a.raw_bytes, request.input, output, request.rows, request.in_dim, request.out_dim)) return true;
+    if (encoding == .f32 or encoding == .f16) {
+        const bias = if (request.kind == .single_bias) request.bias_a orelse return false else null;
+        if (try prepackedLinearBiasFor(request.compute, encoding, request.storage_a.raw_bytes, request.input, bias, output, request.rows, request.in_dim, request.out_dim)) return true;
     }
     var beta: f32 = 0;
     if (request.kind == .single_bias) {
@@ -9977,6 +9986,9 @@ fn linearIntoPrepared(ctx: *anyopaque, input: CT, weight: CT, bias: CT, rows: us
     } else {
         const weight_view = try denseWeightView(self, weight);
         defer weight_view.deinit(self.allocator);
+        if (weight_buf.whole_named_weight and weight_view.owned == null) {
+            if (try prepackedLinearBiasFor(self, .f32, std.mem.sliceAsBytes(weight_view.data), getData(input), bias_data[0..out_dim], output, rows, in_dim, out_dim)) return;
+        }
         if (try preparedDenseLinear(self, getData(input), weight_view.data, output, rows, out_dim, in_dim)) {
             addLinearBiasRows(output, getData(bias), rows, out_dim);
         } else try self.dispatchSgemmTransB(rows, out_dim, in_dim, 1.0, getData(input), weight_view.data, 1.0, output);
@@ -11989,6 +12001,9 @@ fn linearNoBiasIntoPrepared(ctx: *anyopaque, input: CT, weight: CT, rows: usize,
     }
     const weight_view = try denseWeightView(self, weight);
     defer weight_view.deinit(self.allocator);
+    if (weight_buf.whole_named_weight and weight_view.owned == null) {
+        if (try prepackedLinearFor(self, .f32, std.mem.sliceAsBytes(weight_view.data), getData(input), output, rows, in_dim, out_dim)) return;
+    }
     if (!try preparedDenseLinear(self, getData(input), weight_view.data, output, rows, out_dim, in_dim))
         try self.dispatchSgemmTransB(rows, out_dim, in_dim, 1.0, getData(input), weight_view.data, 0.0, output);
     return;
