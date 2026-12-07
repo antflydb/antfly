@@ -307,6 +307,17 @@ a regular file supplied as the staging directory. It removed plaintext
 scratch and took longer on this fixture.
 [Paired CLI benchmark](../scripts/bench/portable_backup_inspect.py)
 
+On a 22,480,522-byte bundle with 512 documents across two shards, the same
+packaged Debug readers took 5.91 s with staging and 8.66 s with direct reads
+(medians of three trials per reader). A subsequent change lets inspection
+retain up to 256 KiB of metadata and slice descriptors from the validation
+pass. After validation, inspection presents this metadata before the documents.
+When the catalog exceeds the budget, the reader streams a separate metadata
+pass. In five paired runs on that larger fixture, the native Debug inspection
+entry point took 5.37 s before the change and 4.17 s with metadata reuse.
+These latter timings cover the reader entry point. The CLI figures above
+include process and command initialization.
+
 To compare inspection of a retained portable archive on two CLI builds, run
 the command below on the host that holds the recovery keyring. The earlier
 CLI receives a private scratch directory on the selected volume. The current

@@ -3138,9 +3138,12 @@ pub fn inspectPortableReader(
     if (raw.size > options.max_input_bytes) return error.BackupInputLimitExceeded;
     const source_size = raw.size;
     raw.max_block_bytes = std.math.cast(usize, options.max_logical_bytes) orelse std.math.maxInt(usize);
+    var metadata: InspectionMetadata = .{};
+    defer metadata.deinit(alloc);
     var reader: InspectionReader = .{
         .inner = try PortableArchiveReader(backup_codec.FileReader).init(raw),
         .options = options,
+        .capture_metadata = if (visitor != null and options.metadata_first) &metadata else null,
     };
     defer reader.inner.deinit(alloc);
     // Inspection carries no destination authority. Accept only the same
@@ -3151,7 +3154,13 @@ pub fn inspectPortableReader(
     const format_version = (try reader.readHeader()).format_version;
     if (comptime visitor) |visit| {
         try reader.reset(alloc);
-        if (options.metadata_first) {
+        if (options.metadata_first and metadata.complete) {
+            for (metadata.blocks.items) |payload| {
+                try options.cancellation.check();
+                try visit(context, .metadata_batch, payload);
+            }
+            metadata.deinit(alloc);
+        } else if (options.metadata_first) {
             _ = try reader.readHeader();
             while (reader.hasRemaining()) {
                 const block = try reader.readBlock(alloc);
@@ -3179,10 +3188,39 @@ pub fn inspectPortableReader(
     };
 }
 
+// Most archives have little schema metadata. Keep the first validated pass's
+// metadata in wire order so the visitor can see it before any documents.
+// Larger catalogs fall back to the streaming metadata pass.
+const InspectionMetadata = struct {
+    blocks: std.ArrayList([]u8) = .empty,
+    remaining: usize = 256 * 1024,
+    complete: bool = true,
+
+    fn remember(self: *InspectionMetadata, alloc: Allocator, payload: []const u8) void {
+        if (!self.complete) return;
+        const cost = payload.len +| @sizeOf([]u8);
+        if (cost > self.remaining) return self.deinit(alloc);
+        self.blocks.ensureUnusedCapacity(alloc, 1) catch return self.deinit(alloc);
+        const copy = alloc.dupe(u8, payload) catch return self.deinit(alloc);
+        self.blocks.appendAssumeCapacity(copy);
+        self.remaining -= cost;
+    }
+
+    fn deinit(self: *InspectionMetadata, alloc: Allocator) void {
+        for (self.blocks.items) |bytes| {
+            std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
+        self.blocks.deinit(alloc);
+        self.* = .{ .complete = false };
+    }
+};
+
 const InspectionReader = struct {
     inner: PortableArchiveReader(backup_codec.FileReader),
     options: FileInspectionOptions,
     logical_bytes: u64 = 0,
+    capture_metadata: ?*InspectionMetadata = null,
 
     fn readHeader(self: *@This()) !backup_codec.FileHeader {
         return self.inner.readHeader();
@@ -3202,6 +3240,7 @@ const InspectionReader = struct {
                 error.StreamTooLong => return error.BackupExpansionLimitExceeded,
                 else => return err,
             };
+            if (self.capture_metadata) |capture| capture.remember(alloc, block.payload);
         }
         if (block.block_type == .artifact_batch or block.block_type == .chunk_batch) {
             checkArtifactDocumentLimit(alloc, block.payload, self.options.max_document_bytes) catch |err| switch (err) {
@@ -3239,6 +3278,8 @@ const InspectionReader = struct {
 
     fn reset(self: *@This(), alloc: Allocator) !void {
         try self.inner.reset(alloc);
+        // Released AFB2 readers can rewind while priming metadata for validation.
+        self.capture_metadata = null;
         self.logical_bytes = 0;
     }
 
@@ -8300,5 +8341,57 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         const value = try store.get(a, key);
         defer a.free(value);
         try std.testing.expect(std.mem.indexOf(u8, value, fixture.value) != null);
+    }
+}
+
+test "metadata-first inspection skips a full pass within its replay budget" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Source = struct {
+        bytes: []const u8,
+        starts: usize = 0,
+        fn read(ctx: *anyopaque, out: []u8, offset: u64) !usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (offset == 0) self.starts += 1;
+            const n = @min(out.len, self.bytes.len -| offset);
+            if (n > 0) @memcpy(out[0..n], self.bytes[@intCast(offset)..][0..n]);
+            return n;
+        }
+    };
+    const Visitor = struct {
+        count: usize = 0,
+        fn visit(self: *@This(), block_type: backup_codec.BlockType, _: []const u8) !void {
+            const expected = [_]backup_codec.BlockType{ .metadata_batch, .document_batch };
+            try std.testing.expect(self.count < expected.len);
+            try std.testing.expectEqual(expected[self.count], block_type);
+            self.count += 1;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "archive", .{ .read = true });
+    defer file.close(io);
+    const doc = try backup_codec.encodeDocumentBatch(a, &.{.{ .key = "a", .value_flags = 0, .value = "{}", .timestamp_ns = 0 }});
+    defer a.free(doc);
+    for ([_]usize{ 64, 320 * 1024 }, [_]usize{ 2, 3 }) |size, expected_passes| {
+        const json = try a.alloc(u8, size);
+        defer a.free(json);
+        @memset(json, ' ');
+        json[0] = '[';
+        json[size - 1] = ']';
+        const meta = try backup_codec.encodeKeyValueBatch(a, &.{.{ .key = "\x00\x00__metadata__:enrichments", .value = json }});
+        defer a.free(meta);
+        var bytes: ArrayList(u8) = .empty;
+        defer bytes.deinit(a);
+        try backup_codec.writeHeader(&bytes, a, .{ .format_version = backup_codec.legacy_format_version, .flags = 0, .created_at_ns = 0, .backup_id = @splat(0), .table_count = 1, .shard_count = 1 });
+        try backup_codec.writeBlock(&bytes, a, .document_batch, doc);
+        try backup_codec.writeBlock(&bytes, a, .metadata_batch, meta);
+        var source: Source = .{ .bytes = bytes.items };
+        var reader = backup_codec.FileReader.init(io, file, bytes.items.len);
+        reader.view = .{ .context = &source, .read = Source.read };
+        var visitor: Visitor = .{};
+        _ = try inspectPortableReader(a, &reader, .{ .metadata_first = true }, &visitor, Visitor.visit);
+        try std.testing.expectEqual(@as(usize, 2), visitor.count);
+        try std.testing.expectEqual(expected_passes, source.starts);
     }
 }
