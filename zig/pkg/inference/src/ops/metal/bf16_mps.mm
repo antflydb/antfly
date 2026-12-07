@@ -20,6 +20,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <cstring>
 // Round FP32 to the nearest BF16 value, with ties to even.
@@ -505,6 +507,45 @@ static int readBf16Weight(id<MTLBuffer> b, int fd, uint64_t offset, size_t bytes
   return 0;
 }
 
+// Borrow exactly the expert's pages for the duration of a synchronous graph
+// call. A GGUF tensor can start between pages; the NDArray carries that offset.
+static MPSGraphTensorData *mappedBf16Weight(id<MTLDevice> device, int fd,
+                                            uint64_t offset, size_t n, size_t k) {
+  if (@available(macOS 15.0, *)) {
+    size_t bytes = n * k * sizeof(uint16_t);
+    struct stat st;
+    if (offset % sizeof(uint16_t) || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || offset > (uint64_t)st.st_size ||
+        bytes > (uint64_t)st.st_size - offset)
+      return nil;
+    const size_t page = (size_t)getpagesize();
+    size_t prefix = offset % page;
+    if (bytes > SIZE_MAX - prefix - (page - 1)) return nil;
+    size_t length = ((bytes + prefix + page - 1) / page) * page;
+    if (length > device.maxBufferLength) return nil;
+    void *pages = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE,
+                       fd, (off_t)(offset - prefix));
+    if (pages == MAP_FAILED) return nil;
+    id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:pages length:length
+        options:MTLResourceStorageModeShared deallocator:^(void *ptr, NSUInteger size) {
+          munmap(ptr, size);
+        }];
+    if (!buffer) {
+      munmap(pages, length);
+      return nil;
+    }
+    auto desc = [MPSNDArrayDescriptor descriptorWithDataType:MPSDataTypeBFloat16
+                                                       shape:@[ @(n), @(k) ]];
+    @try {
+      auto array = [[MPSNDArray alloc] initWithBuffer:buffer offset:prefix descriptor:desc];
+      if (array) return [[MPSGraphTensorData alloc] initWithMPSNDArray:array];
+    } @catch (NSException *) {
+      // A device may require stricter alignment for this matrix view.
+    }
+  }
+  return nil;
+}
+
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset) {
   @autoreleasepool {
@@ -531,13 +572,17 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       static auto widen = conversion(device, @"widen_bf16");
       auto a = [device newBufferWithLength:m * k * 2
                                    options:MTLResourceStorageModeShared];
-      auto b = [device newBufferWithLength:n * k * 2
-                                   options:MTLResourceStorageModeShared];
+      MPSGraphTensorData *wt = nil;
+      const char *mapped = std::getenv("ANTFLY_DIFFUSIONGEMMA_METAL_MAP_EXPERT_MATRIX");
+      if (fd >= 0 && mapped && std::strcmp(mapped, "1") == 0)
+        wt = mappedBf16Weight(device, fd, offset, n, k);
+      auto b = wt ? nil : [device newBufferWithLength:n * k * 2
+                                             options:MTLResourceStorageModeShared];
       auto c = [device newBufferWithLength:m * n * 2
                                    options:MTLResourceStorageModeShared];
-      if (!a || !b || !c || !pack || !widen)
+      if (!a || (!wt && !b) || !c || !pack || !widen)
         return 3;
-      if (fd >= 0) {
+      if (fd >= 0 && !wt) {
         if (int status = readBf16Weight(b, fd, offset, n * k * sizeof(uint16_t)))
           return status;
       }
@@ -579,8 +624,7 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
           [[MPSGraphTensorData alloc] initWithMTLBuffer:a
                                                   shape:@[ @(m), @(k) ]
                                                dataType:MPSDataTypeBFloat16];
-      MPSGraphTensorData *wt =
-          [[MPSGraphTensorData alloc] initWithMTLBuffer:b
+      if (!wt) wt = [[MPSGraphTensorData alloc] initWithMTLBuffer:b
                                                   shape:@[ @(n), @(k) ]
                                                dataType:MPSDataTypeBFloat16];
       id<MTLCommandBuffer> finish = command;
