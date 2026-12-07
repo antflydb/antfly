@@ -159,5 +159,111 @@
         "mmv_nr4_nsg4": 76800
       }
     }
+  ],
+  "explicit_global_override_screen": [
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr4-nsg2",
+      "rep": 0,
+      "wall_s": 11.831730874953791,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6753.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr8-nsg2",
+      "rep": 0,
+      "wall_s": 12.01589091704227,
+      "prefill_ms": 4669.0,
+      "decode_ms": 7008.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 0,
+      "wall_s": 11.747650625067763,
+      "prefill_ms": 4670.0,
+      "decode_ms": 6754.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 0,
+      "wall_s": 11.868935332982801,
+      "prefill_ms": 4666.0,
+      "decode_ms": 6741.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr4-nsg2",
+      "rep": 1,
+      "wall_s": 11.882182957953773,
+      "prefill_ms": 4675.0,
+      "decode_ms": 6758.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "all:nr8-nsg2",
+      "rep": 1,
+      "wall_s": 12.046760375029407,
+      "prefill_ms": 4663.0,
+      "decode_ms": 7025.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr8_nsg2": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control-end",
+      "rep": 1,
+      "wall_s": 11.748477292014286,
+      "prefill_ms": 4664.0,
+      "decode_ms": 6752.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    },
+    {
+      "case": "separate-prefill-pairs",
+      "arm": "control",
+      "rep": 1,
+      "wall_s": 11.725827374961227,
+      "prefill_ms": 4669.0,
+      "decode_ms": 6755.0,
+      "matches_frozen": true,
+      "first_difference": null,
+      "schedule_counts": {
+        "mmv_nr4_nsg4": 76800
+      }
+    }
   ]
 }
