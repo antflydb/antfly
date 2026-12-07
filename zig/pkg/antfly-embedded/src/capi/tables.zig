@@ -355,9 +355,13 @@ fn createProtected(handle: *h.Handle, description: catalog.Protection) !void {
     const owner = try protected.mountNamed(handle, record, .create);
     errdefer owner.close();
     var confirmed = description;
-    confirmed.enrolled_file_id = switch (owner) {
-        inline else => |table| try table.confirmEnrollment(handle.protected_authority.?.secret),
+    const secret = handle.protected_authority.?.secret;
+    const receipt = switch (owner) {
+        inline else => |table| try table.signedEnrollment(secret),
     };
+    confirmed.enrolled_file_id = receipt.file_id;
+    confirmed.enrollment_tag = receipt.tag;
+    try handle.protected_authority.?.verifyCatalogEnrollment(confirmed);
     const owned = try confirmed.clone(handle.alloc);
     errdefer owned.deinit();
     const name = try handle.alloc.dupe(u8, record.name);

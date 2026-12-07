@@ -104,6 +104,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         assert "reports" in db.list_tables()
         table = db.protected_table("reports")
         enrollment = table.policy()
+        assert len(bytes(enrollment["enrollment_tag"])) == 32
         policy = enrollment["policy"]
         if sql_ddl:
             assert int(receipt["table_id"]) == policy["table_id"]
@@ -132,6 +133,13 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         with pytest.raises(af.errors.InvalidArgumentError):
             db.backup()
         assert b"private-sdk-marker" not in (path / "embedded" / "tables" / f"{policy['table_id']}.aflite").read_bytes()
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        wrong_signer = secrets.token_bytes(32)
+        db.configure_protected_tables(options, signing_secret=wrong_signer)
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").policy()
+        with pytest.raises(af.errors.AntflyError):
+            db.protected_table("reports").rewrap_key("file", "key", operator_secret=wrong_signer)
     with af.open(path, storage=af.Storage.DIRECTORY) as db:
         table = db.protected_table("reports")
         with pytest.raises(af.errors.InvalidArgumentError):

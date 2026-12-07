@@ -66,6 +66,47 @@ pub const Policy = struct {
     }
 };
 
+const enrollment_record = "\x00antfly/protected-table/enrollment/v1";
+pub const EnrollmentReceipt = struct {
+    file_id: [16]u8,
+    tag: [32]u8,
+
+    pub fn verify(self: EnrollmentReceipt, a: A, policy: Policy, issuer: []const u8, schema: ?[]const u8, secret: []const u8) !void {
+        if (secret.len < 32) return error.Forbidden;
+        const description = try std.json.Stringify.valueAlloc(a, policy, .{});
+        defer a.free(description);
+        try self.verifyBinding(secret, policyBinding(description, issuer, schema));
+    }
+
+    fn verifyBinding(self: EnrollmentReceipt, secret: []const u8, binding: [32]u8) !void {
+        const expected = signEnrollment(secret, binding, self.file_id);
+        if (!std.crypto.timing_safe.eql([32]u8, expected, self.tag)) return error.Forbidden;
+    }
+};
+
+fn signEnrollment(secret: []const u8, binding: [32]u8, file_id: [16]u8) [32]u8 {
+    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+    mac.update("antfly/protected-table/file-enrollment/v1\x00");
+    mac.update(&binding);
+    mac.update(&file_id);
+    var tag: [32]u8 = undefined;
+    mac.final(&tag);
+    return tag;
+}
+
+fn policyBinding(description: []const u8, issuer: []const u8, schema: ?[]const u8) [32]u8 {
+    var hash = Sha.init(.{});
+    if (schema) |bytes| {
+        hash.update("antfly/protected-relational-policy/v1\x00");
+        var schema_hash: [32]u8 = undefined;
+        Sha.hash(bytes, &schema_hash, .{});
+        hash.update(&schema_hash);
+    } else hash.update("antfly/protected-document-policy/v1\x00");
+    hash.update(description);
+    hash.update(issuer);
+    return hash.finalResult();
+}
+
 /// The host owns the providers and live principal revision for the handle's
 /// lifetime. The signing secret and immutable policy are copied at open.
 pub const Config = struct {
@@ -80,6 +121,7 @@ pub const Config = struct {
     field_keys: ?record.KeyProvider,
     file_wrapping_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
+    enrollment: union(enum) { legacy, issue, confirmed: [32]u8 } = .legacy,
 
     /// Statement admission takes the catalog epoch from the SQL ACL snapshot
     /// that supplied the roles. Recheck it against the live catalog at use.
@@ -100,8 +142,10 @@ const FileKeys = struct {
     relational: bool,
     rotation_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
+    signed_enrollment: bool = false,
 
     fn label(self: *FileKeys) []const u8 {
+        if (self.signed_enrollment) return if (self.relational) "protected-column-v2" else "protected-document-v2";
         return if (self.relational) "protected-column" else "protected-document";
     }
 
@@ -111,7 +155,10 @@ const FileKeys = struct {
             const required = std.fmt.bytesToHex(file_id, .lower);
             if (!std.mem.eql(u8, id.key, &required)) return error.InvalidProtectedFieldPolicy;
         }
-        return .{ .scope = if (self.relational) "antfly/lite/protected-column-file/v1" else "antfly/lite/protected-document-file/v1", .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = 1 };
+        const scope = if (self.signed_enrollment)
+            (if (self.relational) "antfly/lite/protected-column-file/v2" else "antfly/lite/protected-document-file/v2")
+        else if (self.relational) "antfly/lite/protected-column-file/v1" else "antfly/lite/protected-document-file/v1";
+        return .{ .scope = scope, .key = try std.fmt.bufPrint(buffer, "{x}/{s}", .{ &self.binding, id.key }), .revision = 1 };
     }
 
     fn wrap(ptr: *anyopaque, a: A, id: record.Identity, key: *const record.DataKey) !record.WrappedKey {
@@ -179,7 +226,7 @@ const State = struct {
         if (cfg.signing_secret.len < 32 or cfg.issuer.len == 0 or cfg.auth_revision.load(.acquire) == 0) return error.InvalidProtectedFieldPolicy;
         const state = try a.create(State);
         errdefer a.destroy(state);
-        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id } };
+        state.* = .{ .alloc = a, .io = io, .arena = .init(a), .config = cfg, .file_keys = .{ .provider = cfg.file_keys, .alloc = a, .io = io, .binding = undefined, .relational = schema != null, .enrolled_file_id = cfg.enrolled_file_id, .signed_enrollment = cfg.enrollment != .legacy } };
         errdefer state.arena.deinit();
         const scratch = state.arena.allocator();
         if (cfg.file_wrapping_key_id) |id| {
@@ -189,7 +236,6 @@ const State = struct {
         const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
         state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
-        var hash = Sha.init(.{});
         if (schema) |bytes| {
             const live_epoch = cfg.sql_catalog_epoch orelse return error.InvalidProtectedColumnPolicy;
             if (live_epoch.load(.acquire) < cfg.policy.catalog_epoch) return error.InvalidProtectedColumnPolicy;
@@ -199,14 +245,12 @@ const State = struct {
                 if (role.len != 32 or std.mem.allEqual(u8, role, '0')) return error.InvalidProtectedColumnPolicy;
                 for (role) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidProtectedColumnPolicy;
             }
-            hash.update("antfly/protected-relational-policy/v1\x00");
-            var schema_hash: [32]u8 = undefined;
-            Sha.hash(bytes, &schema_hash, .{});
-            hash.update(&schema_hash);
-        } else hash.update("antfly/protected-document-policy/v1\x00");
-        hash.update(description);
-        hash.update(state.config.issuer);
-        state.file_keys.binding = hash.finalResult();
+        }
+        state.file_keys.binding = policyBinding(description, cfg.issuer, schema);
+        if (cfg.enrollment == .confirmed) {
+            const receipt: EnrollmentReceipt = .{ .file_id = cfg.enrolled_file_id orelse return error.InvalidProtectedFieldPolicy, .tag = cfg.enrollment.confirmed };
+            try receipt.verifyBinding(cfg.signing_secret, state.file_keys.binding);
+        }
         state.config.signing_secret = try scratch.dupe(u8, cfg.signing_secret);
         return state;
     }
@@ -493,7 +537,7 @@ pub const Table = opaque {
     fn createWithSchema(a: A, io: std.Io, path: []const u8, config: Config, schema: ?[]const u8) !*Table {
         // Creation always starts a fresh identity. An admitted identity can
         // reopen a previous create, but cannot authorize a replacement.
-        if (config.enrolled_file_id != null) return error.InvalidProtectedFieldPolicy;
+        if (config.enrolled_file_id != null or config.enrollment == .confirmed) return error.InvalidProtectedFieldPolicy;
         const field_provider = config.field_keys orelse return error.ProtectedFieldKeyRequired;
         const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
@@ -513,6 +557,11 @@ pub const Table = opaque {
                 }
             }
             try s.setFileIdentity();
+            if (s.config.enrollment == .issue) {
+                const tag = signEnrollment(s.config.signing_secret, s.file_keys.binding, s.config.enrolled_file_id.?);
+                try s.connection.backend.native_docstore.?.putCatalogRecord(enrollment_record, &tag);
+                s.config.enrollment = .{ .confirmed = tag };
+            }
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
             try io.randomSecure(&key);
@@ -531,6 +580,7 @@ pub const Table = opaque {
     }
 
     fn openWithSchema(a: A, io: std.Io, path: []const u8, config: Config, read_only: bool, schema: ?[]const u8) !*Table {
+        if (config.enrollment == .issue) return error.InvalidProtectedFieldPolicy;
         const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
         return try mount(s, path, read_only);
@@ -545,6 +595,11 @@ pub const Table = opaque {
             if (!std.mem.eql(u8, expected, stored) or !s.connection.db.usesRelationalStorage()) return error.InvalidProtectedColumnPolicy;
         }
         try s.setFileIdentity();
+        if (s.config.enrollment == .confirmed) {
+            const saved = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, enrollment_record) orelse return error.InvalidProtectedFieldPolicy;
+            defer s.alloc.free(saved);
+            if (saved.len != 32 or !std.crypto.timing_safe.eql([32]u8, saved[0..32].*, s.config.enrollment.confirmed)) return error.InvalidProtectedFieldPolicy;
+        }
         s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         const encoded = try record.decode(s.wrapped);
         if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
@@ -588,6 +643,13 @@ pub const Table = opaque {
         defer key.deinit(s.alloc);
         if (key.bytes.len != 32) return error.CorruptInput;
         return s.config.enrolled_file_id.?;
+    }
+
+    pub fn signedEnrollment(self: *Table, operator_secret: []const u8) !EnrollmentReceipt {
+        const id = try self.confirmEnrollment(operator_secret);
+        const s = self.state();
+        if (s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+        return .{ .file_id = id, .tag = s.config.enrollment.confirmed };
     }
 
     /// The integrity walk checks the recoverable active image using the
@@ -883,6 +945,10 @@ pub const ColumnTable = opaque {
         return self.table().rewrapFieldKey(operator_secret, target_id);
     }
 
+    pub fn signedEnrollment(self: *ColumnTable, operator_secret: []const u8) !EnrollmentReceipt {
+        return self.table().signedEnrollment(operator_secret);
+    }
+
     pub fn confirmEnrollment(self: *ColumnTable, operator_secret: []const u8) ![16]u8 {
         return self.table().confirmEnrollment(operator_secret);
     }
@@ -1074,6 +1140,33 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             try std.testing.expect(!std.mem.eql(u8, &pinned.enrolled_file_id.?, &other_id));
             try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, other_path, pinned, false));
             try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.create(a, io, other_path, pinned));
+            var issuing = cfg;
+            issuing.enrollment = .issue;
+            const signed_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "signed.aflite" });
+            const signed_table = try Table.create(a, io, signed_path, issuing);
+            const receipt = try signed_table.signedEnrollment(signing);
+            signed_table.close();
+            try receipt.verify(a, cfg.policy, cfg.issuer, null, signing);
+            const other_signer = "22222222222222222222222222222222";
+            try std.testing.expectError(error.Forbidden, receipt.verify(a, cfg.policy, cfg.issuer, null, other_signer));
+            var changed_policy = cfg.policy;
+            changed_policy.generation += 1;
+            try std.testing.expectError(error.Forbidden, receipt.verify(a, changed_policy, cfg.issuer, null, signing));
+            var signed_cfg = cfg;
+            signed_cfg.enrolled_file_id = receipt.file_id;
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, signed_path, signed_cfg, false));
+            signed_cfg.enrollment = .{ .confirmed = receipt.tag };
+            signed_cfg.signing_secret = other_signer;
+            try std.testing.expectError(error.Forbidden, Table.open(a, io, signed_path, signed_cfg, true));
+            // Correct public configuration and independently valid outer tag
+            // still have to match the original protected catalog record.
+            signed_cfg.enrollment = .{ .confirmed = signEnrollment(other_signer, table.state().file_keys.binding, receipt.file_id) };
+            try std.testing.expectError(error.InvalidProtectedFieldPolicy, Table.open(a, io, signed_path, signed_cfg, true));
+            signed_cfg.signing_secret = signing;
+            signed_cfg.enrollment = .{ .confirmed = receipt.tag };
+            signed_cfg.field_keys = null;
+            const signed_reader = try Table.open(a, io, signed_path, signed_cfg, true);
+            signed_reader.close();
             const snapshot = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(disk.path).?, "pinned.aflite" });
             try table.copyArchiveSnapshot(signing, snapshot);
             pinned.field_keys = null;

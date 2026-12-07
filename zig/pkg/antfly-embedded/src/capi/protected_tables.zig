@@ -69,9 +69,17 @@ pub const Mount = struct {
         a.destroy(self);
     }
 
-    pub fn config(self: *Mount, desc: catalog.Protection) !values.Config {
+    pub fn verifyCatalogEnrollment(self: *Mount, desc: catalog.Protection) !void {
         if (!std.mem.eql(u8, desc.issuer, self.options.issuer) or !std.mem.eql(u8, desc.policy.database, self.options.database)) return error.Forbidden;
-        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .enrolled_file_id = desc.enrolled_file_id, .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null, .field_keys = if (self.field) |*k| k.provider() else null };
+        if (desc.enrollment_tag) |tag| {
+            const receipt: values.EnrollmentReceipt = .{ .tag = tag, .file_id = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog };
+            try receipt.verify(self.disk.alloc, desc.policy, desc.issuer, desc.relational_schema, self.secret);
+        }
+    }
+
+    pub fn config(self: *Mount, desc: catalog.Protection) !values.Config {
+        try self.verifyCatalogEnrollment(desc);
+        return .{ .policy = desc.policy, .issuer = desc.issuer, .signing_secret = self.secret, .auth_revision = &self.revision, .sql_catalog_epoch = &self.epoch, .file_keys = self.disk.provider(), .enrolled_file_id = desc.enrolled_file_id, .enrollment = if (desc.enrollment_tag) |tag| .{ .confirmed = tag } else .legacy, .file_wrapping_key_id = if (desc.file_rotation) |v| v.wrapping_key_id else null, .field_keys = if (self.field) |*k| k.provider() else null };
     }
 };
 
@@ -95,11 +103,12 @@ pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: enum { create
     if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
     const authority = handle.protected_authority orelse return error.Forbidden;
     const protection = record.protection orelse return error.InvalidEmbeddedTableCatalog;
-    const cfg = try authority.config(protection);
+    var cfg = try authority.config(protection);
     const io = authority.io.io();
     const path = try pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, record);
     defer handle.alloc.free(path);
     if (mode == .create) {
+        cfg.enrollment = .issue;
         const dir = std.fs.path.dirname(path).?;
         const embedded = std.fs.path.dirname(dir).?;
         const fs = @import("antfly_runtime_fs").fs_paths;

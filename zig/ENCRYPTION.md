@@ -541,9 +541,16 @@ receipt, SQL returns `40003`. Reopen the catalog and inspect the table’s polic
 before deciding whether creation must be retried. A later open checks the ID
 before unwrapping the file key. A separately initialized file with the same
 table, policy, issuer and wrapping keys has a different ID and is refused.
-A stable copy or wrapping-key rotation retains the original ID. Older
-catalogs and archives continue to open under their recorded policy. Restoring
-an older managed archive records its verified file ID in the new catalog.
+A stable copy or wrapping-key rotation retains the original ID.
+For fresh named enrollments the owner authenticates the ID and the exact
+policy, issuer and relational schema with the configured signing secret.
+The catalog checks the tag before publication. On reopen, the tag must also
+match the copy inside the encrypted file. The file’s wrapping domain identifies
+this format, so dropping the catalog tag cannot select a legacy reader.
+Keep the enrollment signing secret recoverable independently of the file
+and field wrapping keys. Older catalogs and archives retain their original
+signer behavior. Restoring an older managed archive records its verified file
+ID in the new catalog.
 [Protected storage owner](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
 
 A configured directory root can export all tables or select named tables with

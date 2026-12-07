@@ -70,6 +70,7 @@ fn policy(root: *h.Handle, name: []const u8, out: *Buffer) !void {
     try catalog.loadCatalog(root);
     const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const enrollment = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
+    if (root.protected_authority) |mounted| try mounted.verifyCatalogEnrollment(enrollment.value);
     out.* = try api.stringifyJson(enrollment.value);
 }
 

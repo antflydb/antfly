@@ -32,6 +32,7 @@ pub const Protection = struct {
     /// The authenticated Lite file created for this catalog entry. Existing
     /// catalogs and archives predate the physical enrollment receipt.
     enrolled_file_id: ?[16]u8 = null,
+    enrollment_tag: ?[32]u8 = null,
 
     pub fn jsonStringify(self: Protection, writer: anytype) !void {
         try writer.beginObject();
@@ -39,7 +40,7 @@ pub const Protection = struct {
             try writer.objectField(field);
             try writer.write(@field(self, field));
         }
-        inline for (.{ "file_rotation", "enrolled_file_id" }) |field| {
+        inline for (.{ "file_rotation", "enrolled_file_id", "enrollment_tag" }) |field| {
             if (@field(self, field)) |value| {
                 try writer.objectField(field);
                 try writer.write(value);
@@ -108,6 +109,7 @@ pub fn validate(a: A, catalog: Catalog) !void {
     for (catalog.tables) |record| {
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
         if (record.protection) |protection| {
+            if (protection.enrollment_tag != null and protection.enrolled_file_id == null) return error.InvalidEmbeddedTableCatalog;
             if (protection.file_rotation) |rotation| {
                 if (std.mem.allEqual(u8, &rotation.version, 0)) return error.InvalidEmbeddedTableCatalog;
                 @import("../../common/secret_contract.zig").validateName(rotation.wrapping_key_id) catch return error.InvalidEmbeddedTableCatalog;
