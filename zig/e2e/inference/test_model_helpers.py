@@ -179,7 +179,7 @@ def test_explicit_variant_uses_registry_install_path(monkeypatch, tmp_path):
     variant_hash = hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
 
     # Installations live in the repository container with readable names.
-    assert _model_path(spec) == tmp_path / "owner" / "model" / "gguf:Q4_K_M"
+    assert _model_path(spec) == tmp_path / "owner" / "model" / "gguf%3AQ4_K_M"
 
     # A pre-container install keeps resolving until the next pull migrates it.
     legacy = tmp_path / "owner" / f"model--antfly-{variant_hash}"
@@ -200,10 +200,21 @@ def test_bare_model_name_prefers_the_default_installation(monkeypatch, tmp_path)
         model_dir = tmp_path / "owner" / "model" / install
         model_dir.mkdir(parents=True)
         (model_dir / "model.gguf").write_bytes(b"complete")
+        (model_dir / models.MANAGED_DOWNLOAD_COMPLETE).write_text(
+            json.dumps({"version": 1, "artifacts": [{"path": "model.gguf", "size": 8}]})
+        )
 
     assert (
         find_local_model_path("owner/model") == tmp_path / "owner" / "model" / "default"
     )
+
+
+def test_flat_nested_payload_keeps_model_root(monkeypatch, tmp_path):
+    monkeypatch.setenv("ANTFLY_INFERENCE_MODELS_DIR", str(tmp_path))
+    repo = tmp_path / "owner" / "manual"
+    (repo / "onnx").mkdir(parents=True)
+    (repo / "onnx" / "model.onnx").write_bytes(b"payload")
+    assert find_local_model_path("owner/manual") == repo
 
 
 def test_bare_model_name_finds_completed_explicit_variant(monkeypatch, tmp_path):

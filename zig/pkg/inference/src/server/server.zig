@@ -947,20 +947,14 @@ fn gemma4MtpAssistantSiblingPath(
     const base_name = std.fs.path.basename(repo_path);
     if (ascii_compat.indexOfIgnoreCase(base_name, "gemma-4-") == null) return null;
     if (ascii_compat.indexOfIgnoreCase(base_name, "-qat-") == null) return null;
-    const sibling = (if (in_container) std.fmt.allocPrint(
-        allocator,
-        "{s}-unquantized-assistant/{s}",
-        .{ repo_path[0 .. repo_path.len - suffix.len], registry_mod.install_layout.default_install_name },
-    ) else std.fmt.allocPrint(
-        allocator,
-        "{s}-unquantized-assistant",
-        .{repo_path[0 .. repo_path.len - suffix.len]},
-    )) catch return null;
-    _ = std.Io.Dir.cwd().statFile(io, sibling, .{}) catch {
-        allocator.free(sibling);
-        return null;
-    };
-    return sibling;
+    const sibling = std.fmt.allocPrint(allocator, "{s}-unquantized-assistant", .{repo_path[0 .. repo_path.len - suffix.len]}) catch return null;
+    defer allocator.free(sibling);
+    const current = std.fs.path.join(allocator, &.{ sibling, registry_mod.install_layout.default_install_name }) catch return null;
+    if (dirContainsModel(current)) return current;
+    allocator.free(current);
+    if (dirContainsModel(sibling)) return allocator.dupe(u8, sibling) catch null;
+    _ = io;
+    return null;
 }
 
 /// A discovered drafter must parse as a model before it may join the request:

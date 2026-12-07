@@ -20,7 +20,7 @@
 //!   .antfly-blobs/sha256/<aa>/<digest>      content store (blob_store.zig)
 //!   <owner>/<name>/                          one container per Hub repository
 //!     default/                               the variant-less (auto) selection
-//!     gguf:Q4_K_M/                           one installation per selection
+//!     gguf%3AQ4_K_M/                           one installation per selection
 //!     onnx@release%2Fv2/                     percent-encoded where needed
 //!     .<install>.antfly-download.lock        per-installation pull state
 //! ```
@@ -37,7 +37,7 @@
 //! container on the next pull.
 
 const std = @import("std");
-const builtin = @import("builtin");
+const download = @import("download.zig");
 const managed_receipt = @import("managed_receipt.zig");
 
 pub const default_install_name = "default";
@@ -50,8 +50,6 @@ fn isPlainByte(c: u8, first: bool) bool {
         'A'...'Z', 'a'...'z', '0'...'9', '_', '-', '+', '=', ',', '@' => true,
         // A leading dot would hide the installation from discovery.
         '.' => !first,
-        // Windows reserves ':' in path components.
-        ':' => builtin.os.tag != .windows,
         else => false,
     };
 }
@@ -63,6 +61,14 @@ fn variantDigestHex(variant: []const u8) [16]u8 {
     return hex[0..16].*;
 }
 
+fn reservedDeviceName(variant: []const u8) bool {
+    const stem = variant[0 .. std.mem.indexOfScalar(u8, variant, '.') orelse variant.len];
+    for ([_][]const u8{ "con", "aux", "nul", "prn" }) |name|
+        if (std.ascii.eqlIgnoreCase(stem, name)) return true;
+    return stem.len == 4 and stem[3] >= '1' and stem[3] <= '9' and
+        (std.ascii.eqlIgnoreCase(stem[0..3], "com") or std.ascii.eqlIgnoreCase(stem[0..3], "lpt"));
+}
+
 /// Directory name for an installation of `variant` (the raw variant string of
 /// a `ModelRef`, including any `@revision`). `auto` maps to `default`; other
 /// variants keep their spelling with unsafe bytes percent-encoded, which keeps
@@ -72,9 +78,12 @@ pub fn installNameAlloc(allocator: std.mem.Allocator, variant: []const u8) ![]u8
     if (std.mem.eql(u8, variant, "auto")) return allocator.dupe(u8, default_install_name);
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
+    const escape_first = std.ascii.eqlIgnoreCase(variant, default_install_name) or reservedDeviceName(variant);
     for (variant, 0..) |c, i| {
         // Reserve the literal `default` for the auto selection.
-        const force = i == 0 and std.mem.eql(u8, variant, default_install_name);
+        const force = (i == 0 and escape_first) or
+            (c == '.' and (std.ascii.eqlIgnoreCase(variant[i..], ".gguf") or
+                std.ascii.eqlIgnoreCase(variant[i..], ".onnx") or i + 1 == variant.len));
         if (!force and isPlainByte(c, i == 0)) {
             try out.append(allocator, c);
         } else {
@@ -144,42 +153,188 @@ fn hasPublicationMarker(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) bool 
     return false;
 }
 
-/// True when `path` is a repository container: it holds no model content of
-/// its own (no top-level regular files, no publication markers) and at least
-/// one child directory is a managed installation. Legacy flat installations
-/// always have top-level files or a receipt, so they never qualify, even when
-/// an installation subdirectory is named like model content (`onnx`).
+/// True when `path` is a repository container: it has no publication markers
+/// of its own and at least
+/// one child directory is a managed installation. A README beside installations does not change their identity.
 pub fn isInstallContainer(io: std.Io, path: []const u8) bool {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
     defer dir.close(io);
     if (hasPublicationMarker(io, dir, "")) return false;
     var it = dir.iterate();
-    var has_install = false;
     while (it.next(io) catch return false) |entry| {
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         switch (entry.kind) {
             .directory => {
-                if (!has_install and hasPublicationMarker(io, dir, entry.name)) has_install = true;
+                if (hasPublicationMarker(io, dir, entry.name)) return true;
             },
-            .sym_link, .unknown => {},
-            else => return false,
+            else => {},
         }
     }
-    return has_install;
+    return false;
 }
 
 /// True when `path` holds model content directly: the shape of a legacy
 /// flat installation (or a hand-placed model) rather than a container.
 pub fn hasFlatContent(io: std.Io, path: []const u8) bool {
+    if (isInstallContainer(io, path)) return false;
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
     defer dir.close(io);
     if (hasPublicationMarker(io, dir, "")) return true;
     var it = dir.iterate();
     while (it.next(io) catch return false) |entry| {
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
-        if (entry.kind == .file) return true;
+        if (entry.kind == .file or entry.kind == .sym_link) return true;
+        if (entry.kind == .directory and std.mem.eql(u8, entry.name, "onnx") and
+            !hasPublicationMarker(io, dir, entry.name)) return true;
     }
     return false;
+}
+
+pub const ModelRef = struct {
+    owner: []const u8,
+    name: []const u8,
+    variant: []const u8, // auto, gguf, gguf:Q4_K_M, mmproj, onnx, f32, i8, safetensors, hybrid, etc.
+
+    pub fn parse(ref: []const u8) !ModelRef {
+        // Strip "hf:" prefix if present
+        var input = ref;
+        if (std.mem.startsWith(u8, input, "hf:")) {
+            input = input[3..];
+        }
+
+        // Parse "owner/name:variant" or "owner/name"
+        var variant: []const u8 = "auto";
+        var name_part = input;
+
+        if (std.mem.indexOfScalar(u8, input, ':')) |colon| {
+            variant = input[colon + 1 ..];
+            name_part = input[0..colon];
+        } else if (std.mem.indexOfScalar(u8, input, '@')) |at| {
+            variant = input[at..];
+            name_part = input[0..at];
+        }
+
+        if (std.mem.indexOfScalar(u8, name_part, '/')) |slash| {
+            const owner = name_part[0..slash];
+            const name = name_part[slash + 1 ..];
+            if (!hubRepoComponentIsSafe(owner) or
+                !hubRepoComponentIsSafe(name) or
+                !modelVariantIsSafe(variant))
+            {
+                return error.InvalidModelRef;
+            }
+            return .{ .owner = owner, .name = name, .variant = variant };
+        }
+
+        return error.InvalidModelRef;
+    }
+};
+
+pub fn hubRepoComponentIsSafe(component: []const u8) bool {
+    if (component.len == 0 or
+        std.mem.eql(u8, component, ".") or
+        std.mem.eql(u8, component, "..")) return false;
+    for (component) |char| {
+        if (!std.ascii.isAlphanumeric(char) and char != '-' and char != '_' and char != '.') return false;
+    }
+    return true;
+}
+
+pub fn modelVariantIsSafe(variant: []const u8) bool {
+    if (variant.len == 0 or variant.len > 512) return false;
+    const parts = download.parseVariantRevision(variant) catch return false;
+    if (std.mem.indexOfAny(u8, parts.variant, "/\\") != null) return false;
+    var components = std.mem.splitScalar(u8, parts.variant, ':');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+        for (component) |byte| {
+            if (byte < 0x20 or byte == 0x7f) return false;
+        }
+    }
+    return true;
+}
+
+/// Return the install directory for a Hub reference:
+/// `<models>/<owner>/<name>/<install>` (see install_layout.zig). Every
+/// selection is its own installation, so formats, quantizations and revisions
+/// coexist and are never mistaken for one another; the variant-less `auto`
+/// selection is `default`.
+pub fn modelInstallDirAlloc(
+    allocator: std.mem.Allocator,
+    models_dir: []const u8,
+    ref: ModelRef,
+) ![]u8 {
+    return installDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
+}
+
+/// Location earlier releases used for `ref`: `<owner>/<name>` for `auto` and
+/// `<owner>/<name>--antfly-<hash>` otherwise. Still resolved until migrated.
+pub fn legacyModelInstallDirAlloc(
+    allocator: std.mem.Allocator,
+    models_dir: []const u8,
+    ref: ModelRef,
+) ![]u8 {
+    return legacyInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
+}
+
+/// The directory a pull of `ref` installs into. A hand-placed model directly
+/// at `<owner>/<name>` cannot become a container, so pulls there keep the
+/// legacy locations. A primary name already held by a different variant (only
+/// possible on a case-insensitive filesystem) uses the digest-qualified name.
+pub fn pullInstallDirAlloc(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, ref: ModelRef) ![]u8 {
+    const repo = try repoDirAlloc(allocator, models_dir, ref.owner, ref.name);
+    defer allocator.free(repo);
+    if (hasFlatContent(io, repo)) return legacyModelInstallDirAlloc(allocator, models_dir, ref);
+    const alternate = try alternateInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
+    errdefer allocator.free(alternate);
+    if (try download.pathExists(std.Io.Dir.cwd(), io, alternate)) return alternate;
+    const primary = try modelInstallDirAlloc(allocator, models_dir, ref);
+    if (download.managedDownloadState(allocator, io, primary) == .complete and !installMatches(allocator, io, primary, ref)) {
+        allocator.free(primary);
+        return alternate;
+    }
+    allocator.free(alternate);
+    return primary;
+}
+
+const LockedDestination = struct {
+    path: []u8,
+    lock: std.Io.File,
+
+    pub fn deinit(self: LockedDestination, allocator: std.mem.Allocator, io: std.Io) void {
+        self.lock.close(io);
+        allocator.free(self.path);
+    }
+};
+
+pub fn lockPullDestination(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, ref: ModelRef) !LockedDestination {
+    while (true) {
+        const path = try pullInstallDirAlloc(allocator, io, models_dir, ref);
+        errdefer allocator.free(path);
+        try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+        const lock_path = try download.managedModelLockPathAlloc(allocator, path);
+        defer allocator.free(lock_path);
+        const lock = try std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive });
+        errdefer lock.close(io);
+        // A case-equivalent variant may have published while we waited.
+        const current = try pullInstallDirAlloc(allocator, io, models_dir, ref);
+        defer allocator.free(current);
+        if (std.mem.eql(u8, current, path)) return .{ .path = path, .lock = lock };
+        lock.close(io);
+        allocator.free(path);
+    }
+}
+
+/// A completed installation at `path` was pulled for `ref`.
+pub fn installMatches(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ref: ModelRef) bool {
+    var receipt = (managed_receipt.loadValidated(allocator, io, path) catch return false) orelse return false;
+    defer receipt.deinit();
+    return matchesRef(&receipt, ref);
+}
+
+pub fn matchesRef(receipt: *const managed_receipt.ValidatedReceipt, ref: ModelRef) bool {
+    const source = receipt.parsed.value.source orelse return receipt.parsed.value.version == 1 and std.mem.eql(u8, ref.variant, "auto");
+    return std.mem.eql(u8, source.owner, ref.owner) and std.mem.eql(u8, source.name, ref.name) and std.mem.eql(u8, source.variant, ref.variant);
 }
 
 test "install names are readable, distinct, and filesystem safe" {
@@ -190,6 +345,10 @@ test "install names are readable, distinct, and filesystem safe" {
         .{ .variant = "onnx@release/v2", .expected = "onnx@release%2Fv2" },
         .{ .variant = "@main", .expected = "@main" },
         .{ .variant = "default", .expected = "%64efault" },
+        .{ .variant = "weights.gguf", .expected = "weights%2Egguf" },
+        .{ .variant = "CON.bin", .expected = "%43ON.bin" },
+        .{ .variant = "speaker.onnx", .expected = "speaker%2Eonnx" },
+        .{ .variant = "gguf:Q4", .expected = "gguf%3AQ4" },
         .{ .variant = "a%b", .expected = "a%25b" },
     };
     for (cases) |case| {
@@ -199,7 +358,7 @@ test "install names are readable, distinct, and filesystem safe" {
     }
     const colon = try installNameAlloc(a, "gguf:Q4_K_M");
     defer a.free(colon);
-    try std.testing.expectEqualStrings(if (builtin.os.tag == .windows) "gguf%3AQ4_K_M" else "gguf:Q4_K_M", colon);
+    try std.testing.expectEqualStrings("gguf%3AQ4_K_M", colon);
 
     var long: [400]u8 = @splat('q');
     const truncated = try installNameAlloc(a, &long);

@@ -1022,7 +1022,7 @@ fn removeModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.It
             continue;
         };
         defer alloc.free(install_dir);
-        var removed = inference.registry.model_store.remove(alloc, io, models_dir, install_dir) catch |err| switch (err) {
+        var removed = inference.registry.model_store.remove(alloc, io, models_dir, install_dir, ref) catch |err| switch (err) {
             error.ModelNotInstalled => {
                 std.debug.print("rm: {s}: not installed in {s}\n", .{ ref_str, models_dir });
                 failed = true;

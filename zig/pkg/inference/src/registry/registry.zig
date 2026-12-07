@@ -228,106 +228,12 @@ test "gemma4 qat gguf pulls derive the MTP assistant companion ref" {
     try std.testing.expect(try ModelRegistry.gemma4MtpAssistantCompanionRefAlloc(allocator, other) == null);
 }
 
-pub const ModelRef = struct {
-    owner: []const u8,
-    name: []const u8,
-    variant: []const u8, // auto, gguf, gguf:Q4_K_M, mmproj, onnx, f32, i8, safetensors, hybrid, etc.
-
-    pub fn parse(ref: []const u8) !ModelRef {
-        // Strip "hf:" prefix if present
-        var input = ref;
-        if (std.mem.startsWith(u8, input, "hf:")) {
-            input = input[3..];
-        }
-
-        // Parse "owner/name:variant" or "owner/name"
-        var variant: []const u8 = "auto";
-        var name_part = input;
-
-        if (std.mem.indexOfScalar(u8, input, ':')) |colon| {
-            variant = input[colon + 1 ..];
-            name_part = input[0..colon];
-        } else if (std.mem.indexOfScalar(u8, input, '@')) |at| {
-            variant = input[at..];
-            name_part = input[0..at];
-        }
-
-        if (std.mem.indexOfScalar(u8, name_part, '/')) |slash| {
-            const owner = name_part[0..slash];
-            const name = name_part[slash + 1 ..];
-            if (!hubRepoComponentIsSafe(owner) or
-                !hubRepoComponentIsSafe(name) or
-                !modelVariantIsSafe(variant))
-            {
-                return error.InvalidModelRef;
-            }
-            return .{ .owner = owner, .name = name, .variant = variant };
-        }
-
-        return error.InvalidModelRef;
-    }
-};
-
-fn hubRepoComponentIsSafe(component: []const u8) bool {
-    if (component.len == 0 or
-        std.mem.eql(u8, component, ".") or
-        std.mem.eql(u8, component, "..")) return false;
-    for (component) |char| {
-        if (!std.ascii.isAlphanumeric(char) and char != '-' and char != '_' and char != '.') return false;
-    }
-    return true;
-}
-
-pub fn modelVariantIsSafe(variant: []const u8) bool {
-    if (variant.len == 0 or variant.len > 512) return false;
-    const parts = download.parseVariantRevision(variant) catch return false;
-    if (std.mem.indexOfAny(u8, parts.variant, "/\\") != null) return false;
-    var components = std.mem.splitScalar(u8, parts.variant, ':');
-    while (components.next()) |component| {
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-        for (component) |byte| {
-            if (byte < 0x20 or byte == 0x7f) return false;
-        }
-    }
-    return true;
-}
-
-/// Return the install directory for a Hub reference:
-/// `<models>/<owner>/<name>/<install>` (see install_layout.zig). Every
-/// selection is its own installation, so formats, quantizations and revisions
-/// coexist and are never mistaken for one another; the variant-less `auto`
-/// selection is `default`.
-pub fn modelInstallDirAlloc(
-    allocator: std.mem.Allocator,
-    models_dir: []const u8,
-    ref: ModelRef,
-) ![]u8 {
-    return install_layout.installDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
-}
-
-/// Location earlier releases used for `ref`: `<owner>/<name>` for `auto` and
-/// `<owner>/<name>--antfly-<hash>` otherwise. Still resolved until migrated.
-pub fn legacyModelInstallDirAlloc(
-    allocator: std.mem.Allocator,
-    models_dir: []const u8,
-    ref: ModelRef,
-) ![]u8 {
-    return install_layout.legacyInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
-}
-
-/// The directory a pull of `ref` installs into. A hand-placed model directly
-/// at `<owner>/<name>` cannot become a container, so pulls there keep the
-/// legacy locations. A primary name already held by a different variant (only
-/// possible on a case-insensitive filesystem) uses the digest-qualified name.
-pub fn pullInstallDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: []const u8, ref: ModelRef) ![]u8 {
-    const repo = try install_layout.repoDirAlloc(allocator, models_dir, ref.owner, ref.name);
-    defer allocator.free(repo);
-    if (install_layout.hasFlatContent(io, repo)) return legacyModelInstallDirAlloc(allocator, models_dir, ref);
-    const primary = try modelInstallDirAlloc(allocator, models_dir, ref);
-    if (download.managedDownloadState(allocator, io, primary) != .complete or installMatches(allocator, io, primary, ref)) return primary;
-    allocator.free(primary);
-    return install_layout.alternateInstallDirAlloc(allocator, models_dir, ref.owner, ref.name, ref.variant);
-}
+pub const ModelRef = install_layout.ModelRef;
+const hubRepoComponentIsSafe = install_layout.hubRepoComponentIsSafe;
+pub const modelVariantIsSafe = install_layout.modelVariantIsSafe;
+pub const modelInstallDirAlloc = install_layout.modelInstallDirAlloc;
+pub const legacyModelInstallDirAlloc = install_layout.legacyModelInstallDirAlloc;
+pub const pullInstallDirAlloc = install_layout.pullInstallDirAlloc;
 
 /// Locate an existing installation of `ref`, in the container or at its
 /// legacy location. Returns null when it is not installed.
@@ -337,24 +243,17 @@ pub fn installedModelDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: 
         alternateInstallDirForRef,
         legacyModelInstallDirAlloc,
     };
-    for (candidates) |candidate| {
+    for (candidates, 0..) |candidate, index| {
         const path = try candidate(allocator, models_dir, ref);
         const matches = switch (download.managedDownloadState(allocator, io, path)) {
-            .complete => installMatches(allocator, io, path, ref),
-            .unmanaged => isModelDir(io, path),
+            .complete => install_layout.installMatches(allocator, io, path, ref),
+            .unmanaged => index == candidates.len - 1 and isModelDir(io, path),
             .incomplete => false,
         };
         if (matches) return path;
         allocator.free(path);
     }
     return null;
-}
-
-/// A completed installation at `path` was pulled for `ref`.
-fn installMatches(allocator: std.mem.Allocator, io: Io, path: []const u8, ref: ModelRef) bool {
-    if (download.managedDownloadMatchesSource(allocator, io, path, ref.owner, ref.name, ref.variant)) return true;
-    // Version-1 receipts carry no source; only auto installs predate variants.
-    return std.mem.eql(u8, ref.variant, "auto") and !download.managedDownloadHasSource(allocator, io, path);
 }
 
 fn alternateInstallDirForRef(allocator: std.mem.Allocator, models_dir: []const u8, ref: ModelRef) ![]u8 {
@@ -607,7 +506,7 @@ pub const ModelRegistry = struct {
             if (download.managedDownloadState(self.allocator, io, install_path) == .unmanaged or !isModelDir(io, install_path)) continue;
             const install_name = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ repo_name, install.name });
             defer self.allocator.free(install_name);
-            try self.appendDiscoveredModel(io, entries, seen, install_path, install_name, kind_mode, null);
+            try self.appendDiscoveredModel(io, entries, seen, install_path, if (std.mem.eql(u8, install.name, install_layout.default_install_name)) repo_name else install_name, kind_mode, null);
         }
     }
 
@@ -754,20 +653,9 @@ pub const ModelRegistry = struct {
         // container first. Migration renames under the publication protocol,
         // so a re-pull of a legacy installation reuses its verified files.
         _ = try model_store.migrateLegacy(self.allocator, io, resolved_models_dir, ref.owner, ref.name);
-        const dest = try pullInstallDirAlloc(self.allocator, io, resolved_models_dir, ref);
-        defer self.allocator.free(dest);
-        const dest_parent = std.fs.path.dirname(dest) orelse resolved_models_dir;
-        try std.Io.Dir.cwd().createDirPath(io, dest_parent);
-
-        // The lock lives beside the model directory so publishing the staged
-        // directory cannot move the lock inode out from under another pull.
-        const lock_path = try download.managedModelLockPathAlloc(self.allocator, dest);
-        defer self.allocator.free(lock_path);
-        var download_lock = try std.Io.Dir.cwd().createFile(io, lock_path, .{
-            .truncate = false,
-            .lock = .exclusive,
-        });
-        defer download_lock.close(io);
+        const locked = try install_layout.lockPullDestination(self.allocator, io, resolved_models_dir, ref);
+        defer locked.deinit(self.allocator, io);
+        const dest = locked.path;
 
         // Immutable catalog pulls are idempotent. Do this before staging:
         // even creating a hard link changes the live artifact's ctime and
@@ -927,9 +815,9 @@ pub const ModelRegistry = struct {
             defer self.allocator.free(companion_ref);
             const companion_installed = blk: {
                 const companion_parsed = ModelRef.parse(companion_ref) catch break :blk false;
-                const companion_dest = modelInstallDirAlloc(self.allocator, resolved_models_dir, companion_parsed) catch break :blk false;
+                const companion_dest = (try installedModelDirAlloc(self.allocator, io, resolved_models_dir, companion_parsed)) orelse break :blk false;
                 defer self.allocator.free(companion_dest);
-                break :blk isModelDir(io, companion_dest);
+                break :blk true;
             };
             if (!companion_installed) {
                 self.pullWithProgress(io, companion_ref, store_config, null, null, projector_selection, caller_sink) catch |err| {
@@ -2338,6 +2226,9 @@ fn isModelDir(io: Io, path: []const u8) bool {
         // payload, including payloads nested below the model root.
         return true;
     }
+    // A repository container holds installations, not model content, even
+    // when one installation is named like a model subdirectory (`onnx`).
+    if (install_layout.isInstallContainer(io, path)) return false;
     const publicationStable = struct {
         fn check(alloc: std.mem.Allocator, check_io: Io, model_path: []const u8) bool {
             return !download.managedDownloadPublicationBlocked(alloc, check_io, model_path);
@@ -2360,9 +2251,6 @@ fn isModelDir(io: Io, path: []const u8) bool {
         if (entry_kind == .file and std.mem.endsWith(u8, entry.name, ".gguf"))
             return publicationStable(allocator, io, path);
     }
-    // A repository container holds installations, not model content, even
-    // when one installation is named like a model subdirectory (`onnx`).
-    if (install_layout.isInstallContainer(io, path)) return false;
     // Check for onnx/ subdirectory
     const onnx_path = std.fs.path.join(allocator, &.{ path, "onnx" }) catch return false;
     defer allocator.free(onnx_path);
@@ -3156,7 +3044,7 @@ test "explicit model variants use distinct stable install directories" {
 
     try std.testing.expect(!std.mem.eql(u8, q4, q8));
     // One container per repository; readable installation names inside it.
-    const colon = if (@import("builtin").os.tag == .windows) "%3A" else ":";
+    const colon = "%3A";
     try std.testing.expectEqualStrings("/models/owner/model/gguf" ++ colon ++ "Q4_K_M", q4);
     try std.testing.expectEqualStrings("/models/owner/model/default", auto);
 

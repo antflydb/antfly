@@ -30,7 +30,7 @@ an independent, transactionally published directory with its own receipt.
   .antfly-blobs/sha256/<aa>/<digest>      content: each verified artifact once
   <owner>/<name>/                          one container per Hub repository
     default/                               the variant-less (auto) selection
-    gguf:Q4_K_M/                           one installation per selection
+    gguf%3AQ4_K_M/                           one installation per selection
     onnx@release%2Fv2/                     percent-encoded where needed
     .<install>.antfly-download.lock        per-installation pull state
 ```
@@ -66,11 +66,11 @@ once.
 
 ### Installation names (`install_layout.zig`)
 
-- `auto` is `default`. Any other variant keeps its spelling (`gguf:Q4_K_M`,
-  `@main`, `onnx@<commit>`). Bytes outside `[A-Za-z0-9_+=,@.-:]` are
-  percent-encoded (`/` becomes `%2F`), as is `:` on Windows, a leading `.` (which
+- `auto` is `default`. Any other variant keeps its spelling (`gguf%3AQ4_K_M`,
+  `@main`, `onnx@<commit>`). Bytes outside `[A-Za-z0-9_+=,@.-]` are
+  percent-encoded (`/` becomes `%2F`), as is `:` on every platform, a leading `.` (which
   would hide the installation from discovery), and the first byte of a variant
-  literally named `default`. The mapping is injective.
+  matching `default` ignoring case. A trailing dot and the dot before a final `.onnx` or `.gguf` extension are escaped so directories cannot be confused with direct model files. The mapping is injective.
 - Names longer than 160 bytes keep a readable prefix plus `~<16 hex digest>`.
 - On a case-insensitive filesystem two variants that differ only in case would
   share a name. A pull detects a primary name already holding another variant's
@@ -79,11 +79,9 @@ once.
 
 ### Containers, discovery and selection
 
-A directory is a **container** when it has no publication markers and no
-top-level regular files, and at least one child directory carries publication
-markers. Legacy flat installations always have top-level files or a receipt, so
-they are never containers, even when an installation is named like model
-content (`onnx`).
+A directory is a **container** when it has no publication markers of its own and
+at least one visible child directory carries publication markers. A README beside
+the installations leaves discovery and publication unchanged.
 
 - Discovery descends into containers and lists only managed installations
   inside them (`registry.discoverContainer`). `isModelDir`, the server's
@@ -107,8 +105,8 @@ download, including pinned bundles. With `HubConfig.blob_store_dir` set (registr
 pulls set it), for an artifact with an expected SHA-256 it:
 
 1. keeps an already-present verified destination file and records it in the store;
-2. otherwise clones a stored blob into staging after re-verifying the blob's
-   digest (a damaged blob is deleted, never published), skipping the network;
+2. otherwise clones a stored blob into staging and verifies the private clone's
+   digest before publication (adoption repairs a damaged blob), skipping the network;
 3. otherwise downloads as before, records the verified file in the store, and
    if an identical blob already existed replaces the staged file with a clone of
    it so the installations share blocks.

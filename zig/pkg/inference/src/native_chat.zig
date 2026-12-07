@@ -356,12 +356,6 @@ fn resolveModelDir(allocator: std.mem.Allocator, io: std.Io, opts: Options) ![]c
     // or at its pre-container location. Hand-placed directories at the
     // install location are trusted as before.
     if (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) |installed| return installed;
-    const dest = try registry_mod.modelInstallDirAlloc(allocator, models_dir, ref);
-    defer allocator.free(dest);
-    if (registry_mod.download.managedDownloadState(allocator, io, dest) == .complete and
-        !registry_mod.download.managedDownloadMatchesSource(allocator, io, dest, ref.owner, ref.name, ref.variant))
-        return error.ManagedModelIdentityMismatch;
-
     const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
     print("pulling {s}...\n", .{ref_str});
     var reg = registry_mod.ModelRegistry.init(allocator, models_dir);

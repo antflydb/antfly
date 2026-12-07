@@ -1269,7 +1269,7 @@ pub fn managedModelLockPathAlloc(
     return managedSiblingPath(allocator, destination, managed_download_lock_filename);
 }
 
-fn pathExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !bool {
+pub fn pathExists(dir: std.Io.Dir, io: std.Io, path: []const u8) !bool {
     dir.access(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -1862,15 +1862,6 @@ pub fn managedDownloadMatchesSource(
         std.mem.eql(u8, source.owner, owner) and
         std.mem.eql(u8, source.name, name) and
         std.mem.eql(u8, source.variant, variant);
-}
-
-/// A completed receipt without source identity (version 1) predates
-/// variant-qualified installs; its location is its identity.
-pub fn managedDownloadHasSource(allocator: std.mem.Allocator, io: std.Io, dest_dir: []const u8) bool {
-    const receipt = managed_receipt.loadValidated(allocator, io, dest_dir) catch return false;
-    var validated = receipt orelse return false;
-    defer validated.deinit();
-    return validated.parsed.value.source != null;
 }
 
 pub fn managedDownloadPublicationBlocked(
@@ -3238,24 +3229,7 @@ fn downloadFileAtRevision(
     expected_git_blob_sha1: ?[]const u8,
 ) !bool {
     try progress.checkCancelled();
-    // Content-addressed reuse needs a repository SHA-256; Git blob ids of
-    // small non-LFS sidecars are not payload digests and are not shared.
-    const shared_blob: ?struct { store: []const u8, digest: []const u8, dest_path: []u8 } = blk: {
-        const digest = expected_sha256 orelse break :blk null;
-        const store = config.blob_store_dir orelse break :blk null;
-        if (!managed_receipt.artifactPathIsSafe(filename)) return error.InvalidModelArtifactPath;
-        break :blk .{ .store = store, .digest = digest, .dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, filename }) };
-    };
-    defer if (shared_blob) |shared| allocator.free(shared.dest_path);
-    if (shared_blob) |shared| {
-        if (try existingFinalFileSatisfies(std.Io.Dir.cwd(), io, shared.dest_path, shared.digest, null)) {
-            try blob_store.adopt(allocator, io, shared.store, shared.digest, shared.dest_path);
-            return true;
-        }
-        // Another model or variant already verified these exact bytes.
-        if (try blob_store.reuse(allocator, io, shared.store, shared.digest, shared.dest_path)) return true;
-    }
-    const cached = try downloadFileAtRevisionUnchecked(
+    const outcome = try downloadFileAtRevisionUnchecked(
         allocator,
         io,
         owner,
@@ -3272,9 +3246,18 @@ fn downloadFileAtRevision(
         expected_git_blob_sha1,
     );
     try progress.checkCancelled();
-    if (shared_blob) |shared| try blob_store.adopt(allocator, io, shared.store, shared.digest, shared.dest_path);
-    return cached;
+    if (outcome != .shared) {
+        if (config.blob_store_dir) |store| if (expected_sha256) |digest| {
+            const path = try std.fs.path.join(allocator, &.{ dest_dir, filename });
+            defer allocator.free(path);
+            try blob_store.adopt(allocator, io, store, digest, path);
+        };
+    }
+    try progress.checkCancelled();
+    return outcome != .downloaded;
 }
+
+const DownloadOutcome = enum { downloaded, cached, shared };
 
 fn downloadFileAtRevisionUnchecked(
     allocator: std.mem.Allocator,
@@ -3291,7 +3274,7 @@ fn downloadFileAtRevisionUnchecked(
     total_bytes: ?u64,
     expected_sha256: ?[]const u8,
     expected_git_blob_sha1: ?[]const u8,
-) !bool {
+) !DownloadOutcome {
     if (!managed_receipt.artifactPathIsSafe(filename)) return error.InvalidModelArtifactPath;
     if (!hubRevisionIsSafe(revision)) return error.InvalidHubRevision;
     const deadline = try DownloadDeadline.init(io, config.artifact_timeout_ms);
@@ -3304,8 +3287,11 @@ fn downloadFileAtRevisionUnchecked(
     const dest_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, filename });
     defer allocator.free(dest_path);
     if (try existingFinalFileSatisfies(dest, io, dest_path, expected_sha256, expected_git_blob_sha1)) {
-        return true;
+        return .cached;
     }
+    if (config.blob_store_dir) |store| if (expected_sha256) |digest| {
+        if (try blob_store.reuse(allocator, io, store, digest, dest_path)) return .shared;
+    };
 
     var headers_buf: [4][2][]const u8 = undefined;
     var n_headers: usize = 0;
@@ -3356,7 +3342,7 @@ fn downloadFileAtRevisionUnchecked(
     if (total_bytes) |total| {
         if (resume_from == total) {
             try finalizeDownloadedFile(dest, io, temp_path, dest_path, expected_sha256, expected_git_blob_sha1);
-            return true;
+            return .cached;
         }
         if (resume_from > total) {
             dest.deleteFile(io, temp_path) catch {};
@@ -3481,7 +3467,7 @@ fn downloadFileAtRevisionUnchecked(
                                 expected_sha256,
                                 expected_git_blob_sha1,
                             );
-                            return false;
+                            return .downloaded;
                         }
                         if (resume_from > total) {
                             dest.deleteFile(io, temp_path) catch {};
@@ -3572,7 +3558,7 @@ fn downloadFileAtRevisionUnchecked(
     }
 
     try finalizeDownloadedFile(dest, io, temp_path, dest_path, expected_sha256, expected_git_blob_sha1);
-    return false;
+    return .downloaded;
 }
 
 fn finalizeDownloadedFile(
@@ -4474,6 +4460,21 @@ test "downloadFile reuses a verified shared blob without network access" {
     const staging = try testTmpPath(allocator, tmp, "models/acme/.second.antfly-download-staging");
     defer allocator.free(staging);
     // The Hub URL is unreachable: success proves the bytes came from the store.
+    try std.testing.expectError(error.DownloadSizeLimitExceeded, downloadFile(
+        allocator,
+        io,
+        "acme",
+        "second",
+        "nested/model.gguf",
+        staging,
+        .{ .base_url = "http://127.0.0.1:1", .blob_store_dir = store, .max_artifact_bytes = payload.len - 1 },
+        .{},
+        0,
+        1,
+        payload.len,
+        &digest,
+        null,
+    ));
     const cached = try downloadFile(
         allocator,
         io,

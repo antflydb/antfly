@@ -445,15 +445,19 @@ def install_name(variant: str) -> str:
     if variant == "auto":
         return "default"
     raw = variant.encode()
+    stem = variant.split(".", 1)[0].lower()
+    escape_first = (
+        variant.lower() == "default"
+        or stem in {"con", "aux", "nul", "prn"}
+        or (len(stem) == 4 and stem[:3] in {"com", "lpt"} and stem[3] in "123456789")
+    )
     out: list[str] = []
     for index, byte in enumerate(raw):
         char = chr(byte)
-        plain = (
-            char in _INSTALL_NAME_PLAIN
-            or (char == "." and index > 0)
-            or (char == ":" and os.name != "nt")
-        )
-        if variant == "default" and index == 0:
+        plain = char in _INSTALL_NAME_PLAIN or (char == "." and index > 0)
+        if (escape_first and index == 0) or (
+            char == "." and raw[index:].lower() in (b".onnx", b".gguf", b".")
+        ):
             plain = False
         out.append(char if plain else f"%{byte:02X}")
     name = "".join(out) or "%00"
@@ -473,10 +477,32 @@ def _legacy_model_path(spec: ModelSpec) -> Path:
     return legacy_path.with_name(f"{legacy_path.name}--antfly-{variant_hash}")
 
 
+def _container_installs(repo: Path) -> list[Path]:
+    markers = (
+        MANAGED_DOWNLOAD_COMPLETE,
+        MANAGED_DOWNLOAD_PLAN,
+        MANAGED_DOWNLOAD_IN_PROGRESS,
+    )
+    if not repo.is_dir() or any((repo / marker).exists() for marker in markers):
+        return []
+    return sorted(
+        child
+        for child in repo.iterdir()
+        if not child.name.startswith(".")
+        and child.is_dir()
+        and any((child / marker).exists() for marker in markers)
+    )
+
+
 def _model_path(spec: ModelSpec) -> Path:
     """Installation directory: <models>/<owner>/<name>/<install>, or the
     pre-container location when the model has not been pulled since."""
     current = models_dir() / spec.repo / install_name(spec.variant)
+    alternate = current.with_name(
+        current.name + "~" + hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
+    )
+    if alternate.exists():
+        return alternate
     if current.exists():
         return current
     legacy = _legacy_model_path(spec)
@@ -559,7 +585,7 @@ def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
 
 
 def _probe_model_dir(path: Path) -> LocalModel | None:
-    if not path.is_dir():
+    if not path.is_dir() or _container_installs(path):
         return None
 
     if (path / MANAGED_DOWNLOAD_IN_PROGRESS).exists() or (
@@ -582,7 +608,10 @@ def _probe_model_dir(path: Path) -> LocalModel | None:
     # interrupted file that is visibly in progress.
     artifacts: list[str] = []
     for candidate in path.rglob("*"):
-        if not candidate.is_file():
+        if (
+            any(part.startswith(".") for part in candidate.relative_to(path).parts)
+            or not candidate.is_file()
+        ):
             continue
         if candidate.name.endswith(".part"):
             return None
@@ -671,18 +700,8 @@ def _find_local_model(name: str, task_hint: str | None = None) -> LocalModel | N
     # first, then other variants deterministically. Pre-container installs
     # (`<repo>` and `<repo>--antfly-<hash>`) remain until the next pull
     # migrates them; callers that know the variant use `_model_path` instead.
-    candidates: list[Path] = [legacy_path / "default"]
-    try:
-        candidates.extend(
-            sorted(
-                child
-                for child in legacy_path.iterdir()
-                if child.is_dir() and not child.name.startswith(".")
-            )
-        )
-    except OSError:
-        pass
-    candidates.append(legacy_path)
+    installs = _container_installs(legacy_path)
+    candidates = [legacy_path / "default", *installs] if installs else [legacy_path]
     try:
         candidates.extend(
             sorted(legacy_path.parent.glob(f"{legacy_path.name}--antfly-*"))

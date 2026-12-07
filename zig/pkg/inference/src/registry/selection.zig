@@ -126,11 +126,13 @@ pub const Inventory = struct {
                     const path = try std.fs.path.join(a, &.{ child, candidate.name });
                     if (candidate.kind != .directory and !try directoryExists(io, path)) continue;
                     try watchInstallation(&paths, a, io, path);
+                    if (install_layout.hasFlatContent(io, path)) continue;
                     // Repository containers: installations one level deeper.
                     var container = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch continue;
                     defer container.close(io);
                     var installs = container.iterate();
                     while (try installs.next(io)) |install| {
+                        try control.check();
                         if (install.name.len == 0 or install.name[0] == '.' or install.kind != .directory) continue;
                         try watchInstallation(&paths, a, io, try std.fs.path.join(a, &.{ path, install.name }));
                     }
