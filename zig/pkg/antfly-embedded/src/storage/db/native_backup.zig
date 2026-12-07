@@ -1656,6 +1656,9 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     _ = try writeFileDurable(std.testing.io, segment, "immutable-generation");
     _ = try writeFileDurable(std.testing.io, wal, "committed-uncommitted-tail");
 
+    var mapping = try native_storage.storage().mapFreshImmutableArtifact(alloc, segment, .preserve_cached);
+    defer mapping.deinit();
+    const expected_inode = try lsm_backend.storage_io.mappedFileIdentity(mapping);
     var pinned = try pinExplicitArtifacts(alloc, std.testing.io, pin_root, &.{
         .{
             .relative_path = "indexes/dense/posting-segments/CURRENT",
@@ -1664,6 +1667,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
         .{
             .relative_path = "indexes/dense/posting-segments/segment-1.afps",
             .source = .{ .immutable_file = segment },
+            .expected_immutable_file = expected_inode,
         },
         .{
             .relative_path = "indexes/dense/posting-segments/wal-1.afpw",
@@ -1686,6 +1690,14 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     // the selected inode while corpus copying runs outside admission.
     try std.Io.Dir.cwd().deleteFile(std.testing.io, segment);
     _ = try writeFileDurable(std.testing.io, segment, "replacement");
+    const late_pin = try std.fmt.allocPrint(alloc, "{s}/late-pin", .{root});
+    defer alloc.free(late_pin);
+    try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
+        .relative_path = "indexes/segment",
+        .source = .{ .immutable_file = segment },
+        .expected_immutable_file = expected_inode,
+    }}, .none));
+    try std.testing.expect(!try pathExists(std.testing.io, late_pin));
     try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
     _ = try writeFileDurable(std.testing.io, wal, "replacement-wal");
     _ = try pinned.materialize(snapshot, .none);

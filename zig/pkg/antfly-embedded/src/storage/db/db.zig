@@ -101787,6 +101787,14 @@ test "db managed directory key splits with a durable independent child identity"
 }
 
 test "db managed directory native checkpoint recovers with its captured wrapping key" {
+    try verifyManagedDirectoryCheckpointRecovery(false);
+}
+
+test "protected directory text native backup recovers its physical index after removing the source" {
+    try verifyManagedDirectoryCheckpointRecovery(true);
+}
+
+fn verifyManagedDirectoryCheckpointRecovery(include_text: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var source = try TestDirectory.init("source");
@@ -101804,7 +101812,7 @@ test "db managed directory native checkpoint recovers with its captured wrapping
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = old_only });
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
     var primary = db_config.primary_lsm_options_default;
-    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3" };
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .protect_text_indexes = include_text };
     const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
     const snapshot = try std.fmt.allocPrint(a, "{s}.snapshots/managed", .{source.path()});
     defer a.free(snapshot);
@@ -101816,8 +101824,31 @@ test "db managed directory native checkpoint recovers with its captured wrapping
     {
         var db = try DB.open(a, source.path(), options);
         defer db.close();
-        try db.batch(.{ .writes = &.{.{ .key = "invoice", .value = "{\"private\":1729}" }} });
+        if (include_text) try db.addIndex(.{ .name = "invoice_terms", .kind = .full_text, .config_json = "{\"field\":\"note\"}" });
+        const invoice = if (include_text) "{\"note\":\"classifiedinvoiceterm\"}" else "{\"private\":1729}";
+        try db.batch(.{ .writes = &.{.{ .key = "invoice", .value = invoice }} });
+        if (include_text) try db.runUntilIdle();
         _ = try db.snapshotNative("managed");
+        if (include_text) {
+            const inventory_path = try std.fs.path.join(a, &.{ snapshot, native_backup.manifest_file_name });
+            defer a.free(inventory_path);
+            const raw = try native_backup.readFileAlloc(a, io, inventory_path, native_backup.max_manifest_bytes);
+            defer a.free(raw);
+            const inventory = try std.json.parseFromSlice(native_backup.Manifest, a, raw, .{});
+            defer inventory.deinit();
+            var saw_segment = false;
+            for (inventory.value.artifacts) |artifact| {
+                if (!std.mem.endsWith(u8, artifact.path, ".seg")) continue;
+                const artifact_path = try std.fs.path.join(a, &.{ snapshot, artifact.path });
+                defer a.free(artifact_path);
+                const bytes = try native_backup.readFileAlloc(a, io, artifact_path, 1024 * 1024);
+                defer a.free(bytes);
+                try std.testing.expectEqual(@as(u64, bytes.len), artifact.size_bytes);
+                try std.testing.expect(std.mem.indexOf(u8, bytes, "classifiedinvoiceterm") == null);
+                saw_segment = true;
+            }
+            try std.testing.expect(saw_segment);
+        }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = rotated });
         try db.core.primary_store_owner.lsmBackend().?.rewrapDirectoryKey(null);
         const captured = try native_backup.readFileAlloc(a, io, key_path, @import("../../common/directory_key.zig").max_envelope_bytes);
@@ -101866,7 +101897,12 @@ test "db managed directory native checkpoint recovers with its captured wrapping
         defer recovered.close();
         const row = (try recovered.get(a, "invoice")) orelse return error.TestUnexpectedResult;
         defer a.free(row);
-        try std.testing.expectEqualStrings("{\"private\":1729}", row);
+        if (include_text) {
+            try std.testing.expectEqualStrings("{\"note\":\"classifiedinvoiceterm\"}", row);
+            var result = try recovered.search(a, .{ .index_name = "invoice_terms", .full_text = .{ .match = .{ .field = "note", .text = "classifiedinvoiceterm" } } });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(u64, 1), result.total_hits);
+        } else try std.testing.expectEqualStrings("{\"private\":1729}", row);
     }
     try std.Io.Dir.cwd().deleteFile(io, key_path);
     try std.testing.expectError(error.NativeBackupArtifactMissing, native_backup.validateAndMaterialize(a, io, snapshot, source.path()));
