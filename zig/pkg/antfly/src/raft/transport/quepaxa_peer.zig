@@ -98,6 +98,8 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .{ .history_entry = .{ .epoch = e.slot.configuration, .content = .{ .value = e.value, .request = e.content.request, .bytes = e.content.bytes() } } };
                     },
                     .record => |r| {
+                        const protection = self.io.swapCancelProtection(.blocked);
+                        defer _ = self.io.swapCancelProtection(protection);
                         const reply = self.log.recordWithContent(r.req, r.content) catch |err| switch (err) {
                             error.MissingPayload => break :blk .missing,
                             error.MissingCommittedPrefix => break :blk .{ .prefix_needed = self.log.committed + 1 },
@@ -106,6 +108,8 @@ pub fn Peer(comptime Log: type) type {
                         break :blk .{ .vote = reply };
                     },
                     .learn => |c| {
+                        const protection = self.io.swapCancelProtection(.blocked);
+                        defer _ = self.io.swapCancelProtection(protection);
                         try self.log.catchUp(req.from, req.slot, c.value, c.request, c.bytes);
                         break :blk .ack;
                     },
@@ -200,12 +204,26 @@ pub fn Peer(comptime Log: type) type {
             return null;
         }
 
+        // Joining a canceled quorum read may interrupt an RPC or a lock wait.
+        // Once a local WAL mutation starts, finish its durability boundary
+        // before observing cancellation. A half-written vote poisons the WAL.
+        fn lockForMutation(self: *Self) !std.Io.CancelProtection {
+            try self.io.checkCancel();
+            try self.mutex.lock(self.io);
+            return self.io.swapCancelProtection(.blocked);
+        }
+
+        fn unlockAfterMutation(self: *Self, previous: std.Io.CancelProtection) void {
+            self.mutex.unlock(self.io);
+            _ = self.io.swapCancelProtection(previous);
+        }
+
         fn ensureContent(self: *Self, slot: Log.SlotId, value: u256) !void {
             var got = (try self.firstRemoteContent(slot, .{ .fetch = value })) orelse return error.PayloadUnavailable;
             defer got.response.deinit(self.alloc);
             const c = got.message.content;
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
             try self.log.retain(value, c.request, c.bytes);
         }
 
@@ -274,15 +292,15 @@ pub fn Peer(comptime Log: type) type {
         pub fn accept(self: *Self, p: *Log.Proposal, voter: usize, reply: Log.Reply) !Log.Action {
             if (voter >= n) return error.UnknownVoter;
             {
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
                 if (self.log.receive(p, self.log.config.members[voter], reply)) |result| return result else |err| {
                     if (err != error.MissingPayload) return err;
                 }
             }
             try self.ensureContent(p.slot, p.decided.?);
-            try self.mutex.lock(self.io);
-            defer self.mutex.unlock(self.io);
+            const protection = try self.lockForMutation();
+            defer self.unlockAfterMutation(protection);
             return self.log.receive(p, self.log.config.members[voter], reply);
         }
 
@@ -550,8 +568,8 @@ pub fn Peer(comptime Log: type) type {
             }
             defer got.response.deinit(self.alloc);
             var proposal = blk: {
-                try self.mutex.lock(self.io);
-                defer self.mutex.unlock(self.io);
+                const protection = try self.lockForMutation();
+                defer self.unlockAfterMutation(protection);
                 if (got.message == .learned) {
                     const c = got.message.learned;
                     return self.log.catchUp(self.log.config.members[got.voter], slot, c.value, c.request, c.bytes);
@@ -591,6 +609,7 @@ pub fn Peer(comptime Log: type) type {
             var rounds = max_rounds;
             while (true) {
                 const progress = blk: {
+                    try self.io.checkCancel();
                     try self.mutex.lock(self.io);
                     defer self.mutex.unlock(self.io);
                     // An apply attempt after the probes may already have
@@ -633,6 +652,10 @@ pub fn Peer(comptime Log: type) type {
             if (remaining.* == 0) return .limit;
             const next = try self.log.slot(cursor + 1);
             if (cursor == self.log.committed) return .{ .missing = next };
+            // The projection, native effects and completion receipt form one
+            // recoverable apply attempt. Cancellation resumes between entries.
+            const protection = self.io.swapCancelProtection(.blocked);
+            defer _ = self.io.swapCancelProtection(protection);
             if (!try self.log.applyOne(self.alloc, sink)) return error.MissingReadyEntry;
             if (try sink.appliedIndex(group) != next.index) return error.InvalidAppliedIndex;
             remaining.* -= 1;

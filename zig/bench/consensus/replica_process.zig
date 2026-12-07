@@ -41,7 +41,7 @@ const Mode = enum {
     }
 };
 
-const Cut = enum(u8) { none, raft_manifest, raft_image, vote, decision, lose_decision_reply, projection, document, retry_document, applied, inherited, activation };
+const Cut = enum(u8) { none, raft_manifest, raft_image, vote, decision, lose_decision_reply, projection, document, cancel_read_at_document, retry_document, applied, inherited, activation };
 const Fault = struct {
     io: std.Io,
     armed: std.atomic.Value(Cut) = .init(.none),
@@ -49,10 +49,17 @@ const Fault = struct {
     // Arm only during a routed process-test command, after the previous
     // prefix has applied. Pause at payload custody before voting.
     documents: ?*doc.Documents = null,
+    read_canceled: std.atomic.Value(bool) = .init(false),
     routed_input: std.atomic.Value(?*std.Io.Reader) = .init(null),
 
     fn documentBoundary(ptr: *anyopaque, cut: doc.Cut) !void {
         const self: *Fault = @ptrCast(@alignCast(ptr));
+        if (cut == .document and self.armed.cmpxchgStrong(.cancel_read_at_document, .none, .acq_rel, .acquire) == null) {
+            // Cancel the waiting lookup between the native mutation and the
+            // durable checkpoint. The local apply must finish this entry.
+            self.read_canceled.store(true, .release);
+            try self.io.sleep(.fromMilliseconds(120), .awake);
+        }
         if (cut == .document and self.armed.cmpxchgStrong(.retry_document, .none, .acq_rel, .acquire) == null)
             return error.RaftApplyWriterUnavailable;
         try self.visit(switch (cut) {
@@ -73,7 +80,7 @@ const Fault = struct {
             .applied => "cut applied\n",
             .inherited => "cut inherited\n",
             .activation => "cut activation\n",
-            .none, .retry_document, .lose_decision_reply => unreachable,
+            .none, .cancel_read_at_document, .retry_document, .lose_decision_reply => unreachable,
         });
         self.stopped.waitUncancelable(self.io);
     }
@@ -164,6 +171,7 @@ fn cursor(raw: *anyopaque, id: u64) !u64 {
 const Control = struct {
     documents: ?*doc.Documents = null,
     table_source: ?*antfly.public_api.ProvisionedTableWriteSource = null,
+    table_reads: ?*antfly.public_api.ProvisionedTableReadSource = null,
     captured: ?antfly.metadata_api.CatalogRouteFence = null,
     peer: *Peer,
     sink: *Sink,
@@ -238,6 +246,28 @@ const Control = struct {
         var args = std.mem.tokenizeScalar(u8, line, ' ');
         const op = args.next() orelse return error.MissingCommand;
         const group = self.peer.log.config.group;
+        if (std.mem.eql(u8, op, "lookup")) {
+            const reads = self.table_reads orelse return error.MissingTableMount;
+            const consistency = std.meta.stringToEnum(antfly.raft.ReadConsistency, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
+            const key = args.next() orelse return error.InvalidCommand;
+            var opts: antfly.db.types.LookupOptions = .{};
+            self.sink.fault.read_canceled.store(false, .release);
+            opts.cancellation = .fromAtomic(&self.sink.fault.read_canceled);
+            if (args.next()) |ms| opts.execution_deadline_ns = opts.executionNowNs() +| try std.fmt.parseInt(u32, ms, 10) * @as(u64, std.time.ns_per_ms);
+            var row = (try reads.source().lookup(a, "docs", key, opts, consistency)) orelse return out.writeAll("null\n");
+            defer row.deinit(a);
+            return out.print("{s}\n", .{row.json});
+        }
+        if (std.mem.eql(u8, op, "scan-range")) {
+            const reads = self.table_reads orelse return error.MissingTableMount;
+            const consistency = std.meta.stringToEnum(antfly.raft.ReadConsistency, args.next() orelse return error.InvalidCommand) orelse return error.InvalidCommand;
+            const from = args.next() orelse return error.InvalidCommand;
+            const to = args.next() orelse return error.InvalidCommand;
+            var rows = (try reads.source().scan(a, "docs", from, to, .{ .include_documents = true }, consistency)) orelse return error.TableNotFound;
+            defer rows.deinit(a);
+            try std.json.Stringify.value(@as([]const u8, rows.ndjson), .{}, out);
+            return out.writeByte('\n');
+        }
         if (std.mem.eql(u8, op, "capture-route")) {
             const source = self.table_source orelse return error.MissingTableMount;
             const table = args.next() orelse return error.MissingTable;
@@ -496,12 +526,16 @@ pub fn main(init: std.process.Init) !void {
     const service_key = init.environ_map.get("ANTFLY_TEST_RECOVERY_KEY") orelse return error.MissingServiceKey;
     var recipient: antfly.public_api.ProvisionedTableWriteSource = undefined;
     var ingress = ParticipantIngress{ .peer_routes = router.executor(), .peer = &peer, .sink = &sink, .table = if (documents_enabled) documents.table else null, .source = if (documents_enabled) &recipient else null, .service_key = service_key };
+    var table_reads: antfly.public_api.ProvisionedTableReadSource = undefined;
     var mounted: antfly.data.quepaxa_table.Mount(Peer, Sink) = undefined;
     if (documents_enabled) {
         recipient = .initWithBackendRuntime(root, documents.delegate.write_source.catalog, documents.delegate.write_source.backend_runtime);
         if (table_mode) {
             mounted = .{ .peer = &peer, .sink = &sink, .binding = table_binding, .apply = &documents.delegate };
             _ = recipient.withRaftBatcher(mounted.batcher());
+            table_reads = .init(root, recipient.catalog, mounted.readSafetyBarrier());
+            table_reads.resident_db = documents.delegate.write_source.residentDbSource();
+            table_reads.prepare_for_read = documents.delegate.write_source.readPreparation();
         } else _ = recipient.withRaftBatcher(.{ .ptr = &ingress, .vtable = &.{ .batch_group = ParticipantIngress.submit, .batch_group_local = ParticipantIngress.submit } });
     }
     defer if (documents_enabled) recipient.deinit();
@@ -534,7 +568,7 @@ pub fn main(init: std.process.Init) !void {
     defer follower.stop();
     var seed: u64 = undefined;
     try init.io.randomSecure(std.mem.asBytes(&seed));
-    var control = Control{ .table_source = if (table_mode) &recipient else null, .service_key = service_key, .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
+    var control = Control{ .table_reads = if (table_mode) &table_reads else null, .table_source = if (table_mode) &recipient else null, .service_key = service_key, .documents = if (documents_enabled) &documents else null, .peer = &peer, .sink = &sink, .store = &store, .rng = .init(seed) };
     try out.writeAll("configured\n");
     try out.flush();
     while (try input.interface.takeDelimiter('\n')) |line| {

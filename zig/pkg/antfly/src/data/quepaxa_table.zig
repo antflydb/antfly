@@ -21,6 +21,7 @@ const std = @import("std");
 const writes = @import("../api/table_writes.zig");
 const catalog = @import("../api/table_catalog.zig");
 const metadata = @import("../metadata/api.zig");
+const ReadSafetyBarrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
 const types = @import("antfly_local_sources").storage_db_types;
 const runtime = @import("runtime.zig");
 const protocol = @import("../common/data_raft_protocol.zig");
@@ -83,11 +84,86 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } };
         }
 
+        /// Attach to the provisioned read source and its storage owner for
+        /// this group. A strong lookup needs a new quorum proof on each call.
+        pub fn readSafetyBarrier(self: *@This()) ReadSafetyBarrier {
+            return .{ .ptr = self, .vtable = &.{ .wait_read_safe = waitReadSafe, .wait_read_safe_controlled = waitReadSafeControlled } };
+        }
+
+        fn waitReadSafe(ptr: *anyopaque, group: u64, ctx: []const u8) anyerror!void {
+            return waitReadSafeControlled(ptr, group, ctx, .{});
+        }
+
+        fn waitReadSafeControlled(ptr: *anyopaque, group: u64, _: []const u8, controls: ReadSafetyBarrier.Controls) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (group != self.peer.log.config.group) return error.UnknownGroup;
+            if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
+            try controls.cancellation.check();
+            if (controls.timeout_ms == 0) return error.Timeout;
+            const io = self.peer.io;
+            if (controls.timeout_ms == null and controls.cancellation.ptr == null)
+                return self.proveRead(group, null, null);
+            const deadline: ?std.Io.Clock.Timestamp = if (controls.timeout_ms) |ms|
+                .fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(ms) })
+            else
+                null;
+            const catalog_deadline = if (controls.timeout_ms) |ms|
+                self.apply.write_source.catalog.budget(null).nowNs() +| @as(u64, ms) * std.time.ns_per_ms
+            else
+                null;
+            var done: std.Io.Event = .unset;
+            var task = try io.concurrent(proveRead, .{ self, group, catalog_deadline, &done });
+            defer task.cancel(io) catch {};
+            while (true) {
+                if (controls.cancellation.isCancelled()) return error.Canceled;
+                if (deadline) |end| if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) return error.Timeout;
+                if (done.isSet()) return task.await(io);
+                // The completion event wakes ordinary reads immediately. Poll
+                // only for externally owned cancellation tokens, on the caller.
+                const until = if (controls.cancellation.ptr != null) blk: {
+                    const poll = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(10) });
+                    break :blk if (deadline) |end| (if (end.compare(.lt, poll)) end else poll) else poll;
+                } else deadline.?;
+                done.waitTimeout(io, .{ .deadline = until }) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    error.Canceled => return err,
+                };
+            }
+        }
+
+        fn proveRead(self: *@This(), group: u64, catalog_deadline: ?u64, done: ?*std.Io.Event) anyerror!void {
+            defer if (done) |event| event.set(self.peer.io);
+            const entropy: std.Random.IoSource = .{ .io = self.peer.io };
+            _ = self.peer.readBarrier(self.sink, entropy.interface(), self.max_entries, self.max_rounds) catch |err| switch (err) {
+                error.NotLeader, error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.ReadUnavailable,
+                // The compiled owner opens cold writers on its control worker.
+                // Let the public read path retry with a fresh route and proof.
+                error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => return error.StorageReadTemporarilyUnavailable,
+                error.ConfigurationSealed => return error.TopologyChanged,
+                else => return err,
+            };
+            var routing = (catalog.authoritativeTableRoutingSnapshot(self.peer.alloc, self.apply.write_source.catalog, self.binding.table, catalog_deadline) catch |err| switch (err) {
+                // A metadata leadership change cannot authorize stale shard reads.
+                error.NotLeader => return error.CatalogRoutingUnavailable,
+                else => return err,
+            }) orelse return error.TopologyChanged;
+            defer routing.deinit(self.peer.alloc);
+            const snapshot = routing.snapshot.value;
+            if (routing.table_id != self.binding.table_id or snapshot.metadata_group_id != self.binding.metadata_group or
+                !std.meta.eql(snapshot.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation))) return error.TopologyChanged;
+            for (routing.ranges) |range| if (range.group_id == group and routing.execution == .raft) return;
+            return error.TopologyChanged;
+        }
+
         fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: types.BatchRequest) anyerror!void {
             return error.CatalogRouteFenceRequired;
         }
 
-        fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
+        fn routed(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, incoming: types.BatchRequest, cancellation: types.CancellationToken) anyerror!void {
+            // Public ingress attaches this local callback even to an ordinary
+            // insert. This profile admits no prepared seed packets to report.
+            var req = incoming;
+            req.seed_report = null;
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.peer.log.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
             const group = self.peer.log.config.group;

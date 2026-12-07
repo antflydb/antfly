@@ -640,6 +640,7 @@ def exercise_routed_table(binary, directory):
             increment.replace("batch ", "batch-captured ", 1), "error TopologyChanged"
         )
         b.check(increment, "error TopologyChanged")
+        b.check("lookup read_index counter", "error TopologyChanged")
         a.check(increment.replace("docs", "ledger"), "error TopologyChanged")
         a.check(
             'batch docs {"inserts":{"counter":{"count":99}},"commit_requires":"direct_enrichments"}',
@@ -678,6 +679,53 @@ def exercise_routed_table(binary, directory):
         a.check('batch docs {"deletes":["counter"],"sync_level":"propose"}', "ok")
         row = json.loads(c.request("read", retry_writer=True))
         expect((row["cursor"], row["document"]), (13, None))
+    finally:
+        for peer in nodes:
+            peer.kill(verify=False)
+
+
+def exercise_table_reads(binary, directory):
+    root = directory / "routed-table-reads"
+    root.mkdir()
+    nodes = [Replica(binary, root, i, peer_timeout_ms=10000) for i in range(3)]
+    a, b, c = nodes
+    try:
+        for peer in nodes:
+            peer.start("table-create")
+        for peer in nodes:
+            peer.check(" ".join(node.url for node in nodes), "configured")
+        put = 'batch docs {"inserts":{"counter":{"count":1}},"sync_level":"write"}'
+        a.check(put, "ok")
+        c.check("lookup stale counter", "null")
+        a.kill()
+        expect(json.loads(c.request("lookup read_index counter")), {"count": 1})
+        c.check("lookup read_index absent", "null")
+        rows = json.loads(c.request("scan-range read_index a l"))
+        expect(
+            [json.loads(row) for row in rows.splitlines()],
+            [{"_id": "counter", "count": 1}],
+        )
+
+        # A queued request on a live but stopped socket cannot return a
+        # cached value or inherit the ten-second peer timeout.
+        os.kill(b.process.pid, signal.SIGSTOP)
+        started = time.monotonic()
+        c.check("lookup read_index counter 150", "error Timeout")
+        if time.monotonic() - started > 3:
+            raise AssertionError("read deadline waited for the stalled peer timeout")
+        expect(json.loads(c.request("lookup stale counter")), {"count": 1})
+        os.kill(b.process.pid, signal.SIGCONT)
+
+        b.check(put.replace('":1}', '":2}'), "ok")
+        c.check("arm cancel_read_at_document", "armed")
+        c.check("lookup read_index counter", "error Canceled")
+        expect(json.loads(c.request("lookup read_index counter")), {"count": 2})
+        expect(json.loads(c.request("inspect"))["cursor"], 3)
+        b.kill()
+        c.check("lookup read_index counter", "error ReadUnavailable")
+        c.check("lookup read_index absent", "error ReadUnavailable")
+        c.check("lookup leader_lease counter", "error ReadUnavailable")
+        c.check("scan-range read_index a l", "error ReadUnavailable")
     finally:
         for peer in nodes:
             peer.kill(verify=False)
@@ -1032,6 +1080,7 @@ if __name__ == "__main__":
         exercise_membership(binary, directory)
         exercise_documents(binary, directory)
         exercise_routed_table(binary, directory)
+        exercise_table_reads(binary, directory)
         exercise_cross_shard(binary, directory)
     print(
         "Process recovery passed at vote, decision, application, document projection, native mutation, cross-shard decision delivery, history import and epoch activation boundaries."
