@@ -76,6 +76,10 @@ pub const Mount = struct {
             const physical = try std.fmt.bufPrint(&name, catalog.namespace_format, .{desc.policy.table_id});
             if (!std.mem.eql(u8, binding.namespace, "public") or !std.mem.eql(u8, binding.physical_name, physical)) return error.Forbidden;
         }
+        if (desc.field_rekey) |job| {
+            const expected = try job.authenticate(self.disk.alloc, desc.policy.id, self.secret);
+            if (!std.crypto.timing_safe.eql([32]u8, expected, job.tag)) return error.Forbidden;
+        }
         if (desc.enrollment_tag) |tag| {
             const receipt: values.EnrollmentReceipt = .{ .tag = tag, .file_id = desc.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog };
             try receipt.verify(self.disk.alloc, desc.policy, desc.issuer, desc.relational_schema, self.secret);
@@ -122,6 +126,7 @@ pub fn mountNamed(handle: *h.Handle, record: catalog.Record, mode: union(enum) {
     defer handle.alloc.free(path);
     if (mode == .provision) {
         cfg.enrollment = .{ .reserved = mode.provision };
+        if (protection.field_rekey) |job| cfg.provision_field_wrapping_key_id = job.field_key_id;
         const dir = std.fs.path.dirname(path).?;
         const embedded = std.fs.path.dirname(dir).?;
         const fs = @import("antfly_runtime_fs").fs_paths;

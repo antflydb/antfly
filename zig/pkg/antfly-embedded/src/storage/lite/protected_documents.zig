@@ -172,6 +172,7 @@ pub const Config = struct {
     field_keys: ?record.KeyProvider,
     replica: ?Replica = null,
     file_wrapping_key_id: ?[]const u8 = null,
+    provision_field_wrapping_key_id: ?[]const u8 = null,
     enrolled_file_id: ?[16]u8 = null,
     enrollment: union(enum) { legacy, issue, reserved: EnrollmentReservation, confirmed: [32]u8 } = .legacy,
 
@@ -273,6 +274,7 @@ const State = struct {
     file_keys: FileKeys,
     connection: db.Connection = undefined,
     field_id: [64]u8 = undefined,
+    frozen: std.atomic.Value(bool) = .init(false),
     wrapped: []u8 = &.{},
     mutex: std.Io.Mutex = .init,
     field_key: ?record.DataKey = null,
@@ -291,6 +293,7 @@ const State = struct {
             state.config.file_wrapping_key_id = try scratch.dupe(u8, id);
             state.file_keys.rotation_key_id = state.config.file_wrapping_key_id;
         }
+        if (cfg.provision_field_wrapping_key_id) |id| state.config.provision_field_wrapping_key_id = try scratch.dupe(u8, id);
         const description = try std.json.Stringify.valueAlloc(scratch, cfg.policy, .{});
         state.config.policy = try std.json.parseFromSliceLeaky(Policy, scratch, description, .{ .allocate = .alloc_always });
         state.config.issuer = try scratch.dupe(u8, cfg.issuer);
@@ -360,6 +363,7 @@ const State = struct {
     }
 
     fn authorized(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !void {
+        if (access == .write and self.frozen.load(.acquire)) return error.FileBusy;
         _ = try self.admit(token, access, decrypt);
     }
 
@@ -685,6 +689,9 @@ pub const Table = opaque {
             try io.randomSecure(&key);
             const encoded = try record.seal(a, io, field_provider, s.keyIdentity(), &key);
             defer a.free(encoded);
+            if (config.provision_field_wrapping_key_id) |expected| {
+                if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+            }
             try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), encoded);
             try s.connection.db.sync(true);
         }
@@ -718,6 +725,11 @@ pub const Table = opaque {
             defer s.alloc.free(saved);
             if (saved.len != 32 or !std.crypto.timing_safe.eql([32]u8, saved[0..32].*, s.config.enrollment.confirmed)) return error.InvalidProtectedFieldPolicy;
         }
+        if (try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, rekey_fence)) |fence| {
+            defer s.alloc.free(fence);
+            if (fence.len != 0 and fence.len != 16) return error.CorruptInput;
+            s.frozen.store(fence.len != 0, .release);
+        }
         s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
         const encoded = try record.decode(s.wrapped);
         if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
@@ -736,6 +748,7 @@ pub const Table = opaque {
     pub fn rewrapFieldKey(self: *Table, operator_secret: []const u8, target_id: []const u8) !bool {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
+        if (s.frozen.load(.acquire)) return error.FileBusy;
         return s.rewrapField(s.config.field_keys orelse return error.ProtectedFieldKeyRequired, target_id);
     }
 
@@ -751,10 +764,39 @@ pub const Table = opaque {
     }
 
     pub const RekeyProgress = struct { rows_copied: u64, complete: bool };
+    pub const FenceMode = enum { install, verify, release };
+    const rekey_fence = "\x00antfly/protected-field/source-fence/v1";
     const rekey_checkpoint = "\x00antfly/protected-field/rekey-progress/v1";
     // The checkpoint is stored only in the encrypted successor. Its cursor
     // is the exact binary row identity, including embedded zero bytes.
     const progress_header = 16 + 16 + 8 + 1;
+
+    pub fn verifyFieldWrapper(self: *Table, operator_secret: []const u8, expected: []const u8) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        const field = try s.authenticatedFieldRecord();
+        defer s.alloc.free(field);
+        if (!std.mem.eql(u8, (try record.decode(field)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+    }
+
+    /// The owner holds the sole writer handle. Anchor the freeze to the source
+    /// image itself so maintenance commits and cold opens keep the cut valid.
+    pub fn fieldRekeyFence(self: *Table, secret: []const u8, successor: [16]u8, mode: FenceMode) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, secret);
+        const store = s.connection.backend.native_docstore.?;
+        const saved = try store.getCatalogRecordAlloc(s.alloc, rekey_fence);
+        defer if (saved) |bytes| s.alloc.free(bytes);
+        const frozen = if (saved) |bytes| bytes.len != 0 else false;
+        if (frozen and !std.mem.eql(u8, saved.?, &successor)) return error.SourceFileChanged;
+        if (mode == .verify and !frozen) return error.SourceFileChanged;
+        if ((mode == .install and !frozen) or (mode == .release and frozen)) {
+            s.frozen.store(true, .release);
+            try store.putCatalogRecord(rekey_fence, if (mode == .release) "" else &successor);
+            try s.connection.db.sync(true);
+        }
+        s.frozen.store(mode != .release, .release);
+    }
 
     /// Copy a bounded page from the fenced source into an independently
     /// enrolled successor. A crash can leave a prefix copied before its
@@ -1172,6 +1214,14 @@ pub const ColumnTable = opaque {
 
     pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
         return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn verifyFieldWrapper(self: *ColumnTable, operator_secret: []const u8, expected: []const u8) !void {
+        return self.table().verifyFieldWrapper(operator_secret, expected);
+    }
+
+    pub fn fieldRekeyFence(self: *ColumnTable, secret: []const u8, successor: [16]u8, mode: Table.FenceMode) !void {
+        return self.table().fieldRekeyFence(secret, successor, mode);
     }
 
     pub fn copyFieldRekeyPage(self: *ColumnTable, destination: *ColumnTable, operator_secret: []const u8, limit: u32) !Table.RekeyProgress {

@@ -16,7 +16,7 @@ The choice depends on who may read the data. Volume encryption protects an offli
 | Lite snapshots, restores and indexes | Snapshot readers, integrity checks and index artifact readers authenticate their file with the mounted key. A portable import into a mounted encrypted database creates its temporary database under the destination key before writing restored data. Index builders encrypt spill files in 64 KiB blocks under a disposable key. Readers access encrypted index pages by range. A cold snapshot or restored database requires recovery credentials. [Restore](pkg/antfly-embedded/src/storage/lite/portable_restore.zig) · [Index storage](pkg/antfly-embedded/src/storage/lite/index_storage.zig) | Measure large index builds and queries, including memory for text build and merge paths that ordinarily use filesystem scratch. Qualify temporary storage across other engines and backup entry points. |
 | Transparent tables | A Lite file key covers resident document and relational tables. Directory primaries protect the WAL, changefeed, runs and live manifests through flush, ingest, compaction and split. Fresh embedded directory keyring owners also encrypt their full-text WAL, catalog and immutable segments, their sparse WAL, manifests and sorted runs, each LEANN graph store, the shared exact-vector blocks, WAL, generation manifest and build spills, and bounded HBC posting segments. Earlier directory enrollments can expose indexed values or row IDs in secondary files. Root and named owners can have independent keys. Explicitly enrolled Raft peers have recovered encrypted consensus logs, apply state and transferred checkpoints. Three HTTP voters recovered a committed row after one voter was offline. [Managed directory primaries](#managed-directory-primaries) | Admit ordinary distributed table creation only after every eligible replica can resolve the policy. Qualify replacement voters, membership changes and all history, secondary index, artifact and temporary storage paths. |
 | Values and derivatives | PostgreSQL 18.7 and Antfly exchange encrypted text and binary values. Pgwire tests recovered ciphertext from a relational `bytea` column after restart. Embedded protected owners support one document string field at the root or within nested objects, or one binary relational column. Signed grants authorize reads, writes and decryption. Named tables support atomic document batches and read-only SQL over public relational columns and equality indexes. Whole or selected encrypted directory archives recover both kinds of managed table. [Named enrollments and recovery](#named-managed-tables-in-an-embedded-directory) · [Pgcrypto interoperability](e2e/antfly/test_pgcrypto.py) | Extend grant-aware operations to multiple private paths per table, pgwire, distributed owners and explicit grants for derivatives such as search matches, snippets and embeddings. |
-| Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Implement resumable managed-field data-key migrations and reconcile retained copies before retiring a key. |
+| Key lifecycle | Lite files and archives accept independent offline or AWS KMS wrapping keys. A stopped directory primary supports in-place rewrap. The Lite CLI can rewrap a copy or rewrite its pages under a fresh file ID and data key. Named protected tables can rewrap their field key in one metadata write or switch their file wrapping key by publishing a verified successor generation. Named embedded tables can replace both data keys in resumable pages and recover the resulting encrypted backup with the successor keys. Retained archives preserve the historical envelopes they need for recovery. [Named table rotation](#rotating-a-named-tables-wrapping-keys) | Qualify live IAM recovery and fleet-wide rotation. Qualify large managed-field migrations, extend migration to clustered owners and reconcile retained copies before retiring a key. |
 
 A local macOS arm64 debug run used 512 documents with 32 KiB of seeded random
 data per document, encoded as base64 in JSON. Four alternating trials per
@@ -642,7 +642,47 @@ vitals.rewrap_key("file", "clinical-disk-2027", operator_secret=issuer_secret)
 
 Field rotation authenticates the current key envelope, rewraps the same private data key, checks the successor can unwrap it, and commits one metadata record. The operation leaves existing row ciphertext and public index entries in place. File rotation uses the stable-snapshot copier to write a consistent encrypted image under the successor wrapping key to a new `embedded/tables/<id>-<generation>.aflite` file. The writer root serializes table operations during this copy and cutover. A cold open verifies the recipient file before an atomic root catalog update switches the named table to it. Rotation preserves the table identity, grants and data keys. A retry authenticates the current wrapping key and returns `false` if the requested key already owns the committed generation.
 
-Retain both keys through an ambiguous publication and retry after reopening. The database retains preceding encrypted file generations on disk. An interruption before catalog publication can leave an unreferenced encrypted candidate. Provision space for a complete successor copy and keep the credentials needed by existing readers and backups. Automatic reclamation of predecessor files and rotation of the data keys used to encrypt private values remain open. The embedded Zig owner also supports writing a new standalone physical snapshot with `copyRewrappedFile`. [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+Retain both keys through an ambiguous publication and retry after reopening. The database retains preceding encrypted file generations on disk. An interruption before catalog publication can leave an unreferenced encrypted candidate. Provision space for a complete successor copy and keep the credentials needed by existing readers and backups. Automatic reclamation of predecessor files remains open. The embedded Zig owner also supports writing a new standalone physical snapshot with `copyRewrappedFile`. [Protected table rotation](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+
+#### Replacing the managed field data key
+
+A named protected table in an embedded directory can replace its file and field
+data keys together. The operator records a random operation ID and the current
+file ID, installs the intended active wrapping keys and advances the copy one
+page per call. Retain the same request across process restarts.
+
+```python
+import uuid
+
+request = dict(
+    operation_id=uuid.uuid4().hex,
+    expected_file_id=vitals.key_dependencies(operator_secret=issuer_secret)["file_id"],
+    file_key_id="clinical-disk-2027",
+    field_key_id="clinical-field-2027",
+    max_rows=128,
+)
+while True:
+    progress = vitals.rekey_field(**request, operator_secret=issuer_secret)
+    if progress["complete"]:
+        break
+```
+
+The source serves authorized reads throughout the copy. A signed catalog record
+fences writes, rewraps and backups that select this table. An encrypted source
+record binds the freeze to the reserved successor. Each call processes up to
+256 rows. Only the encrypted successor contains the resume cursor. Each row
+keeps its logical version, public values and original grants. The owner decrypts
+the private value, seals it under the new field key, and rebuilds the supported
+public relational indexes through the ordinary storage write path.
+
+A cold integrity check and both wrapping-key checks precede the catalog switch.
+A completed retry returns the committed file ID and row count. Before publication,
+passing `cancel=True` with the original request releases the source for writes.
+Provision space for a complete successor. Cancellation and publication can leave
+encrypted files on disk. Retained backups and those files can still require
+their older wrapping keys. This operation covers a named embedded table’s current
+rows. Cluster-wide migration, predecessor reclamation and historical ciphertext
+retirement require separate work. [Catalog coordination](pkg/antfly-embedded/src/capi/field_rekey.zig)
 
 ### PostgreSQL compatibility
 

@@ -429,6 +429,26 @@ pub fn getProtected(handle: *h.Handle, name: []const u8) !protected.Owner {
     return owner;
 }
 
+pub fn getWritableProtected(handle: *h.Handle, name: []const u8) !protected.Owner {
+    const owner = try getProtected(handle, name);
+    const id = handle.embedded_table_records.get(name).?;
+    try handle.protected_records.get(id).?.value.requireStable();
+    return owner;
+}
+
+/// Replace the descriptor only after its catalog commit. An uncertain outcome
+/// invalidates the root handle and forces a cold catalog read.
+pub fn replaceProtection(handle: *h.Handle, id: u64, next: catalog.Protection) !void {
+    const record = handle.protected_records.getPtr(id).?;
+    const replacement = try next.clone(handle.alloc);
+    errdefer replacement.deinit();
+    const previous = record.*;
+    record.* = replacement;
+    errdefer record.* = previous;
+    try persist(handle);
+    previous.deinit();
+}
+
 pub const RotationScope = enum { file, field };
 
 /// The caller holds the root mutation guard. The destination stays private
@@ -438,7 +458,7 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;
     const authority = handle.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
-    const owner = try getProtected(handle, name);
+    const owner = try getWritableProtected(handle, name);
     if (scope == .field) return switch (owner) {
         inline else => |t| t.rewrapFieldKey(secret, key_id),
     };

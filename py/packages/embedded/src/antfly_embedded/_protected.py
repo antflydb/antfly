@@ -170,6 +170,38 @@ class ProtectedTable:
         (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
         return decode_json_response(result, False)
 
+    def rekey_field(
+        self,
+        operation_id: str,
+        expected_file_id: str,
+        *,
+        file_key_id: str,
+        field_key_id: str,
+        operator_secret: bytes,
+        max_rows: int = 128,
+        cancel: bool = False,
+    ) -> dict:
+        """Advance one bounded page. Retry with the same IDs until complete, or cancel before publication."""
+        if not isinstance(operator_secret, bytes):
+            raise TypeError("operator_secret must be bytes")
+        request = dict(
+            operation_id=operation_id,
+            expected_file_id=expected_file_id,
+            file_key_id=file_key_id,
+            field_key_id=field_key_id,
+            max_rows=max_rows,
+            cancel=cancel,
+        )
+        (result,) = protected_call(
+            self._root,
+            "protected_rekey_field",
+            self._name,
+            operator_secret,
+            encode_json_input(request),
+            outputs=1,
+        )
+        return decode_json_response(result, False)
+
     def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes) -> bool:
         """Rotate the mounted file or field wrapping key. A verified completed retry returns False."""
         if scope not in {"file", "field"} or not isinstance(operator_secret, bytes):

@@ -23,16 +23,46 @@ const protected_prefix = "AFTCAT2\x00";
 /// are the immutable inputs needed to verify the child file after a restart.
 pub const FileRotation = struct { version: [16]u8, wrapping_key_id: []const u8 };
 
+pub const FieldRekey = struct {
+    operation_id: [16]u8,
+    source_file_id: [16]u8,
+    source_fenced: bool = false,
+    successor: @import("protected_documents.zig").EnrollmentReservation,
+    file_key_id: []const u8,
+    field_key_id: []const u8,
+    rows_copied: ?u64 = null,
+    tag: [32]u8 = @splat(0),
+
+    pub fn authenticate(self: FieldRekey, a: A, policy_id: [16]u8, secret: []const u8) ![32]u8 {
+        var unsigned = self;
+        unsigned.tag = @splat(0);
+        const body = try std.json.Stringify.valueAlloc(a, unsigned, .{});
+        defer a.free(body);
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(secret);
+        mac.update("antfly/embedded/field-rekey/v1");
+        mac.update(&policy_id);
+        mac.update(body);
+        var tag: [32]u8 = undefined;
+        mac.final(&tag);
+        return tag;
+    }
+};
+
 pub const Protection = struct {
     issuer: []const u8,
     policy: @import("protected_documents.zig").Policy,
     relational_schema: ?[]const u8 = null,
     file_rotation: ?FileRotation = null,
+    field_rekey: ?FieldRekey = null,
 
     /// The authenticated Lite file created for this catalog entry. Existing
     /// catalogs and archives predate the physical enrollment receipt.
     enrolled_file_id: ?[16]u8 = null,
     enrollment_tag: ?[32]u8 = null,
+
+    pub fn requireStable(self: Protection) !void {
+        if (self.field_rekey) |job| if (job.rows_copied == null) return error.FileBusy;
+    }
 
     pub fn jsonStringify(self: Protection, writer: anytype) !void {
         try writer.beginObject();
@@ -40,7 +70,7 @@ pub const Protection = struct {
             try writer.objectField(field);
             try writer.write(@field(self, field));
         }
-        inline for (.{ "file_rotation", "enrolled_file_id", "enrollment_tag" }) |field| {
+        inline for (.{ "file_rotation", "enrolled_file_id", "enrollment_tag", "field_rekey" }) |field| {
             if (@field(self, field)) |value| {
                 try writer.objectField(field);
                 try writer.write(value);
@@ -145,12 +175,19 @@ pub fn validate(a: A, catalog: Catalog) !void {
         const record: Record = if (i < catalog.tables.len) catalog.tables[i] else pending: {
             const reserved = catalog.reservations[i - catalog.tables.len];
             const protection = reserved.protection;
-            if (protection.enrolled_file_id != null or protection.enrollment_tag != null or protection.file_rotation != null) return error.InvalidEmbeddedTableCatalog;
+            if (protection.enrolled_file_id != null or protection.enrollment_tag != null or protection.file_rotation != null or protection.field_rekey != null) return error.InvalidEmbeddedTableCatalog;
             break :pending .{ .name = protection.policy.table, .id = protection.policy.table_id, .protection = protection };
         };
         if (record.id < 2 or record.id >= catalog.next_id or record.name.len == 0 or std.mem.eql(u8, record.name, "default")) return error.InvalidEmbeddedTableCatalog;
         if (record.protection) |protection| {
             if (protection.enrollment_tag != null and protection.enrolled_file_id == null) return error.InvalidEmbeddedTableCatalog;
+            if (protection.field_rekey) |job| {
+                const expected = if (job.rows_copied == null) job.source_file_id else job.successor.file_id;
+                const active = protection.enrolled_file_id orelse return error.InvalidEmbeddedTableCatalog;
+                if (!std.mem.eql(u8, &expected, &active) or std.mem.allEqual(u8, &job.operation_id, 0) or
+                    std.mem.eql(u8, &job.source_file_id, &job.successor.file_id)) return error.InvalidEmbeddedTableCatalog;
+                inline for (.{ job.field_key_id, job.file_key_id }) |key_id| @import("../../common/secret_contract.zig").validateName(key_id) catch return error.InvalidEmbeddedTableCatalog;
+            }
             if (protection.file_rotation) |rotation| {
                 if (std.mem.allEqual(u8, &rotation.version, 0)) return error.InvalidEmbeddedTableCatalog;
                 @import("../../common/secret_contract.zig").validateName(rotation.wrapping_key_id) catch return error.InvalidEmbeddedTableCatalog;

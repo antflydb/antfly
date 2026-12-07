@@ -80,7 +80,7 @@ pub fn antfly_db_protected_put(ptr: ?*anyopaque, name: Slice, token: Slice, key:
     return call(ptr, true, .{ name.bytes(), token.bytes(), key.bytes(), public_json.bytes(), private.bytes() }, put);
 }
 fn put(root: *h.Handle, name: []const u8, proof: []const u8, key: []const u8, json: []const u8, bytes: []const u8) !void {
-    switch (try catalog.getProtected(root, name)) {
+    switch (try catalog.getWritableProtected(root, name)) {
         .document => |t| {
             if (bytes.len != 0) return error.InvalidArgument;
             try t.put(proof, key, json);
@@ -98,7 +98,7 @@ pub fn antfly_db_protected_document_batch(ptr: ?*anyopaque, name: Slice, token: 
 }
 
 fn documentBatch(root: *h.Handle, name: []const u8, proof: []const u8, intents: []const h.capi.WriteIntent) !void {
-    const table = try catalog.getProtected(root, name);
+    const table = try catalog.getWritableProtected(root, name);
     if (table != .document) return error.InvalidArgument;
     const Table = @import("../storage/lite/protected_documents.zig").Table;
     const mutations = try root.alloc.alloc(Table.Mutation, intents.len);
@@ -118,7 +118,7 @@ pub fn antfly_db_protected_document_patch(ptr: ?*anyopaque, name: Slice, token: 
 }
 
 fn documentPatch(root: *h.Handle, name: []const u8, proof: []const u8, row: []const u8, operations: []const u8, expected: ?u64) !void {
-    const owner = try catalog.getProtected(root, name);
+    const owner = try catalog.getWritableProtected(root, name);
     if (owner != .document) return error.InvalidArgument;
     try owner.document.patch(proof, row, operations, expected);
 }
@@ -172,7 +172,7 @@ pub fn antfly_db_protected_delete(ptr: ?*anyopaque, name: Slice, token: Slice, k
     return call(ptr, true, .{ name.bytes(), token.bytes(), key.bytes() }, delete);
 }
 fn delete(root: *h.Handle, name: []const u8, proof: []const u8, key: []const u8) !void {
-    switch (try catalog.getProtected(root, name)) {
+    switch (try catalog.getWritableProtected(root, name)) {
         inline else => |t| try t.delete(proof, key),
     }
 }
@@ -228,8 +228,24 @@ fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []cons
     out.* = try api.stringifyJson(changed);
 }
 
+pub fn antfly_db_protected_rekey_field(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_rekey_field), .{ .name = "antfly_db_protected_rekey_field" }), .{ ptr, name, operator_secret, request, out_ptr });
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), request.bytes(), out }, rekey);
+}
+
+fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
+    const operation = @import("field_rekey.zig");
+    if (request.len > 4096) return error.InvalidArgument;
+    const parsed = try std.json.parseFromSlice(operation.Request, root.alloc, request, .{ .duplicate_field_behavior = .@"error" });
+    defer parsed.deinit();
+    out.* = try api.stringifyJson(try operation.advance(root, name, secret, parsed.value));
+}
+
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_rewrap_key" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

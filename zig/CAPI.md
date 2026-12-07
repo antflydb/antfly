@@ -673,6 +673,16 @@ Keep this evidence with the digest and version of the archive used in the
 recovery drill. A separately retained copy or predecessor file has its own
 key dependencies.
 
+`antfly_db_protected_rekey_field` advances a managed field data-key replacement
+for one named table on a writable directory root. Supply the operator secret
+and a JSON object with `operation_id` and `expected_file_id` (32 hexadecimal
+characters each), `file_key_id` and `field_key_id`. Optional `max_rows` is
+1–256 and defaults to 128. The response contains `rows_copied`, `complete`,
+`cancelled` and the currently published `file_id`. Release its buffer with
+`antfly_buffer_free`. Retry the same operation after reopening and configuring
+the authority. Set `cancel` to true to release the source before publication.
+[Managed field data-key replacement](ENCRYPTION.md#replacing-the-managed-field-data-key)
+
 The embedded database archive and the single-table Lite CLI archive use
 different payload formats. Use the embedded import for a database archive.
 The `antfly backup verify` command authenticates either envelope. An AWS
