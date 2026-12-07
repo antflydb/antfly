@@ -414,9 +414,19 @@ The native data Raft apply store can also mount under trusted local keys.
 It derives separate owners for the store sentinel and each group. A logical
 snapshot install stages a fresh encrypted candidate. A group can continue
 serving after its keyring goes offline and needs the keyring on cold reopen.
-Managed senders reject snapshot creation before they write a plaintext spool.
-The managed regression passed on macOS and Linux ARM64, and all 31 macOS
-apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
+The basic managed apply regression passed on macOS and Linux ARM64, and all
+31 macOS apply-store cases passed. [Raft apply store](pkg/antfly/src/data/storage/raft_apply_store.zig)
+
+With a trusted transfer key, a managed sender encrypts the projection and
+native checkpoint directly into its spool. The recipient checks the expected
+group and applied index. For a retained transfer it also checks the committed
+term and reference, digest of the encrypted payload and manifest, and the
+native checkpoint footer before installing. A macOS ARM64 test published a
+real NRSP4 checkpoint, retained it, reopened the encrypted file and verified
+it under an independent recipient configuration. The current receive interface
+holds the decoded payload in memory up to its 1 GiB limit. Live peer negotiation
+and metadata authorization for serving the snapshot remain gated.
+[Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 
 The catalog retains a nonsecret 128-bit `storage.primary_key_policy_id`
 rendered as 32 lowercase hex digits. A node can resolve the ID to a keyring

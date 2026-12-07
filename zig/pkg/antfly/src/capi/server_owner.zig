@@ -8138,29 +8138,50 @@ pub fn storageOwnerRestoreRepair(
 const snapshot_receiver = @import("../raft/storage/native_snapshot_receiver.zig");
 
 pub fn prepareStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest) !*StorageSnapshot {
-    return prepareStorageSnapshotWithContext(request, null);
+    return prepareStorageSnapshotWithContext(request, null, null);
 }
 
 /// For a trusted storage host with both source unwrap and recipient wrap
 /// authority. The public ABI does not derive this context from the request.
 pub fn prepareManagedStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest, managed: snapshot_receiver.Managed) !*StorageSnapshot {
-    return prepareStorageSnapshotWithContext(request, managed);
+    return prepareStorageSnapshotWithContext(request, managed, null);
 }
 
-fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, managed: ?snapshot_receiver.Managed) !*StorageSnapshot {
+/// A retained recovery additionally joins the authenticated Raft payload and
+/// native writer receipt to the caller's committed reference and term.
+pub fn prepareRetainedManagedStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest, managed: snapshot_receiver.Managed, evidence: data_raft_apply.RaftApplyStore.RetainedEvidence) !*StorageSnapshot {
+    return prepareStorageSnapshotWithContext(request, managed, evidence);
+}
+
+fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, managed: ?snapshot_receiver.Managed, evidence: ?data_raft_apply.RaftApplyStore.RetainedEvidence) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
     const path = request.path.slice();
     const table_name = request.table_name.slice();
     if (path.len == 0 or table_name.len == 0 or request.group_id == 0) return error.InvalidArgument;
 
-    const state = try shard_state_store.GroupStateSnapshotStream.init(request.encoded_snapshot.slice());
+    const projection = asDataApplyStore(request.projection_store);
+    const encoded = request.encoded_snapshot.slice();
+    var input: ?data_raft_apply.RaftApplyStore.SnapshotInput = if (evidence) |retained|
+        try (projection orelse return error.InvalidSnapshot).store.openRetainedSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, encoded, retained)
+    else if (projection) |handle|
+        try handle.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, encoded)
+    else
+        null;
+    defer if (input) |*verified| verified.deinit(alloc);
+    // An encrypted projection must never stage a plaintext physical primary.
+    if (input) |verified| if (verified.protected != null and managed == null) return error.LsmDirectoryKeyRequired;
+    const state = try shard_state_store.GroupStateSnapshotStream.init(if (input) |verified| verified.bytes else request.encoded_snapshot.slice());
     try shard_state_store.validateGroupStateSnapshotStream(alloc, request.group_id, state);
     if (managed) |trusted| {
         const required = @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
         if (trusted.activated_protocol < required or try state.batchProtocolVersion(request.group_id) < required or state.native_primary == null)
             return error.UnsupportedSnapshotFormat;
     }
-    if (state.native_primary != null) return prepareNativeStorageSnapshotWithContext(request, state, managed);
+    if (state.native_primary != null) {
+        const verified = if (input) |*value| value else return error.InvalidSnapshot;
+        if (verified.protected) |protected| try protected.requireNativeIdentity(state);
+        return prepareNativeStorageSnapshotWithContext(request, state, verified, managed);
+    }
 
     var preparation = try snapshot_receiver.beginPreparation(alloc, std.Options.debug_io, path, managed);
     var preparation_owned = true;
@@ -8245,15 +8266,19 @@ fn prepareStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPr
 }
 
 pub fn prepareNativeStorageSnapshot(request: *const kernel_owner_abi.SnapshotPrepareRequest, native: []const u8) !*StorageSnapshot {
-    const state = try shard_state_store.GroupStateSnapshotStream.init(request.encoded_snapshot.slice());
-    if (!std.mem.eql(u8, native, state.native_primary orelse return error.InvalidSnapshot)) return error.InvalidSnapshot;
-    try shard_state_store.validateGroupStateSnapshotStream(std.heap.c_allocator, request.group_id, state);
-    return prepareNativeStorageSnapshotWithContext(request, state, null);
-}
-
-fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, managed: ?snapshot_receiver.Managed) !*StorageSnapshot {
     const alloc = std.heap.c_allocator;
     const projection = asDataApplyStore(request.projection_store) orelse return error.InvalidSnapshot;
+    var input = try projection.store.openSnapshotForInstall(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice());
+    defer input.deinit(alloc);
+    if (input.protected != null) return error.LsmDirectoryKeyRequired;
+    const state = try shard_state_store.GroupStateSnapshotStream.init(input.bytes);
+    if (!std.mem.eql(u8, native, state.native_primary orelse return error.InvalidSnapshot)) return error.InvalidSnapshot;
+    try shard_state_store.validateGroupStateSnapshotStream(std.heap.c_allocator, request.group_id, state);
+    return prepareNativeStorageSnapshotWithContext(request, state, &input, null);
+}
+
+fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.SnapshotPrepareRequest, state: shard_state_store.GroupStateSnapshotStream, input: *const data_raft_apply.RaftApplyStore.SnapshotInput, managed: ?snapshot_receiver.Managed) !*StorageSnapshot {
+    const alloc = std.heap.c_allocator;
     var namespace: [24]u8 = undefined;
     antfly.capi_dependencies.storage_db_doc_identity.encodeNamespace(&namespace, .{
         .table_id = request.identity_table_id,
@@ -8277,7 +8302,7 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .root_generation = request.lsm_root_generation,
         }, &preparation, &staged, managed, .none);
         defer db.close();
-        try projection.store.installSnapshotWithNativeSource(alloc, request.group_id, request.expected_applied_index, request.encoded_snapshot.slice(), db.core.store);
+        try input.install(alloc, db.core.store);
     }
     // Both authority and derived readiness have been verified before sealing.
     try staged.seal();

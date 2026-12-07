@@ -33,6 +33,7 @@ const shard_mod = @import("antfly_local_sources").storage_shard;
 const raft_state_machine = @import("../../raft/state_machine/mod.zig");
 const shard_state_store = @import("shard_state_store.zig");
 const data_raft_batch = @import("../raft_batch.zig");
+const apply_snapshot = @import("managed_apply_snapshot.zig");
 const batch_shard_count: usize = 64;
 const default_cached_group_stores_per_shard: usize = 4;
 const group_store_owner_accounting_bytes: u64 = 64 * 1024;
@@ -88,6 +89,9 @@ pub const ManagedApplyKeys = struct {
     node_scope: [16]u8,
     io: std.Io,
     provider: @import("antfly_local_sources").common_secret_record.KeyProvider,
+    /// Shared transfer scope from trusted replica configuration; independent
+    /// of the physical-node directory owner and its wrapping authority.
+    snapshot_authority: ?apply_snapshot.Authority = null,
 
     fn directory(self: @This(), alloc: std.mem.Allocator, group: ?u64) !lsm_backend.DirectoryKey {
         if (std.mem.allEqual(u8, &self.node_scope, 0)) return error.InvalidManagedApplyIdentity;
@@ -866,7 +870,9 @@ pub const RaftApplyStore = struct {
         commit_index: u64,
         encoded: []const u8,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, null);
+        var admitted = try self.openSnapshotForInstall(alloc, group_id, commit_index, encoded);
+        defer admitted.deinit(alloc);
+        return admitted.install(alloc, null);
     }
 
     pub fn installSnapshotWithNativeSource(
@@ -877,7 +883,52 @@ pub const RaftApplyStore = struct {
         encoded: []const u8,
         native_source: *docstore.DocStore,
     ) !void {
-        return self.installSnapshotInternal(alloc, group_id, commit_index, encoded, native_source);
+        var admitted = try self.openSnapshotForInstall(alloc, group_id, commit_index, encoded);
+        defer admitted.deinit(alloc);
+        return admitted.install(alloc, native_source);
+    }
+
+    /// Authenticate once before staging either the native primary or its
+    /// projection. An unconfigured legacy store borrows the supplied bytes.
+    pub const SnapshotInput = struct {
+        owner: *RaftApplyStore,
+        group_id: u64,
+        index: u64,
+        bytes: []const u8,
+        protected: ?apply_snapshot.Opened = null,
+
+        pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            if (self.protected) |*value| value.deinit(alloc);
+            self.* = undefined;
+        }
+
+        pub fn install(self: *const @This(), alloc: std.mem.Allocator, native_source: ?*docstore.DocStore) !void {
+            if (self.protected) |verified| try verified.requireNativeIdentity(try shard_state_store.GroupStateSnapshotStream.init(self.bytes));
+            return self.owner.installSnapshotInternal(alloc, self.group_id, self.index, self.bytes, native_source);
+        }
+    };
+
+    pub fn openSnapshotForInstall(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8) !SnapshotInput {
+        try self.requireGroup(group_id);
+        if (self.managed_keys) |keys| if (keys.snapshot_authority) |authority| {
+            const opened = try authority.open(alloc, group_id, index, encoded);
+            return .{ .owner = self, .group_id = group_id, .index = index, .bytes = opened.bytes, .protected = opened };
+        };
+        if (std.mem.startsWith(u8, encoded, @import("antfly_local_sources").storage_encrypted_backup.magic)) return error.ManagedApplySnapshotProtectionRequired;
+        return .{ .owner = self, .group_id = group_id, .index = index, .bytes = encoded };
+    }
+
+    pub const RetainedEvidence = apply_snapshot.RetainedEvidence;
+
+    pub fn openRetainedSnapshotForInstall(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, index: u64, encoded: []const u8, evidence: RetainedEvidence) !SnapshotInput {
+        try self.requireGroup(group_id);
+        try evidence.requirePayload(index, encoded);
+        var input = try self.openSnapshotForInstall(alloc, group_id, index, encoded);
+        errdefer input.deinit(alloc);
+        const protected = input.protected orelse return error.ManagedApplySnapshotProtectionRequired;
+        var witness = try protected.verifiedNativeWitness(alloc, evidence.retained.application_manifest, evidence.expected_term);
+        witness.deinit();
+        return input;
     }
 
     fn installSnapshotInternal(
@@ -1627,8 +1678,17 @@ pub const RaftApplyStore = struct {
 
     fn buildSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
         const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
-        // The legacy caller may persist these logical bytes as a Raft payload.
-        if (self.managed_keys != null) return error.ManagedApplySnapshotProtectionRequired;
+        if (self.managed_keys) |managed| {
+            if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
+            const prepared = (try self.prepareSnapshotAt(group_id, null)) orelse return error.AppliedDataRangeNotFound;
+            defer prepared.destroy();
+            if (prepared.requires_native) return error.NativeSnapshotRequired;
+            var output: std.Io.Writer.Allocating = .init(alloc);
+            defer output.deinit();
+            const witness = try prepared.writeManagedTo(alloc, managed, &output.writer);
+            defer alloc.free(witness);
+            return output.toOwnedSlice();
+        }
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1703,6 +1763,37 @@ pub const RaftApplyStore = struct {
             ) };
         }
 
+        fn writeManagedTo(self: *@This(), alloc: std.mem.Allocator, keys: ManagedApplyKeys, destination: *std.Io.Writer) ![]u8 {
+            const authority = keys.snapshot_authority orelse return error.ManagedApplySnapshotProtectionRequired;
+            if (self.native != null and self.group_protocol_version < @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version) return error.UnsupportedSnapshotFormat;
+            if (self.requires_native and self.native == null) return error.NativeSnapshotRequired;
+            var bounded = apply_snapshot.BoundedWriter.init(destination);
+            var sealed = try authority.start(alloc, keys.io, self.group_id, self.applied_index, &bounded.writer);
+            defer sealed.stream.deinit(alloc);
+            var native_offset: u64 = 0;
+            if (self.native) |native| {
+                try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, native.size, &self.cancelled);
+                native_offset = sealed.stream.plaintextSize();
+                try native.write(native.ptr, &sealed.stream.interface, &self.cancelled);
+                if (sealed.stream.plaintextSize() - native_offset != native.size) return error.InvalidGroupStateSnapshot;
+            } else {
+                try shard_state_store.writeSnapshotTxn(&self.txn, alloc, self.group_id, &sealed.stream.interface, &self.cancelled);
+            }
+            if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
+            try sealed.stream.finish();
+            const native = self.native orelse return &.{};
+            const get = native.application_manifest orelse return &.{};
+            const witness = try get(native.ptr, alloc, native_offset, sealed.stream.plaintextSize());
+            defer {
+                std.crypto.secureZero(u8, witness);
+                alloc.free(witness);
+            }
+            const encoded = try authority.sealWitness(alloc, keys.io, self.group_id, self.applied_index, sealed.materialization, witness);
+            errdefer alloc.free(encoded);
+            if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
+            return encoded;
+        }
+
         pub fn materializeFile(self: *@This(), alloc: std.mem.Allocator) !PreparedSnapshotFile {
             if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             if (self.requires_native and self.native == null) return error.NativeSnapshotRequired;
@@ -1716,16 +1807,22 @@ pub const RaftApplyStore = struct {
                 snapshot_spool_nonce.fetchAdd(1, .monotonic),
             });
             errdefer alloc.free(path);
-            errdefer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+            var created = false;
+            errdefer if (created) std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
             var size: u64 = 0;
             var native_offset: u64 = 0;
+            var manifest: []u8 = &.{};
+            errdefer alloc.free(manifest);
             {
-                var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+                var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
                 defer file.close(io);
+                created = true;
                 var buffer: [64 * 1024]u8 = undefined;
                 var writer = file.writer(io, &buffer);
-                if (self.native) |native| {
+                if (self.owner.managed_keys) |keys| {
+                    manifest = try self.writeManagedTo(alloc, keys, &writer.interface);
+                } else if (self.native) |native| {
                     try shard_state_store.writeNativeSnapshotPrefixTxn(&self.txn, alloc, self.group_id, &writer.interface, native.size, &self.cancelled);
                     try writer.interface.flush();
                     const prefix_size = (try file.stat(io)).size;
@@ -1740,14 +1837,11 @@ pub const RaftApplyStore = struct {
                 try file.sync(io);
                 size = (try file.stat(io)).size;
             }
-            const manifest: []u8 = if (self.native) |native|
-                if (native.application_manifest) |get| try get(native.ptr, alloc, native_offset, size) else &.{}
-            else
-                &.{};
-            if (manifest.len > raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes) {
-                alloc.free(manifest);
-                return error.SnapshotPayloadTooLarge;
-            }
+            if (self.owner.managed_keys == null) if (self.native) |native| {
+                if (native.application_manifest) |get| manifest = try get(native.ptr, alloc, native_offset, size);
+            };
+            if (manifest.len > raft_engine.runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes) return error.SnapshotPayloadTooLarge;
+            if (self.cancelled.load(.acquire)) return error.SnapshotBuildCancelled;
             return .{ .path = path, .size = size, .application_manifest = manifest };
         }
 
@@ -1780,9 +1874,11 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn prepareSnapshotHandle(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?*PreparedSnapshot {
-        // A native primary may already be encrypted, while the projection
-        // prefix still contains user data and is written to snapshot-spool.
-        if (self.managed_keys != null) return error.ManagedApplySnapshotProtectionRequired;
+        if (self.managed_keys) |managed| if (managed.snapshot_authority == null) return error.ManagedApplySnapshotProtectionRequired;
+        return self.prepareSnapshotAt(group_id, applied_index);
+    }
+
+    fn prepareSnapshotAt(self: *RaftApplyStore, group_id: u64, expected: ?u64) !?*PreparedSnapshot {
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
         shard.mutex.lockUncancelable(io);
@@ -1797,7 +1893,8 @@ pub const RaftApplyStore = struct {
         };
         defer self.alloc.free(value);
         if (value.len < @sizeOf(u64)) return error.InvalidDataApplyBatch;
-        if (std.mem.readInt(u64, value[0..8], .little) != applied_index) return error.AppliedSnapshotIndexMismatch;
+        const applied_index = std.mem.readInt(u64, value[0..8], .little);
+        if (expected) |index| if (index != applied_index) return error.AppliedSnapshotIndexMismatch;
         try pruneEntryIdentitiesThroughApplied(&group_store.store, self.alloc, group_id, applied_index);
 
         var txn = try group_store.store.beginReadTxn();
@@ -3067,6 +3164,195 @@ test "data raft online topology arbitration persists exact rejection and scopes 
     const receiver_membership = try store.observeMergeMembership(alloc, group);
     try std.testing.expectEqual(@as(u64, 18), receiver_membership.applied_index);
     try std.testing.expectEqual(@as(u64, 120), receiver_membership.receiver.?.transition_id);
+}
+
+test "data raft apply store managed snapshot seals spool and logical export for an independent recipient" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const sender_root = try std.fs.path.join(a, &.{ base, "sender" });
+    defer a.free(sender_root);
+    const recipient_root = try std.fs.path.join(a, &.{ base, "recipient" });
+    defer a.free(recipient_root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    const key_path = try tmp.dir.realPathFileAlloc(io, "keys.json", a);
+    defer a.free(key_path);
+    var ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = key_path };
+    const authority: apply_snapshot.Authority = .{ .scope = @splat(0x71), .provider = ring.provider() };
+    const cfg: RaftApplyStoreConfig = .{ .root_dir = sender_root, .managed_keys = .{ .node_scope = @splat(1), .io = io, .provider = ring.provider(), .snapshot_authority = authority } };
+    var sender = try RaftApplyStore.init(a, cfg);
+    defer sender.deinit();
+    var dst_cfg = cfg;
+    dst_cfg.root_dir = recipient_root;
+    dst_cfg.managed_keys.?.node_scope = @splat(2);
+    try tmp.dir.writeFile(io, .{ .sub_path = "recipient.json", .data =
+        \\{"active":"k","keys":[{"id":"k","key":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}]}
+    });
+    const recipient_key = try tmp.dir.realPathFileAlloc(io, "recipient.json", a);
+    defer a.free(recipient_key);
+    var recipient_ring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = a, .io = io, .path = recipient_key };
+    dst_cfg.managed_keys.?.provider = recipient_ring.provider();
+    var receiver = try RaftApplyStore.init(a, dst_cfg);
+    defer receiver.deinit();
+    const marker = "private-raft-snapshot-document-9b21";
+    const data = try a.alloc(u8, 600 * 1024);
+    defer a.free(data);
+    @memset(data, 'x');
+    @memcpy(data[240000..][0..marker.len], marker);
+    try std.testing.expect(try sender.seedGroupSnapshotIfAbsent(a, 31, 1, .{ .start = "a", .end = "z" }, &.{.{ .key = "doc", .value = data }}));
+    const direct = try sender.snapshotBuilder().buildSnapshot(a, 31);
+    defer a.free(direct);
+    try std.testing.expect(std.mem.indexOf(u8, direct, marker) == null);
+    const prepared = (try sender.prepareSnapshotHandle(31, 0)).?;
+    defer prepared.destroy();
+    const file = try prepared.materializeFile(a);
+    defer a.free(file.path);
+    defer a.free(file.application_manifest);
+    const spooled = try std.Io.Dir.cwd().readFileAlloc(io, file.path, a, .limited(1 << 20));
+    defer a.free(spooled);
+    try std.testing.expectEqual(file.size, spooled.len);
+    try std.testing.expect(std.mem.indexOf(u8, spooled, marker) == null);
+    try std.testing.expect(!std.mem.eql(u8, direct, spooled));
+    var admitted = try receiver.openSnapshotForInstall(a, 31, 0, direct);
+    defer admitted.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, admitted.bytes, marker) != null);
+    try std.testing.expectError(error.InvalidEncryptedBackup, receiver.installSnapshot(a, 31, 0, admitted.bytes));
+    try std.testing.expectError(error.CorruptInput, receiver.installSnapshot(a, 32, 0, direct));
+    try std.testing.expectError(error.CorruptInput, receiver.installSnapshot(a, 31, 1, direct));
+    const other_scope: apply_snapshot.Authority = .{ .scope = @splat(0x72), .provider = authority.provider };
+    try std.testing.expectError(error.CorruptInput, other_scope.open(a, 31, 0, direct));
+    const other_key: apply_snapshot.Authority = .{ .scope = authority.scope, .provider = recipient_ring.provider() };
+    try std.testing.expectError(error.CorruptInput, other_key.open(a, 31, 0, direct));
+    const pos = spooled.len - 2;
+    spooled[pos] ^= 1;
+    try std.testing.expectError(error.InvalidEncryptedBackup, receiver.installSnapshot(a, 31, 0, spooled));
+    spooled[pos] ^= 1;
+    try std.testing.expectError(error.EndOfStream, receiver.installSnapshot(a, 31, 0, spooled[0 .. spooled.len - 1]));
+    const trailing = try std.mem.concat(a, u8, &.{ spooled, "extra" });
+    defer a.free(trailing);
+    try std.testing.expectError(error.InvalidEncryptedBackup, receiver.installSnapshot(a, 31, 0, trailing));
+    try std.testing.expect((try receiver.latestBatch(31)) == null);
+    try receiver.installSnapshot(a, 31, 0, spooled);
+    const installed = try receiver.groupState(a, 31);
+    defer shard_state_store.freeGroupStateEntries(a, installed);
+    try std.testing.expectEqual(@as(usize, 1), installed.len);
+    try std.testing.expectEqualSlices(u8, data, installed[0].value);
+    const source_store = sender.batchShard(31).stores.get(31).?;
+    const target_store = receiver.batchShard(31).stores.get(31).?;
+    try std.testing.expect(!std.mem.eql(u8, &source_store.backend.backend.options.wal_protection.?.scope_id, &target_store.backend.backend.options.wal_protection.?.scope_id));
+
+    // Join a real authenticated native checkpoint receipt to its exact
+    // projection. This binary still rejects activation of the future barrier.
+    const cut: u64 = 5;
+    const batch = try raft_state_machine.encodeCommittedEntries(a, &.{.{ .term = 2, .index = cut, .entry_type = .normal, .data = @constCast("put:after=latest") }});
+    defer a.free(batch);
+    try sender.snapshotBuilder().applyBatch(.{ .group_id = 31, .commit_index = cut, .entries_bytes = batch });
+    const with_native = (try sender.prepareSnapshotHandle(31, cut)).?;
+    defer with_native.destroy();
+    const wire_format = @import("../../raft/storage/native_snapshot.zig");
+    const required = @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version;
+    const Native = struct {
+        capture: wire_format.Capture,
+        receipt: ?wire_format.StreamReceipt = null,
+        fail_after_write: bool = false,
+        fn write(ptr: *anyopaque, out: *std.Io.Writer, cancelled: *const std.atomic.Value(bool)) anyerror!void {
+            const context: *@This() = @ptrCast(@alignCast(ptr));
+            context.receipt = try context.capture.writeWithReceipt(out, .fromAtomic(cancelled));
+            if (context.fail_after_write) return error.SnapshotBuildCancelled;
+        }
+        fn witness(ptr: *anyopaque, alloc: std.mem.Allocator, offset: u64, size: u64) anyerror![]u8 {
+            const context: *@This() = @ptrCast(@alignCast(ptr));
+            const value: wire_format.MaterializationWitness = .{ .native_offset = offset, .native_size = size - offset, .stream = context.receipt orelse return error.InvalidSnapshot };
+            try value.validate(size);
+            return std.json.Stringify.valueAlloc(alloc, value, .{});
+        }
+        fn close(_: *anyopaque) void {}
+    };
+    var capture = Native{ .capture = .{
+        .alloc = a,
+        .io = io,
+        .identity = .{ .group_id = 31, .namespace = @splat(0), .through_index = cut, .native_term = 2, .native_index = cut, .origin = .{
+            .physical_root_incarnation = 7,
+            .namespace = null,
+            .authority = null,
+            .applied = .{ .term = 2, .index = cut },
+            .schema_header = null,
+            .transaction_directory = null,
+            .schema_outcomes = null,
+        } },
+        .primary = .{ .lsm = try source_store.backend.backend.pinNativeCheckpoint() },
+        .activated_protocol = required,
+    } };
+    defer capture.capture.deinit();
+    with_native.requires_native = true;
+    try with_native.attachNative(.{ .ptr = &capture, .group_id = 31, .applied_index = cut, .size = try capture.capture.encodedSize(), .write = Native.write, .application_manifest = Native.witness, .deinit = Native.close });
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, with_native.materializeFile(a));
+    with_native.group_protocol_version = required;
+    capture.fail_after_write = true;
+    try std.testing.expectError(error.SnapshotBuildCancelled, with_native.materializeFile(a));
+    capture.fail_after_write = false;
+    {
+        var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(file.path).?, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        const only_file = (try it.next(io)) orelse return error.FileNotFound;
+        try std.testing.expectEqualStrings(std.fs.path.basename(file.path), only_file.name);
+        try std.testing.expect((try it.next(io)) == null);
+    }
+    const native_file = try with_native.materializeFile(a);
+    defer a.free(native_file.path);
+    defer a.free(native_file.application_manifest);
+    const wire = try std.Io.Dir.cwd().readFileAlloc(io, native_file.path, a, .limited(4 << 20));
+    defer a.free(wire);
+    try std.testing.expect(std.mem.indexOf(u8, wire, wire_format.managed_magic) == null);
+    try std.testing.expect(std.mem.indexOf(u8, native_file.application_manifest, "native_replica_stream") == null);
+    var native_input = try receiver.openSnapshotForInstall(a, 31, cut, wire);
+    defer native_input.deinit(a);
+    const opened = native_input.protected.?;
+    const logical = try shard_state_store.GroupStateSnapshotStream.init(native_input.bytes);
+    try std.testing.expect(std.mem.startsWith(u8, logical.native_primary.?, wire_format.managed_magic));
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, native_input.install(a, null));
+    var receipt = try opened.verifiedNativeWitness(a, native_file.application_manifest, 2);
+    defer receipt.deinit();
+    try std.testing.expectEqualDeep(capture.receipt.?, receipt.value.stream);
+    try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, native_file.application_manifest, 1));
+    try std.testing.expectError(error.CorruptInput, admitted.protected.?.openWitness(a, native_file.application_manifest));
+    const retained_ref: [32]u8 = @splat(0x41);
+    const consensus = raft_storage_mod.snapshot_payload_store;
+    const consensus_root = try std.fs.path.join(a, &.{ base, "consensus" });
+    defer a.free(consensus_root);
+    const consensus_keys = consensus.Keyring{ .owner = "consensus/group-31/replica-2", .keyring_path = recipient_key };
+    const source_artifact = try raft_storage_mod.file_snapshot_artifact.FileSnapshotArtifact.createWithApplicationManifest(a, io, native_file.path, native_file.size, native_file.application_manifest);
+    defer source_artifact.deinit();
+    const durable_receipt = try consensus.writeArtifact(a, io, consensus_root, cut, 2, source_artifact, consensus_keys);
+    var pin = try consensus.RetentionTarget.init(a, io, consensus_root, retained_ref);
+    defer pin.deinit();
+    try pin.pinWithKeyring(consensus_root, durable_receipt, .copy, consensus_keys);
+    var retained = try pin.finish(a);
+    defer retained.deinit(a);
+    const recovered = try consensus.readPayload(a, io, consensus_root, cut, 2, consensus_keys);
+    defer a.free(recovered);
+    var evidence: RaftApplyStore.RetainedEvidence = .{ .expected_reference = retained_ref, .expected_term = 2, .retained = retained };
+    var retained_input = try receiver.openRetainedSnapshotForInstall(a, 31, cut, recovered, evidence);
+    defer retained_input.deinit(a);
+    evidence.expected_reference[0] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openRetainedSnapshotForInstall(a, 31, cut, wire, evidence));
+    evidence.expected_reference = retained_ref;
+    evidence.retained.digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, receiver.openRetainedSnapshotForInstall(a, 31, cut, wire, evidence));
+    // Even a receipt freshly sealed by the correct authority must describe the
+    // native stream inside this materialization before its origin can be used.
+    receipt.value.stream.footer_digest[0] ^= 1;
+    const false_receipt = try std.json.Stringify.valueAlloc(a, receipt.value, .{});
+    defer a.free(false_receipt);
+    const sealed_false = try authority.sealWitness(a, io, 31, cut, opened.materialization, false_receipt);
+    defer a.free(sealed_false);
+    try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
 }
 
 test "data raft apply store managed keys protect groups replay and staged installs" {
