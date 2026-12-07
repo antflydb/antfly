@@ -90412,6 +90412,42 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         }
     } else return error.TestUnexpectedResult;
 
+    const point_ops = @import("../../api/managed_point_operations.zig");
+    const PointCatalog = struct {
+        store: *RaftApplyStore,
+        group_id: u64,
+        fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, call: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!context.setting_admin or call != .managed_table_point_route) return error.Forbidden;
+            return (try self.store.managedTablePointRouteJson(allocator, self.group_id, call.managed_table_point_route)) orelse try allocator.dupe(u8, "null");
+        }
+    };
+    const RaftProgress = struct {
+        fn run(state: *Tap, ranges: *[3]DataRuntime.ManagedRaftRanges) void {
+            for (0..240) |_| state.tick(ranges) catch return;
+        }
+    };
+    var point_catalog: PointCatalog = .{ .store = &store, .group_id = group };
+    const source: @import("../../api/http_server.zig").StatusSource = .{ .ptr = &point_catalog, .vtable = &.{ .status = undefined, .system_catalog = PointCatalog.resolve } };
+    var read_request: point_ops.Request = .{ .lookup = point, .expected = point_route.range, .grant = grant, .minimum_index = routed_index.? };
+    read_request.expected = left.range;
+    try std.testing.expectError(error.CatalogGenerationChanged, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
+    read_request.expected = point_route.range;
+    {
+        var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
+        defer progress.cancel(io);
+        const projection = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{})).?;
+        defer a.free(projection);
+        try std.testing.expect((try point_ops.Row.decode(projection)).private_value == null);
+        read_request.decrypt = true;
+        const decrypted = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{})).?;
+        defer {
+            std.crypto.secureZero(u8, decrypted);
+            a.free(decrypted);
+        }
+        try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(decrypted)).private_value.?);
+    }
+
     // The committed installation survives reporter loss and can be verified
     // from the durable signed file receipts during cold metadata recovery.
     last_registration.runtime_statuses = last_reports[0..1];

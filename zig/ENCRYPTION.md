@@ -736,8 +736,13 @@ seal commits. It locates the shard by comparing the key with the
 deterministic boundaries and returns the scoped policy and the exact
 enrolled voters. The receiving mount matches the cohort, policy
 generation and replica identities before admitting a scoped proposal or
-starting a quorum read. The SQL name stays reserved pending public
-catalog publication and routing. Live authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+starting a quorum read. The data node accepts point reads over an internal
+HTTP route that requires a service credential and a scoped row grant.
+It resolves the qualified key again against the current catalog before
+using the local Raft leader. The binary response preserves arbitrary
+private column bytes when the grant authorizes decryption. The SQL name
+stays reserved pending public catalog publication and routing. Live
+authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

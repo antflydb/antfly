@@ -5238,9 +5238,17 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+        return self.waitRead(a, try self.beginRead(group, minimum_index, key), grant, key, decrypt, controls);
+    }
+
+    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+        return self.waitRead(a, try self.beginPointRead(route, minimum_index, key), grant, key, decrypt, controls);
+    }
+
+    fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
         const timeout = controls.timeout_ms orelse 1000;
         const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout) * std.time.ns_per_ms;
-        var request = try self.beginRead(group, minimum_index, key);
+        var request = pending;
         defer self.cancelRead(request);
         while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
             if (controls.cancellation.isCancelled()) return error.Cancelled;
@@ -9605,6 +9613,39 @@ pub const DataServer = struct {
         return true;
     }
 
+    fn managedPointReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
+        return readManagedPoint(ranges, self.status_source, a, request, context);
+    }
+
+    pub fn readManagedPoint(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: @import("../api/managed_point_operations.zig").Request, context: antfly.public_api.operation.RequestContext) !?[]u8 {
+        const PointRoute = @import("../metadata/managed_table_birth.zig").PointRoute;
+        var lookup_context = context;
+        lookup_context.setting_admin = true;
+        const bytes = try source.systemCatalog(a, lookup_context, .{ .managed_table_point_route = request.lookup });
+        defer a.free(bytes);
+        if (bytes.len > PointRoute.max_encoded_bytes) return error.InvalidCatalogRecord;
+        var parsed = try std.json.parseFromSlice(?PointRoute, a, bytes, .{});
+        defer parsed.deinit();
+        const route = parsed.value orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(route.range, request.expected)) return error.CatalogGenerationChanged;
+        var key_buf: [@import("../metadata/managed_table_birth.zig").PointRouteRequest.max_key_bytes]u8 = undefined;
+        const key = try request.lookup.key(&key_buf);
+        try context.ensureActive();
+        const remaining = try context.remainingTimeoutMs();
+        var row = (try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, .{
+            .timeout_ms = @min(remaining orelse 1000, 1000),
+            .cancellation = context.cancellation,
+        })) orelse return null;
+        defer row.deinit(a);
+        const reply: @import("../api/managed_point_operations.zig").Row = .{
+            .json = row.json.bytes,
+            .private_value = if (row.private_value) |private| private.bytes else null,
+        };
+        return try reply.encode(a);
+    }
+
     fn mountManagedRange(ptr: *anyopaque, ticket: @import("../metadata/managed_table_file.zig").BootstrapTicket, request: @import("../metadata/managed_table_file.zig").TicketRequest, _: []const u64, context: antfly.public_api.operation.RequestContext) !@import("managed_replica.zig").ManagedFilePreparation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
@@ -9952,6 +9993,7 @@ pub const DataServer = struct {
         api_server_cfg.native_split_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = splitHistoryCutLocalOperation } else null;
         api_server_cfg.native_merge_cut = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = mergeHistoryCutLocalOperation } else null;
         api_server_cfg.native_history_page = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyPageOperation } else null;
+        api_server_cfg.managed_point_read = if (self.data_raft != null) .{ .ptr = self, .read_fn = managedPointReadOperation } else null;
         api_server_cfg.native_history_grant = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyGrantOperation } else null;
         api_server_cfg.native_history_resolution = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyResolutionOperation } else null;
         api_server_cfg.native_history_decision = if (linked_storage and self.data_raft != null) .{ .ptr = self, .read_fn = historyDecisionOperation } else null;

@@ -1998,6 +1998,11 @@ pub const AntflyApiHandler = struct {
                 try server.post(table_prefix ++ route[0], httpx.Handler.bind(self, route[1]));
         }
         try server.get(routes.internal_capabilities, httpx.Handler.bind(self, internalCapabilities));
+        const point_read = @import("managed_point_operations.zig");
+        if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit"))
+            try server.postWithBodyLimit(point_read.read_path, point_read.max_request_bytes, httpx.Handler.bind(self, internalManagedPointRead))
+        else
+            try server.post(point_read.read_path, httpx.Handler.bind(self, internalManagedPointRead));
         if (comptime @hasDecl(@TypeOf(server.*), "postWithBodyLimit")) {
             try server.postWithBodyLimit(table_prefix ++ routes.history_control_suffix, @import("history_control_operations.zig").wire.max_bytes, httpx.Handler.bind(self, internalHistoryControl));
         } else try server.post(table_prefix ++ routes.history_control_suffix, httpx.Handler.bind(self, internalHistoryControl));
@@ -4835,6 +4840,37 @@ pub const AntflyApiHandler = struct {
         const failure = @import("history_grant_operations.zig").ErrorResponse.fromError(err);
         _ = ctx.status(failure.status());
         return ctx.json(failure);
+    }
+
+    fn internalManagedPointRead(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
+        const operations = @import("managed_point_operations.zig");
+        const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
+        var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
+        defer identity.deinit(self.api_server.alloc);
+        if (!identity.is_internal_service) return textResponse(ctx, 403, "internal service credential required");
+        @import("../request_deadline.zig").tighten(ctx, 1000);
+        try ctx.setHeader("Cache-Control", "no-store");
+        const body = (try ctx.body()) orelse return textResponse(ctx, 400, "managed point request required");
+        if (body.len > operations.max_request_bytes) return textResponse(ctx, 413, "managed point request exceeds byte limit");
+        const response = operations.execute(self.api_server.cfg.managed_point_read, ctx.allocator, body, operationContext(ctx, null)) catch |err| {
+            const status: u16 = switch (err) {
+                error.Forbidden, error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => 403,
+                error.InvalidCatalogMutation, error.InvalidCatalogName => 400,
+                error.NotLeader, error.UnknownGroup, error.ReadUnavailable, error.ManagedPrimaryKeyPolicyUnavailable => 503,
+                error.CatalogGenerationChanged, error.InvalidManagedApplyIdentity, error.ManagedRowOutsideRange, error.RowPolicyCatalogChanged => 409,
+                error.Canceled, error.Cancelled, error.DeadlineExceeded => 504,
+                else => return err,
+            };
+            return textResponse(ctx, status, @errorName(err));
+        };
+        const encoded = response orelse return textResponse(ctx, 404, "row not found");
+        errdefer {
+            std.crypto.secureZero(u8, encoded);
+            ctx.allocator.free(encoded);
+        }
+        try ctx.setHeader("Content-Type", "application/octet-stream");
+        _ = ctx.response.bodyOwned(ctx.allocator, encoded);
+        return ctx.response.build();
     }
 
     fn internalHistoryPage(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -28441,4 +28477,68 @@ test "httpx source scope retirement control refuses missing and invalid authorit
             try std.testing.expectEqual(@as(u16, 401), response.status.code);
         }
     }
+}
+
+test "managed point read requires a service credential and forwards the scoped grant" {
+    const a = std.testing.allocator;
+    const operations = @import("managed_point_operations.zig");
+    const Fixture = struct {
+        calls: usize = 0,
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, input: operations.Request, context: operation_contract.RequestContext) !?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const timeout = (try context.remainingTimeoutMs()).?;
+            try std.testing.expect(timeout > 0 and timeout <= 1000);
+            try std.testing.expectEqualStrings("records", input.lookup.target.table);
+            try std.testing.expectEqualStrings("ff", input.lookup.key_hex);
+            try std.testing.expectEqual(@as(u64, 15), input.minimum_index);
+            if (!std.mem.eql(u8, input.grant, "managed-grant")) return error.Forbidden;
+            const row: operations.Row = .{ .json = "{}", .private_value = if (input.decrypt) "\x00\xff" else null };
+            return try row.encode(alloc);
+        }
+    };
+    var fixture: Fixture = .{};
+    const secret = "0123456789abcdef0123456789abcdef";
+    var api = ApiHttpServer.init(a, .{
+        .internal_service_secret = secret,
+        .internal_service_issuer = "managed-point-test",
+        .internal_service_accept_legacy_unauthenticated = true,
+        .managed_point_read = .{ .ptr = &fixture, .read_fn = Fixture.read },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer api.deinit();
+    var handler: AntflyApiHandler = .{ .api_server = &api };
+    const token = try internal_service_auth.tokenAlloc(a, .{ .secret = secret, .issuer = "managed-point-test" }, @intCast(@divFloor(api.internalAuthRealtimeNs(), std.time.ns_per_s)));
+    defer a.free(token);
+    const data_group = @import("antfly_local_sources").common_group_ids.dataGroupIdFromHash(33);
+    var input: operations.Request = .{
+        .lookup = .{ .target = .{ .table = "records" }, .key_hex = "ff" },
+        .expected = .{ .metadata_incarnation = "01010101010101010101010101010101".*, .metadata_group_id = 1, .group_id = data_group, .namespace = .{ .table_id = 9, .shard_id = data_group, .range_id = data_group } },
+        .grant = @constCast("managed-grant"),
+        .minimum_index = 15,
+    };
+    try std.testing.expect(requiresInternalServicePrincipal(operations.read_path));
+    try std.testing.expectEqual(.read_only, AntflyApiHandler.classifyHotStandbyMutation(.POST, operations.read_path).?.disposition);
+    for ([_]u16{ 401, 403, 200, 200, 400 }, 0..) |status, i| {
+        input.grant = @constCast(if (i == 1) "wrong" else "managed-grant");
+        input.decrypt = i == 3;
+        input.lookup.key_hex = if (i == 4) "00" else "ff";
+        const body = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(body);
+        var request = try httpx.Request.init(a, .POST, "http://localhost" ++ operations.read_path);
+        defer request.deinit();
+        request.body = body;
+        if (i != 0) try request.headers.set(internal_service_auth.header_name, token);
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.internalManagedPointRead(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        if (status == 200) {
+            try std.testing.expectEqualStrings("no-store", response.headers.get("Cache-Control").?);
+            const row = try operations.Row.decode(response.body.?);
+            try std.testing.expectEqualStrings("{}", row.json);
+            if (input.decrypt) try std.testing.expectEqualStrings("\x00\xff", row.private_value.?) else try std.testing.expect(row.private_value == null);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
 }
