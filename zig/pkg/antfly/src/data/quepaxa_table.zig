@@ -398,9 +398,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             const barrier = try self.binding.activation(a);
             defer a.free(barrier);
+            var repair_prefix = false;
             while (true) {
                 try checkActive(source, fence, cancellation, deadline);
-                const prefix = quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
+                const candidate = if (repair_prefix) null else self.peer.locallyAppliedPredecessor(self.sink) catch |err| switch (err) {
+                    error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => null,
+                    else => return err,
+                };
+                const prefix = candidate orelse quorum.run(.admission, Peer.readBarrier, .{ self.peer, self.sink, random, self.max_entries, self.max_rounds }) catch |err| switch (err) {
                     error.RaftApplyWriterUnavailable, error.StorageOwnerAdmissionPending => {
                         try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                         continue;
@@ -452,7 +457,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     break :blk quorum.run(.row, Peer.submitAfter, .{ self.peer, prefix, id, encoded, random, self.max_rounds }) catch |err| {
                         a.free(encoded);
                         switch (err) {
-                            error.PrefixChanged => continue,
+                            error.PrefixChanged => {
+                                repair_prefix = true;
+                                continue;
+                            },
                             error.FrameTooLarge, error.ConfigurationSealed, error.PreDispatchDecisionAdmissionUnavailable => return err,
                             else => return error.RaftBatchWriteOutcomeUnknown,
                         }

@@ -251,6 +251,31 @@ test "QuePaxa HTTP conditional append binds both the application profile and pre
     try std.testing.expectEqual(@as(u64, 2), sender.log.committed);
 }
 
+test "QuePaxa HTTP an optimistic predecessor cannot skip an intervening decision" {
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    var rng = std.Random.DefaultPrng.init(78);
+    const random = rng.random();
+    const sink = struct {
+        cursor: u64 = 0,
+        pub fn appliedIndex(self: @This(), _: u64) !u64 {
+            return self.cursor;
+        }
+    };
+    const preferred = &cluster.peers[0];
+    try std.testing.expectEqual(@as(?u64, null), try preferred.locallyAppliedPredecessor(sink{}));
+    try std.testing.expectEqual(@as(u64, 1), try preferred.submit(41, "first", random, 128));
+    try std.testing.expectEqual(@as(?u64, null), try preferred.locallyAppliedPredecessor(sink{}));
+    const prefix = (try preferred.locallyAppliedPredecessor(sink{ .cursor = 1 })).?;
+    const competitor = &cluster.peers[1];
+    try std.testing.expectEqual(@as(u64, 2), try competitor.submit(42, "intervening", random, 128));
+    try std.testing.expectError(error.PrefixChanged, preferred.submitAfter(prefix, 43, "stale", random, 128));
+    try std.testing.expectEqual(@as(?u64, null), try preferred.log.receipt(43, Log.digest(43, "stale")));
+    try std.testing.expectEqual(@as(?u64, null), try preferred.locallyAppliedPredecessor(sink{ .cursor = 1 }));
+    try std.testing.expectEqual(@as(?u64, 2), try preferred.locallyAppliedPredecessor(sink{ .cursor = 2 }));
+}
+
 test "QuePaxa HTTP old majority recovers a Raft return seal before admitting another write" {
     var cluster: Cluster = undefined;
     try cluster.initScoped(group_id, 17, true, members, null, null, null);
@@ -266,6 +291,7 @@ test "QuePaxa HTTP old majority recovers a Raft return seal before admitting ano
     // Lose the decider before announcing the seal. The only available quorum
     // must discover the decision from votes when it tries another write.
     cluster.stop(0);
+    cluster.stop(2);
     try cluster.recover(2);
     const survivor = &cluster.peers[2];
     try std.testing.expectError(error.ConfigurationSealed, survivor.submit(12, "put:stale=yes", random, 128));

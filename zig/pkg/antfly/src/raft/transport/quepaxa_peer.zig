@@ -629,6 +629,21 @@ pub fn Peer(comptime Log: type) type {
         /// highest durable vote, even if its decision was never announced.
         /// Open the application's consistent snapshot after this call. A
         /// returned index is a lower bound for that read, never a lease.
+        /// A candidate predecessor for a conditional write. A successful
+        /// submitAfter still needs the next slot's quorum, which excludes an
+        /// intervening decision. This observation grants no read authority.
+        pub fn locallyAppliedPredecessor(self: *Self, sink: anytype) !?u64 {
+            if (!self.mutex.tryLock()) return null;
+            defer self.mutex.unlock(self.io);
+            const upper = try self.log.readUpperBound();
+            const committed = self.log.committed;
+            if (self.log.sealed != null) return error.ConfigurationSealed;
+            if (committed == 0 or upper != committed) return null;
+            const applied = try sink.appliedIndex(self.log.config.group);
+            if (applied > committed) return error.AppliedIndexAheadOfLog;
+            return if (applied == committed) committed else null;
+        }
+
         pub fn readBarrier(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize) !u64 {
             return self.readPrefix(sink, random, max_entries, max_rounds, null);
         }
