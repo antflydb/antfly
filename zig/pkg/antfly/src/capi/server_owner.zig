@@ -3857,6 +3857,38 @@ pub fn dataApplyStoreOpenScoped(
     return openDataApplyStore(&request.managed.base, &request.managed, request, out_store);
 }
 
+pub fn managedFilePrepare(
+    request: *const kernel_owner_abi.ManagedFilePrepareRequest,
+    out_receipt: *kernel_owner_abi.OwnedBytes,
+) callconv(.c) kernel_owner_abi.Status {
+    out_receipt.* = .{};
+    if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
+    const managed_file = @import("../metadata/managed_table_file.zig");
+    if (request.has_selection_generation > 1 or request.ticket.ptr == null or
+        request.ticket.len == 0 or request.ticket.len > managed_file.max_ticket_bytes or
+        request.operator_secret.ptr == null or request.operator_secret.len < 32) return .invalid_argument;
+    for ([_]kernel_owner_abi.BorrowedBytes{ request.replica_root, request.primary_keyring_registry, request.field_keyring }) |path| {
+        if (path.ptr == null or path.len == 0 or path.len >= std.fs.max_path_bytes or
+            std.mem.indexOfScalar(u8, path.slice(), 0) != null) return .invalid_argument;
+    }
+    const context = asStorageOwnerContext(request.context) orelse return .invalid_argument;
+    context.acquire();
+    defer context.release();
+    const io = context.backend_runtime.ptr().filesystemIo() orelse return storageOwnerStatusFromError(error.BackendRuntimeIoUnavailable);
+    const replica = @import("../data/managed_replica.zig");
+    const a = std.heap.c_allocator;
+    const parsed = std.json.parseFromSlice(managed_file.Ticket, a, request.ticket.slice(), .{}) catch |err| return storageOwnerStatusFromError(err);
+    defer parsed.deinit();
+    const node: replica.Node = .{
+        .node_id = request.node_id,
+        .store_id = request.store_id,
+        .replica_root_dir = request.replica_root.slice(),
+        .registry = .{ .directory = request.primary_keyring_registry.slice() },
+    };
+    const receipt = replica.prepareManagedFileWithKeyring(a, io, node, parsed.value, request.operator_secret.slice(), request.field_keyring.slice(), if (request.has_selection_generation == 1) request.selection_generation else null) catch |err| return storageOwnerStatusFromError(err);
+    return metadataProjectionJson(a, out_receipt, receipt);
+}
+
 fn openDataApplyStore(
     request: *const kernel_owner_abi.DataApplyOpenRequest,
     managed: ?*const kernel_owner_abi.ManagedDataApplyOpenRequest,

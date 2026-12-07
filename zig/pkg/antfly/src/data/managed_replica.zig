@@ -77,12 +77,17 @@ pub const Node = struct {
     /// both key envelopes. Callers supply the generation of the local owner
     /// they will report to metadata, and their configured field provider.
     pub fn provisionManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileConfig) !managed_file.Acknowledgment {
+        if (ticket.reporter != config.reporter) return error.StoreRootEnrollmentChanged;
         try ticket.validate(a);
+        return (try self.prepareManagedFile(a, io, ticket, config.keys(), config.root_selection_generation, true)).?;
+    }
+
+    fn prepareManagedFile(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, config: ManagedFileKeys, selection_generation: ?u64, create_if_missing: bool) !?managed_file.Acknowledgment {
         const plan = ticket.entry.plan;
         const identity = plan.identity;
         const root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         if (identity.node_id != self.node_id or identity.store_id != self.store_id or identity.root_incarnation != root.root_incarnation or
-            !std.mem.eql(u8, &identity.public_key, &root.public_key) or ticket.reporter != config.reporter) return error.StoreRootEnrollmentChanged;
+            !std.mem.eql(u8, &identity.public_key, &root.public_key) or ticket.reporter == 0) return error.StoreRootEnrollmentChanged;
         const definition = ticket.authority.pending.definition;
         const replica: policy.ManagedTableReplica = .{ .group = plan.group, .store_enrollment = try identity.digest() };
         const binding = try replica.bindFile(plan.group.namespace.table_id, plan.policy_id, plan.policy_digest);
@@ -90,7 +95,10 @@ pub const Node = struct {
         const expectation = try policy.ManagedFileExpectation.init(config.operator_secret, binding, file_id);
         if (!std.crypto.timing_safe.eql([32]u8, expectation.installed_digest, plan.expected.installed_digest)) return error.Forbidden;
 
-        const root_generation = try local.storage_db_root_signing_identity.attestedRootGeneration(config.root_selection_generation);
+        const root_generation = if (selection_generation) |generation|
+            try local.storage_db_root_signing_identity.attestedRootGeneration(generation)
+        else
+            null;
         const keyring_path = try self.registry.keyringPath(a, io, .{ .bytes = plan.primary_policy });
         defer a.free(keyring_path);
         var disk: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
@@ -122,6 +130,9 @@ pub const Node = struct {
             // a fresh empty generation would destroy the admission guarantee.
             open.enrolled_file_id = file_id;
             open.enrollment = .{ .confirmed = installed.file.tag };
+        } else if (!create_if_missing) {
+            open.enrolled_file_id = file_id;
+            open.enrollment = .{ .confirmed = policy.ManagedFileProof.tagFor(.installed, config.operator_secret, binding, file_id) };
         } else {
             try fs_paths.createDirPathPortable(io, directory);
             try fs_paths.syncDirPortable(io, parent);
@@ -137,6 +148,12 @@ pub const Node = struct {
         defer switch (owner) {
             inline else => |table| table.close(),
         };
+        const generation = root_generation orelse {
+            _ = switch (owner) {
+                inline else => |table| try table.confirmEnrollment(config.operator_secret),
+            };
+            return null;
+        };
         const registration = try std.json.Stringify.valueAlloc(a, identity, .{});
         defer a.free(registration);
         const current: managed_file.Placement = .{
@@ -144,10 +161,17 @@ pub const Node = struct {
             .group = plan.group,
             .replica_id = plan.replica_id,
             .reporter_incarnation = ticket.reporter,
-            .root_generation = root_generation,
+            .root_generation = generation,
         };
-        return managed_file.Acknowledgment.fromOwner(a, owner, config.operator_secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
+        return try managed_file.Acknowledgment.fromOwner(a, owner, config.operator_secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
     }
+};
+
+const ManagedFileKeys = struct {
+    operator_secret: []const u8,
+    auth_revision: *const std.atomic.Value(u64),
+    sql_catalog_epoch: ?*const std.atomic.Value(u64) = null,
+    field_keys: local.common_secret_record.KeyProvider,
 };
 
 pub const ManagedFileConfig = struct {
@@ -157,7 +181,131 @@ pub const ManagedFileConfig = struct {
     field_keys: local.common_secret_record.KeyProvider,
     reporter: u64,
     root_selection_generation: u64,
+
+    fn keys(self: @This()) ManagedFileKeys {
+        return .{
+            .operator_secret = self.operator_secret,
+            .auth_revision = self.auth_revision,
+            .sql_catalog_epoch = self.sql_catalog_epoch,
+            .field_keys = self.field_keys,
+        };
+    }
 };
+
+/// Borrowed local authority. Only the exact mounted runtime owner may supply
+/// a generation. Metadata independently matches its committed store report.
+pub const ManagedFileProvisioning = struct {
+    operator_secret: []const u8,
+    field_keyring_path: []const u8,
+    ptr: *anyopaque,
+    generation_fn: *const fn (*anyopaque, managed_file.Plan) anyerror!?u64,
+};
+
+const CatalogCall = @import("../system_catalog/server_call.zig").Call;
+const RequestContext = local.api_operation.RequestContext;
+
+pub const ManagedFileCatalog = struct {
+    ptr: *anyopaque,
+    call: *const fn (*anyopaque, std.mem.Allocator, RequestContext, CatalogCall) anyerror![]u8,
+};
+
+pub const ManagedFileSweep = struct {
+    after: ?u64 = null,
+    const page_size = 4;
+
+    /// Consume one page. Visit failing reservations again on the next sweep
+    /// so one unavailable key or replica cannot starve the following groups.
+    pub fn run(self: *@This(), a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, reporter: u64, provisioning: ManagedFileProvisioning, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        try context.ensureActive();
+        const request = try node.managedFileWorkRequest(a, io, authority, reporter, self.after, page_size);
+        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_work_page = request });
+        defer a.free(bytes);
+        if (bytes.len > page_size * 512) return error.InvalidManagedFileWorkPage;
+        const page = try std.json.parseFromSlice(managed_file.WorkPage, a, bytes, .{});
+        defer page.deinit();
+        try page.value.validate(request);
+
+        for (page.value.items) |item| {
+            try context.ensureActive();
+            if (item.installed_reporter != reporter) {
+                process(a, io, node, authority, reporter, item, provisioning, catalog, context) catch |err| switch (err) {
+                    error.Canceled, error.Cancelled => return err,
+                    error.DeadlineExceeded => {
+                        self.after = item.range_group;
+                        return err;
+                    },
+                    else => std.log.warn("managed file provisioning deferred group={d} err={s}", .{ item.range_group, @errorName(err) }),
+                };
+            }
+            self.after = item.range_group;
+        }
+        self.after = page.value.next_after;
+    }
+
+    fn process(a: std.mem.Allocator, io: std.Io, node: Node, authority: Authority, reporter: u64, item: managed_file.WorkItem, provisioning: ManagedFileProvisioning, catalog: ManagedFileCatalog, context: RequestContext) !void {
+        const request = try node.managedFileTicketRequest(a, io, authority, item.range_group, reporter);
+        const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_provision_ticket = request });
+        defer a.free(bytes);
+        if (bytes.len > managed_file.max_ticket_bytes) return error.CatalogCommandTooLarge;
+        const ticket = try std.json.parseFromSlice(managed_file.Ticket, a, bytes, .{});
+        defer ticket.deinit();
+        try ticket.value.validate(a);
+        const plan = ticket.value.entry.plan;
+        if (ticket.value.reporter != reporter or !std.meta.eql(plan.identity, request.identity) or
+            plan.group.metadata_group_id != request.metadata_group or plan.group.group_id != item.range_group or
+            plan.group.namespace.table_id != item.table_id or !std.mem.eql(u8, &plan.expected.file_id, &item.file_id))
+            return error.StoreRootEnrollmentChanged;
+        if (ticket.value.entry.installed) |ack| {
+            if (ack.root.reporter_incarnation == reporter) return;
+        }
+        try context.ensureActive();
+        const generation = try provisioning.generation_fn(provisioning.ptr, plan);
+        const ack = (try prepareReservedFile(a, io, node, ticket.value, bytes, provisioning, generation)) orelse return;
+        try context.ensureActive();
+        const result = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = ack } } });
+        defer a.free(result);
+        const status = try std.json.parseFromSlice(managed_file.Status, a, result, .{});
+        defer status.deinit();
+        if (status.value.phase != .installed or !std.mem.eql(u8, &status.value.file_id, &item.file_id)) return error.MetadataMutationOutcomeUnknown;
+    }
+};
+
+fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, ticket_bytes: []const u8, provisioning: ManagedFileProvisioning, generation: ?u64) !?managed_file.Acknowledgment {
+    if (!linked) return prepareManagedFileWithKeyring(a, io, node, ticket, provisioning.operator_secret, provisioning.field_keyring_path, generation);
+    const abi = @import("kernel_owner_abi");
+    var output: abi.OwnedBytes = .{};
+    try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_prepare(&.{
+        .context = node.storage_context,
+        .node_id = node.node_id,
+        .store_id = node.store_id,
+        .replica_root = .fromSlice(node.replica_root_dir),
+        .primary_keyring_registry = .fromSlice(node.registry.directory orelse return error.ManagedPrimaryKeyPolicyUnavailable),
+        .field_keyring = .fromSlice(provisioning.field_keyring_path),
+        .operator_secret = .fromSlice(provisioning.operator_secret),
+        .ticket = .fromSlice(ticket_bytes),
+        .has_selection_generation = @intFromBool(generation != null),
+        .selection_generation = generation orelse 0,
+    }, &output));
+    defer abi.antfly_storage_owner_buffer_destroy(&output);
+    const parsed = try std.json.parseFromSlice(?managed_file.Acknowledgment, a, output.slice(), .{});
+    defer parsed.deinit();
+    return parsed.value;
+}
+
+/// Used by the physical kernel and the combined build. This transient
+/// mount has no user-facing data or grant methods.
+pub fn prepareManagedFileWithKeyring(a: std.mem.Allocator, io: std.Io, node: Node, ticket: managed_file.Ticket, operator_secret: []const u8, field_keyring_path: []const u8, generation: ?u64) !?managed_file.Acknowledgment {
+    try ticket.validate(a);
+    if (!std.fs.path.isAbsolute(field_keyring_path) or field_keyring_path.len >= std.fs.max_path_bytes or
+        std.mem.indexOfScalar(u8, field_keyring_path, 0) != null) return error.InvalidConfig;
+    var fields: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = field_keyring_path };
+    const revision: std.atomic.Value(u64) = .init(1);
+    return node.prepareManagedFile(a, io, ticket, .{
+        .operator_secret = operator_secret,
+        .auth_revision = &revision,
+        .field_keys = fields.provider(),
+    }, generation, generation == null);
+}
 
 /// Storage-only proposals can update the legacy key/value projection. Native
 /// document, relational, and topology commands need separate durable owners.

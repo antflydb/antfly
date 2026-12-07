@@ -450,6 +450,22 @@ pub const ScopedDataApplyOpenRequest = extern struct {
     snapshot_keyring_path: BorrowedBytes,
 };
 
+/// Private node-local encrypted Lite enrollment. Keys and paths remain
+/// borrowed in process. Only the signed result can leave the data node.
+pub const ManagedFilePrepareRequest = extern struct {
+    version: u32 = abi_version,
+    has_selection_generation: u8 = 0,
+    context: ?*anyopaque,
+    selection_generation: u64 = 0,
+    node_id: u64,
+    store_id: u64,
+    replica_root: BorrowedBytes,
+    primary_keyring_registry: BorrowedBytes,
+    field_keyring: BorrowedBytes,
+    operator_secret: BorrowedBytes,
+    ticket: BorrowedBytes,
+};
+
 /// Process-owned metadata-Raft apply/projection store. Projection requests are
 /// complete control-plane reads (one list/get/stats operation), never backend
 /// cursor or record-level calls.
@@ -2354,6 +2370,11 @@ pub extern fn antfly_data_apply_store_open_managed(
 pub extern fn antfly_data_apply_store_open_scoped(
     request: *const ScopedDataApplyOpenRequest,
     out_store: *?*anyopaque,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_prepare(
+    request: *const ManagedFilePrepareRequest,
+    out_receipt: *OwnedBytes,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_close(store: ?*anyopaque) callconv(.c) void;

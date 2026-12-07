@@ -144,6 +144,7 @@ comptime {
     exportInternal(&storage_kernel_exports.metadataApplyStoreAddListeners, "antfly_metadata_apply_store_add_listeners");
     exportInternal(&storage_kernel_exports.metadataApplyStoreRemoveListeners, "antfly_metadata_apply_store_remove_listeners");
     exportInternal(&storage_kernel_exports.metadataReconcileReplicaRoot, "antfly_metadata_reconcile_replica_root");
+    exportInternal(&storage_kernel_exports.managedFilePrepare, "antfly_managed_file_prepare");
     exportInternal(&storage_kernel_exports.dataApplyStoreOpenScoped, "antfly_data_apply_store_open_scoped");
     exportInternal(&storage_kernel_exports.dataApplyStoreOpenManaged, "antfly_data_apply_store_open_managed");
     exportInternal(&storage_kernel_exports.dataApplyStoreOpen, "antfly_data_apply_store_open");

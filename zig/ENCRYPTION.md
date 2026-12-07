@@ -652,9 +652,14 @@ root can resume the reservation. An acknowledged file that disappears
 requires recovery. Protocol 273 gives each enrolled store a signed, paged
 view of its own file reservations. The index retains acknowledged work so
 a fresh reporter can find files it needs to reopen. Metadata rebuilds the
-index from the file journal on snapshot recovery. Automatic Raft startup,
-grant-aware routing and atomic publication remain open for public server
-creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+index from the file journal on snapshot recovery. A data server configured
+with local keys and an exact runtime owner provider prepares one bounded
+page per maintenance round. It can prepare the encrypted file before the
+runtime is ready. It records an installation receipt only when the owner
+supplies its generation and metadata confirms that generation in the
+store report. The default server still needs automatic Raft startup,
+operator configuration, grant-aware routing and atomic publication for
+public server creation. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

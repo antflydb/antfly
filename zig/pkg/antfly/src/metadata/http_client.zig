@@ -1488,7 +1488,7 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogName,
             404 => error.CatalogNotFound,
             403 => error.Forbidden,
-            409 => if ((input == .store_root_enrollment_status or input == .fk_initial_retirement_signed_page) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            409 => if ((input == .store_root_enrollment_status or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .policy_publication_status and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged"))
                 error.RowPolicyCatalogChanged
@@ -1901,7 +1901,7 @@ pub const MetadataHttpClient = struct {
                 error.ConstraintRetirementRequired
             else if (std.mem.eql(u8, response.body, "TableTransitionActive"))
                 error.TableTransitionActive
-            else if ((input == .store_root_enroll or input == .store_root_enrollment_status) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            else if ((input == .store_root_enroll or input == .store_root_enrollment_status or input == .managed_table_file) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else
                 error.CatalogGenerationChanged,
@@ -5838,6 +5838,9 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .schema_validation_prepare => @import("schema_validation/admission.zig").max_wire_bytes,
         .scope_retirement_work => 8192,
         .store_report_basis => 4096,
+        .managed_file_work_page => |work| @as(usize, @min(work.limit, @import("managed_table_file.zig").max_work_page_items)) * 512 + 128,
+        .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
+        .managed_table_file => 256,
         .sql_relation_boot_read => |query| if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024,
         .sql_relation_boot_submit => 64 * 1024,
         .sql_publication_capture_work => @import("../system_catalog/replication/installation.zig").max_work_bytes,

@@ -88949,6 +88949,60 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectError(error.Forbidden, node.provisionManagedFile(a, io, ticket, wrong_secret));
     const relative_file = try std.fmt.allocPrint(scratch, "replica-0/managed-tables/group-{d}/primary.aflite", .{data_group});
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative_file, .{}));
+    const provisioner = @import("../../data/managed_replica.zig");
+    const WorkerFixture = struct {
+        store: *RaftApplyStore,
+        group: u64,
+        ready: ?u64 = null,
+        ticket_reads: usize = 0,
+        receipts: usize = 0,
+
+        fn generation(ptr: *anyopaque, _: managed_file.Plan) anyerror!?u64 {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            return fixture.ready;
+        }
+
+        fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) anyerror![]u8 {
+            const fixture: *@This() = @ptrCast(@alignCast(ptr));
+            try context.ensureActive();
+            return switch (input) {
+                .managed_file_work_page => |work| fixture.store.managedFileWorkPageJson(alloc, fixture.group, work),
+                .managed_file_provision_ticket => |work| blk: {
+                    fixture.ticket_reads += 1;
+                    break :blk fixture.store.managedFileProvisionTicketJson(alloc, fixture.group, work);
+                },
+                .managed_table_file => |mark_installed| blk: {
+                    const checked = try fixture.store.managedTableFileControlJson(alloc, fixture.group, .{ .preflight = mark_installed });
+                    defer alloc.free(checked);
+                    const json = try std.json.Stringify.valueAlloc(alloc, mark_installed, .{});
+                    defer alloc.free(json);
+                    try fixture.store.applyStandaloneCommand(fixture.group, .{ .apply_managed_table_file = json });
+                    fixture.receipts += 1;
+                    break :blk fixture.store.managedTableFileControlJson(alloc, fixture.group, .{ .observe = mark_installed });
+                },
+                else => error.UnsupportedOperation,
+            };
+        }
+    };
+    var worker_fixture: WorkerFixture = .{ .store = &store, .group = group };
+    var sweep: provisioner.ManagedFileSweep = .{};
+    const provisioning: provisioner.ManagedFileProvisioning = .{
+        .operator_secret = secret,
+        .field_keyring_path = fields.path,
+        .ptr = &worker_fixture,
+        .generation_fn = WorkerFixture.generation,
+    };
+    const catalog: provisioner.ManagedFileCatalog = .{ .ptr = &worker_fixture, .call = WorkerFixture.call };
+    const file_authority: provisioner.Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
+    worker_fixture.ready = config.root_selection_generation;
+    try sweep.run(a, io, node, file_authority, config.reporter, provisioning, catalog, .{});
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative_file, .{}));
+    try std.testing.expectEqual(@as(usize, 0), worker_fixture.receipts);
+    worker_fixture.ready = null;
+    try sweep.run(a, io, node, file_authority, config.reporter, provisioning, catalog, .{});
+    _ = try tmp.dir.statFile(io, relative_file, .{});
+    try std.testing.expectEqual(@as(usize, 2), worker_fixture.ticket_reads);
+    try std.testing.expectEqual(@as(usize, 0), worker_fixture.receipts);
     const ack = try node.provisionManagedFile(a, io, ticket, config);
     try std.testing.expect(std.meta.eql(ack, try node.provisionManagedFile(a, io, ticket, config)));
     const confirm_file: managed_file.Command = .{ .acknowledge = .{ .plan = file_plan, .installed = ack } };
@@ -88973,9 +89027,14 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .runtime_statuses = &runtime,
     } });
     _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = confirm_file });
-    const ack_bytes = try std.json.Stringify.valueAlloc(scratch, confirm_file, .{});
-    try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = ack_bytes });
+    worker_fixture.ready = runtime[0].lsm_root_generation;
+    try sweep.run(a, io, node, file_authority, config.reporter, provisioning, catalog, .{});
     _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = confirm_file });
+    try std.testing.expectEqual(@as(usize, 3), worker_fixture.ticket_reads);
+    try std.testing.expectEqual(@as(usize, 1), worker_fixture.receipts);
+    try sweep.run(a, io, node, file_authority, config.reporter, provisioning, catalog, .{});
+    try std.testing.expectEqual(@as(usize, 3), worker_fixture.ticket_reads);
+    try std.testing.expectEqual(@as(usize, 1), worker_fixture.receipts);
     const installed_bytes = try store.managedFileProvisionTicketJson(scratch, group, request_ticket);
     const installed = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, installed_bytes, .{});
     try std.testing.expect(installed.entry.installed != null);
@@ -89172,7 +89231,40 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         try std.testing.expectEqual(rows.len - 1, incomplete.items.len);
         try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, incomplete.items));
     }
+    const abi = @import("kernel_owner_abi");
+    const server_owner = @import("../../capi/server_owner.zig");
+    var storage_context: ?*anyopaque = null;
+    var owner_io = io;
+    const owner_io_borrow = @import("antfly_runtime_abi").io_abi.Borrow.init(&owner_io);
+    try std.testing.expectEqual(.ok, server_owner.storageOwnerContextCreateWithRuntime(&.{
+        .memory_limit_bytes = 256 * 1024 * 1024,
+        .io = &owner_io_borrow,
+    }, &storage_context));
+    defer std.debug.assert(server_owner.storageOwnerContextDestroy(storage_context) == .ok);
+    var output: abi.OwnedBytes = .{};
+    defer server_owner.storageOwnerBufferDestroy(&output);
+    var prepare: abi.ManagedFilePrepareRequest = .{
+        .context = storage_context,
+        .node_id = node.node_id,
+        .store_id = node.store_id,
+        .replica_root = .fromSlice(replica_path),
+        .primary_keyring_registry = .fromSlice(replica_path),
+        .field_keyring = .fromSlice(fields.path),
+        .operator_secret = .fromSlice(secret),
+        .ticket = .fromSlice(latest_bytes),
+        .has_selection_generation = 1,
+        .selection_generation = resumed_config.root_selection_generation,
+    };
+    prepare.version -= 1;
+    try std.testing.expectEqual(.invalid_abi, server_owner.managedFilePrepare(&prepare, &output));
+    prepare.version = abi.abi_version;
+    try std.testing.expectEqual(.ok, server_owner.managedFilePrepare(&prepare, &output));
+    const abi_ack = try std.json.parseFromSliceLeaky(managed_file.Acknowledgment, scratch, output.slice(), .{});
+    try std.testing.expect(std.meta.eql(resumed_ack, abi_ack));
+    server_owner.storageOwnerBufferDestroy(&output);
     try tmp.dir.deleteFile(io, relative_file);
+    try std.testing.expect(server_owner.managedFilePrepare(&prepare, &output) != .ok);
+    try std.testing.expectEqual(@as(usize, 0), output.slice().len);
     try std.testing.expectError(error.FileNotFound, node.provisionManagedFile(a, io, latest_ticket, resumed_config));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative_file, .{}));
 }

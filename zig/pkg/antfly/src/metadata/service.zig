@@ -5059,7 +5059,7 @@ pub fn mutateManagedTableFile(service: anytype, a: std.mem.Allocator, context: a
     // Only the administrator opening a reservation can advance the voter
     // floor. A store acknowledgment must find that activation already durable.
     if (command == .reserve) try ensureDurableDecoderActivation(service, context, if (command.plan().cohort_digest != null)
-        metadata_topology_protocol.managed_file_provision_ticket_version
+        metadata_topology_protocol.managed_file_work_page_version
     else
         metadata_topology_protocol.managed_table_file_version);
     try service.ensureLinearizableReadWithContext(context);

@@ -215,6 +215,21 @@ pub const WorkItem = struct {
 pub const WorkPage = struct {
     items: []const WorkItem,
     next_after: ?u64,
+
+    pub fn validate(self: WorkPage, request: WorkRequest) !void {
+        if (self.items.len > request.limit) return error.InvalidManagedFileWorkPage;
+        var after = request.after_group orelse 0;
+        for (self.items) |item| {
+            if (item.range_group <= after or !local.common_group_ids.isDataGroupId(item.range_group) or
+                item.table_id == 0 or std.mem.allEqual(u8, &item.file_id, 0) or item.installed_reporter == 0)
+                return error.InvalidManagedFileWorkPage;
+            after = item.range_group;
+        }
+        if (self.next_after) |next| {
+            if (self.items.len == 0 or self.items.len != request.limit or next != after)
+                return error.InvalidManagedFileWorkPage;
+        }
+    }
 };
 
 const work_key_prefix = "\x00\x00__metadata_derived__:managed_file_work:v1:";
@@ -262,6 +277,8 @@ pub fn readWork(prefix_bytes: []const u8, key: []const u8, value: []const u8) !W
         .installed_reporter = if (reporter == 0) null else reporter,
     };
 }
+
+pub const max_ticket_bytes = 2 * birth.max_command_bytes;
 
 pub const Ticket = struct {
     authority: birth.RangeAuthority,

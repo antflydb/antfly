@@ -3840,6 +3840,7 @@ const LocalStandaloneMetadata = struct {
                 alloc.free(checked);
                 const prior_revision = self.durable_revision;
                 try context.ensureActive();
+                context.markSQLSubmission();
                 store.applyStandaloneCommand(group, .{ .apply_managed_table_file = bytes }) catch return error.MetadataMutationOutcomeUnknown;
                 const revision = store.standaloneRevision() catch return error.MetadataMutationOutcomeUnknown;
                 if (prior_revision != 0 and prior_revision != std.math.maxInt(u64) and revision == prior_revision + 1) {

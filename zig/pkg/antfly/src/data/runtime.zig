@@ -4860,6 +4860,8 @@ pub const DataServerConfig = struct {
     primary_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.Registry = .{},
     snapshot_key_registry: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotRegistry = .{},
     store_registration: ?StoreRegistrationConfig = null,
+    /// Borrowed node-local keys and exact managed runtime owner selection.
+    managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
     native_owner_report: ?NativeOwnerReportPort = null,
     group_leadership_source: ?GroupLeadershipSource = null,
     group_membership_source: ?GroupMembershipSource = null,
@@ -6099,6 +6101,10 @@ pub const DataServer = struct {
     /// thread to continue during blocking restore and catalog durability I/O.
     data_raft_reconcile_mutex: std.atomic.Mutex = .unlocked,
     initial_fk_retirement_running: std.atomic.Value(bool) = .init(false),
+    managed_file_provisioning: ?@import("managed_replica.zig").ManagedFileProvisioning = null,
+    managed_file_running: std.atomic.Value(bool) = .init(false),
+    managed_file_sweep: @import("managed_replica.zig").ManagedFileSweep = .{},
+    managed_file_next_at_ns: u64 = 0,
     graph_cleanup_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
     dag_activation_cursors: std.AutoHashMapUnmanaged(u64, [32]u8) = .empty,
@@ -6805,6 +6811,7 @@ pub const DataServer = struct {
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
+            .managed_file_provisioning = cfg.managed_file_provisioning,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source,
             .group_membership_source = cfg.group_membership_source,
@@ -6852,6 +6859,7 @@ pub const DataServer = struct {
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
+            .managed_file_provisioning = cfg.managed_file_provisioning,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse GroupLeadershipSource.fromManagedHostService(&svc.raft),
             .group_membership_source = cfg.group_membership_source orelse GroupMembershipSource.fromManagedHostService(&svc.raft),
@@ -6899,6 +6907,7 @@ pub const DataServer = struct {
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
+            .managed_file_provisioning = cfg.managed_file_provisioning,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse GroupLeadershipSource.fromManagedHttpHostService(&svc.raft),
             .group_membership_source = cfg.group_membership_source orelse GroupMembershipSource.fromManagedHttpHostService(&svc.raft),
@@ -9075,6 +9084,44 @@ pub const DataServer = struct {
             try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, .{ .leann_record = .{ .index_name = proposal.index_name, .record = record }, .sync_level = .write }, .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
         };
         return true;
+    }
+
+    fn runManagedFileRound(self: *DataServer) !void {
+        const provisioning = self.managed_file_provisioning orelse return;
+        if (self.data_raft == null or !self.store_registration_confirmed) return;
+        const registration = self.store_registration orelse return;
+        if (self.managed_file_running.swap(true, .acq_rel)) return;
+        defer self.managed_file_running.store(false, .release);
+        const now = self.backgroundMonotonicNs();
+        if (now < self.managed_file_next_at_ns) return;
+        self.managed_file_next_at_ns = now +| 5 * std.time.ns_per_s;
+        const identity = try self.schemaRecoveryIdentity();
+        const runtime = try self.ensureBackendRuntime();
+        const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
+        const node: @import("managed_replica.zig").Node = .{
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .replica_root_dir = self.write_source.replica_root_dir,
+            .registry = self.primary_key_registry,
+            .storage_context = self.storageKernelContextHandle(),
+        };
+        const authority: @import("managed_replica.zig").Authority = .{
+            .metadata_group_id = identity.metadata_group_id,
+            .metadata_incarnation = identity.metadata_incarnation,
+        };
+        const Catalog = struct {
+            fn call(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+                const server: *DataServer = @ptrCast(@alignCast(ptr));
+                return server.status_source.systemCatalog(a, context, input);
+            }
+        };
+        try self.managed_file_sweep.run(self.alloc, io, node, authority, try self.reporterIncarnation(), provisioning, .{ .ptr = self, .call = Catalog.call }, .{
+            .deadline_ns = now +| std.time.ns_per_s,
+            .deadline_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io),
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        });
+        if (self.managed_file_sweep.after != null)
+            self.managed_file_next_at_ns = now +| 250 * std.time.ns_per_ms;
     }
 
     fn runInitialFkRetirementRound(self: *DataServer) !void {
@@ -12307,6 +12354,10 @@ pub const DataServer = struct {
         };
         self.runInitialFkRetirementRound() catch |err| {
             std.log.warn("initial FK retirement maintenance deferred err={s}", .{@errorName(err)});
+        };
+        self.runManagedFileRound() catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.TableTopologyProtocolUpgradeRequired, error.StoreRootEnrollmentChanged => {},
+            else => std.log.warn("managed file work discovery deferred err={s}", .{@errorName(err)}),
         };
         self.maintainHotStandbyTerminalReclamation(now_ns);
         if (self.hotStandbyStandbyReplicationRetryDue(now_ns)) {
@@ -32861,6 +32912,7 @@ pub const DataServer = struct {
             .primary_key_registry = cfg.primary_key_registry,
             .snapshot_key_registry = cfg.snapshot_key_registry,
             .store_registration = cfg.store_registration,
+            .managed_file_provisioning = cfg.managed_file_provisioning,
             .native_owner_report = cfg.native_owner_report,
             .group_leadership_source = cfg.group_leadership_source orelse if (data_raft) |raft| GroupLeadershipSource.fromManagedHttpHostService(raft) else null,
             .group_membership_source = cfg.group_membership_source orelse if (data_raft) |raft| GroupMembershipSource.fromManagedHttpHostService(raft) else null,
@@ -37663,6 +37715,7 @@ const RemoteMetadataSource = struct {
             // can retire names and deliberately remain conservative below.
             .relational_index_source_accept, .relational_index_source_complete => false,
             .sql_publication_collection_ack, .sql_publication_slot_control => false,
+            .managed_table_file => false,
             .sql_publication_advance => |advance| advance.action == .publish or advance.action == .cancel,
             .sql_relation_boot_submit => |bytes| report: {
                 var parsed = @import("../metadata/sql/relation_lifecycle/boot_wire.zig").Request.parse(self.alloc, bytes) catch break :report true;
