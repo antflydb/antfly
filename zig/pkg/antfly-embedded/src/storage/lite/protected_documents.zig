@@ -318,6 +318,18 @@ const State = struct {
         return true;
     }
 
+    fn authenticatesFileKey(s: *State, target_id: ?[]const u8) !bool {
+        var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
+        defer generation.deinit(s.alloc);
+        const file_cipher = @import("file_cipher.zig").FileCipher;
+        var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
+        defer recovered.deinit();
+        if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
+        const outer = try record.decode(generation.envelope);
+        const current = (try record.decode(outer.wrapped_key)).key_id;
+        return if (target_id) |requested| std.mem.eql(u8, current, requested) else true;
+    }
+
     fn associated(self: *State, row: []const u8) [32]u8 {
         var hash = Sha.init(.{});
         hash.update(if (self.column_schema != null) "antfly/protected-column/bytea/v1\x00" else "antfly/protected-document/string/v1\x00");
@@ -390,6 +402,29 @@ fn parseDocument(a: A, json: []const u8, limit: usize) !std.json.Parsed(std.json
     return parsed;
 }
 
+const StagedFile = struct {
+    allocator: A,
+    io: std.Io,
+    dir: []u8,
+    path: []u8,
+
+    fn init(a: A, io: std.Io, parent: []const u8) !StagedFile {
+        var random: [16]u8 = undefined;
+        try io.randomSecure(&random);
+        const dir = try std.fmt.allocPrint(a, "{s}/.antfly-protected-{x}", .{ parent, &random });
+        errdefer a.free(dir);
+        try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        errdefer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        return .{ .allocator = a, .io = io, .dir = dir, .path = try std.fs.path.join(a, &.{ dir, "table.aflite" }) };
+    }
+
+    fn deinit(self: StagedFile) void {
+        std.Io.Dir.cwd().deleteTree(self.io, self.dir) catch {};
+        self.allocator.free(self.path);
+        self.allocator.free(self.dir);
+    }
+};
+
 /// No generic DB handle or index builder is exposed for this file. Only these
 /// authenticated operations can submit values to the actual document owner.
 pub const Table = opaque {
@@ -406,14 +441,9 @@ pub const Table = opaque {
         const s = try State.allocate(a, io, config, schema);
         errdefer s.destroy();
         const parent = std.fs.path.dirname(path) orelse ".";
-        var random: [16]u8 = undefined;
-        try io.randomSecure(&random);
-        const temporary = try std.fmt.allocPrint(a, "{s}/.antfly-field-{x}", .{ parent, &random });
-        defer a.free(temporary);
-        try std.Io.Dir.cwd().createDir(io, temporary, .default_dir);
-        defer std.Io.Dir.cwd().deleteTree(io, temporary) catch {};
-        const candidate = try std.fs.path.join(a, &.{ temporary, "table.aflite" });
-        defer a.free(candidate);
+        const staging = try StagedFile.init(a, io, parent);
+        defer staging.deinit();
+        const candidate = staging.path;
         {
             s.connection = try db.Connection.createWithOptions(a, candidate, true, .{ .file_key_provider = s.file_keys.scoped(), .create_default_full_text_index = false });
             defer s.connection.close();
@@ -485,14 +515,43 @@ pub const Table = opaque {
         const s = self.state();
         try requireOperator(s.config.signing_secret, operator_secret);
         try contract.validateName(target_id);
-        var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
-        defer generation.deinit(s.alloc);
-        const file_cipher = @import("file_cipher.zig").FileCipher;
-        var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
-        defer recovered.deinit();
-        if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
-        const outer = try record.decode(generation.envelope);
-        return std.mem.eql(u8, (try record.decode(outer.wrapped_key)).key_id, target_id);
+        return s.authenticatesFileKey(target_id);
+    }
+
+    /// Authenticate the mounted file and historical private-value envelope
+    /// from disk. The integrity walk checks the recoverable active image
+    /// using the native store's page, tree, allocator and redo validation.
+    pub fn verifyArchiveAccess(self: *Table, operator_secret: []const u8) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        _ = try s.authenticatesFileKey(null);
+        const provider = s.config.field_keys orelse return error.ProtectedFieldKeyRequired;
+        const encoded = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
+        defer s.alloc.free(encoded);
+        var key = try record.open(s.alloc, provider, s.keyIdentity(), encoded);
+        defer key.deinit(s.alloc);
+        if (key.bytes.len != 32) return error.CorruptInput;
+        const checked = try s.connection.backend.check();
+        if (!checked.valid) return error.CorruptInput;
+    }
+
+    /// Copy a stable ciphertext-only child image. Publish the new path only
+    /// after a cold verification of the captured policy and both key scopes.
+    pub fn copyArchiveSnapshot(self: *Table, operator_secret: []const u8, destination: []const u8) !void {
+        const s = self.state();
+        try requireOperator(s.config.signing_secret, operator_secret);
+        if (s.config.field_keys == null) return error.ProtectedFieldKeyRequired;
+        const parent = std.fs.path.dirname(destination) orelse ".";
+        const staging = try StagedFile.init(s.alloc, s.io, parent);
+        defer staging.deinit();
+        _ = try s.connection.backend.copyStableSnapshot(staging.path, false);
+        {
+            const candidate = try Table.openWithSchema(s.alloc, s.io, staging.path, s.config, true, s.schema_bytes);
+            defer candidate.close();
+            try candidate.verifyArchiveAccess(operator_secret);
+        }
+        try std.Io.Dir.cwd().renamePreserve(staging.path, .cwd(), destination, s.io);
+        fs.syncDirPortable(s.io, parent) catch return error.OutcomeUnknown;
     }
 
     /// Produce a complete standalone physical snapshot under the destination
@@ -639,6 +698,14 @@ pub const ColumnTable = opaque {
 
     pub fn rewrapFieldKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
         return self.table().rewrapFieldKey(operator_secret, target_id);
+    }
+
+    pub fn verifyArchiveAccess(self: *ColumnTable, operator_secret: []const u8) !void {
+        return self.table().verifyArchiveAccess(operator_secret);
+    }
+
+    pub fn copyArchiveSnapshot(self: *ColumnTable, operator_secret: []const u8, destination: []const u8) !void {
+        return self.table().copyArchiveSnapshot(operator_secret, destination);
     }
 
     pub fn fileUsesWrappingKey(self: *ColumnTable, operator_secret: []const u8, target_id: []const u8) !bool {
@@ -938,6 +1005,26 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     var after_copy = (try recopy.get(a, token, "one", true)).?;
     defer after_copy.deinit(a);
     try std.testing.expectEqualStrings(next, after_copy.bytes);
+    const archive_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "archive.aflite" });
+    try std.testing.expectError(error.Forbidden, recopy.copyArchiveSnapshot(token, archive_path));
+    try recopy.copyArchiveSnapshot(signing, archive_path);
+    try std.testing.expectError(error.PathAlreadyExists, recopy.copyArchiveSnapshot(signing, archive_path));
+    {
+        const archived = try Table.open(a, io, archive_path, copied_cfg, true);
+        defer archived.close();
+        try archived.verifyArchiveAccess(signing);
+        var archived_row = (try archived.get(a, token, "one", true)).?;
+        defer archived_row.deinit(a);
+        try std.testing.expectEqualStrings(next, archived_row.bytes);
+    }
+    var missing_historical_field_key = copied_cfg;
+    missing_historical_field_key.field_keys = disk.provider();
+    const unusable = try Table.open(a, io, archive_path, missing_historical_field_key, true);
+    defer unusable.close();
+    try std.testing.expectError(error.Unavailable, unusable.verifyArchiveAccess(signing));
+    const refused_path = try std.fs.path.join(scratch, &.{ std.fs.path.dirname(path).?, "refused.aflite" });
+    try std.testing.expectError(error.Unavailable, unusable.copyArchiveSnapshot(signing, refused_path));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, refused_path, .{}));
 }
 
 test "protected Lite relational columns and public indexes enforce live SQL grants" {
