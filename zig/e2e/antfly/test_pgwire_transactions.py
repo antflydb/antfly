@@ -426,12 +426,15 @@ def _check_bound_read_requirements(psycopg, client):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-def test_pgwire_rejected_bound_read_does_not_pin_transaction_snapshot():
+@pytest.mark.parametrize("storage_engine", ["local", "lite"])
+def test_pgwire_rejected_bound_read_does_not_pin_transaction_snapshot(storage_engine):
     psycopg = pytest.importorskip("psycopg")
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
-    server = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0, pgwire=True)
+    server = harness.StandaloneAntflyServer(
+        binary, "127.0.0.1", 0, pgwire=True, storage_engine=storage_engine
+    )
     try:
         with (
             _pool_client(psycopg, server.pgwire_port) as client,
@@ -451,14 +454,34 @@ def test_pgwire_rejected_bound_read_does_not_pin_transaction_snapshot():
             client.execute("ROLLBACK TO SAVEPOINT before_receipt")
             writer.execute("INSERT INTO snapshot_rows VALUES ('first')")
             assert client.execute(read, prepare=True).fetchall() == [("first",)]
+            endpoint = server.url + "/db/v1/transactions"
+            auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
+            response = requests.get(endpoint, auth=auth, timeout=5)
+            response.raise_for_status()
+            (transaction_id,) = [
+                row["transaction_id"]
+                for row in response.json()["sessions"]
+                if row["disposition"] == "active"
+            ]
             writer.execute("INSERT INTO snapshot_rows VALUES ('second')")
             assert psycopg.ClientCursor(client).execute(read).fetchall() == [("first",)]
-            # End this snapshot without committing a range changed by the writer.
-            client.execute("ROLLBACK")
+            with pytest.raises(psycopg.errors.SerializationFailure):
+                client.execute("COMMIT")
+            receipt = requests.get(
+                f"{endpoint}/{transaction_id}/status", auth=auth, timeout=5
+            )
+            receipt.raise_for_status()
+            decision = receipt.json()
+            assert decision["transaction_id"] == transaction_id
+            assert decision["durable"] and decision["disposition"] == "aborted", (
+                decision
+            )
+            client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
             assert client.execute(read, prepare=True).fetchall() == [
                 ("first",),
                 ("second",),
             ]
+            assert client.execute("COMMIT").statusmessage == "COMMIT"
     finally:
         server.stop()
 
