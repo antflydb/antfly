@@ -1975,12 +1975,18 @@ pub const LocalStorageConfig = struct {
     primary_keyring_dir: ?[]const u8 = null,
     /// Absolute directory for portable data-Raft snapshot keyrings shared by authorized replicas. The filename is the 32-character lowercase hexadecimal primary policy ID followed by .json.
     snapshot_keyring_dir: ?[]const u8 = null,
+    /// Absolute path to this data node's managed-field wrapping keyring. Requires primary_keyring_dir and managed_operator_secret_file.
+    managed_field_keyring: ?[]const u8 = null,
+    /// Absolute path to a local file containing the exact operator-secret bytes for managed range enrollment. Requires managed_field_keyring.
+    managed_operator_secret_file: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "base_dir", "base_dir", true },
         .{ "primary_keyring_dir", "primary_keyring_dir", true },
         .{ "snapshot_keyring_dir", "snapshot_keyring_dir", true },
+        .{ "managed_field_keyring", "managed_field_keyring", true },
+        .{ "managed_operator_secret_file", "managed_operator_secret_file", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2003,6 +2009,14 @@ pub const LocalStorageConfig = struct {
         }
         if (self.snapshot_keyring_dir) |value| {
             try jw.objectField("snapshot_keyring_dir");
+            try jw.write(value);
+        }
+        if (self.managed_field_keyring) |value| {
+            try jw.objectField("managed_field_keyring");
+            try jw.write(value);
+        }
+        if (self.managed_operator_secret_file) |value| {
+            try jw.objectField("managed_operator_secret_file");
             try jw.write(value);
         }
         try jw.endObject();

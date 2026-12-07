@@ -680,11 +680,15 @@ owns the host, route and delivery workers as one lifecycle. It copies the
 peer addresses from the authoritative store directory so it can outlive
 that catalog view. Each address must match the physical root named by the
 signed cohort. Reopen checks the durable voter set against the ticket.
-A data server configured with node-local managed range keys mounts these
-hosts from its reservation worker and drives them from its Raft progress
-loop. The mount can replicate its controlled state while the catalog table
-stays hidden. Operator configuration, serving-owner generation reports,
-grant-aware routing and atomic publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+On each enrolled data node, set `storage.local.primary_keyring_dir`,
+`storage.local.managed_field_keyring`, and
+`storage.local.managed_operator_secret_file` to absolute paths. The last
+file contains the exact operator-secret bytes used for enrollment. Antfly
+reads 32 to 4096 bytes without trimming and clears its copy at shutdown.
+The field keyring and operator secret stay on the data node. The
+reservation worker mounts the hosts and the Raft progress loop advances
+them while the catalog table stays hidden. Serving-owner generation
+reports, grant-aware routing and atomic publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

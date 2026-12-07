@@ -4923,7 +4923,56 @@ pub const ManagedCohortMount = struct {
 pub const ManagedRangeKeys = struct {
     operator_secret: []const u8,
     field_keyring_path: []const u8,
+
+    fn load(a: std.mem.Allocator, io: std.Io, files: antfly.common.config.Config.ManagedRangeFiles) !ManagedRangeKeys {
+        var field_keyring: @import("antfly_local_sources").common_secret_keyring.Keyring = .{
+            .alloc = a,
+            .io = io,
+            .path = files.field_keyring,
+        };
+        try field_keyring.validate();
+        const secret = try std.Io.Dir.cwd().readFileAlloc(io, files.operator_secret_file, a, .limited(4096));
+        errdefer clearSecret(a, secret);
+        if (secret.len < 32) return error.InvalidConfig;
+        return .{ .operator_secret = secret, .field_keyring_path = files.field_keyring };
+    }
+
+    fn clearSecret(a: std.mem.Allocator, secret: []const u8) void {
+        const owned: []u8 = @constCast(secret);
+        std.crypto.secureZero(u8, owned);
+        a.free(owned);
+    }
 };
+
+test "managed range operator keys load exact bytes and reject missing files" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const parent = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(parent);
+    const fields = try std.fs.path.join(a, &.{ parent, "fields.json" });
+    defer a.free(fields);
+    const operator = try std.fs.path.join(a, &.{ parent, "operator" });
+    defer a.free(operator);
+    const files: antfly.common.config.Config.ManagedRangeFiles = .{
+        .field_keyring = fields,
+        .operator_secret_file = operator,
+    };
+    try std.testing.expectError(error.Unavailable, ManagedRangeKeys.load(a, io, files));
+    try tmp.dir.writeFile(io, .{ .sub_path = "fields.json", .data =
+        \\{"active":"field","keys":[{"id":"field","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+    });
+    try std.testing.expectError(error.FileNotFound, ManagedRangeKeys.load(a, io, files));
+    try tmp.dir.writeFile(io, .{ .sub_path = "operator", .data = "short" });
+    try std.testing.expectError(error.InvalidConfig, ManagedRangeKeys.load(a, io, files));
+    const secret = "0123456789abcdef0123456789abcdef\x00\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "operator", .data = secret });
+    const loaded = try ManagedRangeKeys.load(a, io, files);
+    defer ManagedRangeKeys.clearSecret(a, loaded.operator_secret);
+    try std.testing.expectEqualStrings(secret, loaded.operator_secret);
+    try std.testing.expectEqualStrings(fields, loaded.field_keyring_path);
+}
 
 /// Owns the routes for one data server. Mounting uses the serialized control
 /// lane. Only the final insertion and Raft progress take the range lock, so
@@ -41165,6 +41214,11 @@ pub fn runFromIterator(
     else
         null;
     defer if (loaded_config) |*cfg| cfg.deinit();
+    const managed_range_keys = if (loaded_config) |*cfg| if (cfg.storage.managed_range_files) |files| blk: {
+        if (cli.node_id == null or cli.store_id == null) return error.StoreRegistrationRequired;
+        break :blk try ManagedRangeKeys.load(alloc, setup_io.io(), files);
+    } else null else null;
+    defer if (managed_range_keys) |keys| ManagedRangeKeys.clearSecret(alloc, keys.operator_secret);
     const process_memory_resolution = process_memory_budget.resolveSystemWithConfig(
         cli.process_memory_budget_mb,
         init.environ_map.get(process_memory_budget.canonical_env),
@@ -41411,6 +41465,7 @@ pub fn runFromIterator(
     var data_server = try DataServer.initFromMetadataApiUrls(alloc, .{
         .primary_key_registry = if (loaded_config) |*cfg| cfg.storage.primaryKeyRegistry() else .{},
         .snapshot_key_registry = if (loaded_config) |*cfg| cfg.storage.snapshotKeyRegistry() else .{},
+        .managed_range_keys = managed_range_keys,
         .bind_host = cli.bind_host orelse "127.0.0.1",
         .bind_port = cli.bind_port orelse 0,
         .raft_bind_host = cli.raft_bind_host orelse "127.0.0.1",

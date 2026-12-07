@@ -1387,6 +1387,18 @@ components:
             Absolute directory for portable data-Raft snapshot keyrings shared by
             authorized replicas. The filename is the 32-character lowercase
             hexadecimal primary policy ID followed by .json.
+        managed_field_keyring:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute path to this data node's managed-field wrapping keyring.
+            Requires primary_keyring_dir and managed_operator_secret_file.
+        managed_operator_secret_file:
+          type: string
+          minLength: 1
+          description: >-
+            Absolute path to a local file containing the exact operator-secret
+            bytes for managed range enrollment. Requires managed_field_keyring.
 
     StorageEngine:
       type: string
