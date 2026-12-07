@@ -291,7 +291,11 @@ reporting an inventory, and clears the cache when the reader closes. Larger
 inputs use sparse positional reads. Five interleaved native Debug trials on
 the same 1,414,206-byte archive returned identical 64-document inventories.
 Median inspection time was 0.856 s with sparse reads and 0.528 s with the
-resident cache.
+resident cache. A separate comparison through the packaged CLI discarded one
+warmup per build and alternated their order across five trials. The medians
+were 0.822 s and 0.525 s respectively. Highest process RSS was 103.8 MiB for
+the sparse reader and 102.2 MiB for the cached reader. Each trial used a
+regular file as the staging path and returned the same complete inventory.
 
 The server recovery regression also accepts `ANTFLY_RECOVERY_SERVER_BIN` for
 testing a new CLI against an earlier server. It supplies an unusable scratch
@@ -299,7 +303,9 @@ path, checks a wrong key before publication, restores a row, removes the
 archive and its key, restarts the server and reads the row again. The same
 CLI and earlier server also passed all four replacement-volume drills on
 encrypted APFS, recovering portable and native backups after both rewrap
-and rekey.
+and rekey. The rebuilt CLI and server containing the catalog encoding fix
+(`c06b1fd9c5`) subsequently passed the cold restart and all four replacement
+drills together on macOS arm64.
 [Recovery test](e2e/antfly/test_encrypted_volume_recovery.py)
 
 For native file-key rotation, add `--rotation` to that command. The benchmark creates an encrypted source, measures physical snapshot, rewrap and rekey in rotating order, and reopens each output with its expected keyring. The JSON includes output bytes, elapsed time and peak process RSS for each trial.
