@@ -3838,10 +3838,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "managed bootstrap placement checks the local storage owner",
             "three voter encrypted Raft quorum",
             "managed replica WAL authenticates consensus entries",
+            "managed Raft rollback fixture",
+            "ordinary Raft checkpoint round trips",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_managed_raft_recovery_tests = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, managed_raft_recovery_tests, 15 * 60 * 1000);
+    const install_managed_raft_recovery = b.addInstallArtifact(managed_raft_recovery_tests, .{ .dest_sub_path = "managed-raft-recovery-tests" });
+    b.step("install-managed-raft-recovery-tests", "Install the Raft test driver for mixed-package recovery qualification").dependOn(&install_managed_raft_recovery.step);
     b.step("antfly-managed-raft-recovery-test", "Verify encrypted Raft quorum, enrollment, bootstrap and cold recovery").dependOn(&run_managed_raft_recovery_tests.step);
 
     const raft_restore_tests = b.addTest(.{

@@ -3513,7 +3513,8 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
         var host = try HttpHost.init(a, .{ .host = .{ .local_node_id = 2 }, .transport = .{ .driver = .{ .async_send_worker_count = 0 }, .snapshot = .{ .root_dir = path, .managed_peer_authority = configured, .async_send_worker_count = 1 } } }, .{});
         defer host.deinit();
         host.server.snapshot_upload_handler = .{ .ptr = &authority, .vtable = &.{ .handle_snapshot_upload = TestAuthority.install } };
-        if (upgraded) host.server.cfg.managed_peer_authority = configured;
+        const policy_only: peer.Authority = .{ .ptr = &authority, .requires_protection = TestAuthority.managed };
+        host.server.cfg.managed_peer_authority = if (upgraded) configured else policy_only;
         try host.start();
         const base = try host.baseUri(a);
         defer a.free(base);
@@ -3529,6 +3530,12 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             try authority.enroll(1);
             try authority.reopenMetadata(metadata_root, &metadata_open);
             try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
+            // Dropping the key registry keeps the catalog's format requirement.
+            sender.cfg.managed_peer_authority = policy_only;
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
+            var ordinary_image = request;
+            ordinary_image.snapshot.data = @constCast("ordinary-voter-image");
+            try std.testing.expectError(error.ManagedSnapshotPeerRejected, sender.publishSnapshotAndWait(ordinary_image));
             try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
             continue;
         }
@@ -3550,6 +3557,13 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             var denied = try host.request_executor.execute(a, .{ .method = .POST, .uri = uri, .headers = headers[0..count], .body = manifest });
             defer denied.deinit(a);
             try std.testing.expectEqual(@as(u16, 403), denied.status);
+        }
+        if (std.c.getenv("ANTFLY_TEST_LEGACY_RAFT_BASE_URI")) |old_peer| {
+            const old_uri = try transport.routes.Routes.join(a, std.mem.span(old_peer), "/raft/v2/snapshot/upload/managed-probe-test");
+            defer a.free(old_uri);
+            var old_request = request;
+            old_request.locator.?.uri = old_uri;
+            try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(old_request));
         }
         const legacy_uri = try transport.routes.Routes.join(a, base, "/raft/v1/snapshot/upload/managed-probe-test");
         defer a.free(legacy_uri);
@@ -3658,6 +3672,17 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     try std.testing.expectEqual(@as(u32, 1), authority.opens.load(.acquire));
     authority.published_metadata = meta;
     try authority.place(1, &.{ 1, 2 }, destination_pin);
+    if (std.c.getenv("ANTFLY_TEST_LEGACY_RAFT_BASE_URI")) |old_peer| {
+        const old_uri = try transport.routes.Routes.join(a, std.mem.span(old_peer), fetch_path);
+        defer a.free(old_uri);
+        var old_pin = destination_pin;
+        old_pin.uri = old_uri;
+        try authority.place(1, &.{ 1, 2 }, old_pin);
+        var old_fetch = fetch;
+        old_fetch.locator.uri = old_uri;
+        try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, downloader.fetchSnapshot(old_fetch, target));
+        try authority.place(1, &.{ 1, 2 }, destination_pin);
+    }
     var wrong_term = fetch;
     wrong_term.term = 4;
     try std.testing.expectError(error.ManagedSnapshotPeerRejected, downloader.fetchSnapshot(wrong_term, target));

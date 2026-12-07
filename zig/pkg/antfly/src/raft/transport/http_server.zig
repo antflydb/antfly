@@ -240,7 +240,7 @@ pub const HttpServer = struct {
 
     pub fn handle(self: *HttpServer, req: common.HttpRequest) !common.HttpResponse {
         if (req.method == .POST and std.mem.eql(u8, req.uri, managed_peer.path)) {
-            const authority = self.cfg.managed_peer_authority orelse return self.textResponse(404, "managed snapshot negotiation unavailable");
+            const authority = managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) orelse return self.textResponse(404, "managed snapshot negotiation unavailable");
             if (req.body.len > managed_peer.limit) return self.textResponse(413, "request too large");
             const answer = authority.respond(self.alloc, req.body) catch |err| switch (err) {
                 error.OutOfMemory, error.ReadUnavailable, error.MetadataUnavailable => return err,

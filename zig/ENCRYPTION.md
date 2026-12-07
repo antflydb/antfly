@@ -948,7 +948,34 @@ validation computes the transfer digest in the same bounded pass as WAL
 authentication.
 If compaction replaces the pinned image, the controller must clear or refresh
 the old locator before a cold restart.
-[Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig)
+
+Registered data processes check the group’s WAL configuration or obtain a
+linearizable catalog read to select its snapshot format. A node without
+local transfer credentials still enforces that format. A managed group
+requires credentials before the transport can send its checkpoint.
+
+A preserved pre-encryption macOS ARM64 package advertised data protocol 78
+and snapshot protocol 2. Its data listener returned HTTP 404 to a signed
+upload offer and a signed bootstrap-read offer. The current peers stopped
+before requesting a manifest or sending a chunk. A separate test restarted
+ordinary metadata and data processes at each stage of an upgrade and rollback.
+Both mixed-version combinations read all previous documents and committed
+a new one on the same replica roots. At each stage a native test projection
+also published and fetched an ordinary v2 bootstrap artifact for that
+table’s group through the data listener. The test follower installed the
+checkpoint and recovered its row on a cold open.
+
+The old data process opened a plaintext consensus WAL. With an encrypted WAL
+and its key offline, startup stopped before the listener opened. Every file
+under the replica directory retained its original content. The current owner
+then reopened the WAL with its key and verified the applied index and
+committed entry. These checks cover the local WAL and the pre-activation
+ordinary table. A fleet-wide managed rollout still requires recovery through
+the public table and routing paths. To repeat the package checks, set
+`ANTFLY_PRE_MANAGED_RAFT_BIN` to a compatible pre-encryption binary and
+`ANTFLY_BIN` to the current binary, then run
+`pytest e2e/antfly/test_managed_raft_upgrade.py` from `zig/`.
+[Previous-package regression](e2e/antfly/test_managed_raft_upgrade.py) · [Peer negotiation](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) ·
 [Managed apply snapshots](pkg/antfly/src/data/storage/managed_apply_snapshot.zig)
 
 The catalog retains a nonsecret 128-bit `storage.primary_key_policy_id`

@@ -208,11 +208,22 @@ pub const Authority = struct {
     open_checkpoint: ?*const fn (*anyopaque, A, Transfer) anyerror!@import("../storage/snapshot_payload_store.zig").PublishedCheckpoint = null,
     ptr: *anyopaque,
     requires_protection: *const fn (*anyopaque, u64) anyerror!bool,
-    resolve: *const fn (*anyopaque, A, Transfer, Role) anyerror!Access,
+    // Registered data nodes can enforce table policy before credentials exist.
+    resolve: ?*const fn (*anyopaque, A, Transfer, Role) anyerror!Access = null,
+
+    pub fn withCredentials(candidate: ?Authority) ?Authority {
+        const authority = candidate orelse return null;
+        return if (authority.resolve != null) authority else null;
+    }
+
+    fn resolveAccess(self: Authority, a: A, transfer: Transfer, role: Role) !Access {
+        const get = self.resolve orelse return error.SnapshotTransferProtocolUpgradeRequired;
+        return get(self.ptr, a, transfer, role);
+    }
 
     pub const Answer = struct { body: []u8, read: ?Transfer = null };
     pub fn requireDonorCheckpoint(self: Authority, a: A, t: Transfer, metadata: SnapshotMetadata) !void {
-        var access = try self.resolve(self.ptr, a, t, .source);
+        var access = try self.resolveAccess(a, t, .source);
         defer access.deinit(a);
         _ = try access.identity(t, .source);
         try access.requireCheckpoint(.{ .metadata = metadata, .leader_term = t.bootstrap_term });
@@ -225,7 +236,7 @@ pub const Authority = struct {
         const t = offer.value.transfer;
         try t.validate();
         if (offer.value.version != protocol.native_managed_snapshot_protocol_version or offer.value.capsule.len > 768) return error.SnapshotTransferProtocolUpgradeRequired;
-        var access = try self.resolve(self.ptr, a, t, t.responder());
+        var access = try self.resolveAccess(a, t, t.responder());
         defer access.deinit(a);
         const scope = try access.identity(t, t.responder());
         try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "offer", scope, offer.value.capsule, offer.value.signature);
@@ -256,7 +267,7 @@ pub const Authority = struct {
     }
     fn negotiateProof(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: ?CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Proof {
         try t.validate();
-        var access = try self.resolve(self.ptr, a, t, t.initiator());
+        var access = try self.resolveAccess(a, t, t.initiator());
         defer access.deinit(a);
         const scope = try access.identity(t, t.initiator());
         if (cut) |checkpoint| try access.requireCheckpoint(checkpoint);
@@ -278,7 +289,7 @@ pub const Authority = struct {
         const expected: usize = if (t.bootstrap_read) 128 else 64;
         if (response.status != 200 or response.body.len != expected) return error.ManagedSnapshotPeerRejected;
         try verify(if (t.bootstrap_read) access.source.public_key else access.recipient.public_key, "accept", scope, &challenge, response.body[0..64].*);
-        var current = try self.resolve(self.ptr, a, t, t.initiator());
+        var current = try self.resolveAccess(a, t, t.initiator());
         defer current.deinit(a);
         if (!std.mem.eql(u8, &scope, &try current.identity(t, t.initiator()))) return error.StoreRootEnrollmentChanged;
         const receipt: ?Signature = if (t.bootstrap_read) response.body[64..128].* else null;
@@ -300,7 +311,7 @@ pub const Authority = struct {
         if (encoded.len != expected) return error.ManagedSnapshotPeerRejected;
         var sig: Signature = undefined;
         _ = std.fmt.hexToBytes(&sig, encoded[0..128]) catch return error.ManagedSnapshotPeerRejected;
-        var access = try self.resolve(self.ptr, a, t, local_role);
+        var access = try self.resolveAccess(a, t, local_role);
         defer access.deinit(a);
         const scope = try access.identity(t, local_role);
         if (cut) |checkpoint| try access.requireCheckpoint(checkpoint);

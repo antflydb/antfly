@@ -1,0 +1,66 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const storage = @import("mod.zig");
+const raft = @import("raft_engine");
+
+test "build or verify a managed Raft rollback fixture" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(temp_path);
+    const dir: []const u8 = if (std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_ROOT")) |external| std.mem.span(external) else temp_path;
+    const verify = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_VERIFY") != null;
+    const plain = std.c.getenv("ANTFLY_TEST_RAFT_ROLLBACK_PLAIN") != null;
+    const key = try std.fs.path.join(a, &.{ dir, "wrap.json" });
+    defer a.free(key);
+    const catalog_file = try std.fs.path.join(a, &.{ dir, "replicas.txt" });
+    defer a.free(catalog_file);
+    var local_catalog = try storage.FileReplicaCatalog.init(a, catalog_file);
+    defer local_catalog.deinit();
+    const record: storage.ReplicaRecord = .{ .group_id = 31, .replica_id = 2, .local_node_id = 2, .metadata_version = 1 };
+    if (!verify) {
+        if (!plain) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = key, .data =
+            \\{"active":"fixture","keys":[{"id":"fixture","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
+        });
+        try local_catalog.catalog().upsertReplica(record);
+    }
+    try std.testing.expect(local_catalog.catalog().containsReplica(record.group_id));
+    var layout = try storage.ReplicaPathLayout.initForLocalNode(a, dir, record.group_id, record.local_node_id);
+    defer layout.deinit(a);
+    var config: storage.WalReplicaStateConfig = .{ .wal = .{ .backend = .lsm, .directory_keyring = if (plain) null else .{ .owner = "managed-rollback-fixture", .keyring_path = key, .create_if_missing = !verify } }, .applied_watermark_persist_interval = 1 };
+    const marker = "private-committed-voter-checkpoint-for-release-rollback";
+    if (!verify) {
+        var voter = try storage.WalReplicaState.init(a, layout, config);
+        defer voter.deinit();
+        try voter.groupStorage().persistReady(record.group_id, .{
+            .hard_state = .{ .current_term = 2, .voted_for = 2, .commit_index = 1 },
+            .conf_state = .{ .voters = @constCast(&[_]u64{2}) },
+            .entries = &.{.{ .term = 2, .index = 1, .data = @constCast(marker) }},
+        });
+        try voter.setAppliedIndex(1);
+        try voter.flushForShutdown();
+    }
+    if (config.wal.directory_keyring) |*ring| ring.create_if_missing = false;
+    var voter = try storage.WalReplicaState.init(a, layout, config);
+    defer voter.deinit();
+    try std.testing.expectEqual(@as(u64, 1), voter.completedAppliedIndex());
+    const entries = try voter.storage().entries(a, 1, 2, 0);
+    defer raft.core.types.freeEntries(a, entries);
+    try std.testing.expectEqualStrings(marker, entries[0].data);
+}

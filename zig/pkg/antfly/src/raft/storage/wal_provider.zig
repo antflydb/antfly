@@ -96,9 +96,20 @@ pub const WalReplicaProvider = struct {
         while (it.next()) |state| try state.*.flushForShutdown();
     }
 
+    /// The provider configuration and controlled owner outlive snapshot transport.
+    /// Read this before a group opens or while reconciliation holds the Raft lock.
+    /// A null group asks whether the descriptor factory uses encrypted storage.
+    pub fn hasManagedWal(self: *const WalReplicaProvider, group: ?u64) bool {
+        if (self.cfg.controlled) |controlled| {
+            if (group) |id| if (id != controlled.record.group_id) return false;
+            return controlled.state.managed_wal;
+        }
+        return self.cfg.state.wal.directory_keyring != null;
+    }
+
     pub fn descriptorFactory(self: *WalReplicaProvider) host.ReplicaDescriptorFactory {
         return .{
-            .encrypted_wal = if (self.cfg.controlled) |controlled| controlled.state.managed_wal else self.cfg.state.wal.directory_keyring != null,
+            .encrypted_wal = self.hasManagedWal(null),
             .ptr = self,
             .vtable = &.{
                 .build_descriptor = buildDescriptor,

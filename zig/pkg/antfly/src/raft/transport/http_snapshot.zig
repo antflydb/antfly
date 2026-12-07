@@ -1113,7 +1113,7 @@ pub const HttpSnapshotTransport = struct {
             effectiveLocatorFormat(locator, routes.Routes.snapshot_upload_v2)
         else
             .unknown;
-        if (managed and (self.cfg.managed_peer_authority == null or locator_format == .legacy_envelope_v1 or req.from == 0 or req.to == 0 or req.term == 0))
+        if (managed and (managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) == null or locator_format == .legacy_envelope_v1 or req.from == 0 or req.to == 0 or req.term == 0))
             return error.SnapshotTransferProtocolUpgradeRequired;
         const requested_format = if (managed) .chunked_manifest_v2 else locator_format;
         const legacy_len = try snapshotEnvelopeEncodedLen(req.snapshot);
@@ -1542,7 +1542,8 @@ pub const HttpSnapshotTransport = struct {
         const format = effectiveLocatorFormat(req.locator, routes.Routes.snapshot_fetch_v2);
         const pinned = managed_peer.artifactGeneration(req.locator.snapshot_id) catch null;
         const managed = if (self.cfg.managed_peer_authority) |authority| try authority.requires_protection(authority.ptr, req.group_id) else false;
-        if (managed != (pinned != null) or (managed and format != .chunked_manifest_v2)) return error.SnapshotTransferProtocolUpgradeRequired;
+        if (managed != (pinned != null) or (managed and (format != .chunked_manifest_v2 or managed_peer.Authority.withCredentials(self.cfg.managed_peer_authority) == null)))
+            return error.SnapshotTransferProtocolUpgradeRequired;
         if (self.cfg.chunk_size < snapshot_transfer.min_chunk_bytes or
             self.cfg.chunk_size > snapshot_transfer.max_chunk_bytes)
             return error.InvalidSnapshotChunkSize;

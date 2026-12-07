@@ -12004,10 +12004,17 @@ pub const DataServer = struct {
         self.write_source.startDroppedTableRecovery();
         try self.http_server.?.resumeRestoreJobsOnce();
         if (self.data_raft) |raft| {
-            if ((self.snapshot_key_registry.directory != null or self.primary_key_registry.directory != null) and self.store_registration != null) {
-                const authority: ManagedPeer.Authority = .{ .local_node_id = self.store_registration.?.node_id, .ptr = self, .requires_protection = managedSnapshotGroup, .resolve = resolveManagedPeer, .open_checkpoint = openManagedPeerCheckpoint };
+            if (self.store_registration) |registration| {
+                const has_keys = self.snapshot_key_registry.directory != null or self.primary_key_registry.directory != null;
+                const authority: ManagedPeer.Authority = .{
+                    .local_node_id = registration.node_id,
+                    .ptr = self,
+                    .requires_protection = managedSnapshotGroup,
+                    .resolve = if (has_keys) resolveManagedPeer else null,
+                    .open_checkpoint = if (has_keys) openManagedPeerCheckpoint else null,
+                };
                 raft.host.http_host.server.cfg.managed_peer_authority = authority;
-                raft.host.http_host.host.deps.managed_bootstrap_authority = authority;
+                if (has_keys) raft.host.http_host.host.deps.managed_bootstrap_authority = authority;
                 raft.host.http_host.server.cfg.max_managed_checkpoint_bytes = raft.host.http_host.transport_stack.snapshot_transport.cfg.max_snapshot_bytes;
                 raft.host.http_host.transport_stack.snapshot_transport.cfg.managed_peer_authority = authority;
             }
@@ -13484,17 +13491,14 @@ pub const DataServer = struct {
     fn managedSnapshotGroup(ptr: *anyopaque, group: u64) !bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (!@import("antfly_local_sources").common_group_ids.isDataGroupId(group)) return false;
-        {
-            if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
-            defer self.data_raft_mutex.unlock();
-            if (self.data_raft) |raft| if (raft.host.owned_wal_replica_provider) |provider| if (provider.stateForGroup(group)) |state| {
-                if (state.snapshot_keyring != null) return true;
-            };
-        }
+        // A sender can already hold the Raft owner lock. The provider's immutable
+        // storage configuration covers unopened and mounted groups without taking it.
+        if (self.data_raft) |raft| if (raft.host.owned_wal_replica_provider) |provider|
+            if (provider.hasManagedWal(group)) return true;
         // A fresh or misconfigured replica cannot use the absence of an open
         // keyring to opt a managed table into the legacy snapshot decoder.
-        var catalog = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) });
-        defer self.write_source.catalog.freeAdminSnapshot(&catalog);
+        var catalog = (try self.status_source.linearizableSnapshot(.{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| std.time.ns_per_s, .cancellation = .fromAtomic(&self.background_jobs_shutdown) })) orelse return error.ReadUnavailable;
+        defer self.status_source.freeAdminSnapshot(&catalog);
         return @import("../metadata/managed_primary_placement.zig").requiresManagedSnapshot(&catalog, group);
     }
 
@@ -13530,8 +13534,8 @@ pub const DataServer = struct {
             (try projection.latestBatchForTransition(transfer.group)) == null;
         if (durable_version < @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version and !empty_projection)
             return error.SnapshotTransferProtocolUpgradeRequired;
-        var catalog = try self.write_source.catalog.adminSnapshotWithBudget(.{ .deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
-        defer self.write_source.catalog.freeAdminSnapshot(&catalog);
+        var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+        defer self.status_source.freeAdminSnapshot(&catalog);
         const incarnation = catalog.status.metadata_incarnation orelse return error.InvalidPrimaryKeyPolicyBinding;
         if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_epoch == 0 or catalog.reallocation_request != null) return error.InvalidPrimaryKeyPolicyBinding;
         for (catalog.split_transitions) |split| if (split.source_group_id == transfer.group or split.destination_group_id == transfer.group) return error.InvalidPrimaryKeyPolicyBinding;

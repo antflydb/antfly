@@ -17,6 +17,8 @@ test {
     _ = @import("raft/host.zig");
     _ = @import("raft/vopr_harness.zig");
     _ = @import("raft/storage/wal_replica_state.zig");
+    _ = @import("raft/storage/managed_rollback_fixture.zig");
+    _ = @import("raft/storage/ordinary_snapshot_upgrade_test.zig");
 }
 
 /// Implementation source choices for this compilation root.
