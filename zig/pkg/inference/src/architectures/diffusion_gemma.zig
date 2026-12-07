@@ -526,6 +526,13 @@ pub const RoutedExperts = struct {
             if (control) |c| try c.check();
             const x = try cb.sliceRows2D(allocator, input, first, count, bank.columns);
             defer cb.free(x);
+            if (cb.kind() == .metal) {
+                const projected = try bank.linear(cb, allocator, x, expert, self.experts, count);
+                defer cb.free(projected);
+                if (!try cb.copyRows2D(allocator, output, first, projected, 0, count, bank.rows)) return error.UnsupportedBackendOp;
+                first = end;
+                continue;
+            }
             const y = try cb.sliceRows2D(allocator, output, first, count, bank.rows);
             defer cb.free(y);
             const weight = try bank.projection(cb, allocator, expert, self.experts, 0, 1);
@@ -568,7 +575,7 @@ pub const RoutedExperts = struct {
         defer cb.free(gathered);
         const outputs = (try cb.allocUninitF32Shape(&.{ @intCast(rows.len), @intCast(width) })) orelse return error.UnsupportedBackendOp;
         errdefer cb.free(outputs);
-        if (cudaGroupedExpertActivation()) {
+        if (cb.kind() == .metal or cudaGroupedExpertActivation()) {
             // Keep the source GEMM's original row count for each expert. Only
             // the elementwise activation spans expert boundaries.
             const activated = try self.activateExpertBank(cb, allocator, gathered, ends, rows.len, control);
@@ -672,10 +679,16 @@ pub const RoutedExperts = struct {
         }
         const normalized = try arithmetic.rmsNorm(cb, residual, self.pre_norm, width, self.epsilon);
         defer cb.free(normalized);
-        const grouped = if (self.down.resident != null and self.gate_up.resident != null and cudaGroupedExpertTransfers()) readback: {
+        const metal_grouped = cb.kind() == .metal and mps_reference.active() and
+            self.down.dtype == .known and self.down.dtype.known == .BF16 and self.gate_up.dtype == .known and self.gate_up.dtype.known == .BF16 and
+            @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_GROUP_EXPERT_ACTIVATION");
+        const cuda_grouped = self.down.resident != null and self.gate_up.resident != null and cudaGroupedExpertTransfers();
+        if (metal_grouped and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
+            std.log.info("diffusion Metal grouped expert activation rows={d} routed={d}", .{ routes.rows, count });
+        const grouped = if (metal_grouped or cuda_grouped) readback: {
             const projected = try self.projectGroupedRows(cb, allocator, normalized, indices, ends, routes.top_k, control);
             defer cb.free(projected);
-            if (routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, indices);
+            if (cuda_grouped and routes.top_k == 8 and cudaDeviceExpertMix()) return self.mixGroupedRanks(cb, allocator, projected, routes, indices);
             break :readback try cb.toFloat32(projected, allocator);
         } else null;
         defer if (grouped) |values| allocator.free(values);
