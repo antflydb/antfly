@@ -1,0 +1,59 @@
+{
+  "package": {
+    "host": "stinkbug",
+    "native_sha256": "18bbf2bac4327e200be5b07ebe04b62f45ce9698dfd0f6635868011b6aab9481",
+    "pinned_sha256": "1501e9c7f78fbbc0c57fd554eccd0639c0d8c08f4ba78630a059fc487c40f63a",
+    "trace_sha256": "0ebc084bb487459692d507e9aa245826fa4fa0f1cbd7031f92c665b7dba3305f",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "chip": "Apple M4 Max",
+    "memory_bytes": 38654705664
+  },
+  "runs": [
+    {
+      "rep": 0,
+      "arm": "control",
+      "prefill_ms": 1511,
+      "output_id": [
+        236798
+      ],
+      "frozen": true
+    },
+    {
+      "rep": 0,
+      "arm": "paired",
+      "prefill_ms": 1592,
+      "output_id": [
+        236798
+      ],
+      "frozen": true
+    }
+  ],
+  "input_tokens": 870,
+  "output_tokens": 1,
+  "candidate_environment": {
+    "ANTFLY_INFERENCE_METAL_ROUTED_Q4_PAIR": "1",
+    "ANTFLY_INFERENCE_METAL_Q4_HALF_UNPACK": "1"
+  },
+  "control": "Four-row Q4 paired projections and device routing; candidate switches disabled",
+  "screen": "Stopped after one pair; candidate did not improve prefill by 15 percent",
+  "separate_512_output_control_traces": {
+    "auto": {
+      "trace_sha256": "e46eda0fc8e55b861f11a79ff51c8f24413a300eea6c701951a04dc1c8044c82",
+      "prefill_buffers_before_first_decode": 405,
+      "isolated_dispatches": 121,
+      "gpu_time_ns": 194517034
+    },
+    "two": {
+      "trace_sha256": "15008ee61a81060612638dbf4a010f82a5528c39d4a6fadbefd2dbf30a2c5245",
+      "prefill_buffers_before_first_decode": 405,
+      "isolated_dispatches": 121,
+      "gpu_time_ns": 194429789
+    },
+    "four": {
+      "trace_sha256": "28fb7c644e10f60f9f12ef91b2742822390bb2da9eb3a1bc4bbd202f330c9ff7",
+      "prefill_buffers_before_first_decode": 405,
+      "isolated_dispatches": 121,
+      "gpu_time_ns": 194558492
+    }
+  }
+}
