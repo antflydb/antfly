@@ -66,7 +66,22 @@ test "Raft handoff refuses an uncommitted durable suffix" {
     try std.testing.expectEqual(1, reopened.completedAppliedIndex());
 }
 
-test "Raft return stages the raw image and replay receipts behind a durable startup guard" {
+fn expectCounter(store: *@import("antfly").data.ApplyStore, group: u64, value: []const u8) !void {
+    const a = std.testing.allocator;
+    const rows = try store.groupState(a, group);
+    defer {
+        for (rows) |row| {
+            a.free(row.key);
+            a.free(row.value);
+        }
+        a.free(rows);
+    }
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("counter", rows[0].key);
+    try std.testing.expectEqualStrings(value, rows[0].value);
+}
+
+test "Raft return stages guarded voters and preserves replay receipts after losing the leader" {
     const antfly = @import("antfly");
     const qp = @import("quepaxa");
     const State = antfly.raft.storage.WalReplicaState;
@@ -112,7 +127,7 @@ test "Raft return stages the raw image and replay receipts behind a durable star
         .target_group = group,
         .target_incarnation = destination_id,
         .source_voters = &.{1},
-        .target_voters = &.{2},
+        .target_voters = &.{ 2, 3, 4 },
         .snapshot_sha256 = image_hash,
         .receipts_sha256 = try handoff.replayReceiptHash(&receipts, 2),
     };
@@ -141,17 +156,7 @@ test "Raft return stages the raw image and replay receipts behind a durable star
         defer store.deinit();
         try State.stageRaftReturn(a, root, 2, plan, auth, &seals, snapshot, &receipts, &store);
         try std.testing.expectEqual(@as(u64, 2), (try store.latestBatch(group)).?.commit_index);
-        const rows = try store.groupState(a, group);
-        defer {
-            for (rows) |row| {
-                a.free(row.key);
-                a.free(row.value);
-            }
-            a.free(rows);
-        }
-        try std.testing.expectEqual(@as(usize, 1), rows.len);
-        try std.testing.expectEqualStrings("counter", rows[0].key);
-        try std.testing.expectEqualStrings("1", rows[0].value);
+        try expectCounter(&store, group, "1");
         const receipt = (try store.raftReturnReceipt(a, group, auth.plan_digest, 7, value)).?;
         defer receipt.deinit(a);
         try std.testing.expectEqualSlices(u8, &original_outcome, receipt.outcome());
@@ -214,36 +219,56 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     try std.testing.expectEqualSlices(u8, &original_outcome, receipt.outcome());
     const write_contract = antfly.common.replicated_write;
     const engine = @import("raft_engine");
-    var state = try State.initReturning(a, root, 2, .{}, plan, auth.plan_digest, &follower);
-    defer state.deinit();
-    var node = try engine.core.RawNode.init(a, .{
-        .id = 2,
-        .group_id = group,
-        .peers = plan.target_voters,
-        .applied = plan.cut,
-        .election_tick = 10,
-        .heartbeat_tick = 1,
-    }, state.storage());
-    defer node.deinit();
-    var machine = antfly.raft.state_machine.DataStateMachine{
-        .alloc = a,
-        .applied_sink = antfly.raft.state_machine.noopAppliedIndexSink(),
-        .snapshot_builder = follower.snapshotBuilder(),
-    };
-    const LocalRaft = struct {
-        raw: *engine.core.RawNode,
-        durable: *State,
-        machine: *antfly.raft.state_machine.DataStateMachine,
+    const ReturnedVoter = struct {
+        durable: State,
+        raw: engine.core.RawNode,
+        machine: antfly.raft.state_machine.DataStateMachine,
         calls: usize = 0,
 
-        fn drain(self: *@This()) !void {
-            for (0..12) |_| {
-                if (!self.raw.hasReady()) return;
-                const ready = self.raw.ready();
-                try self.durable.groupStorage().persistReady(group, ready);
-                try self.machine.stateMachine().applyReady(group, ready.snapshot, ready.committed_entries, ready.read_states);
-                if (ready.committed_entries.len != 0) try self.durable.setAppliedIndex(ready.committed_entries[ready.committed_entries.len - 1].index);
-                self.raw.advance(ready);
+        fn open(self: *@This(), base: []const u8, id: u64, store: *Store, returned_plan: handoff.ReturnPlan, digest: [32]u8) !void {
+            self.durable = try State.initReturning(a, base, id, .{ .applied_watermark_persist_interval = 1 }, returned_plan, digest, store);
+            errdefer self.durable.deinit();
+            self.raw = try engine.core.RawNode.init(a, .{
+                .id = id,
+                .group_id = group,
+                .peers = returned_plan.target_voters,
+                .applied = self.durable.completedAppliedIndex(),
+                .election_tick = 10,
+                .heartbeat_tick = 1,
+            }, self.durable.storage());
+            self.machine = .{
+                .alloc = a,
+                .applied_sink = antfly.raft.state_machine.noopAppliedIndexSink(),
+                .snapshot_builder = store.snapshotBuilder(),
+            };
+            self.calls = 0;
+        }
+
+        fn close(self: *@This()) void {
+            self.raw.deinit();
+            self.durable.deinit();
+        }
+
+        fn drain(nodes: *[3]?@This()) !void {
+            for (0..64) |_| {
+                var progressed = false;
+                for (nodes) |*entry| {
+                    const self = if (entry.*) |*replica| replica else continue;
+                    if (!self.raw.hasReady()) continue;
+                    progressed = true;
+                    const ready = self.raw.ready();
+                    const messages = try engine.core.message.cloneMessages(a, ready.messages);
+                    defer engine.core.message.freeMessages(a, messages);
+                    try self.durable.groupStorage().persistReady(group, ready);
+                    try self.machine.stateMachine().applyReady(group, ready.snapshot, ready.committed_entries, ready.read_states);
+                    if (ready.committed_entries.len != 0) try self.durable.setAppliedIndex(ready.committed_entries[ready.committed_entries.len - 1].index);
+                    self.raw.advance(ready);
+                    for (messages) |message| {
+                        if (message.to < 2 or message.to > 4) return error.UnexpectedRaftPeer;
+                        if (nodes[message.to - 2]) |*recipient| try recipient.raw.step(message);
+                    }
+                }
+                if (!progressed) return;
             }
             return error.ReadyDidNotDrain;
         }
@@ -256,16 +281,39 @@ test "Raft return stages the raw image and replay receipts behind a durable star
             return .{ .accepted_index = accepted orelse return error.MissingProposalIndex };
         }
     };
-    var fresh: LocalRaft = .{ .raw = &node, .durable = &state, .machine = &machine };
-    try node.campaign();
-    try fresh.drain();
-    const prior_index = try state.storage().lastIndex();
+    const store3 = try std.fmt.allocPrint(a, "{s}/projection-3", .{root});
+    defer a.free(store3);
+    const store4 = try std.fmt.allocPrint(a, "{s}/projection-4", .{root});
+    defer a.free(store4);
+    const roots = [2][]const u8{ store3, store4 };
+    var stores: [2]?Store = @splat(null);
+    defer for (&stores) |*entry| if (entry.*) |*store| store.deinit();
+    var nodes: [3]?ReturnedVoter = @splat(null);
+    defer for (&nodes) |*entry| if (entry.*) |*replica| replica.close();
+    nodes[0] = @as(ReturnedVoter, undefined);
+    (&nodes[0].?).open(root, 2, &follower, plan, auth.plan_digest) catch |err| {
+        nodes[0] = null;
+        return err;
+    };
+    for (&stores, roots, 1..) |*store, path, i| {
+        store.* = try Store.init(a, .{ .root_dir = path });
+        try State.stageRaftReturn(a, root, i + 2, plan, auth, &seals, snapshot, &receipts, &store.*.?);
+        nodes[i] = @as(ReturnedVoter, undefined);
+        (&nodes[i].?).open(root, i + 2, &store.*.?, plan, auth.plan_digest) catch |err| {
+            nodes[i] = null;
+            return err;
+        };
+    }
+    const fresh = &nodes[0].?;
+    try fresh.raw.campaign();
+    try ReturnedVoter.drain(&nodes);
+    const prior_index = try fresh.durable.storage().lastIndex();
     var admission: returned_write.Writer(Store) = .{
         .alloc = a,
         .store = &follower,
         .group = group,
         .plan = auth.plan_digest,
-        .next = write_contract.GroupWriter.bind(&fresh),
+        .next = write_contract.GroupWriter.bind(fresh),
     };
     const writer = write_contract.GroupWriter.bind(&admission);
     const replay: write_contract.Command = .{ .request_id = 7, .bytes = "increment" };
@@ -275,23 +323,48 @@ test "Raft return stages the raw image and replay receipts behind a durable star
     try std.testing.expectError(error.TransactionPrepareAbortedGraphCycle, (try writer.write(.result, replay)).requireSuccess());
     try std.testing.expectError(error.RequestConflict, writer.write(.accepted, .{ .request_id = 7, .bytes = "changed" }));
     try std.testing.expectEqual(@as(usize, 0), fresh.calls);
-    try std.testing.expectEqual(prior_index, try state.storage().lastIndex());
+    try std.testing.expectEqual(prior_index, try fresh.durable.storage().lastIndex());
     try std.testing.expectEqual(prior_index + 1, (try writer.write(.accepted, .{ .request_id = 8, .bytes = "put:counter=2" })).accepted_index);
-    try fresh.drain();
-    try state.flushForShutdown();
-    try std.testing.expectEqual(prior_index + 1, state.completedAppliedIndex());
-    const current = try follower.groupState(a, group);
-    defer {
-        for (current) |row| {
-            a.free(row.key);
-            a.free(row.value);
-        }
-        a.free(current);
-    }
-    try std.testing.expectEqual(@as(usize, 1), current.len);
-    try std.testing.expectEqualStrings("2", current[0].value);
+    try ReturnedVoter.drain(&nodes);
+    try std.testing.expectEqual(prior_index + 1, fresh.durable.completedAppliedIndex());
+    try expectCounter(&follower, group, "2");
     try std.testing.expectEqual(@as(usize, 1), fresh.calls);
     admission.plan = @splat(91);
     try std.testing.expectError(error.ConflictingHandoff, writer.write(.accepted, .{ .request_id = 8, .bytes = "new" }));
     try std.testing.expectEqual(@as(usize, 1), fresh.calls);
+    // Drop all Raft processes and both follower stores. Reopen only the
+    // original non-leader voters, with no copy of the leader's files.
+    for (&nodes) |*entry| {
+        entry.*.?.close();
+        entry.* = null;
+    }
+    for (&stores, roots, 1..) |*store, path, i| {
+        store.*.?.deinit();
+        store.* = null;
+        store.* = try Store.init(a, .{ .root_dir = path });
+        nodes[i] = @as(ReturnedVoter, undefined);
+        (&nodes[i].?).open(root, i + 2, &store.*.?, plan, auth.plan_digest) catch |err| {
+            nodes[i] = null;
+            return err;
+        };
+        try std.testing.expectEqual(prior_index + 1, nodes[i].?.durable.completedAppliedIndex());
+        const original = (try store.*.?.raftReturnReceipt(a, group, auth.plan_digest, 7, value)).?;
+        defer original.deinit(a);
+        try std.testing.expectEqualSlices(u8, &original_outcome, original.outcome());
+        try expectCounter(&store.*.?, group, "2");
+    }
+    const successor = &nodes[1].?;
+    try successor.raw.campaign();
+    try ReturnedVoter.drain(&nodes);
+    admission.store = &stores[0].?;
+    admission.plan = auth.plan_digest;
+    admission.next = write_contract.GroupWriter.bind(successor);
+    try std.testing.expectError(error.TransactionPrepareAbortedGraphCycle, (try writer.write(.result, replay)).requireSuccess());
+    try std.testing.expectEqual(@as(usize, 0), successor.calls);
+    const successor_index = try successor.durable.storage().lastIndex();
+    _ = try writer.write(.accepted, .{ .request_id = 9, .bytes = "put:counter=3" });
+    try ReturnedVoter.drain(&nodes);
+    try std.testing.expectEqual(successor_index + 1, successor.durable.completedAppliedIndex());
+    try std.testing.expectEqual(successor_index + 1, nodes[2].?.durable.completedAppliedIndex());
+    for (&stores) |*store| try expectCounter(&store.*.?, group, "3");
 }
