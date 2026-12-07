@@ -658,5 +658,24 @@
         }
       ]
     }
-  ]
+  ],
+  "narrow_columns": {
+    "scope": "Wolfspider M4 Max. Ten rotations per projection on the same frozen 896-row layer-15 input and 7168 routes. There were 78 matrix experts and 258 matrix tiles. Each narrow direct-input projection matched every word of the prepared reference. The device-direct control already includes the GPU directory.",
+    "arithmetic": "Both arms use the same FP32 matrix accumulators and Q4_0 weight unpack. The candidate reduces the output-column tile width from 64 to 32.",
+    "csv_sha256": "65b80d15117d43950dd1ac6321056e61247788b0bb2d2c6f1af1323c3b79120c",
+    "median_gpu_us": {
+      "gate": {
+        "device_direct_input": 3240.958,
+        "narrow_columns": 3514.271
+      },
+      "up": {
+        "device_direct_input": 3247.479,
+        "narrow_columns": 3520.979
+      },
+      "down": {
+        "device_direct_input": 3396.812,
+        "narrow_columns": 3855.562
+      }
+    }
+  }
 }
