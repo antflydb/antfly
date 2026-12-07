@@ -718,9 +718,14 @@ administrative readiness read at the metadata leader checks every
 reserved range and replica in one committed catalog snapshot. The
 result includes a digest of the signed cohorts and verified file
 receipts. A missing receipt or a changed active reporter or file
-selection invalidates readiness. A future publication transaction must
-recheck that evidence before making the table visible. Public routing,
-live authority updates and atomic table publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+selection invalidates readiness. Under metadata topology protocol 275,
+the administrative seal rechecks that evidence in the commit transaction
+and writes one immutable decision for the table. The decision commits
+the installed files and signed cohorts, so a retry can observe it after
+a reporter disappears. Metadata recovery verifies it against the
+durable receipts before accepting the snapshot. The SQL name stays
+reserved until grant-aware table publication and public routing are
+implemented. Live authority updates remain open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

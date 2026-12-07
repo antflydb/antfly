@@ -13564,6 +13564,7 @@ pub const TransitionCommand = union(enum) {
     apply_managed_table_file: []const u8,
     reserve_managed_table: []const u8,
     apply_managed_replica_cohort: []const u8,
+    seal_managed_table: managed_birth.Ready,
     ack_initial_fk_retirement: []const u8,
     publish_secret_collection: []const u8,
     initialize_metadata_incarnation: metadata_incarnation.MetadataClusterIncarnation,
@@ -13922,6 +13923,7 @@ pub fn validateTransitionCommandDataGroupIds(command: TransitionCommand) !void {
         .apply_managed_table_file => |bytes| if (bytes.len == 0 or bytes.len > managed_file.max_command_bytes) return error.CatalogCommandTooLarge,
         .reserve_managed_table => |bytes| if (bytes.len == 0 or bytes.len > managed_birth.max_command_bytes) return error.CatalogCommandTooLarge,
         .apply_managed_replica_cohort => |bytes| if (bytes.len == 0 or bytes.len > managed_cohort.max_bytes) return error.CatalogCommandTooLarge,
+        .seal_managed_table => |ready| try ready.validate(),
         .apply_store_root_enrollment, .ack_initial_fk_retirement => |bytes| if (bytes.len == 0 or bytes.len > 8192) return error.InvalidStoreRootEnrollment,
         .upsert_store, .upsert_store_heartbeat, .register_store => |record| {
             if (!metadata_table_manager.reporterFenceValid(
@@ -19751,12 +19753,15 @@ pub const RaftApplyStore = struct {
         var cohort_key: [128]u8 = undefined;
         var file_key: [128]u8 = undefined;
         const protected_file_prefix = try managed_file.prefix(&file_key, descriptor.group_id);
+        var publication_buf: [128]u8 = undefined;
+        const publication_prefix = try managed_birth.Publication.prefix(&publication_buf, descriptor.group_id);
         while (try decoder.next()) |row| {
             if (managed_file.isWorkKey(row.key)) return error.InvalidMetadataHAEffect;
             if (!relation_journal.attached and (try managed_birth.rangeFromKey(row.key, descriptor.group_id) != null or
                 std.mem.startsWith(u8, row.key, try managed_cohort.prefix(&cohort_key, descriptor.group_id)) or
                 std.mem.startsWith(u8, row.key, protected_file_prefix) or
                 try managed_birth.tableFromKey(row.key, descriptor.group_id) != null or
+                std.mem.startsWith(u8, row.key, publication_prefix) or
                 (source_tracked and try relationSourceReplayBeforeKey(descriptor.group_id, row.key)))) try relation_journal.attach();
             if (try reconciliationReplayBeforeKey(descriptor.group_id, row.key)) {
                 reconciliation_changed = true;
@@ -20246,7 +20251,7 @@ pub const RaftApplyStore = struct {
                 .adopt, .foreign_keys => true,
             },
             .apply_changefeed_control => false,
-            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .update_sql_selinux_authority => false,
+            .apply_transaction_sessions, .apply_sql_lock_scope, .apply_sql_graph_preparation, .apply_sql_sequence_counter, .complete_relational_index_source, .accept_relational_index_delivery, .apply_store_root_enrollment, .apply_managed_table_file, .reserve_managed_table, .apply_managed_replica_cohort, .seal_managed_table, .update_sql_selinux_authority => false,
             else => true,
         });
         try self.stageStandaloneHotStandby(&txn, &capture, group_id);
@@ -25013,69 +25018,96 @@ pub const RaftApplyStore = struct {
         const activation = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_range_reservation_version);
         if (!std.mem.eql(u8, &pending.cluster, &activation.incarnation) or !try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
         const table = try self.requireHiddenManagedTableTxn(a, txn, pending);
+        return verifyManagedEnrollment(a, txn, pending, table, .{ .store = self, .txn = txn, .activation = activation.version });
+    }
+
+    const ManagedLiveEnrollment = struct {
+        store: *RaftApplyStore,
+        txn: *docstore.DocStore.Txn,
+        activation: u16,
+    };
+
+    fn verifyManagedEnrollment(a: std.mem.Allocator, reader: anytype, pending: managed_birth.Pending, table: metadata.TableRecord, live: ?ManagedLiveEnrollment) !?managed_birth.Ready {
+        const group = pending.group;
         const policy_digest = try pending.definition.digest(a);
-        var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/managed-table/ready/v1");
-        hash.update(&policy_digest);
-        var per_range = std.heap.ArenaAllocator.init(self.alloc);
+        var active_hash = std.crypto.hash.Blake3.init(.{});
+        active_hash.update("antfly/managed-table/ready/v1");
+        active_hash.update(&policy_digest);
+        var installation_hash = std.crypto.hash.Blake3.init(.{});
+        installation_hash.update("antfly/managed-table/installation/v1");
+        installation_hash.update(&policy_digest);
+        var per_range = std.heap.ArenaAllocator.init(a);
         defer per_range.deinit();
+        var key: [256]u8 = undefined;
         for (0..table.min_ranges) |shard| {
             _ = per_range.reset(.retain_capacity);
             const scratch = per_range.allocator();
             const ordinal: u32 = @intCast(shard);
             const data_group = try managedRangeGroup(pending, table, ordinal);
-            const witness = (try stagingGet(txn, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
+            const witness = (try relationOptional(reader, try managed_birth.rangeKey(&key, group, data_group))) orelse return error.InvalidCatalogRecord;
             const selected = try managed_birth.RangeReservation.decode(witness);
             if (selected.table_id != table.table_id or selected.shard != ordinal) return error.InvalidCatalogRecord;
-            const authority = try requireHiddenManagedRangeTxn(scratch, txn, pending, table, data_group, ordinal);
-            const cohort_bytes = (try stagingGet(txn, try managed_cohort.key(&key, group, data_group))) orelse return null;
+            const authority = if (live) |current|
+                try requireHiddenManagedRangeTxn(scratch, current.txn, pending, table, data_group, ordinal)
+            else authority: {
+                const range = try @import("../../api/tables.zig").deriveInitialRangeForShard(scratch, table, pending.placement.?.transition_generation, ordinal);
+                break :authority managed_birth.RangeAuthority{ .pending = pending, .range = range, .ordinal = ordinal };
+            };
+            const cohort_bytes = (try relationOptional(reader, try managed_cohort.key(&key, group, data_group))) orelse return null;
             const parsed = try managed_cohort.checked(scratch, cohort_bytes);
             defer parsed.deinit();
             const cohort = parsed.value;
             try cohort.requireScope(try managed_cohort.Scope.fromDefinitionDigest(authority, policy_digest), table.desired_replica_count);
-            if (activation.version < cohort.scope.requiredVersion()) return error.TableTopologyProtocolUpgradeRequired;
+            if (live) |current| if (current.activation < cohort.scope.requiredVersion()) return error.TableTopologyProtocolUpgradeRequired;
             if (table.min_ranges > 1 and cohort.scope.range_count == null) return null;
             const digest = managed_cohort.durableDigest(cohort_bytes);
-            hash.update(&digest);
+            active_hash.update(&digest);
+            installation_hash.update(&digest);
+            var per_replica = std.heap.ArenaAllocator.init(scratch);
+            defer per_replica.deinit();
             for (cohort.replicas, 1..) |replica, slot| {
-                const signature = (try self.managedReadyReplicaTxn(txn, group, authority, replica, slot, digest, policy_digest)) orelse return null;
-                hash.update(&signature);
+                _ = per_replica.reset(.retain_capacity);
+                const temporary = per_replica.allocator();
+                const address = try managed_file.keyFor(&key, group, table.table_id, data_group, replica.identity.store_id);
+                const bytes = (try relationOptional(reader, address)) orelse return null;
+                const entry = try managed_file.validateStored(temporary, group, address, bytes);
+                const plan = entry.plan;
+                if (!std.meta.eql(plan.group, authority.binding()) or !std.meta.eql(plan.identity, replica.identity) or plan.replica_id != slot or
+                    plan.cohort_digest == null or !std.mem.eql(u8, &plan.cohort_digest.?, &digest) or
+                    !std.mem.eql(u8, &plan.primary_policy, &pending.primary_policy) or
+                    !std.mem.eql(u8, &plan.policy_id, &pending.definition.policy.id) or
+                    !std.mem.eql(u8, &plan.policy_digest, &policy_digest)) return error.InvalidCatalogRecord;
+                const installed = entry.installed orelse return null;
+                const registration = (try relationOptional(reader, try store_root_enrollment.key(&key, group, plan.identity.store_id, plan.identity.root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
+                if (live) |current| {
+                    if (!try current.store.verifyManagedLiveFile(temporary, current.txn, group, pending, entry, registration)) return null;
+                    active_hash.update(&installed.root.signature);
+                } else try plan.identity.requireEnrolled(temporary, registration);
+                installation_hash.update(&installed.file.installedDigest());
             }
         }
         var evidence: [32]u8 = undefined;
-        hash.final(&evidence);
+        active_hash.final(&evidence);
+        var installation: [32]u8 = undefined;
+        installation_hash.final(&installation);
         return .{
             .table_id = table.table_id,
-            .policy_id = request.policy_id,
+            .policy_id = pending.definition.policy.id,
             .catalog_epoch = pending.definition.policy.catalog_epoch,
             .ranges = table.min_ranges,
             .copies = table.min_ranges * table.desired_replica_count,
             .evidence = evidence,
+            .installation = installation,
         };
     }
 
-    fn managedReadyReplicaTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, authority: managed_birth.RangeAuthority, replica: managed_cohort.Replica, slot: usize, digest: [32]u8, policy_digest: [32]u8) !?[64]u8 {
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const binding = authority.binding();
-        var key: [256]u8 = undefined;
-        const address = try managed_file.keyFor(&key, group, binding.namespace.table_id, binding.group_id, replica.identity.store_id);
-        const bytes = (try stagingGet(txn, address)) orelse return null;
-        if (bytes.len > managed_file.max_command_bytes) return error.InvalidCatalogRecord;
-        const entry = try std.json.parseFromSliceLeaky(managed_file.Entry, a, bytes, .{});
+    fn verifyManagedLiveFile(self: *RaftApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, pending: managed_birth.Pending, entry: managed_file.Entry, registration: []const u8) !bool {
         const plan = entry.plan;
-        if (!std.meta.eql(plan.group, binding) or !std.meta.eql(plan.identity, replica.identity) or plan.replica_id != slot or
-            plan.cohort_digest == null or !std.mem.eql(u8, &plan.cohort_digest.?, &digest) or
-            !std.mem.eql(u8, &plan.primary_policy, &authority.pending.primary_policy) or
-            !std.mem.eql(u8, &plan.policy_id, &authority.pending.definition.policy.id) or
-            !std.mem.eql(u8, &plan.policy_digest, &policy_digest)) return error.InvalidCatalogRecord;
-        const installed = entry.installed orelse return null;
-        const store = try self.requireManagedFileStoreTxn(txn, group, replica.identity);
+        const store = try self.requireManagedFileStoreTxn(txn, group, plan.identity);
         defer metadata_table_manager.freeStore(self.alloc, store);
-        try self.requireManagedFileServingRoleTxn(txn, group, authority.pending.placement.?.role, store);
+        try self.requireManagedFileServingRoleTxn(txn, group, pending.placement.?.role, store);
         const report = try managedFileReportTxn(a, txn, plan, store);
-        if (!std.mem.eql(u8, report.source, managed_file.report_source)) return null;
+        if (!std.mem.eql(u8, report.source, managed_file.report_source)) return false;
         const generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(report.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
         const current: managed_file.Placement = .{
             .identity = plan.identity,
@@ -25084,9 +25116,47 @@ pub const RaftApplyStore = struct {
             .reporter_incarnation = store.reporter_incarnation,
             .root_generation = generation,
         };
-        const registration = (try stagingGet(txn, try store_root_enrollment.key(&key, group, store.store_id, store.replica_root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
-        _ = try installed.verify(a, current, registration, plan.policy_id, plan.policy_digest, plan.expected);
-        return installed.root.signature;
+        _ = try entry.installed.?.verify(a, current, registration, plan.policy_id, plan.policy_digest, plan.expected);
+        return true;
+    }
+
+    pub fn managedTableSealControl(self: *RaftApplyStore, group: u64, ready: managed_birth.Ready, observe: bool) !void {
+        var txn = try self.store.beginWriteTxn();
+        defer txn.abort();
+        try self.sealManagedTableTxn(&txn, group, ready, observe);
+    }
+
+    fn sealManagedTableTxn(self: *RaftApplyStore, txn: *docstore.DocStore.Txn, group: u64, ready: managed_birth.Ready, observe: bool) !void {
+        try ready.validate();
+        _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.managed_table_seal_version);
+        var key: [128]u8 = undefined;
+        const address = try managed_birth.Publication.key(&key, group, ready.table_id);
+        const publication = ready.publication();
+        if (try stagingGet(txn, address)) |bytes| {
+            const previous = try managed_birth.Publication.decode(self.alloc, bytes);
+            if (!std.meta.eql(previous, publication)) return error.CatalogGenerationChanged;
+            return;
+        }
+        if (observe) return error.MetadataMutationOutcomeUnknown;
+        const actual = (try self.managedTableReadinessTxn(txn, group, .{ .table_id = ready.table_id, .policy_id = ready.policy_id })) orelse return error.CatalogGenerationChanged;
+        if (!std.meta.eql(actual, ready)) return error.CatalogGenerationChanged;
+        const bytes = try std.json.Stringify.valueAlloc(self.alloc, publication, .{});
+        defer self.alloc.free(bytes);
+        try txn.put(address, bytes);
+    }
+
+    fn verifyManagedPublication(a: std.mem.Allocator, reader: anytype, group: u64, table: u64, bytes: []const u8) !void {
+        const publication = try managed_birth.Publication.decode(a, bytes);
+        if (publication.table_id != table) return error.InvalidCatalogRecord;
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var key: [128]u8 = undefined;
+        const raw = (try relationOptional(reader, try managed_birth.keyForTable(&key, group, table))) orelse return error.InvalidCatalogRecord;
+        const pending = try managed_birth.decode(scratch, raw);
+        if (pending.group != group or !pending.reserve_ranges or pending.definition.policy.table_id != table) return error.InvalidCatalogRecord;
+        const actual = (try verifyManagedEnrollment(scratch, reader, pending, try pending.placementTable(), null)) orelse return error.InvalidCatalogRecord;
+        if (!std.meta.eql(actual.publication(), publication)) return error.InvalidCatalogRecord;
     }
 
     pub fn managedReplicaCohortControl(self: *RaftApplyStore, group: u64, bytes: []const u8, observe: bool) !void {
@@ -25197,9 +25267,10 @@ pub const RaftApplyStore = struct {
             const key = change.key_ptr.*;
             const data_group = try managed_birth.rangeFromKey(key, group);
             const table = try managed_birth.tableFromKey(key, group);
+            const publication = try managed_birth.Publication.tableFromKey(key, group);
             const cohort = std.mem.startsWith(u8, key, cohort_prefix);
             const file = std.mem.startsWith(u8, key, file_prefix);
-            if (data_group == null and table == null and !cohort and !file) continue;
+            if (data_group == null and table == null and publication == null and !cohort and !file) continue;
             const after = (try stagingGet(txn, key)) orelse return error.InvalidCatalogRecord;
             if (file) {
                 const summary = try verifyManagedFileRecord(a, txn, group, key, after);
@@ -25228,6 +25299,9 @@ pub const RaftApplyStore = struct {
                     if (!try relationWriterEnabledTxn(txn, group)) return error.InvalidCatalogRecord;
                 }
                 expected_ranges += try verifyManagedRangeClaims(txn, pending);
+            } else if (publication) |table_id| {
+                _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, topology_protocol.managed_table_seal_version);
+                try verifyManagedPublication(a, txn, group, table_id, after);
             } else if (cohort) {
                 const required = try verifyManagedCohortRecord(a, txn, group, key, after);
                 _ = try requireTopologyActivationWithAllocatorTxn(a, txn, group, required);
@@ -38496,6 +38570,7 @@ pub const RaftApplyStore = struct {
         managed_table_birth,
         managed_table_range,
         managed_replica_cohort,
+        managed_table_publication,
     };
     const MetadataSnapshotKey = union(enum) {
         prefix: MetadataSnapshotKeyFn,
@@ -38596,6 +38671,7 @@ pub const RaftApplyStore = struct {
         .{ .projection = .store_root_enrollment, .key = .{ .prefix = store_root_enrollment.prefix } },
         .{ .projection = .managed_table_file, .key = .{ .prefix = managed_file.prefix } },
         .{ .projection = .managed_table_birth, .key = .{ .prefix = managed_birth.prefix } },
+        .{ .projection = .managed_table_publication, .key = .{ .prefix = managed_birth.Publication.prefix } },
         .{ .projection = .managed_table_range, .key = .{ .prefix = managed_birth.rangePrefix } },
         .{ .projection = .managed_replica_cohort, .key = .{ .prefix = managed_cohort.prefix } },
         .{ .projection = .range, .key = .{ .prefix = rangePrefixForGroup } },
@@ -38644,6 +38720,7 @@ pub const RaftApplyStore = struct {
             .apply_store_root_enrollment => metadataSnapshotProjectionBit(.store_root_enrollment),
             .apply_managed_table_file => metadataSnapshotProjectionBit(.managed_table_file),
             .apply_managed_replica_cohort => metadataSnapshotProjectionBit(.managed_replica_cohort),
+            .seal_managed_table => metadataSnapshotProjectionBit(.managed_table_publication),
             .reserve_managed_table => metadataSnapshotProjectionBit(.managed_table_birth) | metadataSnapshotProjectionBit(.managed_table_range) |
                 metadataSnapshotProjectionBit(.system_catalog) |
                 metadataSnapshotProjectionBit(.relation_names) | metadataSnapshotProjectionBit(.relation_source) |
@@ -41467,6 +41544,7 @@ pub const RaftApplyStore = struct {
         if (std.mem.startsWith(u8, key, prefix)) return true;
         return std.mem.startsWith(u8, key, try managed_cohort.prefix(&buffer, group_id)) or
             std.mem.startsWith(u8, key, try managed_file.prefix(&buffer, group_id)) or
+            try managed_birth.Publication.tableFromKey(key, group_id) != null or
             try reconciliationReplayBeforeKey(group_id, key) or try managed_birth.rangeFromKey(key, group_id) != null or try relationSourceKey(group_id, key);
     }
     fn verifyReconciliationEpochTxn(txn: *docstore.DocStore.Txn, group_id: u64, journal: *command_journal.Journal) !void {
@@ -41891,6 +41969,10 @@ pub const RaftApplyStore = struct {
             },
             .reserve_managed_table => |bytes| self.reserveManagedTableTxn(txn, group_id, bytes) catch |err| switch (err) {
                 error.CatalogAlreadyExists, error.CatalogGenerationChanged, error.CatalogOccupancyNotReady, error.TableTopologyProtocolUpgradeRequired => {},
+                else => return err,
+            },
+            .seal_managed_table => |ready| self.sealManagedTableTxn(txn, group_id, ready, false) catch |err| switch (err) {
+                error.CatalogGenerationChanged, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => {},
                 else => return err,
             },
             .apply_managed_replica_cohort => |bytes| self.applyManagedReplicaCohortTxn(txn, group_id, bytes, false) catch |err| switch (err) {
@@ -56904,6 +56986,7 @@ const TransitionTag = enum(u8) {
     apply_managed_table_file = 109,
     reserve_managed_table = 110,
     apply_managed_replica_cohort = 111,
+    seal_managed_table = 112,
     ack_initial_fk_retirement = 74,
     upsert_store_heartbeat = 55,
     apply_store_report_update = 56,
@@ -57181,6 +57264,13 @@ pub fn encodeTransitionCommand(alloc: std.mem.Allocator, command: TransitionComm
             const checked = try managed_birth.checked(alloc, bytes);
             defer checked.deinit();
             try out.append(alloc, @backingInt(TransitionTag.reserve_managed_table));
+            try appendRequiredString(alloc, &out, bytes);
+        },
+        .seal_managed_table => |ready| {
+            try ready.validate();
+            const bytes = try std.json.Stringify.valueAlloc(alloc, ready, .{});
+            defer alloc.free(bytes);
+            try out.append(alloc, @backingInt(TransitionTag.seal_managed_table));
             try appendRequiredString(alloc, &out, bytes);
         },
         .apply_managed_replica_cohort => |bytes| {
@@ -57834,6 +57924,12 @@ pub fn decodeTransitionCommand(alloc: std.mem.Allocator, encoded: []const u8) !?
         .reserve_managed_table => blk: {
             if (encoded.len > managed_birth.max_command_bytes + 16) return error.CatalogCommandTooLarge;
             break :blk .{ .reserve_managed_table = try readRequiredString(alloc, encoded, &pos) };
+        },
+        .seal_managed_table => blk: {
+            if (encoded.len > managed_birth.Ready.max_bytes + 16) return error.CatalogCommandTooLarge;
+            const bytes = try readRequiredString(alloc, encoded, &pos);
+            defer alloc.free(bytes);
+            break :blk .{ .seal_managed_table = try managed_birth.Ready.decode(alloc, bytes) };
         },
         .apply_managed_replica_cohort => blk: {
             if (encoded.len > managed_cohort.max_bytes + 16) return error.CatalogCommandTooLarge;
@@ -63446,6 +63542,8 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     const managed_file_prefix = try managed_file.prefix(&managed_file_buf, group_id);
     var managed_birth_buf: [128]u8 = undefined;
     const managed_birth_prefix = try managed_birth.prefix(&managed_birth_buf, group_id);
+    var managed_publication_buf: [128]u8 = undefined;
+    const managed_publication_prefix = try managed_birth.Publication.prefix(&managed_publication_buf, group_id);
     var managed_range_buf: [128]u8 = undefined;
     const managed_range_prefix = try managed_birth.rangePrefix(&managed_range_buf, group_id);
     var cohort_buf: [128]u8 = undefined;
@@ -63461,6 +63559,14 @@ fn validateSchemaReaderSnapshotCut(alloc: std.mem.Allocator, group_id: u64, rows
     var required_version: u16 = 0;
     for (rows) |row| {
         if (std.mem.startsWith(u8, row.key, managed_range_prefix)) received_managed_ranges += 1;
+        if (std.mem.startsWith(u8, row.key, managed_publication_prefix)) {
+            const table = (try managed_birth.Publication.tableFromKey(row.key, group_id)) orelse return error.InvalidMetadataSnapshot;
+            RaftApplyStore.verifyManagedPublication(alloc, ManagedRangeReader{ .values_by_key = values }, group_id, table, row.value) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
+            required_version = @max(required_version, topology_protocol.managed_table_seal_version);
+        }
         if (std.mem.startsWith(u8, row.key, cohort_prefix)) {
             const version = RaftApplyStore.verifyManagedCohortRecord(alloc, ManagedRangeReader{ .values_by_key = values }, group_id, row.key, row.value) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -64307,6 +64413,14 @@ fn verifyRelationGroupTxn(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn,
         if (!std.mem.startsWith(u8, row.key, cohorts)) break;
         const required = try RaftApplyStore.verifyManagedCohortRecord(alloc, txn, group_id, row.key, row.value);
         _ = try RaftApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, required);
+    }
+    const publications = try managed_birth.Publication.prefix(&buf, group_id);
+    entry = try cursor.seekAtOrAfter(publications);
+    while (entry) |row| : (entry = try cursor.next()) {
+        if (!std.mem.startsWith(u8, row.key, publications)) break;
+        const table = (try managed_birth.Publication.tableFromKey(row.key, group_id)) orelse return error.InvalidCatalogRecord;
+        _ = try RaftApplyStore.requireTopologyActivationWithAllocatorTxn(alloc, txn, group_id, topology_protocol.managed_table_seal_version);
+        try RaftApplyStore.verifyManagedPublication(alloc, txn, group_id, table, row.value);
     }
     const bindings = try system_catalog_storage.tableRecordPrefixForGroup(&buf, group_id);
     entry = try cursor.seekAtOrAfter(bindings);
@@ -90130,14 +90244,88 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     try std.testing.expectEqual(second_pending.definition.policy.catalog_epoch, ready.catalog_epoch);
     try std.testing.expect((try store.managedTableReadiness(group, .{ .table_id = readiness.table_id, .policy_id = @splat(99) })) == null);
 
-    // Losing the active observation invalidates the cut even though the
-    // signed file receipt remains in durable metadata.
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableSealControl(group, ready, false));
+    const seal_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+        .version = topology_protocol.managed_table_seal_version,
+        .incarnation = cluster,
+        .member_count = 1,
+        .membership_fingerprint = @splat(7),
+    }, .{});
+    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = seal_activation });
+    const seal: TransitionCommand = .{ .seal_managed_table = ready };
+    const wire = try encodeTransitionCommand(scratch, seal);
+    const decoded = try decodeTransitionCommand(scratch, wire);
+    try std.testing.expectEqualDeep(ready, decoded.?.seal_managed_table);
+    try store.managedTableSealControl(group, ready, false);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableSealControl(group, ready, true));
+    var stale_readiness = ready;
+    stale_readiness.evidence[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, store.managedTableSealControl(group, stale_readiness, false));
+    var seal_key: [128]u8 = undefined;
+    const seal_address = try managed_birth.Publication.key(&seal_key, group, ready.table_id);
+    {
+        var writer = try store.store.beginWriteTxn();
+        defer writer.abort();
+        var journal = command_journal.Journal.init(scratch, &writer);
+        defer journal.deinit();
+        try journal.attach();
+        var forged_publication = ready.publication();
+        forged_publication.installation[0] ^= 1;
+        const bytes_forged = try std.json.Stringify.valueAlloc(scratch, forged_publication, .{});
+        try writer.put(seal_address, bytes_forged);
+        try std.testing.expectError(error.InvalidCatalogRecord, RaftApplyStore.verifyManagedRangeReplayTxn(scratch, &writer, group, &journal));
+    }
+
+    // Committed apply repeats the check after preflight. A lost observation
+    // invalidates the attempt while its file receipt remains in the journal.
     last_registration.runtime_statuses = last_reports[0..1];
     try store.applyStandaloneCommand(group, .{ .register_store = last_registration });
     try std.testing.expect((try store.managedTableReadiness(group, readiness)) == null);
+    try store.applyStandaloneCommand(group, seal);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableSealControl(group, ready, true));
     last_registration.runtime_statuses = &last_reports;
     try store.applyStandaloneCommand(group, .{ .register_store = last_registration });
     try std.testing.expectEqualDeep(ready, (try store.managedTableReadiness(group, readiness)).?);
+    try store.applyStandaloneCommand(group, seal);
+    try store.managedTableSealControl(group, ready, true);
+
+    // The committed installation survives reporter loss and can be verified
+    // from the durable signed file receipts during cold metadata recovery.
+    last_registration.runtime_statuses = last_reports[0..1];
+    try store.applyStandaloneCommand(group, .{ .register_store = last_registration });
+    try std.testing.expect((try store.managedTableReadiness(group, readiness)) == null);
+    try store.applyStandaloneCommand(group, seal);
+    try store.managedTableSealControl(group, ready, true);
+    stale_readiness = ready;
+    stale_readiness.installation[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, store.managedTableSealControl(group, stale_readiness, false));
+    const sealed_snapshot = try store.snapshotBuilder().buildSnapshot(a, group);
+    defer a.free(sealed_snapshot);
+    const sealed_rows = try decodeMetadataSnapshotAlloc(a, sealed_snapshot);
+    defer freeMetadataSnapshotRows(a, sealed_rows);
+    var corrupt_rows: std.ArrayList(docstore.OwnedKVPair) = .empty;
+    var found_seal = false;
+    for (sealed_rows) |row| {
+        if (std.mem.eql(u8, row.key, seal_address)) {
+            found_seal = true;
+            const changed_bytes = try std.json.Stringify.valueAlloc(scratch, stale_readiness.publication(), .{});
+            try corrupt_rows.append(scratch, .{ .key = row.key, .value = changed_bytes });
+        } else try corrupt_rows.append(scratch, row);
+    }
+    try std.testing.expect(found_seal);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, corrupt_rows.items));
+    const sealed_root = try std.fmt.allocPrint(scratch, "{s}-sealed", .{root});
+    {
+        var receiver = try RaftApplyStore.init(a, .{ .root_dir = sealed_root });
+        defer receiver.deinit();
+        try std.testing.expect(try receiver.snapshotBuilder().installSnapshot(a, group, 20, sealed_snapshot));
+    }
+    {
+        var receiver = try RaftApplyStore.init(a, .{ .root_dir = sealed_root });
+        defer receiver.deinit();
+        try receiver.managedTableSealControl(group, ready, true);
+        try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
+    }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
 }
 

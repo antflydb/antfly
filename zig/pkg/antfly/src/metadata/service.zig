@@ -4584,6 +4584,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
             return parsed.value.scope.requiredVersion();
         },
         .reserve_managed_table => return metadata_topology_protocol.managed_table_range_reservation_version,
+        .seal_managed_table => return metadata_topology_protocol.managed_table_seal_version,
         .apply_store_root_enrollment, .ack_initial_fk_retirement => return metadata_topology_protocol.store_root_enrollment_version,
         .apply_fk_generation_publication => return metadata_topology_protocol.fk_generation_column_addition_version,
         // Initial CREATE carries the v2 reservation and retirement scope in
@@ -5030,6 +5031,27 @@ pub fn reserveManagedTable(service: anytype, a: std.mem.Allocator, context: api_
     service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
     store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
     return bytes;
+}
+
+pub fn sealManagedTable(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, ready: @import("managed_table_birth.zig").Ready) ![]u8 {
+    if (!context.setting_admin) return error.Forbidden;
+    try context.ensureActive();
+    try ready.validate();
+    const group = service.metadata_group_id;
+    try ensureDurableDecoderActivation(service, context, metadata_topology_protocol.managed_table_seal_version);
+    try service.ensureLinearizableReadWithContext(context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    service.lockCatalogMutation();
+    var locked = true;
+    defer if (locked) service.unlockCatalogMutation();
+    try store.managedTableSealControl(group, ready, false);
+    const receipt = try proposeCatalogWithContext(service, context, .{ .seal_managed_table = ready });
+    service.unlockCatalogMutation();
+    locked = false;
+    service.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    service.ensureLinearizableReadWithContext(context) catch return error.MetadataMutationOutcomeUnknown;
+    store.managedTableSealControl(group, ready, true) catch return error.MetadataMutationOutcomeUnknown;
+    return std.json.Stringify.valueAlloc(a, ready.publication(), .{});
 }
 
 pub fn admitManagedReplicaCohort(service: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, cohort: @import("managed_replica_cohort.zig").Cohort) ![]u8 {

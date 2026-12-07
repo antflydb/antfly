@@ -3057,6 +3057,7 @@ pub fn call(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestCo
         },
         .managed_table_file => |command| @import("../metadata/service.zig").mutateManagedTableFile(svc, alloc, context, command),
         .reserve_managed_table => |request| @import("../metadata/service.zig").reserveManagedTable(svc, alloc, context, request),
+        .seal_managed_table => |ready| @import("../metadata/service.zig").sealManagedTable(svc, alloc, context, ready),
         .admit_managed_replica_cohort => |request| @import("../metadata/service.zig").admitManagedReplicaCohort(svc, alloc, context, request),
         .store_root_enroll, .fk_initial_retirement_ack => storeRootMutation(svc, alloc, context, input),
         .store_root_enrollment_status => |identity| storeRootEnrollmentStatus(svc, alloc, context, identity),

@@ -58,6 +58,73 @@ pub const Ready = struct {
     ranges: u32,
     copies: u32,
     evidence: [32]u8,
+    installation: [32]u8,
+
+    pub const max_bytes = 768;
+
+    pub fn publication(self: Ready) Publication {
+        return .{
+            .table_id = self.table_id,
+            .policy_id = self.policy_id,
+            .catalog_epoch = self.catalog_epoch,
+            .ranges = self.ranges,
+            .copies = self.copies,
+            .installation = self.installation,
+        };
+    }
+
+    pub fn decode(a: A, bytes: []const u8) !Ready {
+        if (bytes.len == 0 or bytes.len > max_bytes) return error.CatalogCommandTooLarge;
+        const parsed = try std.json.parseFromSlice(Ready, a, bytes, .{});
+        defer parsed.deinit();
+        const ready = parsed.value;
+        try ready.validate();
+        return ready;
+    }
+
+    pub fn validate(self: Ready) !void {
+        try self.publication().validate();
+        if (std.mem.allEqual(u8, &self.evidence, 0)) return error.InvalidCatalogRecord;
+    }
+};
+
+/// Immutable storage publication. A later reporter can attest the same
+/// physical file without changing the enrollment decision.
+pub const Publication = struct {
+    table_id: u64,
+    policy_id: [16]u8,
+    catalog_epoch: u64,
+    ranges: u32,
+    copies: u32,
+    installation: [32]u8,
+
+    fn validate(self: Publication) !void {
+        if (self.table_id == 0 or self.catalog_epoch == 0 or self.ranges == 0 or self.copies < self.ranges or
+            std.mem.allEqual(u8, &self.policy_id, 0) or std.mem.allEqual(u8, &self.installation, 0)) return error.InvalidCatalogRecord;
+    }
+
+    pub fn decode(a: A, bytes: []const u8) !Publication {
+        if (bytes.len == 0 or bytes.len > Ready.max_bytes) return error.InvalidCatalogRecord;
+        const parsed = try std.json.parseFromSlice(Publication, a, bytes, .{});
+        defer parsed.deinit();
+        try parsed.value.validate();
+        return parsed.value;
+    }
+
+    pub fn prefix(buf: []u8, group: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_table_publication:v1:{d}:", .{group});
+    }
+
+    pub fn key(buf: []u8, group: u64, table: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:managed_table_publication:v1:{d}:{x:0>16}", .{ group, table });
+    }
+
+    pub fn tableFromKey(address: []const u8, group: u64) !?u64 {
+        var buf: [128]u8 = undefined;
+        const start = try Publication.prefix(&buf, group);
+        if (!std.mem.startsWith(u8, address, start)) return null;
+        return parseId(address[start.len..]) orelse error.InvalidCatalogRecord;
+    }
 };
 
 /// Inputs to the ordinary deterministic range layout. Keep one compact

@@ -3803,6 +3803,22 @@ const LocalStandaloneMetadata = struct {
                 store.managedTableReservationControl(group, bytes, true) catch return error.MetadataMutationOutcomeUnknown;
                 return bytes;
             },
+            .seal_managed_table => |ready| {
+                if (!context.setting_admin) return error.Forbidden;
+                try ready.validate();
+                const store = self.lifecycle_store orelse return error.UnsupportedOperation;
+                const group = group_ids.main_metadata_group_id;
+                try store.managedTableSealControl(group, ready, false);
+                const prior_revision = self.durable_revision;
+                try context.ensureActive();
+                store.applyStandaloneCommand(group, .{ .seal_managed_table = ready }) catch return error.MetadataMutationOutcomeUnknown;
+                const revision = store.standaloneRevision() catch return error.MetadataMutationOutcomeUnknown;
+                if (prior_revision != 0 and prior_revision != std.math.maxInt(u64) and revision == prior_revision + 1) {
+                    self.certifyProjectionRevisionLocked(revision) catch return error.MetadataMutationOutcomeUnknown;
+                } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
+                store.managedTableSealControl(group, ready, true) catch return error.MetadataMutationOutcomeUnknown;
+                return std.json.Stringify.valueAlloc(alloc, ready.publication(), .{});
+            },
             .admit_managed_replica_cohort => |cohort| {
                 if (!context.setting_admin) return error.Forbidden;
                 const store = self.lifecycle_store orelse return error.UnsupportedOperation;

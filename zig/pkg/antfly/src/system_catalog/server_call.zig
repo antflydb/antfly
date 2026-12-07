@@ -243,6 +243,7 @@ pub const Call = union(enum) {
     managed_file_provision_ticket: @import("../metadata/managed_table_file.zig").TicketRequest,
     managed_file_work_page: @import("../metadata/managed_table_file.zig").WorkRequest,
     managed_table_readiness: @import("../metadata/managed_table_birth.zig").ReadyRequest,
+    seal_managed_table: @import("../metadata/managed_table_birth.zig").Ready,
     reserve_managed_table: @import("../metadata/managed_table_birth.zig").Request,
     admit_managed_replica_cohort: @import("../metadata/managed_replica_cohort.zig").Cohort,
     /// Exact, linearizable read used to resolve an ambiguous enrollment response.
@@ -420,7 +421,7 @@ pub const Call = union(enum) {
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
             .managed_table_file => |command| command == .reserve,
-            .reserve_managed_table, .admit_managed_replica_cohort, .managed_table_readiness => true,
+            .reserve_managed_table, .admit_managed_replica_cohort, .managed_table_readiness, .seal_managed_table => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
             .sql_publication_advance, .sql_publication_collection_ack, .sql_publication_slot_control, .sql_publication_capture_work, .sql_graph_preparation_read, .sql_graph_preparation_admit, .sql_graph_preparation_outcome => true,
