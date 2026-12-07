@@ -231,6 +231,8 @@ if '--image' in args or '--video' in args:
     from pathlib import Path
     media = '--image' if '--image' in args else '--video'
     assert Path(args[args.index(media) + 1]).read_bytes() == b'fixture'
+    checkpoint = Path(args[args.index('--a4b-stage-expected-gguf') + 1])
+    assert checkpoint == Path(args[2]) / 'model' and checkpoint.read_bytes() == b'fixture'
 if '--a4b-stage-forwarded-prompt' in args:
     assert lo > 0 and r.read(40) == b'PFX1' + struct.pack('<I',1) + bytes(32)
 w.write(struct.pack('<4s7I32s', b'AFS1', lo, hi, 30, 2816, 1, 1, limit, bytes(32)))

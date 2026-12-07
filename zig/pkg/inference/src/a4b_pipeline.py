@@ -484,6 +484,8 @@ async def benchmark(args):
                         "--image" if image_paths else "--video",
                         media[idx],
                         "--disable-thinking",
+                        "--a4b-stage-expected-gguf",
+                        model,
                     ]
                     if media
                     else (["--raw-prompt"] if not text_mode or args.raw_prompt else [])

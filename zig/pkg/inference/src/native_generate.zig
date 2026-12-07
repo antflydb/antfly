@@ -138,6 +138,7 @@ const Options = struct {
     no_bos: bool = false,
     raw_decode_bench: bool = false,
     pipeline_stage: ?[2]u16 = null,
+    stage_expected_gguf: ?[]const u8 = null,
     stage_forwarded_prompt: bool = false,
     stage_device_kv: enum { automatic, text, media } = .automatic,
     ignore_eos: bool = false,
@@ -316,6 +317,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (opts.raw_decode_bench and opts.draft_model != null and opts.speculation_policy != .off) return error.RawDecodeBenchSpeculationUnsupported;
     if (opts.raw_decode_bench and opts.stream) return error.RawDecodeBenchStreamingUnsupported;
     const stage_media = opts.pipeline_stage != null and (opts.video_path != null or opts.image_count != 0);
+    if (opts.stage_expected_gguf != null and !stage_media) return error.InvalidArguments;
     if (opts.stage_device_kv != .automatic and
         (opts.pipeline_stage == null or opts.pipeline_stage.?[0] == 0 or (opts.stage_device_kv == .media) != stage_media))
         return error.InvalidArguments;
@@ -472,7 +474,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer load_resources.deinit();
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
-    var load_budget = ModelLoadBudget{ .allocator = allocator, .options = opts, .resources = &load_resources };
+    var load_budget = ModelLoadBudget{ .allocator = allocator, .io = io, .options = opts, .resources = &load_resources };
     try load_budget.configure(&model_manager);
 
     var draft_session_manager = backends.SessionManager.initWithIo(allocator, io);
@@ -7719,6 +7721,10 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.stage_device_kv = .media;
         } else if (std.mem.eql(u8, arg, "--a4b-stage-forwarded-prompt")) {
             opts.stage_forwarded_prompt = true;
+        } else if (std.mem.eql(u8, arg, "--a4b-stage-expected-gguf")) {
+            i += 1;
+            if (i >= args.len or args[i].len == 0) return error.InvalidArguments;
+            opts.stage_expected_gguf = args[i];
         } else if (std.mem.eql(u8, arg, "--a4b-pipeline-stage")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -8305,6 +8311,7 @@ fn acquireCliGenerationResources(
 
 const ModelLoadBudget = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     options: Options,
     resources: ?*model_manager_mod.ModelManager.SharedResources = null,
 
@@ -8326,9 +8333,37 @@ const ModelLoadBudget = struct {
         const self: *const ModelLoadBudget = @ptrCast(@alignCast(raw));
         var opts = self.options;
         opts.model_dir = model_dir;
+        if (opts.stage_expected_gguf) |expected| try validateWorkerCheckpoint(self.allocator, self.io, manifest, expected);
         return preflightModelLoadBudget(self.allocator, manifest, opts, backend, a4b_request);
     }
 };
+
+fn validateWorkerCheckpoint(allocator: std.mem.Allocator, io: std.Io, manifest: *const manifest_mod.ModelManifest, expected: []const u8) !void {
+    if (!manifest.usesGgufWeights()) return error.A4bWorkerCheckpointMismatch;
+    const selected = manifest.gguf_path orelse return error.A4bWorkerCheckpointMismatch;
+    const expected_path = try std.Io.Dir.cwd().realPathFileAlloc(io, expected, allocator);
+    defer allocator.free(expected_path);
+    const selected_path = try std.Io.Dir.cwd().realPathFileAlloc(io, selected, allocator);
+    defer allocator.free(selected_path);
+    if (!std.mem.eql(u8, expected_path, selected_path)) return error.A4bWorkerCheckpointMismatch;
+}
+
+test "A4B media worker preflight binds directory selection to the verified GGUF" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "verified.gguf", .data = "verified" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "selected.gguf", .data = "other" });
+    const verified = try tmp.dir.realPathFileAlloc(io, "verified.gguf", a);
+    defer a.free(verified);
+    const selected = try tmp.dir.realPathFileAlloc(io, "selected.gguf", a);
+    defer a.free(selected);
+    const opts = try parseArgs(&.{ "model", "prompt", "--a4b-stage-expected-gguf", verified });
+    var budget = ModelLoadBudget{ .allocator = a, .io = io, .options = opts };
+    try std.testing.expectError(error.A4bWorkerCheckpointMismatch, ModelLoadBudget.check(&budget, "model", &.{ .allocator = a, .gguf_path = selected }, .metal, null));
+    try validateWorkerCheckpoint(a, io, &.{ .allocator = a, .gguf_path = verified }, verified);
+}
 
 fn loadWeightTier(backend: backends.BackendType) runtime.tier.memory.ResidencyTier {
     return if (backend.usesGpuHostedSession()) .backend else .host;
@@ -8874,7 +8909,7 @@ fn validateVideoOptions(opts: Options) !void {
 test "native generate shares target draft and artifact admission with refunds" {
     const a = std.testing.allocator;
     const mib: usize = 1024 * 1024;
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = "target",
         .prompt = "hello",
         .host_budget_mb = 8,
@@ -8918,7 +8953,7 @@ test "native generate artifact fast path rejects load caps before tokenizer or p
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\",\"hidden_size\":4,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"intermediate_size\":8,\"vocab_size\":16}" });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = root,
         .prompt = "hello",
         .backend = .xla,
@@ -8959,7 +8994,7 @@ test "native generate artifact fast path rejects load caps before tokenizer or p
 
 test "native generate installs selective load caps for target and draft managers" {
     const a = std.testing.allocator;
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = "target",
         .prompt = "hello",
         .backend_budget_mb = 8192,
@@ -10248,7 +10283,7 @@ test "native generate artifact tokenizer admission rejects oversized parse befor
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tokenizer.json", .data = padded });
     const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
     defer a.free(root);
-    var budget = ModelLoadBudget{ .allocator = a, .options = .{
+    var budget = ModelLoadBudget{ .allocator = a, .io = std.testing.io, .options = .{
         .model_dir = root,
         .prompt = "a",
         .backend = .xla,
