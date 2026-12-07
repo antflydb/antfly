@@ -144,6 +144,17 @@ pub const Open = struct {
         return plain;
     }
 
+    fn readBlock(self: *const Open, offset: u64, scratch: []u8, dest: ?[]u8) ![]u8 {
+        std.debug.assert(offset % crypto.block_bytes == 0 and offset < self.h.receipt.payload_len);
+        const n: usize = @intCast(@min(crypto.block_bytes, self.h.receipt.payload_len - offset));
+        const sealed = scratch[0 .. n + crypto.Cipher.overhead];
+        const position = self.h.payloadOffset() + offset + (offset / crypto.block_bytes) * crypto.Cipher.overhead;
+        if (try self.file.readPositionalAll(self.io, sealed, position) != sealed.len) return error.SnapshotPayloadSizeMismatch;
+        const block = if (dest) |output| output[0..n] else scratch[0..n];
+        try self.cipher.openAt(crypto.body_domain, offset, &[0]u8{}, sealed, block);
+        return block;
+    }
+
     pub fn body(self: *const Open, a: A, output: ?[]u8, context: anytype) ![]u8 {
         try context.ensureActive();
         const r = self.h.receipt;
@@ -152,21 +163,81 @@ pub const Open = struct {
         var logical = store.logicalHasher(r.identity.index, r.identity.term, r.payload_len, app);
         var scratch: [crypto.block_bytes + crypto.Cipher.overhead]u8 = undefined;
         defer std.crypto.secureZero(u8, &scratch);
-        var position = self.h.payloadOffset();
         var offset: usize = 0;
         while (offset < r.payload_len) {
             try context.ensureActive();
-            const n: usize = @intCast(@min(crypto.block_bytes, r.payload_len - offset));
-            const sealed = scratch[0 .. n + crypto.Cipher.overhead];
-            if (try self.file.readPositionalAll(self.io, sealed, position) != sealed.len) return error.SnapshotPayloadSizeMismatch;
-            const block = if (output) |dst| dst[offset..][0..n] else scratch[0..n];
-            try self.cipher.openAt(crypto.body_domain, offset, &[0]u8{}, sealed, block);
+            const block = try self.readBlock(offset, &scratch, if (output) |dst| dst[offset..] else null);
             logical.update(block);
-            position += sealed.len;
-            offset += n;
+            offset += block.len;
         }
         if (!std.crypto.timing_safe.eql([32]u8, logical.finalResult(), r.digest)) return error.SnapshotPayloadChecksumMismatch;
         return app;
+    }
+};
+
+/// Sequential access to the application bytes of an authenticated retained
+/// inode. The caller holds the RetainedReader until this stream is destroyed.
+pub const BodyReader = struct {
+    allocator: A,
+    opened: Open,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+    interface: std.Io.Reader,
+    buffer: [4096]u8 = undefined,
+    block: [crypto.block_bytes + crypto.Cipher.overhead]u8 = undefined,
+    pending: []const u8 = &.{},
+    emitted: u64 = 0,
+    logical: Sha,
+    failure: ?anyerror = null,
+
+    pub fn init(a: A, file: File, io: std.Io, expected: store.RetainedSnapshot, config: Config, context: @import("antfly_local_sources").api_operation.RequestContext) !*BodyReader {
+        try context.ensureActive();
+        var opened = try Open.init(a, file, io, expected.identity.index, expected.identity.term, config);
+        errdefer opened.deinit();
+        const r = opened.h.receipt;
+        if (r.payload_len != expected.payload_len or !std.mem.eql(u8, &r.digest, &expected.digest) or r.manifest_len != expected.application_manifest.len) return error.SnapshotPayloadIdentityConflict;
+        const app = try opened.manifest(a);
+        defer a.free(app);
+        if (!std.mem.eql(u8, app, expected.application_manifest)) return error.SnapshotPayloadIdentityConflict;
+        const self = try a.create(BodyReader);
+        self.* = .{ .allocator = a, .opened = opened, .context = context, .logical = store.logicalHasher(r.identity.index, r.identity.term, r.payload_len, app), .interface = .{ .vtable = &.{ .stream = stream }, .buffer = &self.buffer, .seek = 0, .end = 0 } };
+        return self;
+    }
+
+    pub fn deinit(self: *BodyReader) void {
+        self.opened.deinit();
+        std.crypto.secureZero(u8, &self.block);
+        std.crypto.secureZero(u8, &self.buffer);
+        self.allocator.destroy(self);
+    }
+
+    pub fn finish(self: *const BodyReader) !void {
+        try self.context.ensureActive();
+        if (self.failure) |err| return err;
+        if (self.interface.seek != self.interface.end or self.pending.len != 0 or self.emitted != self.opened.h.receipt.payload_len) return error.SnapshotPayloadSizeMismatch;
+        var logical = self.logical;
+        if (!std.crypto.timing_safe.eql([32]u8, logical.finalResult(), self.opened.h.receipt.digest)) return error.SnapshotPayloadChecksumMismatch;
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *BodyReader = @alignCast(@fieldParentPtr("interface", r));
+        if (self.failure != null) return error.ReadFailed;
+        self.context.ensureActive() catch |err| {
+            self.failure = err;
+            return error.ReadFailed;
+        };
+        if (limit == .nothing) return 0;
+        if (self.pending.len == 0) {
+            if (self.emitted == self.opened.h.receipt.payload_len) return error.EndOfStream;
+            self.pending = self.opened.readBlock(self.emitted, &self.block, null) catch |err| {
+                self.failure = err;
+                return error.ReadFailed;
+            };
+        }
+        const n = try w.write(limit.sliceConst(self.pending));
+        self.logical.update(self.pending[0..n]);
+        self.emitted += n;
+        self.pending = self.pending[n..];
+        return n;
     }
 };
 

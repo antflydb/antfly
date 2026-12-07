@@ -3338,6 +3338,10 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     const recovered = try consensus.readPayload(a, io, consensus_root, cut, 2, consensus_keys);
     defer a.free(recovered);
     var evidence: RaftApplyStore.RetainedEvidence = .{ .expected_reference = retained_ref, .expected_term = 2, .retained = retained };
+    var unactivated = try consensus.openRetainedWithKeyring(a, io, consensus_root, retained_ref, retained.identity, consensus_keys);
+    defer unactivated.deinit();
+    try std.testing.expectError(error.UnsupportedSnapshotFormat, authority.verifyRetainedWitness(a, 31, logical.byte_range, evidence, &unactivated, .{}));
+    try testActivatedSourceReceipt(a, io, base, authority, consensus_keys, opened.bytes, logical, receipt.value);
     var retained_input = try receiver.openRetainedSnapshotForInstall(a, 31, cut, recovered, evidence);
     defer retained_input.deinit(a);
     evidence.expected_reference[0] ^= 1;
@@ -3353,6 +3357,70 @@ test "data raft apply store managed snapshot seals spool and logical export for 
     const sealed_false = try authority.sealWitness(a, io, 31, cut, opened.materialization, false_receipt);
     defer a.free(sealed_false);
     try std.testing.expectError(error.InvalidSnapshot, opened.verifiedNativeWitness(a, sealed_false, 2));
+}
+
+/// Model the activated peer format, which the current consensus command gate
+/// cannot create. Use the actual captured native bytes from the producer.
+fn testActivatedSourceReceipt(a: std.mem.Allocator, io: std.Io, base: []const u8, authority: apply_snapshot.Authority, keys: raft_storage_mod.snapshot_payload_store.Keyring, projection: []const u8, logical: shard_state_store.GroupStateSnapshotStream, original: @import("../../raft/storage/native_snapshot.zig").MaterializationWitness) !void {
+    const consensus = raft_storage_mod.snapshot_payload_store;
+    const group = original.stream.identity.group_id;
+    const cut = original.stream.identity.through_index;
+    const term = original.stream.identity.native_term;
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var sealed = try authority.start(a, io, group, cut, &output.writer);
+    defer sealed.stream.deinit(a);
+    const w = &sealed.stream.interface;
+    try w.writeAll(projection[0..logical.controls_pos]);
+    const key = try shard_state_store.groupRaftBatchProtocolKeyAlloc(a, group);
+    defer a.free(key);
+    try w.writeByte(1);
+    try w.writeInt(u32, @intCast(key.len), .little);
+    try w.writeAll(key);
+    try w.writeInt(u32, 2, .little);
+    try w.writeInt(u16, @import("../../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version, .little);
+    var witness = original;
+    witness.native_offset += sealed.stream.plaintextSize() - logical.controls_pos;
+    try w.writeAll(projection[logical.controls_pos..]);
+    try sealed.stream.finish();
+    const receipt_json = try std.json.Stringify.valueAlloc(a, witness, .{});
+    defer a.free(receipt_json);
+    const manifest = try authority.sealWitness(a, io, group, cut, sealed.materialization, receipt_json);
+    defer a.free(manifest);
+    const dir = try std.fs.path.join(a, &.{ base, "activated-peer" });
+    defer a.free(dir);
+    const source = struct {
+        bytes: []const u8,
+        manifest: []const u8,
+        pub fn len(self: @This()) u64 {
+            return self.bytes.len;
+        }
+        pub fn writeTo(self: @This(), writer: *std.Io.Writer) !void {
+            try writer.writeAll(self.bytes);
+        }
+        pub fn applicationManifest(self: @This()) []const u8 {
+            return self.manifest;
+        }
+    }{ .bytes = output.written(), .manifest = manifest };
+    const durable = try consensus.writeArtifact(a, io, dir, cut, term, source, keys);
+    const ref: [32]u8 = @splat(9);
+    var target = try consensus.RetentionTarget.init(a, io, dir, ref);
+    defer target.deinit();
+    try target.pinWithKeyring(dir, durable, .copy, keys);
+    var retained = try target.finish(a);
+    defer retained.deinit(a);
+    var pinned = try consensus.openRetainedWithKeyring(a, io, dir, ref, retained.identity, keys);
+    defer pinned.deinit();
+    var evidence: apply_snapshot.RetainedEvidence = .{ .expected_reference = ref, .expected_term = term, .retained = retained };
+    var verified = try authority.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{});
+    defer verified.deinit();
+    try std.testing.expectEqualDeep(witness, verified.value);
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, authority.verifyRetainedWitness(a, group, .{ .start = "foreign", .end = "" }, evidence, &pinned, .{}));
+    var wrong = authority;
+    wrong.scope[0] ^= 1;
+    try std.testing.expectError(error.CorruptInput, wrong.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{}));
+    evidence.expected_term += 1;
+    try std.testing.expectError(error.InvalidSnapshotRetention, authority.verifyRetainedWitness(a, group, logical.byte_range, evidence, &pinned, .{}));
 }
 
 test "data raft apply store managed keys protect groups replay and staged installs" {

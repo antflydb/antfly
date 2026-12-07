@@ -3573,7 +3573,7 @@ fn groupRangeKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_range:{d}", .{group_id});
 }
 
-fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+pub fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id});
 }
 

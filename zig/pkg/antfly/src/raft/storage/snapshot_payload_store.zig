@@ -310,6 +310,12 @@ pub const RetainedReader = struct {
         self.* = undefined;
     }
 
+    pub fn openManagedBody(self: *@This(), alloc: std.mem.Allocator, expected: RetainedSnapshot, context: @import("antfly_local_sources").api_operation.RequestContext) !*protected.BodyReader {
+        if (!std.meta.eql(expected.identity, self.identity) or !std.mem.eql(u8, &expected.reference, &self.reference)) return error.SnapshotPayloadIdentityMismatch;
+        const keys = self.owned_keyring orelse return error.InvalidSnapshotRetention;
+        return protected.BodyReader.init(alloc, self.file, self.io, expected, keys.config, context);
+    }
+
     pub fn read(self: *@This(), alloc: std.mem.Allocator) !RetainedSnapshot {
         return self.readWithContext(alloc, UnboundedContext{});
     }
@@ -1389,6 +1395,14 @@ test "managed consensus snapshot preserves logical receipts and authenticates re
     try std.testing.expectError(error.CorruptInput, releaseReferenceWithKeyring(a, io, retained, ref, receipt.identity, expected, wrong_owner));
     try releaseReferenceWithKeyring(a, io, retained, ref, receipt.identity, expected, keys);
     try releaseReferenceWithKeyring(a, io, retained, ref, receipt.identity, expected, keys);
+    const stream = try reader.openManagedBody(a, captured, .{});
+    defer stream.deinit();
+    try std.testing.expectError(error.SnapshotPayloadSizeMismatch, stream.finish());
+    const streamed = try a.alloc(u8, source.bytes.len);
+    defer a.free(streamed);
+    try stream.interface.readSliceAll(streamed);
+    try stream.finish();
+    try std.testing.expectEqualSlices(u8, source.bytes, streamed);
     var restored = try reader.read(a);
     defer restored.deinit(a);
     try std.testing.expectEqualDeep(captured, restored);
