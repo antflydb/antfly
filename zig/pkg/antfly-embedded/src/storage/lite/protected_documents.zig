@@ -1014,6 +1014,10 @@ pub const Table = opaque {
         try s.connection.db.batch(prepared.request());
     }
 
+    pub fn authorizeCommitted(self: *Table, token: []const u8, mutations: []const Mutation) !void {
+        try authorizeCommittedMutations(self.state(), token, mutations);
+    }
+
     /// Apply an already authorized Raft entry through a managed file owner.
     /// The row mutations and the ordered receipt share one primary commit.
     pub fn applyCommitted(self: *Table, position: CommittedPosition, mutations: []const Mutation) !void {
@@ -1275,6 +1279,10 @@ pub const ColumnTable = opaque {
         try s.connection.db.batch(.{ .writes = &.{.{ .key = row, .value = stored }}, .sync_level = .write });
     }
 
+    pub fn authorizeCommitted(self: *ColumnTable, token: []const u8, mutations: []const Mutation) !void {
+        try authorizeCommittedMutations(self.table().state(), token, mutations);
+    }
+
     pub fn applyCommitted(self: *ColumnTable, position: CommittedPosition, mutations: []const Mutation) !void {
         try applyCommittedMutations(self.table().state(), position, mutations);
     }
@@ -1417,7 +1425,7 @@ const PreparedMutations = struct {
     }
 };
 
-fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
+fn validateMutationLimits(s: *State, mutations: anytype) !usize {
     if (mutations.len > Table.max_batch_count) return error.ProtectedFieldTooLarge;
     var remaining: usize = Table.max_batch_bytes;
     var keys: std.StringHashMapUnmanaged(void) = .empty;
@@ -1438,6 +1446,11 @@ fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
             insert_count += 1;
         }
     }
+    return insert_count;
+}
+
+fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
+    const insert_count = try validateMutationLimits(s, mutations);
     const writes = try s.alloc.alloc(db_types.BatchWrite, insert_count);
     errdefer s.alloc.free(writes);
     const deletes = try s.alloc.alloc([]const u8, mutations.len - insert_count);
@@ -1459,6 +1472,28 @@ fn prepareMutations(s: *State, mutations: anytype) !PreparedMutations {
         }
     }
     return .{ .writes = writes, .deletes = deletes };
+}
+
+fn authorizeCommittedMutations(s: *State, token: []const u8, mutations: anytype) !void {
+    if (s.config.replica == null or s.config.enrollment != .confirmed) return error.InvalidProtectedFieldPolicy;
+    if (!db.openModeCanWrite(s.connection.open_mode)) return error.ReadOnly;
+    const grant = try s.admit(token, .write, false);
+    _ = try validateMutationLimits(s, mutations);
+    for (mutations) |mutation| {
+        const payload = mutation.payload() orelse continue;
+        var parsed = try parseDocument(s.alloc, payload.json, max_document, s.config.policy.nested());
+        defer parsed.deinit();
+        if (s.column_schema) |schema| {
+            try schema.checkPublic(parsed.value, s.config.policy.field);
+        } else {
+            const value = (locateField(&parsed.value, s.config.policy.field) orelse return error.ProtectedFieldRequired).value;
+            if (value.* != .string) return error.UnsupportedProtectedDocument;
+            const bytes = @constCast(value.string);
+            defer std.crypto.secureZero(u8, bytes);
+            if (bytes.len > max_string) return error.ProtectedFieldTooLarge;
+        }
+    }
+    try grant.check(s);
 }
 
 fn applyCommittedMutations(s: *State, position: CommittedPosition, mutations: anytype) !void {

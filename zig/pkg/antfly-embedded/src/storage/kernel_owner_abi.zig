@@ -475,6 +475,12 @@ pub const ManagedFileAcknowledgeRequest = extern struct {
     operator_secret: BorrowedBytes,
 };
 
+pub const ManagedFileAuthorizeRowsRequest = extern struct {
+    version: u32 = abi_version,
+    command: BorrowedBytes,
+    token: BorrowedBytes,
+};
+
 pub const ManagedFileApplyRowsRequest = extern struct {
     version: u32 = abi_version,
     term: u64,
@@ -2402,6 +2408,11 @@ pub extern fn antfly_managed_file_acknowledge(
     owner: ?*anyopaque,
     request: *const ManagedFileAcknowledgeRequest,
     out_receipt: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_managed_file_authorize_rows(
+    owner: ?*anyopaque,
+    request: *const ManagedFileAuthorizeRowsRequest,
 ) callconv(.c) Status;
 
 pub extern fn antfly_managed_file_apply_rows(

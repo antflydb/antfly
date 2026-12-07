@@ -89746,11 +89746,7 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
     }
     const wrong_bytes = try row_log.encode(scratch, file_plan.cohort_digest.?, 200, .relational, mutations);
     try std.testing.expectError(error.InvalidManagedApplyIdentity, first_host.raft.host.proposeWithReceipt(second_group, wrong_bytes, &native_index));
-    try first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &native_index);
-    for (0..240) |_| {
-        if (hosts[1].?.replica.wal.completedAppliedIndex() >= native_index.? and hosts[2].?.replica.wal.completedAppliedIndex() >= native_index.?) break;
-        try tap.tick(&mounted_ranges);
-    }
+    try std.testing.expectError(error.Forbidden, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &native_index));
     const def = tickets[0].file.authority.pending.definition;
     const alias = local.system_catalog_privileges.role_alias_prefix;
     const now: i64 = @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s));
@@ -89760,6 +89756,30 @@ test "managed hidden table staging rolls back with live occupancy and rebuilds f
         .sql_roles = &.{ def.policy.read_role, def.policy.decrypt_role },
         .auth_revision = 1,
     }, def.policy.principalScope(.read), now);
+    const author = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+        .principal = "replicated-column-author",
+        .roles = &.{alias ++ "22222222222222222222222222222222"},
+        .sql_roles = &.{def.policy.write_role},
+        .auth_revision = 1,
+    }, def.policy.principalScope(.write), now);
+    const wrong_revision = try protected.principal_authority.sign(scratch, secret, def.issuer, .{
+        .principal = "replicated-column-author",
+        .roles = &.{alias ++ "22222222222222222222222222222222"},
+        .sql_roles = &.{def.policy.write_role},
+        .auth_revision = 2,
+    }, def.policy.principalScope(.write), now);
+    try std.testing.expectError(error.Forbidden, mounted_ranges[0].proposeRows(second_group, grant, mutations, &native_index));
+    try std.testing.expectError(error.Forbidden, mounted_ranges[0].proposeRows(second_group, wrong_revision, mutations, &native_index));
+    try std.testing.expectError(error.InvalidProtectedRow, mounted_ranges[0].proposeRows(second_group, author, &.{
+        .{ .key = "bad", .json = "{\"visits\":\"wrong\"}", .private = private_value },
+    }, &native_index));
+    try std.testing.expect(native_index == null);
+    try mounted_ranges[0].proposeRows(second_group, author, mutations, &native_index);
+    try std.testing.expectError(error.Forbidden, first_host.raft.host.proposeWithReceipt(second_group, row_bytes, &after_reroute));
+    for (0..240) |_| {
+        if (hosts[1].?.replica.wal.completedAppliedIndex() >= native_index.? and hosts[2].?.replica.wal.completedAppliedIndex() >= native_index.?) break;
+        try tap.tick(&mounted_ranges);
+    }
     for (&mounted_ranges, hosts) |*ranges, host| {
         try std.testing.expectEqual(native_index.?, host.?.replica.wal.completedAppliedIndex());
         const native_writer = ranges.mounts.get(second_group).?.physical_file.?.native;

@@ -5082,6 +5082,33 @@ pub const ManagedRaftRanges = struct {
         }
     }
 
+    /// Local Raft ingress for an already resolved managed range. The grant
+    /// and row schema are checked before the leader can append this command.
+    /// Followers replay the committed bytes without requiring a live grant.
+    pub fn proposeRows(self: *ManagedRaftRanges, group: u64, token: []const u8, rows: []const @import("managed_row_log.zig").Row, accepted_index: *?u64) !void {
+        accepted_index.* = null;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const mount = self.mounts.get(group) orelse return error.UnknownGroup;
+        if (!mount.host.raft.host.isLocalLeader(group)) return error.NotLeader;
+        const owner = mount.physical_file orelse return error.ManagedPrimaryKeyPolicyUnavailable;
+        const replica = &mount.host.replica;
+        const scope = replica.row_scope orelse return error.InvalidManagedApplyIdentity;
+        const time = std.math.cast(i64, platform_time.realtimeNs()) orelse return error.InvalidManagedRowCommand;
+        const bytes = try @import("managed_row_log.zig").encode(self.alloc, scope.cohort_digest, time, scope.kind, rows);
+        defer {
+            std.crypto.secureZero(u8, bytes);
+            self.alloc.free(bytes);
+        }
+        try owner.authorizeRows(token, bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        std.debug.assert(replica.admitted_row_digest == null);
+        replica.admitted_row_digest = digest;
+        defer replica.admitted_row_digest = null;
+        try mount.host.raft.host.proposeWithReceipt(group, bytes, accepted_index);
+    }
+
     /// Called by the serialized control lane when a range must reopen.
     pub fn retire(self: *ManagedRaftRanges, group: u64) bool {
         self.mutex.lockUncancelable(self.io);

@@ -700,8 +700,12 @@ transaction. Authenticated cohort Raft binds row commands to the exact
 cohort and storage kind. Each replica applies the command through its
 retained Lite owner before advancing its Raft projection. The projection
 records a digest of the command. The owner seals private values before
-writing rows and skips applied positions after reopen. Grant-aware public
-ingress and atomic table publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
+writing rows and skips applied positions after reopen. Local managed Raft
+ingress checks the write-scoped grant and row schema on the enrolled
+writer before proposing. Each proposal can append only the exact bytes
+admitted for that call. Followers replay the committed command without
+a bearer grant. Public routing, live authority updates and atomic table
+publication are still open. [Replica enrollment](pkg/antfly/src/metadata/managed_table_file.zig) · [Metadata transactions](pkg/antfly/src/metadata/storage/raft_apply_store.zig)
 
 Named enrollment inside a single Lite file and migration of ordinary tables into
 managed tables remain open. To support managed tables through pgwire, the server

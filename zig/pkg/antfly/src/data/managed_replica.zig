@@ -383,10 +383,22 @@ pub const ManagedFileOwner = struct {
         return mounted;
     }
 
+    const RowOperation = union(enum) {
+        authorize: []const u8,
+        apply: local.storage_lite_protected_documents.CommittedPosition,
+    };
+
+    pub fn authorizeRows(self: *ManagedFileOwner, token: []const u8, bytes: []const u8) !void {
+        try self.dispatchRows(try row_log.decode(bytes), .{ .authorize = token });
+    }
+
     pub fn applyRows(self: *ManagedFileOwner, term: u64, index: u64, bytes: []const u8) !void {
         const command = try row_log.decode(bytes);
+        try self.dispatchRows(command, .{ .apply = .{ .term = term, .index = index, .committed_at_ns = command.committed_at_ns } });
+    }
+
+    fn dispatchRows(self: *ManagedFileOwner, command: row_log.Command, op: RowOperation) !void {
         const protected = local.storage_lite_protected_documents;
-        const position: protected.CommittedPosition = .{ .term = term, .index = index, .committed_at_ns = command.committed_at_ns };
         var rows = command.iterator();
         const a = self.fields.alloc;
         const expected = self.plan.cohort_digest orelse return error.InvalidManagedApplyIdentity;
@@ -399,7 +411,10 @@ pub const ManagedFileOwner = struct {
                     const row = (try rows.next()).?;
                     mutation.* = .{ .key = row.key, .document = row.json };
                 }
-                try owner.applyCommitted(position, mutations);
+                switch (op) {
+                    .authorize => |token| try owner.authorizeCommitted(token, mutations),
+                    .apply => |position| try owner.applyCommitted(position, mutations),
+                }
             },
             .relational => |owner| {
                 try command.requireOwner(expected, .relational);
@@ -409,7 +424,10 @@ pub const ManagedFileOwner = struct {
                     const row = (try rows.next()).?;
                     mutation.* = .{ .key = row.key, .row = if (row.json) |json| .{ .public_json = json, .private_value = row.private } else null };
                 }
-                try owner.applyCommitted(position, mutations);
+                switch (op) {
+                    .authorize => |token| try owner.authorizeCommitted(token, mutations),
+                    .apply => |position| try owner.applyCommitted(position, mutations),
+                }
             },
         }
     }
@@ -455,6 +473,15 @@ pub const ManagedFileOwnerRef = struct {
             .ticket = .fromSlice(bytes),
         }, &handle));
         return .{ .native = handle orelse return error.BackendRuntimeUnavailable };
+    }
+
+    pub fn authorizeRows(self: ManagedFileOwnerRef, token: []const u8, bytes: []const u8) !void {
+        if (!linked) return self.native.authorizeRows(token, bytes);
+        const abi = @import("kernel_owner_abi");
+        try @import("kernel_error_identity").statusToError(abi.antfly_managed_file_authorize_rows(self.native, &.{
+            .command = .fromSlice(bytes),
+            .token = .fromSlice(token),
+        }));
     }
 
     pub fn applyRows(self: ManagedFileOwnerRef, term: u64, index: u64, bytes: []const u8) !void {
@@ -525,6 +552,7 @@ pub const Replica = struct {
     cohort: ?struct { alloc: std.mem.Allocator, members: []CohortReplica, voters: []u64 } = null,
     row_scope: ?struct { cohort_digest: [32]u8, kind: row_log.Kind } = null,
     row_owner: ?ManagedFileOwnerRef = null,
+    admitted_row_digest: ?[32]u8 = null,
 
     pub fn voterIds(self: *const Replica) ?[]const u64 {
         return if (self.cohort) |cohort| cohort.voters else null;
@@ -749,7 +777,14 @@ pub const Replica = struct {
     fn checkProposals(ptr: *anyopaque, ctx: raft.ProposalAdmission.Context) !void {
         const self: *Replica = @ptrCast(@alignCast(ptr));
         if (ctx.group_id != self.placement.record.group_id) return error.InvalidManagedApplyIdentity;
-        for (ctx.proposed_entries) |entry| try self.requireEntry(entry);
+        for (ctx.proposed_entries) |entry| {
+            try self.requireEntry(entry);
+            if (!row_log.looksLike(entry.data)) continue;
+            const expected = self.admitted_row_digest orelse return error.Forbidden;
+            var actual: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(entry.data, &actual, .{});
+            if (ctx.proposed_entries.len != 1 or !std.crypto.timing_safe.eql([32]u8, expected, actual)) return error.Forbidden;
+        }
     }
 
     /// This placement owns the live projection only. Peer and retained
