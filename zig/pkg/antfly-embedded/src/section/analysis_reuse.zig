@@ -18,6 +18,7 @@
 const std = @import("std");
 const analysis = @import("../search/analysis.zig");
 const A = std.mem.Allocator;
+const RunLocation = @import("../postings_run.zig").Location;
 const Spool = @import("source_token_spool.zig").Spool;
 pub const Cache = struct {
     pub const Key = struct { field: []const u8, text: []const u8, signature: [32]u8 };
@@ -111,7 +112,7 @@ pub const Cache = struct {
     pub fn hasReplay(self: *const Cache, key: Key) bool {
         return if (self.entries.get(key)) |entry| entry.replay != null else false;
     }
-    pub fn acquireReplay(self: *Cache, key: Key, analyzer: *const analysis.Analyzer, io: ?std.Io, directory: []const u8, resources: ?*@import("../storage/resource_manager.zig").ResourceManager) !?ReplayLease {
+    pub fn acquireReplay(self: *Cache, key: Key, analyzer: *const analysis.Analyzer, io: ?std.Io, location: RunLocation, resources: ?*@import("../storage/resource_manager.zig").ResourceManager) !?ReplayLease {
         const entry = self.entries.getPtr(key) orelse return null;
         if (entry.tokens != null or (entry.remaining < 2 and entry.replay == null)) return null;
         const fresh = entry.replay == null;
@@ -119,7 +120,7 @@ pub const Cache = struct {
             var eligibility = analyzer.sourceStream(self.a, key.text) orelse return null;
             eligibility.deinit();
             const spool = try self.a.create(Spool);
-            spool.* = .init(self.a, io, directory, resources);
+            spool.* = .init(self.a, io, location, resources);
             entry.replay = spool;
             self.analyses += 1;
         } else self.reuses += 1;
@@ -201,7 +202,7 @@ test "highlight compact analysis replay leases preserve alias tokens and retire 
             const key: Cache.Key = .{ .field = "body", .text = text, .signature = @splat(7) };
             for (0..3) |_| try cache.note(key);
             for (0..3) |index| {
-                const held = (try cache.acquireReplay(key, &analysis.default_analyzer, if (disk) std.testing.io else null, ".", null)).?;
+                const held = (try cache.acquireReplay(key, &analysis.default_analyzer, if (disk) std.testing.io else null, .{ .directory = ".", .encrypted = disk }, null)).?;
                 defer held.release();
                 if (index == 0) held.entry.replay.?.max_memory_bytes = 16;
                 var consumer: Consumer = .{ .expected = expected };

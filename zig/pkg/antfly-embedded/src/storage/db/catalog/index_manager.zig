@@ -1494,6 +1494,7 @@ pub const IndexManager = struct {
     /// Owned copy of `IndexBackendOptions.native_catalog_scratch_dir`. See
     /// `persistent.PersistentIndexOptions.scratch_dir`.
     native_catalog_scratch_dir: ?[]u8 = null,
+    native_catalog_scratch_encrypted: bool = false,
     /// #1216 (creation side): borrowed, set only by `addWithOptions`
     /// (never by anything reopen uses) for the duration of its one call
     /// into `openConfiguredIndexWithAuthorization`, and cleared
@@ -3737,6 +3738,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
+            .native_catalog_scratch_encrypted = opts.native_catalog_scratch_encrypted,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -21949,6 +21951,7 @@ pub const IndexManager = struct {
 
     fn textBuildSpoolDirectory(entry: *const TextIndex) ?[]const u8 {
         if (comptime builtin.os.tag == .freestanding) return null;
+        if (entry.persistent.scratch_requires_encryption) return entry.persistent.scratch_dir;
         return entry.persistent.privateScratchDirectory(std.fs.path.dirname(entry.rebuild_root_path) orelse ".");
     }
 
@@ -21987,6 +21990,7 @@ pub const IndexManager = struct {
                     .doc_scratch_retained_bytes = doc_scratch_retained_bytes,
                     .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                     .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
+                    .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                     .profile_timings = false,
                     .profile_working_set = false,
                     // A versioned index resolves liveness by stored id.
@@ -22450,6 +22454,7 @@ pub const IndexManager = struct {
                         .contribution_cache = self.analysisContributionCache(projection_batch.docs),
                         .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                         .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
+                        .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                         .target_segment_bytes = @max(@as(usize, 1), textSegmentBuildTargetBytes()),
                         .target_build_memory_bytes = @max(@as(usize, 1), textBuildMemoryTargetBytes()),
                         .doc_scratch_retained_bytes = textDocScratchRetainedBytes(),
@@ -25418,6 +25423,7 @@ pub const IndexManager = struct {
                     .main_no_meta_sync = self.relaxed_split_durability,
                     .wal_no_sync = self.relaxed_split_durability,
                     .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
+                    .scratch_requires_encryption = self.native_catalog_scratch_encrypted,
                 };
                 var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
                     std.log.warn("full_text open failed step=persistent_open name={s} err={s}", .{
@@ -30620,6 +30626,7 @@ pub const IndexManager = struct {
                         .build_memory_target_bytes = target_build_memory_bytes,
                         .postings_run_io = if (textBuildSpoolDirectory(entry) != null) entry.io else null,
                         .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
+                        .encrypted_postings_runs = entry.persistent.scratch_requires_encryption,
                         .doc_scratch_retained_bytes = doc_scratch_retained_bytes,
                         .profile_timings = metrics_enabled,
                         .profile_working_set = detailed_profile_enabled,

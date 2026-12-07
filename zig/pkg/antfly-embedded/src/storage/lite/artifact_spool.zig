@@ -98,3 +98,67 @@ pub const Spool = struct {
         }
     }
 };
+
+/// A private seekable run. Keep the partial final block in memory so short
+/// appended ranges can be sealed without repeatedly encrypting the same page.
+pub const RunFile = struct {
+    spool: Spool,
+    tail: [block_size]u8 = undefined,
+
+    pub fn create(a: std.mem.Allocator, io: std.Io) !*RunFile {
+        const self = try a.create(RunFile);
+        errdefer a.destroy(self);
+        self.* = .{ .spool = .{ .key = try FileCipher.create(io) } };
+        return self;
+    }
+
+    pub fn destroy(self: *RunFile, a: std.mem.Allocator) void {
+        self.spool.key.deinit();
+        std.crypto.secureZero(u8, &self.spool.block);
+        std.crypto.secureZero(u8, &self.tail);
+        a.destroy(self);
+    }
+
+    pub fn append(self: *RunFile, file: std.Io.File, io: std.Io, total: usize, data: []const u8) !void {
+        var pos = total;
+        var remaining = data;
+        while (remaining.len != 0) {
+            const used = pos % block_size;
+            const take = @min(block_size - used, remaining.len);
+            if (take == block_size) {
+                try self.spool.writeBlock(file, io, pos, remaining[0..take]);
+            } else {
+                @memcpy(self.tail[used..][0..take], remaining[0..take]);
+                if (used + take == block_size) try self.spool.writeBlock(file, io, pos - used, &self.tail);
+            }
+            pos += take;
+            remaining = remaining[take..];
+        }
+    }
+
+    pub fn read(self: *RunFile, file: std.Io.File, io: std.Io, total: usize, offset: usize, out: []u8) !void {
+        if (offset > total or out.len > total - offset) return error.EndOfStream;
+        const tail_start = total - total % block_size;
+        const from_disk = @min(tail_start -| offset, out.len);
+        if (from_disk != 0) try self.spool.read(file, io, tail_start, offset, out[0..from_disk]);
+        if (from_disk != out.len) @memcpy(out[from_disk..], self.tail[offset + from_disk - tail_start ..][0 .. out.len - from_disk]);
+    }
+
+    pub fn patch(self: *RunFile, file: std.Io.File, io: std.Io, total: usize, offset: usize, data: []const u8) !void {
+        if (offset > total or data.len > total - offset) return error.EndOfStream;
+        const tail_start = total - total % block_size;
+        const on_disk = @min(tail_start -| offset, data.len);
+        if (on_disk != 0) try self.spool.patch(file, io, tail_start, offset, data[0..on_disk]);
+        if (on_disk != data.len) @memcpy(self.tail[offset + on_disk - tail_start ..][0 .. data.len - on_disk], data[on_disk..]);
+    }
+
+    pub fn truncate(self: *RunFile, file: std.Io.File, io: std.Io, total: usize, length: usize) !void {
+        if (length > total) return error.EndOfStream;
+        const tail_bytes = length % block_size;
+        const start = length - tail_bytes;
+        if (tail_bytes != 0 and start < total - total % block_size)
+            try self.spool.read(file, io, total - total % block_size, start, self.tail[0..tail_bytes]);
+        self.spool.cached_start = null;
+        try file.setLength(io, wireLength(start));
+    }
+};

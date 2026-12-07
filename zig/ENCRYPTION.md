@@ -127,6 +127,21 @@ arm64.
 
 ### Indexed writer qualification
 
+Encrypted Lite full-text builds may spill postings, typed column values and
+source-offset records into a private temporary file in the database file's
+directory. Each run generates a disposable key. It encrypts and authenticates
+complete 64 KiB blocks and keeps the partial tail in memory. Random reads
+and compaction use the same authenticated block offsets. Root and named
+Lite tables use this path. Native-catalog segment merges use the
+resource-managed heap path. [Full-text scratch owner](pkg/antfly-embedded/src/postings_run.zig)
+
+On macOS ARM64, a fast-mode microbenchmark appended and read 16 MiB in
+64 KiB blocks on the same temporary volume. Five measured runs after one
+warm-up gave median encrypted write/read times of 71.6/66.6 ms (223/240
+MiB/s), compared with 5.3/3.4 ms for plaintext scratch. The measurements
+cover the private run file and the OS page cache. Production-scale indexing
+and merge throughput still need qualification.
+
 A reader can finish replaying an old journal after another process has folded
 those pages into the database. Lite remembers the highest physical checkpoint
 it has observed for the open file and discards page images from records at or

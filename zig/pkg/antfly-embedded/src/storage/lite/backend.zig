@@ -386,7 +386,8 @@ pub const Handle = struct {
                 // directory. Point it at the real directory that hosts this
                 // Lite file -- never the virtual `native_index_base_path`
                 // used for index namespacing below.
-                opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path);
+                opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path) orelse ".";
+                opts.index_backends.native_catalog_scratch_encrypted = self.native_docstore.?.file.page_cipher != null;
                 opts.index_backends.text_lsm_storage = storage;
                 opts.index_backends.dense_lsm_storage = storage;
                 opts.index_backends.vector_block_storage = storage;
@@ -480,7 +481,8 @@ pub const Handle = struct {
         // See the root-namespace configureDbOpenOptions above: bound
         // large-payload typed staging to the real host directory, not the
         // virtual per-namespace `index_base_path` set below.
-        opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path);
+        opts.index_backends.native_catalog_scratch_dir = std.fs.path.dirname(self.native_docstore.?.file.path) orelse ".";
+        opts.index_backends.native_catalog_scratch_encrypted = self.native_docstore.?.file.page_cipher != null;
         opts.index_backends.text_lsm_storage = storage;
         opts.index_backends.dense_lsm_storage = storage;
         opts.index_backends.vector_block_storage = storage;
@@ -2121,4 +2123,52 @@ test "lite backend writer migrates legacy format before index initialization" {
     const value = (try store.file.getDocumentAlloc(alloc, "doc")).?;
     defer alloc.free(value);
     try std.testing.expectEqualStrings("retained", value);
+}
+
+test "encrypted full text scratch uses protected runs for root and named Lite builds after a cold reopen" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/text.aflite", .{tmp.sub_path});
+    defer a.free(path);
+    const key_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/ring", .{tmp.sub_path});
+    defer a.free(key_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"text","keys":[{"id":"text","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = key_path };
+    const payload = try a.alloc(u8, 128 * 1024);
+    defer a.free(payload);
+    var rng = std.Random.DefaultPrng.init(71043);
+    rng.random().bytes(payload);
+    for ([_]bool{ false, true }) |reopened| {
+        var handle = if (reopened)
+            try Handle.open(a, path, .{ .file_key_provider = ring.provider(), .io = io })
+        else
+            try Handle.createWithOptions(a, path, .{ .file_key_provider = ring.provider(), .io = io, .reclamation = .{ .enabled = false } });
+        defer handle.deinit();
+        for ([_]?[]const u8{ null, "tables/patients" }) |namespace| {
+            var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
+            if (namespace) |name| try handle.configureDbOpenOptionsForNamespace(&opts, name) else try handle.configureDbOpenOptions(&opts);
+            var db = try db_mod.DB.open(a, path, opts);
+            defer db.close();
+            if (!reopened) {
+                try db.batch(.{ .writes = &.{.{ .key = "public", .value = "{\"body\":\"orchard orange\"}" }} });
+                try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            }
+            const entry = db.core.index_manager.textIndexEntry("text").?;
+            try std.testing.expect(entry.persistent.privateScratchDirectory("untrusted fallback") == null);
+            try std.testing.expect(entry.persistent.scratch_requires_encryption);
+            try std.testing.expectEqualStrings(std.fs.path.dirname(path).?, entry.persistent.scratch_dir.?);
+            if (!reopened) {
+                const fields = [_]@import("../../introducer.zig").TypedFieldValue{.{ .field_name = "large", .value_type = .bytes_val, .value = .{ .bytes_val = payload } }};
+                _ = try db.core.index_manager.indexTextKernelDocuments("text", &.{.{ .id = "typed", .stored_data = "{}", .typed_fields = &fields, .text_fields = &.{}, .doc_ordinal = 3, .doc_version = try @import("../persistent.zig").DocVersion.of(1 << 20, 0) }});
+            }
+            var result = try db.search(a, .{ .index_name = "text", .query = .{ .match = .{ .field = "body", .text = "orchard" } }, .limit = 10 });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+        }
+    }
 }
