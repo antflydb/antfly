@@ -11,7 +11,7 @@
   "output_tokens": 15,
   "committed_blocks": 1,
   "refinement_passes": 2,
-  "scope": "One fresh antfly inference generate process from the raw PNG. Files were read before timing. Weights were on the external T9 SSD. Built-in MPS arithmetic with compact file-backed expert weights and opt-in grouped activations and projection batching. Process memory reported by /usr/bin/time -l. No concurrent compilation or inference was observed. The fork run is pending.",
+  "scope": "One fresh antfly inference generate process from the raw PNG. Files were read before timing. Weights were on the external T9 SSD. Built-in MPS arithmetic with compact file-backed expert weights and opt-in grouped activations and projection batching. Process memory reported by /usr/bin/time -l. No concurrent compilation or inference was observed in the native run.",
   "measurements": {
     "engine": "native",
     "phases": {
@@ -31,5 +31,33 @@
     "offloaded_layers": null
   },
   "native_timing_sha256": "56e84952ddaf54c626c2984e816d67cb81bf79960fa8492c4b3f6a77e0739e83",
-  "native_trace_sha256": "a015d9f44523e57232dc6fe7d72ad4b48dd43efd12e4c5414a858940dfd00db9"
+  "native_trace_sha256": "a015d9f44523e57232dc6fe7d72ad4b48dd43efd12e4c5414a858940dfd00db9",
+  "fork_pilots": {
+    "scope": "Two bounded launches of the raw-media diffusion fork. The driver checked the same BF16 model, projector and PNG hashes, pre-read all three files before launch, and used the same 287 prompt IDs, seed 17 and one-block cap. Both logs confirmed one projected frame with 270 rows of width 2,816. The cap covers launch through exit. Only a C record counts as committed text.",
+    "binary_sha256": "3e6f295ad2e80d14fc44be1686eec606cdb26ba8bf288bbc1429124889541ed6",
+    "timeout_s": 900,
+    "runs": [
+      {
+        "gpu_layers": 31,
+        "total_layers": 31,
+        "ready": true,
+        "refinement_frames_observed": 0,
+        "committed_blocks": 0,
+        "status": "timeout",
+        "stdout_sha256": "12628b76259577369263b8fcf5381f323ed01cb76da0efc5edadcb6a8ddc2741",
+        "stderr_sha256": "0863e472375ef08921ec303397b7f48f0440cd6283945bb7771812c69a410091"
+      },
+      {
+        "gpu_layers": 14,
+        "total_layers": 31,
+        "ready": true,
+        "refinement_frames_observed": 2,
+        "uncommitted_answer": "The invoice number is 12345.",
+        "committed_blocks": 0,
+        "status": "timeout",
+        "stdout_sha256": "2b7eff262bc097839855f77410b96247cb72bb65c7c2271dc96345ed519272ea",
+        "stderr_sha256": "bcf4857cec3c0848c6b1675fa9eed9a7a729b1fb515526aa1c1587272315ed94"
+      }
+    ]
+  }
 }
