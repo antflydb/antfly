@@ -579,7 +579,8 @@ struct Bf16WeightStaging {
 
 static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
                             size_t k, size_t n, int fd, uint64_t offset,
-                            size_t inputOffset = 0, size_t outputOffset = 0) {
+                            size_t inputOffset = 0, size_t outputOffset = 0,
+                            NSMutableArray<id<MTLCommandBuffer>> *pending = nil) {
   @autoreleasepool {
     @try {
       id<MTLBuffer> x = (__bridge id<MTLBuffer>)input,
@@ -638,10 +639,11 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
         if (int status = readBf16Weight(b, fd, offset, n * k * sizeof(uint16_t)))
           return status;
       }
-      static const bool bound_result = [] {
+      static const bool requestBoundResult = [] {
         const char *value = std::getenv("ANTFLY_DIFFUSIONGEMMA_MPS_BOUND_RESULT");
         return value && std::strcmp(value, "1") == 0;
       }();
+      const bool bound_result = pending != nil || requestBoundResult;
       MPSCommandBuffer *command = bound_result
           ? [MPSCommandBuffer commandBufferFromCommandQueue:queue] : nil;
       id<MTLCommandBuffer> prep = bound_result ? command : [queue commandBuffer];
@@ -711,6 +713,10 @@ static int deviceBf16Matrix(void *input, void *weight, void *output, size_t m,
       }
       encodeConversion(finish, c, y, m * n, widen, 0, outputOffset);
       [finish commit];
+      if (pending) {
+        [pending addObject:finish];
+        return 0;
+      }
       [finish waitUntilCompleted];
       if (finish.error)
         return 6;
@@ -742,6 +748,39 @@ extern "C" int antfly_bf16_file_projection_f32_views(void *input, size_t inputOf
     void *output, size_t outputOffset, int fd, uint64_t offset, size_t m, size_t k, size_t n) {
   if (input == output) return 2;
   return fileProjection(input, inputOffset, output, outputOffset, fd, offset, m, k, n);
+}
+
+// The caller owns dense row views. Each command retains its own BF16
+// temporaries and writes a disjoint output range. Drain on partial failure too.
+extern "C" int antfly_bf16_file_projection_batch_f32_views(
+    void *input, size_t inputOffset, void *output, size_t outputOffset, int fd,
+    const uint64_t *fileOffsets, const size_t *rowCounts, size_t groups,
+    size_t width, size_t columns) {
+  if (!input || !output || input == output || fd < 0 || !fileOffsets || !rowCounts ||
+      groups == 0 || groups > 8 ||
+      !width || !columns || width > SIZE_MAX / columns / sizeof(uint16_t)) return 2;
+  @autoreleasepool {
+    auto pending = [NSMutableArray<id<MTLCommandBuffer>> arrayWithCapacity:groups];
+    int status = 0;
+    for (size_t i = 0; i < groups && !status; ++i) {
+      const size_t rows = rowCounts[i];
+      if (!rows) continue;
+      if (rows > (SIZE_MAX - inputOffset) / sizeof(float) / width ||
+          rows > (SIZE_MAX - outputOffset) / sizeof(float) / columns) {
+        status = 2;
+        break;
+      }
+      status = deviceBf16Matrix(input, nullptr, output, rows, width, columns, fd,
+                                fileOffsets[i], inputOffset, outputOffset, pending);
+      inputOffset += rows * width * sizeof(float);
+      outputOffset += rows * columns * sizeof(float);
+    }
+    for (id<MTLCommandBuffer> command in pending) {
+      [command waitUntilCompleted];
+      if (command.error && !status) status = 6;
+    }
+    return status;
+  }
 }
 
 extern "C" int antfly_reference_bf16_matrix_file_weight(void *input,

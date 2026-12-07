@@ -519,6 +519,9 @@ pub const RoutedExperts = struct {
             }
             return;
         }
+        if (cb.kind() == .metal and bank.fd != null and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_BATCH_EXPERT_PROJECTIONS")) {
+            if (try mps_reference.linearFileBankInto(cb, input, output, bank.fd.?, bank.file_offset, @divExact(bank.bytes.len, self.experts), ends, bank.columns, bank.rows, control)) return;
+        }
         var first: usize = 0;
         for (ends, 0..) |end, expert| {
             const count = end - first;

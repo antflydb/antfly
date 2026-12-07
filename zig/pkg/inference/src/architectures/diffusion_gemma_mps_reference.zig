@@ -64,6 +64,7 @@ pub const Provider = struct {
     file_matrix_calls: usize = 0,
     file_vector_calls: usize = 0,
     file_view_calls: usize = 0,
+    file_projection_batches: usize = 0,
     staged_calls: usize = 0,
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Provider {
         if (std.mem.eql(u8, path, "builtin")) {
@@ -122,6 +123,7 @@ pub const Provider = struct {
             session = null;
             if (self.device_softmax != null or self.device_bmm != null) std.debug.print("reference resident softmax={d} bmm={d}\n", .{ self.resident_softmax_calls, self.resident_bmm_calls });
             if (self.file_matrix != null) std.debug.print("reference compact expert matrices={d} vectors={d}\n", .{ self.file_matrix_calls, self.file_vector_calls });
+            if (self.file_projection_batches > 0) std.debug.print("reference file projection batches={d}\n", .{self.file_projection_batches});
             if (self.file_view_calls > 0) std.debug.print("reference file projection views={d}\n", .{self.file_view_calls});
             std.debug.print("reference linear resident={d} staged={d} RMS resident={d} staged={d}\n", .{ self.resident_calls, self.staged_calls, self.norms_direct, self.norms_staged });
         }
@@ -207,6 +209,58 @@ pub fn linearFileInto(cb: *const ops.ComputeBackend, input: CT, output: CT, firs
     y.noteDeviceWrite();
     if (rows == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
     session.?.file_view_calls += 1;
+    return true;
+}
+
+/// Submit adjacent expert matrices together. Producers complete before MPS
+/// borrows the layer buffers, and each bounded batch completes before reuse.
+pub fn linearFileBankInto(cb: *const ops.ComputeBackend, input: CT, output: CT, fd: std.posix.fd_t, offset: u64, expert_bytes: usize, ends: []const usize, width: usize, columns: usize, control: ?*const @import("../execution_control.zig").InferenceExecutionControl) !bool {
+    if (comptime !@import("build_options").enable_metal or @import("builtin").os.tag != .macos) return false;
+    if (cb.kind() != .metal or !active() or session.?.lib != null or session.?.file_matrix == null or ends.len == 0) return false;
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    var x = (try metal.retainDenseDeviceTensor(input)) orelse return false;
+    defer x.deinit();
+    var y = (try metal.retainDenseDeviceTensor(output)) orelse return false;
+    defer y.deinit();
+    const rows = ends[ends.len - 1];
+    if (x.dtype != .f32 or y.dtype != .f32 or x.elemCount() != try std.math.mul(usize, rows, width) or y.elemCount() != try std.math.mul(usize, rows, columns)) return false;
+    const vector = width % 8 == 0 and @import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_METAL_COMPACT_EXPERT_VECTOR");
+    var prev: usize = 0;
+    for (ends) |end| {
+        if (end < prev or end > rows) return error.InvalidShape;
+        if (end - prev == 1 and !vector) return false;
+        prev = end;
+    }
+    const Run = *const fn (*anyopaque, usize, *anyopaque, usize, c_int, [*]const u64, [*]const usize, usize, usize, usize) callconv(.c) c_int;
+    const run = @extern(Run, .{ .name = "antfly_bf16_file_projection_batch_f32_views" });
+    try cb.synchronize();
+    var begin: usize = 0;
+    while (begin < ends.len) {
+        if (control) |c| try c.check();
+        var offsets: [8]u64 = undefined;
+        var counts: [8]usize = undefined;
+        const batch = ends[begin..][0..@min(ends.len - begin, counts.len)];
+        const first = if (begin == 0) 0 else ends[begin - 1];
+        prev = first;
+        for (batch, 0..) |end, i| {
+            offsets[i] = try std.math.add(u64, offset, try std.math.mul(u64, begin + i, expert_bytes));
+            counts[i] = end - prev;
+            prev = end;
+        }
+        if (prev != first) {
+            const x_offset = try std.math.add(usize, x.deviceByteOffset(), try std.math.mul(usize, first * width, @sizeOf(f32)));
+            const y_offset = try std.math.add(usize, y.deviceByteOffset(), try std.math.mul(usize, first * columns, @sizeOf(f32)));
+            if (run(x.deviceHandle().?, x_offset, y.deviceHandle().?, y_offset, fd, &offsets, &counts, batch.len, width, columns) != 0) return error.SourceArithmeticUnavailable;
+            y.noteDeviceWrite();
+            session.?.file_projection_batches += 1;
+            for (counts[0..batch.len]) |count| {
+                if (count == 0) continue;
+                if (count == 1) session.?.file_vector_calls += 1 else session.?.file_matrix_calls += 1;
+                session.?.file_view_calls += 1;
+            }
+        }
+        begin += batch.len;
+    }
     return true;
 }
 

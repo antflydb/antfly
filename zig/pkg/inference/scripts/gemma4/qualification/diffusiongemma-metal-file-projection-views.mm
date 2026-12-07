@@ -15,6 +15,7 @@
 
 // Compile beside the packaged provider source.
 #include "bf16_mps.mm"
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -76,11 +77,73 @@ static bool check(id<MTLDevice> device, FILE *file, size_t rows, size_t width, s
   return true;
 }
 
-int main() {
+static bool checkBatch(id<MTLDevice> device, FILE *file, size_t width, size_t columns) {
+  const size_t counts[] = {2, 0, 1, 7, 4, 0, 2, 3};
+  const size_t rows = 19;
+  const size_t prefix = 256;
+  const size_t weightBytes = width * columns * sizeof(uint16_t);
+  const size_t outBytes = rows * columns * sizeof(float);
+  uint64_t offsets[8];
+  auto buffer = [&](size_t bytes) {
+    return [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+  };
+  auto x = buffer(prefix + rows * width * sizeof(float));
+  auto y = buffer(prefix + outBytes + 256);
+  if (!x || !y) return false;
+  for (size_t i = 0; i < x.length / sizeof(float); ++i)
+    ((float *)x.contents)[i] = float(int(i % 67) - 33) / 19.0f;
+  std::vector<uint16_t> weight(width * columns);
+  for (size_t i = 0; i < 8; ++i) {
+    offsets[i] = prefix + i * weightBytes;
+    for (size_t j = 0; j < weight.size(); ++j)
+      weight[j] = uint16_t(0x3e00 + (i * 31 + j * 13) % 481);
+    if (fseek(file, offsets[i], SEEK_SET) ||
+        fwrite(weight.data(), sizeof(uint16_t), weight.size(), file) != weight.size()) return false;
+  }
+  if (fflush(file)) return false;
+  const int fd = fileno(file);
+  std::vector<uint8_t> expected(y.length, 0x55);
+  for (int rep = 0; rep < 3; ++rep) {
+    for (int step = 0; step < 2; ++step) {
+      const bool batch = (step ^ (rep & 1)) != 0;
+      std::memset(y.contents, 0x55, y.length);
+      auto start = std::chrono::steady_clock::now();
+      if (batch) {
+        if (antfly_bf16_file_projection_batch_f32_views((__bridge void *)x, prefix,
+              (__bridge void *)y, prefix, fd, offsets, counts, 8, width, columns)) return false;
+      } else {
+        size_t first = 0;
+        for (size_t i = 0; i < 8; ++i) {
+          if (!counts[i]) continue;
+          if (antfly_bf16_file_projection_f32_views((__bridge void *)x,
+                prefix + first * width * sizeof(float), (__bridge void *)y,
+                prefix + first * columns * sizeof(float), fd, offsets[i], counts[i],
+                width, columns)) return false;
+          first += counts[i];
+        }
+      }
+      const auto elapsed = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - start).count();
+      if (rep == 0 && !batch)
+        std::memcpy(expected.data() + prefix, (uint8_t *)y.contents + prefix, outBytes);
+      if (std::memcmp(y.contents, expected.data(), y.length)) return false;
+      std::printf("batch,%zu,%zu,%d,%d,%.6f,%zu\n", width, columns, rep, int(batch), elapsed, rows * columns);
+    }
+  }
+  return true;
+}
+
+int main(int argc, const char **argv) {
   @autoreleasepool {
     auto device = MTLCreateSystemDefaultDevice();
     FILE *file = tmpfile();
     if (!device || !file) return 1;
+    if (argc == 2 && !std::strcmp(argv[1], "--batch")) {
+      std::puts("kind,width,columns,rotation,batched,milliseconds,exact_output_words");
+      const bool ok = checkBatch(device, file, 2816, 1408) && checkBatch(device, file, 704, 2816);
+      fclose(file);
+      return ok ? 0 : 3;
+    }
     std::puts("rows,width,columns,mapped,exact_output_words");
     for (size_t rows : {1, 3, 16, 64})
       if (!check(device, file, rows, 2816, 1408) || !check(device, file, rows, 704, 2816)) return 2;
