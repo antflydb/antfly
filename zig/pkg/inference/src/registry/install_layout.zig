@@ -342,18 +342,6 @@ pub fn lockPullDestination(allocator: std.mem.Allocator, io: std.Io, models_dir:
     }
 }
 
-/// Fast path for bare Hub names. A directory named default can also belong
-/// to another repository or contain a manually provisioned model.
-pub fn managedDefaultDirAlloc(allocator: std.mem.Allocator, io: std.Io, models_dir: []const u8, selector: []const u8) !?[]u8 {
-    const ref = ModelRef.parse(selector) catch return null;
-    if (!std.mem.eql(u8, ref.variant, "auto")) return null;
-    const path = try modelInstallDirAlloc(allocator, models_dir, ref);
-    errdefer allocator.free(path);
-    if (try receiptMatch(allocator, io, path, ref) == .matching) return path;
-    allocator.free(path);
-    return null;
-}
-
 pub const ReceiptMatch = enum { matching, different, incomplete, unmanaged };
 
 pub fn receiptMatch(allocator: std.mem.Allocator, io: std.Io, path: []const u8, ref: ModelRef) !ReceiptMatch {

@@ -15163,7 +15163,7 @@ pub const Node = struct {
 
             // A repository container's default installation answers the bare
             // repository name, as the flat pre-container path did.
-            if (try registry_mod.install_layout.managedDefaultDirAlloc(self.allocator, io, self.config.models_dir, name_without_variant)) |default_path| {
+            if (try registry_mod.defaultModelDirAlloc(self.allocator, io, self.config.models_dir, name_without_variant)) |default_path| {
                 if (common_directory) |found| found.* = true;
                 return default_path;
             }

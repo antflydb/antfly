@@ -592,22 +592,6 @@ fn writeInstall(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, variant: []co
     try dir.writeFile(io, .{ .sub_path = receipt_path, .data = receipt });
 }
 
-test "bare model resolution requires a default receipt for that repository" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try testModelsDir(a, &tmp);
-    defer a.free(root);
-    const leaf = "models/acme/model/default";
-    try writeInstall(io, tmp.dir, leaf, "gguf", "other variant");
-    try std.testing.expect(try install_layout.managedDefaultDirAlloc(a, io, root, "acme/model") == null);
-    try writeInstall(io, tmp.dir, leaf, "auto", "default weights");
-    const resolved = (try install_layout.managedDefaultDirAlloc(a, io, root, "acme/model")).?;
-    defer a.free(resolved);
-    try std.testing.expect(std.mem.endsWith(u8, resolved, "acme/model/default"));
-}
-
 test "model store remove deletes exactly one installation and publishes a stable catalog" {
     const a = std.testing.allocator;
     const io = std.testing.io;

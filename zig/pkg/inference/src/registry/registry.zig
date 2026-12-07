@@ -235,6 +235,24 @@ pub const modelInstallDirAlloc = install_layout.modelInstallDirAlloc;
 pub const legacyModelInstallDirAlloc = install_layout.legacyModelInstallDirAlloc;
 pub const pullInstallDirAlloc = install_layout.pullInstallDirAlloc;
 
+/// Resolve the conventional default for a bare Hub name. Hand-placed
+/// models use the same content probes as discovery; managed installs must
+/// have a valid receipt for the requested repository and selection.
+pub fn defaultModelDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: []const u8, selector: []const u8) !?[]u8 {
+    const ref = ModelRef.parse(selector) catch return null;
+    if (!std.mem.eql(u8, ref.variant, "auto")) return null;
+    const path = try modelInstallDirAlloc(allocator, models_dir, ref);
+    errdefer allocator.free(path);
+    const matches = switch (try install_layout.receiptMatch(allocator, io, path, ref)) {
+        .matching => true,
+        .unmanaged => try download.pathExists(Dir.cwd(), io, path) and isModelDir(io, path),
+        .different, .incomplete => false,
+    };
+    if (matches) return path;
+    allocator.free(path);
+    return null;
+}
+
 /// Locate an existing installation of `ref`, in the container or at its
 /// legacy location. Returns null when it is not installed.
 pub fn installedModelDirAlloc(allocator: std.mem.Allocator, io: Io, models_dir: []const u8, ref: ModelRef) !?[]u8 {
@@ -2209,7 +2227,7 @@ fn synthesizePulledModelManifestJsonInternal(
 
 /// Check if a directory is a model directory (leaf) rather than an owner directory.
 /// A model dir contains config.json, tokenizer.json, genai_config.json, a GGUF file, or an onnx/ subdir.
-fn isModelDir(io: Io, path: []const u8) bool {
+pub fn isModelDir(io: Io, path: []const u8) bool {
     const allocator = if (build_options.link_libc) std.heap.c_allocator else std.heap.smp_allocator;
     var receipt = managed_receipt.loadValidated(allocator, io, path) catch return false;
     if (receipt) |*validated| {
@@ -2234,13 +2252,13 @@ fn isModelDir(io: Io, path: []const u8) bool {
         f.close(io);
         return publicationStable(allocator, io, path);
     }
-    // Check for top-level .gguf file
+    // Check for a top-level model payload.
     var dir = Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return false;
     defer dir.close(io);
     var iter = dir.iterate();
     while (iter.next(io) catch null) |entry| {
         const entry_kind = resolvedEntryKind(dir, io, entry) catch continue;
-        if (entry_kind == .file and std.mem.endsWith(u8, entry.name, ".gguf"))
+        if (entry_kind == .file and (std.mem.endsWith(u8, entry.name, ".gguf") or std.mem.endsWith(u8, entry.name, ".onnx")))
             return publicationStable(allocator, io, path);
     }
     // Check for onnx/ subdirectory
@@ -3100,6 +3118,32 @@ test "discovery and selection resolve installations inside repository containers
     const installed = (try installedModelDirAlloc(a, io, models, try ModelRef.parse("owner/model:onnx"))).?;
     defer a.free(installed);
     try std.testing.expect(std.mem.endsWith(u8, installed, "owner/model/onnx"));
+}
+
+test "bare model resolution checks receipt ownership and accepts a hand-placed default" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", tmp.sub_path[0..] });
+    defer a.free(root);
+    const leaf = "acme/model/default";
+    try tmp.dir.createDirPath(io, leaf);
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf ++ "/README", .data = "notes" });
+    try std.testing.expect(try defaultModelDirAlloc(a, io, root, "acme/model") == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = leaf ++ "/model.onnx", .data = "onnx" });
+    const manual = (try defaultModelDirAlloc(a, io, root, "acme/model")).?;
+    defer a.free(manual);
+    for ([_][]const u8{ "gguf", "auto" }) |variant| {
+        const receipt = try std.fmt.allocPrint(a,
+            \\{{"version":2,"source":{{"owner":"acme","name":"model","variant":"{s}"}},"artifacts":[{{"path":"model.onnx","size":4}}]}}
+        , .{variant});
+        defer a.free(receipt);
+        try tmp.dir.writeFile(io, .{ .sub_path = leaf ++ "/" ++ managed_receipt.complete_filename, .data = receipt });
+        const managed = try defaultModelDirAlloc(a, io, root, "acme/model");
+        defer if (managed) |path| a.free(path);
+        if (std.mem.eql(u8, variant, "auto")) try std.testing.expectEqualStrings(manual, managed.?) else try std.testing.expect(managed == null);
+    }
 }
 
 test "resolveVariant ignores opaque managed variant install hashes" {
